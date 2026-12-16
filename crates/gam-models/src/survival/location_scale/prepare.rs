@@ -89,17 +89,12 @@ pub(crate) fn survival_constant_scale(spec: &SurvivalLocationScaleSpec) -> bool 
     }
 }
 
-pub(crate) fn survival_blockwise_fit_options(
-    spec: &SurvivalLocationScaleSpec,
-) -> BlockwiseFitOptions {
+pub(crate) fn survival_blockwise_fit_options() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         // The inner mode is where survival LAML is evaluated, so the solve must meet
         // the survival family's projected-KKT stationarity contract.
         inner_tol: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
         compute_covariance: true,
-        cache_session: spec.cache_session.clone(),
-        persistent_warm_start_store: spec.persistent_warm_start_store.clone(),
-        cache_mirror_sessions: spec.cache_mirror_sessions.clone(),
         ..BlockwiseFitOptions::default()
     }
 }
@@ -355,7 +350,15 @@ pub(crate) fn prepare_survival_location_scale_model(
     let level_is_owned = match spec.baseline_theta_tangents.as_ref() {
         Some(tangents) if !time_prepared.pinned_free_row_constant => {
             let rows: Vec<usize> = (0..n).filter(|&row| spec.weights[row] > 0.0).collect();
-            let tangents = tangents.exit.select(Axis(0), &rows);
+            let mut tangents = tangents.exit.select(Axis(0), &rows);
+            // The rank is judged against the largest column, so every column is brought to the
+            // size of the level's; otherwise the units of a baseline parameter would decide.
+            for mut column in tangents.columns_mut() {
+                let largest = column.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                if largest > 0.0 {
+                    column /= largest;
+                }
+            }
             let level = Array2::<f64>::ones((rows.len(), 1));
             let rank = |design: &Array2<f64>| {
                 gam_linalg::faer_ndarray::rrqr_with_permutation(design)
@@ -443,15 +446,6 @@ pub(crate) fn prepare_survival_location_scale_model(
         } else {
             (None, None)
         };
-    let survival_primary_design = DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(
-        BlockDesignOperator::new(vec![
-            DesignBlock::Dense(DenseDesignMatrix::from(shared_dense_arc(
-                &time_prepared.design_exit,
-            ))),
-            design_block_from_matrix(threshold_design.clone()),
-        ])?,
-    )));
-
     let log_sigma_prep = prepare_cov_block_kind(&spec.log_sigma_block)?;
     let non_intercept_start =
         infer_non_intercept_start_design(&log_sigma_prep.design_exit, &spec.weights)?;
@@ -477,12 +471,9 @@ pub(crate) fn prepare_survival_location_scale_model(
     // below the rate it guards, so the gauge stands (exactly, or to the guard's
     // size) and the pin is required.
     //
-    // The scale design is otherwise kept RAW, an identity reparameterization
-    // matching `identified_gaussian_log_sigma_design`. Residualizing it against
-    // the location design erased every scale column that shares the location's
-    // basis; the audit dropped those zeroed columns while the family kept the
-    // full-width `x_log_sigma`, and `exact_newton_joint_gradient_evaluation`
-    // refused the shape ("joint gradient length mismatch for block 2").
+    // The scale design is otherwise the raw one. A location and a scale predictor
+    // on the same covariates stay separately identifiable, so residualizing one
+    // against the other would erase real scale effects.
     let threshold_scale_is_free = threshold_prep.offset.iter().all(|&value| value == 0.0);
     let log_sigma_fixed_cols = if time_prepared.location_log_time_offset
         || time_prepared.pinned_free_row_constant
@@ -492,29 +483,14 @@ pub(crate) fn prepare_survival_location_scale_model(
     } else {
         non_intercept_start.min(log_sigma_full_ncols)
     };
-    let scale_transform = ScaleDeviationTransform::identity(
-        survival_primary_design.ncols(),
-        log_sigma_prep.design_exit.ncols(),
-        non_intercept_start,
-    );
-    let log_sigma_full_design = build_scale_deviation_operator(
-        survival_primary_design.clone(),
-        log_sigma_prep.design_exit.clone(),
-        &scale_transform,
-    )?;
     let log_sigma_design = design_column_tail(
-        &log_sigma_full_design,
+        &log_sigma_prep.design_exit,
         log_sigma_fixed_cols,
         "survival location-scale log-sigma design",
     )?;
     let log_sigma_entry_design = if let Some(x_ls_entry) = log_sigma_prep.design_entry.as_ref() {
-        let full_entry = build_scale_deviation_operator(
-            survival_primary_design.clone(),
-            x_ls_entry.clone(),
-            &scale_transform,
-        )?;
         Some(design_column_tail(
-            &full_entry,
+            x_ls_entry,
             log_sigma_fixed_cols,
             "survival location-scale log-sigma entry design",
         )?)

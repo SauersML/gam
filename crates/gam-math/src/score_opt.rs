@@ -140,8 +140,8 @@ impl ClosedInterval {
             return Self::entire();
         }
         Self {
-            lo: next_down(self.lo - radius),
-            hi: next_up(self.hi + radius),
+            lo: f64::next_down(self.lo - radius),
+            hi: f64::next_up(self.hi + radius),
         }
     }
 
@@ -227,44 +227,6 @@ impl ClosedInterval {
         let hi = certified_ln_positive(self.hi)
             .expect("ln_positive upper endpoint is finite and positive");
         Self::new(lo.lo, hi.hi)
-    }
-
-    /// The exact-real product of two binary64 values, one ulp wide at most. Its fused residual `a·b − fl(a·b)` is exact
-    /// above the residual floor, so a zero residual keeps an exact product a point, and its sign picks the neighbour.
-    /// Below the floor it is the outward-rounded product.
-    pub fn product(left: f64, right: f64) -> Self {
-        let value = left * right;
-        if value.is_finite() && value.abs() >= EXACT_RESIDUAL_FLOOR {
-            let residual = left.mul_add(right, -value);
-            return residual_side(value, residual == 0.0, residual > 0.0);
-        }
-        Self::point(left).mul(Self::point(right))
-    }
-
-    /// The exact-real quotient of two binary64 values with a positive denominator, one ulp wide at most. The remainder
-    /// `a − fl(a/b)·b` of a rounded division is representable, and fused it is exact above the residual floor, so a zero
-    /// remainder keeps an exact quotient a point. Below the floor it is the outward-rounded quotient.
-    pub fn quotient(numerator: f64, denominator: f64) -> Self {
-        let value = numerator / denominator;
-        if denominator > 0.0
-            && denominator.is_finite()
-            && value.is_finite()
-            && value.abs() >= EXACT_RESIDUAL_FLOOR
-            && numerator.abs() >= EXACT_RESIDUAL_FLOOR
-        {
-            let remainder = (-value).mul_add(denominator, numerator);
-            return residual_side(value, remainder == 0.0, remainder > 0.0);
-        }
-        Self::point(numerator).div_positive(Self::point(denominator))
-    }
-
-    /// Directed outer enclosure of the square root of the interval's nonnegative part. The binary64 square root is
-    /// correctly rounded, so one step outward encloses an inexact root.
-    pub fn sqrt(self) -> Self {
-        Self {
-            lo: sqrt_down(self.lo.max(0.0)),
-            hi: sqrt_up(self.hi.max(0.0)),
-        }
     }
 
     /// Divide by an interval known to be strictly positive.
@@ -885,7 +847,7 @@ impl TerminalScoreCandidate {
         let above = if self.score.hi <= selected.value.lo {
             0.0
         } else {
-            next_up(self.score.hi - selected.value.lo)
+            f64::next_up(self.score.hi - selected.value.lo)
         };
         let excess = if self.representative_x == selected_x {
             above.min(self.gap)
@@ -1510,7 +1472,7 @@ where
         return Ok(None);
     }
     while right_x - left_x > resolution {
-        right_x = next_down(right_x);
+        right_x = f64::next_down(right_x);
     }
     if !(right_x > endpoint.sample.x && right_x - left_x <= resolution) {
         return Ok(None);
@@ -1575,7 +1537,7 @@ fn resolution_flat_region(
     let diameter_gap = if score.value.lo == score.value.hi {
         0.0
     } else {
-        next_up(score.value.hi - score.value.lo)
+        f64::next_up(score.value.hi - score.value.lo)
     };
     let mean_value_gap = product_up(
         enclosure.derivative.max_abs(),
@@ -1585,7 +1547,7 @@ fn resolution_flat_region(
     let score_resolution = if score.evaluation_error == 0.0 {
         0.0
     } else {
-        next_up(2.0 * score.evaluation_error)
+        f64::next_up(2.0 * score.evaluation_error)
     };
     if !(max_score_gap.is_finite() && score_resolution.is_finite()) {
         return None;
@@ -2481,7 +2443,7 @@ fn quotient_leading_and_correction(
     if !fused_residual.is_finite() {
         return None;
     }
-    let exact_residual = ClosedInterval::new(next_down(fused_residual), next_up(fused_residual));
+    let exact_residual = ClosedInterval::new(f64::next_down(fused_residual), f64::next_up(fused_residual));
     let correction = exact_residual.div_positive(ClosedInterval::point(denominator));
     (correction.is_valid() && correction.lo.is_finite() && correction.hi.is_finite())
         .then_some((leading, correction))
@@ -2869,8 +2831,8 @@ impl<'a> AffineRemlProfile<'a> {
     /// three, and both are now centred too. Measured on the cascade design this
     /// was built for: the search returns `Stationary(0)` at every requested
     /// resolution from `1.49e-8` to `1e-3`, never `ResolutionFlat`, and
-    /// `auto_reml_certifies_a_design_the_data_cannot_identify` asserts exactly
-    /// that so the trade cannot creep in unnoticed.
+    /// `auto_reml_certifies_across_the_identifiability_frontier` fits that design,
+    /// which fails on a flat optimum, so the trade cannot creep in unnoticed.
     pub fn enclose(&self, lo: f64, hi: f64) -> Result<DerivativeEnclosure, AffineRemlError> {
         let (direct, direct_third) = self.enclose_direct(lo, hi)?;
         if lo == hi {
@@ -2888,8 +2850,8 @@ impl<'a> AffineRemlProfile<'a> {
         // centre, which is the usual case; the directed widening costs one ulp
         // and removes the need to prove it.
         let offset = ClosedInterval::new(
-            next_down(lo - centre_point).min(0.0),
-            next_up(hi - centre_point).max(0.0),
+            f64::next_down(lo - centre_point).min(0.0),
+            f64::next_up(hi - centre_point).max(0.0),
         );
         // The three channels are centred in DERIVATIVE ORDER, each on the result
         // of the one above, because a mean value remainder is only as tight as
@@ -3062,7 +3024,7 @@ impl<'a> AffineRemlProfile<'a> {
             );
             // `first = d fitted/d rho`, so the MVT propagates the exp error in
             // rho-space without a condition-number guess.
-            let fitted_exp_error = next_up(first.max_abs() * lambda_relative_error);
+            let fitted_exp_error = f64::next_up(first.max_abs() * lambda_relative_error);
             let resolved_fitted_quadratic = fitted_quadratic.widen(add_nonnegative_upward(
                 fitted_arithmetic_error,
                 fitted_exp_error,
@@ -3096,7 +3058,7 @@ impl<'a> AffineRemlProfile<'a> {
             // source-derived logarithm error is absolute, so it remains valid
             // when the logarithm's result is near zero.
             let residual_error = enclosure_excess(residual, resolved_residual);
-            let propagated_residual_error = next_up(residual_error / resolved_residual.lo);
+            let propagated_residual_error = f64::next_up(residual_error / resolved_residual.lo);
             let elementary_error = certified_log_forward_error(
                 residual.div_positive(ClosedInterval::point(self.residual_dof)),
             );
@@ -3135,8 +3097,8 @@ impl<'a> AffineRemlProfile<'a> {
             .add(residual_log_sum.scale(self.residual_dof))
             .scale(-0.5);
         let score_magnitude = add_nonnegative_upward(
-            next_up(outputs * normalized_logdet_magnitude),
-            next_up(self.residual_dof * residual_log_magnitude),
+            f64::next_up(outputs * normalized_logdet_magnitude),
+            f64::next_up(self.residual_dof * residual_log_magnitude),
         );
         normalized_logdet_error = add_nonnegative_upward(
             normalized_logdet_error,
@@ -3148,11 +3110,11 @@ impl<'a> AffineRemlProfile<'a> {
         );
         let final_arithmetic_error = wilkinson_roundoff(score_magnitude, SCORE_COMBINE_OPS);
         let weighted_component_error = add_nonnegative_upward(
-            next_up(outputs * normalized_logdet_error),
-            next_up(self.residual_dof * residual_log_error),
+            f64::next_up(outputs * normalized_logdet_error),
+            f64::next_up(self.residual_dof * residual_log_error),
         );
         let value_evaluation_error =
-            next_up(0.5 * add_nonnegative_upward(weighted_component_error, final_arithmetic_error));
+            f64::next_up(0.5 * add_nonnegative_upward(weighted_component_error, final_arithmetic_error));
         if !(score_value.is_valid() && value_evaluation_error.is_finite()) {
             return Err(AffineRemlError::UnboundedScoreEvaluationError {
                 lo,
@@ -3285,7 +3247,7 @@ fn normalized_log_mode_enclosure(
     let negative_rho_abs = if lo < 0.0 { -lo } else { 0.0 };
     let arithmetic_scale = add_nonnegative_upward(
         add_nonnegative_upward(1.0, range.max_abs()),
-        next_up(2.0 * negative_rho_abs),
+        f64::next_up(2.0 * negative_rho_abs),
     );
     let arithmetic_error = wilkinson_roundoff(arithmetic_scale, DETERMINANT_VALUE_OPS_PER_MODE);
     let mut exp_input_error = 0.0_f64;
@@ -3296,7 +3258,7 @@ fn normalized_log_mode_enclosure(
             .add(ClosedInterval::point(gram).mul(exp_neg_rho))
             .lo;
         if argument_lo > 0.0 {
-            exp_input_error = exp_input_error.max(next_up(
+            exp_input_error = exp_input_error.max(f64::next_up(
                 gram * certified_exp_forward_error(
                     ClosedInterval::new(-hi, -positive_lo),
                     exp_neg_rho,
@@ -3674,7 +3636,7 @@ fn kernel_ranges(t: ClosedInterval) -> KernelRanges {
     // Monotonicity gives tighter endpoint ranges than a dependency-heavy
     // interval evaluation, but retain outward endpoint arithmetic.
     v.lo = v.lo.max(0.0);
-    v.hi = v.hi.min(next_up(1.0));
+    v.hi = v.hi.min(f64::next_up(1.0));
     KernelRanges {
         v,
         u,
@@ -3699,19 +3661,19 @@ fn certified_sqrt_positive(value: f64) -> Option<ClosedInterval> {
     if !(guess.is_finite() && guess > 0.0) {
         return None;
     }
-    let mut lo = next_down(guess);
+    let mut lo = f64::next_down(guess);
     for _ in 0..8 {
         if ClosedInterval::point(lo).square().hi <= value {
             break;
         }
-        lo = next_down(lo);
+        lo = f64::next_down(lo);
     }
-    let mut hi = next_up(guess);
+    let mut hi = f64::next_up(guess);
     for _ in 0..8 {
         if ClosedInterval::point(hi).square().lo >= value {
             break;
         }
-        hi = next_up(hi);
+        hi = f64::next_up(hi);
     }
     (ClosedInterval::point(lo).square().hi <= value
         && ClosedInterval::point(hi).square().lo >= value)
@@ -3732,9 +3694,9 @@ fn certified_log_from_atanh(z: ClosedInterval) -> ClosedInterval {
     }
     let next_power = power.mul(z2).max_abs();
     let first_denominator = (2 * LOG_SERIES_TERMS + 1) as f64;
-    let geometric_denominator = next_down(1.0 - next_up(z_abs * z_abs));
+    let geometric_denominator = f64::next_down(1.0 - f64::next_up(z_abs * z_abs));
     let tail = if geometric_denominator > 0.0 {
-        next_up(next_up(2.0 * next_power) / next_down(first_denominator * geometric_denominator))
+        f64::next_up(f64::next_up(2.0 * next_power) / f64::next_down(first_denominator * geometric_denominator))
     } else {
         f64::INFINITY
     };
@@ -3804,7 +3766,7 @@ pub fn certified_ln_positive(value: f64) -> Option<ClosedInterval> {
 /// exact identity `ln(1+x) = ln(x) + ln(1+1/x)` keeps the atanh argument below
 /// `1/3` and avoids overflow in `1+x`. Negative valid inputs route through the
 /// certified positive logarithm of an outward `1+value` interval.
-pub(crate) fn certified_ln_1p(value: f64) -> Option<ClosedInterval> {
+fn certified_ln_1p(value: f64) -> Option<ClosedInterval> {
     if !(value.is_finite() && value > -1.0) {
         return None;
     }
@@ -3966,32 +3928,32 @@ fn interval_diameter(interval: ClosedInterval) -> f64 {
     if interval.lo == interval.hi {
         0.0
     } else {
-        next_up(interval.hi - interval.lo)
+        f64::next_up(interval.hi - interval.lo)
     }
 }
 
 fn log_series_tail_max() -> f64 {
-    let z = next_up(1.0 / 3.0);
-    let z2 = next_up(z * z);
+    let z = f64::next_up(1.0 / 3.0);
+    let z2 = f64::next_up(z * z);
     let mut power = z;
     for _ in 1..LOG_SERIES_TERMS {
-        power = next_up(power * z2);
+        power = f64::next_up(power * z2);
     }
-    power = next_up(power * z2);
-    let denominator = next_down((2 * LOG_SERIES_TERMS + 1) as f64 * next_down(1.0 - z2));
-    next_up(next_up(2.0 * power) / denominator)
+    power = f64::next_up(power * z2);
+    let denominator = f64::next_down((2 * LOG_SERIES_TERMS + 1) as f64 * f64::next_down(1.0 - z2));
+    f64::next_up(f64::next_up(2.0 * power) / denominator)
 }
 
 /// Uniform absolute remainder of the reduced exponential Taylor series on
 /// `[-1/16, 1/16]`, computed only with outward basic arithmetic. Every term
 /// ratio is at most `1/16`, so a geometric majorant bounds the omitted terms.
 fn exp_series_tail_max() -> f64 {
-    let z = next_up(1.0 / 16.0);
+    let z = f64::next_up(1.0 / 16.0);
     let mut term = 1.0;
     for degree in 1..=EXP_SERIES_TERMS + 1 {
-        term = next_up(next_up(term * z) / degree as f64);
+        term = f64::next_up(f64::next_up(term * z) / degree as f64);
     }
-    next_up(term / next_down(1.0 - z))
+    f64::next_up(term / f64::next_down(1.0 - z))
 }
 
 /// [`exp_series_tail_max`] propagated through the six restoring squarings as a
@@ -4001,11 +3963,11 @@ fn exp_series_relative_tail_max() -> f64 {
     // twice the absolute Taylor tail. Raising the reduced result to 64 raises
     // the multiplicative error factor to the same power.
     let mut factor = ClosedInterval::point(1.0)
-        .add(ClosedInterval::point(next_up(2.0 * exp_series_tail_max())));
+        .add(ClosedInterval::point(f64::next_up(2.0 * exp_series_tail_max())));
     for _ in 0..EXP_RANGE_SQUARINGS {
         factor = factor.square();
     }
-    next_up(factor.hi - 1.0).max(0.0)
+    f64::next_up(factor.hi - 1.0).max(0.0)
 }
 
 /// Uniform forward-error bound for the midpoint returned by
@@ -4028,7 +3990,7 @@ fn certified_log_forward_error(input: ClosedInterval) -> f64 {
             }
         })
         .fold(0.0_f64, f64::max);
-    let ln_two_uncertainty = next_up(exponent_abs * interval_diameter(certified_ln_two()));
+    let ln_two_uncertainty = f64::next_up(exponent_abs * interval_diameter(certified_ln_two()));
     // Per term: power multiply, division, and accumulation, with two directed
     // endpoints; the remainder and range-combination path add 32 operations.
     let mantissa_ops = 6 * LOG_SERIES_TERMS + 32;
@@ -4042,8 +4004,8 @@ fn certified_log_error_from_output(output: ClosedInterval) -> f64 {
         return f64::INFINITY;
     }
     // |ln(input)|/ln(2) bounds the binary exponent to one neighboring bin.
-    let exponent_abs = next_up(output.max_abs() / certified_ln_two().lo.abs()).ceil() + 1.0;
-    let ln_two_uncertainty = next_up(exponent_abs * interval_diameter(certified_ln_two()));
+    let exponent_abs = f64::next_up(output.max_abs() / certified_ln_two().lo.abs()).ceil() + 1.0;
+    let ln_two_uncertainty = f64::next_up(exponent_abs * interval_diameter(certified_ln_two()));
     let mantissa_ops = 6 * LOG_SERIES_TERMS + 32;
     add_nonnegative_upward(
         ln_two_uncertainty,
@@ -4082,19 +4044,19 @@ const EXP_ROUNDINGS: usize = {
 /// every value between them, uniformly over an input interval. Gradual
 /// underflow of the result is not in it.
 fn certified_exp_relative_rounding(input: ClosedInterval) -> f64 {
-    let exponent_abs = next_up(input.max_abs() / certified_ln_two().lo).ceil() + 1.0;
+    let exponent_abs = f64::next_up(input.max_abs() / certified_ln_two().lo).ceil() + 1.0;
     // The absolute error of the reduced argument: the uncertainty of ln(2) in
     // `k ln(2)`, and the roundings of that product (at most the input and half
     // of ln(2)), of the difference and of the halvings.
     let reduction_error = add_nonnegative_upward(
-        next_up(exponent_abs * interval_diameter(certified_ln_two())),
-        wilkinson_roundoff(next_up(input.max_abs() + 1.0), 3),
+        f64::next_up(exponent_abs * interval_diameter(certified_ln_two())),
+        wilkinson_roundoff(f64::next_up(input.max_abs() + 1.0), 3),
     );
     if !(reduction_error < 1.0) {
         return f64::INFINITY;
     }
     // exp(delta)-1 <= delta/(1-delta) for 0 <= delta < 1.
-    let relative_reduction = next_up(reduction_error / next_down(1.0 - reduction_error));
+    let relative_reduction = f64::next_up(reduction_error / f64::next_down(1.0 - reduction_error));
     add_nonnegative_upward(
         relative_reduction,
         add_nonnegative_upward(
@@ -4112,7 +4074,7 @@ fn certified_exp_forward_error(input: ClosedInterval, output: ClosedInterval) ->
         return f64::INFINITY;
     }
     add_nonnegative_upward(
-        next_up(output.max_abs() * certified_exp_relative_rounding(input)),
+        f64::next_up(output.max_abs() * certified_exp_relative_rounding(input)),
         wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS),
     )
 }
@@ -4132,7 +4094,7 @@ fn certified_exp_relative_forward_error(input: ClosedInterval, output: ClosedInt
     }
     add_nonnegative_upward(
         certified_exp_relative_rounding(input),
-        next_up(wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS) / output.lo),
+        f64::next_up(wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS) / output.lo),
     )
 }
 
@@ -4143,7 +4105,7 @@ fn add_nonnegative_upward(accumulator: f64, term: f64) -> f64 {
     } else if term == 0.0 {
         accumulator
     } else {
-        next_up(accumulator + term)
+        f64::next_up(accumulator + term)
     }
 }
 
@@ -4153,12 +4115,12 @@ fn enclosure_excess(mathematical: ClosedInterval, resolved: ClosedInterval) -> f
     let lower = if mathematical.lo == resolved.lo {
         0.0
     } else {
-        next_up(mathematical.lo - resolved.lo)
+        f64::next_up(mathematical.lo - resolved.lo)
     };
     let upper = if mathematical.hi == resolved.hi {
         0.0
     } else {
-        next_up(resolved.hi - mathematical.hi)
+        f64::next_up(resolved.hi - mathematical.hi)
     };
     lower.max(upper).max(0.0)
 }
@@ -4178,21 +4140,21 @@ fn wilkinson_roundoff(magnitude: f64, operations: usize) -> f64 {
     // 2^53, `as f64` can round down; charging only one ulp after multiplication
     // would then combine two rounding steps into an unjustified one-step
     // bound.
-    let operation_count = next_up(operations as f64);
-    let underflow = next_up(operation_count * f64::from_bits(1));
+    let operation_count = f64::next_up(operations as f64);
+    let underflow = f64::next_up(operation_count * f64::from_bits(1));
     if magnitude == 0.0 {
         return underflow;
     }
-    let ku = next_up(operation_count * crate::roundoff::UNIT_ROUNDOFF);
+    let ku = f64::next_up(operation_count * crate::roundoff::UNIT_ROUNDOFF);
     if !(ku < 1.0) {
         return f64::INFINITY;
     }
-    let denominator = next_down(1.0 - ku);
+    let denominator = f64::next_down(1.0 - ku);
     if !(denominator > 0.0) {
         return f64::INFINITY;
     }
-    let gamma = next_up(ku / denominator);
-    add_nonnegative_upward(next_up(gamma * magnitude), underflow)
+    let gamma = f64::next_up(ku / denominator);
+    add_nonnegative_upward(f64::next_up(gamma * magnitude), underflow)
 }
 
 #[inline]
@@ -4201,7 +4163,7 @@ fn sum_down(left: f64, right: f64) -> f64 {
     if sum_is_exact(left, right, value) {
         value
     } else {
-        next_down(value)
+        f64::next_down(value)
     }
 }
 
@@ -4211,7 +4173,7 @@ fn sum_up(left: f64, right: f64) -> f64 {
     if sum_is_exact(left, right, value) {
         value
     } else {
-        next_up(value)
+        f64::next_up(value)
     }
 }
 
@@ -4248,7 +4210,7 @@ fn product_down(left: f64, right: f64) -> f64 {
     if product_is_exact(left, right) {
         if value.is_nan() { 0.0 } else { value }
     } else {
-        next_down(value)
+        f64::next_down(value)
     }
 }
 
@@ -4258,7 +4220,7 @@ fn product_up(left: f64, right: f64) -> f64 {
     if product_is_exact(left, right) {
         if value.is_nan() { 0.0 } else { value }
     } else {
-        next_up(value)
+        f64::next_up(value)
     }
 }
 
@@ -4268,7 +4230,7 @@ fn quotient_down(numerator: f64, denominator: f64) -> f64 {
     if numerator == 0.0 || denominator.abs() == 1.0 {
         value
     } else {
-        next_down(value)
+        f64::next_down(value)
     }
 }
 
@@ -4278,78 +4240,8 @@ fn quotient_up(numerator: f64, denominator: f64) -> f64 {
     if numerator == 0.0 || denominator.abs() == 1.0 {
         value
     } else {
-        next_up(value)
+        f64::next_up(value)
     }
-}
-
-/// `2^−916`. With results at or above it, a fused residual is exact: `root² − value` for a square root (`root ≥ 2^−458`,
-/// so the residual is an integer multiple of `2^−1020`), `a·b − fl(a·b)` for a product and `a − fl(a/b)·b` for a
-/// quotient (each an integer multiple of at least `2^−1074` with at most 53 significant bits).
-const EXACT_RESIDUAL_FLOOR: f64 = f64::MIN_POSITIVE * (1_u64 << 53) as f64 * (1_u64 << 53) as f64;
-
-/// Whether `root = fl(√value)` is the exact root: the fused residual `root² − value` is zero.
-#[inline]
-fn sqrt_is_exact(value: f64, root: f64) -> bool {
-    value == 0.0 || (value >= EXACT_RESIDUAL_FLOOR && root.mul_add(root, -value) == 0.0)
-}
-
-/// The rounded `value` and its neighbour on the side of the exact result, or `value` alone when the residual is zero.
-/// `above` says the exact result exceeds `value`.
-#[inline]
-fn residual_side(value: f64, residual_zero: bool, above: bool) -> ClosedInterval {
-    if residual_zero {
-        ClosedInterval::point(value)
-    } else if above {
-        ClosedInterval::new(value, next_up(value))
-    } else {
-        ClosedInterval::new(next_down(value), value)
-    }
-}
-
-#[inline]
-fn sqrt_down(value: f64) -> f64 {
-    let root = value.sqrt();
-    if sqrt_is_exact(value, root) {
-        root
-    } else {
-        next_down(root).max(0.0)
-    }
-}
-
-#[inline]
-fn sqrt_up(value: f64) -> f64 {
-    let root = value.sqrt();
-    if sqrt_is_exact(value, root) {
-        root
-    } else {
-        next_up(root)
-    }
-}
-
-/// Next representable number below `value`, used for directed outward
-/// rounding of interval lower bounds.
-fn next_down(value: f64) -> f64 {
-    if value.is_nan() || value == f64::NEG_INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return -f64::from_bits(1);
-    }
-    let bits = value.to_bits();
-    f64::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
-}
-
-/// Next representable number above `value`, used for directed outward
-/// rounding of interval upper bounds.
-fn next_up(value: f64) -> f64 {
-    if value.is_nan() || value == f64::INFINITY {
-        return value;
-    }
-    if value == 0.0 {
-        return f64::from_bits(1);
-    }
-    let bits = value.to_bits();
-    f64::from_bits(if value > 0.0 { bits + 1 } else { bits - 1 })
 }
 
 #[cfg(test)]
@@ -4883,8 +4775,8 @@ mod tests {
             curvature: ClosedInterval::new(-2.2666, -0.2358),
         };
 
-        let diameter = next_up(enclosure.score.value.hi - enclosure.score.value.lo);
-        let pairwise_error = next_up(2.0 * evaluation_error);
+        let diameter = f64::next_up(enclosure.score.value.hi - enclosure.score.value.lo);
+        let pairwise_error = f64::next_up(2.0 * evaluation_error);
         assert!(
             diameter > pairwise_error,
             "fixture premise: the full score diameter exceeds pairwise evaluation error"
@@ -5250,7 +5142,7 @@ mod tests {
         let error = 0.125;
         // The derivative range [-1, 1] over the unit cell bounds the motion by
         // 1, above twice the value error, so the diameter decides.
-        for (upper, expected) in [(1024.25, true), (next_up(1024.25), false)] {
+        for (upper, expected) in [(1024.25, true), (f64::next_up(1024.25), false)] {
             let enclosure = DerivativeEnclosure {
                 score: ScoreValueEnclosure {
                     // Translation by a large exactly represented constant must
@@ -5271,8 +5163,8 @@ mod tests {
         // A value range far wider than twice the value error, as an oracle that
         // builds its range from endpoint balls produces, is still flat when the
         // exact derivative range bounds the motion across the cell inside it.
-        let resolution = next_up(2.0 * error);
-        for (slope, expected) in [(resolution, true), (next_up(resolution), false)] {
+        let resolution = f64::next_up(2.0 * error);
+        for (slope, expected) in [(resolution, true), (f64::next_up(resolution), false)] {
             let enclosure = DerivativeEnclosure {
                 score: ScoreValueEnclosure {
                     value: ClosedInterval::new(1024.0, 2048.0),
@@ -5467,7 +5359,7 @@ mod tests {
                         evaluation_error: VALUE_ERROR,
                     },
                     derivative,
-                    curvature: ClosedInterval::new(next_down(-b.exp()), next_up(-a.exp())),
+                    curvature: ClosedInterval::new(f64::next_down(-b.exp()), f64::next_up(-a.exp())),
                 })
             },
         )
@@ -5477,7 +5369,7 @@ mod tests {
         };
         let region = result.stationary_points[index].score.value;
         assert!(
-            region.hi - result.value_certificate.selected.lo > next_up(2.0 * VALUE_ERROR),
+            region.hi - result.value_certificate.selected.lo > f64::next_up(2.0 * VALUE_ERROR),
             "fixture premise: the region reaches past two balls"
         );
         assert!(
@@ -5907,7 +5799,7 @@ mod tests {
             );
 
             // Adjacent binary64 endpoints: the tightest non-degenerate cell.
-            let up = next_up(x);
+            let up = f64::next_up(x);
             let Ok(cell) = profile.enclose(x, up) else {
                 continue;
             };
@@ -5950,12 +5842,9 @@ mod tests {
         }
     }
 
-    /// The 33 kept Schur modes and response energies of the cascade design in
-    /// `gam_solve::residual_cascade`'s
-    /// `auto_reml_certifies_a_design_the_data_cannot_identify` — 36 rows against
-    /// 1725 columns — printed by that crate's `zz_probe_rank_deficient_` probe and
-    /// carried here as literals so these gates need no design build and no
-    /// dependency on gam-solve.
+    /// The 33 kept Schur modes and response energies of a residual cascade with 36
+    /// rows against 1725 columns, carried here as literals so these gates need no
+    /// design build and no dependency on gam-solve.
     ///
     /// A synthetic stand-in was tried first, twice, and neither reproduced the
     /// defect: it needs BOTH the multiscale spectrum and the near-interpolating

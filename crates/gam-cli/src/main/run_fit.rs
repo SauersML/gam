@@ -94,6 +94,20 @@ pub(crate) fn load_fit_dataset(
     Ok(dataset)
 }
 
+/// Mistakes that would otherwise show as a syntax error, or only after the fit.
+fn refuse_swapped_arguments_and_missing_folder(args: &FitArgs, formula: &str) -> Result<(), String> {
+    if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
+        return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
+    }
+    match args.out.as_deref().and_then(Path::parent) {
+        Some(folder) if !folder.as_os_str().is_empty() && !folder.is_dir() => Err(format!(
+            "the folder '{}' given in --out does not exist",
+            folder.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Fit a formula and save the model. The library resolves, checks and fits the
 /// request; this command reads the data, prints and writes the file.
 pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
@@ -101,6 +115,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         formula,
         fit_config,
     } = resolve_fit_invocation(&args)?;
+    refuse_swapped_arguments_and_missing_folder(&args, &formula)?;
     let out = args
         .out
         .as_ref()
@@ -129,25 +144,15 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
 
 /// One line on a finished fit: what was fitted, how it ended and its criterion.
 fn print_fit_line(model: &SavedModel) -> CliResult<()> {
-    if let Some((_, scan)) = model.saved_spline_scan()? {
-        cli_out!(
-            "spline-scan fit | knots={} | edf={:.3} | sigma2={:.6e} | log_lambda={:.4} | reml={:.6e}",
-            scan.knots.len(),
-            scan.edf(),
-            scan.sigma2,
-            scan.log_lambda(),
-            scan.restricted_loglik,
-        );
-    } else if let Some((_, cascade)) = model.saved_residual_cascade()? {
+    if let Some((_, cascade)) = model.saved_residual_cascade()? {
         cli_out!(
             "residual-cascade fit | levels={} | centers={} | sigma2={:.6e} | log_lambda={:.4} | \
-             reml={:.6e} | rel_resid={:.2e}",
+             reml={:.6e}",
             cascade.num_levels(),
             cascade.num_centers(),
             cascade.sigma2,
             cascade.log_lambda(),
             cascade.restricted_loglik,
-            cascade.certificate.solve_rel_residual,
         );
     } else if let Some(fit) = model.fit_result.as_ref() {
         if let Some(spec) = model.resolved_termspec.as_ref() {
@@ -226,4 +231,3 @@ pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize>
         }
     }
 }
-

@@ -1,9 +1,9 @@
-"""Formula-first generalized additive models with a high-performance Rust core.
+"""Formula-first generalized additive models with a Rust core.
 
 Fit Gaussian, binomial, Poisson, and Gamma GLMs with smooth terms, random
 effects, location-scale extensions, survival likelihoods, and learnable
 links. Smoothing parameters are selected by REML or LAML; posterior
-sampling uses NUTS. Geometric / manifold smooths (cyclic 1-D, cylinder
+sampling uses HMC. Geometric / manifold smooths (cyclic 1-D, cylinder
 / torus tensor, intrinsic sphere, boundary-conditioned B-splines) make
 predictor spaces that wrap or close first-class.
 
@@ -27,7 +27,7 @@ Quick start::
 
     model = gamfit.fit(train, "y ~ s(x)")
     pred = model.predict(test, interval=0.95)
-    posterior = model.sample(train)          # NUTS draws over coefficients
+    posterior = model.sample(train)          # posterior draws of the coefficients
     print(model.summary())
     print(posterior)                         # one-line convergence summary
     model.save("model.gam")

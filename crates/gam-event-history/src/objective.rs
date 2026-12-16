@@ -2,7 +2,6 @@
 use super::*;
 use crate::scalar::{Rows, TANGENT_WIDTH};
 use gam_problem::custom_family::ExactNewtonJointHessianWorkspace;
-use gam_problem::EvalMode;
 use std::ops::Range;
 
 /// One block pair of [`EventHistoryFamily::coordinate_hessian`]: the value,
@@ -391,12 +390,6 @@ impl ComputedHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for ComputedHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(self.family.joint_evaluation(&self.states)?.hessian.clone()))
     }

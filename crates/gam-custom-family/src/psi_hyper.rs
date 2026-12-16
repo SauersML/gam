@@ -1,6 +1,6 @@
 //! Builds the unified ψ `HyperCoord` objects + pair/drift callbacks from the
 //! family-provided penalty derivatives, and evaluates the custom-family
-//! hyper-objective (joint and EFS variants, shared + public entry points).
+//! hyper-objective (shared and public entry points).
 
 use super::*;
 
@@ -52,7 +52,6 @@ impl JeffreysPsiWorkspace {
         if likelihood.is_none()
             || options.outer_score_subsample.is_none()
             || !family.joint_jeffreys_term_required()
-            || !family.joint_jeffreys_information_depends_on_psi()
             || !family.joint_jeffreys_information_matches_observed_hessian()
         {
             return Ok(Self::Likelihood);
@@ -910,16 +909,6 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
             None
         };
 
-    // Whether the Jeffreys information `H_info` depends EXPLICITLY on ψ
-    // (gam#1607). When `false` (penalty/prior ψ that leave the design — hence
-    // the likelihood Fisher information — fixed, e.g. spatial-adaptive
-    // Charbonnier), `∂_ψ H_info|_β ≡ 0`, so the three explicit-ψ Firth terms
-    // (`−∂_ψΦ`, `−∂_β∂_ψΦ`, `∂_ψ H_Φ`) vanish identically and must NOT be formed
-    // from `hessian_psi` (which is `∂_ψ(penalty)`, the WRONG perturbation —
-    // the penalty's ψ-derivative, not the information's). The implicit
-    // β-mode-response of `Φ` (the operator `H_Φ` and its `D_β H_Φ[β̇]` drift)
-    // is independent of this flag and stays folded.
-    let jeffreys_info_depends_on_psi = family.joint_jeffreys_information_depends_on_psi();
     // gam#2922: `hessian_psi` is the ψ-derivative of the OBSERVED joint Hessian, so it is the
     // Jeffreys information's motion only for a family whose information is that Hessian. Any
     // other information supplies its own motion through `joint_jeffreys_information_psi_derivative`
@@ -936,7 +925,6 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
         match (jeffreys_psi_workspace, jeffreys_workspace.as_ref()) {
             (JeffreysPsiWorkspace::FullData(_), Some(workspace))
                 if jeffreys_hphi_ctx.is_some()
-                    && jeffreys_info_depends_on_psi
                     && jeffreys_information_is_observed =>
             {
                 workspace.first_order_terms_all()?
@@ -968,10 +956,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
     // for one distinct spectrum. Prepare it once here and hand the prepared plan
     // to each derivative; the arithmetic each of them performs is unchanged.
     let jeffreys_plan: Option<gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan> =
-        match jeffreys_hphi_ctx
-            .as_ref()
-            .filter(|_| jeffreys_info_depends_on_psi)
-        {
+        match jeffreys_hphi_ctx.as_ref() {
             Some((z_j, h_joint)) => Some(
                 gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
                     h_joint.view(),
@@ -990,7 +975,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
     // capability path remains below only for families without an all-axes
     // provider; there is no approximate reuse.
     let jeffreys_base_axis_derivatives: Option<Vec<Array2<f64>>> =
-        if jeffreys_hphi_ctx.is_some() && jeffreys_info_depends_on_psi {
+        if jeffreys_hphi_ctx.is_some() {
             family.joint_jeffreys_information_directional_derivative_all_axes_with_specs(
                 synced_states,
                 specs,
@@ -1156,10 +1141,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
         // materialized once and reused for BOTH the VALUE gradient term `−∂_ψΦ`
         // (here) and the Hessian β-coupling term `−∂_β∂_ψΦ` (the score below).
         let firth_pert_info: Option<Array2<f64>> =
-            if jeffreys_hphi_ctx.is_some()
-                && jeffreys_info_depends_on_psi
-                && !jeffreys_information_is_observed
-            {
+            if jeffreys_hphi_ctx.is_some() && !jeffreys_information_is_observed {
                 Some(
                     family
                         .joint_jeffreys_information_psi_derivative(
@@ -1173,7 +1155,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
                 )
             } else if let Some((infos, _)) = batched_explicit_jeffreys.as_ref() {
                 Some(infos[psi_global].clone())
-            } else if jeffreys_hphi_ctx.is_some() && jeffreys_info_depends_on_psi {
+            } else if jeffreys_hphi_ctx.is_some() {
                 match jeffreys_psi_workspace {
                     JeffreysPsiWorkspace::Likelihood => dense_psi_hessian(&psi_terms, total),
                     JeffreysPsiWorkspace::FullData(_) => {
@@ -1398,9 +1380,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
         // as ∂ψH_info; operator-backed spatial axes therefore omitted the term
         // entirely, while dense axes could contaminate it with ∂ψS.
         let explicit_jeffreys_hphi = if let (Some((z_j, h_joint)), Some(pert_info)) = (
-            jeffreys_hphi_ctx
-                .as_ref()
-                .filter(|_| jeffreys_info_depends_on_psi),
+            jeffreys_hphi_ctx.as_ref(),
             firth_pert_info.as_ref(),
         ) {
             match (jeffreys_hphi_base.as_ref(), contracted_explicit_jeffreys.as_ref()) {
@@ -2917,10 +2897,9 @@ pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     )
 }
 
-/// Certify a solved coefficient mode as a mode of the trial point's posterior, and refresh its
-/// block predictors: the solve converged, and the family does not prove the converged point is no
-/// mode of this posterior (gam#3003). Every published mode passes this one certificate, whichever
-/// start it was solved from (gam#3173).
+/// Certify that a coefficient mode's solve converged, and refresh its block predictors. Every mode
+/// a trial point is priced at passes this one certificate, whichever start it was solved from
+/// (gam#3173). The mode a fit publishes also passes [`crate::fit::refuse_unidentified_mode`].
 pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -2971,24 +2950,6 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     }
 
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    // gam#3003: a converged mode the family proves is not a mode of this trial
-    // point's posterior refuses the trial point, as an unconverged one does.
-    if let Some(refusal) = family
-        .coefficient_mode_refusal(
-            specs,
-            &inner.block_states,
-            inner.log_likelihood,
-            inner.penalty_value,
-            &inner.s_lambdas,
-        )
-        .map_err(CustomFamilyError::from)?
-    {
-        return Err(match refusal {
-            CoefficientModeRefusal::NotIdentified { reason } => {
-                CustomFamilyError::ModeNotIdentified { reason }
-            }
-        });
-    }
     Ok(())
 }
 
@@ -3153,41 +3114,14 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             )
         };
 
-        // Build the exact pseudologdet eigenspace for each penalty block so
-        // the value, ψ gradient, ψψ Hessian, and ρψ mixed block all
-        // differentiate the same log|S|_+ objective.
         let s_logdet_blocks = if include_logdet_s {
-            use rayon::iter::{IntoParallelIterator, ParallelIterator};
-            let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs
-                .len())
-                .into_par_iter()
-                .map(|b| {
-                    let spec = &specs[b];
-                    // The block curvature every other consumer reads, on the
-                    // roots (#2954).
-                    let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                    // No metadata-based structural-nullity hint: the
-                    // PenaltyPseudologdet classifier derives the positive
-                    // eigenspace from the assembled spectrum alone (issues
-                    // #192/#318).
-                    PenaltyPseudologdet::from_assembled(s_lambda, None)
-                        .map_err(CustomFamilyError::trial_point)
-                })
-                .collect();
-            let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-            Some(blocks?)
+            Some(penalty_pseudologdets(specs, &per_block)?)
         } else {
             None
         };
 
         let robust_jeffreys_hphi =
             custom_family_outer_jeffreys_hphi(family, &inner.block_states, specs, &ranges)?;
-        // gam#2930: a ψ coordinate moves the Jeffreys completion exactly when the
-        // Jeffreys information depends on ψ. An active completion already implies the
-        // active reduced information the ψ completion action is built from, so nothing
-        // else is needed. Decided once, before the requested derivative order is looked
-        // at, so value screening and derivative assembly price one criterion.
-        let completion_moves_with_psi = family.joint_jeffreys_information_depends_on_psi();
         let has_configured_rho_prior = !matches!(rho_prior, gam_problem::RhoPrior::Flat);
         let batched_gradient_contract_allows_override =
             batched_outer_gradient_contract_allows_override(
@@ -3306,7 +3240,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     // same scalar value convention; the projected-subspace
                     // value belongs only to the generic projected-gradient path.
                     false,
-                    completion_moves_with_psi,
+                    true,
                     EvalMode::ValueOnly,
                     options,
                     gam_problem::RhoPrior::Flat,
@@ -3314,7 +3248,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     &value_dh,
                     None,
                     &value_d2h,
-                    None,
                     None,
                     None,
                     None,
@@ -3392,34 +3325,13 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
 
             let (ext_ext_fn, rho_ext_fn, drift_fn, contracted_psi_fn, explicit_completion) =
                 if eval_mode == EvalMode::ValueGradientHessian {
-                    // EXPLICIT Firth/Jeffreys ψψ VALUE second-derivative context
-                    // (gam#1607). Built ONCE and shared by BOTH the per-pair
-                    // `ext_ext_fn` and the contracted hook so whichever ψψ Hessian
-                    // path the outer solver uses carries the `−∂²_ψΦ` term matching
-                    // the gradient term `−∂_ψΦ` from `build_psi_hyper_coords`.
-                    // gam#1607 / #901: the explicit-ψ Firth ψψ VALUE second
-                    // derivative `−∂²_ψΦ` is the second-order analogue of the
-                    // gradient term `−∂_ψΦ`. It is only well-defined when the
-                    // Jeffreys information actually carries explicit ψ-dependence
-                    // (`H_info ≡ H_joint`, length-scale ψ reshaping the design).
-                    // For families whose Jeffreys info is the data Fisher
-                    // information `XᵀWX` and whose ψ are penalty hyperparameters
-                    // (design `X` fixed → `∂_ψ H_info ≡ 0`), the engine would form
-                    // the second derivative from the WRONG perturbation
-                    // `∂²_ψ(penalty)`; suppress the context so both the per-pair
-                    // and contracted ψψ Hessian paths drop `−∂²_ψΦ` (true value 0),
-                    // mirroring the gradient-side gating in `build_psi_hyper_coords`.
-                    let jeffreys_ctx = if family.joint_jeffreys_information_depends_on_psi() {
-                        build_jeffreys_hphi_ctx(
-                            family,
-                            synced_joint_states.as_ref(),
-                            specs,
-                            hyper_layout.as_ref(),
-                            beta_flat.len(),
-                        )?
-                    } else {
-                        None
-                    };
+                    let jeffreys_ctx = build_jeffreys_hphi_ctx(
+                        family,
+                        synced_joint_states.as_ref(),
+                        specs,
+                        hyper_layout.as_ref(),
+                        beta_flat.len(),
+                    )?;
                     let explicit_curvature = prepare_explicit_jeffreys_curvature_drifts(
                         family,
                         synced_joint_states.as_ref(),
@@ -3485,10 +3397,9 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         contracted_psi_fn,
                         explicit_completion,
                     )
-                } else if completion_moves_with_psi
-                    && robust_jeffreys_hphi
-                        .as_ref()
-                        .is_some_and(|(_phi, _hphi, completion)| completion.is_some())
+                } else if robust_jeffreys_hphi
+                    .as_ref()
+                    .is_some_and(|(_phi, _hphi, completion)| completion.is_some())
                 {
                     // gam#2930: a gradient of a criterion that prices a ψ-moving completion
                     // reads the completion's explicit ψ derivative, from the same explicit
@@ -3635,12 +3546,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             // this call owns all derivatives. If a batched first-order override
             // is pending, pair its smooth spectral gradient with the same smooth
             // pseudo-logdet scalar/Hessian convention.
-            if batched_gradient_override.is_some() {
-                false
-            } else {
-                family.use_projected_penalty_logdet()
-            },
-            completion_moves_with_psi,
+            batched_gradient_override.is_none(),
+            true,
             eval_mode,
             options,
             rho_prior.clone(),
@@ -3656,15 +3563,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_second_correction_traces,
             ext_bundle,
             None,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                hessian_workspace.clone(),
-                eval_mode,
-            )?,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -3827,7 +3725,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         None,
                         None,
                         None,
-                        None,
                         robust_jeffreys_hphi.clone(),
                         // ValueOnly: the gradient is supplied separately below, so
                         // the H_Φ mode-response drift (a gradient-only term) is not
@@ -3906,11 +3803,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             // projected determinant is used only when no batched override is
             // active (the ψ-bearing matern marginal-slope route, gam#808/#787),
             // where this call produces a matched projected value+gradient+Hessian.
-            if batched_gradient_override.is_some() {
-                false
-            } else {
-                family.use_projected_penalty_logdet()
-            },
+            batched_gradient_override.is_none(),
             false,
             eval_mode,
             options,
@@ -3927,15 +3820,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_second_correction_traces,
             None, // no ext_coords when psi_dim == 0
             None,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                &inner.block_states,
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                inner.joint_workspace.clone(),
-                eval_mode,
-            )?,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -4219,7 +4103,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         0.0,
         include_logdet_h,
         include_logdet_s,
-        family.use_projected_penalty_logdet(),
+        true,
         false,
         eval_mode,
         options,
@@ -4236,15 +4120,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         None,
         None, // no ext_coords for generic single-block fallback
         None,
-        custom_family_batched_outer_hessian_operator(
-            family,
-            &inner.block_states,
-            specs,
-            hyper_layout.as_ref(),
-            rho_current,
-            inner.joint_workspace.clone(),
-            eval_mode,
-        )?,
         robust_jeffreys_hphi,
         custom_family_outer_jeffreys_hphi_drift_batched(
             family,
@@ -4765,7 +4640,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         return Err(CustomFamilyError::InvalidInput {
             context: "upgrade_custom_family_joint_hyper_mode_shared",
             reason: format!(
-                "owned coefficient mode belongs to a different hyperpoint:                  rho_match={same_rho}, family_hyper_match={same_hyper_values}"
+                "owned coefficient mode belongs to a different hyperpoint: rho_match={same_rho}, family_hyper_match={same_hyper_values}"
             ),
         });
     }
@@ -5133,469 +5008,6 @@ pub fn joint_hyper_options_for_outer_tolerance(
     let mut eval_options = options.clone();
     eval_options.outer_tol = eval_options.outer_tol.max(outer_tol);
     eval_options
-}
-
-pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    warm_start: Option<&ConstrainedWarmStart>,
-) -> Result<
-    (
-        gam_problem::EfsEval,
-        ConstrainedWarmStart,
-        bool,
-        BlockwiseInnerResult,
-        Option<Array2<f64>>,
-    ),
-    CustomFamilyError,
-> {
-    if hyper_layout.block_count() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper layout block count mismatch: got {}, expected {}",
-            hyper_layout.block_count(),
-            specs.len()
-        );
-    }
-    if penalty_counts.len() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper penalty-count block mismatch: got {}, expected {}",
-            penalty_counts.len(),
-            specs.len()
-        );
-    }
-
-    let rho_dim = penalty_counts.iter().sum::<usize>();
-    let psi_dim = hyper_layout.len();
-    if psi_dim == 0 {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "evaluate_custom_family_joint_hyper_efs",
-            reason: "joint hyper EFS requires at least one ψ coordinate".to_string(),
-        });
-    }
-    if rho_current.len() != rho_dim {
-        crate::bail_dim_custom!(
-            "joint hyper rho dimension mismatch: got {}, expected {} (psi={})",
-            rho_current.len(),
-            rho_dim,
-            psi_dim
-        );
-    }
-
-    let include_logdet_h = include_exact_newton_logdet_h(family, options);
-    let include_logdet_s = include_exact_newton_logdet_s(family, options);
-    let per_block = split_log_lambdas(rho_current, penalty_counts)?;
-    let psi_safe_warm_start = warm_start_without_cached_inner_for_psi_derivatives(warm_start, true);
-    let mut inner = inner_blockwise_fit(
-        family,
-        specs,
-        &per_block,
-        options,
-        psi_safe_warm_start.as_ref().or(warm_start),
-    )?;
-    if !inner.converged {
-        let theta_dim = rho_dim + psi_dim;
-        log::debug!(
-            "[OUTER] custom-family joint-hyper EFS inner solve did not converge after {} cycle(s); \
-             skipping joint-hyper EFS derivative assembly for theta_dim={} (rho_dim={}, psi_dim={})",
-            inner.cycles,
-            theta_dim,
-            rho_dim,
-            psi_dim,
-        );
-        let (eval, warm, converged) = nonconverged_outer_efs_result(
-            &inner,
-            rho_current,
-            theta_dim,
-            "custom-family joint-hyper EFS non-converged inner solve",
-        )
-        .map_err(CustomFamilyError::from)?;
-        return Ok((eval, warm, converged, inner, None));
-    }
-
-    refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
-    let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-
-    let beta_flat = flatten_state_betas(&inner.block_states, specs);
-    let synced_joint_states = Arc::new(synchronized_states_from_flat_beta(
-        family,
-        specs,
-        &inner.block_states,
-        &beta_flat,
-    )?);
-    let hessian_workspace = family.exact_newton_joint_hessian_workspace_with_options(
-        synced_joint_states.as_ref(),
-        specs,
-        options,
-    )?;
-    // Outer-eval entry: prime per-row jet caches before the ext-coord
-    // par_iter — see `warm_up_outer_caches_for_mode` doc. The EFS evaluator
-    // always assembles the first-order fixed-point gradient terms, so it
-    // consumes the third-derivative directional cache (gam#979).
-    if let Some(workspace) = hessian_workspace.as_ref() {
-        workspace.warm_up_outer_caches_for_mode(EvalMode::ValueAndGradient)?;
-    }
-    let (
-        h_joint_unpen,
-        rho_curvature_scale,
-        hessian_logdet_correction,
-        use_outer_curvature_derivatives,
-    ) = if let Some(curvature) = family.exact_newton_outer_curvature(&inner.block_states)? {
-        (
-            JointHessianSource::Dense(symmetrized_square_matrix(
-                curvature.hessian,
-                total,
-                "joint exact-newton Hessian shape mismatch in joint hyper EFS evaluator (rescaled)",
-            )?),
-            curvature.rho_curvature_scale,
-            curvature.hessian_logdet_correction,
-            true,
-        )
-    } else {
-        let h_joint_unpen = if let Some(workspace) = hessian_workspace.as_ref() {
-            exact_newton_joint_hessian_source_from_workspace(
-                workspace,
-                total,
-                MaterializationIntent::OuterEvaluation,
-                "joint exact-newton operator mismatch in joint hyper EFS evaluator",
-            )?
-        } else {
-            None
-        };
-        (
-            match h_joint_unpen {
-                Some(source) => Some(source),
-                None => exact_newton_joint_hessian_symmetrized(
-                    family,
-                    &inner.block_states,
-                    specs,
-                    total,
-                    "joint exact-newton Hessian shape mismatch in joint hyper EFS evaluator",
-                )
-                .map(|source| source.map(JointHessianSource::Dense))?,
-            }
-            .ok_or_else(|| -> CustomFamilyError {
-                "joint exact-newton Hessian unavailable for full [rho, psi] fixed-point outer calculus"
-                    .to_string()
-                    .into()
-            })?,
-            1.0,
-            0.0,
-            false,
-        )
-    };
-
-    let s_logdet_blocks = if include_logdet_s {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs.len())
-            .into_par_iter()
-            .map(|b| {
-                let spec = &specs[b];
-                // The block curvature every other consumer reads, on the roots
-                // (#2954).
-                let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                // No metadata-based structural-nullity hint: the
-                // PenaltyPseudologdet classifier derives the positive
-                // eigenspace from the assembled spectrum alone (issues
-                // #192/#318).
-                PenaltyPseudologdet::from_assembled(s_lambda, None)
-                    .map_err(CustomFamilyError::trial_point)
-            })
-            .collect();
-        let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-        Some(blocks?)
-    } else {
-        None
-    };
-
-    let hessian_beta_independent = !family.exact_newton_joint_hessian_beta_dependent();
-    let psi_workspace = if family.exact_newton_joint_psi_workspace_for_first_order_terms() {
-        family.exact_newton_joint_psi_workspace_with_options(
-            synced_joint_states.as_ref(),
-            specs,
-            hyper_layout.as_ref(),
-            options,
-        )?
-    } else {
-        None
-    };
-    let jeffreys_psi_workspace = JeffreysPsiWorkspace::for_evaluation(
-        family,
-        synced_joint_states.as_ref(),
-        specs,
-        hyper_layout.as_ref(),
-        options,
-        psi_workspace.as_ref(),
-    )?;
-    let rho_slice = rho_current
-        .as_slice()
-        .ok_or_else(|| "outer rho vector must be contiguous".to_string())?;
-    let psi_coords = build_psi_hyper_coords(
-        family,
-        synced_joint_states.as_ref(),
-        specs,
-        hyper_layout.as_ref(),
-        &beta_flat,
-        rho_slice,
-        penalty_counts,
-        s_logdet_blocks.as_deref(),
-        hessian_beta_independent,
-        psi_workspace.clone(),
-        &jeffreys_psi_workspace,
-    )?;
-    if let Some(coord) = psi_coords.iter().find(|coord| coord.g.len() != total) {
-        crate::bail_dim_custom!(
-            "joint-hyper EFS psi score length {}, expected {total}",
-            coord.g.len()
-        );
-    }
-    // The natural-frame ψ scores `g_j = ∂_{ψ_j} ∇_β F` the owned mode carries
-    // to fit assembly (#2677); see `CustomFamilyOwnedMode::psi_scores`.
-    let mut psi_scores = Array2::<f64>::zeros((total, psi_coords.len()));
-    for (column, coord) in psi_coords.iter().enumerate() {
-        psi_scores.column_mut(column).assign(&coord.g);
-    }
-    let ext_bundle = ExtCoordBundle {
-        completion_psi: None,
-        completion_psi_partial: None,
-        completion_psi_pair: None,
-        completion_beta_psi: None,
-        coords: psi_coords,
-        ext_ext_fn: None,
-        rho_ext_fn: None,
-        drift_fn: None,
-        contracted_psi_fn: None,
-    };
-
-    let compute_dh = exact_newton_dh_closure(
-        family,
-        Arc::clone(&synced_joint_states),
-        specs,
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let compute_dh_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_dh_many_closure(rho_curvature_scale, hessian_workspace.clone())
-    };
-    let compute_d2h = exact_newton_d2h_closure(
-        family,
-        Arc::clone(&synced_joint_states),
-        specs,
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let owned_compute_dh = exact_newton_dh_closure_owned(
-        family.clone(),
-        Arc::clone(&synced_joint_states),
-        specs.to_vec(),
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let owned_compute_dh_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_dh_many_closure_owned(rho_curvature_scale, hessian_workspace.clone())
-    };
-    let owned_compute_d2h = exact_newton_d2h_closure_owned(
-        family.clone(),
-        Arc::clone(&synced_joint_states),
-        specs.to_vec(),
-        total,
-        use_outer_curvature_derivatives,
-        if use_outer_curvature_derivatives {
-            1.0
-        } else {
-            rho_curvature_scale
-        },
-        hessian_workspace.clone(),
-    );
-    let compute_d2h_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_d2h_many_closure(rho_curvature_scale, hessian_workspace.clone())
-    };
-    let owned_compute_d2h_many = if use_outer_curvature_derivatives {
-        None
-    } else {
-        exact_newton_d2h_many_closure_owned(rho_curvature_scale, hessian_workspace.clone())
-    };
-
-    let efs_eval = joint_outer_evaluate_efs(
-        &inner,
-        specs,
-        &per_block,
-        rho_current,
-        &beta_flat,
-        h_joint_unpen,
-        &ranges,
-        total,
-        rho_curvature_scale,
-        hessian_logdet_correction,
-        include_logdet_h,
-        include_logdet_s,
-        // ψ-bearing EFS path: projected #752 generalized determinant for value
-        // and gradient (matched in this single _efs call). Same root-cause fix as
-        // the VGH ψ path (gam#808/#787); no batched override here.
-        family.use_projected_penalty_logdet(),
-        options,
-        gam_problem::RhoPrior::Flat,
-        family.pseudo_logdet_mode(),
-        &compute_dh,
-        compute_dh_many.as_deref(),
-        &compute_d2h,
-        compute_d2h_many.as_deref(),
-        Some(owned_compute_dh),
-        owned_compute_dh_many,
-        Some(owned_compute_d2h),
-        owned_compute_d2h_many,
-        Some(ext_bundle),
-    )
-    .map_err(CustomFamilyError::from)?;
-
-    let warm = ConstrainedWarmStart {
-        rho: rho_current.clone(),
-        block_beta: inner
-            .block_states
-            .iter()
-            .map(|state| state.beta.clone())
-            .collect(),
-        active_sets: inner.active_sets.clone(),
-        cached_inner: Some(cached_inner_mode_from_result(&inner)),
-    };
-
-    Ok((efs_eval, warm, inner.converged, inner, Some(psi_scores)))
-}
-
-/// Evaluate the joint custom-family hyper-surface in fixed-point form for the
-/// outer EFS / hybrid-EFS planners.
-pub fn evaluate_custom_family_joint_hyper_efs<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: &CustomFamilyHyperLayout,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<CustomFamilyJointHyperEfsResult, CustomFamilyError> {
-    Ok(evaluate_custom_family_joint_hyper_efs_owned(
-        family,
-        specs,
-        options,
-        rho_current,
-        hyper_layout,
-        warm_start,
-    )?
-    .result)
-}
-
-/// Evaluate the EFS joint hyperparameter map and retain the exact coefficient
-/// mode that produced it.
-pub fn evaluate_custom_family_joint_hyper_efs_owned<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: &CustomFamilyHyperLayout,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<CustomFamilyJointHyperEfsOwnedResult, CustomFamilyError> {
-    evaluate_custom_family_joint_hyper_efs_owned_shared(
-        family,
-        specs,
-        options,
-        rho_current,
-        Arc::new(hyper_layout.clone()),
-        warm_start,
-    )
-}
-
-/// Shared-layout variant of
-/// [`evaluate_custom_family_joint_hyper_efs_owned`].
-pub(crate) fn evaluate_custom_family_joint_hyper_efs_owned_shared<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<CustomFamilyJointHyperEfsOwnedResult, CustomFamilyError> {
-    let penalty_counts = validate_blockspecs(specs)?;
-    if hyper_layout.block_count() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper layout block count mismatch: got {}, expected {}",
-            hyper_layout.block_count(),
-            specs.len()
-        );
-    }
-    let hyper_values = hyper_layout.values().clone();
-    let (efs_eval, warm_start, inner_converged, inner, psi_scores) = if hyper_layout.is_empty() {
-        let (efs_eval, warm_start, inner_converged, inner) = outerobjectiveefs(
-            family,
-            specs,
-            options,
-            &penalty_counts,
-            rho_current,
-            warm_start.map(|w| &w.inner),
-            gam_problem::RhoPrior::Flat,
-        )
-        .map_err(CustomFamilyError::from)?;
-        (efs_eval, warm_start, inner_converged, inner, None)
-    } else {
-        evaluate_custom_family_joint_hyper_efs_internal_shared(
-            family,
-            specs,
-            options,
-            &penalty_counts,
-            rho_current,
-            Arc::clone(&hyper_layout),
-            warm_start.map(|w| &w.inner),
-        )?
-    };
-    let mode = CustomFamilyOwnedMode {
-        objective: efs_eval.cost,
-        rho: warm_start.rho.clone(),
-        hyper_values: hyper_values.clone(),
-        inner,
-        psi_scores,
-    };
-    Ok(CustomFamilyJointHyperEfsOwnedResult {
-        result: outer_efs_result_to_joint_hyper_efs_result(
-            efs_eval,
-            warm_start,
-            inner_converged,
-            hyper_values,
-        ),
-        mode,
-    })
 }
 
 #[cfg(test)]

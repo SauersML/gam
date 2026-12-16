@@ -196,3 +196,26 @@ fn shape_constrained_smooths_fit_without_alo_seed_validation_abort() {
         range_of(&p_ccv)
     );
 }
+
+/// `sin(3πx)` has convex stretches, so `shape=concave` binds hard. A cold fit
+/// used to abort in startup validation: every seed was primal feasible but its
+/// stationarity residual stalled near 1e-4.
+#[test]
+fn a_hard_binding_concave_fit_completes_and_is_concave() {
+    init_parallelism();
+    let n = 800usize;
+    let x: Vec<f64> = (0..n).map(|i| i as f64 / (n as f64 - 1.0)).collect();
+    let y: Vec<f64> = x
+        .iter()
+        .map(|xi| (3.0 * std::f64::consts::PI * xi).sin())
+        .collect();
+    let prediction = fit_and_predict_on_grid("y ~ s(x, k=12, shape=concave)", &x, &y);
+    assert!(prediction.iter().all(|value| value.is_finite()));
+    for w in prediction.windows(3) {
+        let second_diff = w[2] - 2.0 * w[1] + w[0];
+        assert!(
+            second_diff <= 1e-5 * range_of(&y),
+            "concave fit must have non-positive curvature: got {second_diff:.3e}"
+        );
+    }
+}

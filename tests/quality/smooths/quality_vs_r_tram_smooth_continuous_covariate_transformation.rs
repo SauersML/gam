@@ -38,17 +38,13 @@
 //! a quality claim. We never weaken a bound and never edit gam.
 
 use gam::smooth::TermCollectionDesign;
-use gam::terms::basis::{
-    BasisOptions, Dense, KnotSource, create_basis, create_ispline_derivative_dense,
-};
 use gam::test_support::reference::{Column, QualityPair, pearson, relative_l2, rmse, run_r};
-use gam::transformation_normal::{TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult};
+use gam::transformation_normal::{TransformationNormalFitResult, ctn_row_geometry};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
     load_csvwith_inferred_schema,
 };
-use gam_math::probability::normal_cdf;
-use ndarray::{Array1, Array2};
+use ndarray::{Array2, ArrayView1};
 use std::path::Path;
 
 const HF_CSV: &str = concat!(
@@ -83,102 +79,30 @@ impl SplitMix64 {
     }
 }
 
-/// gam's fitted transform `(h, h', lower, upper)` at the given covariate rows /
-/// response values, rebuilt from the frozen I-spline / M-spline response basis and
-/// the fitted SCOP coefficients via exactly the identity the predict path applies:
-///   h      = α₀(x) + Σ_{r≥1} I_r(y) · α_r(x) + ε·(y − median)
-///   h'     = ε     + Σ_{r≥1} M_r(y) · α_r(x)
-///   lower  = α₀(x) + ε·(knot₀  − median)
-///   upper  = α₀(x) + Σ_{r≥1} (Σ_c T_{·c}) · α_r(x) + ε·(knot_last − median)
-/// (the direct-α chart of gam#2306; gam#2680 restored it on every replay path)
-/// The finite-support conditional CDF is F(y|x) = (Φ(h)−Φ(lower))/(Φ(upper)−Φ(lower)).
-struct ReconstructedTransform {
-    h: Vec<f64>,
-    h_prime: Vec<f64>,
-    lower: Vec<f64>,
-    upper: Vec<f64>,
-}
-
-fn reconstruct_transform(
+/// gam's fitted transform `(h, h')` at paired covariate rows (`n × p_cov`) and
+/// responses, evaluated on the fit's own response chart.
+fn fitted_transform(
     tn: &TransformationNormalFitResult,
     cov_rows: &Array2<f64>,
     y: &[f64],
-) -> ReconstructedTransform {
-    let family = &tn.family;
-    let resp_knots = family.response_knots().clone();
-    let resp_transform = family.response_transform();
-    let degree = family.response_degree();
-    let median = family.response_median();
-    let eps = TRANSFORMATION_MONOTONICITY_EPS;
-
-    let n = y.len();
-    let p_cov = cov_rows.ncols();
-    assert_eq!(cov_rows.nrows(), n, "cov_rows / y length mismatch");
-
-    let beta = &tn.fit.beta;
-    let p_shape = resp_transform.ncols();
-    let p_resp = 1 + p_shape;
-    assert_eq!(
-        beta.len(),
-        p_resp * p_cov,
-        "beta length {} != p_resp({p_resp}) * p_cov({p_cov})",
-        beta.len()
-    );
-    let gamma = beta
+) -> (Vec<f64>, Vec<f64>) {
+    let chart = tn.family.response_chart();
+    let (value, slope) = chart
+        .bases_at(ArrayView1::from(y))
+        .expect("response bases at the requested responses");
+    let coefficients = tn.fit.blocks[0]
+        .beta
         .view()
-        .into_shape_with_order((p_resp, p_cov))
-        .expect("reshape beta into (p_resp, p_cov)");
-
-    let y_arr = Array1::from_vec(y.to_vec());
-    let (raw_val_arc, _) = create_basis::<Dense>(
-        y_arr.view(),
-        KnotSource::Provided(resp_knots.view()),
-        degree,
-        BasisOptions::i_spline(),
-    )
-    .expect("I-spline value basis at response points");
-    let shape_val = raw_val_arc.as_ref().dot(resp_transform);
-
-    let raw_deriv = create_ispline_derivative_dense(y_arr.view(), &resp_knots, degree, 1)
-        .expect("M-spline basis");
-    let shape_deriv = raw_deriv.dot(resp_transform);
-
-    let mut upper_shape = vec![0.0; p_shape];
-    for c in 0..p_shape {
-        upper_shape[c] = resp_transform.column(c).sum();
-    }
-    let lower_floor = eps * (resp_knots[0] - median);
-    let upper_floor = eps * (resp_knots[resp_knots.len() - 1] - median);
-
-    let mut h = vec![0.0; n];
-    let mut h_prime = vec![0.0; n];
-    let mut lower = vec![0.0; n];
-    let mut upper = vec![0.0; n];
-    for i in 0..n {
-        let cov_row = cov_rows.row(i);
-        let alpha0 = gamma.row(0).dot(&cov_row);
-        let mut val = alpha0;
-        let mut up = alpha0;
-        let mut hp = 0.0;
-        for r in 1..p_resp {
-            // Direct-α chart (gam#2306): affine in the coefficient matrix, with
-            // `α_r ≥ 0` supplied by the Khatri-Rao monotonicity cone.
-            let alpha = gamma.row(r).dot(&cov_row);
-            val += shape_val[[i, r - 1]] * alpha;
-            up += upper_shape[r - 1] * alpha;
-            hp += shape_deriv[[i, r - 1]] * alpha;
-        }
-        h[i] = val + eps * (y[i] - median);
-        h_prime[i] = hp + eps;
-        lower[i] = alpha0 + lower_floor;
-        upper[i] = up + upper_floor;
-    }
-    ReconstructedTransform {
-        h,
-        h_prime,
-        lower,
-        upper,
-    }
+        .into_shape_with_order((chart.p_resp(), cov_rows.ncols()))
+        .expect("coefficients are p_resp × p_cov");
+    let alpha = cov_rows.dot(&coefficients.t());
+    y.iter()
+        .enumerate()
+        .map(|(i, &y)| {
+            let row = ctn_row_geometry(alpha.row(i), value.row(i), slope.row(i), 0.0, chart.floor(y));
+            (row.h, row.h_prime)
+        })
+        .unzip()
 }
 
 #[test]
@@ -282,11 +206,9 @@ fn gam_smooth_transformation_matches_r_tram_on_heart_failure() {
     assert_eq!(cov_rows.nrows(), grid_n);
 
     // ---- gam conditional mean E[Y | age] via quadrature of the fitted law ----
-    // F(y|x)=Φ(h)/(...) ; density f(y|x)=φ(h)·h'/(Φ(upper)−Φ(lower)). Integrate
-    // y·f over a fine y-grid spanning the I-spline support (trapezoid). The
-    // finite-support normalization makes f a proper density on [knot0, knotN].
-    let resp_lo = tn.family.response_knots()[0];
-    let resp_hi = tn.family.response_knots()[tn.family.response_knots().len() - 1];
+    // The density is f(y|x) = φ(h)·h'. Integrate y·f and f over a fine y-grid
+    // spanning the response support (trapezoid); their ratio is the mean there.
+    let (resp_lo, resp_hi) = tn.family.response_chart().support().expect("response support");
     let n_y = 200usize;
     let y_quad: Vec<f64> = (0..n_y)
         .map(|k| resp_lo + (resp_hi - resp_lo) * (k as f64) / ((n_y - 1) as f64))
@@ -301,20 +223,15 @@ fn gam_smooth_transformation_matches_r_tram_on_heart_failure() {
         for k in 0..n_y {
             rep_rows.row_mut(k).assign(&cov_rows.row(gi));
         }
-        let rec = reconstruct_transform(&tn, &rep_rows, &y_quad);
-        let denom = normal_cdf(rec.upper[0]) - normal_cdf(rec.lower[0]);
-        // density f(y) = φ(h)·h' / denom; trapezoidal ∫ y f dy and ∫ f dy.
+        let (h, h_prime) = fitted_transform(&tn, &rep_rows, &y_quad);
         let mut num = 0.0;
         let mut mass = 0.0;
         for k in 0..n_y {
-            let phi = inv_sqrt_2pi * (-(rec.h[k] * rec.h[k]) / 2.0).exp();
-            let f = phi * rec.h_prime[k] / denom;
+            let f = inv_sqrt_2pi * (-(h[k] * h[k]) / 2.0).exp() * h_prime[k];
             let w = if k == 0 || k == n_y - 1 { 0.5 } else { 1.0 } * dy;
             num += y_quad[k] * f * w;
             mass += f * w;
         }
-        // Renormalize by the (numerically ~1) integrated mass to remove quadrature
-        // truncation bias; this is exact normalization, not a tolerance fudge.
         gam_mean.push(num / mass.max(1e-300));
     }
 

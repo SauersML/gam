@@ -273,31 +273,13 @@ pub(crate) struct OuterConfig {
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
     pub(crate) operator_initial_trust_radius: Option<f64>,
     pub(crate) arc_initial_regularization: Option<f64>,
-    /// Optional persistent-cache session. When `Some`, every finite objective
-    /// evaluation is written through to disk (rate-limited, atomic-rename)
-    /// and the best on-disk rho is prepended as a seed at the start of each
-    /// plan attempt. Defaulted off so test-only paths skip filesystem I/O.
-    pub(crate) cache_session: Option<Arc<CacheSession>>,
-    /// Optional mirror cache sessions. Checkpoints and successful finalize
-    /// writes are also written to each of these sessions (different keys,
-    /// shared store). Used for hierarchical broadcast: the current best ρ is
-    /// written to the exact-key (primary) AND the data-independent
-    /// seed-prefix key so the next fit with related structure can warm-start
-    /// from this one, even after an interrupted run.
-    pub(crate) cache_mirror_sessions: Vec<Arc<CacheSession>>,
     pub(crate) problem_size: OuterProblemSize,
-    /// Converged exact outer Hessian `H(θ̂)` transferred from a prior
-    /// structurally-matching fit via the persistent cache (a warm-start *hit*),
-    /// in the full θ layout. When present and SPD, the BFGS host path seeds its
-    /// iter-0 metric with `InitialMetric::DenseInverseHessian(H⁻¹)` so the first
-    /// outer step is quasi-Newton instead of unscaled steepest descent — the
-    /// dominant LOSO line-search-bracketing cost (each bracketing probe is a
-    /// full inner joint-Newton re-solve). Strictly stronger than the scalar
-    /// `1/‖g₀‖` metric: it carries the full anisotropic curvature, which across
-    /// folds (one held-out point) is nearly identical to this fold's. Never
-    /// changes the converged optimum — BFGS reaches `∇V=0` under any SPD initial
-    /// metric. `None` on every cold-start / no-cache / pre-Hessian-schema path,
-    /// which falls back to the scalar warm metric byte-for-byte.
+    /// Exact outer Hessian at `initial_rho` from the sampled pilot this search
+    /// polishes, in the full θ layout. When SPD, the BFGS host path seeds its
+    /// iter-0 metric with `InitialMetric::DenseInverseHessian(H⁻¹)`, so the first
+    /// outer step is quasi-Newton instead of unscaled steepest descent. It never
+    /// changes the converged optimum: BFGS reaches `∇V=0` under any SPD initial
+    /// metric. `None` falls back to the scalar warm metric.
     pub(crate) warm_start_outer_hessian: Option<Array2<f64>>,
     /// Per-ρ-coordinate structural keys, in the objective's NATIVE (formula)
     /// coordinate order, used to make the outer smoothing-parameter search
@@ -433,8 +415,6 @@ impl Default for OuterConfig {
             inner_progress: None,
             operator_initial_trust_radius: None,
             arc_initial_regularization: None,
-            cache_session: None,
-            cache_mirror_sessions: Vec::new(),
             problem_size: OuterProblemSize::default(),
             warm_start_outer_hessian: None,
             initial_curvature: None,
@@ -479,8 +459,6 @@ pub struct OuterProblem {
     inner_progress: Option<InnerProgressFeedback>,
     operator_initial_trust_radius: Option<f64>,
     arc_initial_regularization: Option<f64>,
-    cache_session: Option<Arc<CacheSession>>,
-    cache_mirror_sessions: Vec<Arc<CacheSession>>,
     problem_size: OuterProblemSize,
     rho_canonical_keys: Option<Vec<u64>>,
     /// The inner mode at one joined multistart seed: installed only at that
@@ -525,8 +503,6 @@ impl OuterProblem {
             inner_progress: None,
             operator_initial_trust_radius: None,
             arc_initial_regularization: None,
-            cache_session: None,
-            cache_mirror_sessions: Vec::new(),
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
             warm_start: None,
@@ -765,19 +741,6 @@ impl OuterProblem {
         self
     }
 
-    pub fn with_cache_session(mut self, session: Arc<CacheSession>) -> Self {
-        self.cache_session = Some(session);
-        self
-    }
-
-    /// Attach mirror cache sessions that receive a broadcast copy of
-    /// the final-result finalize write. See
-    /// `OuterConfig::cache_mirror_sessions`.
-    pub fn with_cache_mirror_sessions(mut self, sessions: Vec<Arc<CacheSession>>) -> Self {
-        self.cache_mirror_sessions = sessions;
-        self
-    }
-
     pub fn with_problem_size(mut self, n_obs: usize, p_coefficients: usize) -> Self {
         self.problem_size.n_obs = Some(n_obs);
         self.problem_size.p_coefficients = Some(p_coefficients);
@@ -855,11 +818,7 @@ impl OuterProblem {
             inner_progress: self.inner_progress.clone(),
             operator_initial_trust_radius: self.operator_initial_trust_radius,
             arc_initial_regularization: self.arc_initial_regularization,
-            cache_session: self.cache_session.clone(),
-            cache_mirror_sessions: self.cache_mirror_sessions.clone(),
             problem_size: self.problem_size,
-            // Populated only by the persistent-cache resume path in `run` after
-            // a warm-start hit decodes a converged outer Hessian.
             warm_start_outer_hessian: None,
             initial_curvature: self.initial_curvature.clone(),
             rho_canonical_keys: self.rho_canonical_keys.clone(),
@@ -987,241 +946,40 @@ impl OuterProblem {
     fn run_configured(
         &self,
         obj: &mut dyn OuterObjective,
-        mut config: OuterConfig,
+        config: OuterConfig,
         context: &str,
     ) -> Result<OuterResult, EstimationError> {
         // A warm start (`with_warm_start`): on the parent's inputs the point is
         // offered as a prior certificate, and a decline leaves this search to run
         // exactly as it runs cold; on other inputs this search, which certifies
-        // from its one derived start, runs cold. One warm-start source per
-        // search, so the cold run takes no cache session either.
-        if self.warm_start_source.is_some() {
-            if let Some(warm_start) = self.warm_start_for_this_search() {
-                if warm_start.same_inputs {
-                    match run_outer(obj, &resume_config(&config, warm_start), context) {
-                        Ok(result) => {
-                            warm_start.record(gam_problem::custom_family::WarmStartOutcome::Resumed);
-                            return Ok(result);
-                        }
-                        Err(decline) if self.resume_only => return Err(decline),
-                        Err(decline) => {
-                            log::debug!(
-                                "[OUTER] {context}: the parent's certified point is not certified \
-                                 for this search's criterion ({decline}); running the cold search"
-                            );
-                            warm_start
-                                .record(gam_problem::custom_family::WarmStartOutcome::NotUsed(RESUME_DECLINED));
-                            obj.reset();
-                        }
+        // from its one derived start, runs cold.
+        if let Some(warm_start) = self.warm_start_for_this_search() {
+            if warm_start.same_inputs {
+                match run_outer(obj, &resume_config(&config, warm_start), context) {
+                    Ok(result) => {
+                        warm_start.record(gam_problem::custom_family::WarmStartOutcome::Resumed);
+                        return Ok(result);
                     }
-                } else {
-                    warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
-                        "the fit's inputs differ from the parent's, and this search certifies from \
-                         its one derived start, so a new start would change the point it reports",
-                    ));
-                }
-            }
-            return run_outer(obj, &config, context);
-        }
-        let Some(session) = config.cache_session.clone() else {
-            return run_outer(obj, &config, context);
-        };
-        let key_hex = session.key().to_hex();
-        let short_key = &key_hex[..8.min(key_hex.len())];
-        let mut had_hit = false;
-        let mut cached_inner_seed: Option<BoundInnerSeed> = None;
-        if let Some(entry) = session.load() {
-            match classify_cache_entry_for_outer(&entry, self.n_params) {
-                CacheSeedDecision::ExactFinal {
-                    rho,
-                    beta,
-                    iterations,
-                    prior_obj_display,
-                } => {
-                    log::debug!(
-                        "[CACHE] final-hit key={}.. context={} rho_dim={} prior_obj={:.6e} iter={} action=resume-and-recertify",
-                        short_key,
-                        context,
-                        rho.len(),
-                        prior_obj_display,
-                        iterations,
-                    );
-                    config.initial_rho = Some(rho.clone());
-                    config.initial_rho_is_prior_terminal_certificate = true;
-                    if !beta.is_empty() {
-                        cached_inner_seed = Some(BoundInnerSeed {
-                            theta: rho,
-                            beta: Array1::from_vec(beta),
-                        });
-                    }
-                    had_hit = true;
-                }
-                CacheSeedDecision::Seed {
-                    rho,
-                    beta,
-                    hessian,
-                    prior_obj_display,
-                    iteration,
-                } => {
-                    let beta_len = beta.len();
-                    let beta_arr = if beta.is_empty() {
-                        None
-                    } else {
-                        Some(Array1::from_vec(beta))
-                    };
-                    // Adopt the transferred converged outer Hessian only when it
-                    // matches this fit's full-θ dimension; a dimension drift
-                    // (structural change the cache key did not capture) falls
-                    // back to the scalar warm metric in run_plan.
-                    config.warm_start_outer_hessian = if self.hessian.is_analytic() {
-                        hessian.and_then(|(dim, flat)| {
-                            if dim == self.n_params && flat.len() == dim * dim {
-                                Array2::from_shape_vec((dim, dim), flat).ok()
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    if config
-                        .initial_rho
-                        .as_ref()
-                        .is_none_or(|initial| initial != rho)
-                    {
+                    Err(decline) if self.resume_only => return Err(decline),
+                    Err(decline) => {
                         log::debug!(
-                            "[CACHE] hit  key={}.. context={} rho_dim={} beta_dim={} prior_obj={:.6e} iter={}",
-                            short_key,
-                            context,
-                            rho.len(),
-                            beta_len,
-                            prior_obj_display,
-                            iteration,
+                            "[OUTER] {context}: the parent's certified point is not certified \
+                             for this search's criterion ({decline}); running the cold search"
                         );
-                        config.initial_rho = Some(rho.clone());
-                        had_hit = true;
-                    } else {
-                        log::debug!(
-                            "[CACHE] hit  key={}.. context={} rho_dim={} beta_dim={} already-aligned prior_obj={:.6e}",
-                            short_key,
-                            context,
-                            rho.len(),
-                            beta_len,
-                            prior_obj_display,
+                        warm_start.record(
+                            gam_problem::custom_family::WarmStartOutcome::NotUsed(RESUME_DECLINED),
                         );
-                        had_hit = true;
-                    }
-                    if let Some(beta) = beta_arr {
-                        cached_inner_seed = Some(BoundInnerSeed { theta: rho, beta });
+                        obj.reset();
                     }
                 }
-                CacheSeedDecision::Discard {
-                    reason: "payload-shape-mismatch",
-                    ..
-                } => {
-                    log::debug!(
-                        "[CACHE] skip key={}.. context={} reason=payload-shape-mismatch n_params={}",
-                        short_key,
-                        context,
-                        self.n_params,
-                    );
-                }
-                CacheSeedDecision::Discard {
-                    reason,
-                    prior_obj_display,
-                    all_rho_finite,
-                } => {
-                    log::debug!(
-                        "[CACHE] skip key={}.. context={} reason={} prior_obj={:.6e} all_rho_finite={}",
-                        short_key,
-                        context,
-                        reason,
-                        prior_obj_display,
-                        all_rho_finite.unwrap_or(false),
-                    );
-                }
-            }
-        } else {
-            log::debug!(
-                "[CACHE] miss key={}.. context={} reason=fresh-fingerprint n_params={}",
-                short_key,
-                context,
-                self.n_params,
-            );
-        }
-        // Preserve the ownership relation between a cached coefficient vector
-        // and the exact outer coordinate that produced it. The runner installs
-        // this seed only after resetting for that bitwise-matching candidate;
-        // it is never replayed at another generated seed.
-        config.initial_inner_seed = cached_inner_seed;
-        let mut checkpointing = CheckpointingObjective::new(
-            obj,
-            Arc::clone(&session),
-            config.cache_mirror_sessions.clone(),
-        );
-        let result = run_outer(&mut checkpointing, &config, context);
-        // Attach β only when a beta-bearing evaluation surfaced it at this
-        // exact final ρ. Scalar terminal audits carry no β and may follow an
-        // evaluation elsewhere; a bare "last β" would manufacture a false
-        // (ρ, β) pair and let machine history select the next fit's basin
-        // (#2486). A rho-only payload is slower to resume but remains honest.
-        let final_beta = result
-            .as_ref()
-            .ok()
-            .and_then(|result| checkpointing.inner_beta_for(&result.rho));
-        if let Ok(result) = result.as_ref()
-            && result.final_value.is_finite()
-            && result.converged()
-            && result
-                .criterion_certificate
-                .as_ref()
-                .is_some_and(OuterCriterionCertificate::certifies)
-            && let Some(bytes) = encode_iterate(
-                &result.rho,
-                final_beta.as_ref(),
-                result.final_hessian.as_ref(),
-                result.final_value,
-                result.iterations as u64,
-            )
-        {
-            let saved = session.finalize(
-                &bytes,
-                Some(result.final_value),
-                Some(result.iterations as u64),
-            );
-            if saved {
-                log::debug!(
-                    "[CACHE] save key={}.. context={} final_obj={:.6e} iter={} resumed={}",
-                    short_key,
-                    context,
-                    result.final_value,
-                    result.iterations,
-                    had_hit,
-                );
-            }
-            // Broadcast finalize to mirror keys. The seed-prefix mirror
-            // exists so future fits with related-but-not-identical
-            // structure can warm-start from this run via the dispatcher's
-            // prefix lookup.
-            for mirror in &config.cache_mirror_sessions {
-                let mirror_saved = mirror.finalize(
-                    &bytes,
-                    Some(result.final_value),
-                    Some(result.iterations as u64),
-                );
-                if mirror_saved {
-                    let mirror_hex = mirror.key().to_hex();
-                    log::debug!(
-                        "[CACHE] save key={}.. context={} mirror final_obj={:.6e} iter={}",
-                        &mirror_hex[..8.min(mirror_hex.len())],
-                        context,
-                        result.final_value,
-                        result.iterations,
-                    );
-                }
+            } else {
+                warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
+                    "the fit's inputs differ from the parent's, and this search certifies from \
+                     its one derived start, so a new start would change the point it reports",
+                ));
             }
         }
-        result
+        run_outer(obj, &config, context)
     }
 
     /// Run the outer optimization and return an unforgeable certified-result
@@ -3650,7 +3408,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
         if active_or_projected > 0 {
             log::debug!(
-                "[CERTIFICATE-PROJECTION] {context}: fidelity={fidelity:?},                  active_or_projected={active_or_projected},                  records(index,rho,model_lo,model_hi,projection_lo,projection_hi,raw_g,projected_g,detector_railed)={projection_records:?}{}",
+                "[CERTIFICATE-PROJECTION] {context}: fidelity={fidelity:?}, active_or_projected={active_or_projected}, records(index,rho,model_lo,model_hi,projection_lo,projection_hi,raw_g,projected_g,detector_railed)={projection_records:?}{}",
                 if active_or_projected > projection_records.len() {
                     " (truncated)"
                 } else {
@@ -5063,7 +4821,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
             .map_err(|err| {
                 EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: failed to re-own the certified point after                      rail/tail probing: {err}"
+                    "{context}: failed to re-own the certified point after rail/tail probing: {err}"
                 ))
             })?;
         result.final_value = restored.cost;
@@ -6611,7 +6369,7 @@ pub(crate) fn run_outer_uncertified(
             || bound_hi.len() != cap.n_params
         {
             return Err(EstimationError::InvalidInput(format!(
-                "{context}: outer bound dimension mismatch: parameters={},                  model_lower={}, model_upper={}, search_lower={}, search_upper={}",
+                "{context}: outer bound dimension mismatch: parameters={}, model_lower={}, model_upper={}, search_lower={}, search_upper={}",
                 cap.n_params,
                 model_lo.len(),
                 model_hi.len(),
@@ -6625,13 +6383,13 @@ pub(crate) fn run_outer_uncertified(
                 || model_lo[i] > model_hi[i]
             {
                 return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer model-domain bounds are invalid at coordinate {native}:                      lower={}, upper={}",
+                    "{context}: outer model-domain bounds are invalid at coordinate {native}: lower={}, upper={}",
                     model_lo[i], model_hi[i]
                 )));
             }
             if bound_lo[i] < model_lo[i] || bound_hi[i] > model_hi[i] {
                 return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer search bounds escape the model domain at coordinate {native}:                      model=[{}, {}], search=[{}, {}]",
+                    "{context}: outer search bounds escape the model domain at coordinate {native}: model=[{}, {}], search=[{}, {}]",
                     model_lo[i], model_hi[i], bound_lo[i], bound_hi[i]
                 )));
             }
@@ -6795,8 +6553,8 @@ pub(crate) fn run_outer_uncertified(
             // this incumbent; the inner solve warm-starts from its own cache.
             attempt_config.initial_inner_seed = None;
             // A mid-run incumbent is not a terminal certificate imported from a
-            // prior fit, and a transferred Hessian is bound to that prior fit's
-            // rho, not to this state.
+            // prior fit, and a transferred Hessian is bound to the pilot's rho,
+            // not to this state.
             attempt_config.initial_rho_is_prior_terminal_certificate = false;
             attempt_config.warm_start_outer_hessian = None;
             log::debug!(

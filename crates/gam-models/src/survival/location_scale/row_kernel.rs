@@ -1587,16 +1587,17 @@ pub(crate) fn sls_row_nll_wiggle<'arena, S: RuntimeJetScalar<'arena>>(
     nll
 }
 
-/// Saved monotone time-wiggle inputs for one survival location-scale ALO row.
+/// One saved monotone warp of a survival location-scale ALO row: its
+/// coefficients, and its basis and derivatives at the unwarped entry and exit
+/// indices of that row.
 ///
-/// The affine time channels remain the first three ALO coordinates. `beta`
-/// owns the protected tail of the same raw time-coefficient block, and the row
-/// program composes
-/// `h = h_base + B(h_base) beta` and
-/// `h_dot = (1 + B'(h_base) beta) h_dot_base` inside its order-two jet. This is
-/// essential: a post-warp Jacobian alone omits score-times-map-Hessian
-/// curvature.
-pub struct SurvivalLocationScaleAloTimeWiggleInput<'a> {
+/// The time warp composes `h = h_base + B(h_base) beta` and
+/// `h_dot = (1 + B'(h_base) beta) h_dot_base`; the link warp does the same to the
+/// standardized residual. The row program composes them inside its order-two
+/// jet, because a post-warp Jacobian alone omits score-times-map-Hessian
+/// curvature. The exit third derivative is needed at order two because the
+/// event-rate multiplier contains `B'`.
+pub struct SurvivalLocationScaleAloWiggleInput<'a> {
     pub beta: &'a [f64],
     pub entry_basis: &'a [f64],
     pub entry_basis_d1: &'a [f64],
@@ -1608,21 +1609,34 @@ pub struct SurvivalLocationScaleAloTimeWiggleInput<'a> {
     pub exit_basis_d3: &'a [f64],
 }
 
-/// Saved link-wiggle inputs for one survival location-scale ALO row.
-///
-/// Every slice is evaluated at the unwarped standardized residual for the
-/// same row. The exit third derivative is required even for an order-two
-/// observed Hessian because the event-rate multiplier contains `B'(q_exit)`.
-pub struct SurvivalLocationScaleAloWiggleInput<'a> {
-    pub beta: &'a [f64],
-    pub entry_basis: &'a [f64],
-    pub entry_basis_d1: &'a [f64],
-    pub entry_basis_d2: &'a [f64],
-    pub entry_basis_d3: &'a [f64],
-    pub exit_basis: &'a [f64],
-    pub exit_basis_d1: &'a [f64],
-    pub exit_basis_d2: &'a [f64],
-    pub exit_basis_d3: &'a [f64],
+impl SurvivalLocationScaleAloWiggleInput<'_> {
+    /// The warp's coefficient count, once every basis row has that many entries.
+    fn dimension(&self, warp: &str) -> Result<usize, String> {
+        let dimension = self.beta.len();
+        if dimension == 0 {
+            return Err(format!(
+                "survival location-scale ALO {warp} metadata has zero coefficients"
+            ));
+        }
+        for (label, values) in [
+            ("entry basis", self.entry_basis),
+            ("entry basis d1", self.entry_basis_d1),
+            ("entry basis d2", self.entry_basis_d2),
+            ("entry basis d3", self.entry_basis_d3),
+            ("exit basis", self.exit_basis),
+            ("exit basis d1", self.exit_basis_d1),
+            ("exit basis d2", self.exit_basis_d2),
+            ("exit basis d3", self.exit_basis_d3),
+        ] {
+            if values.len() != dimension {
+                return Err(format!(
+                    "survival location-scale ALO {warp} {label} has {} entries; beta has {dimension}",
+                    values.len()
+                ));
+            }
+        }
+        Ok(dimension)
+    }
 }
 
 /// Exact affine local coordinates consumed by the fitted survival
@@ -1654,7 +1668,7 @@ pub struct SurvivalLocationScaleAloRowInput<'a> {
     /// Whether the row entered after the origin, so its likelihood conditions on
     /// surviving to its entry (`SurvivalLocationScaleFamily::entry_active`).
     pub entry_active: bool,
-    pub time_wiggle: Option<SurvivalLocationScaleAloTimeWiggleInput<'a>>,
+    pub time_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
     pub link_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
 }
 
@@ -1680,64 +1694,14 @@ pub fn survival_location_scale_alo_row_geometry(
             input.prior_weight
         ));
     }
-    let time_wiggle_dimension = input
-        .time_wiggle
-        .as_ref()
-        .map_or(0, |wiggle| wiggle.beta.len());
-    if let Some(wiggle) = input.time_wiggle.as_ref() {
-        for (label, values) in [
-            ("entry basis", wiggle.entry_basis),
-            ("entry basis d1", wiggle.entry_basis_d1),
-            ("entry basis d2", wiggle.entry_basis_d2),
-            ("entry basis d3", wiggle.entry_basis_d3),
-            ("exit basis", wiggle.exit_basis),
-            ("exit basis d1", wiggle.exit_basis_d1),
-            ("exit basis d2", wiggle.exit_basis_d2),
-            ("exit basis d3", wiggle.exit_basis_d3),
-        ] {
-            if values.len() != time_wiggle_dimension {
-                return Err(format!(
-                    "survival location-scale ALO time-wiggle {label} has {} entries; beta has {time_wiggle_dimension}",
-                    values.len()
-                ));
-            }
-        }
-        if time_wiggle_dimension == 0 {
-            return Err(
-                "survival location-scale ALO time-wiggle metadata has zero coefficients"
-                    .to_string(),
-            );
-        }
-    }
-    let link_wiggle_dimension = input
-        .link_wiggle
-        .as_ref()
-        .map_or(0, |wiggle| wiggle.beta.len());
-    if let Some(wiggle) = input.link_wiggle.as_ref() {
-        for (label, values) in [
-            ("entry basis", wiggle.entry_basis),
-            ("entry basis d1", wiggle.entry_basis_d1),
-            ("entry basis d2", wiggle.entry_basis_d2),
-            ("entry basis d3", wiggle.entry_basis_d3),
-            ("exit basis", wiggle.exit_basis),
-            ("exit basis d1", wiggle.exit_basis_d1),
-            ("exit basis d2", wiggle.exit_basis_d2),
-            ("exit basis d3", wiggle.exit_basis_d3),
-        ] {
-            if values.len() != link_wiggle_dimension {
-                return Err(format!(
-                    "survival location-scale ALO link-wiggle {label} has {} entries; beta has {link_wiggle_dimension}",
-                    values.len()
-                ));
-            }
-        }
-        if link_wiggle_dimension == 0 {
-            return Err(
-                "survival location-scale ALO link-wiggle metadata has zero coefficients"
-                    .to_string(),
-            );
-        }
-    }
+    let time_wiggle_dimension = match input.time_wiggle.as_ref() {
+        Some(wiggle) => wiggle.dimension("time-wiggle")?,
+        None => 0,
+    };
+    let link_wiggle_dimension = match input.link_wiggle.as_ref() {
+        Some(wiggle) => wiggle.dimension("link-wiggle")?,
+        None => 0,
+    };
     let dimension = SLS_ROW_K + time_wiggle_dimension + link_wiggle_dimension;
     let mut coordinate_values = vec![
         input.h_entry,
@@ -2025,47 +1989,22 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
         // shared by fit, prediction, and this derivative program.
         let q_exit = &dynamic.q_base_exit;
         let q_entry = &dynamic.q_base_entry;
-        let b_u0_0 = survival_wiggle_basis_with_options(
-            q_entry.view(),
-            knots,
-            degree,
-            BasisOptions::value(),
-        )?;
-        let b_u0_1 = survival_wiggle_basis_with_options(
-            q_entry.view(),
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
-        let b_u0_2 = survival_wiggle_basis_with_options(
-            q_entry.view(),
-            knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )?;
-        let b_u0_3 = survival_wiggle_third_basis(q_entry.view(), knots, degree)?;
-        let b_u0_4 = survival_wiggle_fourth_basis(q_entry.view(), knots, degree)?;
-        let b_u1_0 = survival_wiggle_basis_with_options(
-            q_exit.view(),
-            knots,
-            degree,
-            BasisOptions::value(),
-        )?;
-        let b_u1_1 = survival_wiggle_basis_with_options(
-            q_exit.view(),
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
-        let b_u1_2 = survival_wiggle_basis_with_options(
-            q_exit.view(),
-            knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )?;
-        let b_u1_3 = survival_wiggle_third_basis(q_exit.view(), knots, degree)?;
-        let b_u1_4 = survival_wiggle_fourth_basis(q_exit.view(), knots, degree)?;
-        let b_u1_5 = survival_wiggle_fifth_basis(q_exit.view(), knots, degree)?;
+        // The event Jacobian reads the exit basis one order up, so the order-4 lowering needs
+        // its fifth derivative, which is zero only up to degree 4 (gam#2695).
+        let basis = |q: &Array1<f64>, order: usize| {
+            monotone_wiggle_basis_with_derivative_order(q.view(), knots, degree, order)
+        };
+        let b_u0_0 = basis(q_entry, 0)?;
+        let b_u0_1 = basis(q_entry, 1)?;
+        let b_u0_2 = basis(q_entry, 2)?;
+        let b_u0_3 = basis(q_entry, 3)?;
+        let b_u0_4 = basis(q_entry, 4)?;
+        let b_u1_0 = basis(q_exit, 0)?;
+        let b_u1_1 = basis(q_exit, 1)?;
+        let b_u1_2 = basis(q_exit, 2)?;
+        let b_u1_3 = basis(q_exit, 3)?;
+        let b_u1_4 = basis(q_exit, 4)?;
+        let b_u1_5 = basis(q_exit, 5)?;
         let pw = b_u1_0.ncols();
         let design_pw = family
             .x_link_wiggle
@@ -2785,8 +2724,8 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
     /// direction read from the channel cache (`axis_direction_from_channel_cache`),
     /// the `sls_row_third_generated_with_plan` contraction the per-row hook
     /// reaches through `sls_row_third_generated`, the same Horvitz–Thompson row
-    /// weight and pullback order, and the chunk-ordered reduction of
-    /// `RowSet::par_try_reduce_fold` over the row set's walk positions. A row
+    /// weight and pullback order, and the reduction of
+    /// `RowSet::par_reduce_fold` over the row set's walk positions. A row
     /// without an exact kernel (non-positive weight) is the per-row hook's
     /// all-zero matrix, whose pullback adds nothing. Every `RowSet` is handled.
     fn directional_derivative_all_axes_dense_override(
@@ -2816,39 +2755,32 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
                 .into_par_iter()
                 .map(|position| self.cached_channel_rows(rows.row_at(position).0))
                 .collect();
-            let n_chunks = arrow_row_chunk_count(m);
-            (0..p)
+            // `RowSet::All` over the walk positions reduces in the tiles and order `rows` itself
+            // would, which the bit-for-bit contract needs.
+            Ok((0..p)
                 .into_par_iter()
                 .map(|a| {
-                    gam_problem::with_nested_parallel(|| -> Result<Array2<f64>, String> {
-                        let chunk_accs: Vec<Array2<f64>> = (0..n_chunks)
-                            .into_par_iter()
-                            .map(|chunk_idx| {
-                                let start = chunk_idx * ARROW_ROW_CHUNK;
-                                let end = (start + ARROW_ROW_CHUNK).min(m);
-                                let mut acc = Array2::<f64>::zeros((p, p));
-                                for position in start..end {
-                                    let Some((primary, plan)) = fixed[position].as_ref() else {
-                                        continue;
-                                    };
-                                    let weight = rows.row_at(position).1;
-                                    let direction =
-                                        axis_direction_from_channel_cache(&chans[position], a);
-                                    let third =
-                                        sls_row_third_generated_with_plan(primary, plan, &direction);
-                                    pullback_from_channel_cache(&chans[position], &third, weight, &mut acc);
-                                }
+                    gam_problem::with_nested_parallel(|| {
+                        crate::row_kernel::RowSet::All.par_reduce_fold(
+                            m,
+                            || Array2::<f64>::zeros((p, p)),
+                            |mut acc, position, _| {
+                                let Some((primary, plan)) = fixed[position].as_ref() else {
+                                    return acc;
+                                };
+                                let weight = rows.row_at(position).1;
+                                let direction =
+                                    axis_direction_from_channel_cache(&chans[position], a);
+                                let third =
+                                    sls_row_third_generated_with_plan(primary, plan, &direction);
+                                pullback_from_channel_cache(&chans[position], &third, weight, &mut acc);
                                 acc
-                            })
-                            .collect();
-                        let mut total = Array2::<f64>::zeros((p, p));
-                        for acc in chunk_accs {
-                            total = total + acc;
-                        }
-                        Ok(total)
+                            },
+                            |left, right| left + right,
+                        )
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect())
         })())
     }
 
@@ -2869,7 +2801,7 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
     /// (`axis_direction_from_channel_cache`, as the override above does), the
     /// `sls_row_fourth_generated_with_plan` contraction the per-row hook reaches through
     /// `sls_row_fourth_generated`, the same Horvitz–Thompson row weight and pullback order,
-    /// and the chunk-ordered reduction of `RowSet::par_try_reduce_fold` over the row set's
+    /// and the reduction of `RowSet::par_reduce_fold` over the row set's
     /// walk positions. A row without an exact kernel (non-positive weight) is the per-row
     /// hook's all-zero matrix, whose pullback adds nothing. Every `RowSet` is handled.
     fn second_directional_derivative_all_axes_dense_override(
@@ -2912,49 +2844,40 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
                 .into_par_iter()
                 .map(|position| self.cached_channel_rows(rows.row_at(position).0))
                 .collect();
-            let n_chunks = arrow_row_chunk_count(m);
-            (0..p)
+            Ok((0..p)
                 .into_par_iter()
                 .map(|a| {
-                    gam_problem::with_nested_parallel(|| -> Result<Array2<f64>, String> {
-                        let chunk_accs: Vec<Array2<f64>> = (0..n_chunks)
-                            .into_par_iter()
-                            .map(|chunk_idx| {
-                                let start = chunk_idx * ARROW_ROW_CHUNK;
-                                let end = (start + ARROW_ROW_CHUNK).min(m);
-                                let mut acc = Array2::<f64>::zeros((p, p));
-                                for position in start..end {
-                                    let Some((primary, plan, direction_u)) = fixed[position].as_ref()
-                                    else {
-                                        continue;
-                                    };
-                                    let weight = rows.row_at(position).1;
-                                    let direction_a =
-                                        axis_direction_from_channel_cache(&chans[position], a);
-                                    let fourth = sls_row_fourth_generated_with_plan(
-                                        primary,
-                                        plan,
-                                        direction_u,
-                                        &direction_a,
-                                    );
-                                    pullback_from_channel_cache(
-                                        &chans[position],
-                                        &fourth,
-                                        weight,
-                                        &mut acc,
-                                    );
-                                }
+                    gam_problem::with_nested_parallel(|| {
+                        crate::row_kernel::RowSet::All.par_reduce_fold(
+                            m,
+                            || Array2::<f64>::zeros((p, p)),
+                            |mut acc, position, _| {
+                                let Some((primary, plan, direction_u)) = fixed[position].as_ref()
+                                else {
+                                    return acc;
+                                };
+                                let weight = rows.row_at(position).1;
+                                let direction_a =
+                                    axis_direction_from_channel_cache(&chans[position], a);
+                                let fourth = sls_row_fourth_generated_with_plan(
+                                    primary,
+                                    plan,
+                                    direction_u,
+                                    &direction_a,
+                                );
+                                pullback_from_channel_cache(
+                                    &chans[position],
+                                    &fourth,
+                                    weight,
+                                    &mut acc,
+                                );
                                 acc
-                            })
-                            .collect();
-                        let mut total = Array2::<f64>::zeros((p, p));
-                        for acc in chunk_accs {
-                            total = total + acc;
-                        }
-                        Ok(total)
+                            },
+                            |left, right| left + right,
+                        )
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect())
         })())
     }
 }
@@ -4354,20 +4277,10 @@ impl SurvivalLocationScaleFamily {
         let (Some(knots), Some(degree)) = (self.wiggle_knots.as_ref(), self.wiggle_degree) else {
             return Ok(None);
         };
-        let basis = survival_wiggle_basis_with_options(q0, knots, degree, BasisOptions::value())?;
-        let basis_d1 = survival_wiggle_basis_with_options(
-            q0,
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
-        let basis_d2 = survival_wiggle_basis_with_options(
-            q0,
-            knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )?;
-        let basis_d3 = survival_wiggle_third_basis(q0, knots, degree)?;
+        let basis = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 0)?;
+        let basis_d1 = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 1)?;
+        let basis_d2 = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 2)?;
+        let basis_d3 = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 3)?;
         if basis.ncols() != beta_w.len()
             || basis_d1.ncols() != beta_w.len()
             || basis_d2.ncols() != beta_w.len()
@@ -6340,7 +6253,7 @@ mod index_derivative_lowering_tests {
 }
 
 #[cfg(test)]
-mod patterned_order2_perf_tests {
+mod row_order2_perf_tests {
     /// MOVED here from the crate body by the ban rule: `#[cfg(test)]` on a
     /// bare `fn` under `src/` is a dead_code-lint escape hatch and aborts the ROOT
     /// build.rs, which fails EVERY root-crate target. Its only caller is `hand_fused`
@@ -6692,53 +6605,6 @@ mod patterned_order2_perf_tests {
     use gam_math::jet_scalar::Order2;
     use gam_math::nested_dual::JetField;
 
-    /// The exact structural Hessian support of [`sls_row_nll`]. The likelihood is a
-    /// sum of three univariate outer functions of:
-    ///
-    /// - `u0`, depending on primaries `{0,4,7}`;
-    /// - `u1`, depending on `{1,3,6}`;
-    /// - `g`, depending on `{1,2,3,5,8}`, plus the linear `eta_ls_exit` term.
-    ///
-    /// Their symmetric pair union contains 24 channels. This pattern is an
-    /// execution schedule for the same generic row expression, not a derivative
-    /// formula.
-    #[derive(Clone, Copy, Debug)]
-    struct SlsHessianPattern;
-
-    const SLS_HESSIAN_PAIRS: [(usize, usize); 24] = [
-        (0, 0),
-        (0, 4),
-        (0, 7),
-        (1, 1),
-        (1, 2),
-        (1, 3),
-        (1, 5),
-        (1, 6),
-        (1, 8),
-        (2, 2),
-        (2, 3),
-        (2, 5),
-        (2, 8),
-        (3, 3),
-        (3, 5),
-        (3, 6),
-        (3, 8),
-        (4, 4),
-        (4, 7),
-        (5, 5),
-        (5, 8),
-        (6, 6),
-        (7, 7),
-        (8, 8),
-    ];
-
-    impl gam_math::jet_scalar::HessianPattern<SLS_ROW_K, 24> for SlsHessianPattern {
-        const PAIRS: [(usize, usize); 24] = SLS_HESSIAN_PAIRS;
-        const PAIR_BITS: [[u128; SLS_ROW_K]; SLS_ROW_K] =
-            gam_math::jet_scalar::hessian_pair_bits(Self::PAIRS);
-    }
-
-    type SlsOrder2 = gam_math::jet_scalar::PatternedOrder2<SlsHessianPattern, SLS_ROW_K, 24>;
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     /// A censored FAR-TAIL row whose `u1` coefficient stack is EXACTLY zero
@@ -7017,41 +6883,6 @@ mod patterned_order2_perf_tests {
         }
     }
 
-    fn patterned(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        let vars: [SlsOrder2; SLS_ROW_K] =
-            std::array::from_fn(|axis| SlsOrder2::variable(p[axis], axis));
-        let out = sls_row_nll(&vars, kernel).expect("patterned row NLL");
-        (out.value(), out.g(), out.h())
-    }
-
-    /// Same generic row program as [`patterned`], with literal identity seeds.
-    /// This exposes every structural dependency mask as a compile-time constant
-    /// after inlining, instead of asking LLVM to unroll `array::from_fn` before
-    /// sparse-jet propagation. It is kept as a separate benchmark variant until
-    /// the generated code and release timing establish whether that distinction
-    /// matters on the production compiler profile.
-    fn patterned_literal_seeds(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        let vars: [SlsOrder2; SLS_ROW_K] = [
-            SlsOrder2::variable(p[0], 0),
-            SlsOrder2::variable(p[1], 1),
-            SlsOrder2::variable(p[2], 2),
-            SlsOrder2::variable(p[3], 3),
-            SlsOrder2::variable(p[4], 4),
-            SlsOrder2::variable(p[5], 5),
-            SlsOrder2::variable(p[6], 6),
-            SlsOrder2::variable(p[7], 7),
-            SlsOrder2::variable(p[8], 8),
-        ];
-        let out = sls_row_nll(&vars, kernel).expect("literal-seeded patterned row NLL");
-        (out.value(), out.g(), out.h())
-    }
-
     fn compiled(
         p: &[f64; SLS_ROW_K],
         kernel: &SurvivalExactRowKernel,
@@ -7185,8 +7016,6 @@ mod patterned_order2_perf_tests {
     fn release_measure_sls_compiled_vs_strongest_hand_932() {
         let (p, kernel) = fixture();
         let want = dense(&p, &kernel);
-        let got = patterned(&p, &kernel);
-        let literal_seed_result = patterned_literal_seeds(&p, &kernel);
         let compiled_result = compiled(&p, &kernel);
         let generated_full_result = sls_row_vgh_generated(&p, &kernel);
         let hand_result = hand(&p, &kernel);
@@ -7198,19 +7027,11 @@ mod patterned_order2_perf_tests {
                 "{label}: {a:+.16e} vs {b:+.16e}"
             );
         };
-        close(got.0, want.0, "value");
-        close(literal_seed_result.0, want.0, "literal-seed value");
         close(compiled_result.0, want.0, "compiled value");
         close(generated_full_result.0, want.0, "generated-full value");
         close(hand_result.0, want.0, "hand value");
         close(hand_fused_result.0, want.0, "fused-hand value");
         for i in 0..SLS_ROW_K {
-            close(got.1[i], want.1[i], &format!("gradient[{i}]"));
-            close(
-                literal_seed_result.1[i],
-                want.1[i],
-                &format!("literal-seed gradient[{i}]"),
-            );
             close(
                 compiled_result.1[i],
                 want.1[i],
@@ -7228,12 +7049,6 @@ mod patterned_order2_perf_tests {
                 &format!("fused-hand gradient[{i}]"),
             );
             for j in 0..SLS_ROW_K {
-                close(got.2[i][j], want.2[i][j], &format!("Hessian[{i},{j}]"));
-                close(
-                    literal_seed_result.2[i][j],
-                    want.2[i][j],
-                    &format!("literal-seed Hessian[{i},{j}]"),
-                );
                 close(
                     compiled_result.2[i][j],
                     want.2[i][j],

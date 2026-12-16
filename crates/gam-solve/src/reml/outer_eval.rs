@@ -21,16 +21,12 @@
 pub(crate) use super::*;
 
 pub(crate) use super::sparse_penalty_block_count_from_canonical;
-pub(crate) use crate::persistent_warm_start::{
-    PersistentWarmStartRecord, load_record, store_record,
-};
 pub(crate) use gam_linalg::utils::symmetric_spectrum_condition_number;
 pub(crate) use gam_problem::{
     GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LinkFunction, ResponseFamily, RhoPrior,
     SasLinkState, StandardLink,
 };
 pub(crate) use gam_problem::{HessianValue, OuterEval};
-pub(crate) use gam_runtime::warm_start::Fingerprinter;
 pub(crate) use gam_terms::construction::precompute_reparam_invariant_from_canonical;
 // #1521 trait-inversion: the `BlockExcessTarget` evaluator trait (implemented by
 // `Gam784BlockTarget`, consumed by the up-tier #784 sampler) lives in the neutral

@@ -48,14 +48,12 @@ fn default_logit_opts() -> ExternalOptimOptions {
         optimize_sas: false,
         family: binomial_logit_spec(),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         tol: 1e-10,
         max_iter: 500,
         nullspace_dims: vec![1],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 
@@ -199,4 +197,3 @@ fn sas_helpercost_depends_on_link_state() {
         "SAS helper cost should change with SAS link state, got cost_a={cost_a} cost_b={cost_b}"
     );
 }
-

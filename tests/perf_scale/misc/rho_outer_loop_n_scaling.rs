@@ -140,14 +140,12 @@ fn external_options(
         sas_link: None,
         optimize_sas: false,
         compute_inference: false,
-        skip_rho_posterior_inference: true,
         max_iter: 30,
         tol: 1e-6,
         nullspace_dims: design.nullspace_dims.clone(),
         linear_constraints: design.linear_constraints.clone(),
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

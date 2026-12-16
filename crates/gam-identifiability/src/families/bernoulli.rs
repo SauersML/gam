@@ -9,7 +9,7 @@
 //!
 //! These concrete impls (`BernoulliRowHessian`, `BernoulliDenseDesignOperator`)
 //! feed the live BMS fit driver via `bms::install_flex`, whose
-//! `install_compiled_flex_block_into_runtime` is the entry point that
+//! `install_bms_flex_block_on_total_jacobian` is the entry point that
 //! residualises each flex block against the compiled parametric anchors.
 
 use ndarray::{Array1, Array2, Array3};
@@ -121,15 +121,6 @@ impl RowJacobianOperator for BernoulliDenseDesignOperator {
     }
     fn nrows(&self) -> usize {
         self.design.nrows()
-    }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 1);
-        assert_eq!(delta_beta.len(), self.design.ncols());
-        let mut acc = 0.0;
-        for (j, &b) in delta_beta.iter().enumerate() {
-            acc += self.design[[row, j]] * b;
-        }
-        out[0] = acc;
     }
     fn evaluate_full(&self) -> Array3<f64> {
         let n = self.design.nrows();

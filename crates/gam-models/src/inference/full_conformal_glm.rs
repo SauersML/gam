@@ -877,24 +877,6 @@ impl GlmFullConformalSubstrate {
         self.x.ncols()
     }
 
-    /// The minimiser over the labeled rows alone (the tilt at `s = 0`), for
-    /// checking that the substrate reproduces the fit it was built from.
-    pub fn refit_labeled_rows(&self) -> Result<Array1<f64>, String> {
-        let zero = Array1::<f64>::zeros(self.p());
-        let row = TestRow {
-            x: &zero,
-            offset: 0.0,
-        };
-        let node = self.solve(&row, Augmentation::Tilt(0.0), &self.warm_start)?;
-        if !node.certifies(node.error) {
-            return Err(format!(
-                "{} full conformal: the labeled-row refit did not certify",
-                self.family.name()
-            ));
-        }
-        Ok(node.beta)
-    }
-
     /// The full-conformal set at level `1 − alpha` for the test row
     /// `(x_star, offset_star)` at position `row_index` of the prediction
     /// request, which selects its [`conformal_tie_uniform`].
@@ -2365,6 +2347,21 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rand_distr::{Distribution, Gamma as GammaDist, Poisson as PoissonDist};
 
+    /// The minimiser over the labeled rows alone (the tilt at `s = 0`), which must reproduce the
+    /// fit the substrate was built from.
+    pub(super) fn refit_labeled_rows(substrate: &GlmFullConformalSubstrate) -> Array1<f64> {
+        let zero = Array1::<f64>::zeros(substrate.p());
+        let row = TestRow {
+            x: &zero,
+            offset: 0.0,
+        };
+        let node = substrate
+            .solve(&row, Augmentation::Tilt(0.0), &substrate.warm_start)
+            .expect("the labeled-row refit runs");
+        assert!(node.certifies(node.error), "the labeled-row refit did not certify");
+        node.beta
+    }
+
     const ALPHA: f64 = 0.1;
 
     fn design(xs: &[f64]) -> Array2<f64> {
@@ -2703,8 +2700,9 @@ mod tests {
     fn rank_threshold_at_a_decimal_level_is_the_intended_integer() {
         // 1 − 0.9 is 0.0999…98 in binary, so the raw product is below 6 and
         // would admit the sixth-smallest rank as well.
-        assert!((1.0 - 0.9) * 60.0 < 6.0);
-        assert_eq!(conformal_rank_threshold(1.0 - 0.9, 60), 6.0);
+        let level = 0.9;
+        assert!((1.0 - level) * 60.0 < 6.0);
+        assert_eq!(conformal_rank_threshold(1.0 - level, 60), 6.0);
         assert_eq!(conformal_rank_threshold(1.0 - 0.95, 100), 5.0);
         assert_eq!(conformal_rank_threshold(0.1, 51), 0.1 * 51.0);
     }
@@ -2760,7 +2758,7 @@ mod tests {
         for family in FAMILIES {
             let d = data(family, 80, &mut rng);
             let sub = substrate(family, &d);
-            let beta = sub.refit_labeled_rows().unwrap();
+            let beta = refit_labeled_rows(&sub);
             let zero = Array1::zeros(3);
             let st = sub.state(
                 &beta,
@@ -2926,6 +2924,7 @@ mod tests {
 #[cfg(test)]
 mod consolidation_tests {
     use super::*;
+    use super::tests::refit_labeled_rows;
     use ndarray::array;
 
     #[test]
@@ -2954,7 +2953,7 @@ mod consolidation_tests {
             Array1::zeros(2),
         )
         .unwrap();
-        let beta = sub.refit_labeled_rows().unwrap();
+        let beta = refit_labeled_rows(&sub);
         let x_star = array![1.0, (std::f64::consts::PI * 0.37).cos()];
         let row = TestRow {
             x: &x_star,

@@ -112,9 +112,7 @@ fn gam_transformation_normal_normalizes_wine_price_at_least_as_well_as_boxcox() 
         "intercept-only `price ~ 1` must yield a constant-only covariate design"
     );
 
-    // Calibrated standard-normal scores h_i live in the fitted block's `eta`
-    // (see `calibrate_transformation_scores`: it overwrites `eta` with the PIT
-    // scores). They are aligned row-for-row with the input `price` order.
+    // The fitted block's `eta` holds the scores h_i in the input `price` order.
     let block = fit
         .fit
         .block_states

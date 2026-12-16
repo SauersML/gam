@@ -229,40 +229,15 @@ impl<'a> RemlState<'a> {
                 t_eval_start.elapsed().as_secs_f64() * 1000.0
             );
             // Out-of-support ρ saturates the prior to `+∞` (never `−∞`/`NaN`,
-            // since the configured prior's Saturate policy folds to `+∞`); return
-            // the `+∞` retreat signal explicitly to match the `obtain_eval_bundle`
-            // failure paths below that also return `f64::INFINITY` on an
-            // infeasible step.
+            // since the configured prior's Saturate policy folds to `+∞`).
             return Ok(f64::INFINITY);
         }
         let t_pirls = std::time::Instant::now();
-        let bundle = match self.obtain_outer_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(EstimationError::InnerSolveUnresolvedAtRho { context }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                // The penalized object did not resolve HERE; a heavier penalty
-                // can resolve it, so the point is priced at +inf and the search
-                // steps away. A lambda-free failure no longer reaches this arm
-                // (#4468): it is not a fact about this rho and is returned.
-                log::trace!(
-                    "the penalized inner solve did not resolve at this rho ({context}); \
-                     returning +inf cost to retreat."
-                );
-                return Ok(f64::INFINITY);
-            }
-            Err(EstimationError::PerfectSeparationDetected { .. })
-            | Err(EstimationError::PirlsDidNotConverge { .. }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                log::trace!(
-                    "P-IRLS separation/non-convergence at current rho; returning +inf cost to retreat."
-                );
-                return Ok(f64::INFINITY);
-            }
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
+        // A point whose inner solve is refused leaves as that refusal: the search reads
+        // from its variant whether another rho can do better, and the reason gets out.
+        let bundle = self
+            .obtain_outer_eval_bundle(p)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
         let pirls_ms = t_pirls.elapsed().as_secs_f64() * 1000.0;
         // #2465 instance 4: the backend label never travels alone. #2449
         // tabulated `backend DenseSpectral` from THIS line on both sides of a
@@ -1205,92 +1180,25 @@ impl<'a> RemlState<'a> {
                 .collect()
         };
         if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-            let transformed = &pirls_result.reparam_result.canonical_transformed;
-            let original = self.build_penalty_coords();
-            let quad = |coord: &super::reml_outer_engine::PenaltyCoordinate| {
-                if coord.dim() == beta.len() {
-                    coord.shifted_quadratic(&beta, 1.0)
-                } else {
-                    f64::NAN
-                }
-            };
-            let qs = &pirls_result.reparam_result.qs;
-            let qs_deviation = if qs.nrows() == qs.ncols() {
-                (0..qs.nrows())
-                    .flat_map(|i| (0..qs.ncols()).map(move |j| (i, j)))
-                    .map(|(i, j)| (qs[[i, j]] - if i == j { 1.0 } else { 0.0 }).abs())
-                    .fold(0.0_f64, f64::max)
-            } else {
-                f64::NAN
-            };
-            let st = &pirls_result.reparam_result.s_transformed;
-            let et = &pirls_result.reparam_result.e_transformed;
+            let reparam = &pirls_result.reparam_result;
+            let qs = &reparam.qs;
             let rotated = if qs.ncols() == beta.len() && qs.nrows() == beta.len() {
                 qs.t().dot(&beta)
             } else {
                 beta.clone()
             };
-            let sq = |m: &ndarray::Array2<f64>, v: &Array1<f64>| -> f64 {
-                if m.ncols() == v.len() {
-                    v.dot(&m.dot(v))
-                } else {
-                    f64::NAN
-                }
-            };
-            let esq = |m: &ndarray::Array2<f64>, v: &Array1<f64>| -> f64 {
-                if m.ncols() == v.len() {
-                    let mv = m.dot(v);
-                    mv.dot(&mv)
-                } else {
-                    f64::NAN
-                }
-            };
-            let u_perp = &pirls_result.reparam_result.u_truncated;
-            let (beta_null_energy, projected_beta) = if u_perp.nrows() == rotated.len() {
+            let u_perp = &reparam.u_truncated;
+            let beta_null_energy = if u_perp.nrows() == rotated.len() {
                 let coeffs = u_perp.t().dot(&rotated);
-                (coeffs.dot(&coeffs), &rotated - &u_perp.dot(&coeffs))
+                coeffs.dot(&coeffs)
             } else {
-                (f64::NAN, rotated.clone())
+                f64::NAN
             };
             crate::estimate::outer_eval_capture::record_rho_penalty_frame(
                 crate::estimate::outer_eval_capture::PenaltyFrameAudit {
-                    p: beta.len(),
-                    e_rows: et.nrows(),
+                    e_rows: reparam.e_transformed.nrows(),
                     null_dim: u_perp.ncols(),
                     beta_null_energy,
-                    coordinate_frame: match pirls_result.coordinate_frame {
-                        pirls::PirlsCoordinateFrame::OriginalSparseNative => "OriginalSparseNative",
-                        pirls::PirlsCoordinateFrame::TransformedQs => "TransformedQs",
-                    },
-                    s_transformed_quadratic: sq(st, &beta),
-                    s_transformed_quadratic_rotated: sq(st, &rotated),
-                    e_transformed_quadratic: esq(et, &beta),
-                    e_transformed_quadratic_rotated: esq(et, &rotated),
-                    stable_penalty_term: pirls_result.stable_penalty_term,
-                    original_frame_blocks: original.iter().map(quad).collect(),
-                    transformed_frame_blocks: transformed
-                        .iter()
-                        .map(|cp| {
-                            let coord = cp.to_penalty_coordinate();
-                            if coord.dim() == rotated.len() {
-                                coord.shifted_quadratic(&rotated, 1.0)
-                            } else {
-                                f64::NAN
-                            }
-                        })
-                        .collect(),
-                    projected_frame_blocks: transformed
-                        .iter()
-                        .map(|cp| {
-                            let coord = cp.to_penalty_coordinate();
-                            if coord.dim() == projected_beta.len() {
-                                coord.shifted_quadratic(&projected_beta, 1.0)
-                            } else {
-                                f64::NAN
-                            }
-                        })
-                        .collect(),
-                    qs_deviation_from_identity: qs_deviation,
                     // The rank the criterion's `log|S(λ)|₊` actually ranges over —
                     // the pseudo-logdet's own count — not `beta.len() − nullspace_dim`,
                     // which subtracted a null dimension measured on `H`'s frame from a
@@ -2756,19 +2664,9 @@ impl<'a> RemlState<'a> {
         &self,
         p: &Array1<f64>,
     ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = match self.obtain_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(EstimationError::InnerSolveUnresolvedAtRho { context }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(EstimationError::RemlOptimizationFailed(format!(
-                    "the penalized inner solve did not resolve during EFS evaluation ({context})"
-                )));
-            }
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
+        let bundle = self
+            .obtain_eval_bundle(p)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
         self.evaluate_efs(p, &bundle, Vec::new())
     }
@@ -2779,20 +2677,9 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         hyper_dirs: &[crate::estimate::reml::DirectionalHyperParam],
     ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = match self.obtain_eval_bundle(rho) {
-            Ok(bundle) => bundle,
-            Err(EstimationError::InnerSolveUnresolvedAtRho { context }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(EstimationError::RemlOptimizationFailed(format!(
-                    "the penalized inner solve did not resolve during psi-ext EFS \
-                     evaluation ({context})"
-                )));
-            }
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
+        let bundle = self
+            .obtain_eval_bundle(rho)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
         let ext_coords = if !hyper_dirs.is_empty() {
             if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
@@ -2955,21 +2842,9 @@ impl<'a> RemlState<'a> {
         }
 
         let t_pirls = std::time::Instant::now();
-        let bundle = match self.obtain_outer_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(err) if err.is_inner_solve_retreat() => {
-                self.cache_manager.invalidate_eval_bundle();
-                log::trace!(
-                    "P-IRLS inner-solve retreat at current rho ({}); returning infeasible outer eval.",
-                    err
-                );
-                return Ok(OuterEval::infeasible(p.len()));
-            }
-            Err(err) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(err);
-            }
-        };
+        let bundle = self
+            .obtain_outer_eval_bundle(p)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
         // Genuinely value-only fulfilment (#979). A `Value` request never needs
         // the outer gradient. The inner solve above (`obtain_outer_eval_bundle`) has
@@ -3470,49 +3345,6 @@ mod tk_math_tests {
         assert_eq!(eval.cost, 0.0);
         assert_eq!(eval.gradient, array![0.0]);
         assert_eq!(eval.hessian, None);
-    }
-
-    /// Issues #2450/#2623. The ρ-posterior samplers target
-    /// `exp(−criterion(ρ))`, so they need a proper density. The deterministic
-    /// criterion remains pure REML/LAML: an unset prior contributes exactly zero
-    /// at every finite ρ, with no response-dependent hidden gate.
-    ///
-    /// Both halves have to stay true at once, and this pins them together: the
-    /// The correction a sampler adds is therefore the whole PC prior, including
-    /// the `+1/2` upper-tail gradient that makes the sampled density decay like
-    /// `e^{−ρ/2}` instead of running flat.
-    #[test]
-    pub(crate) fn sampler_prior_correction_restores_the_density_the_criterion_must_not_have_2450() {
-        use crate::rho_prior_eval::{
-            pc_prior_rate, pc_prior_terms, rho_distribution_default_terms,
-        };
-        let upper = RHO_DISTRIBUTION_PC_UPPER;
-        let theta = pc_prior_rate(upper, RHO_DISTRIBUTION_PC_TAIL_PROB);
-
-        for &r in &[-30.0, -20.0, -4.7, 0.0, 5.0, 30.0] {
-            assert_eq!(
-                rho_distribution_default_terms(theta, r),
-                pc_prior_terms(theta, r),
-                "the sampler correction is the PC prior at ρ={r}"
-            );
-        }
-
-        // The mechanism, made executable: the restored upper-tail gradient tends to
-        // `+1/2`, so the sampled density decays like `e^{−ρ/2}`. The shortfall is
-        // exactly `(θ/2)·e^{−ρ/2}`, which is below 1e-7 by ρ = 30 — the ρ box bound,
-        // i.e. the far edge of the region a sampler can reach.
-        let (_, tail_grad, _) = rho_distribution_default_terms(theta, 30.0);
-        let shortfall = 0.5 * theta * (-0.5 * 30.0f64).exp();
-        assert!(
-            (0.5 - tail_grad - shortfall).abs() < 1e-15,
-            "the tail shortfall must be exactly (θ/2)e^{{-ρ/2}}: {} vs {shortfall}",
-            0.5 - tail_grad
-        );
-        assert!(
-            shortfall < 1e-7,
-            "the restored upper-tail gradient must have reached +1/2 by the box bound, \
-             shortfall {shortfall}"
-        );
     }
 
     #[test]
@@ -4445,79 +4277,4 @@ mod ift_warm_start_tests {
         );
     }
 
-}
-
-#[cfg(test)]
-mod warm_start_key_stability_tests {
-    use super::analytic_penalty_registry_fingerprint;
-    use gam_terms::analytic_penalties::{
-        AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryPenalty, PsiSlice,
-    };
-    use ndarray::{Array2, Array3};
-    use std::sync::Arc;
-
-    pub(crate) fn duchon_like_registry() -> AnalyticPenaltyRegistry {
-        // A single isometry (Duchon-style) penalty, matching the marginal-slope
-        // `duchon(...)` fit in issue #1048. Its Jacobian-derivative caches start
-        // empty (`None`) exactly as a cold fit opens its warm-start session.
-        let mut registry = AnalyticPenaltyRegistry::new();
-        let target = PsiSlice::full(6, Some(2));
-        registry.push(AnalyticPenaltyKind::Isometry(Arc::new(
-            IsometryPenalty::new_euclidean(target, 3),
-        )));
-        registry
-    }
-
-    pub(crate) fn populate_lazy_caches(registry: &AnalyticPenaltyRegistry) {
-        // Mimic the SAE/IFT outer driver refreshing the θ-dependent Jacobian
-        // derivative caches mid-fit. These are pure functions of basis + θ and
-        // are recomputable; their *population state* must never reach the key.
-        for penalty in &registry.penalties {
-            if let AnalyticPenaltyKind::Isometry(p) = penalty {
-                let jac = Arc::new(Array2::from_elem((4, 6), 0.123_f64));
-                let jac2 = Arc::new(Array2::from_elem((4, 12), -0.456_f64));
-                p.refresh_caches(Some(jac), Some(jac2));
-                let jac3 = Arc::new(Array3::from_elem((4, 3, 8), 0.789_f64));
-                p.set_third_decoder_derivative(Some(jac3));
-            }
-        }
-    }
-
-    /// Regression for #1048: populating the lazily-refreshed, θ-dependent
-    /// isometry Jacobian caches (`jacobian_cache` / `jacobian_second_cache` /
-    /// `third_decoder_derivative`) must NOT change the persistent warm-start
-    /// fingerprint. Before the fix the key hashed the live cache snapshot, so a
-    /// repeat fit — which opens its session with those caches already populated
-    /// from the prior run's converged θ — drifted to a different key and missed
-    /// the outer `skip-outer-validation` warm hit, re-paying the full outer
-    /// REML optimization (~30× slower repeat fits).
-    #[test]
-    pub(crate) fn lazy_jacobian_caches_do_not_perturb_warm_start_fingerprint() {
-        let registry = duchon_like_registry();
-        let cold = analytic_penalty_registry_fingerprint(&registry);
-        populate_lazy_caches(&registry);
-        let warm = analytic_penalty_registry_fingerprint(&registry);
-        assert_eq!(
-            cold, warm,
-            "warm-start key drifted after lazily-refreshed Jacobian caches were \
-             populated; the outer skip-outer-validation hit would be lost (#1048)"
-        );
-    }
-
-    /// Two registries that are structurally identical but differ only in
-    /// whether their derived caches are populated must hash identically — this
-    /// is the cross-fit invariant the repeat-fit warm hit relies on (cold fit:
-    /// caches empty; repeat fit: caches full).
-    #[test]
-    pub(crate) fn cold_and_warm_registries_share_one_fingerprint() {
-        let cold_registry = duchon_like_registry();
-        let warm_registry = duchon_like_registry();
-        populate_lazy_caches(&warm_registry);
-        assert_eq!(
-            analytic_penalty_registry_fingerprint(&cold_registry),
-            analytic_penalty_registry_fingerprint(&warm_registry),
-            "cold (empty-cache) and warm (full-cache) registries must produce the \
-             same warm-start key so the second identical fit hits the warm skip (#1048)"
-        );
-    }
 }

@@ -32,10 +32,8 @@ from gamfit._binding import rust_module
     ("family", "multinomial"),
     [
         ("multinomial", True),
-        ("Categorical", True),
-        ("softmax", True),
-        ("multinomial_logit", True),
-        ("categorical-logit", True),
+        ("Multinomial", True),
+        ("softmax", False),
         ("binomial", False),
         ("gaussian", False),
         (None, False),
@@ -62,19 +60,18 @@ def _three_class_table(n: int = 240) -> dict[str, typing.Any]:
     return {"x": x.tolist(), "y": ["abc"[int(c)] for c in labels]}
 
 
-@pytest.mark.parametrize("family", ["multinomial", "Categorical", "softmax", "multinomial_logit"])
-def test_every_multinomial_spelling_reaches_the_vector_driver(family: str) -> None:
-    model = gamfit.fit(_three_class_table(), "y ~ x", family=family)
+def test_the_multinomial_family_reaches_the_vector_driver() -> None:
+    model = gamfit.fit(_three_class_table(), "y ~ x", family="multinomial")
     assert isinstance(model, gamfit.MultinomialModel)
     probabilities = np.asarray(model.predict({"x": np.array([-1.0, 0.0, 1.0])}), dtype=float)
     assert probabilities.shape == (3, 3)
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-9)
 
 
-@pytest.mark.parametrize("family", ["softmax", "gaussian"])
+@pytest.mark.parametrize("family", ["multinomial", "gaussian"])
 def test_fisher_rao_w_needs_a_response_geometry(family: str) -> None:
     data = _three_class_table()
-    formula = "y ~ x" if family == "softmax" else "x ~ 1"
+    formula = "y ~ x" if family == "multinomial" else "x ~ 1"
     with pytest.raises(gamfit.errors.FormulaError, match="fisher_rao_w needs response_geometry"):
         gamfit.fit(data, formula, family=family, fisher_rao_w=np.eye(2))
 

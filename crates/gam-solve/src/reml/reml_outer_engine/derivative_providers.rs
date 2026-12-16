@@ -275,23 +275,6 @@ pub trait HessianDerivativeProvider: Send + Sync {
         self.scalar_glm_ingredients()
             .map(OuterHessianDerivativeKernel::from_scalar_glm)
     }
-
-    /// Family-supplied exact outer Hessian operator over θ = (ρ, ψ).
-    ///
-    /// When a family can produce the full profiled outer Hessian as a
-    /// matrix-free Hv operator without enumerating θ_iθ_j pairs, it returns
-    /// `Some(op)` here.  The unified evaluator then short-circuits the
-    /// kernel-based assembly path at
-    /// `reml_laml_evaluate` and routes the result
-    /// straight into `HessianValue::Operator`.
-    ///
-    /// Default returns `None`, in which case the evaluator falls through to
-    /// the existing `outer_hessian_derivative_kernel` / `compute_outer_hessian`
-    /// path.  This is the contract surface for CTN, survival, GAMLSS and
-    /// other families that ship a directional outer-HVP operator.
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        None
-    }
 }
 
 /// Raw ingredients for the adjoint trace optimization in scalar GLMs.

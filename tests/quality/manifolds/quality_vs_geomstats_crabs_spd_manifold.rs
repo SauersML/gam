@@ -180,7 +180,7 @@ fn sym_eig(mat: &Array2<f64>) -> (Vec<f64>, Array2<f64>) {
     }
     let mut order: Vec<usize> = (0..m).collect();
     let evals: Vec<f64> = (0..m).map(|i| a[[i, i]]).collect();
-    order.sort_by(|&x, &y| evals[y].partial_cmp(&evals[x]).unwrap());
+    order.sort_by(|&x, &y| evals[y].total_cmp(&evals[x]));
     let evals_sorted: Vec<f64> = order.iter().map(|&i| evals[i]).collect();
     let mut vecs = Array2::<f64>::zeros((m, m));
     for (newc, &oldc) in order.iter().enumerate() {

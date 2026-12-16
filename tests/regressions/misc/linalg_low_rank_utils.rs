@@ -23,4 +23,3 @@ fn signed_log_sum_exp_matches_two_term_logsumexp_wide_range() {
         );
     }
 }
-

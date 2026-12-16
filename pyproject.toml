@@ -11,7 +11,7 @@ name = "gamfit"
 # Derived by the build backend from the commit being built, starting from the
 # release line [tool.gamfit] version.
 dynamic = ["version"]
-description = "Formula-first generalized additive models with a high-performance Rust core"
+description = "Formula-first generalized additive models with a Rust core"
 readme = { file = "README_PYPI.md", content-type = "text/markdown" }
 # The floor and every classifier version below are installed from the built
 # wheels by scripts/wheel_smoke.py (pypi-wheels.yml, wheel-nightly.yml), which
@@ -129,7 +129,7 @@ type = [
 
 # The release line. A `release:` commit sets it, and the commit that sets it
 # builds as exactly this version; every other commit builds as a development
-# version naming its commit (scripts/gamfit_version.py). build.rs holds
+# version naming its commit (scripts/gamfit_version.py), whose tests hold
 # crates/gam-pyffi/Cargo.toml's version, which maturin reads, and uv.lock's
 # gamfit version to this first `version = ` line of the file.
 [tool.gamfit]

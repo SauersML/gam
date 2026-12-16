@@ -10,7 +10,7 @@ fn cli_refuses_all_zero_poisson_and_negative_binomial_before_optimization() {
         "/tests/fixtures/bug_hunt_all_zero_count_2255.csv"
     );
 
-    for family in ["poisson-log", "negative-binomial"] {
+    for family in ["poisson", "negative-binomial"] {
         let output_path = tempfile::Builder::new()
             .suffix(".gam")
             .tempfile()

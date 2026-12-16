@@ -50,14 +50,12 @@ fn gaussian_opts(nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
         optimize_sas: false,
         family: gaussian_identity_spec(),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: INNER_MAX_ITER,
         tol: INNER_TOL,
         nullspace_dims,
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 
@@ -662,4 +660,3 @@ fn weak_tail_penalty_sharing_a_range_gradient_matches_finite_difference() {
         fd.to_vec(),
     );
 }
-

@@ -4,7 +4,7 @@
 response value is never used by the contrast. Before the fix the FFI filled the
 response column of its template rows with the mid-range value
 ``0.5 * (0 + 1) = 0.5``, which the binary schema validator rejected with
-``column 'y' is binary in schema but row 1 has value 0.5; expected 0 or 1`` for
+``column 'y' holds only 0 and 1 in the training data, but row 1 has 0.5`` for
 EVERY Bernoulli / binomial-logit model. The fix fills binary columns with a
 schema-valid ``0``.
 """
@@ -36,7 +36,7 @@ def _binary_frame(n: int = 80) -> dict[str, list[Any]]:
 
 def test_difference_smooth_on_binary_response_model() -> None:
     frame = _binary_frame()
-    model = gamfit.fit(frame, "y ~ g + s(x, by=g)", family="bernoulli")
+    model = gamfit.fit(frame, "y ~ g + s(x, by=g)", family="binomial")
 
     # Predict must work on the fitted binary model.
     preds = model.predict(frame)

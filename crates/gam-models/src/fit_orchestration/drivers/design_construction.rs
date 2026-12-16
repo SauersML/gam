@@ -235,12 +235,6 @@ fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign
     }
 }
 
-fn superseded_fit_options(options: &FitOptions) -> FitOptions {
-    let mut fit_options = options.clone();
-    fit_options.skip_rho_posterior_inference = true;
-    fit_options
-}
-
 #[derive(Clone)]
 struct BoundedLinearTermMeta {
     col_idx: usize,
@@ -3726,14 +3720,14 @@ fn fit_score(fit: &UnifiedFitResult) -> f64 {
 /// Everything else (layout/topology invariants, over-parameterization, and
 /// arbitrary invalid inputs) stays fatal so genuine bugs are never masked.
 fn is_recoverable_trial_point_error(err: &EstimationError) -> bool {
-    // The producer's own verdict, and nothing else. `is_inner_solve_retreat` is
-    // a subset of it, and the non-finite inference-matrix case that used to be
-    // recovered here by matching `"must be finite"` against three field names
-    // now arrives as `TrialPointRefused` from
-    // `validate_all_finite_trial_point` (#2593). A verdict carried in prose is
-    // one `format!` away from silently changing meaning, and this driver was
-    // the third place in the workspace maintaining its own answer to a question
-    // the producer had already answered (#2531/#2590/#2553).
+    // The producer's own verdict, and nothing else. The non-finite
+    // inference-matrix case that used to be recovered here by matching
+    // `"must be finite"` against three field names now arrives as
+    // `TrialPointRefused` from `validate_all_finite_trial_point` (#2593). A
+    // verdict carried in prose is one `format!` away from silently changing
+    // meaning, and this driver was the third place in the workspace maintaining
+    // its own answer to a question the producer had already answered
+    // (#2531/#2590/#2553).
     matches!(err, EstimationError::BasisError(_)) || err.is_trial_point_infeasible()
 }
 
@@ -3921,14 +3915,12 @@ fn external_opts_for_design(
         sas_link: options.sas_link,
         optimize_sas: options.optimize_sas,
         compute_inference: options.compute_inference,
-        skip_rho_posterior_inference: options.skip_rho_posterior_inference,
         max_iter: options.max_iter,
         tol: options.tol,
         nullspace_dims: design.nullspace_dims.clone(),
         linear_constraints: design.linear_constraints.clone(),
         firth_bias_reduction: Some(options.firth_bias_reduction),
         rho_prior: options.rho_prior.clone(),
-        persistent_warm_start_store: options.persistent_warm_start_store.clone(),
     }
 }
 
@@ -4433,7 +4425,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             .design_first
             .iter_mut()
             .chain(aniso_result.design_second_diag.iter_mut())
-            .chain(aniso_result.design_second_cross.iter_mut())
         {
             if matrix.nrows() > 0 {
                 projector
@@ -4498,17 +4489,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                     continue;
                 }
                 cd.push((b, Array2::<f64>::zeros((0, 0))));
-            }
-            cd
-        } else if !aniso_result.design_second_cross.is_empty() {
-            let mut cd = Vec::new();
-            for (cross_idx, &(pa, pb)) in aniso_result.design_second_cross_pairs.iter().enumerate()
-            {
-                if pa == a {
-                    cd.push((pb, aniso_result.design_second_cross[cross_idx].clone()));
-                } else if pb == a {
-                    cd.push((pa, aniso_result.design_second_cross[cross_idx].clone()));
-                }
             }
             cd
         } else {

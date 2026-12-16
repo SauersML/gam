@@ -459,7 +459,7 @@ pub fn parse_survival_likelihood_mode(raw: &str) -> Result<SurvivalLikelihoodMod
         "latent-binary" => Ok(SurvivalLikelihoodMode::LatentBinary),
         other => Err(SurvivalConstructionError::UnsupportedDistribution {
             reason: format!(
-                "unsupported --survival-likelihood '{other}'; use transformation|weibull|location-scale|marginal-slope|latent|latent-binary"
+                "unknown survival likelihood '{other}'; use transformation|weibull|location-scale|marginal-slope|latent|latent-binary"
             ),
         }
         .into()),
@@ -1261,7 +1261,7 @@ where
 }
 
 /// The Weibull scaffold as a direct summand of the monotone I-spline time
-/// block (docs/convergence_theory/transformation-survival.md Thm 5.1, gam#1561).
+/// block (gam#1561).
 ///
 /// The Weibull target enters the log-cumulative-hazard channel as the offset
 /// `o_θ(t) = k·(log t − log λ)`, with `o_D = k/t`. Both θ tangents,
@@ -5758,7 +5758,7 @@ mod tests {
         assert_eq!(knots, knots_1e4, "every entry time must share the exit-inferred knots");
         assert_eq!(knots, knots_1e6, "every entry time must share the exit-inferred knots");
         assert_eq!(knots, knots_origin, "every entry time must share the exit-inferred knots");
-        assert!(1e-6 > ENTRY_AT_ORIGIN_THRESHOLD, "1e-6 must be a delayed entry");
+        const { assert!(1e-6 > ENTRY_AT_ORIGIN_THRESHOLD, "1e-6 must be a delayed entry") };
 
         // Linear in log ε on the lower tail: equal log-spacing, equal steps.
         let (step_high, step_low) = (at_1e2 - at_1e4, at_1e4 - at_1e6);

@@ -190,14 +190,12 @@ fn test_lamlgradient_nonfirthwell_conditioned() {
         optimize_sas: false,
         family: gaussian_identity_spec(),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 200,
         tol: 1e-10,
         nullspace_dims: vec![1],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = array![0.0];
     let analytic = evaluate_externalgradient(
@@ -263,14 +261,12 @@ fn test_lamlgradient_logitwith_firthwell_conditioned() {
         optimize_sas: false,
         family: binomial_logit_spec(),
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 200,
         tol: 1e-10,
         nullspace_dims: vec![1],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = array![0.0];
     let analytic = evaluate_externalgradient(
@@ -337,14 +333,12 @@ fn stress_test_firthgradientvs_conditioning() {
             optimize_sas: false,
             family: binomial_logit_spec(),
             compute_inference: true,
-            skip_rho_posterior_inference: false,
             max_iter: 150,
             tol: 1e-8,
             nullspace_dims: vec![1],
             linear_constraints: None,
             firth_bias_reduction: None,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         };
         let rho = array![0.0];
         let Ok(analytic) = evaluate_externalgradient(

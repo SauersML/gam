@@ -5,7 +5,7 @@ use gam_linalg::sparse_exact::SparseExactFactor;
 use gam_problem::OuterEval;
 use gam_problem::SasLinkState;
 use ndarray::{Array1, Array2, s};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
@@ -34,63 +34,6 @@ mod rho_key;
 mod sparse_exact_penalty;
 
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
-
-pub(crate) const PERSISTENT_LATENT_VALUES_CACHE_CAPACITY: usize = 8;
-
-#[derive(Debug)]
-pub(crate) struct PersistentLatentValuesCache {
-    pub(crate) entries: HashMap<String, Array2<f64>>,
-    pub(crate) lru: VecDeque<String>,
-    pub(crate) capacity: usize,
-}
-
-impl Default for PersistentLatentValuesCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
-            capacity: PERSISTENT_LATENT_VALUES_CACHE_CAPACITY,
-        }
-    }
-}
-
-impl PersistentLatentValuesCache {
-    pub(crate) fn lookup(
-        &mut self,
-        key: &str,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        let values = self.entries.get(key)?;
-        if values.dim() != (n_obs, latent_dim) {
-            return None;
-        }
-        let values = values.clone();
-        self.touch(key.to_string());
-        Some(values)
-    }
-
-    pub(crate) fn insert(&mut self, key: String, values: Array2<f64>) {
-        if values.iter().any(|value| !value.is_finite()) {
-            return;
-        }
-        self.entries.insert(key.clone(), values);
-        self.touch(key);
-        while self.entries.len() > self.capacity {
-            let Some(evicted) = self.lru.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evicted);
-        }
-    }
-
-    pub(crate) fn touch(&mut self, key: String) {
-        if let Some(index) = self.lru.iter().position(|queued| queued == &key) {
-            self.lru.remove(index);
-        }
-        self.lru.push_back(key);
-    }
-}
 
 /// Cached state from the most recent successful PIRLS solve, populated by
 /// `updatewarm_start_from` and consumed by the IFT-based warm-start
@@ -442,7 +385,13 @@ mod tests {
     /// unpenalized column explains, however large it is.
     #[test]
     fn a_response_shift_the_model_explains_leaves_the_gaussian_criterion_unchanged() {
-        let (n, waves) = (60, 8);
+        for n in [60, 100_000] {
+            check_a_response_shift_the_model_explains(n);
+        }
+    }
+
+    fn check_a_response_shift_the_model_explains(n: usize) {
+        let waves = 8;
         let at = |row: usize| (row as f64 + 0.5) / n as f64;
         let x = Array2::from_shape_fn((n, 2 + waves), |(row, col)| match col {
             0 => 1.0,
@@ -476,21 +425,35 @@ mod tests {
             )
             .expect("state");
             let rho = array![rho];
-            let bundle = state.obtain_eval_bundle(&rho).expect("inner mode");
-            let mode = super::reml_outer_engine::EvalMode::ValueAndGradient;
-            let result = state.evaluate_unified(&rho, &bundle, mode).expect("criterion");
-            (result.cost, result.gradient.expect("gradient")[0])
+            // From the products, as the search does, then over the rows. The other way round the
+            // search would be served the bundle made from the rows.
+            [state.obtain_outer_eval_bundle(&rho), state.obtain_eval_bundle(&rho)].map(|bundle| {
+                let mode = super::reml_outer_engine::EvalMode::ValueAndGradient;
+                let bundle = bundle.expect("inner mode");
+                let result = state.evaluate_unified(&rho, &bundle, mode).expect("criterion");
+                (result.cost, result.gradient.expect("gradient")[0])
+            })
         };
         let shifted = &y + &shift;
+        // `V` holds `n/2·log D_p`.
+        let tolerance = 1.0e-6 * (n as f64 / 60.0);
         for rho in [-8.0, -3.0, 2.0] {
-            let (value, slope) = criterion(&y, &none, rho);
-            for (carrier, offset) in [("offset", &shift), ("unpenalized column", &none)] {
-                let (other, other_slope) = criterion(&shifted, offset, rho);
-                assert!(
-                    (value - other).abs() <= 1.0e-6 && (slope - other_slope).abs() <= 1.0e-6,
-                    "{carrier}, rho={rho}: V {value:.12e} became {other:.12e}, \
-                     V' {slope:.12e} became {other_slope:.12e}"
-                );
+            let [_, (value, slope)] = criterion(&y, &none, rho);
+            for (carrier, y, offset) in [
+                ("no shift", &y, &none),
+                ("offset", &shifted, &shift),
+                ("unpenalized column", &shifted, &none),
+            ] {
+                for (route, (other, other_slope)) in
+                    ["products", "rows"].into_iter().zip(criterion(y, offset, rho))
+                {
+                    assert!(
+                        (value - other).abs() <= tolerance
+                            && (slope - other_slope).abs() <= tolerance,
+                        "n={n}, {carrier}, {route}, rho={rho}: V {value:.12e} became {other:.12e}, \
+                         V' {slope:.12e} became {other_slope:.12e}"
+                    );
+                }
             }
         }
     }
@@ -1291,6 +1254,35 @@ mod tests {
         ];
         let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.1, 0.15], [0.0, 0.15, 0.8],];
         (y, w, x, s0)
+    }
+
+    /// A rho whose inner solve is refused is refused by that solve's own error on
+    /// every outer route, so the reason reaches whoever reports the fit.
+    #[test]
+    fn a_refused_inner_solve_names_itself_on_every_outer_route() {
+        use crate::rho_optimizer::OuterEvalOrder;
+        let (y, w, x, s0) = logit_reset_fixture();
+        // One step would be enough: the polish after the loop takes it to the mode.
+        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false)
+            .with_max_iterations(0);
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+        let rho = array![0.0];
+        let named = |route: &str, cost: Result<f64, EstimationError>| {
+            assert!(
+                matches!(cost, Err(EstimationError::PirlsDidNotConverge { .. })),
+                "{route} gave {cost:?}"
+            );
+        };
+        named("the value", state.compute_cost(&rho));
+        for order in [
+            OuterEvalOrder::Value,
+            OuterEvalOrder::ValueAndGradient,
+            OuterEvalOrder::ValueGradientHessian,
+        ] {
+            let eval = state.compute_outer_eval_with_order(&rho, order);
+            named(&format!("{order:?}"), eval.map(|eval| eval.cost));
+        }
+        named("the fixed-point step", state.compute_efs_steps(&rho).map(|eval| eval.cost));
     }
 
     #[test]
@@ -6310,33 +6302,6 @@ impl RemlArena {
             lastgradient_used_stochastic_fallback: AtomicBool::new(false),
         }
     }
-
-    /// Run post-convergence work without charging it to the search.
-    ///
-    /// `outer_cost_evals` and `inner_pirls_solves` report the work the
-    /// smoothing-parameter search did (#1575), and work guards read them as
-    /// such. Inference run at the converged `ρ̂` afterwards (the #938 Tier-0
-    /// diagnostic and the tiers it selects) evaluates the same criterion, so
-    /// both counters are put back to their values at entry once it returns: a
-    /// fit that requests that inference reports the same search as one that
-    /// does not.
-    pub(crate) fn without_charging_the_search<T>(&self, work: impl FnOnce() -> T) -> T {
-        let cost_evals = *self
-            .cost_eval_count
-            .read()
-            .expect("cost-eval counter lock is never held across a panic");
-        let inner_solves = self
-            .inner_pirls_solve_count
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let result = work();
-        *self
-            .cost_eval_count
-            .write()
-            .expect("cost-eval counter lock is never held across a panic") = cost_evals;
-        self.inner_pirls_solve_count
-            .store(inner_solves, std::sync::atomic::Ordering::Relaxed);
-        result
-    }
 }
 
 /// The ρ at which a fit decides the #784 block-local correction's admission,
@@ -6763,27 +6728,6 @@ pub(crate) struct RemlState<'a> {
     /// joint pressure skips caching (the streamed path remains available).
     pub(crate) flat_glm_first_step_gram:
         RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
-    /// Stable disk-cache key for the current realized REML surface. Computed
-    /// lazily because it hashes the row-chunked design and data vectors.
-    pub(crate) persistent_warm_start_key: RwLock<Option<String>>,
-    pub(crate) persistent_latent_values_fingerprint: Option<u64>,
-    pub(crate) persistent_latent_values_cache: RwLock<PersistentLatentValuesCache>,
-    pub(crate) analytic_penalty_registry_fingerprint: u64,
-    /// Ensures the process attempts at most one disk restore per surface.
-    pub(crate) persistent_warm_start_loaded: AtomicBool,
-    /// Scoped counter disabling all disk persistence from canonical anchors and
-    /// cost-only posterior/probe evaluations. In-memory warm starts still
-    /// update; loads, writes, and eviction sweeps are suppressed together so a
-    /// probe cannot inherit cache history or mutate it.
-    pub(crate) persistent_warm_start_store_suppression: AtomicUsize,
-    /// Caller-configured cross-process warm-start capability.
-    ///
-    /// Empty by default: in-memory warm starts remain on, while no ambient
-    /// filesystem root is discovered. The estimate constructor attaches the
-    /// explicit capability at most once after nuisance anchoring; clones of the
-    /// capability share its lazy/opened store.
-    pub(crate) persistent_warm_start_store:
-        std::sync::OnceLock<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// #1033: memoized fit-invariant O(n) response/weight scalars.
     ///
     /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),
@@ -6796,6 +6740,9 @@ pub(crate) struct RemlState<'a> {
     /// rayon inside `get_or_init` (no deadlock trap).
     pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
     pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
+    /// Set before the first evaluation when a length-scale search reads `XᵀWX(ψ)` and `XᵀWy(ψ)`
+    /// from a table: such a trial has no rows to take its residual from.
+    pub(crate) residual_from_tabulated_products: bool,
     pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
     pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
     /// The data half `R_G` (`R_GᵀR_G = XᵀWX`) of the root-scale Hessian

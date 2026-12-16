@@ -6,7 +6,7 @@ use survival_prediction::{
 
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
-    saved_model_summary, scan_introspection, scan_smooth_label,
+    saved_model_summary,
 };
 use gam::families::inference::summary_text::render_summary_text;
 
@@ -149,7 +149,7 @@ impl PyFittedModel {
 
     #[getter]
     fn used_device(&self) -> bool {
-        self.model.payload().used_device
+        self.model.payload().used_device()
     }
 
     /// The columns a prediction reads.
@@ -194,9 +194,8 @@ impl PyFittedModel {
     /// survival"`, `"latent survival"`, `"gaussian location-scale"`,
     /// `"transformation-normal"`, or `"standard"`.
     ///
-    /// The persisted `model_kind` field is the *coarse* [`ModelKind`] enum,
-    /// which collapses distinct model classes onto a single tag; this label is
-    /// derived from the fitted family state.
+    /// Derived from the fitted family state, as the predict payloads and the CLI
+    /// derive it.
     #[getter]
     fn predict_class_name(&self) -> String {
         prediction_model_class_label(&self.model)
@@ -291,7 +290,7 @@ struct PredictionPayload {
     point_covariance_note: Option<String>,
 }
 
-/// Typed wire payload for NUTS posterior draws.
+/// Typed wire payload for posterior draws.
 ///
 /// Bulk numeric fields stay as ndarrays until the PyO3 edge, where they become
 /// NumPy arrays. Only names and scalar diagnostics become ordinary Python
@@ -315,17 +314,13 @@ struct SamplePayload {
     /// `cloglog`, `log`, ...).
     family_kind: String,
     /// The sampler that produced the draws, stamped by that sampler itself
-    /// (`PosteriorSampler::label`): `"nuts"`, `"polya-gamma"`,
-    /// `"polya-gamma-jeffreys"`, `"laplace"`, `"truncated-laplace"`, or
-    /// `"conjugate-gaussian"`. Callers use it to badge the posterior or to warn
-    /// when a class has fallen back to the approximate path.
+    /// (`PosteriorSampler::label`): `"hmc"`, `"laplace"`, or `"truncated-laplace"`.
     method: String,
     /// Metropolis acceptance rate of the draws (`PosteriorSampler::acceptance_rate`),
     /// present only for a sampler with an accept/reject step.
     acceptance_rate: Option<f64>,
-    /// Whether `method` targets the model's exact posterior (the MCMC routes and
-    /// the closed-form conjugate Gaussian route) rather than a Gaussian
-    /// approximation of it (every Laplace form).
+    /// Whether `method` targets the model's exact posterior rather than a Gaussian
+    /// approximation of it.
     exact: bool,
     /// Which coefficient covariance the draws describe, in the same
     /// vocabulary `predict()` reports (`"conditional"` or
@@ -1239,6 +1234,8 @@ fn affine_design_table(
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
     out.set_item("coefficient_start", affine.coefficient_range.start)?;
     out.set_item("coefficient_stop", affine.coefficient_range.end)?;
+    let center = affine.covariances.center.map(|center| center.into_pyarray(py));
+    out.set_item("posterior_center", center)?;
     for (name, covariance) in [
         ("covariance_conditional", affine.covariances.conditional),
         ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),

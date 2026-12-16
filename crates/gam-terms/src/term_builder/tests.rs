@@ -1,16 +1,4 @@
-#![cfg(test)]
 //! Unit tests for [`super`], the formula-term builder.
-//!
-//! Split out of `term_builder.rs` under #2791: the parent crossed the 10,000
-//! line ceiling that `build.rs`'s `scan_for_oversized_tracked_files` enforces,
-//! and production code versus its unit tests is the one seam in this file that
-//! is genuinely cohesive on both sides. `use super::*` keeps every private item
-//! of the parent in scope, so the tests are unchanged apart from indentation.
-//!
-//! The `#![cfg(test)]` above is redundant with the sole declaration of this
-//! module (`#[cfg(test)] mod tests;` in the parent) and is there on purpose: it
-//! states the test-only scope to the COMPILER rather than to the file name,
-//! which is what `build.rs`'s scope tracker reads.
 
 use super::*;
 use crate::basis::{OperatorPenaltySpec, PenaltySource};
@@ -5414,6 +5402,35 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
         4,
         "try_from_dense_psd cuts at the rounding band, so it keeps the eigenvalue the owner resolves"
     );
+}
+
+/// At a kernel range far below the centre spacing the squares of the tension Gram's entries are
+/// below the smallest positive number. The fit gets the block at Frobenius norm one there too.
+#[test]
+fn a_short_range_matern_tension_penalty_has_unit_norm() {
+    let centers = array![[0.0], [0.15], [0.4], [0.5505], [0.8], [1.0]];
+    for scaled_spacing in [100.0, 210.0, 250.0, 300.0, 350.0, 400.0] {
+        let filtered = crate::smooth::matern_operator_penalty_triplet_at_length_scale(
+            centers.view(),
+            None,
+            None,
+            crate::basis::MaternNu::FiveHalves,
+            false,
+            None,
+            5.0_f64.sqrt() * 0.15 / scaled_spacing,
+        )
+        .expect("Matérn operator triplet");
+        let tension = filtered
+            .active
+            .iter()
+            .find(|penalty| matches!(penalty.info.source, PenaltySource::OperatorTension))
+            .expect("tension block");
+        let norm = tension.matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-12,
+            "κr = {scaled_spacing}: the tension block has Frobenius norm {norm:e}"
+        );
+    }
 }
 
 fn smooth_option_dataset() -> Dataset {

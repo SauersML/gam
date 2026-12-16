@@ -63,7 +63,9 @@ use super::*;
 use gam_math::jet_scalar::{JetScalar, SymmetricQuadraticCoefficients};
 use gam_math::jet_tower::Tower4;
 use gam_math::nested_dual::JetField;
-use crate::latent_anchor::{AnchorDensity, AnchorGridOwned, AnchorTaylor, solve_anchor};
+use crate::latent_anchor::{
+    AnchorDensity, AnchorGridOwned, AnchorRoot, AnchorTaylor, solve_anchor_root,
+};
 use ndarray::Zip;
 
 /// Name of the residual block in the parameter-block list and in the
@@ -111,9 +113,6 @@ pub enum ResidualRepairRefusal {
     /// A learned frailty scale is an outer axis the residual kernel does not
     /// differentiate; pass a fixed `frailty_sd` instead.
     LearnedFrailtyUnsupported,
-    /// The CTN Stage-1 influence absorber widens the marginal block; the
-    /// residual kernel reads the marginal design at its raw width.
-    InfluenceAbsorberUnsupported,
     /// The centring test of a column could not be evaluated.
     CentringTestUnavailable { column: String, reason: String },
     /// The joint law of `(z, r)` could not be estimated on the fit rows.
@@ -158,10 +157,6 @@ impl std::fmt::Display for ResidualRepairRefusal {
                 "residual_columns requires a fixed frailty_sd (or none): a learned frailty scale is \
                  not differentiated by the residual row kernel"
             ),
-            Self::InfluenceAbsorberUnsupported => write!(
-                f,
-                "residual_columns cannot be combined with an absorbed CTN Stage-1 influence block"
-            ),
             Self::CentringTestUnavailable { column, reason } => write!(
                 f,
                 "the centring test of residual column '{column}' could not be evaluated: {reason}"
@@ -190,8 +185,7 @@ impl From<ResidualRepairRefusal> for crate::fit_orchestration::FitFailure {
             | ResidualRepairRefusal::Empty
             | ResidualRepairRefusal::RowCountMismatch { .. }
             | ResidualRepairRefusal::FlexBlocksUnsupported
-            | ResidualRepairRefusal::LearnedFrailtyUnsupported
-            | ResidualRepairRefusal::InfluenceAbsorberUnsupported => {
+            | ResidualRepairRefusal::LearnedFrailtyUnsupported => {
                 gam_problem::FailureCategory::Input
             }
             ResidualRepairRefusal::CentringTestUnavailable { .. }
@@ -607,7 +601,7 @@ fn sqrt1p_stack(f: f64) -> [f64; 5] {
 /// (`Descent.Portability.ProbitAnchor.exists_unique_anchor_probit`).
 ///
 /// The value is the log-space root of the smaller tail the rigid empirical
-/// kernel solves ([`solve_anchor`]); the derivative channels are the anchor's
+/// kernel solves ([`solve_anchor_root`]); the derivative channels are the anchor's
 /// Taylor table at that root ([`AnchorTaylor`]) composed with the seeded
 /// `(q, B)`, normalized by the grid density so a tail index whose every node
 /// density underflows keeps finite exact derivatives (gam#2978). Its first
@@ -620,8 +614,7 @@ pub(crate) fn mixture_anchor_tower(
     grid: &EmpiricalZGrid,
 ) -> Result<Tower4<2>, String> {
     let owned = AnchorGridOwned::from_grid(grid);
-    let root = solve_anchor(q, b, owned.view())?;
-    let taylor = AnchorTaylor::at(root, q, b, owned.view())?;
+    let taylor = AnchorTaylor::solve(q, b, owned.view())?;
     let q_var = <Tower4<2> as JetScalar<2>>::variable(q, 0);
     let b_var = <Tower4<2> as JetScalar<2>>::variable(b, 1);
     Ok(taylor.lift(&q_var, &b_var.with_value(0.0)))
@@ -840,9 +833,8 @@ pub(super) fn mixture_anchor_node_sensitivity(
 ) -> Result<[Vec<f64>; 3], String> {
     let owned = AnchorGridOwned::from_grid(grid);
     let view = owned.view();
-    let root = solve_anchor(q, b, view)?;
+    let AnchorRoot { alpha: root, a_q } = solve_anchor_root(q, b, view)?;
     let density = AnchorDensity::at(root, b, view)?;
-    let a_q = AnchorTaylor::at(root, q, b, view)?.derivatives().a_q;
     let omega = density.weights();
     let nodes = &owned.nodes;
     let x_bar: f64 = omega.iter().zip(nodes).map(|(w, x)| w * x).sum();
@@ -1186,7 +1178,6 @@ mod residual_repair_kernel_tests {
         for refusal in [
             ResidualRepairRefusal::FlexBlocksUnsupported,
             ResidualRepairRefusal::LearnedFrailtyUnsupported,
-            ResidualRepairRefusal::InfluenceAbsorberUnsupported,
             ResidualRepairRefusal::ColumnConstant {
                 column: "r1".to_string(),
             },

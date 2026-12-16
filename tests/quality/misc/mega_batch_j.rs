@@ -25,7 +25,7 @@ fn mk_1d(
     let u = Uniform::new(range.0, range.1).expect("uniform");
     let noise = Normal::new(0.0, sigma).expect("normal");
     let mut x: Vec<f64> = (0..n).map(|_| u.sample(&mut rng)).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    x.sort_by(|a, b| a.total_cmp(b));
     let y: Vec<f64> = x.iter().map(|&t| f(t) + noise.sample(&mut rng)).collect();
     let headers = ["x", "y"].into_iter().map(String::from).collect();
     let rows: Vec<StringRecord> = x
@@ -152,7 +152,7 @@ fn smooth_with_outlier() {
     let mut rng = StdRng::seed_from_u64(7);
     let noise = Normal::new(0.0, 0.05).expect("sd 0.05 is finite and strictly positive");
     let mut x: Vec<f64> = (0..200).map(|i| i as f64 / 199.0).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    x.sort_by(|a, b| a.total_cmp(b));
     let mut y: Vec<f64> = x
         .iter()
         .map(|&t| t.sin() + noise.sample(&mut rng))

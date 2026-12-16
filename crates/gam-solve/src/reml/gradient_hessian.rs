@@ -1297,7 +1297,6 @@ impl<'a> RemlState<'a> {
             .and(x_dense.rows())
             .par_for_each(|o, xp_row, x_row| *o = xp_row.dot(&x_row));
 
-
         let mut gradient = Array1::<f64>::zeros(total_k);
         // The dominant `O(n²·p)` direct term for all `k` canonical directions
         // shares one gram assembly (the row-pair block is direction-independent):
@@ -2856,7 +2855,6 @@ impl<'a> RemlState<'a> {
         }
     }
 
-
     pub(super) fn should_compute_hot_diagnostics(&self, eval_idx: u64) -> bool {
         // Keep expensive diagnostics out of the hot path unless they can
         // be surfaced. This has zero effect on optimization math.
@@ -3275,12 +3273,6 @@ impl<'a> RemlState<'a> {
         }
         self.runtime_mixture_link_state = mixture_link_state;
         self.runtime_sas_link_state = sas_link_state;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
         self.invalidate_link_dependent_state();
     }
 
@@ -3322,12 +3314,6 @@ impl<'a> RemlState<'a> {
         let mut config = self.config.as_ref().clone();
         config.likelihood = config.likelihood.clone().with_student_t(sigma, nu);
         self.config = Arc::new(config);
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
         self.invalidate_link_dependent_state();
     }
 
@@ -3481,7 +3467,7 @@ impl<'a> RemlState<'a> {
             invariance.resolution(),
         );
         let lambdas = rho.mapv(f64::exp);
-        invariance.theta_directions(&lambdas, k, 0)
+        invariance.theta_directions(&lambdas, k)
     }
 
     // Gamma(a, b) precision hyperprior identity.
@@ -3532,41 +3518,6 @@ impl<'a> RemlState<'a> {
             crate::rho_prior_eval::InvalidPriorPolicy::Saturate,
         )
         .expect("Saturate policy never errors")
-    }
-
-    /// The amount by which a consumer needing a ρ *distribution* must correct
-    /// the criterion's ρ-prior contribution (#2450).
-    ///
-    /// [`evaluate_configured_rho_prior`](Self::evaluate_configured_rho_prior)
-    /// evaluates an unset coordinate as exactly flat. That is right for the
-    /// deterministic REML/LAML criterion and wrong for anything that has to be
-    /// a density: a flat ρ posterior is improper on a finite λ=∞ face.
-    ///
-    /// `RHO_DISTRIBUTION_PC_UPPER` and `RHO_DISTRIBUTION_PC_TAIL_PROB` calibrate
-    /// the weak PC default for exactly this purpose. Explicit Gamma precision
-    /// priors also need the log-precision Jacobian. Every distribution consumer
-    /// adds the same correction to the fitting criterion.
-    ///
-    /// The samplers consume the cost and gradient; the curvature (diagonal,
-    /// since every term is per-coordinate) is what places them on the sampled
-    /// density's own Laplace geometry (#3293).
-    pub(crate) fn rho_prior_distribution_correction(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<crate::rho_prior_eval::DistributionCorrection, EstimationError> {
-        // The SAME weight anchoring the criterion's own prior evaluation uses
-        // (#877), so the correction is taken at the coordinate the terms it
-        // corrects were evaluated at.
-        let anchor = self.rho_weight_anchor();
-        let theta = crate::rho_prior_eval::pc_prior_rate(
-            RHO_DISTRIBUTION_PC_UPPER,
-            RHO_DISTRIBUTION_PC_TAIL_PROB,
-        );
-        let anchored = rho.mapv(|r| r - anchor);
-        crate::rho_prior_eval::distribution_correction(&self.rho_prior, &anchored, theta)
-            .map_err(|error| EstimationError::TrialPointRefused {
-                reason: format!("invalid smoothing posterior prior: {error:?}"),
-            })
     }
 
     /// Emit the configured ρ-prior as a criterion atom after every REML/LAML
@@ -3633,17 +3584,19 @@ impl<'a> RemlState<'a> {
 
     /// The scale of the profiled Gaussian deviance's floor ([`crate::estimate::smooth_floor_dp`]).
     ///
-    /// The floor is 1e-8 of what the penalized terms have to explain: the weighted sum of squares
-    /// of `z = y − offset` that the unpenalized columns leave. A fit whose residual is below that
-    /// is exact for every purpose. Without a floor there, `log D_p` rewards each further digit of
-    /// an exact fit, down to digits that are rounding, where the search finds no optimum. Neither
-    /// an offset nor an unpenalized trend counts, however large it is: the residual beside it is
+    /// The floor is 1e-8 of what the smooths have to explain: the weighted sum of squares of
+    /// `z = y − offset` that the other columns leave. A fit whose residual is below that is exact
+    /// for every purpose. Without a floor there, `log D_p` rewards each further digit of an exact
+    /// fit, down to digits that are rounding, where the search finds no optimum. Neither an offset
+    /// nor the trend of a linear term counts, however large it is: the residual beside it is
     /// signal.
     ///
-    /// The floor is never below the forward error `γ_n·Σ wᵢ(zᵢ − z̄_w)²` of a sum over the `n`
-    /// rows. It is formed once, from the first design, and kept for the whole fit (#1033), so the
-    /// criterion stays one function while a length scale moves the design. A constant `z` has no
-    /// magnitude of its own and takes 1.
+    /// Where the smooths have nothing to explain, a residual whose norm is `√u` of that of `z` is
+    /// exact too, so the floor is never below `u·Σ wᵢ(zᵢ − z̄_w)²`. A length-scale search on
+    /// tabulated products takes its residual as a difference of sums over the rows, and there the
+    /// rounding of such a sum, `γ_n` in place of `u`, is the bound. It is formed once, from the
+    /// first design, and kept for the whole fit (#1033), so the criterion stays one function while
+    /// a length scale moves the design. A constant `z` has no magnitude of its own and takes 1.
     pub(crate) fn gaussian_dp_floor_scale(&self) -> f64 {
         use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
         *self.gaussian_dp_floor_scale_cache.get_or_init(|| {
@@ -3660,22 +3613,36 @@ impl<'a> RemlState<'a> {
             });
             let center: f64 = total / weight;
             let spread: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
-            let to_explain = self.sum_of_squares_beside_unpenalized_columns().unwrap_or(spread);
-            let rounding = accumulation_growth(self.positive_weight_observation_count()) * spread;
-            let scale = rounding.max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
+            let to_explain = self.sum_of_squares_beside_the_smooths().unwrap_or(spread);
+            let rounding = if self.residual_from_tabulated_products {
+                accumulation_growth(self.positive_weight_observation_count())
+            } else {
+                UNIT_ROUNDOFF
+            };
+            let scale = (rounding * spread).max(1.0e-8 * to_explain) / UNIT_ROUNDOFF;
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
     }
 
-    /// The weighted sum of squares of `y − offset` that a least-squares fit on the unpenalized
-    /// columns leaves. `None` when the fit has no products to solve it from.
+    /// The weighted sum of squares of `y − offset` that a least-squares fit on the columns outside
+    /// the smooths leaves: those without a penalty, and the linear terms with a ridge of their own.
+    /// In a model of linear terms alone the ridges are all there is to choose, and they count.
+    /// `None` when the fit has no products to solve it from.
     ///
     /// The coefficients come from the products, the residual from the rows. Whatever the
     /// coefficients lack, by rounding or in a direction the columns don't resolve, only makes the
     /// result larger.
-    fn sum_of_squares_beside_unpenalized_columns(&self) -> Option<f64> {
+    fn sum_of_squares_beside_the_smooths(&self) -> Option<f64> {
         let products = self.gaussian_fixed_cache_if_eligible()?;
-        let columns = crate::estimate::unpenalized_columns(self.canonical_penalties.iter(), self.p);
+        let with_smooths = self
+            .canonical_penalties
+            .iter()
+            .any(|penalty| penalty.col_range.len() > 1);
+        let counted = self
+            .canonical_penalties
+            .iter()
+            .filter(|penalty| !with_smooths || penalty.col_range.len() > 1);
+        let columns = crate::estimate::unpenalized_columns(counted, self.p);
         let unit = Array1::from_iter(columns.iter().map(|&column| {
             let square = products.xtwx_orig[[column, column]];
             if square > 0.0 { square.sqrt().recip() } else { 0.0 }
@@ -4190,15 +4157,9 @@ impl<'a> RemlState<'a> {
             glm_psi_gram_deriv: RwLock::new(None),
             glm_first_step_gram: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
-            persistent_warm_start_key: RwLock::new(None),
-            persistent_latent_values_fingerprint: None,
-            persistent_latent_values_cache: RwLock::new(PersistentLatentValuesCache::default()),
-            analytic_penalty_registry_fingerprint: 0,
-            persistent_warm_start_loaded: AtomicBool::new(false),
-            persistent_warm_start_store_suppression: AtomicUsize::new(0),
-            persistent_warm_start_store: std::sync::OnceLock::new(),
             gaussian_weight_log_sum_half_cache: std::sync::OnceLock::new(),
             gaussian_dp_floor_scale_cache: std::sync::OnceLock::new(),
+            residual_from_tabulated_products: false,
             positive_weight_observation_count_cache: std::sync::OnceLock::new(),
             rho_weight_anchor_cache: std::sync::OnceLock::new(),
             data_root_cache: Default::default(),
@@ -4307,14 +4268,6 @@ impl<'a> RemlState<'a> {
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
         // The root-scale operator's data root is keyed to the same design.
         self.data_root_cache.clear();
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-        self.persistent_warm_start_store_suppression
-            .store(0, Ordering::Relaxed);
         self.cache_manager.clear_eval_and_factor_caches();
         self.cache_manager
             .pirls_cache
@@ -4410,32 +4363,6 @@ impl<'a> RemlState<'a> {
 
     pub(crate) fn set_rho_prior(&mut self, prior: RhoPrior) {
         self.rho_prior = prior;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-    }
-
-    pub(in crate::estimate) fn set_analytic_penalty_registry_fingerprint(
-        &mut self,
-        fingerprint: u64,
-    ) {
-        if self.analytic_penalty_registry_fingerprint == fingerprint {
-            return;
-        }
-        self.analytic_penalty_registry_fingerprint = fingerprint;
-        *self
-            .persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned") = None;
-        self.persistent_warm_start_loaded
-            .store(false, Ordering::Relaxed);
-    }
-
-    pub(crate) fn set_persistent_latent_values_fingerprint(&mut self, fingerprint: u64) {
-        self.persistent_latent_values_fingerprint = Some(fingerprint);
     }
 
     /// Creates a sanitized cache key from rho values.
@@ -5345,304 +5272,6 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    /// Outer-loop [`gam_runtime::warm_start::Session`] for this fit, derived from the
-    /// same realized-fit-context key as the inner beta record. Disjoint
-    /// keyspace, so inner and outer payloads don't collide.
-    ///
-    /// Returns `None` unless the caller supplied an explicit store root.
-    pub(crate) fn outer_cache_session(
-        &self,
-    ) -> Option<std::sync::Arc<gam_runtime::warm_start::Session>> {
-        let store = self.persistent_warm_start_store()?;
-        let key = self.persistent_warm_start_cache_key()?;
-        crate::persistent_warm_start::open_outer_session(store, &key)
-    }
-
-    pub(crate) fn attach_persistent_warm_start_store(
-        &self,
-        store: gam_runtime::warm_start::ConfiguredWarmStartStore,
-    ) {
-        self.persistent_warm_start_store
-            .set(store)
-            .expect("persistent warm-start store may be attached only once");
-    }
-
-    pub(crate) fn persistent_warm_start_store(
-        &self,
-    ) -> Option<&gam_runtime::warm_start::ConfiguredWarmStartStore> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed)
-            || self
-                .persistent_warm_start_store_suppression
-                .load(Ordering::Relaxed)
-                > 0
-        {
-            return None;
-        }
-        self.persistent_warm_start_store.get()
-    }
-
-    pub(crate) fn persistent_warm_start_cache_key(&self) -> Option<String> {
-        if let Some(key) = self
-            .persistent_warm_start_key
-            .read()
-            .expect("persistent warm-start key lock poisoned")
-            .clone()
-        {
-            return Some(key);
-        }
-        let mut hasher = Fingerprinter::new();
-        hasher.write_str("gamfit-persistent-warm-start-v2");
-        // Use the cache schema tag (NOT CARGO_PKG_VERSION) so routine
-        // library version bumps don't invalidate users' on-disk
-        // warm-start caches.
-        hasher.write_str(&crate::persistent_warm_start::cache_schema_tag());
-        hasher.write_usize(self.y.len());
-        hasher.write_usize(self.p);
-        hasher.write_str(&format!("{:?}", self.config.likelihood));
-        hasher.write_str(&format!("{:?}", self.config.link_kind));
-        hasher.write_f64(self.config.pirls_convergence_tolerance);
-        hasher.write_f64(self.config.reml_convergence_tolerance);
-        hasher.write_usize(self.config.max_iterations);
-        hasher.write_bool(self.config.firth_bias_reduction);
-        hasher.write_str(&format!("{:?}", self.runtime_mixture_link_state));
-        hasher.write_str(&format!("{:?}", self.runtime_sas_link_state));
-        hasher.write_str(&format!("{:?}", self.rho_prior));
-
-        hash_array_view(&mut hasher, self.y);
-        hash_array_view(&mut hasher, self.weights);
-        hash_array_view(&mut hasher, self.offset.view());
-        if hash_design_matrix(&mut hasher, &self.x).is_err() {
-            return None;
-        }
-        hash_canonical_penalties(&mut hasher, self.canonical_penalties.as_ref());
-        // Analytic penalties alter the realized fit even when X and canonical S match.
-        hasher.write_u64(self.analytic_penalty_registry_fingerprint);
-        hasher.write_usize(self.nullspace_dims.len());
-        for &dim in &self.nullspace_dims {
-            hasher.write_usize(dim);
-        }
-        match self.coefficient_lower_bounds.as_ref() {
-            Some(bounds) => {
-                hasher.write_bool(true);
-                hash_array_view(&mut hasher, bounds.view());
-            }
-            None => hasher.write_bool(false),
-        }
-        match self.linear_constraints.as_ref() {
-            Some(constraints) => {
-                hasher.write_bool(true);
-                hash_array2(&mut hasher, &constraints.a);
-                hash_array_view(&mut hasher, constraints.b.view());
-            }
-            None => hasher.write_bool(false),
-        }
-        let key = hasher.finish_hex();
-        self.persistent_warm_start_key
-            .write()
-            .expect("persistent warm-start key lock poisoned")
-            .replace(key.clone());
-        Some(key)
-    }
-
-    pub(crate) fn persistent_latent_values_cache_key(&self) -> Option<String> {
-        let latent_fingerprint = self.persistent_latent_values_fingerprint?;
-        self.persistent_warm_start_cache_key()
-            .map(|key| format!("persistent-latent-values-v2:{key}:{latent_fingerprint:016x}"))
-    }
-
-    pub(crate) fn load_persistent_latent_values(
-        &self,
-        n_obs: usize,
-        latent_dim: usize,
-    ) -> Option<Array2<f64>> {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let key = self.persistent_latent_values_cache_key()?;
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .lookup(&key, n_obs, latent_dim)
-    }
-
-    pub(crate) fn store_persistent_latent_values(&self, values: &Array2<f64>) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(key) = self.persistent_latent_values_cache_key() else {
-            return;
-        };
-        self.persistent_latent_values_cache
-            .write()
-            .expect("persistent latent-values cache lock poisoned")
-            .insert(key, values.clone());
-    }
-
-    pub(crate) fn load_persistent_warm_start_once(&self) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(store) = self.persistent_warm_start_store() else {
-            return;
-        };
-        if self
-            .persistent_warm_start_loaded
-            .swap(true, Ordering::Relaxed)
-        {
-            return;
-        }
-        if self
-            .warm_start_beta
-            .read()
-            .expect("warm-start beta lock poisoned")
-            .is_some()
-        {
-            return;
-        }
-        let Some(key) = self.persistent_warm_start_cache_key() else {
-            return;
-        };
-        let Some(record) = load_record(store, &key) else {
-            return;
-        };
-        if !record.is_compatible(&key, self.y.len(), self.p) {
-            return;
-        }
-        let rho_len = record.rho.len();
-        if rho_len != self.canonical_penalties.len() {
-            return;
-        }
-        {
-            self.warm_start_beta
-                .write()
-                .expect("warm-start beta lock poisoned")
-                .replace(Coefficients::new(Array1::from_vec(record.beta)));
-            self.warm_start_rho
-                .write()
-                .expect("warm-start rho lock poisoned")
-                .replace(Array1::from_vec(record.rho));
-            *self
-                .prev_warm_start_beta
-                .write()
-                .expect("previous warm-start beta lock poisoned") = record
-                .prev_beta
-                .map(|beta| Coefficients::new(Array1::from_vec(beta)));
-            *self
-                .prev_warm_start_rho
-                .write()
-                .expect("previous warm-start rho lock poisoned") =
-                record.prev_rho.map(Array1::from_vec);
-        }
-        self.last_inner_iters
-            .store(record.last_inner_iters, Ordering::Relaxed);
-        self.last_inner_converged
-            .store(record.last_inner_converged, Ordering::Relaxed);
-        self.last_pirls_lm_lambda.store(
-            record
-                .last_pirls_lm_lambda
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(f64::to_bits)
-                .unwrap_or(0),
-            Ordering::Relaxed,
-        );
-        self.last_ift_prediction_residual.store(
-            finite_nonnegative_bits_or_no_signal(record.last_ift_prediction_residual),
-            Ordering::Relaxed,
-        );
-        log::debug!("[warm-start-cache] restored persistent warm start key={key}");
-    }
-
-    pub(crate) fn store_persistent_warm_start(&self) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(store) = self.persistent_warm_start_store() else {
-            return;
-        };
-        // Disk persistence is a process-recovery checkpoint, not part of the
-        // REML objective. The in-memory warm start is updated on every
-        // successful PIRLS solve above; writing JSON/bin records here on every
-        // outer trial puts filesystem eviction scans directly in the optimizer
-        // hot loop. Checkpoint sparsely so long fits remain recoverable while
-        // ordinary fits and posterior probes stay CPU-bound.
-        let eval_count = *self
-            .arena
-            .cost_eval_count
-            .read()
-            .expect("arena cost-eval counter lock poisoned");
-        if eval_count % 1024 != 0 {
-            return;
-        }
-        let Some(key) = self.persistent_warm_start_cache_key() else {
-            return;
-        };
-        let Some(beta) = self
-            .warm_start_beta
-            .read()
-            .expect("warm-start beta lock poisoned")
-            .as_ref()
-            .cloned()
-        else {
-            return;
-        };
-        let rho_opt: Option<Array1<f64>> = self
-            .warm_start_rho
-            .read()
-            .expect("warm-start rho lock poisoned")
-            .clone();
-        let Some(rho) = rho_opt else {
-            return;
-        };
-        if beta.0.len() != self.p || rho.len() != self.canonical_penalties.len() {
-            return;
-        }
-        let mut record = PersistentWarmStartRecord::new(key, self.y.len(), self.p);
-        record.updated_unix_secs = record.created_unix_secs;
-        record.rho = rho.to_vec();
-        record.beta = beta.0.to_vec();
-        record.prev_rho = self
-            .prev_warm_start_rho
-            .read()
-            .expect("previous warm-start rho lock poisoned")
-            .as_ref()
-            .map(|rho: &Array1<f64>| rho.to_vec());
-        record.prev_beta = self
-            .prev_warm_start_beta
-            .read()
-            .expect("previous warm-start beta lock poisoned")
-            .as_ref()
-            .map(|coefficients| coefficients.0.to_vec());
-        record.last_inner_iters = self.last_inner_iters.load(Ordering::Relaxed);
-        record.last_inner_converged = self.last_inner_converged.load(Ordering::Relaxed);
-        record.last_pirls_lm_lambda =
-            finite_positive_from_bits(self.last_pirls_lm_lambda.load(Ordering::Relaxed));
-        record.last_ift_prediction_residual =
-            finite_nonnegative_from_bits(self.last_ift_prediction_residual.load(Ordering::Relaxed));
-        store_record(store, &record);
-    }
-
-    /// Run one canonical computation without consulting or mutating the
-    /// configured cross-process store, then restore the caller's capability.
-    ///
-    /// This scopes both reads and writes. It is used by posterior probes and by
-    /// design-moving nuisance anchors whose result must be independent of cache
-    /// history.
-    pub(crate) fn without_persistent_warm_start_store<T>(&self, f: impl FnOnce() -> T) -> T {
-        struct StoreSuppressionGuard<'a>(&'a AtomicUsize);
-        impl Drop for StoreSuppressionGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-
-        self.persistent_warm_start_store_suppression
-            .fetch_add(1, Ordering::Relaxed);
-        let guard = StoreSuppressionGuard(&self.persistent_warm_start_store_suppression);
-        let out = f();
-        drop(guard);
-        out
-    }
-
     /// Predict β at `new_rho` via the implicit-function-theorem first-order
     /// expansion
     /// `β_predict = β_cur − Σ_k Δρ_k · H_pen^{-1} · (e^{ρ_cur_k} S_k β_cur)`,
@@ -6543,6 +6172,29 @@ impl<'a> RemlState<'a> {
             .map(Arc::clone)
     }
 
+    /// The least-squares fit, each coefficient held by `√u` of its own curvature so that it
+    /// exists at any rank. Its residual is formed over the rows, and need only be small.
+    fn gaussian_reference_fit(
+        &self,
+        xtwx: &Array2<f64>,
+        xtwy: &Array1<f64>,
+    ) -> Option<crate::pirls::GaussianReferenceFit> {
+        let scale = xtwx.diag().mapv(|v| if v > 0.0 { v.sqrt().recip() } else { 1.0 });
+        let mut curvature =
+            Array2::from_shape_fn(xtwx.dim(), |(i, j)| scale[i] * xtwx[[i, j]] * scale[j]);
+        curvature.diag_mut().mapv_inplace(|v| v + gam_linalg::roundoff::UNIT_ROUNDOFF.sqrt());
+        let beta = curvature.cholesky(Side::Lower).ok()?.solvevec(&(xtwy * &scale)) * &scale;
+        let mut residual = self.y.to_owned();
+        residual -= &self.offset;
+        residual -= &gam_linalg::matrix::LinearOperator::apply(&self.x, &beta);
+        let weighted = &residual * &self.weights;
+        Some(crate::pirls::GaussianReferenceFit {
+            score: self.x.transpose_vector_multiply(&weighted),
+            weighted_rss: weighted.dot(&residual),
+            beta,
+        })
+    }
+
     pub(crate) fn gaussian_fixed_cache_if_eligible(
         &self,
     ) -> Option<Arc<crate::pirls::GaussianFixedCache>> {
@@ -6609,10 +6261,12 @@ impl<'a> RemlState<'a> {
             }
         };
         let xtwy = self.x.transpose_vector_multiply(&wz);
+        let reference = self.gaussian_reference_fit(&xtwx, &xtwy)?;
         let cache = Arc::new(crate::pirls::GaussianFixedCache {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
             centered_weighted_y_sq,
+            reference: Some(reference),
             row_prediction_is_stale: false,
             xtwx_sparse_orig,
             // Exact (non-stale) path: rows are freshly realised from the design,
@@ -6993,7 +6647,6 @@ impl<'a> RemlState<'a> {
         // two (ρ, β) pairs to extrapolate β at the new ρ; falls back to
         // the flat last-β when no history). Either path produces a
         // `Coefficients` value used as the inner Newton's seed.
-        self.load_persistent_warm_start_once();
         let predicted_warm_start_with_source = if self.warm_start_enabled.load(Ordering::Relaxed) {
             self.predict_warm_start_beta_with_source(rho)
         } else {
@@ -7271,7 +6924,7 @@ impl<'a> RemlState<'a> {
             // at this solve's CONVERGED η. The resolved scale was profiled from
             // the seed η before P-IRLS, so copying it here made the supposedly
             // fixed outer surface depend on whether the seed came from a cold
-            // start or the persistent cache. This is one O(n) profile at an η
+            // start or a donated one. This is one O(n) profile at an η
             // the accepted solve already produced, performed once per search;
             // θ remains frozen across every subsequent ρ evaluation.
             let theta = pirls::estimate_negbin_theta_from_eta(
@@ -7299,7 +6952,7 @@ impl<'a> RemlState<'a> {
         // `freeze_lambda_search_nuisance_at_canonical_anchor` (estimate/optimizer.rs)
         // runs at ρ = 0 before any warm start is attached, so the value captured
         // here is a function of (data, model spec) and not of whichever seed the
-        // persistent cache donated (#2363). This branch remains the general
+        // caller donated (#2363). This branch remains the general
         // capture path for any caller that reaches the λ-search without it.
         if matches!(
             resolved_likelihood_scale,
@@ -7609,7 +7262,6 @@ impl<'a> RemlState<'a> {
                     self.last_pirls_lm_lambda
                         .store(pirls_result.final_lm_lambda.to_bits(), Ordering::Relaxed);
                 }
-                self.store_persistent_warm_start();
                 // Cache only if key is valid (not NaN).
                 if use_cache
                     && cost_only_gaussian_rows.is_none()

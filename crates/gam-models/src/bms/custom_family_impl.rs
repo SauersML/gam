@@ -1,5 +1,4 @@
 use super::cell_moment_assembly::{fill_link_basis_cell_coeff_jet, fill_score_basis_cell_coeff_jet};
-use super::calibration_cells::CalibrationCell;
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::residual_repair_kernel::{
@@ -86,84 +85,6 @@ impl gam_problem::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFa
     }
 }
 
-/// Absorb a score-warp or link-deviation basis into a warm-start fingerprint:
-/// its presence, the span tables the row kernel evaluates, the monotonicity
-/// rows, and the installed cross-block anchor correction (gam#3002).
-fn fingerprint_bms_deviation(
-    hasher: &mut gam_runtime::warm_start::Fingerprinter,
-    deviation: Option<&super::deviation_runtime::DeviationRuntime>,
-) {
-    use super::deviation_runtime::{AnchorComponentTag, ParametricAnchorBlock};
-    let Some(deviation) = deviation else {
-        hasher.write_bool(false);
-        return;
-    };
-    hasher.write_bool(true);
-    hasher.write_usize(deviation.degree);
-    hasher.write_usize(deviation.value_span_degree);
-    hasher.write_usize(deviation.basis_dim);
-    hasher.write_f64(deviation.monotonicity_eps);
-    hasher.write_f64_array1(&deviation.endpoint_points);
-    hasher.write_f64_array2(&deviation.span_c0);
-    hasher.write_f64_array2(&deviation.span_c1);
-    hasher.write_f64_array2(&deviation.span_c2);
-    hasher.write_f64_array2(&deviation.span_c3);
-    hasher.write_f64_array2(&deviation.monotonicity_constraint_rows);
-    hasher.write_f64_array1(&deviation.right_boundary_value_row);
-    match deviation.anchor_rows_at_training.as_ref() {
-        Some(rows) => {
-            hasher.write_bool(true);
-            hasher.write_f64_array2(rows);
-        }
-        None => hasher.write_bool(false),
-    }
-    match deviation.installed_flex_block.as_ref() {
-        Some(installed) => {
-            hasher.write_bool(true);
-            hasher.write_f64_array2(&installed.anchor_correction);
-            hasher.write_usize(installed.anchor_components.len());
-            for component in &installed.anchor_components {
-                match component {
-                    AnchorComponentTag::Parametric { block, ncols } => {
-                        hasher.write_str(match block {
-                            ParametricAnchorBlock::Marginal => "parametric-marginal",
-                            ParametricAnchorBlock::Slope => "parametric-slope",
-                        });
-                        hasher.write_usize(*ncols);
-                    }
-                    AnchorComponentTag::FlexEvaluation { ncols } => {
-                        hasher.write_str("flex-evaluation");
-                        hasher.write_usize(*ncols);
-                    }
-                }
-            }
-        }
-        None => hasher.write_bool(false),
-    }
-}
-
-/// Absorb a latent-score covariance into a warm-start fingerprint as its
-/// representation tag and the array that representation stores (gam#3002).
-fn fingerprint_bms_covariance(
-    hasher: &mut gam_runtime::warm_start::Fingerprinter,
-    covariance: &MarginalSlopeCovariance,
-) {
-    match covariance.representation() {
-        MarginalSlopeCovarianceRef::Diagonal(values) => {
-            hasher.write_str("diagonal");
-            hasher.write_f64_array1(values);
-        }
-        MarginalSlopeCovarianceRef::Full(values) => {
-            hasher.write_str("full");
-            hasher.write_f64_array2(values);
-        }
-        MarginalSlopeCovarianceRef::LowRank(values) => {
-            hasher.write_str("low-rank");
-            hasher.write_f64_array2(values);
-        }
-    }
-}
-
 impl CustomFamily for BernoulliMarginalSlopeFamily {
     fn independent_outer_search(
         &self,
@@ -179,82 +100,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     // unarmed fit proves it is needed (#979).
     fn joint_jeffreys_term_required(&self) -> bool {
         self.jeffreys_armed
-    }
-
-    // gam#3002: a persisted mode minimises `−ℓ(β) + ½βᵀS_λβ − τΦ(β)`, so its
-    // record may be reused only on the same `ℓ`. The generic key already
-    // carries the block specs (designs, offsets, penalties), the options and
-    // `τ`; this fingerprint carries every other input of the Bernoulli
-    // marginal-slope likelihood held on the family: the response, prior
-    // weights and score, the latent law the row intercept is calibrated
-    // against (with its training-row mixtures, which serde skips), the frailty
-    // scale, the base link, the marginal and slope designs the row kernel
-    // reads, the score-warp and link-deviation bases, the residual repair
-    // block, and whether the Jeffreys prior is armed. Caches, the resource
-    // policy and multistart state are numerics-only and stay out.
-    fn persistent_warm_start_fingerprint(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Option<String> {
-        if !crate::marginal_slope_shared::parameter_block_specs_match_rows(specs, self.y.len())
-            || !options.inner_tol.is_finite()
-            || options.inner_tol <= 0.0
-        {
-            return None;
-        }
-        let mut hasher = gam_runtime::warm_start::Fingerprinter::new();
-        hasher.write_str("bernoulli-marginal-slope-family");
-        hasher.write_f64_array1(&self.y);
-        hasher.write_f64_array1(&self.weights);
-        hasher.write_f64_array1(&self.z);
-        hasher.write_str(&serde_json::to_string(&self.latent_measure).ok()?);
-        if let LatentMeasureKind::LocalEmpirical {
-            train_row_mixtures, ..
-        } = &self.latent_measure
-        {
-            hasher.write_usize(train_row_mixtures.len());
-            for row in train_row_mixtures.iter() {
-                hasher.write_usize(row.len());
-                for &(component, weight) in row {
-                    hasher.write_usize(component);
-                    hasher.write_f64(weight);
-                }
-            }
-        }
-        match self.gaussian_frailty_sd {
-            Some(value) => {
-                hasher.write_bool(true);
-                hasher.write_f64(value);
-            }
-            None => hasher.write_bool(false),
-        }
-        hasher.write_str(&serde_json::to_string(&self.base_link).ok()?);
-        gam_custom_family::hash_cf_design_matrix(&mut hasher, &self.marginal_design).ok()?;
-        gam_custom_family::hash_cf_design_matrix(&mut hasher, &self.slope_design).ok()?;
-        fingerprint_bms_deviation(&mut hasher, self.score_warp.as_ref());
-        fingerprint_bms_deviation(&mut hasher, self.link_dev.as_ref());
-        match self.residual.as_deref() {
-            Some(residual) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array2(&residual.features);
-                hasher.write_str(&serde_json::to_string(&residual.geometry).ok()?);
-                // The field the row kernel reads: its pooled covariance and,
-                // when conditional, the covariance materialised at each row.
-                fingerprint_bms_covariance(&mut hasher, residual.field.pooled_covariance());
-                let rows = residual.field.materialised_rows();
-                hasher.write_bool(rows.is_some());
-                if let Some(rows) = rows {
-                    hasher.write_usize(rows);
-                    for row in 0..rows {
-                        fingerprint_bms_covariance(&mut hasher, residual.field.at_row(row));
-                    }
-                }
-            }
-            None => hasher.write_bool(false),
-        }
-        hasher.write_bool(self.jeffreys_armed);
-        Some(hasher.finish_hex())
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -985,12 +830,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             .map(Some)
     }
 
-    /// See [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]:
-    /// available on the rigid and flexible paths alike.
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],
@@ -1348,15 +1187,6 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-workspace build n={} p={} subsample_rows={}",
-            family.y.len(),
-            block_slices(&family).total,
-            options
-                .outer_score_subsample
-                .as_ref()
-                .map_or(family.y.len(), |subsample| subsample.len())
-        ));
         if log_exact_work(family.y.len()) {
             log::debug!(
                 "[BMS Hessian-workspace] build start n={} p={} subsample_rows={}",
@@ -1387,7 +1217,6 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
             );
         }
         let workspace = Self::from_arc_cache(family, block_states, cache, options);
-        drop(process_monitor_guard);
         workspace
     }
 
@@ -1519,17 +1348,6 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         if self.matrix_free_inner_route() {
             // Route the inner-Newton solve through `hessian_matvec` /
@@ -1654,11 +1472,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         // does not apply here — keep full-data semantics.
         let call = self.matvec_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-Hv call={call} n={} p={}",
-            self.family.y.len(),
-            self.cache.slices.total
-        ));
         let result = self
             .family
             .exact_newton_joint_hessian_matvec_from_cache(
@@ -1677,18 +1490,12 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         result
     }
 
     fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
         let call = self.matvec_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-Hv (into) call={call} n={} p={}",
-            self.family.y.len(),
-            self.cache.slices.total
-        ));
         self.family
             .exact_newton_joint_hessian_matvec_from_cache_into(
                 v,
@@ -1706,7 +1513,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(true)
     }
 
@@ -1734,12 +1540,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         }
         let call = self.matvec_calls.fetch_add(1, Ordering::Relaxed) + 1;
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS Hessian-Hv (mat) call={call} n={} p={} n_rhs={}",
-            self.family.y.len(),
-            total,
-            v_cols.ncols()
-        ));
         self.family
             .exact_newton_joint_hessian_matvec_mat_from_cache_into(
                 v_cols,
@@ -1758,7 +1558,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(true)
     }
 
@@ -2038,6 +1837,11 @@ impl BernoulliMarginalSlopeFamily {
                 })
                 .collect();
         }
+        if let Some(thirds) = self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+            lowered.third(&row_dirs.iter().collect::<Vec<_>>())
+        })? {
+            return Ok(thirds);
+        }
         // The contraction is linear in its direction. Past the row's `r` axes,
         // contract those once and read every direction off them, `T3[d] =
         // Σ_a d_a·T3[e_a]`, the way the rigid path reads its directions off
@@ -2081,9 +1885,7 @@ impl BernoulliMarginalSlopeFamily {
         let beta_h = beta_h_owned.as_ref();
         let beta_w = beta_w_owned.as_ref();
         let a = row_ctx.intercept;
-        // Both latent laws sum the same cell contractions (gam#3290).
-        let route = self.row_calibration_route(row, q, a, b, beta_h, beta_w)?;
-        let marginal = route.marginal;
+        let marginal = self.marginal_link_map(q)?;
         let h_range = primary.h.as_ref();
         let w_range = primary.w.as_ref();
         let score_runtime = self.score_warp.as_ref();
@@ -2109,12 +1911,9 @@ impl BernoulliMarginalSlopeFamily {
         let mut f_auv = Array2::<f64>::zeros((r, r));
 
         let owned_cells;
-        let standard_normal_cells: &[CachedDenestedCellMoments] = if route
-            .empirical_cells
-            .is_some()
+        let standard_normal_cells: &[CachedDenestedCellMoments] = if let Some(cached) =
+            self.row_cell_moments_for_third_degree15(cache, row)?
         {
-            &[]
-        } else if let Some(cached) = self.row_cell_moments_for_third_degree15(cache, row)? {
             cached
         } else {
             let partitions = self.denested_partition_cells(a, b, beta_h, beta_w)?;
@@ -2130,16 +1929,9 @@ impl BernoulliMarginalSlopeFamily {
                 .collect::<Result<Vec<_>, String>>()?;
             &owned_cells
         };
-        let cells: Vec<CalibrationCell<'_>> = match route.empirical_cells.as_deref() {
-            Some(empirical) => empirical.iter().map(CalibrationCell::Nodes).collect(),
-            None => standard_normal_cells
-                .iter()
-                .map(CalibrationCell::Moments)
-                .collect(),
-        };
 
         Self::accumulate_primary_third_cell_moments(
-            &cells,
+            standard_normal_cells,
             a,
             b,
             scale,
@@ -2165,26 +1957,23 @@ impl BernoulliMarginalSlopeFamily {
             &mut f_aau,
             &mut f_auv,
         )?;
-        // A point-mass law has no moving boundary (see the fourth contraction).
-        if route.empirical_cells.is_none() {
-            self.add_standard_normal_flex_third_calibration_crossings(
-                primary,
-                a,
-                b,
-                standard_normal_cells,
-                row_dirs,
-                &mut f_aa,
-                &mut f_au,
-                &mut f_uv,
-                &mut f_a_dir,
-                &mut f_aa_dir,
-                &mut f_au_dir,
-                &mut f_uv_dir,
-                &mut f_aaa,
-                &mut f_aau,
-                &mut f_auv,
-            )?;
-        }
+        self.add_standard_normal_flex_third_calibration_crossings(
+            primary,
+            a,
+            b,
+            standard_normal_cells,
+            row_dirs,
+            &mut f_aa,
+            &mut f_au,
+            &mut f_uv,
+            &mut f_a_dir,
+            &mut f_aa_dir,
+            &mut f_au_dir,
+            &mut f_uv_dir,
+            &mut f_aaa,
+            &mut f_aau,
+            &mut f_auv,
+        )?;
 
         f_u[0] = -marginal.mu1;
         f_uv[[0, 0]] = -marginal.mu2;

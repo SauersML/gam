@@ -1,10 +1,9 @@
 use super::*;
 use gam_terms::inference::formula_dsl::LinkMode;
 
-/// Whether `family` is a spelling of the Bernoulli marginal-slope family.
+/// Whether `family` names the Bernoulli marginal-slope family.
 pub(crate) fn names_bernoulli_marginal_slope(family: &str) -> bool {
-    let canonical = family.trim().to_ascii_lowercase().replace('_', "-");
-    canonical == "bernoulli-marginal-slope" || canonical == "binary-marginal-slope"
+    family.trim().eq_ignore_ascii_case("bernoulli-marginal-slope")
 }
 
 pub(crate) fn requests_bernoulli_marginal_slope(config: &FitConfig) -> bool {

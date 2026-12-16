@@ -218,20 +218,42 @@ impl BinomialLocationScaleHessianWorkspace {
             .expect("binomial first coefficient cache lock poisoned")
             .clear();
     }
+
+    fn checked_direction_eta(
+        &self,
+        d_beta: &Array1<f64>,
+    ) -> Result<(BinomialDirectionKey, Arc<BinomialDirectionEta>), String> {
+        let pt = self.x_t.ncols();
+        let total = pt + self.x_ls.ncols();
+        if d_beta.len() != total {
+            return Err(GamlssError::InvalidInput {
+                reason: format!(
+                    "BinomialLocationScale Hessian derivative: direction length {} != {total}",
+                    d_beta.len()
+                ),
+            }
+            .into());
+        }
+        let key = BinomialDirectionKey::from_array(d_beta);
+        let eta = self.direction_eta(&key, d_beta, pt, total);
+        Ok((key, eta))
+    }
+
+    fn coefficient_operator(
+        &self,
+        coeffs: &BinomialRowCoeffTriple,
+    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
+        Ok(Some(Arc::new(make_two_block_design_row_coeff_operator(
+            self.x_t.clone(),
+            self.x_ls.clone(),
+            coeffs.tt.clone(),
+            coeffs.tl.clone(),
+            coeffs.ll.clone(),
+        )?)))
+    }
 }
 
 impl ExactNewtonJointHessianWorkspace for BinomialLocationScaleHessianWorkspace {
-    fn warm_up_outer_caches_for_mode(
-        &self,
-        eval_mode: gam_problem::EvalMode,
-    ) -> Result<(), String> {
-        match eval_mode {
-            gam_problem::EvalMode::ValueOnly
-            | gam_problem::EvalMode::ValueAndGradient
-            | gam_problem::EvalMode::ValueGradientHessian => Ok(()),
-        }
-    }
-
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         // Same Hv structure as `hessian_matvec`, built once via 3 GEMMs:
         //   H_tt = X_tᵀ diag(coeff_tt) X_t,
@@ -319,29 +341,9 @@ impl ExactNewtonJointHessianWorkspace for BinomialLocationScaleHessianWorkspace 
         &self,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        let pt = self.x_t.ncols();
-        let pls = self.x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_flat.len() != total {
-            return Err(GamlssError::InvalidInput {
-                reason: format!(
-                    "BinomialLocationScale dH operator: d_beta length {} != {}",
-                    d_beta_flat.len(),
-                    total
-                ),
-            }
-            .into());
-        }
-        let key = BinomialDirectionKey::from_array(d_beta_flat);
-        let eta = self.direction_eta(&key, d_beta_flat, pt, total);
-        let coeffs = self.first_coefficients(&key, &eta)?;
-        Ok(Some(Arc::new(make_two_block_design_row_coeff_operator(
-            self.x_t.clone(),
-            self.x_ls.clone(),
-            coeffs.tt.clone(),
-            coeffs.tl.clone(),
-            coeffs.ll.clone(),
-        )?)))
+        let (key, eta) = self.checked_direction_eta(d_beta_flat)?;
+        let coefficients = self.first_coefficients(&key, &eta)?;
+        self.coefficient_operator(&coefficients)
     }
 
     fn second_directional_derivative(
@@ -359,31 +361,9 @@ impl ExactNewtonJointHessianWorkspace for BinomialLocationScaleHessianWorkspace 
         d_beta_u: &Array1<f64>,
         d_beta_v: &Array1<f64>,
     ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String> {
-        let pt = self.x_t.ncols();
-        let pls = self.x_ls.ncols();
-        let total = pt + pls;
-        if d_beta_u.len() != total || d_beta_v.len() != total {
-            return Err(GamlssError::InvalidInput {
-                reason: format!(
-                    "BinomialLocationScale d2H operator: d_beta_{{u,v}} length {}/{} != {}",
-                    d_beta_u.len(),
-                    d_beta_v.len(),
-                    total
-                ),
-            }
-            .into());
-        }
-        let key_u = BinomialDirectionKey::from_array(d_beta_u);
-        let key_v = BinomialDirectionKey::from_array(d_beta_v);
-        let eta_u = self.direction_eta(&key_u, d_beta_u, pt, total);
-        let eta_v = self.direction_eta(&key_v, d_beta_v, pt, total);
-        let coeffs = self.second_coefficients(&eta_u, &eta_v)?;
-        Ok(Some(Arc::new(make_two_block_design_row_coeff_operator(
-            self.x_t.clone(),
-            self.x_ls.clone(),
-            coeffs.tt.clone(),
-            coeffs.tl.clone(),
-            coeffs.ll.clone(),
-        )?)))
+        let (_, eta_u) = self.checked_direction_eta(d_beta_u)?;
+        let (_, eta_v) = self.checked_direction_eta(d_beta_v)?;
+        let coefficients = self.second_coefficients(&eta_u, &eta_v)?;
+        self.coefficient_operator(&coefficients)
     }
 }

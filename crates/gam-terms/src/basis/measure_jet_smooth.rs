@@ -105,9 +105,7 @@
 //! moment exact for the cell locations and carries the usual
 //! `O(diam²/ε²)` relative scale for smooth Gaussian-weighted functionals,
 //! not an estimand-preserving identity.
-//! The long-form home for the ladder and the substrate contracts is the
-//! frame notes (`docs/measure_jet_frame.md`); its §5 extrapolation pricing is
-//! `measure_jet_predict.rs`.
+//! `measure_jet_predict.rs` prices extrapolation.
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use rayon::prelude::*;
@@ -3335,8 +3333,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first,
         penalties_second_diag,
         penalties_cross_pairs: pairs,

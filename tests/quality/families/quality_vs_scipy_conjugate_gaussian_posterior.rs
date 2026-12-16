@@ -16,9 +16,7 @@
 //! scipy's role is demoted to a BASELINE-TO-MATCH-OR-BEAT: `scipy.stats`
 //! draws 10k i.i.d. samples from the *same* exact target and we assert gam's
 //! recovery error is no worse than scipy's own finite-sample Monte-Carlo error
-//! (within a slack factor). For this target gam's sampling entry point draws
-//! from the conjugate posterior in closed form and reports its exact moments,
-//! so the check measures whether gam builds the SAME posterior (penalty scale,
+//! (within a slack factor). The check measures whether gam builds the SAME posterior (penalty scale,
 //! dispersion, weights) — not "we mimic scipy".
 //!
 //! Comparator: **scipy.stats** — but only as the source of the EXACT analytic
@@ -38,24 +36,21 @@
 //! posterior is available in closed form, so `scipy.stats.multivariate_normal`
 //! samples it exactly.
 //!
-//! gam's sampling entry point (`run_nuts_sampling_flattened_family`) recognizes
-//! the Gaussian-identity target as conjugate. It rebuilds `P = (XᵀX + S_λ)/φ`
-//! from the data, penalty and dispersion, reports the exact moments of
-//! `N(P⁻¹Xᵀy/φ, P⁻¹)`, and draws independent samples through `L Lᵀ = P⁻¹`. So
-//! gam's reported moments must reproduce scipy's exact posterior. A real
+//! gam's sampling entry point (`sample_glm_posterior`) runs Hamiltonian Monte Carlo
+//! split around `N(β̂, φ·H⁻¹)`, which here is the posterior itself, so nothing is
+//! rejected. Its moments must reproduce scipy's exact posterior. A real
 //! divergence is a real bug in the posterior gam builds: the penalty scale,
 //! the dispersion, or the triangular solve.
 //!
 //! We feed BOTH engines the *identical* materialized design matrix `X`, the
 //! identical penalty `S_λ = λP` (gam's `weighted_blockwise_penalty_sum` at the
 //! fitted λ), the identical response `y`, and the identical noise variance
-//! `σ² = φ` (gam's estimated dispersion). gam reports closed-form moments and
-//! 10k independent draws; scipy draws 10k i.i.d. samples from the exact Gaussian.
+//! `σ² = φ` (gam's estimated dispersion). gam draws 10k per chain; scipy draws 10k i.i.d. samples from the exact Gaussian.
 
-use gam::hmc::{
-    FamilyNutsInputs, GlmFlatInputs, NutsConfig, explicit_fit_hessian_for_whitening,
-    run_nuts_sampling_flattened_family,
+use gam::inference::glm_posterior::{
+    GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
 };
+use gam::sample::NutsConfig;
 use gam::smooth::{build_term_collection_design, weighted_blockwise_penalty_sum};
 use gam::test_support::reference::{Column, QualityPair, max_abs_diff, pearson, run_python};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -119,10 +114,7 @@ fn gam_nuts_posterior_matches_scipy_exact_conjugate_gaussian() {
     );
 
     // ---- gam's posterior sampling over the coefficient vector -------------
-    // The same entry point the CLI `sample` path uses. For this Gaussian-
-    // identity target it reports the closed-form conjugate moments and 10k
-    // independent draws; the saved penalized Hessian is still handed over, as
-    // every GLM sampler input is, and is shape-validated.
+    // The entry point `sample()` uses for every GLM without a closed form.
     let likelihood = LikelihoodSpec {
         response: ResponseFamily::Gaussian,
         link: InverseLink::Standard(StandardLink::Identity),
@@ -135,10 +127,10 @@ fn gam_nuts_posterior_matches_scipy_exact_conjugate_gaussian() {
         n_samples: 10_000,
         seed: 20260529,
     };
-    let nuts = run_nuts_sampling_flattened_family(
+    let nuts = sample_glm_posterior(
         likelihood,
-        FamilyNutsInputs::Glm(GlmFlatInputs {
-            x: x_dense.view(),
+        &GlmFlatInputs {
+            x: &x_dense,
             y: y.view(),
             weights: weights.view(),
             penalty_matrix: penalty.view(),
@@ -148,7 +140,7 @@ fn gam_nuts_posterior_matches_scipy_exact_conjugate_gaussian() {
             dispersion,
             firth_bias_reduction: false,
             offset: None,
-        }),
+        },
         &nuts_cfg,
     )
     .expect("gam NUTS sampling over Gaussian/identity posterior");

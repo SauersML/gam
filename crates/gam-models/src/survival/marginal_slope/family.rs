@@ -25,7 +25,7 @@ pub(crate) struct SurvivalMarginalSlopeFamilyHyperState {
     /// Kept bitwise aligned with the family tail of `CustomFamilyHyperLayout`
     /// so a workspace cannot accidentally reuse row geometry from a
     /// neighbouring outer probe.
-    family_values: Array1<f64>,
+    pub(crate) family_values: Array1<f64>,
     pub(crate) baseline_geometry:
         Option<Arc<crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry>>,
 }
@@ -63,66 +63,6 @@ impl SurvivalMarginalSlopeFamilyHyperState {
             family_values: Array1::from_vec(family_values),
             baseline_geometry,
         })
-    }
-
-    /// Absorb the family-owned hyper coordinates into a persistent warm-start
-    /// key (#3697): the role map, the realized coordinate values and the whole
-    /// baseline offset geometry. The geometry's `baseline_config` is the recipe
-    /// its arrays were evaluated from at `theta`; it reaches the family only
-    /// through those arrays, which are hashed value by value.
-    pub(crate) fn fingerprint_into(&self, hasher: &mut gam_runtime::warm_start::Fingerprinter) {
-        let Self {
-            baseline_axis_count,
-            log_sigma_axis,
-            family_values,
-            baseline_geometry,
-        } = self;
-        hasher.write_usize(*baseline_axis_count);
-        match log_sigma_axis {
-            None => hasher.write_bool(false),
-            Some(axis) => {
-                hasher.write_bool(true);
-                hasher.write_usize(*axis);
-            }
-        }
-        hasher.write_f64_array1(family_values);
-        let Some(geometry) = baseline_geometry else {
-            hasher.write_bool(false);
-            return;
-        };
-        hasher.write_bool(true);
-        let crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry {
-            baseline_config: _,
-            theta,
-            offset_entry,
-            offset_exit,
-            derivative_offset_exit,
-            offset_entry_theta_first,
-            offset_exit_theta_first,
-            derivative_offset_exit_theta_first,
-            offset_entry_theta_second,
-            offset_exit_theta_second,
-            derivative_offset_exit_theta_second,
-        } = geometry.as_ref();
-        hasher.write_f64_array1(theta);
-        hasher.write_f64_array1(offset_entry);
-        hasher.write_f64_array1(offset_exit);
-        hasher.write_f64_array1(derivative_offset_exit);
-        hasher.write_f64_array2(offset_entry_theta_first);
-        hasher.write_f64_array2(offset_exit_theta_first);
-        hasher.write_f64_array2(derivative_offset_exit_theta_first);
-        for second in [
-            offset_entry_theta_second,
-            offset_exit_theta_second,
-            derivative_offset_exit_theta_second,
-        ] {
-            for &extent in second.shape() {
-                hasher.write_usize(extent);
-            }
-            for &value in second.iter() {
-                hasher.write_f64(value);
-            }
-        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -236,20 +176,10 @@ pub(crate) struct SurvivalMarginalSlopeFamily {
     pub(crate) time_wiggle_knots: Option<Array1<f64>>,
     pub(crate) time_wiggle_degree: Option<usize>,
     pub(crate) time_wiggle_ncols: usize,
-    /// Per-row cache of the previous PIRLS iter's converged intercepts. Two
-    /// slots per row: `[entry_q0, exit_q1]`. Across consecutive PIRLS
-    /// iterations β changes only a little, so the previously-converged `a` is
-    /// an excellent initial guess for the calibration root and typically lets
-    /// the solver finish in ~1–2 iterations versus the rigid closed-form seed
-    /// which can be many bracket-expansion steps away. Slots are initialised
-    /// to `NaN` (sentinel for "not yet solved") and overwritten with the
-    /// converged intercept on every successful call.
-    ///
-    /// Set to `None` for unit-test fixtures that build a
-    /// `SurvivalMarginalSlopeFamily` directly without running the full fit
-    /// pipeline; production paths go through `make_family` which initialises
-    /// the cache to length-`n`. When `None`, the solver behaves exactly as it
-    /// did before the warm-start machinery was added (closed-form rigid seed).
+    /// Per-row intercepts of the previous evaluation, `[entry, exit]`, as the
+    /// first guess of the calibration root; `NaN` until solved. `None` in
+    /// fixtures that build a family directly, which seeds from the rigid
+    /// closed form.
     pub(crate) intercept_warm_starts: Option<Arc<SurvivalInterceptWarmStartCache>>,
     /// The fit's pool of runtime-sized FLEX jet arenas, drawn on by the
     /// third-order directional contractions and the order-≤2 timepoint builder.
@@ -268,127 +198,6 @@ pub(crate) struct SurvivalMarginalSlopeFamily {
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// Fingerprint of everything that defines this family's penalized inner
-    /// objective, for the persistent warm-start key (#3697). A key hit returns
-    /// the cached mode, log-likelihood and log-determinants without
-    /// re-evaluating them, so any field that changes the likelihood and is
-    /// missing here serves one model's evidence to another.
-    ///
-    /// The family is destructured exhaustively: a field added later is a
-    /// compile error here until it is either hashed or named as not part of
-    /// the likelihood. The two fields ignored are solver scratch, not model:
-    /// the intercept warm starts only seed the calibration root, which is
-    /// solved to convergence regardless, and the jet arenas are memory pools.
-    pub(crate) fn likelihood_fingerprint(&self) -> Result<String, String> {
-        use gam_custom_family::hash_cf_design_matrix;
-        let Self {
-            n,
-            event,
-            weights,
-            z,
-            score_covariance,
-            gaussian_frailty_sd,
-            family_hyper,
-            derivative_guard,
-            design_entry,
-            design_exit,
-            design_derivative_exit,
-            offset_entry,
-            offset_exit,
-            derivative_offset_exit,
-            entry_at_origin,
-            marginal_design,
-            slope_layout,
-            score_warp,
-            link_dev,
-            influence_absorber,
-            time_linear_constraints,
-            time_wiggle_knots,
-            time_wiggle_degree,
-            time_wiggle_ncols,
-            intercept_warm_starts: _,
-            flex_jet_arenas: _,
-            jeffreys_armed,
-            latent_law,
-        } = self;
-        let mut hasher = gam_runtime::warm_start::Fingerprinter::new();
-        hasher.write_str("survival-marginal-slope-family");
-        hasher.write_usize(*n);
-        hasher.write_f64_array1(event);
-        hasher.write_f64_array1(weights);
-        hasher.write_f64_array2(z);
-        score_covariance.fingerprint_into(&mut hasher)?;
-        match gaussian_frailty_sd {
-            Some(value) => {
-                hasher.write_bool(true);
-                hasher.write_f64(*value);
-            }
-            None => hasher.write_bool(false),
-        }
-        family_hyper.fingerprint_into(&mut hasher);
-        hasher.write_f64(*derivative_guard);
-        hash_cf_design_matrix(&mut hasher, design_entry)?;
-        hash_cf_design_matrix(&mut hasher, design_exit)?;
-        hash_cf_design_matrix(&mut hasher, design_derivative_exit)?;
-        hasher.write_f64_array1(offset_entry);
-        hasher.write_f64_array1(offset_exit);
-        hasher.write_f64_array1(derivative_offset_exit);
-        hasher.write_usize(entry_at_origin.len());
-        for &at_origin in entry_at_origin.iter() {
-            hasher.write_bool(at_origin);
-        }
-        hash_cf_design_matrix(&mut hasher, marginal_design)?;
-        slope_layout.fingerprint_into(&mut hasher)?;
-        for deviation in [score_warp, link_dev] {
-            match deviation {
-                Some(runtime) => {
-                    hasher.write_bool(true);
-                    runtime.fingerprint_into(&mut hasher);
-                }
-                None => hasher.write_bool(false),
-            }
-        }
-        match influence_absorber {
-            Some(columns) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array2(columns);
-            }
-            None => hasher.write_bool(false),
-        }
-        match time_linear_constraints {
-            Some(LinearInequalityConstraints { a, b }) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array2(a);
-                hasher.write_f64_array1(b);
-            }
-            None => hasher.write_bool(false),
-        }
-        match time_wiggle_knots {
-            Some(knots) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array1(knots);
-            }
-            None => hasher.write_bool(false),
-        }
-        match time_wiggle_degree {
-            Some(degree) => {
-                hasher.write_bool(true);
-                hasher.write_usize(*degree);
-            }
-            None => hasher.write_bool(false),
-        }
-        hasher.write_usize(*time_wiggle_ncols);
-        hasher.write_bool(*jeffreys_armed);
-        match latent_law {
-            Some(law) => {
-                hasher.write_bool(true);
-                law.fingerprint_into(&mut hasher)?;
-            }
-            None => hasher.write_bool(false),
-        }
-        Ok(hasher.finish_hex())
-    }
-
     /// The weight of the row's entry survival factor `log Φ(−η₀)`: the row's
     /// prior weight for a delayed entry, `0` for an entry at the time origin.
     #[inline]
@@ -456,48 +265,28 @@ impl SurvivalMarginalSlopeFamily {
         }
     }
 
-    /// Whether the ψ workspace installs a second-order pair calculus for every pair of this
-    /// family's ψ coordinates beside `design_axes` design axes; see
-    /// [`second_order_psi_pairs_served`] (gam#2765).
-    pub(crate) fn psi_second_order_pairs_served(&self, design_axes: usize) -> bool {
-        second_order_psi_pairs_served(
-            self.family_hyper.baseline_axis_count,
-            self.family_hyper.log_sigma_axis.is_some(),
-            design_axes,
-            !self.per_z_slope_active() && (self.flex_active() || self.flex_timewiggle_active()),
-        )
+    /// Whether every ψ pair of a fit with `design_axes` design coordinates has exact curvature,
+    /// `armed` with the Jeffreys term or without it. The row composition serves every pair and
+    /// every ψ-mixed third information derivative of a single-slope frame, except for a learned
+    /// log σ beside another coordinate or under the Jeffreys term. The Jeffreys completion the
+    /// closed-form rigid frame prices has no chart-by-design pair. Declaring curvature where a
+    /// pair is missing would refuse every trial point that asks for it (gam#2765, gam#3201).
+    pub(crate) fn psi_curvature_served(&self, design_axes: usize, armed: bool) -> bool {
+        let charts = self.family_hyper.baseline_axis_count;
+        let sigma = self.family_hyper.log_sigma_axis.is_some();
+        let priced = armed && self.jeffreys_completion_outer_derivatives().is_some();
+        !self.per_z_slope_active()
+            && !(sigma && (armed || charts + design_axes > 0))
+            && !(priced && charts > 0 && design_axes > 0)
     }
 
-    /// Whether the rigid frame serves every ψ-mixed third information derivative an armed
-    /// Jeffreys objective's exact outer Hessian reads. Design and baseline-chart axes have
-    /// closed forms there; a learned log σ has none along a coefficient direction, and the ψ
-    /// workspace refuses it (gam#2765).
-    pub(crate) fn rigid_psi_jeffreys_third_served(&self) -> bool {
-        self.rigid_third_information_available() && self.family_hyper.log_sigma_axis.is_none()
-    }
-
-    /// Whether the ζ composition of `timewiggle_third` serves every ψ-mixed third information
-    /// derivative an armed Jeffreys objective's exact outer Hessian reads under a time wiggle.
-    /// Design axes (gam#2893) and baseline-chart axes (gam#3061) have ζ closed forms; a learned
-    /// log σ has none.
-    pub(crate) fn timewiggle_psi_jeffreys_third_served(&self) -> bool {
-        self.timewiggle_zeta_fifth_available() && self.family_hyper.log_sigma_axis.is_none()
-    }
-
-    /// Memoize the dense form of each operator-backed covariate design the
-    /// rigid row kernel reads one row at a time (gnomon#2337).
+    /// Keep one dense copy of each operator-backed covariate design that the
+    /// rigid row kernel reads row by row, shared by every clone of the design.
     ///
-    /// Every gradient, Hessian-vector product and Hessian diagonal pass reads
-    /// the marginal and time-constant slope designs row by row
-    /// (`jacobian_action`, `jacobian_transpose_action`,
-    /// `add_diagonal_quadratic`). A gauged Duchon design is a coefficient
-    /// transform over a stacked block operator, so each of those reads streams
-    /// one row through the operator stack — allocations and a one-row GEMM per
-    /// row, per design, per pass — and the allocator serializes the row-parallel
-    /// passes. The governed memo keeps one ledger-charged dense copy shared by
-    /// every clone of the design, so this family and every workspace built from
-    /// it read rows from that copy. A refusal (construction policy, byte cap or
-    /// joint-ledger pressure) keeps the streamed storage the design already had.
+    /// Streaming single rows through an operator stack allocates per row, and
+    /// the allocator then serializes the row-parallel passes. The copy is
+    /// charged to the memory ledger; where the ledger refuses it, the design
+    /// keeps its streamed storage.
     pub(crate) fn memoize_operator_backed_designs(&self) {
         let designs = std::iter::once(("marginal", &self.marginal_design)).chain(
             self.slope_layout
@@ -699,7 +488,6 @@ pub(crate) struct ThetaHints {
     pub(crate) slope_beta: Option<Array1<f64>>,
     pub(crate) score_warp_beta: Option<Array1<f64>>,
     pub(crate) link_dev_beta: Option<Array1<f64>>,
-    pub(crate) influence_beta: Option<Array1<f64>>,
 }
 
 impl SurvivalMarginalSlopeFamily {
@@ -811,54 +599,5 @@ impl SurvivalMarginalSlopeFamily {
             ));
         }
         Ok(z_tilde.row(row).dot(gamma))
-    }
-}
-
-/// Whether the survival marginal-slope ψ workspace installs a second-order pair calculus for
-/// every pair of a θ with these ψ coordinates. `second_order_terms` serves (design, design),
-/// (log σ, log σ) and (baseline chart, baseline chart) pairs, a (chart, design) pair only
-/// through the FLEX family program, and nothing for a learned log σ beside any other axis. An
-/// exact outer Hessian over such a θ reads every pair, so declaring one there would refuse
-/// every trial point that asks for curvature (gam#2765).
-pub(crate) fn second_order_psi_pairs_served(
-    baseline_axes: usize,
-    learned_log_sigma: bool,
-    design_axes: usize,
-    baseline_design_through_flex: bool,
-) -> bool {
-    !(learned_log_sigma && baseline_axes + design_axes > 0)
-        && (baseline_axes == 0 || design_axes == 0 || baseline_design_through_flex)
-}
-
-#[cfg(test)]
-mod psi_curvature_declaration_tests {
-    use super::*;
-
-    /// gam#2765: the pairs `second_order_terms` installs. Before this predicate the outer
-    /// Hessian declaration accepted every refused row below on the rigid frame, whatever the
-    /// ψ roles were.
-    #[test]
-    fn second_order_psi_pairs_served_matches_the_installed_pair_calculus_2765() {
-        // (baseline chart axes, learned log σ, design axes, chart×design through FLEX)
-        let served = [
-            ((2, false, 0, false), true), // Weibull chart alone: the #2765 recovery fixture
-            ((0, false, 3, false), true), // design axes alone
-            ((0, true, 0, false), true),  // learned log σ alone
-            ((2, false, 2, true), true),  // chart beside design through the FLEX program
-        ];
-        let refused = [
-            ((2, true, 0, false), false),  // log σ beside a chart axis
-            ((0, true, 2, false), false),  // log σ beside a design axis
-            ((2, false, 2, false), false), // rigid chart beside a design axis
-            ((2, true, 2, true), false),   // log σ refuses through FLEX too
-        ];
-        for ((baseline, sigma, design, through_flex), expected) in served.into_iter().chain(refused)
-        {
-            assert_eq!(
-                second_order_psi_pairs_served(baseline, sigma, design, through_flex),
-                expected,
-                "baseline={baseline} log_sigma={sigma} design={design} through_flex={through_flex}"
-            );
-        }
     }
 }

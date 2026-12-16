@@ -4,8 +4,8 @@
 //! REML / LAML over Gaussian, binomial, Poisson, and Gamma GLMs, plus
 //! location-scale, survival, marginal-slope, and response-geometry
 //! extensions. Smoothing parameters are selected automatically;
-//! posterior sampling uses NUTS where supported with a Gaussian Laplace
-//! fallback elsewhere.
+//! posterior sampling is exact for GLMs and survival models (Hamiltonian Monte
+//! Carlo) and draws from the Gaussian Laplace approximation elsewhere.
 //!
 //! ## Other front ends
 //!
@@ -56,10 +56,9 @@ pub mod getting_started {
 }
 
 /// Register the engine's cross-crate hooks (GPU dispatch, the higher-order
-/// LAML corrector, the rho-posterior escalator). Idempotent: only the first
-/// call has effect. [`fit_from_formula`], [`fit_from_formula_with_notes`] and
-/// [`fit_model`] do this themselves. A program that calls lower-level fits
-/// calls this first.
+/// LAML corrector). Idempotent: only the first call has effect.
+/// [`fit_from_formula`], [`fit_from_formula_with_notes`] and [`fit_model`] do
+/// this themselves. A program that calls lower-level fits calls this first.
 ///
 /// Parallelism needs no setup. Every entry point runs its computation on the
 /// process's own worker pool through [`parallel::install`], which builds the
@@ -85,18 +84,14 @@ pub fn init_parallelism() {
             crate::gpu::linalg_dispatch::CudaGemmDispatch,
         ));
         // Register the deterministic block-local higher-order LAML corrector
-        // and the post-fit rho-posterior escalator into their neutral
-        // problem-tier contracts. The former uses paired Gauss-Hermite rules,
-        // not sampled draws: its value, analytic rho derivative, and numerical
-        // error certificate are all deterministic functions of the fit.
+        // into its neutral problem-tier contract. It uses paired Gauss-Hermite
+        // rules, not sampled draws: its value, analytic rho derivative, and
+        // numerical error certificate are all deterministic functions of the fit.
         drop(
             gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
                 gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
             )),
         );
-        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-        ));
     });
 }
 
@@ -140,7 +135,6 @@ mod hook_tests {
         assert!(fit.is_ok());
         assert!(gam_linalg::gpu_hook::gpu_dispatch().is_some());
         assert!(gam_problem::laplace_sampler_contract::laplace_marginal_corrector().is_some());
-        assert!(gam_problem::rho_posterior::rho_posterior_escalator().is_some());
     }
 }
 
@@ -155,7 +149,7 @@ pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.
 pub use gam_predict as predict;
 pub use gam_problem::types;
-pub use gam_runtime::{parallel, resource, warm_start};
+pub use gam_runtime::{parallel, resource};
 pub use gam_solve::{model_types, psis};
 /// Estimation: PIRLS, REML/LAML and the outer optimizer, plus the formula-level
 /// fit orchestration that sits above them.
@@ -175,7 +169,7 @@ pub use gam_data as data;
 pub use gam_data::{encode_recordswith_inferred_schema, load_csvwith_inferred_schema};
 pub use gam_linalg::{faer_ndarray, matrix, utils};
 pub use gam_problem::{
-    ErrorCategory, FailureCategory, InverseLink, SeparableCellMeasure, StandardLink,
+    ErrorCategory, FailureCategory, InverseLink, StandardLink,
     TerminalInnerModeEvidence, checked_exp_log_strength, checked_log_strength,
 };
 pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};

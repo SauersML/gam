@@ -47,6 +47,37 @@ fn survival_ls_third_directional_all_axes_matches_difference_of_second_2677() {
         )
         .expect("third directional derivative");
         assert_eq!(axes.len(), beta.len(), "{distribution:?}: one matrix per axis");
+        // Walking every row `repeats` times crosses row chunks and must give `repeats` times
+        // the one-pass sum.
+        let n = gam_math::jet_tower::RowProgram::n_rows(&kernel);
+        let repeats = 2 * gam_problem::outer_subsample::ARROW_ROW_CHUNK / n + 1;
+        let repeated = row_kernel_third_directional_derivative_all_axes(
+            &kernel,
+            &RowSet::Subsample {
+                rows: Arc::new(
+                    (0..n * repeats)
+                        .map(|k| gam_problem::outer_subsample::WeightedOuterRow {
+                            index: k % n,
+                            weight: 1.0,
+                            stratum: 0,
+                        })
+                        .collect(),
+                ),
+                n_full: n,
+            },
+            u.as_slice().expect("contiguous u"),
+            v.as_slice().expect("contiguous v"),
+        )
+        .expect("third directional derivative over repeated rows");
+        for (many, one) in repeated.iter().zip(&axes) {
+            for (&got, &single) in many.iter().zip(one) {
+                let want = repeats as f64 * single;
+                assert!(
+                    (got - want).abs() <= 1.0e-10 * (1.0 + want.abs()),
+                    "{distribution:?}: {repeats} walks gave {got:+.15e}, expected {want:+.15e}"
+                );
+            }
+        }
         let second_at = |axis: usize, t: f64| {
             let mut moved = beta;
             moved[axis] += t;
@@ -96,7 +127,6 @@ fn survival_ls_third_directional_all_axes_matches_difference_of_second_2677() {
 /// hook on the non-wiggle row kernel.
 #[test]
 fn survival_ls_contracted_trace_hessian_matches_pairwise_second_directional_2668() {
-    use crate::custom_family::CustomFamily;
     use crate::row_kernel::{RowSet, row_kernel_contracted_trace_hessian};
 
     let weight = array![[0.9, -0.3, 0.45], [0.2, -1.1, 0.35], [-0.6, 0.25, 0.7]];
@@ -108,10 +138,6 @@ fn survival_ls_contracted_trace_hessian_matches_pairwise_second_directional_2668
     ] {
         let family = survival_exact_newton_test_familywith_inverse_link(
             residual_distribution_inverse_link(distribution),
-        );
-        assert!(
-            family.joint_jeffreys_information_contracted_trace_hessian_available(),
-            "{distribution:?}: the non-wiggle row kernel must advertise the fused contraction"
         );
         let states = survival_exact_newton_test_states(&family, 0.3, -0.4, 0.2);
         let dynamic = family

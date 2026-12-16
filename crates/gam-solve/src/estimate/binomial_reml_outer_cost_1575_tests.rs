@@ -351,14 +351,12 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2; N_SMOOTH],
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -418,9 +416,6 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
     let value_at = |state: &RemlState<'_>, rho: &Array1<f64>| -> (Option<f64>, String) {
         match state.compute_outer_eval_with_order(rho, crate::rho_optimizer::OuterEvalOrder::Value) {
             Ok(eval) if eval.cost.is_finite() => (Some(eval.cost), format!("{:.12e}", eval.cost)),
-            Ok(eval) if eval.cost == f64::INFINITY => {
-                (None, "INFEASIBLE (+inf cost)".to_string())
-            }
             Ok(eval) => (None, format!("NON-FINITE cost {}", eval.cost)),
             Err(err) => (None, format!("ERR {err}")),
         }
@@ -535,14 +530,12 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2; N_SMOOTH],
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -704,14 +697,12 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2; N_SMOOTH],
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")
@@ -928,14 +919,12 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1e-7,
         nullspace_dims: vec![2; N_SMOOTH],
         linear_constraints: None,
         firth_bias_reduction: Some(false),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let cfg = super::external_options::resolved_external_config(&ext)
         .expect("the binomial/logit external config resolves")

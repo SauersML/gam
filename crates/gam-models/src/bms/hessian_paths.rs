@@ -815,6 +815,100 @@ pub(super) struct CachedDenestedCellMoments {
     pub(super) state: exact_kernel::CellDerivativeMomentState,
 }
 
+/// The kernel's derivative contractions over one cell, of coefficient polynomials in the
+/// global `z`.
+impl CachedDenestedCellMoments {
+    pub(super) fn first(
+        &self,
+        r: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_first_derivative_from_moments(
+            r,
+            &self.state.moments,
+        )
+    }
+
+    pub(super) fn second(
+        &self,
+        cell: exact_kernel::DenestedCubicCell,
+        r: &[f64],
+        s: &[f64],
+        rs: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_second_derivative_from_moments(
+            cell,
+            r,
+            s,
+            rs,
+            &self.state.moments,
+        )
+    }
+
+    pub(super) fn third(
+        &self,
+        cell: exact_kernel::DenestedCubicCell,
+        r: &[f64],
+        s: &[f64],
+        t: &[f64],
+        rs: &[f64],
+        rt: &[f64],
+        st: &[f64],
+        rst: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_third_derivative_from_moments(
+            cell,
+            r,
+            s,
+            t,
+            rs,
+            rt,
+            st,
+            rst,
+            &self.state.moments,
+        )
+    }
+
+    pub(super) fn fourth(
+        &self,
+        cell: exact_kernel::DenestedCubicCell,
+        r: &[f64],
+        s: &[f64],
+        t: &[f64],
+        u: &[f64],
+        rs: &[f64],
+        rt: &[f64],
+        ru: &[f64],
+        st: &[f64],
+        su: &[f64],
+        tu: &[f64],
+        rst: &[f64],
+        rsu: &[f64],
+        rtu: &[f64],
+        stu: &[f64],
+        rstu: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_fourth_derivative_from_moments(
+            cell,
+            r,
+            s,
+            t,
+            u,
+            rs,
+            rt,
+            ru,
+            st,
+            su,
+            tu,
+            rst,
+            rsu,
+            rtu,
+            stu,
+            rstu,
+            &self.state.moments,
+        )
+    }
+}
+
 /// Pre-built per-row cell moments for the current β snapshot. Built once at
 /// the top of the joint-Newton cycle (after row intercepts are solved) and
 /// reused by every gradient/Hessian/Hv/diagonal/derivative-tensor pass at the
@@ -1156,10 +1250,10 @@ pub(super) fn require_selected_cuda_gram_result<T>(
 ///
 /// This is the biobank-scale lever: the BMS rigid fit's dominant work is the
 /// repeated chunked `Xᵀ diag(w) X` Gram over `n ≈ 356k` rows. When a CUDA
-/// device is enabled and present under the process-wide GPU policy, and
-/// the per-chunk reduction work clears the device flop floor
-/// (`xtwx_target_is_gpu`, keyed on `(rows, cols)`), the symmetric crossprod is
-/// dispatched to cuBLAS f64 GEMM via [`gam_gpu::blas::xt_diag_x_cuda`].
+/// device is enabled and present under the process-wide GPU policy, and the
+/// chunk is [worth it](gam_gpu::linalg_dispatch::DispatchOp::is_worth_a_device),
+/// the symmetric crossprod is dispatched to cuBLAS f64 GEMM via
+/// [`gam_gpu::blas::xt_diag_x_cuda`].
 /// Returns `Ok(None)` only when CPU was chosen before CUDA admission (no CUDA
 /// runtime or below threshold), `Ok(Some(gram))` on success, and `Err` when an
 /// admitted device execution returns no result.
@@ -1181,10 +1275,7 @@ fn try_gpu_xt_diag_x<S: ndarray::Data<Elem = f64>>(
     else {
         return Ok(None);
     };
-    // The chunk is a materialized dense row block here (the caller already
-    // resolved the design to dense views / owned chunks before calling), so
-    // `materialized = true`.
-    if !runtime.policy().xtwx_target_is_gpu(rows, cols, true) {
+    if !(gam_gpu::linalg_dispatch::DispatchOp::XtDiagX { n: rows, p: cols }).is_worth_a_device() {
         return Ok(None);
     }
     require_selected_cuda_gram_result(
@@ -1218,9 +1309,9 @@ fn try_gpu_xt_diag_x<S: ndarray::Data<Elem = f64>>(
 /// GPU-routed `Xᵀ diag(w) Y` cross-Gram for one materialized row chunk.
 ///
 /// Companion to [`try_gpu_xt_diag_x`] for the marginal↔slope cross block
-/// (`h_mg`). Gates on `xtwy_target_is_gpu` (keyed on `(rows, p_x, q)`) and
-/// dispatches to [`gam_gpu::blas::xt_diag_y_cuda`]. CPU is chosen only before
-/// admission; an admitted CUDA execution that returns no result is an error.
+/// (`h_mg`), with the same size gate, dispatched to
+/// [`gam_gpu::blas::xt_diag_y_cuda`]. CPU is chosen only before admission; an
+/// admitted CUDA execution that returns no result is an error.
 #[cfg(target_os = "linux")]
 fn try_gpu_xt_diag_y<SX: ndarray::Data<Elem = f64>, SY: ndarray::Data<Elem = f64>>(
     x: &ndarray::ArrayBase<SX, ndarray::Ix2>,
@@ -1242,7 +1333,7 @@ fn try_gpu_xt_diag_y<SX: ndarray::Data<Elem = f64>, SY: ndarray::Data<Elem = f64
     else {
         return Ok(None);
     };
-    if !runtime.policy().xtwy_target_is_gpu(rows, p_x, q, true) {
+    if !(gam_gpu::linalg_dispatch::DispatchOp::XtDiagY { n: rows, px: p_x, q }).is_worth_a_device() {
         return Ok(None);
     }
     require_selected_cuda_gram_result(

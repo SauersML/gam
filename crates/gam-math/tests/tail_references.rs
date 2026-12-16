@@ -43,7 +43,7 @@ fn assert_table(name: &str, table: &'static str, evaluate: impl Fn(&[&str]) -> (
         }
     }
     assert!(count > 0, "{name}: empty table");
-    println!("{name}: {count} rows, worst relative error {worst:.3e}");
+    eprintln!("{name}: {count} rows, worst relative error {worst:.3e}");
     assert!(failures.is_empty(), "{name}: {} of {count} rows off by more than {RELATIVE_ACCURACY:e}:\n{}", failures.len(), failures.join("\n"));
 }
 

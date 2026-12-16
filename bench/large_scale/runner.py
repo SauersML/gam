@@ -1512,18 +1512,13 @@ _OUTER_EVAL_END_PATTERN = re.compile(
 # means the cascade had to escalate, which is startup cost at scale.
 
 # κ-optimization driver instrumentation: one `[KAPPA-PHASE]` per closure
-# invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit. Two summary
-# variants are emitted (the exact-joint driver prefixes `n_rows=` and
-# adds its failure counts), so the fields are captured by NAME rather
-# than by position — a positional read would silently shift by one
-# against the longer variant.
+# invocation plus a `[KAPPA-PHASE-SUMMARY]` at exit.
 _KAPPA_PHASE_PATTERN = re.compile(
-    r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)(?:\s+order=\S+)?"
-    r"(?:\s+design_revision=\S+)?"
+    r"\[KAPPA-PHASE\]\s+phase=(\w+)\s+call=(\d+)\s+order=\S+\s+design_revision=\S+"
     r"\s+theta_norm=\S+\s+log_kappa_norm=\S+\s+elapsed_s=([\d.]+)"
 )
 _KAPPA_PHASE_SUMMARY_PATTERN = re.compile(
-    r"\[KAPPA-PHASE-SUMMARY\]\s+(?:n_rows=(?P<n_rows>\d+)\s+)?"
+    r"\[KAPPA-PHASE-SUMMARY\]\s+n_rows=(?P<n_rows>\d+)\s+"
     r"log_kappa_dim=(?P<log_kappa_dim>\d+)\s+"
     r"n_cost=(?P<n_cost>\d+)\s+cost_total_s=(?P<cost_total_s>[\d.]+)\s+"
     r"n_eval=(?P<n_eval>\d+)\s+eval_total_s=(?P<eval_total_s>[\d.]+)\s+"

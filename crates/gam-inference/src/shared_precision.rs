@@ -11,11 +11,11 @@
 //! the block's penalty in the fit's coefficient frame and `m` its centre (the
 //! gauge's affine shift, see [`penalty_posterior_moments`]). The fit's
 //! likelihood is scaled by `1/c_f`,
-//! where `c_f` is [`UnifiedFitResult::coefficient_covariance_scale`] (`σ̂²` for
+//! where `c_f` is [`gam_solve::estimate::UnifiedFitResult::coefficient_covariance_scale`] (`σ̂²` for
 //! the profiled Gaussian, `1` for every family whose working weights carry the
 //! dispersion), so the Gaussian prior the penalty encodes has precision
 //! `λ_f S_b / c_f` and the Laplace posterior is `N(β̂, Vb)` with
-//! `Vb = c_f H⁻¹` ([`UnifiedFitResult::beta_covariance`]).
+//! `Vb = c_f H⁻¹` ([`gam_solve::estimate::UnifiedFitResult::beta_covariance`]).
 //!
 //! The penalty is always on the function, never on the coefficients (SPEC:
 //! "Penalties must always be on the final function itself, never on the model
@@ -56,8 +56,7 @@
 use crate::model::FittedModel;
 use gam_models::inference::saved_summary::saved_predictor_designs;
 use gam_models::survival::predict::saved_fit_result;
-use gam_solve::estimate::UnifiedFitResult;
-use ndarray::{Array1, ArrayView1, ArrayView2, s};
+use ndarray::{ArrayView1, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -127,28 +126,6 @@ fn penalty_moments(
     (quadratic, trace)
 }
 
-/// The centre `m` the fit's penalty on `columns` is measured from, returned as
-/// `β̂ − m`.
-///
-/// A coefficient gauge `β = Tθ + a` centres its active penalty `θᵀS_θθ` at
-/// the shift `a` in the saved frame
-/// ([`UnifiedFitResult::beta_from_gauge_shift`]). It is the only centre a
-/// block carries: no route builds a penalty with a coefficient prior mean, so
-/// an unshifted block is centred at the origin.
-fn centred_block(
-    fit: &UnifiedFitResult,
-    gauge_centred: &Array1<f64>,
-    columns: std::ops::Range<usize>,
-) -> Array1<f64> {
-    let raw = fit.beta.slice(s![columns.clone()]);
-    let shifted = gauge_centred.slice(s![columns]);
-    if raw.iter().zip(shifted.iter()).any(|(r, g)| r != g) {
-        shifted.to_owned()
-    } else {
-        raw.to_owned()
-    }
-}
-
 /// The posterior moments of every penalty block of a saved fit, in the fit's
 /// flat penalty order.
 ///
@@ -159,12 +136,6 @@ fn centred_block(
 pub fn penalty_posterior_moments(
     model: &FittedModel,
 ) -> Result<Vec<PenaltyPosteriorMoments>, String> {
-    if let Some((feature_column, _)) = model.saved_spline_scan().map_err(|err| err.to_string())? {
-        return Err(format!(
-            "the model is an O(n) spline-scan fit of s({feature_column}), which keeps no \
-             coefficient covariance, so its penalty posterior moments are not available"
-        ));
-    }
     let fit = saved_fit_result(model)?;
     let p = fit.beta.len();
     let covariance = fit.beta_covariance().ok_or_else(|| {
@@ -185,6 +156,8 @@ pub fn penalty_posterior_moments(
             "the fit's coefficient covariance scale must be finite and positive, got {scale}"
         ));
     }
+    // A coefficient gauge `β = Tθ + a` centres its penalty at the shift `a`, the only
+    // centre a penalty block has.
     let gauge_centred = fit.beta_from_gauge_shift()?;
     let mut moments = Vec::new();
     for predictor in saved_predictor_designs(model, fit, "penalty posterior moments")? {
@@ -221,7 +194,7 @@ pub fn penalty_posterior_moments(
                     penalty.local.ncols()
                 ));
             }
-            let centre = centred_block(fit, &gauge_centred, columns.clone());
+            let centre = gauge_centred.slice(s![columns.clone()]);
             let (quadratic_form, trace_penalty_covariance) = penalty_moments(
                 penalty.local.view(),
                 centre.view(),

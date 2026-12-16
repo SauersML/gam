@@ -174,43 +174,24 @@ impl LinkFunction {
     /// [`Self::name`] that means the same link (SPEC R25: one spelling per
     /// behavior). [`UnknownLinkName`] names the canonical spelling when a
     /// caller writes one of these.
-    const REMOVED_SPELLINGS: [(&'static str, Self); 5] = [
+    const REMOVED_SPELLINGS: [(&'static str, Self); 8] = [
         ("1/mu", Self::Inverse),
         ("1/mu^2", Self::InverseSquared),
         ("inv-squared", Self::InverseSquared),
         ("inv_squared", Self::InverseSquared),
         ("betalogistic", Self::BetaLogistic),
+        ("binomial-logit", Self::Logit),
+        ("binomial-probit", Self::Probit),
+        ("binomial-cloglog", Self::CLogLog),
     ];
 
-    /// The binomial links' family-qualified names (`binomial-probit`), so a
-    /// `--family` value is also a valid `--link` / `link(type=...)` / `link=`.
-    const fn family_qualified_name(self) -> Option<&'static str> {
-        match self {
-            Self::Logit => Some("binomial-logit"),
-            Self::Probit => Some("binomial-probit"),
-            Self::CLogLog => Some("binomial-cloglog"),
-            Self::LogLog
-            | Self::Cauchit
-            | Self::Sas
-            | Self::BetaLogistic
-            | Self::Identity
-            | Self::Log
-            | Self::Sqrt
-            | Self::Inverse
-            | Self::InverseSquared => None,
-        }
-    }
-
-    /// Parse a link name: one of the canonical [`Self::name`]s (or a binomial
-    /// link's family-qualified name), compared case-insensitively. Returns
-    /// `None` for any other spelling; callers report it through
-    /// [`UnknownLinkName`], whose message lists [`Self::ALL`] and names the
-    /// canonical spelling of a removed one.
+    /// Parse a link name: one of the canonical [`Self::name`]s, compared
+    /// case-insensitively. Returns `None` for any other spelling; callers report
+    /// it through [`UnknownLinkName`], whose message lists [`Self::ALL`] and names
+    /// the canonical spelling of a removed one.
     pub fn from_name(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|link| {
-            link.name() == normalized || link.family_qualified_name() == Some(normalized.as_str())
-        })
+        Self::ALL.into_iter().find(|link| link.name() == normalized)
     }
 
     /// The canonical link a refused spelling stands for: a removed alias, or
@@ -575,7 +556,7 @@ fn legality_probe(link: LinkFunction) -> InverseLink {
     }
 }
 
-/// Fixed prior family for smoothing parameters in joint HMC refinement.
+/// Prior family for the smoothing parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RhoPrior {
     Flat,
@@ -777,22 +758,12 @@ impl RhoPrior {
 /// proper prior on `ρ` makes the shipped deterministic criterion
 /// `REML + Σ_k ρ_k²/(2 sd²)` — MAP in `ρ` — which is a different estimator,
 /// not a stabilised version of the same one. `gam-custom-family` has always
-/// passed `Flat` explicitly at its entry point for exactly this reason; the
-/// `gam-models` / CLI / Python path reached the same solver through
-/// `FitOptions::default()` and inherited a prior the enum's own doc comment
-/// scopes to *joint HMC refinement* (#2450).
+/// passed `Flat` explicitly at its entry point for exactly this reason (#2450).
 ///
-/// **The sampler does not lose its prior by this.** A flat prior on `ρ` gives
-/// an IMPROPER joint posterior — as `ρ → ∞` the REML criterion tends to the
-/// finite λ=∞ face value, so `exp(−V)` does not decay and `∫dρ` diverges — and
-/// that is precisely why joint HMC needs a proper one. The runtime already
-/// separates the two: `rho_prior_distribution_correction` adds the
-/// weakly-informative penalized-complexity default at the boundary for consumers
-/// that need a *distribution* (such as joint-HMC refinement), while
-/// the REML/LAML objective evaluates those same configured coordinates directly
-/// as exact zero. One default cannot serve both questions; `Flat` is the answer
-/// to "what criterion am I minimizing", and the sampler's answer is derived at
-/// the sampling boundary rather than shared with fitting.
+/// A flat prior on `ρ` gives an IMPROPER joint posterior: as `ρ → ∞` the REML
+/// criterion tends to the finite λ=∞ face value, so `exp(−V)` does not decay and
+/// `∫dρ` diverges. A caller that needs a *distribution* over `ρ` must configure a
+/// proper prior.
 impl Default for RhoPrior {
     fn default() -> Self {
         Self::Flat
@@ -2001,7 +1972,6 @@ impl LikelihoodSpec {
         )
     }
 
-
     #[inline]
     pub fn binomial_mixture(state: MixtureLinkState) -> Self {
         Self::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
@@ -2376,9 +2346,7 @@ pub const COUNT_RESPONSE_SUPPORT_REQUIREMENT: &str =
 /// non-integer response reaches this contract only when the caller names the
 /// family.
 pub const POISSON_RESPONSE_SUPPORT_REQUIREMENT: &str =
-    "finite non-negative response values (y ≥ 0); a non-integer y is evaluated through the \
-     ln Γ(y+1) continuation of the log-mass, which under a log link leaves the fit a function of \
-     Xᵀy (the Poisson quasi-likelihood at dispersion one)";
+    "finite non-negative response values (y ≥ 0), whole numbers or not";
 
 /// The row-level Poisson response contract: finite and non-negative. See
 /// [`POISSON_RESPONSE_SUPPORT_REQUIREMENT`] for why integrality is not required.
@@ -3203,7 +3171,6 @@ impl GlmLikelihoodSpec {
     pub fn resolved_beta_precision(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.beta_precision()
     }
-
 
     #[inline]
     pub fn link_function(&self) -> LinkFunction {
@@ -4784,10 +4751,6 @@ mod tests {
                 link.name()
             );
         }
-        // The binomial family names name their link too.
-        assert_eq!(LinkFunction::from_name("binomial-logit"), Some(LinkFunction::Logit));
-        assert_eq!(LinkFunction::from_name("Binomial-CLogLog"), Some(LinkFunction::CLogLog));
-        assert_eq!(LinkFunction::from_name("binomial_probit"), None);
         assert_eq!(LinkFunction::from_name("sqrt"), Some(LinkFunction::Sqrt));
         assert_eq!(LinkFunction::from_name("cube-root"), None);
     }
@@ -4804,6 +4767,9 @@ mod tests {
             ("betalogistic", "beta-logistic"),
             ("inverse_squared", "inverse-squared"),
             ("Beta_Logistic", "beta-logistic"),
+            ("binomial-logit", "logit"),
+            ("binomial-probit", "probit"),
+            ("Binomial-CLogLog", "cloglog"),
         ] {
             assert_eq!(LinkFunction::from_name(raw), None, "{raw} must be refused");
             let message = UnknownLinkName(raw.to_string()).to_string();

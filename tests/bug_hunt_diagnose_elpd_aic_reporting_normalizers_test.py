@@ -90,7 +90,7 @@ def test_poisson_elpd_is_nonpositive_and_aic_positive(tmp_path):
     data = str(tmp_path / "c.csv")
     _write_csv(data, {"x": x, "y": y.astype(int)})
     model = str(tmp_path / "cp.json")
-    _run("fit", data, "y ~ s(x)", "--family", "poisson-log", "--out", model)
+    _run("fit", data, "y ~ s(x)", "--family", "poisson", "--out", model)
     met = _diagnose_metrics(model, data)
     assert "elpd" in met and "aic" in met, met
     # A discrete model's elpd is a sum of log-masses ≤ 0; AIC = -2logLik+2edf > 0.
@@ -110,7 +110,7 @@ def test_poisson_and_negbin_large_theta_are_comparable(tmp_path):
 
     mp = str(tmp_path / "cp.json")
     mnb = str(tmp_path / "cnb.json")
-    _run("fit", data, "y ~ s(x)", "--family", "poisson-log", "--out", mp)
+    _run("fit", data, "y ~ s(x)", "--family", "poisson", "--out", mp)
     _run("fit", data, "y ~ s(x)", "--family", "negative-binomial",
          "--negative-binomial-theta", "100000", "--out", mnb)
     p = _diagnose_metrics(mp, data)

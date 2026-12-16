@@ -988,6 +988,30 @@ fn curvature_widening_still_rejects_genuine_nonstationarity() {
     );
 }
 
+/// One settled trial of a scripted search asks for cold inner solves exactly where a
+/// stuck stall lets the search go on (gam#3005). The terminal certificate reads the same
+/// switch, so one raised by the stall that ends the search has the accepted point judged
+/// from another inner start than it was found from. Clears the switch, as an evaluation does.
+///
+/// The guard counts an escape from a saddle as it counts one from a stuck stall, and only the
+/// latter asks for cold solves. A script with a saddle therefore passes `saddle`, and is held
+/// to the half that says when the switch may not be on.
+fn assert_cold_solves_follow_the_search_3005(
+    feedback: &InnerProgressFeedback,
+    guard: Option<&CostStallGuard>,
+    escapes_before: usize,
+    went_on: bool,
+    saddle: bool,
+) {
+    let stuck = guard.map_or(0, CostStallGuard::stuck_escapes) > escapes_before;
+    let cold = feedback.force_cold.swap(false, Ordering::Relaxed);
+    let due = stuck && went_on;
+    assert!(
+        cold == due || (saddle && !cold),
+        "cold solves: {cold}, stuck stall: {stuck}, the search went on: {went_on}"
+    );
+}
+
 fn terminal_fidelity_feedback() -> InnerProgressFeedback {
     InnerProgressFeedback {
         accepted_iter: Arc::new(AtomicUsize::new(0)),
@@ -3315,7 +3339,6 @@ fn guard_sample(
         curvature_psd,
     }
 }
-
 
 #[test]
 fn finite_cost_stall_refuses_to_certify_strict_saddle_incumbent_2357() {
@@ -6479,13 +6502,11 @@ fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
     // so the verdict cannot turn on how close the step happened to land.
     const OFFSET: f64 = 0.5;
     const SCALE: f64 = 1.0e6;
-    let (_d, session) = tmp_cache_session("nonconverged-arc-cache");
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Either)
         .with_initial_rho(array![5.0])
-        .with_max_iter(1)
-        .with_cache_session(Arc::clone(&session));
+        .with_max_iter(1);
     let mut obj = problem.build_objective(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(SCALE * (theta[0] - OFFSET).powi(4)),
@@ -6533,27 +6554,10 @@ mod run_plan_dominated_plateau_2953_tests;
 #[path = "run_plan_ladder_continuation_2980_tests.rs"]
 mod run_plan_ladder_continuation_2980_tests;
 
-fn tmp_cache_session(label: &str) -> (tempfile::TempDir, Arc<CacheSession>) {
-    let dir = tempfile::tempdir().expect("the test environment provides a writable temp dir");
-    let store = gam_runtime::warm_start::WarmStartStore::open(
-        dir.path().to_path_buf(),
-        gam_runtime::warm_start::StoreOptions {
-            size_budget_bytes: 1024 * 1024,
-            ttl: std::time::Duration::from_secs(60),
-        },
-    )
-    .expect("a fresh temp dir opens as an empty warm-start store");
-    let mut fp = gam_runtime::warm_start::Fingerprinter::new();
-    fp.absorb_str(b"outer-test", label);
-    let key = fp.finalize();
-    (dir, Arc::new(CacheSession::open(store, key)))
-}
-
-// The warm-start cache lane: checkpointing objective, iterate payload
-// round-trips, cached-beta binding/seeding, cache-entry classification, and
-// cached-rho resume. Split out for the source-file length budget.
-#[path = "run_plan_warm_start_cache_tests.rs"]
-mod run_plan_warm_start_cache_tests;
+// Warm starts: which start the prior mode and curvature bind to, and when they are
+// installed.
+#[path = "run_plan_warm_start_tests.rs"]
+mod run_plan_warm_start_tests;
 
 // #2334 terminal-coefficient-mode reset, and the #2357/#2155 interior and
 // railed strict-saddle escape. Split out for the source-file length budget.

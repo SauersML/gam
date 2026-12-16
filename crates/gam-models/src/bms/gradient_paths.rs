@@ -860,21 +860,10 @@ pub(super) fn rigid_pooled_probit_pilot_eta(
 pub(super) fn joint_rho_seed(
     marginal_penalties: usize,
     slope_penalties: usize,
-    absorber_rho0: Option<f64>,
     extra_rho0: &[f64],
 ) -> Array1<f64> {
     let rho_dim = marginal_penalties + slope_penalties + extra_rho0.len();
     let mut rho0vec = Array1::<f64>::zeros(rho_dim);
-    // The #461 influence-absorber ridge is the TRAILING marginal coordinate
-    // (see `marginal_penalties_with_influence_ridge`); it is REML-learned like
-    // every other penalty but seeds at the ln(n) leakage scale instead of 0.
-    if let Some(seed) = absorber_rho0 {
-        assert!(
-            marginal_penalties > 0,
-            "an absorber rho0 seed requires at least one marginal penalty to land in"
-        );
-        rho0vec[marginal_penalties - 1] = seed;
-    }
     for (idx, &value) in extra_rho0.iter().enumerate() {
         rho0vec[marginal_penalties + slope_penalties + idx] = value;
     }
@@ -1213,33 +1202,6 @@ pub(crate) enum MarginalSlopeCovarianceRef<'a> {
 }
 
 impl MarginalSlopeCovariance {
-    /// Absorb the covariance into a persistent warm-start key (#3697). The
-    /// full storage's square-root factor and `1ᵀΣ1` are functions of the
-    /// covariance, so the covariance itself is the identity.
-    pub(crate) fn fingerprint_into(&self, hasher: &mut gam_runtime::warm_start::Fingerprinter) {
-        let Self {
-            storage,
-            ones_quadratic_form: _,
-        } = self;
-        match storage {
-            MarginalSlopeCovarianceStorage::Diagonal { covariance } => {
-                hasher.write_str("diagonal");
-                hasher.write_f64_array1(covariance);
-            }
-            MarginalSlopeCovarianceStorage::Full {
-                covariance,
-                square_root_factor: _,
-            } => {
-                hasher.write_str("full");
-                hasher.write_f64_array2(covariance);
-            }
-            MarginalSlopeCovarianceStorage::LowRank { factor } => {
-                hasher.write_str("low-rank");
-                hasher.write_f64_array2(factor);
-            }
-        }
-    }
-
     pub fn diagonal(covariance: Array1<f64>) -> Result<Self, String> {
         if covariance.is_empty() {
             return Err("marginal-slope diagonal covariance is empty".to_string());
@@ -1545,44 +1507,6 @@ impl SymmetricQuadraticCoefficients for MarginalSlopeCovariance {
                     value += factor[[row, rank]] * factor[[column, rank]];
                 }
                 value
-            }
-        }
-    }
-
-    fn visit_upper_triangle(
-        &self,
-        direction: &mut [f64],
-        projected: &mut [f64],
-        mut visit: impl FnMut(usize, usize, f64),
-    ) {
-        let dimension = self.dim();
-        assert_eq!(direction.len(), dimension);
-        assert_eq!(projected.len(), dimension);
-        match self.representation() {
-            MarginalSlopeCovarianceRef::Diagonal(diagonal) => {
-                for column in 0..dimension {
-                    for row in 0..=column {
-                        visit(row, column, if row == column { diagonal[row] } else { 0.0 });
-                    }
-                }
-            }
-            MarginalSlopeCovarianceRef::Full(matrix) => {
-                for column in 0..dimension {
-                    for row in 0..=column {
-                        visit(row, column, matrix[[row, column]]);
-                    }
-                }
-            }
-            MarginalSlopeCovarianceRef::LowRank(factor) => {
-                for column in 0..dimension {
-                    for row in 0..=column {
-                        let mut value = 0.0;
-                        for rank in 0..factor.ncols() {
-                            value += factor[[row, rank]] * factor[[column, rank]];
-                        }
-                        visit(row, column, value);
-                    }
-                }
             }
         }
     }

@@ -115,7 +115,7 @@ fn fit_predict_aligned(
     let mut sorted = name_map;
     sorted.sort_unstable();
     let col_of_class: [usize; 3] =
-        std::array::from_fn(|c| sorted.iter().position(|&s| s == name_map[c]).unwrap());
+        std::array::from_fn(|c| sorted.iter().position(|&s| s == name_map[c]).expect("a fitted class"));
     let n = grid.len();
     let mut aligned = ndarray::Array2::<f64>::zeros((n, 3));
     for r in 0..n {

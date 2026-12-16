@@ -104,8 +104,7 @@ impl<'a> RemlState<'a> {
     ///
     /// `want_hessian` says whether the evaluation asks for the ρ-Hessian. Its
     /// second-order pass over the nodes is paid only then: a value or
-    /// value+gradient evaluation (a line search, the ρ-posterior sampler's
-    /// leapfrog steps) never reads it.
+    /// value+gradient evaluation (a line search) never reads it.
     ///
     /// `laplace` is the evaluation this correction splices into. Its band is the
     /// order target wherever the admission certified none (#3004).
@@ -1344,7 +1343,6 @@ impl<'a> RemlState<'a> {
         let mut audit_a: Vec<f64> = Vec::new();
         let mut audit_trace: Vec<f64> = Vec::new();
         let mut audit_mode: Vec<f64> = Vec::new();
-        let mut audit_spliced: Vec<f64> = Vec::new();
 
         // Every channel is on the cost side: `gradient[j]` is ∂(−Δ_b)/∂ρ_j, the
         // derivative of the `value: −Δ_b` this function returns. The engaged
@@ -1375,7 +1373,6 @@ impl<'a> RemlState<'a> {
                 audit_a.push(explicit_gradient[j]);
                 audit_trace.push(trace_j);
                 audit_mode.push(mode_j);
-                audit_spliced.push(gradient[j]);
             }
         }
         if audit_armed {
@@ -1387,14 +1384,12 @@ impl<'a> RemlState<'a> {
                     axis_orders,
                     axis_quadrature_errors,
                     max_abs_skewness: verdict.max_abs_skewness,
-                    skewness_threshold: verdict.threshold,
                     block_cols: block_cols.clone(),
                     truncated_pieces,
                     composite_pieces,
                     explicit_a: audit_a,
                     trace_bc: audit_trace,
                     mode_d: audit_mode,
-                    spliced: audit_spliced,
                 },
             );
         }
@@ -1795,7 +1790,8 @@ impl MixedAxisRule {
 
     /// `Ψ` and its node measure from the excess `ΔF` at every node. An
     /// infeasible node (`ΔF = +∞`) is dropped from each piece it is in, as the
-    /// tensor rule drops it; the anchor is the mode and always feasible.
+    /// tensor rule drops it, and so is one whose mass rounds to zero; the anchor is
+    /// the mode and always feasible.
     pub(super) fn posterior(&self, excesses: &[f64]) -> Result<MixedAxisPosterior, EstimationError> {
         let q = self.node_count();
         if excesses.len() != q {
@@ -1832,6 +1828,7 @@ impl MixedAxisRule {
             let nodes: Vec<(usize, f64)> = feasible
                 .into_iter()
                 .map(|(node, lw)| (node, (lw - log_mass).exp()))
+                .filter(|&(_, prob)| prob > 0.0)
                 .collect();
             for &(node, prob) in &nodes {
                 node_weights[node] += piece.coefficient * prob;

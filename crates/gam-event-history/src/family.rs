@@ -1354,13 +1354,6 @@ impl CustomFamily for EventHistoryFamily {
         Ok(Some(self.joint_evaluation(block_states)?.hessian.clone()))
     }
 
-    fn exact_newton_joint_loglik_gradient(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.joint_evaluation(block_states)?.gradient.clone()))
-    }
-
     fn exact_newton_joint_gradient_evaluation(
         &self,
         block_states: &[ParameterBlockState],
@@ -1704,8 +1697,7 @@ impl EventHistoryFit {
     /// Fitted coefficients of the mark-`d` block: the coefficients of the
     /// population log-intensity surface `η⁰`. `exp(η⁰)` is the intensity
     /// averaged over the latent state, since the latent term enters as
-    /// `−½|a_d|² + a_d · z`, whose Gaussian mixing the shift cancels exactly
-    /// (`docs/event-history.md` derives it).
+    /// `−½|a_d|² + a_d · z`, whose Gaussian mixing the shift cancels exactly.
     pub fn mark_coefficients(&self, d: usize) -> &Array1<f64> {
         &self.fit.block_states[d].beta
     }

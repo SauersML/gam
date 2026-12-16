@@ -16,7 +16,7 @@ use crate::bms::{
 
 use crate::gamlss::{
     BinomialLocationScaleFitResult, BinomialLocationScaleTermSpec, BlockwiseTermFitResult,
-    BlockwiseTermFitResultParts, BlockwiseTermWiggleFitResult, DispersionFamilyKind,
+    BlockwiseTermWiggleFitResult, DispersionFamilyKind,
     DispersionGlmLocationScaleTermSpec, GaussianLocationScaleFitResult,
     GaussianLocationScaleTermSpec, fit_binomial_location_scale_terms,
     fit_binomial_location_scale_terms_with_selected_wiggle,
@@ -147,6 +147,7 @@ mod entry;
 mod error;
 mod exact_gaussian;
 mod expectile;
+mod falling_link;
 mod fast_paths;
 mod fit;
 mod fit_config;

@@ -324,7 +324,7 @@ fn build_saved_marginal_slope_survival_alo_input(
             })
             .collect::<Result<Vec<_>, String>>()?,
     );
-    let z_name = model.z_column.as_ref().ok_or_else(|| {
+    let z_name = model.z_column().ok_or_else(|| {
         "saved survival marginal-slope ALO model is missing its latent z column".to_string()
     })?;
     let z_col = resolve_role_col(col_map, z_name, "z")?;
@@ -360,7 +360,7 @@ fn build_saved_marginal_slope_survival_alo_input(
         )
         .map_err(|error| error.to_string())?;
     let slopespec = resolve_termspec_for_prediction(
-        &model.resolved_slopespec.as_ref().cloned(),
+        &model.resolved_slopespec().cloned(),
         training_headers,
         col_map,
         "resolved_slopespec",
@@ -966,8 +966,6 @@ pub(crate) fn run_predict_unified(
         // prediction table.
         observation_interval: args.observation_interval,
         observation_prior_weights,
-        // V∞ §5: the measure-jet terms' priced off-support ignorance, which
-        // `run_predict_model` prices over the raw rows.
         extrapolation_variance,
     };
     let columns = gam_predict::interval_policy::resolve_prediction_request(
@@ -1130,12 +1128,10 @@ pub(crate) fn run_predict_model(
     noise_offset_supplied: bool,
     observation_prior_weights: Option<Array1<f64>>,
 ) -> Result<(), String> {
-    // Survival, spline-scan and residual-cascade prediction do not run the
+    // Survival and residual-cascade prediction do not run the
     // shared `resolve_prediction_request` and publish no observation band.
     let dedicated_path = if model.predict_model_class() == PredictModelClass::Survival {
         Some("survival")
-    } else if model.spline_scan.is_some() {
-        Some("spline-scan")
     } else if model.residual_cascade.is_some() {
         Some("residual-cascade")
     } else {
@@ -1158,9 +1154,6 @@ pub(crate) fn run_predict_model(
             predict_noise_offset,
         );
     }
-    if model.spline_scan.is_some() {
-        return run_predict_spline_scan(args, model, data, col_map);
-    }
     if model.residual_cascade.is_some() {
         return run_predict_residual_cascade(args, model, data, col_map);
     }
@@ -1180,14 +1173,9 @@ pub(crate) fn run_predict_model(
         predict_noise_offset,
         noise_offset_supplied,
     )?;
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows.
-    // `build_predict_input_for_model` clips the design input to the training
-    // ranges, which would freeze the distance signal at the hull. Only an
-    // interval consumes it.
-    let extrapolation_variance = if args.uncertainty {
-        model
-            .measure_jet_extrapolation_variance(data, col_map)
-            .map_err(String::from)?
+    // Over the raw rows: `build_predict_input_for_model` clips its design to the training ranges.
+    let extrapolation_variance = if args.uncertainty || model.prediction_uses_posterior_mean() {
+        model.extrapolation_variance(data, col_map)?
     } else {
         None
     };
@@ -1208,92 +1196,12 @@ pub(crate) fn validate_level(level: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// Predict for a spline-scan saved model (#1030/#1034): replay the exact
-/// Gaussian bridge at each query abscissa — no design matrix, O(log m) per
-/// row. The link is identity so η == mean; SEs and intervals come from the
-/// exact smoothing-spline posterior variance of the mean.
-pub(crate) fn run_predict_spline_scan(
-    args: &PredictArgs,
-    model: &SavedModel,
-    data: ndarray::ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<(), String> {
-    let (column, fit) = model
-        .saved_spline_scan()
-        .map_err(String::from)?
-        .ok_or_else(|| "internal error: spline-scan predict on a dense model".to_string())?;
-    let col = *col_map.get(column).ok_or_else(|| {
-        format!("prediction data is missing the model's feature column '{column}'")
-    })?;
-    if args.uncertainty && args.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected)
-    {
-        return Err(format!(
-            "{} uncertainty carries only the conditional-on-\u{3bb}\u{302} posterior \
-             variance; a smoothing-corrected (Vp) band is not persisted for this \
-             model class, and substituting the conditional band under a corrected \
-             request would silently under-report uncertainty (#2296). Pass \
-             --covariance-mode conditional to accept conditional intervals.",
-            "exact spline-scan"
-        ));
-    }
-    let n = data.nrows();
-    let mut mean = Array1::<f64>::zeros(n);
-    let mut se = Array1::<f64>::zeros(n);
-    for (i, &x) in data.column(col).iter().enumerate() {
-        let (m, v) = fit
-            .predict(x)
-            .map_err(|e| format!("spline-scan predict failed at row {i}: {e}"))?;
-        mean[i] = m;
-        se[i] = v.max(0.0).sqrt();
-    }
-    let (se_opt, mean_lo, mean_hi) = if args.uncertainty {
-        // `σ̂²` is profiled from the training data, so the pivot is Student-t
-        // on the fit's restricted degrees of freedom, not normal.
-        let z = gam_predict::IntervalReference::StudentT {
-            degrees_of_freedom: fit.residual_degrees_of_freedom(),
-        }
-        .central_multiplier(args.level)
-        .map_err(|error| error.to_string())?;
-        let lo = Array1::from_iter(mean.iter().zip(se.iter()).map(|(m, s)| m - z * s));
-        let hi = Array1::from_iter(mean.iter().zip(se.iter()).map(|(m, s)| m + z * s));
-        (Some(se.clone()), Some(lo), Some(hi))
-    } else {
-        (None, None, None)
-    };
-    write_estimand_explicit_prediction_csv(
-        &args.out,
-        mean.view(),
-        mean.view(),
-        Some(mean.view()),
-        None,
-        &[],
-        // Identity link: η and the response share one posterior SD.
-        se_opt.as_ref().map(|a| a.view()),
-        se_opt.as_ref().map(|a| a.view()),
-        mean_lo.as_ref().map(|a| a.view()),
-        mean_hi.as_ref().map(|a| a.view()),
-        None,
-    )?;
-    cli_out!(
-        "wrote predictions: {} (rows={}){}",
-        args.out.display(),
-        mean.len(),
-        covariance_provenance_note(
-            None,
-            args.uncertainty
-                .then_some(InferenceCovarianceMode::Conditional),
-        )
-    );
-    Ok(())
-}
-
 /// Predict for a residual-cascade saved model (#1032): replay the exact
 /// multilevel Wendland posterior at each query point. The cascade lives over
 /// `d ∈ {2,3}` scattered coordinates with a Gaussian-identity likelihood, so
-/// η == mean; the mean reads `basis_row_scaled · coeff` (the nested ε-net bump
-/// hierarchy, O(log m) lookups per level), and the posterior variance of the
-/// mean replays through the persisted factored precision `predict_chol` — no
-/// training design matrix is retained or rebuilt.
+/// η == mean; the mean is the basis row times the coefficients, and its posterior
+/// variance comes from the saved sparse precision, factorized again on loading.
+/// The training rows are not needed.
 pub(crate) fn run_predict_residual_cascade(
     args: &PredictArgs,
     model: &SavedModel,
@@ -2011,18 +1919,16 @@ pub(crate) fn latent_window_plugin_survival(
     mu: f64,
     sigma: f64,
 ) -> Result<LatentWindowPluginJet, String> {
-    let row = gam::families::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-        q_entry.exp(),
-        q_exit.exp(),
-        unloaded_mass_entry,
-        unloaded_mass_exit,
-    );
-    let jet = gam::families::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
-        quadctx, &row, mu, sigma,
+    let log_survival = gam::families::survival::latent_window_log_survival(
+        quadctx,
+        (q_entry, q_exit),
+        (unloaded_mass_entry, unloaded_mass_exit),
+        mu,
+        sigma,
     )
     .map_err(|e| format!("latent hazard-window prediction failed: {e}"))?;
     Ok(LatentWindowPluginJet {
-        survival: jet.log_lik.exp().clamp(0.0, 1.0),
+        survival: log_survival.exp().clamp(0.0, 1.0),
     })
 }
 
@@ -2478,6 +2384,13 @@ fn run_predict_saved_survival_marginal_slope(
         mean.len(),
         covariance_provenance_note(Some(covariance_mode), uncertainty_source)
     );
+    let provenance = model
+        .fit_result
+        .as_ref()
+        .and_then(gam_predict::PointCovarianceProvenance::of_fit);
+    if let Some(line) = point_covariance_provenance_line(provenance.as_ref()) {
+        cli_out!("{line}");
+    }
     Ok(())
 }
 

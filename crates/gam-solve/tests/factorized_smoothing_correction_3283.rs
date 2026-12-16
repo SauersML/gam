@@ -59,14 +59,12 @@ fn fit(y: &Array1<f64>, x: &Array2<f64>) -> ExternalOptimResult {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: true,
         max_iter: 80,
         tol: 1e-7,
         nullspace_dims: vec![0],
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     optimize_external_designwith_heuristic_log_lambdas(
         y.view(),

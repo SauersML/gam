@@ -23,17 +23,6 @@ if TYPE_CHECKING:
     from ._fit_request import FitOptions, ScalarFitOptions
     from ._joint_events import JointEventModel
 
-# ``family`` spellings that route ``fit`` to the multinomial-logit solver; the
-# runtime check also folds case and ``_``/``-``, which a Literal cannot express.
-MultinomialFamily: TypeAlias = Literal[
-    "multinomial",
-    "multinomial-logit",
-    "multinomial_logit",
-    "categorical",
-    "categorical-logit",
-    "categorical_logit",
-    "softmax",
-]
 # Every class ``load``/``loads`` can return; the payload header selects one.
 LoadedModel: TypeAlias = (
     "Model | MultinomialModel | ResponseGeometryModel"
@@ -122,7 +111,7 @@ def fit(
     data: Any,
     formula: str,
     *,
-    family: MultinomialFamily,
+    family: Literal["multinomial"],
     warm_start_from: None = ...,
     response_geometry: None = ...,
     **options: Unpack[ScalarFitOptions],
@@ -206,16 +195,15 @@ def fit(
     family:
         Likelihood family, or ``"auto"`` to infer from the response. Corresponds
         to the ``--family`` CLI flag. Scalar fit values include ``"gaussian"``,
-        ``"binomial"`` / ``"bernoulli"``, ``"poisson"``, ``"gamma"``,
+        ``"binomial"``, ``"poisson"``, ``"gamma"``,
         ``"inverse-gaussian"``, ``"beta"``, ``"tweedie"``, ``"negative-binomial"``,
         and the heavy-tailed ``"student-t"`` (identity link, scale and degrees
         of freedom estimated by LAML jointly with the smoothing parameters; the
         fitted values are reported as ``student_t_sigma`` / ``student_t_nu``).
-        Each family has one spelling; any other spelling (``"nb"``, ``"tw"``,
+        Each family has one name; any other (``"nb"``, ``"bernoulli"``,
         ``"student_t"``, ...) is refused with an error naming the accepted one.
-        Binomial/Bernoulli link spellings accept
-        ``"-logit"``, ``"-probit"``, ``"-cloglog"``, or a parenthesized link
-        such as ``"bernoulli(probit)"``. Specialized values include
+        A link goes in ``link=`` or in parentheses, as in
+        ``"binomial(probit)"``. Specialized values include
         ``"gaussian-location-scale"`` when ``noise_formula`` is supplied,
         ``"bernoulli-marginal-slope"``, ``"royston-parmar"``, and
         ``"transformation-normal"``. With ``family="auto"`` (the default) the

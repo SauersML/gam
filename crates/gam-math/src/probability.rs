@@ -1809,7 +1809,8 @@ pub fn normal_logcdf_derivatives(x: f64) -> [f64; 5] {
     }
 
     if x <= LEFT_CONTINUED_FRACTION_SWITCH {
-        return normal_logcdf_derivatives_left_tail(x);
+        let q = mills_correction::<4>(-x);
+        return [normal_logcdf(x), q[0] - x, -(1.0 + q[1]), q[2], -q[3]];
     }
     if x >= RIGHT_LOG_MAGNITUDE_SWITCH {
         return normal_logcdf_derivatives_right_tail(x);
@@ -1862,21 +1863,9 @@ pub fn normal_logcdf_derivatives(x: f64) -> [f64; 5] {
     ]
 }
 
-#[derive(Clone, Copy)]
-struct MillsCorrectionDerivatives {
-    value: f64,
-    first: f64,
-    second: f64,
-    third: f64,
-}
-
 /// `x` at or below which the left-tail Mills ratio is taken from the Laplace
 /// continued fraction rather than from `erfcx`. Equivalently `t = −x ≥ 4`.
 const LEFT_CONTINUED_FRACTION_SWITCH: f64 = -4.0;
-
-/// Levels of the Laplace continued fraction for the left-tail Mills correction, read by
-/// [`mills_correction_continued_fraction`] and [`normal_left_tail_ratios`].
-const LEFT_CONTINUED_FRACTION_DEPTH: u32 = 64;
 
 /// An upper bound on `√(π/2) = 1.2533…`, the largest Mills ratio `R(t)` over `t ≥ 0`.
 const HALF_PI_ROOT_UPPER: f64 = 1.26;
@@ -1885,83 +1874,64 @@ const HALF_PI_ROOT_UPPER: f64 = 1.26;
 ///
 /// `q(t) = λ(−t) − t = 1/(t + 2/(t + 3/(...)))`,   `λ(x) = φ(x)/Φ(x)`,
 ///
-/// together with its first three derivatives in `t`. Requires `t ≥ 4`.
+/// with its derivatives in `t` below order `ORDERS`. Requires `t ≥ 4`.
 ///
 /// `q` is the whole content of the left tail that is NOT the leading `t`: it
 /// decays like `1/t − 2/t³ + 10/t⁵ − ...`, and every operation building it is
 /// a division or an addition of positive quantities, so it carries full
-/// relative precision no matter how small it gets. That is the property its
-/// consumer [`normal_logcdf_derivatives_left_tail`] needs, and it is why the
-/// correction is returned separately instead of pre-added to `t`: that consumer
-/// needs `f'' = −(1 + q')` and the higher derivatives, which tend to `−1` and `0`
-/// and would be destroyed by differencing nearly equal `f64`s.
-///
-/// Recovering `q` from a separately computed `λ` — `q = λ − t` — is exactly the
-/// cancellation this exists to avoid, and it is not a small effect: at `t = 1e8`
-/// it costs every significant digit, and past `t ≈ 2e8` it returns the wrong
-/// SIGN. The reference itself has to be carried at ~120 decimal digits before it
-/// reproduces what this recursion gives in binary64.
+/// relative precision no matter how small it gets. The derivatives of `log Φ`
+/// are `λ = t + q`, `−(1 + q′)`, `q″`, `−q‴`, …, which tend to `−1` and `0` and
+/// would be destroyed by differencing nearly equal `f64`s; recovering `q` as
+/// `λ − t` costs every significant digit at `t = 1e8`, and past `t ≈ 2e8`
+/// returns the wrong SIGN. An order reads no higher one, so more orders leave
+/// the lower ones bit for bit.
 #[inline]
-fn mills_correction_continued_fraction(t: f64) -> MillsCorrectionDerivatives {
-    assert!(t.is_finite() && t >= 4.0);
-    let mut q = MillsCorrectionDerivatives {
-        value: 0.0,
-        first: 0.0,
-        second: 0.0,
-        third: 0.0,
-    };
-    // The truncation error is damped by a product of the continued-fraction
-    // sensitivities `n/(t + q)^2`, so the depth must be sized at `t = 4` — the
-    // LEAST converged point of the domain, and the one the log-CDF branch sits
-    // exactly on. Each successive derivative converges roughly 15x slower than
-    // the last, because differentiating the recursion multiplies each level's
-    // contribution by another factor of that same sensitivity. Measured against
-    // a 60-digit reference at `t = 4`:
-    //
-    // ```text
-    //            q         q'        q''       q'''
-    //   32   1.9e-15    7.0e-14    1.4e-12    2.1e-11
-    //   64   2.3e-23    1.4e-21    4.4e-20    1.0e-18
-    // ```
-    //
-    // 32 levels is enough for the VALUE and nothing else: it leaves `q'''` — the
-    // fourth log-CDF derivative — wrong in its eleventh digit. The depths that
-    // first reach `1e-17` at `t = 4` are 41, 47, 53 and 60 for the four
-    // channels, so 64 covers the worst of them with ~200x of margin, and the
-    // requirement falls off fast enough (33 levels at `t = 6`, 24 at `t = 8`,
-    // 12 at `t = 20`) that one constant sized for the edge is safe everywhere
-    // above it. The extra levels are pure convergence — every step divides
-    // positive quantities — so they cannot destabilise a large `t`.
-    for n in (1..=LEFT_CONTINUED_FRACTION_DEPTH).rev() {
-        let denominator = t + q.value;
-        let inv_denominator = denominator.recip();
-        let value = f64::from(n) / denominator;
-        let denominator_first = 1.0 + q.first;
-        let a = denominator_first * inv_denominator;
-        let b = q.second * inv_denominator;
-        let c = q.third * inv_denominator;
-        q = MillsCorrectionDerivatives {
-            value,
-            first: -value * denominator_first / denominator,
-            second: value * (2.0 * a * a - b),
-            third: value * (-6.0 * a * a * a + 6.0 * a * b - c),
-        };
-    }
-    q
+fn mills_correction<const ORDERS: usize>(t: f64) -> [f64; ORDERS] {
+    mills_correction_at_depth(t, mills_correction_depth(t))
+}
+
+/// The levels of the continued fraction [`mills_correction`] evaluates.
+///
+/// A level damps the truncation error by its sensitivity `n/(t + q)²`, and each
+/// derivative converges about 15 times slower than the last. The levels that
+/// first reach `1e-17` in the third derivative are 60 at `t = 4`, 33 at `t = 6`,
+/// 24 at `t = 8` and 12 at `t = 20`; 64 at `t = 4` leave `1.9e-17` in the fourth.
+#[inline]
+fn mills_correction_depth(t: f64) -> u32 {
+    6 + (232.0 / t) as u32
 }
 
 #[inline]
-fn normal_logcdf_derivatives_left_tail(x: f64) -> [f64; 5] {
-    assert!(x.is_finite() && x <= LEFT_CONTINUED_FRACTION_SWITCH);
-    let t = -x;
-    let q = mills_correction_continued_fraction(t);
-    [
-        normal_logcdf(x),
-        t + q.value,
-        -(1.0 + q.first),
-        q.second,
-        -q.third,
-    ]
+fn mills_correction_at_depth<const ORDERS: usize>(t: f64, depth: u32) -> [f64; ORDERS] {
+    const { assert!(ORDERS >= 2 && ORDERS <= 6) };
+    const BINOMIAL: [[f64; 6]; 6] = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 2.0, 1.0, 0.0, 0.0, 0.0],
+        [1.0, 3.0, 3.0, 1.0, 0.0, 0.0],
+        [1.0, 4.0, 6.0, 4.0, 1.0, 0.0],
+        [1.0, 5.0, 10.0, 10.0, 5.0, 1.0],
+    ];
+    assert!(t.is_finite() && t >= -LEFT_CONTINUED_FRACTION_SWITCH);
+    let mut q = [0.0_f64; ORDERS];
+    for level in (1..=depth).rev() {
+        // With `s = t + q`, Leibniz on `s·(1/s) = 1` gives `(1/s)⁽ᵏ⁾ = p_k/s`,
+        // `p_k = −Σ_{j=1..k} C(k,j)·(s⁽ʲ⁾/s)·p_{k−j}`.
+        let inverse = (t + q[0]).recip();
+        let mut ratio = q.map(|derivative| derivative * inverse);
+        ratio[1] += inverse;
+        let mut p = [1.0_f64; ORDERS];
+        for k in 1..ORDERS {
+            let mut sum = 0.0;
+            for j in 1..=k {
+                sum += BINOMIAL[k][j] * ratio[j] * p[k - j];
+            }
+            p[k] = -sum;
+        }
+        let value = f64::from(level) * inverse;
+        q = p.map(|p| value * p);
+    }
+    q
 }
 
 /// Why [`normal_left_tail_ratios`] refused its arguments.
@@ -2071,13 +2041,15 @@ fn normal_logcdf_derivatives_right_tail(x: f64) -> [f64; 5] {
 /// drift needed by a Jeffreys-augmented outer Hessian. The existing order-four
 /// hot path does not pay for the additional derivative.
 pub fn normal_logcdf_derivatives_through_fifth(x: f64) -> [f64; 6] {
+    if x.is_finite() && x <= LEFT_CONTINUED_FRACTION_SWITCH {
+        let q = mills_correction::<5>(-x);
+        return [normal_logcdf(x), q[0] - x, -(1.0 + q[1]), q[2], -q[3], q[4]];
+    }
     let d = normal_logcdf_derivatives(x);
     let fifth = if x.is_nan() {
         f64::NAN
     } else if x.is_infinite() {
         0.0
-    } else if x <= LEFT_CONTINUED_FRACTION_SWITCH {
-        mills_correction_through_fifth_derivative(-x)[4]
     } else if x >= RIGHT_LOG_MAGNITUDE_SWITCH {
         right_tail_logcdf_fifth(RightTailLogScale::new(x, d[0]))
     } else {
@@ -2092,14 +2064,15 @@ pub fn normal_logcdf_derivatives_through_fifth(x: f64) -> [f64; 6] {
 /// Callers that need only the fifth keep calling
 /// [`normal_logcdf_derivatives_through_fifth`], which does not pay for this one.
 pub fn normal_logcdf_derivatives_through_sixth(x: f64) -> [f64; 7] {
+    if x.is_finite() && x <= LEFT_CONTINUED_FRACTION_SWITCH {
+        let q = mills_correction::<6>(-x);
+        return [normal_logcdf(x), q[0] - x, -(1.0 + q[1]), q[2], -q[3], q[4], -q[5]];
+    }
     let d = normal_logcdf_derivatives(x);
     let (fifth, sixth) = if x.is_nan() {
         (f64::NAN, f64::NAN)
     } else if x.is_infinite() {
         (0.0, 0.0)
-    } else if x <= LEFT_CONTINUED_FRACTION_SWITCH {
-        let q = mills_correction_through_fifth_derivative(-x);
-        (q[4], -q[5])
     } else if x >= RIGHT_LOG_MAGNITUDE_SWITCH {
         let scale = RightTailLogScale::new(x, d[0]);
         (right_tail_logcdf_fifth(scale), right_tail_logcdf_sixth(scale))
@@ -2111,38 +2084,6 @@ pub fn normal_logcdf_derivatives_through_sixth(x: f64) -> [f64; 7] {
         (fifth, sixth)
     };
     [d[0], d[1], d[2], d[3], d[4], fifth, sixth]
-}
-
-/// The Mills correction `q(t)` of the positive Laplace continued fraction and its
-/// first five derivatives. Differentiating `λ = −x + q(−x)` leaves `q''''` and
-/// `−q'''''` as the fifth and sixth derivatives of `log Φ`; recovering them from
-/// λ's recurrence would cancel their entire deep-tail signal. Where the level
-/// update needs only the fifth, nothing below `q[5]` reads `q[5]`, so the carried
-/// sixth does not move the fifth.
-#[inline]
-fn mills_correction_through_fifth_derivative(t: f64) -> [f64; 6] {
-    let mut q = [0.0_f64; 6];
-    // At the worst endpoint t=4 the same 64 levels as the order-four
-    // path leave 1.94e-17 relative truncation error in q'''' (100-digit
-    // reference); deeper in the tail convergence is faster.
-    for n in (1..=64).rev() {
-        let inverse = (t + q[0]).recip();
-        let value = f64::from(n) * inverse;
-        let a = (1.0 + q[1]) * inverse;
-        let b = q[2] * inverse;
-        let c = q[3] * inverse;
-        let e = q[4] * inverse;
-        let f = q[5] * inverse;
-        // Leibniz on `(t+q)·(1/(t+q)) = 1` gives each level derivative as `value`
-        // times `p_k = −Σ_{j=1..k} C(k,j)·(s^(j)/s)·p_{k−j}`.
-        let p1 = -a;
-        let p2 = 2.0 * a * a - b;
-        let p3 = -6.0 * a * a * a + 6.0 * a * b - c;
-        let p4 = 24.0 * a.powi(4) - 36.0 * a * a * b + 6.0 * b * b + 8.0 * a * c - e;
-        let p5 = -(5.0 * a * p4 + 10.0 * b * p3 + 10.0 * c * p2 + 5.0 * e * p1 + f);
-        q = [value, value * p1, value * p2, value * p3, value * p4, value * p5];
-    }
-    q
 }
 
 const RIGHT_LOG_MAGNITUDE_SWITCH: f64 = 8.0;
@@ -2340,26 +2281,6 @@ pub fn standard_normal_quantile(p: f64) -> Result<f64, String> {
         }
     }
     Ok(x)
-}
-
-/// `2⁻⁵²`: the spacing of the uniforms [`standard_normal_from_uniform_bits`] builds.
-const UNIFORM_52_BIT_SPACING: f64 = 1.0 / (1_u64 << 52) as f64;
-
-/// One standard normal draw from one 64-bit stream word: [`standard_normal_quantile`]
-/// of `u = (b + ½)·2⁻⁵²`, where `b` is the word's top 52 bits.
-///
-/// This is the one owner of standard-normal draws. The caller owns the stream,
-/// normally `gam_linalg::utils::splitmix64`, whose one state continues across calls.
-/// Every `b + ½` with `b < 2⁵²` is representable, so `u` lies in `[2⁻⁵³, 1 − 2⁻⁵³]`
-/// exactly and the quantile never refuses it. Keeping 53 bits would round
-/// `b = 2⁵³ − 1` up to `u = 1`.
-///
-/// Portability: the stream is bit-portable, but the quantile's tail branches evaluate
-/// `ln` through the platform libm. Recomputing a draw on another platform therefore
-/// matches only to libm rounding, so consumers record the draws they use and never
-/// re-derive them.
-pub fn standard_normal_from_uniform_bits(word: u64) -> Result<f64, String> {
-    standard_normal_quantile(((word >> 12) as f64 + 0.5) * UNIFORM_52_BIT_SPACING)
 }
 
 /// Standard normal quantile from `log_p = ln Φ(x)`.
@@ -4132,6 +4053,22 @@ mod tests {
         assert!((actual - reference).abs() <= 4.0 * f64::from_bits(1));
     }
 
+    /// Every order the left tail reads has converged at the depth its index
+    /// gets: four times the levels move it by rounding alone.
+    #[test]
+    fn mills_correction_depth_resolves_every_order() {
+        for step in 0..400 {
+            let t = 4.0 * 1.03_f64.powi(step);
+            let depth = mills_correction_depth(t);
+            let read = mills_correction_at_depth::<6>(t, depth);
+            let deep = mills_correction_at_depth::<6>(t, 4 * depth);
+            for order in 0..6 {
+                let relative = (read[order] - deep[order]).abs() / deep[order].abs();
+                assert!(relative <= 1e-13, "t={t}, order {order}: {relative:e} from {depth} levels");
+            }
+        }
+    }
+
     #[test]
     fn normal_logcdf_through_sixth_carries_the_fifth_bit_for_bit_2894() {
         // Two dispatchers share one set of branch helpers; a branch that moved in
@@ -4383,19 +4320,6 @@ mod tests {
     }
 
     // ── standard_normal_quantile ──────────────────────────────────────────────
-
-    #[test]
-    fn uniform_bits_draw_is_finite_at_both_extreme_words() {
-        let lowest = standard_normal_from_uniform_bits(0).unwrap();
-        let highest = standard_normal_from_uniform_bits(u64::MAX).unwrap();
-        assert!(lowest.is_finite() && lowest < -8.0, "lowest={lowest}");
-        assert!(highest.is_finite() && highest > 8.0, "highest={highest}");
-        // Positive control for the 52-bit construction: keeping 53 bits rounds
-        // `b + 1/2` up to 2^53 at the highest word, and the quantile refuses u = 1.
-        let fifty_three_bit = ((u64::MAX >> 11) as f64 + 0.5) / (1_u64 << 53) as f64;
-        assert_eq!(fifty_three_bit, 1.0);
-        assert!(standard_normal_quantile(fifty_three_bit).is_err());
-    }
 
     #[test]
     fn quantile_rejects_out_of_range() {

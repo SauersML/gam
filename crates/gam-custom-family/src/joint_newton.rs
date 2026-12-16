@@ -522,13 +522,9 @@ pub(crate) fn symmetrized_square_matrix(
     Ok(matrix)
 }
 
-/// Try exact Newton joint Hessian first, then surrogate. Returns `None` if
-/// neither path provides a joint Hessian. When successful, returns the joint
-/// Hessian source, flat beta, and boxed closures for computing directional
-/// derivatives `dH[v]` and `d²H[u,v]`.
-///
-/// This eliminates the previously duplicated exact-Newton and surrogate
-/// code blocks in `outerobjectivegradienthessian_internal`.
+/// The family's exact Newton joint Hessian: its source, the flat beta, and boxed
+/// closures for the directional derivatives `dH[v]` and `d²H[u,v]`. `None` when
+/// the family has no joint Hessian.
 pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &'a F,
     block_states: &'a [ParameterBlockState],
@@ -538,7 +534,6 @@ pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + 
     preferred_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     eval_mode: EvalMode,
 ) -> Result<Option<JointHessianBundle<'a>>, CustomFamilyError> {
-    // Path 1: exact Newton joint Hessian (preferred).
     let beta_flat = flatten_state_betas(block_states, specs);
     let synced = Arc::new(synchronized_states_from_flat_beta(
         family,
@@ -710,120 +705,6 @@ pub(crate) fn build_joint_hessian_closures<'a, F: CustomFamily + Clone + Send + 
         }));
     }
 
-    // Path 2: surrogate joint Hessian (fallback).
-    if let Some(h_joint_unpen) = family
-        .joint_outer_hyper_surrogate_hessian_with_specs(block_states, specs)?
-        .map(|h| {
-            symmetrized_square_matrix(
-                h,
-                total,
-                "joint outer-hyper surrogate Hessian shape mismatch",
-            )
-        })
-        .transpose()?
-    {
-        let beta_flat = flatten_state_betas(block_states, specs);
-
-        let compute_dh = Box::new(
-            move |v_k: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                let h_rho = family
-                    .joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-                        block_states,
-                        specs,
-                        v_k,
-                    )?;
-                match h_rho {
-                    Some(h) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h,
-                        total,
-                        "joint surrogate dH shape mismatch",
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: "joint surrogate dH unavailable for analytic outer gradient"
-                            .to_string(),
-                    }),
-                }
-            },
-        );
-        let compute_d2h = Box::new(
-            move |u: &Array1<f64>, v: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family
-                    .joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-                        block_states,
-                        specs,
-                        u,
-                        v,
-                    )? {
-                    Some(m) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        m,
-                        total,
-                        "joint surrogate d2H shape mismatch",
-                    )?))),
-                    None => Ok(None),
-                }
-            },
-        );
-        let family_owned = family.clone();
-        let states_owned = block_states.to_vec();
-        let specs_owned = specs.to_vec();
-        let owned_compute_dh = Arc::new(
-            move |v_k: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family_owned
-                    .joint_outer_hyper_surrogate_hessian_directional_derivative_with_specs(
-                        &states_owned,
-                        &specs_owned,
-                        v_k,
-                    )? {
-                    Some(h) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        h,
-                        total,
-                        "joint surrogate dH shape mismatch",
-                    )?))),
-                    None => Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: "joint surrogate dH unavailable for analytic outer gradient"
-                            .to_string(),
-                    }),
-                }
-            },
-        );
-        let family_owned = family.clone();
-        let states_owned = block_states.to_vec();
-        let specs_owned = specs.to_vec();
-        let owned_compute_d2h = Arc::new(
-            move |u: &Array1<f64>, v: &Array1<f64>| -> Result<Option<DriftDerivResult>, CustomFamilyError> {
-                match family_owned
-                    .joint_outer_hyper_surrogate_hessian_second_directional_derivative_with_specs(
-                        &states_owned,
-                        &specs_owned,
-                        u,
-                        v,
-                    )? {
-                    Some(m) => Ok(Some(DriftDerivResult::Dense(symmetrized_square_matrix(
-                        m,
-                        total,
-                        "joint surrogate d2H shape mismatch",
-                    )?))),
-                    None => Ok(None),
-                }
-            },
-        );
-        return Ok(Some(JointHessianBundle {
-            source: JointHessianSource::Dense(h_joint_unpen),
-            beta_flat,
-            compute_dh,
-            compute_dh_many: None,
-            compute_d2h,
-            compute_d2h_many: None,
-            owned_compute_dh: Some(owned_compute_dh),
-            owned_compute_dh_many: None,
-            owned_compute_d2h: Some(owned_compute_d2h),
-            owned_compute_d2h_many: None,
-            owned_second_correction_traces: None,
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-        }));
-    }
-
     Ok(None)
 }
 
@@ -883,11 +764,9 @@ pub(crate) fn exact_newton_dh_apply<F: CustomFamily + Sync>(
     // family (spatial-adaptive, survival/bernoulli marginal-slope). Pass through.
     let mode_response = v_k.clone();
     if use_outer_curvature_derivatives {
-        let h_rho = family.exact_newton_outer_curvature_directional_derivative_with_specs(
-            synced_states,
-            specs,
-            &mode_response,
-        )?;
+        // The family returns this derivative in the scale of its outer curvature.
+        let h_rho =
+            family.exact_newton_joint_hessian_directional_derivative(synced_states, &mode_response)?;
         return match h_rho {
             Some(h) => finalize_dh_dense(h, total, scale, check_finite),
             None => Err(CustomFamilyError::UnsupportedConfiguration {
@@ -981,12 +860,9 @@ pub(crate) fn exact_newton_d2h_apply<F: CustomFamily + Sync>(
     v: &Array1<f64>,
 ) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
     if use_outer_curvature_derivatives {
-        return match family.exact_newton_outer_curvature_second_directional_derivative_with_specs(
-            synced_states,
-            specs,
-            u,
-            v,
-        )? {
+        return match family
+            .exact_newton_joint_hessiansecond_directional_derivative(synced_states, u, v)?
+        {
             Some(m) => {
                 let mut sym =
                     symmetrized_square_matrix(m, total, "joint exact-newton d2H shape mismatch")?;
@@ -1547,65 +1423,12 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
     let compute_block_logdet_term = |b: usize| -> Result<(Array2<f64>, f64), CustomFamilyError> {
         let spec = &specs[b];
         let (start, end) = ranges[b];
-        let p = end - start;
         // The block curvature and components every other consumer reads, on the
         // roots (#2954).
         let (s_lambda, block_terms) =
             crate::blockwise_solve::block_penalty_roots(b, spec, &block_log_lambdas[b])?;
         let block_logdet = if include_logdet_s {
-            // Pseudo-logdet of S_λ on the positive eigenspace.
-            //
-            // CONSISTENCY REQUIREMENT (gam#752/#748/#808 class): this VALUE is
-            // the `log|S_λ|₊` term of the outer REML/LAML objective, and its
-            // ρ-gradient is supplied separately by
-            // `compute_block_penalty_logdet_derivs`, which differentiates the
-            // canonical `PenaltyPseudologdet`. If the value used a *different*
-            // positive/null eigenspace split (e.g. structural-count `skip(m0)`
-            // by COUNT, or a ridge-blind `positive_eigenvalue_threshold`) than
-            // the gradient's by-magnitude `> ridge + noise_band` rule, the
-            // outer optimizer would see an objective and a gradient that
-            // describe different functions near the ridge boundary (a barely-
-            // active mode `λ_k σ_k → 0` whose ridged eigenvalue dips below
-            // `ridge + noise_band` is kept by the count rule but dropped by the
-            // magnitude rule). To guarantee value↔gradient agree by
-            // construction, compute the value from the SAME canonical
-            // `PenaltyPseudologdet` the gradient differentiates, with the same
-            // penalty components (each `RᵀR` on its structural root, #2954) and the
-            // same λ.
-            let penalties_dense: Vec<Array2<f64>> = block_terms
-                .iter()
-                .map(|term| term.embedded_penalty(p))
-                .collect();
-            let lambdas_vec: Vec<f64> = block_terms.iter().map(|term| term.lambda).collect();
-            match gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet::from_components(
-                &penalties_dense,
-                &lambdas_vec,
-                0.0,
-            ) {
-                Ok(pld) => pld.value(),
-                Err(eigh_err_msg) => {
-                    // `from_components` only fails when its single internal
-                    // eigendecomposition fails, which for a PSD penalty is purely
-                    // numerical. Route the fallback through the SAME canonical
-                    // strict pseudo-logdet the joint-Hessian path uses
-                    // (`strict_exact_pseudo_logdet`): the exact sum `Σ log σ` over
-                    // `S_λ`'s own identified subspace, at its rounding band with no
-                    // penalty floor, and NO δ-ridge escalation. A ridge-escalated
-                    // Cholesky logdet would
-                    // instead carry a ρ-dependent, discontinuous `δ(ρ)` the
-                    // derivatives ignore — the "approximate determinant + exact
-                    // traces = a Hessian for a different objective" trap (gam#748).
-                    // A genuinely un-decomposable penalty now surfaces as a hard
-                    // error instead of a masked, biased number.
-                    strict_exact_pseudo_logdet(&s_lambda, 0, p).map_err(|strict_err| {
-                        format!(
-                            "penalty logdet: canonical PenaltyPseudologdet eigendecomposition \
-                             failed for block {b} ({eigh_err_msg}); strict pseudo-logdet fallback \
-                             (no δ-ridge masking, gam#748) also failed: {strict_err}"
-                        )
-                    })?
-                }
-            }
+            block_penalty_pseudologdet(&block_terms, end - start)?.value()
         } else {
             0.0
         };
@@ -5874,7 +5697,7 @@ pub(crate) fn apply_joint_penalized_hessian_into_with_workspace(
         }
     }
     penalty_scratch.fill(0.0);
-    apply_joint_block_penalty_into(
+    apply_joint_penalty_curvature_into(
         ranges,
         s_lambdas,
         vector,

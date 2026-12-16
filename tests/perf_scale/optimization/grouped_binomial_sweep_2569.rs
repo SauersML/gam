@@ -142,7 +142,7 @@ fn grouped_binomial_sweep_every_fit_is_minted_2569() {
     // test binary without a logger prints none of them.
     gam_runtime::test_support::install_diagnostic_logger();
     let config = FitConfig {
-        family: Some("binomial-logit".to_string()),
+        family: Some("binomial".to_string()),
         weight_column: Some("w".to_string()),
         ..FitConfig::default()
     };

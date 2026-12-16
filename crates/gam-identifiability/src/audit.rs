@@ -23,28 +23,12 @@
 //
 // # BMS flex-block path
 //
-// `crate::families::bms::install_compiled_flex_block_into_runtime`
-// is now a thin spec-builder → audit → compile → install wrapper:
-//
-//   1. `build_bms_flex_block_context` densifies anchors, stacks N_train, and
-//      assembles `BernoulliDenseDesignOperator` + `BlockOrder` + `BernoulliRowHessian`
-//      from the BMS-specific inputs.
-//   2. `audit_identifiability_channel_aware` (this module) acts as the
-//      structural rank gate — it detects full aliasing via the K=1 BMS row
-//      Jacobian before any install. `FlexEvaluation` anchors participate here.
-//   3. `crate::families::compiler::compile` does the W-metric
-//      Gram + eigendecomp to produce the V selector and anchor-correction M.
-//   4. The compiled V/M are installed into the `DeviationRuntime`
-//      (`install_compiled_flex_block`), and the block design + penalties are
-//      rebuilt in the new basis.
-//
-// `FlexEvaluation` anchors (an earlier flex block's training-row evaluation)
-// are a genuine participant in the anchor union at both the audit gate and the
-// compile step — `AnchorComponentTag::FlexEvaluation` is pushed into the
-// anchor stack and the residualisation runs against the full
-// `[parametric | flex_evals]` horizontally-stacked anchor. The regression
-// guard lives in the BMS test
-// `cross_block_identifiability_flex_anchor_true_alias_returns_fully_aliased`.
+// The binary and survival marginal-slope families judge a score warp or link
+// deviation on its Jacobian against the Jacobians of the blocks before it.
+// `audit_identifiability_channel_aware` reports full aliasing, `compile` returns
+// the directions the anchors do not reproduce, and the runtime is
+// reparameterised onto them. Nothing is subtracted from the basis: its values
+// are the function the likelihood evaluates.
 //
 // After this per-block construction the resulting reparameterised designs are
 // passed to `fit_custom_family`, which routes through
@@ -1757,8 +1741,7 @@ fn audit_identifiability_impl(
 /// `W_joint = stack_i sqrt(K^S_i) · J_i`
 /// and gets the correct answer.
 ///
-/// `operators[i]` is the row Jacobian for block `i` (so
-/// `operators[i].apply_row(row, δβ, out)` writes `J_{i,row}·δβ ∈ ℝ^K`).
+/// `operators[i]` is the row Jacobian `J_i` for block `i`.
 /// `specs[i].design.ncols()` MUST equal `operators[i].ncols()`,
 /// `specs[i].design.nrows()` MUST equal `operators[i].nrows()`, and
 /// every operator must share the same `K = row_hess.k()`.
@@ -4521,22 +4504,6 @@ mod tests {
         }
         fn nrows(&self) -> usize {
             self.x.nrows()
-        }
-        fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-            out[0] = self
-                .x
-                .row(row)
-                .iter()
-                .zip(delta_beta)
-                .map(|(a, b)| a * b)
-                .sum();
-            out[1] = self
-                .y
-                .row(row)
-                .iter()
-                .zip(delta_beta)
-                .map(|(a, b)| a * b)
-                .sum();
         }
         fn evaluate_full(&self) -> ndarray::Array3<f64> {
             ndarray::Array3::from_shape_fn((self.x.nrows(), self.x.ncols(), 2), |(i, j, c)| {
