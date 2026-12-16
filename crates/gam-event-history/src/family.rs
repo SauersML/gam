@@ -1799,9 +1799,10 @@ impl Built {
 /// Bytes the family's evaluation may hold at once: the streamed backward
 /// kernel row for one gap, the carried `P × S` conditional expectations,
 /// the per-node densities of every node and the one forward kernel built at
-/// a time (`G³` Lagrange bases and `3G²` inner coordinates per axis, and the
-/// log ratio and inner weights over the grid), per parallel subject, in the widest scalar the outer solve uses (sixteen channels
-/// for mixed reference sensitivities nested over two outer directions).
+/// a time (the bases at one row's inner points, `3K + 1` numbers per target
+/// point, and the log ratio and inner weights over the grid), per parallel
+/// subject, in the widest scalar the outer solve uses (sixteen channels for mixed
+/// reference sensitivities nested over two outer directions).
 fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, EventHistoryError> {
     let s = product_grid_size(order, size.axes)? as f64;
     let g = order as f64;
@@ -1809,7 +1810,8 @@ fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, 
     let per_subject = 4.0 * s
         + size.width as f64 * s
         + n * s * (4.0 + size.marks as f64)
-        + size.axes as f64 * (g * g * g + 3.0 * g * g)
+        + 2.0 * (g + 1.0) * s
+        + (3.0 * size.axes as f64 + 1.0) * s
         + 2.0 * s;
     let channels = 16.0;
     let bytes = 8.0 * channels * per_subject * rayon::current_num_threads() as f64;

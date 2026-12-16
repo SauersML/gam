@@ -1,6 +1,6 @@
 use super::chain::{
-    AtomTransition, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, SplitDensity,
-    backward_axis_bases, backward_inner_points, interpolate_at_inner_points,
+    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor,
+    SplitDensity, axis_order,
 };
 use super::cohort::{
     CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, SubjectNodes,
@@ -111,9 +111,9 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
     let mut previous_error = f64::INFINITY;
     for order in [9, 15, 21] {
         let gh = GaussHermite::new(order).expect("rule");
-        let from = Grid::new(&gh, &[0.0], &[1.0], &0.0);
+        let from = Grid::standard(&gh, vec![0], &0.0);
         // The next node's grid, at the predicted moments.
-        let to = Grid::new(&gh, &[phi * mean], &[(phi * phi * variance + q).sqrt()], &0.0);
+        let to = from.at(&gh, vec![phi * mean], &[phi * phi * variance + q]);
         let density = SplitDensity {
             smooth: (0..from.size())
                 .map(|i| gaussian(*from.coordinate(i, 0), 0.0, 1.0).ln() - log_c)
@@ -150,8 +150,8 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
 #[test]
 fn forward_kernel_is_exact_on_a_gaussian() {
     let gh = GaussHermite::new(15).expect("rule");
-    let from = Grid::new(&gh, &[0.1], &[0.9], &0.0);
-    let to = Grid::new(&gh, &[0.4], &[0.5], &0.0);
+    let from = Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0);
+    let to = Grid::new(&gh, vec![0.4], vec![0.5], vec![0], &0.0);
     let kappa = 0.35;
     let transition = AtomTransition::new(&kappa);
     let phi = (-kappa).exp();
@@ -170,7 +170,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
     let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
-    kernel.for_each_row(|j, weights| {
+    for (j, row) in kernel.rows().enumerate() {
         let z = *to.coordinate(j, 0);
         let exact = gaussian(z, phi * mu0, tau2).ln();
         assert!(
@@ -180,7 +180,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         );
         // The row's conditional expectation of z is the exact posterior mean
         // of the source given the target.
-        let transfer = kernel.transfer(j, weights);
+        let transfer = row.transfer();
         let mean: f64 = (0..from.size())
             .map(|i| transfer[i] * from.coordinate(i, 0))
             .sum();
@@ -189,26 +189,29 @@ fn forward_kernel_is_exact_on_a_gaussian() {
             (mean - exact_mean).abs() < 1e-8,
             "node {j}: conditional mean {mean} exact {exact_mean}"
         );
-    });
+    }
     // The backward interpolation reproduces a constant at every inner point
     // and a linear function wherever the inner point lies inside the hull.
-    let bases = backward_axis_bases(&gh, &to, &backward_inner_points(&gh, &from, &[transition]));
+    let transitions = [transition];
+    let backward = BackwardKernel::new(&gh, &to, &transitions);
     let ones = vec![1.0; to.size()];
-    interpolate_at_inner_points(gh.order, &bases, &ones, None, |i, at_inner| {
+    for i in 0..from.size() {
+        let at_inner = backward.read(&from.state(i), &ones);
         assert_eq!(at_inner.len(), to.size());
         for v in at_inner {
             assert!((v - 1.0).abs() < 1e-9, "constant at inner point {i}: {v}");
         }
-    });
+    }
     let linear: Vec<f64> = (0..to.size())
         .map(|j| 0.5 + 0.3 * to.coordinate(j, 0))
         .collect();
     let spread = (2.0 * q).sqrt();
-    let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.axes[0].sigma;
-    interpolate_at_inner_points(gh.order, &bases, &linear, None, |i, at_inner| {
+    let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.factor[0];
+    for i in 0..from.size() {
+        let at_inner = backward.read(&from.state(i), &linear);
         for (l, &x) in gh.nodes.iter().enumerate() {
             let zeta = phi * from.coordinate(i, 0) + spread * x;
-            if (zeta - to.axes[0].mu).abs() < hull {
+            if (zeta - to.centre[0]).abs() < hull {
                 let exact = 0.5 + 0.3 * zeta;
                 let got = at_inner[l];
                 assert!(
@@ -217,7 +220,56 @@ fn forward_kernel_is_exact_on_a_gaussian() {
                 );
             }
         }
-    });
+    }
+}
+
+/// Two correlated atoms, one of which does not move: the prediction, the source's
+/// conditional mean and the innovation's are those of the bivariate normal law.
+#[test]
+fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
+    let gh = GaussHermite::new(21).expect("rule");
+    let transitions = [AtomTransition::new(&0.35), AtomTransition::new(&0.0)];
+    let from = Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0)
+        .at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]);
+    assert_eq!(from.atoms, [1, 0], "the static atom's axis comes first");
+    let (mean, cov) = ([0.3, -0.2], [0.5, -0.2, -0.2, 0.4]);
+    let phi = [transitions[0].phi, transitions[1].phi];
+    let q = transitions[0].innovation;
+    let next = [phi[0] * phi[0] * cov[0] + q, phi[0] * cov[1], phi[0] * cov[2], cov[3]];
+    let to = from.at(&gh, vec![phi[0] * mean[0], mean[1]], &next);
+    // `ln N(z; m, v)` and `v⁻¹ (z − m)` in two dimensions.
+    let solve = |z: [f64; 2], m: [f64; 2], v: [f64; 4]| {
+        let (det, d) = (v[0] * v[3] - v[1] * v[2], [z[0] - m[0], z[1] - m[1]]);
+        [(v[3] * d[0] - v[1] * d[1]) / det, (v[0] * d[1] - v[2] * d[0]) / det]
+    };
+    let log_normal = |z: [f64; 2], m: [f64; 2], v: [f64; 4]| {
+        let s = solve(z, m, v);
+        let square = s[0] * (z[0] - m[0]) + s[1] * (z[1] - m[1]);
+        -0.5 * square - 0.5 * (v[0] * v[3] - v[1] * v[2]).ln() - (2.0 * std::f64::consts::PI).ln()
+    };
+    let point = |grid: &Grid<f64>, i: usize| [*grid.coordinate(i, 0), *grid.coordinate(i, 1)];
+    let log_alpha: Vec<f64> = (0..from.size()).map(|i| log_normal(point(&from, i), mean, cov)).collect();
+    let kernel = ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &transitions);
+    let predicted = kernel.log_predicted();
+    for (j, row) in kernel.rows().enumerate() {
+        let target = point(&to, j);
+        let next_mean = [phi[0] * mean[0], mean[1]];
+        let exact = log_normal(target, next_mean, next);
+        assert!((predicted[j] - exact).abs() < 1e-8, "node {j}: {} against {exact}", predicted[j]);
+        let s = solve(target, next_mean, next);
+        let transfer = row.transfer();
+        for k in 0..2 {
+            let exact = mean[k] + cov[2 * k] * phi[0] * s[0] + cov[2 * k + 1] * phi[1] * s[1];
+            let carried: f64 = transfer.iter().enumerate().map(|(i, t)| t * from.coordinate(i, k)).sum();
+            assert!((carried - exact).abs() < 1e-8, "node {j}, atom {k}: {carried} against {exact}");
+            let (u, z) = row.weights.iter().zip(kernel.innovations(j, k)).fold((0.0, 0.0), |sum, (w, (u, z))| {
+                (sum.0 + w * u, sum.1 + w * z)
+            });
+            assert!((z - exact).abs() < 1e-8, "node {j}, atom {k}: {z} against {exact}");
+            let innovation = if k == 0 { (target[0] - phi[0] * exact) / q.sqrt() } else { 0.0 };
+            assert!((u - innovation).abs() < 1e-7, "node {j}, atom {k}: {u} against {innovation}");
+        }
+    }
 }
 
 #[test]
@@ -2246,6 +2298,41 @@ fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
         emit(&format!("[4594] atoms {atoms} loading {loading} kappa {kappa}: errors {errors:?}"));
         assert!(errors[1] < errors[0], "order 17 is no better than order 9: {errors:?}");
         assert!(errors[1..].iter().all(|error| *error < 0.05), "{errors:?}");
+    }
+}
+
+/// Atoms of one rate that load on one mark are, together, one atom of loading
+/// `|a|`. The events pin their weighted sum and leave the rest free, so their
+/// joint law is a ridge. Axes of the atoms' own spreads step over it, and a higher order
+/// made the likelihood worse (gam#4594).
+#[test]
+fn two_atoms_on_one_mark_are_one_atom_of_their_joint_loading_4594() {
+    let (count, dt, rate): (usize, f64, f64) = (120, 0.05, 0.4);
+    let loadings: [f64; 2] = [1.07, 1.6];
+    let events: Vec<bool> = (0..count).map(|n| n % 4 == 3).collect();
+    let times: Vec<f64> = (0..count).map(|n| n as f64 * dt).collect();
+    let exposures: Vec<f64> = events.iter().map(|&e| if e { 0.0 } else { dt }).collect();
+    let counts: Vec<Vec<f64>> = events.iter().map(|&e| vec![f64::from(u8::from(e))]).collect();
+    let nodes = subject(&times, &exposures, &counts);
+    let loglik = |loadings: &[f64], order: usize| {
+        let inputs = SubjectInputs {
+            nodes: &nodes,
+            eta0: &vec![1.0; count],
+            loadings,
+            rates: &vec![rate; loadings.len()],
+            time_scale: 1.0,
+            gh: &GaussHermite::new(order).expect("rule"),
+            continuation_gap: 0.0,
+            designs: None,
+            log_normaliser: None,
+        };
+        subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik
+    };
+    let exact = loglik(&[loadings[0].hypot(loadings[1])], 41);
+    for order in [11, 15] {
+        let two = loglik(&loadings, order);
+        emit(&format!("[4594] two atoms at order {order}: {two}, one atom {exact}"));
+        assert!((two - exact).abs() < 0.01, "order {order}: {two} against {exact}");
     }
 }
 
@@ -4467,7 +4554,7 @@ fn finite_combined_log_rate_preserves_value_and_derivatives() {
     use super::scalar::Tangent;
     let like = Tangent::<1>::seeded(0.0, [0.0]);
     let grid = Grid::new(&GaussHermite::new(3).unwrap(),
-        &[like.constant_like(800.0)], &[like.constant_like(1.0)], &like);
+        vec![like.constant_like(800.0)], vec![like.constant_like(1.0)], vec![0], &like);
     let value = node_likelihood(&grid, &[like.constant_like(-800.0)],
         &[Tangent::seeded(1.0, [1.0])], &[0.0], &[1.0], None,
         Some(&[like]), 1, 1, false);

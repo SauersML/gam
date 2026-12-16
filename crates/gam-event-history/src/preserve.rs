@@ -6,7 +6,7 @@
 //! killing step. Finite steps approximate that identity; the fitting driver
 //! must resolve both normalisers and risk masses by time refinement.
 //!
-use super::chain::{GaussHermite, Grid, SplitDensity, log_standard_prior, log_sum_exp};
+use super::chain::{GaussHermite, Grid, SplitDensity, axis_order, log_standard_prior, log_sum_exp};
 use super::cohort::{EventHistoryError, MarkKind};
 use super::marginal::{condition, conditioned_density, node_likelihood, predict, transitions_across};
 use super::scalar::ln;
@@ -297,9 +297,7 @@ pub(crate) fn stratum_normalisers<S: JetField>(
     }
     let (masks, of_mark) = killing_masks(kinds);
     let like = &eta0[0];
-    let zero: Vec<S> = (0..atoms).map(|_| like.constant_like(0.0)).collect();
-    let unit: Vec<S> = (0..atoms).map(|_| like.constant_like(1.0)).collect();
-    let initial = Grid::new(gh, &zero, &unit, like);
+    let initial = Grid::standard(gh, axis_order(rates), like);
     let log_density = log_standard_prior(&initial, like);
     let mut populations = vec![(initial, log_density); masks.len()];
     let mut carried = vec![like.constant_like(0.0); masks.len()];
@@ -314,7 +312,7 @@ pub(crate) fn stratum_normalisers<S: JetField>(
         let diffuse = |populations: &[(Grid<S>, Vec<S>)], densities: &[SplitDensity<S>]|
             -> Result<Vec<(Grid<S>, Vec<S>)>, EventHistoryError> {
             populations.iter().zip(densities).map(|((grid, log_density), density)|
-                predict(gh, like, grid, log_density, density, &transitions,
+                predict(gh, grid, log_density, density, &transitions,
                     "reference population")).collect()
         };
         // Every population entering a step is a predicted density (or the
