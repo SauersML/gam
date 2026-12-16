@@ -1,7 +1,5 @@
-//! The blockwise inner-fit driver (`inner_blockwise_fit`) and inner-result
-//! assembly, split out of
-//! `outer_objective.rs` by concern (#1145). Re-exported via
-//! `custom_family` so existing paths stay stable.
+//! Where a coefficient solve starts, and the constraint face it ends on. The solve itself
+//! is [`exact_joint_fit`].
 
 use super::*;
 
@@ -244,7 +242,6 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
     } else {
         options
     };
-    let inner_tol = options.inner_tol;
     let joint_bundle: Option<&gam_problem::JointPenaltyBundle> = options.joint_penalties.as_deref();
     if let Some(bundle) = joint_bundle {
         for (i, spec) in bundle.specs().iter().enumerate() {
@@ -276,12 +273,6 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
         refresh_all_block_etas(family, specs, &mut states)?;
     }
     seat_inner_start_inside_block_constraints(family, specs, &mut states)?;
-    fit_exact_joint(
-        family,
-        specs,
-        options,
-        states,
-        &penalty_roots,
-    )
+    fit_exact_joint(family, specs, options, states, &penalty_roots)
 }
 
