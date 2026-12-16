@@ -1,4 +1,5 @@
 use super::*;
+use gam_linalg::matrix::DenseDesignOperator;
 
 pub(crate) fn as_implicit(op: &dyn HyperOperator) -> Option<&ImplicitHyperOperator> {
     op.as_any().downcast_ref::<ImplicitHyperOperator>()
@@ -1564,6 +1565,9 @@ impl GlmCurvatureCorrectionOperator {
     /// Row energies `e_i = ‖(X F)_i‖²`.
     fn projected_row_energy(&self, factor: &Array2<f64>) -> Array1<f64> {
         assert_eq!(factor.nrows(), self.p);
+        if let Some(energy) = self.x_design.structured_row_energy(factor.view()) {
+            return energy;
+        }
         let mut energy = Array1::<f64>::zeros(self.x_design.nrows());
         self.for_each_projected_row_chunk(factor, |_, xf, start| {
             for (local, row) in xf.rows().into_iter().enumerate() {

@@ -135,12 +135,16 @@ impl ParametricColumnConditioning {
     /// Wraps `x` in a `ConditionedDesign` operator that applies per-column
     /// centering and scaling through matvec algebra, avoiding densification.
     pub(crate) fn apply_to_design(&self, x: &DesignMatrix) -> DesignMatrix {
-        if !self.is_active() {
-            return x.clone();
-        }
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
-            gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
-        )))
+        let conditioned = if self.is_active() {
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
+                gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
+            )))
+        } else {
+            x.clone()
+        };
+        // Every row pass of the solve reads this design, so it is held in the
+        // form whose weighted Gram is cheapest.
+        conditioned.with_sparse_factor()
     }
 
     /// Map a constraint matrix from original (user-scale) coefficients to the
