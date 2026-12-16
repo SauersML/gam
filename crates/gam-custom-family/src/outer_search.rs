@@ -724,22 +724,13 @@ impl CustomOuterState {
         specs: &[ParameterBlockSpec],
         beta: &Array1<f64>,
     ) -> Result<gam_solve::rho_optimizer::SeedOutcome, EstimationError> {
-        // A seed β whose length disagrees with this fit's per-block
-        // coefficient widths is NOT an error: the outer warm-start cache
-        // looks up a *row-relaxed* prefix (`cache_seed_key`), so two folds
-        // of the same model share an ρ-dim and transfer ρ, but their
-        // realized basis ranks — hence the flattened inner β length — are
-        // row-population dependent and legitimately differ across folds
-        // (the LOSO p=37-vs-p=85 case). Cross-length β transfer is the job
-        // of the gauge-projected `FitArtifact` channel, which re-expresses
-        // the parent's raw β into this fold's reduced subspace. Here we
-        // simply decline the incompatible β and let the (already-installed)
-        // ρ seed stand — a ρ-only resume, never a full cold start.
-        let expected = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-        if beta.len() != expected {
+        // The realized basis ranks can differ between fits that share a smoothing seed, such as
+        // two folds of one model. The smoothing seed then stands alone.
+        let widths: Vec<usize> = specs.iter().map(|spec| spec.design.ncols()).collect();
+        if beta.len() != widths.iter().sum::<usize>() {
             return Ok(gam_solve::rho_optimizer::SeedOutcome::Incompatible);
         }
-        let warm_start = constrained_warm_start_from_cached_beta(rho_dim, specs, beta)?;
+        let warm_start = constrained_warm_start_from_cached_beta(rho_dim, &widths, beta)?;
         self.reset_warm_cache = Some(warm_start.clone());
         self.warm_cache = Some(warm_start);
         // A caller's seed β is not an evaluated incumbent (#2668).
@@ -750,11 +741,8 @@ impl CustomOuterState {
     }
 }
 
-/// Sealed terminal payload owned by the custom-family outer objective.
-///
-/// `theta`, `objective`, and `gradient` are retained bit-for-bit beside the
-/// coefficient mode so the optimizer's certified result can be bound to the
-/// exact evaluator state before fit assembly consumes it.
+/// The mode an evaluation priced, with the point, value and gradient bit for bit, so that the
+/// optimizer's certified result can be bound to it.
 pub(crate) struct CustomFamilyTerminalMode {
     pub(crate) theta: Array1<f64>,
     pub(crate) objective: f64,
@@ -762,15 +750,9 @@ pub(crate) struct CustomFamilyTerminalMode {
     pub(crate) mode: CustomFamilyOwnedMode,
 }
 
-/// Publish an evaluation's criterion decomposition and its selected coefficient
-/// mode to an in-flight outer-seed probe. A no-op outside a probe evaluation.
-///
-/// Every custom-family outer evaluator that owns a converged inner mode calls
-/// this, so a probe lent at a seed sees the mode the evaluation priced whichever
-/// route (ρ-only or joint-hyper) the fit took.
+/// Hand an evaluation's criterion components and coefficients to an outer-seed probe, where one
+/// is listening on this thread.
 pub(crate) fn publish_outer_selected_evaluation(result: &OuterObjectiveEvalResult) {
-    // An ordinary fit pays a thread-local read here, not a coefficient copy per
-    // outer evaluation (#2460).
     if !gam_solve::estimate::outer_eval_capture::outer_seed_capture_armed() {
         return;
     }

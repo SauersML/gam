@@ -54,34 +54,17 @@ pub(crate) fn evaluate_custom_family_hyper_internal<
     )
 }
 
-/// The options the ρ-only Laplace criterion's coefficient mode is solved to, where they differ
-/// from the caller's: `Some` with `inner_tol` tightened to the stationarity floor, `None` when the
-/// caller's options already are the criterion's.
+/// The options the ρ-only Laplace criterion's mode is solved to, where they are stricter than
+/// the caller's.
 ///
-/// gam#1820: for a COUPLED family whose joint Hessian depends on β, the
-/// exact-Newton LAML outer GRADIENT `½tr(H⁻¹Ḣ)` — including its `D_βH[β_i]`
-/// mode-response coupling across blocks — and the inner KKT-residual
-/// correction are only mutually consistent at a JOINT-stationary β̂. The
-/// inner solve certifies joint stationarity only to `inner_tol` (default
-/// 1e-6 ⇒ ‖r‖≈3e-9; a deliberately loose 1e-3 ⇒ ‖r‖≈1.5e-4), and that
-/// residual desyncs the analytic trace-gradient from all three autodiff
-/// engines / the joint-stationarity requirement. The joint-Newton mode
-/// converges quadratically, so tightening the criterion's inner solve to
-/// a stationarity floor costs ~one extra step while pinning β̂ at the true
-/// optimum where the trace-gradient's block-coupled `D_βH` term is exact.
-/// The same accuracy is required for value-only line searches: log|H(β)|
-/// has first-order sensitivity to coefficient error even though the
-/// penalized likelihood is stationary. Evaluating values at a coarser mode
-/// therefore changes the objective seen by the line search relative to its
-/// analytic gradient. Coefficient quality belongs to the criterion, not to
-/// the requested derivative order (#2668).
-/// Restricted to the ρ-only joint path (`psi_dim == 0`): ψ-bearing
-/// evaluations already pass through the monotone caller-authority rule in
-/// `derivative_quality_options`; this rule must not impose a
-/// second, competing coefficient-quality policy.
+/// The gradient `½tr(H⁻¹Ḣ)` with its response `D_βH[β_i]` is that of the criterion only at a
+/// jointly stationary `β̂`, and `log|H(β)|` moves to first order with an error in `β`, so values
+/// need the same mode as gradients (gam#1820, #2668). Newton's steps converge quadratically,
+/// so the tighter tolerance costs about one of them. An evaluation with ψ coordinates takes
+/// its tolerance from [`derivative_quality_options`].
 ///
-/// A corrector whose mode the criterion will price solves to these options, so the evaluator
-/// consumes the mode as it is instead of solving it again (gam#2973).
+/// A corrector whose mode the criterion will price solves to these options too, so the mode is
+/// not solved again (gam#2973).
 pub(crate) fn criterion_inner_solve_options<F: CustomFamily + ?Sized>(
     family: &F,
     options: &BlockwiseFitOptions,
@@ -147,45 +130,8 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
     rho_dim: usize,
     psi_dim: usize,
 ) -> Result<(), CustomFamilyError> {
-    // The coefficient solver owns convergence, including curvature and
-    // constraint checks. A small residual alone cannot turn an unfinished
-    // solve (possibly at a saddle) into a Laplace mode.
     if !inner.converged {
-        let theta_dim = rho_dim + psi_dim;
-        // #2553: the fact that matters is "this trial point is
-        // infeasible", and it belongs in the variant rather than the
-        // message. `UnsupportedConfiguration` MEANS the configuration is
-        // structurally unsupported — a fatal claim — so encoding a
-        // recoverable per-theta condition in it forced every downstream
-        // consumer to recover the distinction from prose, and two of them
-        // reached opposite verdicts.
-        return Err(CustomFamilyError::InnerSolveNotConverged {
-            cycles: inner.cycles,
-            // Carry the quantity the verdict was taken on. `inner.kkt_residual`
-            // is live here and was previously dropped, so the refusal could say
-            // only how many cycles ran — which cannot tell a budget-limited
-            // solve apart from a stalled one.
-            kkt_residual: inner
-                .kkt_residual
-                .as_ref()
-                .map(ProjectedKktResidual::inf_norm),
-            kkt_tol: inner
-                .kkt_residual
-                .as_ref()
-                .and_then(ProjectedKktResidual::residual_tol),
-            // `kkt_residual` is `None` off a converged iterate BY DESIGN — no
-            // caller may trust an IFT correction at a non-KKT point, so that
-            // field stays empty here and cannot be the diagnostic. The decision
-            // variables the loop's verdict was actually taken on can be
-            // reported, and they are what separates "needs more cycles" from
-            // "the exact joint stationarity gate is the blocker".
-            terminal: inner.terminal_convergence_state.clone(),
-            theta_dim,
-            rho_dim,
-            psi_dim,
-            cycle_budget: Some(options.inner_max_cycles.max(1)),
-            carrying_block: inner.terminal_carrying_block.clone(),
-        });
+        return Err(inner_solve_not_converged_error(inner, options, rho_dim, psi_dim));
     }
 
     // gam#3003: a converged mode the family proves is not a mode of this trial
@@ -600,14 +546,8 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     })
 }
 
-/// Upgrade a value-only coefficient-mode selection at the identical hyperpoint
-/// into its requested analytic derivative payload without re-entering the
-/// nonconvex inner solver.
-///
-/// Ownership is the identity proof: the supplied selection carries the exact
-/// converged `BlockwiseInnerResult` that produced its screened scalar value.
-/// Smoothing and family-hyper coordinates must match bit-for-bit; a warm start
-/// or numerically-near point is deliberately insufficient.
+/// The derivatives of the criterion at the mode a value-only selection owns, with no further
+/// coefficient solve. The selection must come from bitwise the same ρ and ψ.
 pub fn upgrade_custom_family_joint_hyper_mode_shared<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -629,40 +569,14 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         rejected_candidates,
         mode,
     } = selection;
-    let CustomFamilyOwnedMode {
-        objective: owned_objective,
-        rho: owned_rho,
-        hyper_values: owned_hyper_values,
-        inner: selected_inner,
-        // The derivative evaluation below re-assembles the ψ scores at this mode.
-        psi_scores: _,
-    } = mode;
-
-    let same_rho = owned_rho.len() == rho_current.len()
-        && owned_rho
-            .iter()
-            .zip(rho_current.iter())
-            .all(|(owned, current)| owned.to_bits() == current.to_bits());
-    let current_hyper_values = hyper_layout.values();
-    let same_hyper_values = owned_hyper_values.len() == current_hyper_values.len()
-        && owned_hyper_values
-            .iter()
-            .zip(current_hyper_values.iter())
-            .all(|(owned, current)| owned.to_bits() == current.to_bits());
+    let same_rho = same_bits(&mode.rho, rho_current);
+    let same_hyper_values = same_bits(&mode.hyper_values, hyper_layout.values());
     if !same_rho || !same_hyper_values {
         return Err(CustomFamilyError::InvalidInput {
             context: "upgrade_custom_family_joint_hyper_mode_shared",
             reason: format!(
-                "owned coefficient mode belongs to a different hyperpoint:                  rho_match={same_rho}, family_hyper_match={same_hyper_values}"
-            ),
-        });
-    }
-    if owned_objective.to_bits() != screened_result.objective.to_bits() {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "upgrade_custom_family_joint_hyper_mode_shared",
-            reason: format!(
-                "owned coefficient mode objective {:.16e} does not match screened authority {:.16e}",
-                owned_objective, screened_result.objective,
+                "the owned mode belongs to another point: rho_match={same_rho}, \
+                 family_hyper_match={same_hyper_values}"
             ),
         });
     }
@@ -680,7 +594,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         None,
         gam_problem::RhoPrior::Flat,
         eval_mode,
-        Some(selected_inner),
+        Some(mode.inner),
     )
     .map_err(|error| CustomFamilyError::UnsupportedConfiguration {
         reason: format!("owned coefficient mode failed requested derivative assembly: {error}"),
@@ -763,14 +677,8 @@ mod mode_selection_value_tests {
         }
     }
 
-    /// gam#3173: a payload the published mode could not produce AT THIS θ refuses the trial, not
-    /// the fit; a payload of the wrong SHAPE is a configuration defect at every θ.
-    ///
-    /// `is_trial_point_infeasible` is the one question the exact-joint driver asks of this error
-    /// (`ExactJointRefusal::into_trial_error`). Grading the θ-local failures
-    /// `UnsupportedConfiguration` answered it `false`, so a trial the line search could have
-    /// shortened past aborted the whole fit instead. The shape arms are the control: they must
-    /// stay structural, or the search would grind through every trial on a defect no θ repairs.
+    /// gam#3173: a payload the published mode could not produce at this θ refuses the trial, not
+    /// the fit. A payload of the wrong shape is wrong at every θ, and is the control.
     #[test]
     fn a_payload_the_mode_cannot_produce_here_refuses_the_trial_not_the_fit_3173() {
         let one_by_one = gam_problem::HessianValue::Dense(Array2::from_elem((1, 1), 1.0));
@@ -862,20 +770,10 @@ mod mode_selection_value_tests {
     }
 }
 
-/// The derivative payload the published mode owes its caller, and whose refusal each failure is.
+/// Whether the published mode's evaluation carries the derivatives its caller asked for.
 ///
-/// A payload of the wrong SHAPE is a configuration defect: no θ makes a gradient the wrong length
-/// or a Hessian the wrong order, so those keep the structural verdict. Everything else refused
-/// here is a property of THIS trial point — an inner solve that missed its condition at this θ, a
-/// non-finite objective, gradient or curvature, and a mode whose curvature is indefinite so the
-/// evaluation exposes no analytic outer Hessian here, which is a property of the surface and not
-/// an implementation fault. Grading those `UnsupportedConfiguration` answered `false` to
-/// [`CustomFamilyError::is_trial_point_infeasible`], so a θ the outer search could have stepped
-/// away from aborted the whole fit instead: the misclassification #2553, #2590 and gam#979's CTN
-/// preprocessor each recorded once. A caller that asks for a Hessian its family never declares is
-/// a different failure with its own detector — `rho_optimizer::run` refuses that construction by
-/// name ("CONFIGURATION CONTRADICTION"), and the exact-joint drivers request curvature only where
-/// the declared form carries it.
+/// A gradient or a Hessian of the wrong shape is wrong at every θ and stays a structural error.
+/// Any other failure belongs to this trial point, so the outer search can step away from it.
 fn validate_requested_best_mode_derivatives(
     result: &OuterObjectiveEvalResult,
     eval_mode: EvalMode,
@@ -903,52 +801,27 @@ fn validate_requested_best_mode_derivatives(
     if eval_mode != EvalMode::ValueGradientHessian {
         return Ok(());
     }
-    if let Some(dim) = result.outer_hessian.dim()
-        && dim != expected_theta_dim
-    {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "best coefficient-mode candidate {selected_candidate} produced a {dim}x{dim} \
-                 outer Hessian at an outer point of {expected_theta_dim}"
-            ),
-        });
-    }
-    if !result.outer_hessian.is_analytic() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "best coefficient-mode candidate {selected_candidate} exposes no analytic \
-             {expected_theta_dim}x{expected_theta_dim} outer Hessian at this trial point"
-        )));
-    }
+    let refused = |what: String| {
+        CustomFamilyError::trial_point(format!(
+            "the outer Hessian of coefficient-mode candidate {selected_candidate} {what}"
+        ))
+    };
     let dense = result
         .outer_hessian
         .materialize_dense()
-        .map_err(|error| {
-            CustomFamilyError::trial_point(format!(
-                "best coefficient-mode candidate {selected_candidate} could not materialize its \
-                 outer Hessian at this trial point: {error}"
-            ))
-        })?
-        .ok_or_else(|| {
-            CustomFamilyError::trial_point(format!(
-                "best coefficient-mode candidate {selected_candidate} did not expose an analytic \
-                 outer Hessian at this trial point"
-            ))
-        })?;
+        .map_err(|error| refused(format!("could not be formed: {error}")))?
+        .ok_or_else(|| refused("is not analytic at this trial point".to_string()))?;
     if dense.dim() != (expected_theta_dim, expected_theta_dim) {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
-                "best coefficient-mode candidate {selected_candidate} materialized a {}x{} outer \
-                 Hessian at an outer point of {expected_theta_dim}",
-                dense.nrows(),
-                dense.ncols()
+                "the outer Hessian of coefficient-mode candidate {selected_candidate} is {:?} at \
+                 an outer point of {expected_theta_dim}",
+                dense.dim()
             ),
         });
     }
     if dense.iter().any(|value| !value.is_finite()) {
-        return Err(CustomFamilyError::trial_point(format!(
-            "best coefficient-mode candidate {selected_candidate} materialized a non-finite outer \
-             Hessian at this trial point"
-        )));
+        return Err(refused("is not finite".to_string()));
     }
     Ok(())
 }

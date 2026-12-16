@@ -9,14 +9,8 @@ pub(crate) fn screened_outer_warm_start<'a>(
     warm_start.filter(|seed| seed.rho.len() == rho.len())
 }
 
-/// Preserve the blockwise solver's complete terminal verdict at an outer
-/// trial-point boundary.
-///
-/// Every custom-family outer route has the exact inner result in hand when it
-/// learns that derivatives cannot be exposed. Constructing the refusal here
-/// gives that verdict one schema and one owner; storing a sentence in
-/// `CustomOuterState` and later stripping wrapper prefixes from it loses the
-/// terminal decision variables #2658 exists to surface.
+/// The refusal of a trial point whose coefficient solve did not converge, with the decision
+/// variables the solve stopped on (#2553, #2658).
 pub(crate) fn inner_solve_not_converged_error(
     inner: &BlockwiseInnerResult,
     options: &BlockwiseFitOptions,
@@ -37,11 +31,7 @@ pub(crate) fn inner_solve_not_converged_error(
         theta_dim: rho_dim + psi_dim,
         rho_dim,
         psi_dim,
-        // The budget the solve actually ran against, exactly as the inner loop
-        // derives it.
         cycle_budget: Some(options.inner_max_cycles.max(1)),
-        // Recorded by the exact joint route from its KKT refusal report; the
-        // terminal `kkt_residual` is `None` off a converged iterate by design.
         carrying_block: inner.terminal_carrying_block.clone(),
     }
 }
@@ -60,33 +50,30 @@ pub(crate) fn constrained_warm_start_from_inner(
     }
 }
 
+/// A stored coefficient vector as the start of a solve, cut at the blocks' `widths`.
 pub(crate) fn constrained_warm_start_from_cached_beta(
     rho_dim: usize,
-    specs: &[ParameterBlockSpec],
+    widths: &[usize],
     beta: &Array1<f64>,
 ) -> Result<ConstrainedWarmStart, EstimationError> {
-    let expected = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
+    let expected = widths.iter().sum::<usize>();
     if beta.len() != expected {
         crate::bail_invalid_estim!(
-            "cached inner beta has length {}, but custom-family blocks require length {}",
+            "cached inner beta has length {}, but custom-family blocks require length {expected}",
             beta.len(),
-            expected
         );
     }
     gam_problem::bail_if_cached_beta_non_finite(beta)?;
-
-    let mut offset = 0usize;
-    let mut block_beta = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let end = offset + spec.design.ncols();
-        block_beta.push(beta.slice(s![offset..end]).to_owned());
-        offset = end;
-    }
-
-    Ok(ConstrainedWarmStart {
-        rho: Array1::zeros(rho_dim),
-        block_beta,
-    })
+    let mut start = 0;
+    let block_beta = widths
+        .iter()
+        .map(|width| {
+            let block = beta.slice(s![start..start + width]).to_owned();
+            start += width;
+            block
+        })
+        .collect();
+    Ok(ConstrainedWarmStart { rho: Array1::zeros(rho_dim), block_beta })
 }
 
 pub(crate) fn nonconverged_outer_efs_result(
@@ -136,39 +123,12 @@ impl CustomFamilyWarmStart {
         self.inner.block_beta.get(block_idx).map(|beta| beta.view())
     }
 
-    /// Build a warm-start payload from a flat cached β and the per-block
-    /// coefficient widths. The returned warm-start carries a zero `rho`
-    /// (the outer cache will overwrite it on the next eval) and empty
-    /// active sets; only the per-block β slices feed the next inner
-    /// PIRLS / Newton solve. Used by the spatial-joint outer cache to
-    /// seed the family-owned warm-start slot on cache hits so the inner
-    /// solve opens at the prior converged iterate instead of cold β.
+    /// The start a stored coefficient vector gives, cut at the blocks' widths. It names no ρ.
     pub fn from_cached_beta(
         block_col_counts: &[usize],
         beta: &Array1<f64>,
     ) -> Result<Self, EstimationError> {
-        let expected: usize = block_col_counts.iter().copied().sum();
-        if beta.len() != expected {
-            crate::bail_invalid_estim!(
-                "cached inner beta has length {}, but spatial-joint blocks require length {}",
-                beta.len(),
-                expected
-            );
-        }
-        gam_problem::bail_if_cached_beta_non_finite(beta)?;
-        let mut offset = 0usize;
-        let mut block_beta = Vec::with_capacity(block_col_counts.len());
-        for &width in block_col_counts {
-            let end = offset + width;
-            block_beta.push(beta.slice(s![offset..end]).to_owned());
-            offset = end;
-        }
-        Ok(CustomFamilyWarmStart {
-            inner: ConstrainedWarmStart {
-                rho: Array1::zeros(0),
-                block_beta,
-            },
-        })
+        constrained_warm_start_from_cached_beta(0, block_col_counts, beta).map(|inner| Self { inner })
     }
 }
 
@@ -179,25 +139,15 @@ pub struct CustomFamilyJointHyperResult {
     /// Exact non-rho coordinates used to realize this evaluation.
     pub hyper_values: Array1<f64>,
     pub warm_start: CustomFamilyWarmStart,
-    /// `false` when the inner blockwise/Newton solve hit its divergence
-    /// early-exit or its max-cycle cap. Envelope-theorem outer gradients
-    /// and analytic outer Hessians are valid only at a stationary β̂ —
-    /// callers that consume `gradient`/`outer_hessian` MUST gate on this
-    /// flag and treat non-converged evaluations as inexact (e.g. let ARC
-    /// back off the trust region) rather than feeding pathological
-    /// derivatives into the outer optimizer.
+    /// Whether the coefficient solve certified a mode. The derivatives hold only at one.
     pub inner_converged: bool,
 }
 
-/// Opaque ownership token for the exact coefficient mode that produced one
-/// profiled outer-objective value.
+/// The coefficient mode that produced one value of the profiled criterion, with the point it
+/// belongs to.
 ///
-/// A warm start is only a seed and cannot prove mode identity for a nonconvex
-/// coefficient problem.  This carrier instead owns the complete converged
-/// inner result, the exact profiled-objective bits, and the smoothing prefix
-/// used to produce them.  Spatial optimization retains this token alongside
-/// its terminal evaluation and fit assembly consumes it without another inner
-/// solve.
+/// Fit assembly reads this mode and solves nothing. A warm start is only a seed: a solve from
+/// it can end in another basin of a nonconvex problem.
 pub struct CustomFamilyOwnedMode {
     pub(crate) objective: f64,
     pub(crate) rho: Array1<f64>,
@@ -258,12 +208,7 @@ pub(crate) struct OuterObjectiveEvalResult {
     /// basin has the start to leave it from. `None` when the mode response named no span to grade,
     /// or when the evaluation did not route through the unified evaluator.
     pub(crate) inner_mode_fold: Option<InnerModeFold>,
-    /// The exact coefficient mode used to assemble this objective payload.
-    ///
-    /// Keeping the owned result here lets an atomic multi-start evaluation
-    /// reuse the already-certified mode for derivative assembly. A warm start
-    /// is only a seed/cache carrier and must never stand in for this identity:
-    /// re-entering the inner solver can select a different nonconvex basin.
+    /// The mode this evaluation priced.
     pub(crate) inner: BlockwiseInnerResult,
 }
 

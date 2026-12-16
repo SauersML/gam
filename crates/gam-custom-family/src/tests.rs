@@ -2258,29 +2258,12 @@ pub(crate) fn screened_outer_warm_start_reuses_any_matching_rho_dimension() {
 
 #[test]
 pub(crate) fn cached_beta_warm_start_splits_blocks_and_validates_shape() {
-    let mk_spec = |name: &str, p: usize| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (3, p),
-        ))),
-        offset: Array1::zeros(3),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let specs = vec![mk_spec("a", 2), mk_spec("b", 3)];
-
-    let warm = constrained_warm_start_from_cached_beta(4, &specs, &array![1., 2., 3., 4., 5.])
+    let warm = constrained_warm_start_from_cached_beta(4, &[2, 3], &array![1., 2., 3., 4., 5.])
         .expect("matching beta");
     assert_eq!(warm.rho.len(), 4);
     assert_eq!(warm.block_beta, vec![array![1., 2.], array![3., 4., 5.]]);
 
-    let err = match constrained_warm_start_from_cached_beta(4, &specs, &array![1., 2., 3.]) {
+    let err = match constrained_warm_start_from_cached_beta(4, &[2, 3], &array![1., 2., 3.]) {
         Ok(_) => panic!("wrong beta length should be rejected"),
         Err(err) => err,
     };
@@ -2293,23 +2276,7 @@ pub(crate) fn cached_beta_warm_start_splits_blocks_and_validates_shape() {
 
 #[test]
 pub(crate) fn cached_beta_warm_start_rejects_nonfinite_entries() {
-    let spec = ParameterBlockSpec {
-        name: "a".to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-            (3, 2),
-        ))),
-        offset: Array1::zeros(3),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: None,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-
-    let err = match constrained_warm_start_from_cached_beta(1, &[spec], &array![1.0, f64::NAN]) {
+    let err = match constrained_warm_start_from_cached_beta(1, &[2], &array![1.0, f64::NAN]) {
         Ok(_) => panic!("non-finite beta should be rejected"),
         Err(err) => err,
     };
