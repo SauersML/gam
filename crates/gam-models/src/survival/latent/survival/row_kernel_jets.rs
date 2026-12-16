@@ -702,6 +702,13 @@ struct LatentKernelPrimaryDirection {
     dtau: f64,
 }
 
+impl LatentKernelPrimaryDirection {
+    /// Whether the kernel stays put along this direction.
+    fn is_zero(&self) -> bool {
+        self.dq == 0.0 && self.dqd == 0.0 && self.dmu == 0.0 && self.dtau == 0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LatentSurvivalPrimaryDirection {
     dq_entry: f64,
@@ -1743,13 +1750,7 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
     let normalized = |axes: &[LatentKernelPrimaryDirection],
                       suffix: &[LatentKernelPrimaryDirection]|
      -> Result<LatentSignedLog, LatentSurvivalError> {
-        let is_zero = |direction: &LatentKernelPrimaryDirection| {
-            direction.dq == 0.0
-                && direction.dqd == 0.0
-                && direction.dmu == 0.0
-                && direction.dtau == 0.0
-        };
-        if axes.iter().chain(suffix.iter()).any(is_zero) {
+        if axes.iter().chain(suffix.iter()).any(|direction| direction.is_zero()) {
             return Ok(LatentSignedLog::ZERO);
         }
         let terms = latent_kernel_term_sequence_inline(base_terms, axes, suffix);
@@ -1793,6 +1794,7 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
         base_log_sum,
         parts,
         suffixes.len(),
+        primary_directions.map(|direction| !direction.is_zero()),
         context,
     )
 }
@@ -1806,11 +1808,13 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
 /// become one table over the slots `(a, b, seeds…)` for
 /// [`latent_certified_cumulants`], with part `p`'s moments at `(p << 2) | j`.
 /// Each derivative is published only after its exact expansion has certified
-/// the unique rounded result.
+/// the unique rounded result. A primary this kernel does not depend on has only
+/// zero moments, so every cumulant with it is exactly zero; `live` marks the others.
 fn latent_kernel_signed_log_parts<const K: usize>(
     base_log_sum: f64,
     normalized_parts: [LatentSignedLogOrder2<K>; 8],
     part_count: usize,
+    live: [bool; K],
     context: &str,
 ) -> Result<[Order2<K>; 8], LatentSurvivalError> {
     assert!(matches!(part_count, 1 | 2 | 4 | 8));
@@ -1852,16 +1856,14 @@ fn latent_kernel_signed_log_parts<const K: usize>(
         }
     }
 
-    let gradient_mask = (seed_mask << 2) | 0b01;
     let hessian_mask = (seed_mask << 2) | 0b11;
-    for a in 0..K {
-        let composed = compose_log(moments_for(a, a), gradient_mask)?;
-        for part in 0..part_count {
-            out[part].0.g[a] = composed[(part << 2) | 0b01].value;
-        }
-        for b in a..K {
+    for a in (0..K).filter(|&a| live[a]) {
+        for b in (a..K).filter(|&b| live[b]) {
             let composed = compose_log(moments_for(a, b), hessian_mask)?;
             for part in 0..part_count {
+                if a == b {
+                    out[part].0.g[a] = composed[(part << 2) | 0b01].value;
+                }
                 out[part].0.h[a][b] = composed[(part << 2) | 0b11].value;
                 out[part].0.h[b][a] = out[part].0.h[a][b];
             }
