@@ -154,226 +154,127 @@ def fit(
     smooths: Mapping[Any, Any] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> Model | MultinomialModel | ResponseGeometryModel:
-    """Fit a GAM model from a formula and tabular data.
+    """Fit a model from a formula and a table.
 
     Parameters
     ----------
     data:
-        Input table. Accepts a pandas DataFrame, pyarrow Table, dict of columns,
-        list of records, or any object normalize_table understands.
+        A pandas or polars DataFrame, a pyarrow Table, a dict of columns or a list of records.
     formula:
-        Wilkinson-style formula string (e.g. ``"y ~ s(x1) + te(x2, x3)"``).
+        ``"response ~ term + term"``, for example ``"y ~ s(x) + te(space, time) + group(site)"``.
+        ``docs/formulas.md`` lists the terms.
     family:
-        Likelihood family, or ``"auto"`` to infer from the response. Corresponds
-        to the ``--family`` CLI flag. Scalar fit values include ``"gaussian"``,
-        ``"binomial"`` / ``"bernoulli"``, ``"poisson"``, ``"gamma"``,
-        ``"inverse-gaussian"``, ``"beta"``, ``"tweedie"``, ``"negative-binomial"``,
-        and the heavy-tailed ``"student-t"`` (identity link, scale and degrees
-        of freedom estimated by LAML jointly with the smoothing parameters; the
-        fitted values are reported as ``student_t_sigma`` / ``student_t_nu``).
-        Each family has one spelling; any other spelling (``"nb"``, ``"tw"``,
-        ``"student_t"``, ...) is refused with an error naming the accepted one.
-        Binomial/Bernoulli link spellings accept
-        ``"-logit"``, ``"-probit"``, ``"-cloglog"``, or a parenthesized link
-        such as ``"bernoulli(probit)"``. Specialized values include
-        ``"bernoulli-marginal-slope"``, ``"royston-parmar"``, and
-        ``"transformation-normal"``, a conditional transformation model
-        ``h(Y | x) ~ N(0, 1)``. With ``family="auto"`` (the default) the
-        response's values select the family on the bare ``y ~ s(x)`` path: a
-        ``{0, 1}`` column is binomial/logit, a non-negative integer **count**
-        column (finite, ``>= 0``, integer-valued, with at least one value
-        ``>= 2``) is Poisson/log, and any other numeric column is
-        Gaussian/identity. An explicit ``family=`` always overrides this
-        inference — e.g. pass ``family="gaussian"`` to fit an integer rating
-        column such as ``0..5`` (which matches the count signature) as a
-        continuous response.
+        ``"gaussian"``, ``"binomial"``, ``"poisson"``, ``"gamma"``, ``"inverse-gaussian"``,
+        ``"beta"``, ``"tweedie"``, ``"negative-binomial"``, ``"student-t"``, ``"expectile"``,
+        ``"multinomial"``, ``"royston-parmar"``, ``"bernoulli-marginal-slope"`` or
+        ``"transformation-normal"``. ``"auto"`` reads the response: 0 and 1 are binomial, other
+        whole numbers from 0 up are Poisson, and any other number is Gaussian. Name the family
+        for a rating from 0 to 5, which would pass for a count.
     negative_binomial_theta:
-        Optional fixed positive size/overdispersion parameter for
-        ``family="negative-binomial"``. When omitted, Rust estimates theta.
-        This is the Python spelling of CLI ``--negative-binomial-theta`` and
-        the shared request field ``negative_binomial_theta``.
+        Fixed size parameter of ``"negative-binomial"``. Estimated when left out.
     expectile_tau:
-        Optional expectile level in the open interval ``(0, 1)`` for
-        ``family="expectile"``, or a strictly increasing sequence of levels.
-        Passing it with any other family raises.
-        A sequence is fitted jointly as one location-scale model whose level
-        curves ``mu(x) + c_tau * E[sigma(x)]`` never cross; ``predict`` then
-        returns an ``(n, K)`` array with one column per level. This is the
-        Python spelling of CLI ``--expectile-tau`` (comma-separated) and the
-        shared request field ``expectile_tau``.
-    offset:
-        Name of the offset column. Corresponds to ``--offset-column``.
-    weights:
-        Name of the observation-weight column. Corresponds to ``--weights-column``.
+        Level between 0 and 1 for ``"expectile"``, or an increasing list of levels. A list is
+        fitted as one model whose curves never cross; ``predict`` then returns one column per
+        level.
+    offset, weights:
+        Names of the offset column and of the column of observation weights.
     transformation_normal_stage1:
-        CTN recipe with explicit fold or group columns, or an already fitted
-        standalone CTN :class:`Model` to freeze without refitting. Returns a
-        native :class:`Model` containing a full-training CTN and an
-        ordinary marginal-slope outcome fitted on OOF transformed scores.
-        Prediction replays the saved CTN on the raw score. No influence
-        absorber or second score normalization is applied. Cross-fitting
-        alone supplies no orthogonality or outcome-calibration guarantee.
+        For a marginal-slope model, how to calibrate the raw score first: a
+        :class:`CtnStage1` with folds or groups, or a fitted transformation-normal
+        :class:`Model`. The outcome is fitted on out-of-fold scores.
     survival_likelihood:
-        Survival likelihood formulation. One of ``"transformation"``,
-        ``"weibull"``, ``"location-scale"``, ``"marginal-slope"``,
-        ``"latent"``, or ``"latent-binary"``. When omitted, every frontend
-        resolves the same canonical default, ``"transformation"``.
-        Corresponds to ``--survival-likelihood``.
+        ``"transformation"`` (default), ``"weibull"``, ``"location-scale"``,
+        ``"marginal-slope"``, ``"latent"`` or ``"latent-binary"``.
     baseline_target:
-        Parametric baseline target for survival models. One of ``"linear"``,
-        ``"weibull"``, ``"gompertz"``, ``"gompertz-makeham"``. Corresponds to
-        ``--baseline-target``.
-    baseline_scale:
-        Weibull baseline scale (>0) when ``baseline_target="weibull"``.
-        Corresponds to ``--baseline-scale``.
-    baseline_shape:
-        Weibull baseline shape (>0). Corresponds to ``--baseline-shape``.
-    baseline_rate:
-        Gompertz hazard rate (>0) when ``baseline_target`` is ``"gompertz"``
-        or ``"gompertz-makeham"``. Corresponds to ``--baseline-rate``.
-    baseline_makeham:
-        Makeham additive hazard (>0) when ``baseline_target="gompertz-makeham"``.
-        Corresponds to ``--baseline-makeham``.
+        Parametric shape that the survival baseline is shrunk toward: ``"linear"``,
+        ``"weibull"``, ``"gompertz"`` or ``"gompertz-makeham"``.
+    baseline_scale, baseline_shape, baseline_rate, baseline_makeham:
+        Its parameters, all positive: scale and shape for Weibull, rate for the two Gompertz
+        forms, and the added constant hazard for Gompertz-Makeham. Picked from the data when
+        left out.
     z_column:
-        Name of the latent/observed z-score column used by score-warp families
-        and latent transformation models. Corresponds to ``--z-column``.
+        Column with the score of a marginal-slope model.
     residual_columns:
-        Residual genetic repair block for ``family="bernoulli-marginal-slope"``:
-        names of conditionally centred genetic residual features
-        ``r = φ − E_ref[φ | S, A]`` (block partial scores, local-ancestry
-        contrasts, selected dosages) that enter the genetic drive beside the
-        score with one ridge-shrunk constant coefficient each. The marginal
-        anchor integrates the joint law of ``(z, r)``. The fit checks that
-        every column is centred on the marginal-index span and refuses one
-        that is not. Corresponds to repeated ``--residual-column``.
+        Genetic features that enter a ``"bernoulli-marginal-slope"`` model beside the score,
+        with one shrunken coefficient each. A column whose mean is not zero given the
+        covariates is refused.
     link:
-        The link function, such as ``"probit"``. ``"flexible(probit)"`` starts from that
-        link and estimates its shape from the data.
+        Link function, when it is not the default of the family. ``"flexible(probit)"`` starts
+        from that link and estimates its shape.
     slope_formula:
-        Secondary formula for the slope / score-warp submodel. Corresponds to
-        ``--slope-formula``.
+        Terms for how the effect of the score varies in a marginal-slope model.
     frailty_kind:
-        Frailty family for frailty-aware survival models. One of
-        ``"gaussian-shift"`` or ``"hazard-multiplier"``. Corresponds to
-        ``--frailty-kind``.
-    response_geometry:
-        The manifold a response with several columns lies on: ``"sphere"`` for unit vectors,
-        ``"simplex"`` for compositions, ``"spd"`` for covariance matrices,
-        ``"grassmann(k=2)"`` for subspaces and ``"stiefel(k=2)"`` for orthonormal frames of
-        ``k`` columns, ``"poincare"`` for the hyperbolic ball of curvature -1 or of the one
-        in ``"poincare(curvature=-0.5)"``, and ``"constant_curvature(curvature=1)"``, whose
-        curvature is estimated when it is left out and the formula is ``y ~ 1``. The model
-        is a Gaussian one in the tangent space at the mean of the responses. See
-        ``docs/response-geometry.md``.
-    response_columns:
-        The columns of that response. Matrices are given row by row. The left side of the
-        formula is then only a label.
-    fisher_rao_w:
-        The precision of that response's residuals: one ``(p, p)`` matrix for ``p`` response
-        columns, or ``(n, p, p)`` with one matrix per row.
+        ``"gaussian-shift"`` or ``"hazard-multiplier"``, for survival models with frailty.
     frailty_sd:
-        Fixed frailty standard deviation. Omit to let latent hazard-multiplier
-        models learn it. Corresponds to ``--frailty-sd``.
+        Fixed standard deviation of the frailty. Left out, latent hazard-multiplier models
+        estimate it.
     hazard_loading:
-        Hazard loading for ``frailty_kind="hazard-multiplier"``. One of
-        ``"full"`` or ``"loaded-vs-unloaded"``. Corresponds to
-        ``--hazard-loading``.
+        ``"full"`` or ``"loaded-vs-unloaded"``, for ``frailty_kind="hazard-multiplier"``.
     scale_dimensions:
-        When ``True``, enables learned per-axis anisotropic length scales on
-        spatial smooths (e.g. multi-dim Duchon / Matern / TPS). Per-axis
-        scales are learned, not specified. Corresponds to ``--scale-dimensions``.
+        Learn how much each axis matters in every ``matern`` and ``duchon`` term.
     firth:
-        Enable Firth bias-reduced estimation. Corresponds to ``--firth``.
+        Firth's bias-reduced fit for binomial models. Coefficients stay finite when the
+        covariates separate the two classes.
     noise_formula:
-        Wilkinson-style formula for the log-scale (dispersion) component,
-        turning the fit into a location-scale GAMLSS where both the mean and
-        the residual spread vary smoothly with the covariates (e.g.
-        ``"s(x)"``). Passing this is the request to estimate a non-constant
-        scale. The family is magic-routed from ``family``: with the default
-        ``"gaussian"`` it models ``log σ``; with ``"binomial"`` it models the
-        latent-threshold scale; and with the genuine-dispersion mean families
-        ``"gamma"``, ``"beta"``, ``"negative-binomial"`` or ``"tweedie"``
-        the noise formula models that family's own overdispersion channel
-        (Gamma shape, Beta φ, NB θ, Tweedie 1/φ), giving a full dispersion
-        GAMLSS. Corresponds to the ``--predict-noise`` CLI path
-        (``FitConfig.noise_formula``).
+        Terms for the spread, such as ``"s(x)"``. This makes a location-scale model: the
+        standard deviation for Gaussian, the scale of the latent threshold for binomial, and
+        the dispersion for gamma, beta, negative-binomial and tweedie.
     noise_offset:
-        Name of a column supplying a fixed additive offset on the log-scale
-        (dispersion) predictor of the location-scale model, analogous to
-        ``offset`` for the mean. Under the marginal-slope families the two
-        offsets land on the two predictors the same way: ``offset`` on the
-        marginal (baseline) predictor and ``noise_offset`` on the slope
-        predictor, which is how an externally known baseline is held fixed
-        while ``slope_formula`` is estimated (see ``docs/marginal-slope.md``).
-        Corresponds to ``FitConfig.noise_offset_column``.
+        Offset column of the noise formula, or of the slope formula in a marginal-slope model.
     warm_start_from:
-        A fitted :class:`Model` of the same formula to resume from. The model
-        records its certified outer point (smoothing parameters, any
-        length-scale and auxiliary coordinates, and the coefficient mode), the
-        criterion value certified there, and a fingerprint of the inputs. On
-        the same formula, data and settings, the search that certified the
-        point accepts it with no outer iterations where it is still certified,
-        and every other search of the fit runs as it runs cold. On other data
-        or settings the point cannot change which optimum is reported: a
-        search that takes the best of several independent seeds adds it to the
-        seed set, and a search that certifies its first certifiable seed does
-        not use it. The model notes say which. A model of another formula, or
-        one recording no point (fitted before this version: refit it), is
-        refused by name.
+        A fitted :class:`Model` with the same formula to start from. It saves time and does
+        not change which optimum is reported. ``model.notes`` says how it was used.
     precision_hyperpriors:
-        Gamma priors on the smoothing parameters, as ``{label: (shape, rate)}``. A label is
-        the name of a term, such as ``"g"`` for ``group(g)``, or ``"g:0"`` for the first of its
-        penalties. An unknown label is refused with a list of the known ones. ``(1, 0)`` is
-        the flat prior that every other penalty has, and a large shape holds the smoothing
-        parameter near ``shape / rate``. Read by standard fits and by the survival
-        likelihoods ``"transformation"`` and ``"weibull"``; other fits refuse it.
+        Gamma priors on the smoothing parameters, as ``{label: (shape, rate)}``. A label is the
+        name of a term, such as ``"g"`` for ``group(g)``, or ``"g:0"`` for the first of its
+        penalties. ``(1, 0)`` is the flat prior that every other penalty has, and a large shape
+        holds the smoothing parameter near ``shape / rate``. For standard fits and the survival
+        likelihoods ``"transformation"`` and ``"weibull"``.
+    response_geometry:
+        The space of a response with several columns: ``"sphere"``, ``"simplex"``, ``"spd"``,
+        ``"grassmann(k=2)"``, ``"stiefel(k=2)"``, ``"poincare"`` or
+        ``"constant_curvature(curvature=1)"``. See ``docs/response-geometry.md``.
+    response_columns:
+        The columns of that response, matrices row by row. The left side of the formula is
+        then only a label.
+    fisher_rao_w:
+        Precision of its residuals: one ``(p, p)`` matrix, or ``(n, p, p)`` with one per row.
+    smooths:
+        Settings of smooth terms as objects from :mod:`gamfit.smooth`, by column or tuple of
+        columns. Use it for arrays, such as your own centers:
+        ``smooths={("x", "z"): Duchon(centers=centers)}``. An option set here and in the
+        formula is refused.
     config:
-        Request fields that have no keyword of their own; a key that has one is refused.
+        Settings without a keyword of their own:
 
-        - Survival fits: ``time_num_internal_knots`` (default 8) and ``time_degree`` (3) of the
+        - Survival: ``time_num_internal_knots`` (default 8) and ``time_degree`` (3) of the
           baseline's spline over log time. ``threshold_time_k`` and ``sigma_time_k`` let the
           location and the scale of a ``"location-scale"`` fit change over follow-up, with that
           many basis functions, and ``slope_time_k`` the slope of a ``"marginal-slope"`` fit.
-          ``survival_distribution`` is the residual law of a ``"location-scale"`` fit,
-          ``"gaussian"`` (the default), ``"logistic"`` or ``"gumbel"``.
-        - Marginal-slope fits: ``latent_measure``, ``declared_latent_law`` and
-          ``frozen_score``, see ``docs/marginal-slope.md``.
-        - ``family="transformation-normal"``: ``transformation_normal_config`` holds the options
-          of the response's basis, named as in :class:`CtnStage1`.
-        - ``gpu``, see ``docs/gpu_acceleration.md``.
-        - ``group_metadata``, a mapping that is saved with the model.
-    smooths:
-        Settings of the formula's smooth terms, by the term's column (``"x"``) or tuple of
-        columns (``("lat", "lon")``), in the order of the formula: a smooth from
-        :mod:`gamfit.smooth`. It is another way to write the options of the term, and the one
-        for arrays, such as centers that you chose yourself. An option that is set in both
-        places is refused.
-
-        Example::
-
-            from gamfit.smooth import Duchon
-
-            gamfit.fit(df, "y ~ s(x, z)", smooths={("x", "z"): Duchon(centers=centers)})
+          ``survival_distribution`` is the residual law of a ``"location-scale"`` fit:
+          ``"gaussian"`` (default), ``"logistic"`` or ``"gumbel"``.
+        - Marginal slope: ``latent_measure``, the distribution of the score, see
+          ``docs/marginal-slope.md``. ``declared_latent_law`` gives it as
+          ``{"nodes": [...], "weights": [...]}``, and ``"frozen_score": True`` is the same as
+          ``"latent_measure": "gaussian"``.
+        - ``"transformation-normal"``: ``transformation_normal_config``, the options of the
+          response's basis, named as in :class:`CtnStage1`.
+        - ``gpu``: ``"auto"``, ``"off"`` or ``"required"``; see ``docs/performance.md``.
+        - ``group_metadata``: a mapping that is saved with the model.
 
     Returns
     -------
-    Model or ResponseGeometryModel or MultinomialModel
-        A fitted scalar GAM :class:`Model` by default. When
-        ``response_geometry`` is supplied, returns a
-        :class:`ResponseGeometryModel`; when ``family`` requests the
-        multinomial/softmax path, returns a :class:`MultinomialModel`.
+    Model or MultinomialModel or ResponseGeometryModel
+        A :class:`MultinomialModel` for ``"multinomial"``, a :class:`ResponseGeometryModel`
+        with ``response_geometry``, and a :class:`Model` otherwise.
 
     Raises
     ------
-    TypeError
-        For a malformed ``smooths`` mapping or an unexpected keyword argument.
-    ValueError
-        For missing response-geometry fields, invalid penalty targets, invalid
-        Fisher-Rao blocks, or formula/data mismatches surfaced before the Rust
-        fit.
     GamfitError
-        Rust engine errors are mapped into the typed gamfit exception
-        hierarchy.
+        When the request, the data or the fit is refused. The message says what to do; the
+        classes are in :mod:`gamfit.errors`.
+    TypeError
+        When an argument has the wrong type.
     """
     geometry_options = {
         "response_columns": response_columns,
