@@ -10,12 +10,14 @@
 //! `EstimationError` now reaches the boundary whole, so the class names
 //! convergence and the message is the engine's.
 //!
-//! The fixture needs a fit without an optimum. Every event happens to the row
-//! with the lowest `x` still at risk, so the likelihood rises for ever as the
-//! slope of `x` falls, and only an unpenalized slope lets it. With `s(x, k=8)`,
-//! which this test used before, all directions are penalized and the fit has a
-//! finite optimum. The pin names the category, the typed variant and the
-//! route's own words, not one verdict's text.
+//! The fixture needs a fit without an optimum. Every row has its event, at a time
+//! whose logarithm is `x` itself, so a baseline that rises as `c·log t` and a slope
+//! `−c` of `x` give all rows the same cumulative hazard. The likelihood then grows
+//! as `n·log c` for ever. Neither penalty holds it back: a straight line in `log t`
+//! is not rough, and the slope of `x` is not penalized. With `s(x, k=8)`, which this
+//! test used before, every direction is penalized and the fit has an optimum. The pin
+//! names the category, the typed variant and the route's own words, not one
+//! verdict's text.
 
 use csv::StringRecord;
 use gam::{
@@ -23,20 +25,13 @@ use gam::{
     init_parallelism,
 };
 
-/// The first half of the rows, those with the lowest `x`, have their events one
-/// after the other in the order of `x`; the others are censored long after.
-fn separable_survival_rows(n: usize) -> gam::data::EncodedDataset {
+/// Every row has its event at `exp(x)`.
+fn rows_without_scatter(n: usize) -> gam::data::EncodedDataset {
     let headers = vec!["time".to_string(), "event".to_string(), "x".to_string()];
     let rows = (0..n)
         .map(|i| {
-            let time = if i < n / 2 {
-                1.0 + i as f64 * 0.01
-            } else {
-                50.0 + i as f64
-            };
-            let event = u8::from(i < n / 2);
             let x = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64);
-            StringRecord::from(vec![time.to_string(), event.to_string(), x.to_string()])
+            StringRecord::from(vec![x.exp().to_string(), "1".to_string(), x.to_string()])
         })
         .collect::<Vec<_>>();
     encode_recordswith_inferred_schema(headers, rows).expect("encode the #2937 fixture")
@@ -45,7 +40,7 @@ fn separable_survival_rows(n: usize) -> gam::data::EncodedDataset {
 #[test]
 fn survival_transformation_search_failure_raises_its_category_2937() {
     init_parallelism();
-    let data = separable_survival_rows(80);
+    let data = rows_without_scatter(80);
     let config = FitConfig {
         survival_likelihood: Some("transformation".to_string()),
         ..FitConfig::default()

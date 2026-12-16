@@ -46,7 +46,7 @@ def _logistic_expectation(eta: np.ndarray, var: np.ndarray) -> np.ndarray:
 def _eta_and_variances(model: gamfit.Model, new: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     affine = model.design_matrix(new)
     eta = np.asarray(affine.offset) + np.asarray(affine.matrix) @ np.asarray(affine.posterior_center)
-    grad = np.asarray(affine.eta_gradient)
+    grad = np.asarray(affine.matrix)
     conditional = affine.covariance_conditional
     corrected = affine.covariance_smoothing_corrected
     assert conditional is not None

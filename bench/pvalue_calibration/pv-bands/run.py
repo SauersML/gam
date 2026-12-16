@@ -94,14 +94,11 @@ def _rows(model, level, simultaneous):
         n=GRID,
         level=level,
         simultaneous=simultaneous,
-        return_type="list",
     )
 
 
 def _covers(rows):
-    x = np.array([row["x"] for row in rows])
-    lower = np.array([row["lower"] for row in rows])
-    upper = np.array([row["upper"] for row in rows])
+    x, lower, upper = (np.array(rows[name]) for name in ("x", "lower", "upper"))
     truth = _difference(x)
     return bool(np.all((lower <= truth) & (truth <= upper)))
 
@@ -111,8 +108,8 @@ def _bands(model, result):
         rows = _rows(model, level, True)
         result[f"sim_{level}"] = _covers(rows)
         if level == 0.95:
-            result["critical_95"] = float(rows[0]["critical"])
-            result["covariance_kind"] = rows[0]["covariance_kind"]
+            result["critical_95"] = float(rows["critical"][0])
+            result["covariance_kind"] = rows["covariance_kind"][0]
     result["pw_0.95"] = _covers(_rows(model, 0.95, False))
     return result
 

@@ -73,6 +73,10 @@ def cross_fit_shared_precision_groups(
     fits = dict(models) if isinstance(models, Mapping) else dict(enumerate(models))
     if not all(isinstance(model, Model) for model in fits.values()):
         raise TypeError("models must be fitted gamfit.Model objects")
+    for group in groups:
+        for key in group.labels:
+            if key not in fits:
+                raise ValueError(f"the labels of group {group.name!r} name {key!r}, which is no model")
     request = {
         "models": list(fits),
         "groups": [
@@ -86,9 +90,7 @@ def cross_fit_shared_precision_groups(
             for group in groups
         ],
     }
-    updates: dict[str, dict[str, Any]] = json.loads(
-        rust_module().cross_fit_shared_precision_groups_json(
-            [model._prediction_model for model in fits.values()], json.dumps(request)
-        )
+    updates: dict[str, dict[str, Any]] = rust_module().cross_fit_shared_precision_groups(
+        [model._prediction_model for model in fits.values()], json.dumps(request)
     )
     return updates

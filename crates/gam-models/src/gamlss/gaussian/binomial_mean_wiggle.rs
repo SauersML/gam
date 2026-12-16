@@ -472,8 +472,14 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         // sets (X_bᵀ score per block), the same source of truth the inner
         // joint-Newton RHS uses — consistent with the family's explicit joint
         // Hessian and matching FD of the log-likelihood.
+        //
+        // The warp's columns move with the index. `specs` keep them at the starting index, so
+        // its score goes through the columns at these states.
         let eval = self.evaluate(block_states)?;
-        gamlss_joint_gradient_from_working_sets(&eval, specs, block_states).map(Some)
+        let mut specs = specs.to_vec();
+        let warp = self.block_geometry(block_states, &specs[Self::BLOCK_WIGGLE])?;
+        specs[Self::BLOCK_WIGGLE].design = warp.0;
+        gamlss_joint_gradient_from_working_sets(&eval, &specs, block_states).map(Some)
     }
 
     fn block_geometry(
