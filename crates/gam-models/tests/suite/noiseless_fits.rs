@@ -87,9 +87,12 @@ fn a_response_without_noise_is_fitted() {
     ];
     let mut failures = Vec::new();
     for (formula, headers, rows) in cases {
+        // The criterion takes a residual below 1e-4 of the spread for exact. Only this Matérn smooth
+        // cannot follow its response so closely: its basis has no plane.
+        let limit = if formula == "y ~ matern(x, z)" { 3.0e-3 } else { 1.0e-4 };
         match relative_error(formula, headers, rows) {
-            Ok(error) if error < 0.05 => {}
-            Ok(error) => failures.push(format!("{formula}: relative error {error:.3e}")),
+            Ok(error) if error < limit => {}
+            Ok(error) => failures.push(format!("{formula}: relative error {error:.3e}, limit {limit:e}")),
             Err(refusal) => failures.push(format!("{formula}: {refusal}")),
         }
     }
