@@ -460,11 +460,6 @@
   matrix". The symmetric eigensolver lost accuracy on matrices with small entries and returned a
   negative eigenvalue for a positive definite penalty. Every matrix is now decomposed at unit scale.
 
-- **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
-  correction for a skewed posterior splits its integral into cells, and may put a border so close to
-  zero that one minus it rounds to one. A check then rejected the split that the same rule had just
-  chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
-
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -3633,15 +3628,6 @@ one gate since 2026-09-08; the prefix is now the `$MSI_HOME` placeholder.
   producer records the resolved binomial likelihood and dispersion. Standard
   payload assembly rejects missing family metadata instead of substituting
   Gaussian identity.
-- **The composed-warp degree floor is the measured `C¹` degree, 4 (#2695).**
-  The floor had been raised to 5 on the reading that `∇Φ` consumes a
-  piecewise-constant `I⁗` at degree 4. Its own non-vacuity arm refused on MSI:
-  driving the production Jeffreys gradient across an event-row knot crossing,
-  the gap shrinks 99.5× for a 100× smaller straddle at degree 4 (and ≈100× at
-  5 and 6) and only 1.02× at degree 3. The required continuous basis order is
-  therefore 3, the floor is degree 4 again, the negative control measures
-  degree 3, and the ladder that produced the table (`knot_ladder_2695`) ships
-  as a fixture that prints it on every run.
 - **REML and constrained solves** (#2668, #2830, #2831, #2834, #2835, #2840,
   #2863). The final constrained face is certified after refinement; terminal
   inner accuracy is preserved and unfinished trials are classified rather than

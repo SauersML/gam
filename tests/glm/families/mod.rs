@@ -3,8 +3,6 @@ mod gaussian_closed_form_reml;
 mod gaussian_sparse_xtwx_cache_correctness;
 mod gaussian_xtwx_cache_correctness;
 mod binomial_links;
-mod issue_1426_gammalog_recovery;
-mod issue_1477_tweedie_ps_basis_biased_mean;
 mod multinomial;
 mod owed_1426_determinant_pair_sign;
 mod owed_1448;

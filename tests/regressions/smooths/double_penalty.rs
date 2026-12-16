@@ -3,7 +3,7 @@
 
 use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use gam::matrix::LinearOperator;
-use gam::test_support::reference::{RESOLUTION_TAIL, rmse, student_t_upper_quantile};
+use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::StandardFitResult;
 use gam_solve::estimate::{SummaryBlockOffset, smooth_term_summary_rows};
@@ -11,6 +11,7 @@ use ndarray::Axis;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, StandardNormal, Uniform};
+use statrs::distribution::{ContinuousCDF, StudentsT};
 use std::f64::consts::TAU;
 
 /// Two uniform covariates, and `truth` of the first one with noise.
@@ -59,7 +60,7 @@ fn mean(values: &[f64]) -> f64 {
 fn bound(values: &[f64], sign: f64) -> f64 {
     let (n, center) = (values.len() as f64, mean(values));
     let variance = values.iter().map(|v| (v - center).powi(2)).sum::<f64>() / (n - 1.0);
-    let quantile = student_t_upper_quantile(values.len() - 1, RESOLUTION_TAIL);
+    let quantile = StudentsT::new(0.0, 1.0, n - 1.0).expect("two values").inverse_cdf(0.995);
     center + sign * quantile * (variance / n).sqrt()
 }
 
