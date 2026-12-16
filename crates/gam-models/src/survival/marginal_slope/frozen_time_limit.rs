@@ -796,6 +796,7 @@ pub(crate) fn frozen_time_identification(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::skewed_latent_law;
     use super::*;
     use crate::custom_family::CustomFamily;
     use gam_model_api::families::custom_family::CoefficientModeRefusal;

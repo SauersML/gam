@@ -1334,7 +1334,7 @@ fn exact_survival_callbacks_lock_the_family_owned_coefficient_chart() {
     use crate::custom_family::BlockEffectiveJacobian;
 
     let one = Arc::new(Array2::<f64>::ones((2, 1)));
-    let time = TimeBlockJacobian::new(Arc::clone(&one), Arc::clone(&one), Arc::clone(&one));
+    let time = TimeBlockJacobian::new(Arc::clone(&one), Arc::clone(&one), Arc::clone(&one), None);
     let marginal = MarginalBlockJacobian::new(Arc::clone(&one));
     let family = test_family(None, None);
     let slope = SlopeBlockJacobian::new(

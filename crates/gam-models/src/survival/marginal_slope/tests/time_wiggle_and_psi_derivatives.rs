@@ -2,6 +2,7 @@
 //! split out of `tests.rs` along that seam to keep it under the 10k-line gate.
 
 use super::*;
+use crate::survival::marginal_slope::test_support::skewed_latent_law;
 
 #[test]
 fn timewiggle_scorewarp_family_supports_second_order_exact_outer_path() {
