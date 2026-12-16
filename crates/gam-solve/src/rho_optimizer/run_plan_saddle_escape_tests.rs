@@ -191,10 +191,14 @@ fn run_bimodal_terminal(owns_terminal: bool) -> (f64, f64) {
         finalize_installed: Arc::clone(&finalize_installed),
     };
     // Seed AT the stationary point (∇ = ρ = 0) so the outer search certifies
-    // at iteration 0 and control passes straight into the terminal sequence.
+    // at iteration 0 and control passes straight into the terminal sequence. The
+    // box leaves less than one e-fold to either side, so the walk along level tails
+    // evaluates nothing: each of its evaluations would flip the basin once more, and
+    // the two values compared here would agree or not by its parity.
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_bounds(array![-0.9], array![0.9])
         .with_initial_rho(array![0.0]);
     let result = problem
         .run(&mut obj, "bimodal-terminal")

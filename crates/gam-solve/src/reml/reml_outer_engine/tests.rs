@@ -34,7 +34,6 @@ fn firth_hard_pseudo_rank_is_invariant_to_competing_smoothing_strengths() {
 }
 
 use crate::estimate::smooth_floor_dp;
-use crate::estimate::smoothing_correction::DP_FLOOR;
 use approx::assert_relative_eq;
 use gam_problem::{BlockLocalDrift, ContractedPsiSecondOrder, HessianOperator};
 use ndarray::array;
@@ -4488,20 +4487,15 @@ pub(crate) fn test_spectral_regularize_stays_finite_in_extreme_tails() {
 
 #[test]
 pub(crate) fn test_smooth_floor_dp() {
-    // `scale = 1.0` reproduces the historical absolute floor byte-for-byte.
-    // Well above floor: should be approximately identity
-    let (val, grad, _) = smooth_floor_dp(1.0, 1.0);
-    assert!((val - 1.0).abs() < 1e-6);
-    assert!((grad - 1.0).abs() < 1e-6);
-
-    // At floor: should be approximately DP_FLOOR + tau*ln(2)
-    let (val, grad, _) = smooth_floor_dp(DP_FLOOR, 1.0);
-    assert!(val > DP_FLOOR);
-    assert!((grad - 0.5).abs() < 0.1); // sigmoid at 0 ≈ 0.5
-
-    // Well below floor: value should stay above DP_FLOOR
-    let (val, _, _) = smooth_floor_dp(0.0, 1.0);
-    assert!(val >= DP_FLOOR);
+    let unit = gam_linalg::roundoff::UNIT_ROUNDOFF;
+    // A deviance its own rounding leaves resolved is returned as it is.
+    let (value, slope, curvature) = smooth_floor_dp(1.0e-12, 1.0);
+    assert!((value - 1.0e-12).abs() <= 1.0e-27, "{value:e}");
+    assert_eq!((slope, curvature), (1.0, 0.0));
+    // An exact fit keeps a finite logarithm, at the size of that rounding.
+    let (value, slope, _) = smooth_floor_dp(0.0, 1.0);
+    assert!((value / (unit * std::f64::consts::LN_2) - 1.0).abs() < 1.0e-15, "{value:e}");
+    assert_eq!(slope, 0.5);
 
     // Exact scale-equivariance (issue #1127): with the floor reference scaled
     // by the same factor as the deviance, the floored value, its first
@@ -4513,13 +4507,12 @@ pub(crate) fn test_smooth_floor_dp() {
     // `dp_cgrad2 → a⁻²·dp_cgrad2`.
     for &a in &[1.0e-9_f64, 1.0e-6, 1.0e-3, 1.0, 1.0e3, 1.0e6] {
         let a2 = a * a;
-        let scale0 = 37.0; // a stand-in null deviance D₀ at unit response scale
+        let scale0 = 37.0;
         for &dp0 in &[
             0.0,
-            DP_FLOOR * scale0,
-            1.0e-9 * scale0,
-            1.0e-8 * scale0,
-            3.0e-8 * scale0,
+            unit * scale0,
+            3.0 * unit * scale0,
+            30.0 * unit * scale0,
             1.0e-3 * scale0,
             scale0,
         ] {
@@ -4545,12 +4538,6 @@ pub(crate) fn test_smooth_floor_dp() {
             );
         }
     }
-
-    // A non-finite or non-positive scale falls back to the absolute floor.
-    let (vf, _, _) = smooth_floor_dp(0.0, f64::NAN);
-    assert!(vf >= DP_FLOOR);
-    let (vz, _, _) = smooth_floor_dp(0.0, 0.0);
-    assert!(vz >= DP_FLOOR);
 }
 
 #[test]
