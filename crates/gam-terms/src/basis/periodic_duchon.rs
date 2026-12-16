@@ -3126,8 +3126,12 @@ mod hybrid_high_dim_psd_tests {
                 "(1) ψ̄={psi_bar}: λ_min(ZᵀKZ) = {min_ev:.3e} is below the cutoff −{cutoff:.3e}"
             );
             let magnitude = max_abs(&kernel);
+            // The amplitude is `1/|φ|` at the reference pair, where both kernels are
+            // largest. At ψ̄ = 0 this is therefore an equality of two products
+            // `φ·(1/φ)`, each within ε of one.
+            let rounding = 1.0 + 2.0 * f64::EPSILON;
             assert!(
-                magnitude <= (1.0 + psi_bar.abs()) * pure_magnitude,
+                magnitude <= (1.0 + psi_bar.abs()) * pure_magnitude * rounding,
                 "(2) ψ̄={psi_bar}: max|K_CC| = {magnitude:.3e} exceeds (1 + |ψ̄|) × the pure limit's \
                  {pure_magnitude:.3e}"
             );
