@@ -6,7 +6,6 @@ mod duchon_hybrid_length_scale_default;
 mod duchon_replay_penalty_topology_2433;
 mod gaulss_by_group_both_blocks_joint_hessian_shape_1504;
 mod gaussian_location_scale_sinusoidal_scale_recovery;
-mod group_random_effect_sparse_exact_smoothing_correction;
 mod margslope_matern_slope_slowdown;
 mod matern_2d_default_collapse_1357;
 mod matern_2d_kappa_nonconvergence;

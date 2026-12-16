@@ -2,7 +2,8 @@
 //! with the score.
 
 use crate::common::dataset;
-use crate::common::marginal_slope::{assert_covariance, fit, settings};
+use crate::common::covariance::assert_covariance;
+use crate::common::marginal_slope::{fit, settings};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::families::bms::LatentMeasureKind;
@@ -184,8 +185,8 @@ fn hard_fits_have_a_covariance_2718() {
     let first = fit(&formula, &few_rows(true), &settings);
     let measure = &first.latent_measure;
     assert!(matches!(measure, LatentMeasureKind::GlobalEmpirical { .. }), "{measure:?}");
-    assert_covariance(&first);
+    assert_covariance(&first.fit);
 
     let (formula, settings) = model("centers=60, length_scale=1");
-    assert_covariance(&fit(&formula, &four_points(), &settings));
+    assert_covariance(&fit(&formula, &four_points(), &settings).fit);
 }

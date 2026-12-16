@@ -1,6 +1,6 @@
-//! Coefficient draws from a saved Gaussian model.
+//! Coefficient draws from a saved model.
 
-use crate::common::{dataset, grid};
+use crate::common::{config, dataset, grid};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::hmc::NutsConfig;
@@ -8,12 +8,13 @@ use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
+use gam::test_support::rng::{Distributions, TestRng};
 use ndarray::{Array1, Array2, ArrayView2, Axis, s};
 
-fn saved(formula: &str, data: &EncodedDataset) -> FittedModel {
+fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
     gam::init_parallelism();
-    let payload = fit_formula_to_payload(formula.to_string(), data, &FitConfig::default());
-    FittedModel::from_payload(payload.expect("a Gaussian fit"))
+    let payload = fit_formula_to_payload(formula.to_string(), data, config);
+    FittedModel::from_payload(payload.unwrap_or_else(|error| panic!("`{formula}`: {error:?}")))
 }
 
 /// One draw per row, given `rows` of the training columns.
@@ -42,7 +43,7 @@ fn draws_do_not_depend_on_the_rows_passed_in() {
     let y: Vec<f64> =
         (0..600).map(|i| 1.25 + 2.0 * x1[i] - 1.5 * x2[i] + noise(t[i])).collect();
     let data = dataset(&[("x1", &x1), ("x2", &x2), ("y", &y)]);
-    let model = saved("y ~ x1 + x2", &data);
+    let model = saved("y ~ x1 + x2", &data, &config("gaussian"));
     let all = draws(&model, &data, data.values.view());
     let fit = model.fit_result.as_ref().expect("a saved fit");
     let expected = fit.beta_standard_errors().expect("standard errors");
@@ -66,7 +67,7 @@ fn draws_respect_coefficient_bounds() {
     let cases =
         [("y ~ nonnegative(x)", 0.0, f64::INFINITY), ("y ~ linear(x, min=-1, max=1)", -1.0, 1.0)];
     for (formula, low, high) in cases {
-        let model = saved(formula, &data);
+        let model = saved(formula, &data, &config("gaussian"));
         let fit = model.unified().expect("a saved fit");
         let posterior = fit.geometry.as_ref().and_then(|g| g.constrained_posterior.as_ref());
         let mode = posterior.expect("a constrained posterior").mode[1];
@@ -93,7 +94,8 @@ fn draws_of_a_monotone_smooth_are_monotone() {
     let y: Vec<f64> =
         x.iter().enumerate().map(|(i, x)| (2.5 * x).min(1.0) + noise(i)).collect();
     let data = dataset(&[("x", &x), ("y", &y)]);
-    let model = saved("y ~ s(x, shape='monotone_increasing')", &data);
+    let formula = "y ~ s(x, shape='monotone_increasing')";
+    let model = saved(formula, &data, &config("gaussian"));
     let terms = model.resolved_termspec.as_ref().expect("saved terms");
     let design = build_term_collection_design(data.values.view(), terms).expect("the design");
     let rule = design.linear_constraints.expect("the smooth's constraints");
@@ -105,4 +107,33 @@ fn draws_of_a_monotone_smooth_are_monotone() {
     let draws = draws(&model, &data, data.values.view());
     let broken = draws.outer_iter().filter(|draw| slack(&draw.to_owned()) < -1e-6).count();
     assert_eq!(broken, 0, "draws that are not monotone, of {}", draws.nrows());
+}
+
+/// `Surv(t, event)` saves no entry column, and the sampler once asked for one.
+#[test]
+fn a_survival_model_without_entry_times_can_be_sampled() {
+    let mut rng = TestRng::new(156);
+    let [mut time, mut event, mut x] = [(); 3].map(|()| Vec::new());
+    for _ in 0..200 {
+        let at = 2.0 * rng.unit() - 1.0;
+        let (death, censored) = (rng.exponential() / (0.6 * at).exp(), rng.exponential() / 0.3);
+        time.push(death.min(censored));
+        event.push(f64::from(death <= censored));
+        x.push(at);
+    }
+    let data = dataset(&[("t", &time), ("event", &event), ("x", &x)]);
+    let config = FitConfig {
+        survival_likelihood: Some("transformation".to_string()),
+        ..FitConfig::default()
+    };
+    let model = saved("Surv(t, event) ~ x", &data, &config);
+    assert!(model.survival_entry.is_none(), "the model names an entry column");
+    let fit = model.fit_result.as_ref().expect("a saved fit");
+    let slope = fit.beta.len() - 1;
+    let sd = fit.beta_standard_errors().expect("standard errors")[slope];
+    let draws = draws(&model, &data, data.values.view()).column(slope).to_owned();
+    let (mean, spread) = (draws.mean().expect("draws"), draws.std(1.0));
+    let fitted = fit.beta[slope];
+    assert!((mean - fitted).abs() < 0.4 * sd, "the draws have the mean {mean}, not {fitted}");
+    assert!((spread / sd - 1.0).abs() < 0.25, "the draws spread {spread}, not {sd}");
 }

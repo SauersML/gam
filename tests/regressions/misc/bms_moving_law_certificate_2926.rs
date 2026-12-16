@@ -5,7 +5,8 @@
 
 use super::bms_estimated_latent_law_2926::{Law, settings};
 use crate::common::dataset;
-use crate::common::marginal_slope::{assert_covariance, fit};
+use crate::common::covariance::assert_covariance;
+use crate::common::marginal_slope::fit;
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::estimate::{CovarianceDeclined, FitArtifacts};
@@ -113,7 +114,7 @@ fn a_location_scale_law_is_certified_on_its_gaussian_residual_2926() {
         assert_eq!((certificate.fitted, certificate.chosen), (normal, normal));
         let local = certificate.arms.iter().find(|score| score.arm == MovingLawArm::Local);
         assert!(local.is_some_and(|score| score.difference > score.row_se), "{local:?}");
-        assert_covariance(&fit);
+        assert_covariance(&fit.fit);
     }
 }
 
@@ -124,7 +125,7 @@ fn the_closed_form_is_certified_with_more_scores_2985() {
     let data = rows(4_000, 2985, |_| Law::normal(), |x| -0.3 + 0.4 * x[0]);
     let [with, without] = [with_more_scores(), plain()].map(|settings| {
         let fit = fit("y ~ x1", &data, &settings);
-        assert_covariance(&fit);
+        assert_covariance(&fit.fit);
         match fit.latent_law_consumed {
             LatentLawConsumed::EstimatedGaussianAdequate { residual: Some(found), .. }
             | LatentLawConsumed::EstimatedGlobalByResidual { residual: found, .. } => found,

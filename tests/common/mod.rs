@@ -1,6 +1,7 @@
 //! Fixtures the whole suite shares: datasets and CSV files from columns, fits
 //! through the library and the `gam` binary, and predictions at new points.
 
+pub(crate) mod covariance;
 pub(crate) mod coverage;
 pub(crate) mod marginal_slope;
 pub(crate) mod outer_criterion;

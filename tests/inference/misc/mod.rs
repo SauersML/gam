@@ -12,5 +12,5 @@ mod smoothing_priors;
 mod uncertainty_integration;
 mod interval_coverage;
 mod term_p_values;
-mod bounded_fit_smoothing_corrected_covariance_2903;
+mod corrected_covariance;
 mod row_metric;
