@@ -2273,7 +2273,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
 /// trapezoid quadrature: every atom has loading `loading`, an event node has no
 /// exposure and every other node has `exposure`.
 fn dense_chain_loglik(atoms: usize, loading: f64, kappa: f64, events: &[bool], exposure: f64) -> f64 {
-    let points = if atoms == 1 { 801 } else { 161 };
+    let points: usize = if atoms == 1 { 801 } else { 161 };
     let h = 18.0 / (points - 1) as f64;
     let z: Vec<f64> = (0..points).map(|i| -9.0 + h * i as f64).collect();
     let phi = (-kappa).exp();
