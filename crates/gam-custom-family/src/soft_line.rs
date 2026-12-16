@@ -238,7 +238,7 @@ fn derivatives_along<S>(nodes: &[LineNode<Held<S>>]) -> Option<(Array1<f64>, Opt
         mean_slopes.scaled_add(node.weight, &along.slopes);
     }
 
-    let hessian = || -> Option<Array2<f64>> {
+    let bend = || -> Option<Array2<f64>> {
         // Adds `weight·(a bᵀ + b aᵀ)`.
         let add_pair = |total: &mut Array2<f64>, weight: f64, a: &Array1<f64>, b: &Array1<f64>| {
             for (at, mut row) in total.rows_mut().into_iter().enumerate() {
@@ -278,7 +278,8 @@ fn derivatives_along<S>(nodes: &[LineNode<Held<S>>]) -> Option<(Array1<f64>, Opt
         total.scaled_add(-mean_slope / square, &bends);
         Some(total)
     };
-    Some((gradient, hessian()))
+    let hessian = bend();
+    Some((gradient, hessian))
 }
 
 /// What a held fit hands to the next, and its evidence for the certificate.
