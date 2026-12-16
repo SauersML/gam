@@ -38,7 +38,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
     module.add_class::<PyFittedModel>()?;
-    module.add_function(wrap_pyfunction!(compile_model, module)?)?;
     module.add_function(wrap_pyfunction!(student_t_parameters_from_model, module)?)?;
     module.add_function(wrap_pyfunction!(saved_model_kind, module)?)?;
     module.add_function(wrap_pyfunction!(write_saved_model_file, module)?)?;
@@ -90,12 +89,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(smooth_term_lr_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
     module.add_function(wrap_pyfunction!(model_debiased_functional, module)?)?;
-    module.add_function(wrap_pyfunction!(summary_payload_from_model, module)?)?;
-    module.add_function(wrap_pyfunction!(smoothing_parameters_from_model, module)?)?;
-    module.add_function(wrap_pyfunction!(model_group_metadata, module)?)?;
-    module.add_function(wrap_pyfunction!(model_deployment_extensions, module)?)?;
-    module.add_function(wrap_pyfunction!(summary_repr, module)?)?;
-    module.add_function(wrap_pyfunction!(summary_html, module)?)?;
     module.add_function(wrap_pyfunction!(coefficient_state_json, module)?)?;
     module.add_function(wrap_pyfunction!(term_blocks_for_model, module)?)?;
     module.add_function(wrap_pyfunction!(model_partial_effect, module)?)?;

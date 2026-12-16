@@ -68,6 +68,12 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `Summary` has its fields as attributes only: `summary["deviance"]`, `get`, `to_dict` and
+    `extras` are gone, and `dataclasses.asdict(summary)` gives a dict. `gam summary --json`
+    writes every field, `null` or an empty list where it left the field out before, and the
+    covariance as a list of rows in `covariance`, not in `covariance_n` and `covariance_flat`.
+  - `summary()` of posterior draws is a `pandas.DataFrame` with the mean, the standard deviation
+    and the interval of each coefficient. Everything else that it held is on the draws.
   - A multinomial model draws new classes with `sample_replicates`, as other models draw new
     responses; it was `posterior_predict`. Its `predict(..., interval=)` says in `declined` why
     a row has no interval, which was only NaN before, and names its covariance in

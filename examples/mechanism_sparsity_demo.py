@@ -33,7 +33,7 @@ def main() -> None:
         },
         penalties=[penalty],
     )
-    print(f"fit={model.summary()['family_name']} penalty={penalty.to_rust_descriptor()['kind']}")
+    print(f"fit={model.summary().family_name} penalty={penalty.to_rust_descriptor()['kind']}")
 
 
 if __name__ == "__main__":

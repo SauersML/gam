@@ -5,12 +5,10 @@ use survival_prediction::{
 };
 
 use gam::families::inference::saved_summary::{
-    compare_saved_models, prediction_model_class_label, saved_model_report_input,
+    SummaryPayload, compare_saved_models, prediction_model_class_label, saved_model_report_input,
     saved_model_summary, scan_introspection, scan_smooth_label,
 };
 use gam::families::inference::summary_text::render_summary_text;
-
-use summary_render::{summary_html_escape, summary_render_coefficients_html, summary_render_value};
 
 use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
 
@@ -63,14 +61,43 @@ impl PyPredictOptions {
 struct PyFittedModel {
     model: Arc<FittedModel>,
     source: Arc<[u8]>,
-    summary: std::sync::OnceLock<serde_json::Value>,
+    summary: std::sync::OnceLock<(serde_json::Value, Option<Array2<f64>>)>,
 }
 
 impl PyFittedModel {
-    fn compile(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
+    /// The fields of `gamfit.Summary`, with the coefficient covariance apart: it is an array in
+    /// Python, not lists.
+    fn summary_fields(&self) -> PyResult<&(serde_json::Value, Option<Array2<f64>>)> {
+        #[derive(serde::Serialize)]
+        struct Fields {
+            #[serde(flatten)]
+            summary: SummaryPayload,
+            text: String,
+        }
+        if let Some(fields) = self.summary.get() {
+            return Ok(fields);
+        }
+        let mut summary = gam_runtime::parallel::install(|| saved_model_summary(&self.model))
+            .map_err(estimation_error_to_pyerr)?;
+        let covariance = summary.covariance.take();
+        let text = render_summary_text(&summary);
+        let fields = serde_json::to_value(Fields { summary, text }).map_err(|error| {
+            category_error(
+                gam::ErrorCategory::Internal,
+                format!("failed to serialize the summary: {error}"),
+            )
+        })?;
+        Ok(self.summary.get_or_init(|| (fields, covariance)))
+    }
+}
+
+#[pymethods]
+impl PyFittedModel {
+    #[new]
+    fn new(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
         let (model, source) = detach_typed_py_result(
             py,
-            "compile_model",
+            "load_model",
             move || load_model_impl(&model_bytes).map(|model| (model, model_bytes)),
             saved_model_error_to_pyerr,
         )?;
@@ -81,20 +108,13 @@ impl PyFittedModel {
         })
     }
 
-    fn summary_value(&self) -> PyResult<&serde_json::Value> {
-        if let Some(summary) = self.summary.get() {
-            return Ok(summary);
-        }
-        let summary = summary_payload_value(&self.model)?;
-        Ok(self.summary.get_or_init(|| summary))
-    }
-}
-
-#[pymethods]
-impl PyFittedModel {
-    #[new]
-    fn py_new(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
-        Self::compile(py, model_bytes)
+    /// The fields of `gamfit.Summary`.
+    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let (fields, covariance) = self.summary_fields()?;
+        let summary = json_value_to_py(py, fields)?.into_bound(py);
+        let covariance = covariance.as_ref().map(|matrix| PyArray2::from_array(py, matrix));
+        summary.set_item("covariance", covariance)?;
+        Ok(summary)
     }
 
     fn __reduce__<'py>(
@@ -814,11 +834,6 @@ fn fit_table(
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
     fit_dataset(py, &rows.dataset, formula, config_json, warm_start_model)
-}
-
-#[pyfunction]
-fn compile_model(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyFittedModel> {
-    PyFittedModel::compile(py, model_bytes)
 }
 
 /// The LAML-estimated `(σ, ν)` of a scaled Student-t fit, read off the compiled

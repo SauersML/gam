@@ -125,7 +125,7 @@ class Model:
 
     def __init__(self, *, _model_bytes: bytes) -> None:
         self._model_bytes = _model_bytes
-        self._prediction_model = rust_module().compile_model(_model_bytes)
+        self._prediction_model = rust_module()._FittedModel(_model_bytes)
 
     def __reduce__(self) -> tuple[Any, tuple[bytes]]:
         """Pickle (and ``copy.copy`` / ``copy.deepcopy``) through the saved-model
@@ -509,12 +509,11 @@ class Model:
 
     def summary(self) -> Summary:
         """Return the model summary (coefficients, family, deviance, REML score)."""
-        payload = rust_module().summary_payload_from_model(self._prediction_model)
-        return Summary.from_dict(payload)
+        return Summary(**self._prediction_model.summary())
 
     def smoothing_parameters(self) -> dict[int, float]:
         """Return fitted smoothing/precision parameters by penalty index."""
-        return dict(rust_module().smoothing_parameters_from_model(self._prediction_model))
+        return dict(enumerate(self.summary().lambdas))
 
     # -- fitted-result accessors -------------------------------------------------
     # Each reads one field of the Rust ``SummaryPayload`` (the same document
@@ -562,12 +561,12 @@ class Model:
         return self.summary().log_likelihood
 
     @property
-    def deviance(self) -> float | None:
+    def deviance(self) -> float:
         """Model deviance at the fitted coefficients (prior weights included)."""
         return self.summary().deviance
 
     @property
-    def n_obs(self) -> int | None:
+    def n_obs(self) -> int:
         """Number of training rows the model was fitted on."""
         return self.summary().n_obs
 
@@ -1267,14 +1266,11 @@ class Model:
 
     @property
     def group_metadata(self) -> dict[str, Any] | None:
-        metadata: dict[str, Any] | None = rust_module().model_group_metadata(
-            self._prediction_model
-        )
-        return metadata
+        return self.summary().group_metadata
 
     @property
     def deployment_extensions(self) -> tuple[dict[str, Any], ...]:
-        return tuple(rust_module().model_deployment_extensions(self._prediction_model))
+        return tuple(self.summary().deployment_extensions)
 
     @property
     def term_blocks(self) -> tuple[TermBlock, ...]:
@@ -1452,11 +1448,7 @@ class Model:
         return f"Model({', '.join(parts)})"
 
     def __str__(self) -> str:
-        # Human-readable multi-line summary for ``print(model)``. The terse
-        # developer one-liner stays on ``__repr__``. The rendering itself
-        # lives in ``Summary.__str__`` so there is exactly one place that
-        # knows how to format the summary fields. (issue #308)
-        return str(self.summary())
+        return self.summary().text
 
     def _repr_html_(self) -> str:
         return self.report()

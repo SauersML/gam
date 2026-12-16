@@ -38,24 +38,21 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 
 s = model.summary()
 print(s)                       # text repr; HTML in notebooks
-s["formula"]
-s["family_name"]
-s["model_class"]
-s["deviance"]
-s["reml_score"]
-s["scale"]                     # dispersion phi-hat (Gaussian sigma^2)
-s["convergence"]               # certificate incl. outer/inner iteration counts
-s["coefficients"]              # list of dicts (per-term records)
-s.coefficients                 # same list via property
-s.to_dict()                    # full payload as a dict
+s.formula
+s.family_name
+s.model_class
+s.deviance
+s.reml_score
+s.scale                        # dispersion phi-hat (Gaussian sigma^2)
+s.convergence                  # certificate incl. outer/inner iteration counts
+s.coefficients                 # list of dicts (per-term records)
 s.coefficients_frame()         # pandas.DataFrame; requires pandas
 ```
 
-`Summary` supports `__getitem__` and `get(key, default)` like a dict.
+`Summary` is a dataclass, so `dataclasses.asdict(s)` returns every field.
 
 `model.smoothing_parameters()` returns a `{penalty_index: lambda}` dict of
-the fitted smoothing/precision parameters by penalty index (via a dedicated
-FFI call), the same values surfaced under `summary()["lambdas"]`.
+the fitted smoothing/precision parameters, the values of `summary().lambdas`.
 
 ### Fit notes, warnings, and solver logs
 

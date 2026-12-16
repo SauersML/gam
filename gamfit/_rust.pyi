@@ -46,7 +46,6 @@ __all__ = [
     "coefficient_state_json",
     "compare_models",
     "competing_risks_cif",
-    "compile_model",
     "cross_fit_shared_precision_groups_json",
     "curvature_inference_json",
     "diagnostics_from_predictions",
@@ -78,8 +77,6 @@ __all__ = [
     "loads_joint_event_model",
     "log_loss_from_predictions",
     "model_debiased_functional",
-    "model_deployment_extensions",
-    "model_group_metadata",
     "model_partial_effect",
     "model_variance_share",
     "nagelkerke_r2_from_predictions",
@@ -101,14 +98,10 @@ __all__ = [
     "simplex_frechet_mean",
     "sklearn_fit_metadata",
     "smooth_term_lr_inference_json",
-    "smoothing_parameters_from_model",
     "sphere_frechet_mean",
     "stack_topologies_gaussian",
     "stacked_predictive_mean",
     "student_t_parameters_from_model",
-    "summary_html",
-    "summary_payload_from_model",
-    "summary_repr",
     "survival_chunk_ranges",
     "survival_concordance",
     "survival_curve_at",
@@ -244,6 +237,7 @@ class _FittedModel:
     def predict_class_name(self) -> str: ...
     @property
     def prediction_columns(self) -> list[str]: ...
+    def summary(self) -> Any: ...
     @property
     def training_headers(self) -> list[str] | None: ...
     @property
@@ -338,8 +332,6 @@ def compare_models(fits: Sequence[object], names: Sequence[str] | None = ...) ->
 
 def competing_risks_cif(times: NDArray[np.float64], cumulative_hazards: Sequence[NDArray[np.float64]], endpoint_names: Sequence[str]) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 
-def compile_model(model_bytes: Sequence[int]) -> _FittedModel: ...
-
 def cross_fit_shared_precision_groups_json(models: Sequence[_FittedModel], request_json: str) -> str: ...
 
 def curvature_inference_json(model: _FittedModel, rows: _EncodedTable, level: float | None) -> str: ...
@@ -402,10 +394,6 @@ def log_loss_from_predictions(observed: Sequence[float], predicted_mean: Sequenc
 
 def model_debiased_functional(model: _FittedModel, rows: _EncodedTable, target: str, queries: _EncodedTable | None = ..., weights: NDArray[np.float64] | None = ..., deriv_var: str | None = ...) -> dict[Any, Any]: ...
 
-def model_deployment_extensions(model: _FittedModel) -> Any: ...
-
-def model_group_metadata(model: _FittedModel) -> Any: ...
-
 def model_partial_effect(model: _FittedModel, term: str, grid: NDArray[np.float64] | None, n_points: int, level: float) -> dict[Any, Any]: ...
 
 def model_variance_share(model: _FittedModel, rows: _EncodedTable, term: str | None = ...) -> list[tuple[str, float]]: ...
@@ -448,8 +436,6 @@ def sklearn_fit_metadata(columns: Sequence[str], formula: str | None, target_col
 
 def smooth_term_lr_inference_json(model: _FittedModel, rows: _EncodedTable) -> str: ...
 
-def smoothing_parameters_from_model(model: _FittedModel) -> Any: ...
-
 def sphere_frechet_mean(values: ArrayLike, weights: ArrayLike | None = ...) -> NDArray[np.float64]: ...
 
 def stack_topologies_gaussian(y: Sequence[float], means: Sequence[Sequence[float]], lowers: Sequence[Sequence[float]], uppers: Sequence[Sequence[float]], interval_level: float) -> tuple[list[float], float]: ...
@@ -457,12 +443,6 @@ def stack_topologies_gaussian(y: Sequence[float], means: Sequence[Sequence[float
 def stacked_predictive_mean(weights: Sequence[float], means: Sequence[Sequence[float]]) -> list[float]: ...
 
 def student_t_parameters_from_model(model: _FittedModel) -> tuple[float, float] | None: ...
-
-def summary_html(payload: dict[Any, Any]) -> str: ...
-
-def summary_payload_from_model(model: _FittedModel) -> Any: ...
-
-def summary_repr(payload: dict[Any, Any]) -> str: ...
 
 def survival_chunk_ranges(n_rows: int, n_times: int, people_chunk: int | None = ..., time_grid_chunk: int | None = ...) -> list[tuple[int, int, int, int]]: ...
 

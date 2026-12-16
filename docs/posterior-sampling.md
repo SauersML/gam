@@ -197,8 +197,7 @@ Fields:
 | `seed` | `int` |
 
 `n_warmup` is the warmup the run spent per chain (`0` for independent
-draws), and `n_chains` is always `2`. `posterior.config.to_dict()` returns
-the same fields as a plain dict.
+draws), and `n_chains` is always `2`.
 
 ## PosteriorSamples
 
@@ -259,8 +258,7 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
 ci = posterior.interval(level=0.95)        # (n_coeffs, 2)
-summary = posterior.summary(level=0.95)    # Summary object
-print(summary)                             # text repr; HTML in notebooks
+print(posterior.summary(level=0.95))       # mean, std, lower, upper; requires pandas
 ```
 
 `interval` and `summary` reject `level` outside `(0, 1)`.

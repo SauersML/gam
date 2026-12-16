@@ -193,8 +193,6 @@ def test_summary_exposes_smooth_terms_significance_table() -> None:
     assert p < 0.05
     assert float(sx["chi_sq"]) > 0.0
 
-    # Subscript access and the frame accessor both round-trip the same table.
-    assert summary["smooth_terms"] == terms
     frame = summary.smooth_terms_frame()
     assert len(frame) == len(terms)
     assert "edf" in frame.columns

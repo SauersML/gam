@@ -31,7 +31,7 @@ pub(crate) use ffi::arrays::Numbers;
 pub(crate) use ffi::ffi_errors::*;
 pub(crate) use ffi::ffi_prelude;
 pub(crate) use ffi::ffi_prelude::*;
-pub(crate) use io::{summary_render, survival_prediction, survival_surface_io};
+pub(crate) use io::{survival_prediction, survival_surface_io};
 pub(crate) use sklearn::sklearn_metadata;
 
 include!("model/model_ffi.rs");

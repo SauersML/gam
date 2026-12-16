@@ -12,7 +12,6 @@ from typing import Any, Iterator, Mapping
 
 from ._binding import rust_module
 from .errors import FormulaError
-from ._summary import Summary, _ColumnarCoefficientRecords
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -55,14 +54,6 @@ class SamplingConfig:
     n_warmup: int
     n_chains: int
     seed: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "n_samples": self.n_samples,
-            "n_warmup": self.n_warmup,
-            "n_chains": self.n_chains,
-            "seed": self.seed,
-        }
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -141,28 +132,17 @@ class PosteriorSamples:
     def interval(self, level: float = 0.95) -> Any:
         return rust_module().posterior_credible_interval(self.samples, float(level))
 
-    def summary(self, level: float = 0.95) -> Summary:
-        credible_level = float(level)
-        coefficients = _ColumnarCoefficientRecords(
-            self.coefficient_names, self.mean, self.std, self.interval(credible_level)
+    def summary(self, level: float = 0.95) -> Any:
+        """The mean, the standard deviation and the equal-tailed credible interval of each
+        coefficient, as a :class:`pandas.DataFrame` with the columns ``mean``, ``std``, ``lower``
+        and ``upper`` and a row for each of :attr:`coefficient_names`."""
+        import pandas as pd
+
+        lower, upper = self.interval(level).T
+        return pd.DataFrame(
+            {"mean": self.mean, "std": self.std, "lower": lower, "upper": upper},
+            index=self.coefficient_names,
         )
-        return Summary.from_dict({
-            "kind": "posterior_samples",
-            "method": self.method,
-            "acceptance_rate": self.acceptance_rate,
-            "exact": self.exact,
-            "covariance_source": self.covariance_source,
-            "model_class": self.model_class,
-            "family_kind": self.family_kind,
-            "n_draws": self.n_draws,
-            "n_coeffs": self.n_coeffs,
-            "rhat": self.rhat,
-            "ess": self.ess,
-            "converged": self.converged,
-            "credible_interval": credible_level,
-            "config": self.config.to_dict(),
-            "coefficients": coefficients,
-        })
 
     def _predict(self, binding: str, new_data: Any, *args: Any) -> Any:
         from ._tables import normalize_table
@@ -230,9 +210,6 @@ class PosteriorSamples:
                    else f"acceptance_rate={self.acceptance_rate:.4f}, ")
                 + f"rhat={self.rhat:.4f}, ess={self.ess:.1f}, "
                 f"converged={self.converged})")
-
-    def _repr_html_(self) -> str:
-        return self.summary()._repr_html_()
 
 
 __all__ = ["PosteriorPredictive", "PosteriorSamples", "SamplingConfig"]
