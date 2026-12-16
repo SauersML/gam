@@ -17,6 +17,7 @@
 //! 2. a survival fit (`Surv(...) ~ x`) — must also succeed through its typed
 //!    entry/exit/derivative replay and print the same ALO diagnostics contract.
 
+use crate::common::cli_fit;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
@@ -124,16 +125,12 @@ fn diagnose_alo_supports_location_scale_and_survival_2301() {
     let surv_model = dir.path().join("surv.gam");
     write_csv(&surv_data, &["entry", "exit", "event", "x"], &surv_rows);
 
-    let mut fit_surv = Command::new(gam_binary!());
-    fit_surv
-        .arg("fit")
-        .arg(&surv_data)
-        .arg("Surv(entry, exit, event) ~ x")
-        .args(["--survival-likelihood", "weibull"])
-        .arg("--out")
-        .arg(&surv_model);
-    run_or_panic(fit_surv, "gam fit Weibull survival (#2301)");
-    assert!(surv_model.is_file(), "gam fit did not write {surv_model:?}");
+    cli_fit(
+        &surv_data,
+        "Surv(entry, exit, event) ~ x",
+        &["--survival-likelihood", "weibull"],
+        &surv_model,
+    );
 
     let mut diagnose_surv = Command::new(gam_binary!());
     diagnose_surv.arg("diagnose").arg(&surv_model).arg(&surv_data);
@@ -448,16 +445,7 @@ fn diagnose_alo_marginal_slope_matches_brute_force_loo_2301() {
     let full_csv = dir.path().join("ms_full.csv");
     write_csv(&full_csv, &headers, &rows);
     let full_model = dir.path().join("ms_full.gam");
-    let mut fit = Command::new(gam_binary!());
-    fit.arg("fit")
-        .arg(&full_csv)
-        .arg(fit_formula)
-        .args(["--z-column", "z"])
-        .args(["--slope-formula", "1"])
-        .arg("--out")
-        .arg(&full_model);
-    run_or_panic(fit, "gam fit Bernoulli marginal-slope (#2301 ALO numeric)");
-    assert!(full_model.is_file(), "gam fit did not write {full_model:?}");
+    cli_fit(&full_csv, fit_formula, &["--z-column", "z", "--slope-formula", "1"], &full_model);
 
     let model = FittedModel::load_from_path(&full_model).expect("load full marginal-slope model");
     let (data, col_map) = encode_numeric_dataset(&headers, &rows);
@@ -476,16 +464,7 @@ fn diagnose_alo_marginal_slope_matches_brute_force_loo_2301() {
         let fold_csv = dir.path().join(format!("ms_fold_{i}.csv"));
         write_csv(&fold_csv, &headers, &fold);
         let refit_model = dir.path().join(format!("ms_refit_{i}.gam"));
-        let mut refit = Command::new(gam_binary!());
-        refit
-            .arg("fit")
-            .arg(&fold_csv)
-            .arg(fit_formula)
-            .args(["--z-column", "z"])
-            .args(["--slope-formula", "1"])
-            .arg("--out")
-            .arg(&refit_model);
-        run_or_panic(refit, "gam refit marginal-slope leave-one-out fold (#2301)");
+        cli_fit(&fold_csv, fit_formula, &["--z-column", "z", "--slope-formula", "1"], &refit_model);
         let refit = FittedModel::load_from_path(&refit_model).expect("load marginal-slope refit");
         // Evaluate the refit's marginal-eta at the held-out row on the full
         // data (row i aligns with the full-data ALO row i).
@@ -531,15 +510,7 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
     let full_csv = dir.path().join("ctn_full.csv");
     write_csv(&full_csv, &headers, &rows);
     let full_model = dir.path().join("ctn_full.gam");
-    let mut fit = Command::new(gam_binary!());
-    fit.arg("fit")
-        .arg(&full_csv)
-        .arg(fit_formula)
-        .arg("--transformation-normal")
-        .arg("--out")
-        .arg(&full_model);
-    run_or_panic(fit, "gam fit transformation-normal (#2301 ALO numeric)");
-    assert!(full_model.is_file(), "gam fit did not write {full_model:?}");
+    cli_fit(&full_csv, fit_formula, &["--transformation-normal"], &full_model);
 
     let model = FittedModel::load_from_path(&full_model).expect("load full transformation-normal");
     let (data, col_map) = encode_numeric_dataset(&headers, &rows);
@@ -559,18 +530,7 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
         let fold_csv = dir.path().join(format!("ctn_fold_{i}.csv"));
         write_csv(&fold_csv, &headers, &fold);
         let refit_model = dir.path().join(format!("ctn_refit_{i}.gam"));
-        let mut refit = Command::new(gam_binary!());
-        refit
-            .arg("fit")
-            .arg(&fold_csv)
-            .arg(fit_formula)
-            .arg("--transformation-normal")
-            .arg("--out")
-            .arg(&refit_model);
-        run_or_panic(
-            refit,
-            "gam refit transformation-normal leave-one-out fold (#2301)",
-        );
+        cli_fit(&fold_csv, fit_formula, &["--transformation-normal"], &refit_model);
         let refit =
             FittedModel::load_from_path(&refit_model).expect("load transformation-normal refit");
         let brute = fitted_leading_coordinate_at(&refit, &data, &col_map, i);

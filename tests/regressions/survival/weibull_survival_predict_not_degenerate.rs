@@ -22,8 +22,8 @@
 //! and monotone non-increasing in `t`. With the double-counting removed the
 //! surface tracks the fitted Weibull and the assertions hold.
 
+use crate::common::cli_fit;
 use super::survival_surface_independent_of_predict_exit::write_training_csv;
-use std::process::Command;
 
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
@@ -32,7 +32,6 @@ use gam::families::survival::predict::{
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::cli_harness::run_or_panic;
 use ndarray::Array1;
 
 const N: usize = 500;
@@ -105,16 +104,12 @@ fn weibull_survival_predict_surface_is_not_degenerate_unit_survival() {
     let model_path = dir.path().join("model.json");
     write_training_csv(&train_path, &age, &exit, &event);
 
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("Surv(entry, exit, event) ~ s(age)")
-        .args(["--survival-likelihood", "weibull"])
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit Surv ~ s(age) (weibull)");
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(
+        &train_path,
+        "Surv(entry, exit, event) ~ s(age)",
+        &["--survival-likelihood", "weibull"],
+        &model_path,
+    );
 
     let model =
         FittedModel::load_from_path(&model_path).expect("load saved Weibull survival model");

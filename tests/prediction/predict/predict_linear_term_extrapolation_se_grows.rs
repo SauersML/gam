@@ -19,6 +19,7 @@
 //! (`FittedModel::axis_clip_to_training_ranges` clamping linear-term columns).
 //! Once the clamp skips linear-term columns, both pass.
 
+use crate::common::{cli_fit, read_column};
 use gam::test_support::cli_harness::{run_or_panic, write_predict_csv_rows};
 use std::path::Path;
 use std::process::Command;
@@ -46,24 +47,6 @@ fn write_training_csv(path: &Path) {
     writer.flush().expect("flush training csv");
 }
 
-pub(crate) fn read_column(path: &Path, name: &str) -> Vec<f64> {
-    let mut reader = csv::Reader::from_path(path).expect("open predictions csv");
-    let headers = reader.headers().expect("predict csv headers").clone();
-    let idx = headers
-        .iter()
-        .position(|h| h == name)
-        .unwrap_or_else(|| panic!("predict csv missing `{name}` column: {headers:?}"));
-    reader
-        .records()
-        .map(|rec| {
-            let rec = rec.expect("predict csv row");
-            rec[idx]
-                .parse::<f64>()
-                .unwrap_or_else(|err| panic!("non-numeric `{name}`: {:?} ({err})", &rec[idx]))
-        })
-        .collect()
-}
-
 #[test]
 fn linear_term_prediction_se_grows_outside_training_range() {
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -89,15 +72,7 @@ fn linear_term_prediction_se_grows_outside_training_range() {
             .map(|&x| [format!("{x:.12}"), "0.0".to_string()]),
     );
 
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("y ~ x")
-        .args(["--family", "gaussian"])
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit y ~ x (gaussian)");
+    cli_fit(&train_path, "y ~ x", &["--family", "gaussian"], &model_path);
 
     let mut predict_cmd = Command::new(gam::gam_binary!());
     predict_cmd

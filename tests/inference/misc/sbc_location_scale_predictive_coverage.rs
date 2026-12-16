@@ -30,6 +30,7 @@
 //! (the level sweep is reconstructed analytically from the level-independent
 //! se_μ̂ and σ̂, so no extra CLI spawns), fixed seeds, deterministic.
 
+use crate::common::read_column;
 use std::path::Path;
 use std::process::Command;
 
@@ -115,25 +116,6 @@ fn stderr_tail(bytes: &[u8]) -> String {
         .join("\n")
 }
 
-/// Parse one named column out of a `gam predict` CSV.
-fn read_named_column(path: &Path, name: &str) -> Vec<f64> {
-    let mut reader = csv::Reader::from_path(path).expect("open prediction csv");
-    let headers = reader.headers().expect("prediction headers").clone();
-    let idx = headers
-        .iter()
-        .position(|h| h == name)
-        .unwrap_or_else(|| panic!("prediction csv missing `{name}` column: {headers:?}"));
-    reader
-        .records()
-        .map(|rec| {
-            let rec = rec.expect("prediction row");
-            rec[idx]
-                .parse::<f64>()
-                .unwrap_or_else(|err| panic!("non-numeric `{name}` cell {}: {err}", &rec[idx]))
-        })
-        .collect()
-}
-
 /// Fit a Gaussian location-scale model and predict with uncertainty at
 /// `PREDICT_LEVEL`. Returns `(mean, sigma, mean_lower, mean_upper)` per row.
 fn fit_and_predict(
@@ -175,10 +157,10 @@ fn fit_and_predict(
     );
     (
         // The unified location-scale prediction schema (c268bc693, #2803).
-        read_named_column(out_path, "posterior_mean"),
-        read_named_column(out_path, "noise_scale"),
-        read_named_column(out_path, "posterior_mean_lower"),
-        read_named_column(out_path, "posterior_mean_upper"),
+        read_column(out_path, "posterior_mean"),
+        read_column(out_path, "noise_scale"),
+        read_column(out_path, "posterior_mean_lower"),
+        read_column(out_path, "posterior_mean_upper"),
     )
 }
 

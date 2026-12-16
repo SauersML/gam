@@ -29,6 +29,7 @@
 //! gate audits the tightest 95% level (the most sensitive); it extends to the
 //! full 80/90/95 sweep by predicting once per level.
 
+use crate::common::read_column;
 use std::path::Path;
 use std::process::Command;
 
@@ -100,24 +101,6 @@ fn stderr_tail(bytes: &[u8]) -> String {
         .take(10)
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn read_named_column(path: &Path, name: &str) -> Vec<f64> {
-    let mut reader = csv::Reader::from_path(path).expect("open prediction csv");
-    let headers = reader.headers().expect("prediction headers").clone();
-    let idx = headers
-        .iter()
-        .position(|h| h == name)
-        .unwrap_or_else(|| panic!("prediction csv missing `{name}` column: {headers:?}"));
-    reader
-        .records()
-        .map(|rec| {
-            let rec = rec.expect("prediction row");
-            rec[idx]
-                .parse::<f64>()
-                .unwrap_or_else(|err| panic!("non-numeric `{name}` cell ({err}): {:?}", &rec[idx]))
-        })
-        .collect()
 }
 
 /// Write a right-censored survival training frame: columns `x, time, event`.
@@ -218,8 +201,8 @@ fn survival_probability_band_covers_truth_at_nominal() {
             stderr_tail(&predict.stderr)
         );
 
-        let lower = read_named_column(&out_path, "mean_lower");
-        let upper = read_named_column(&out_path, "mean_upper");
+        let lower = read_column(&out_path, "mean_lower");
+        let upper = read_column(&out_path, "mean_upper");
         assert_eq!(lower.len(), N_TRAIN, "prediction row count mismatch");
 
         let j = interior_lo + (rng.uniform_open01() * span as f64) as usize % span;

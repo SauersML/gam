@@ -42,8 +42,8 @@
 //! surface — the exact code path the Python `model.predict(...).survival_at(grid)`
 //! FFI uses.
 
+use crate::common::cli_fit;
 use std::path::Path;
-use std::process::Command;
 
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
@@ -52,7 +52,6 @@ use gam::families::survival::predict::{
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::cli_harness::run_or_panic;
 use ndarray::Array1;
 
 /// gam-format Royston-Parmar survival fixture derived from the UCI Heart Failure
@@ -134,15 +133,7 @@ fn royston_parmar_saved_predict_at_grid_top_does_not_fail() {
 
     // Default survival likelihood is `transformation` (Royston-Parmar) with an
     // I-spline baseline log-cumulative-hazard — exactly the #1564 configuration.
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg(SURVIVAL_FORMULA)
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit multi-smooth Royston-Parmar survival");
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(&train_path, SURVIVAL_FORMULA, &[], &model_path);
 
     let model = FittedModel::load_from_path(Path::new(&model_path)).expect("load saved RP model");
 

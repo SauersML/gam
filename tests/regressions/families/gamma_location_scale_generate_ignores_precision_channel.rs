@@ -17,6 +17,7 @@
 //! companion to the deterministic per-row variance-agreement test in
 //! `bug_hunt_dispersion_location_scale_generate_predict_variance_agreement.rs`.
 
+use crate::common::cli_fit;
 use std::path::Path;
 use std::process::Command;
 
@@ -118,21 +119,11 @@ fn gamma_location_scale_generate_reproduces_per_row_precision() {
 
     // Fit Gamma location-scale: mean smooth on x, dispersion (log-precision)
     // smooth on x via --predict-noise. This is the #913/#1119 predictor.
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("y ~ smooth(x)")
-        .args(["--predict-noise", "smooth(x)"])
-        .args(["--family", "gamma-log"])
-        .arg("--out")
-        .arg(&model_path);
-    let fit_out = fit_cmd.output().expect("spawn gam fit");
-    assert!(
-        fit_out.status.success(),
-        "`gam fit` (gamma location-scale) failed.\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&fit_out.stdout),
-        String::from_utf8_lossy(&fit_out.stderr),
+    cli_fit(
+        &train_path,
+        "y ~ smooth(x)",
+        &["--predict-noise", "smooth(x)", "--family", "gamma-log"],
+        &model_path,
     );
 
     // Generate at a low and a high x where the true shapes differ ~16x

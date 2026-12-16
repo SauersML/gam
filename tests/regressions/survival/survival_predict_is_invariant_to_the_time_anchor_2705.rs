@@ -36,9 +36,9 @@
 //! because that is what makes the agreement of the surfaces a statement about
 //! the reparameterization rather than about two identical models.
 
+use crate::common::{cli_fit, cli_predict};
 use crate::prediction::survival::predict_parametric_survival_linear_covariate::write_training_csv;
 use std::path::Path;
-use std::process::Command;
 
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
@@ -47,7 +47,6 @@ use gam::families::survival::predict::{
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::cli_harness::run_or_panic;
 use ndarray::{Array1, Array2};
 
 const N: usize = 600;
@@ -161,16 +160,7 @@ fn fit_at_anchor(
         ),
     )
     .expect("write fit-request document");
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(train_path)
-        .arg("--request")
-        .arg(&request_path)
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit Surv(entry, exit, event) ~ s(x)");
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(train_path, "--request", &[&request_path], &model_path);
 
     let model = FittedModel::load_from_path(&model_path).expect("load saved survival model");
     // The unified coefficient vector, which the transformation family carries
@@ -219,14 +209,7 @@ fn fit_at_anchor(
     let cli_data_path = dir.join(format!("predict_{tag}.csv"));
     let cli_output_path = dir.join(format!("prediction_{tag}.csv"));
     write_cli_predict_rows(&cli_data_path);
-    let mut predict_cmd = Command::new(gam::gam_binary!());
-    predict_cmd
-        .arg("predict")
-        .arg(&model_path)
-        .arg(&cli_data_path)
-        .arg("--out")
-        .arg(&cli_output_path);
-    run_or_panic(predict_cmd, "gam predict Royston-Parmar anchor replay");
+    cli_predict(&model_path, &cli_data_path, &cli_output_path);
     let cli_surface = read_cli_survival(&cli_output_path);
 
     (result.survival, cli_surface, beta)

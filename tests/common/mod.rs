@@ -1,5 +1,5 @@
-//! Fixtures the whole suite shares: a dataset from columns, a standard fit,
-//! and the fitted linear predictor at new points.
+//! Fixtures the whole suite shares: datasets and CSV files from columns, fits
+//! through the library and the `gam` binary, and predictions at new points.
 
 #[path = "misc/smooth_truth_scoring.rs"]
 pub(crate) mod smooth_truth_scoring;
@@ -8,10 +8,13 @@ use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
+use gam::test_support::cli_harness::run_or_panic;
 use gam::{
     FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
 };
 use ndarray::{Array2, ArrayView1};
+use std::path::Path;
+use std::process::Command;
 
 /// The default configuration with `family` named.
 pub(crate) fn config(family: &str) -> FitConfig {
@@ -58,4 +61,46 @@ pub(crate) fn eta_at(
     let design = build_term_collection_design(points.view(), &fit.resolvedspec)
         .expect("rebuild the design at new points");
     design.design.apply(&fit.fit.beta).to_vec()
+}
+
+/// Write named numeric columns to `path` as CSV with a header.
+pub(crate) fn write_csv(path: &Path, columns: &[(&str, &[f64])]) {
+    let mut writer = csv::Writer::from_path(path).expect("create csv");
+    writer.write_record(columns.iter().map(|(name, _)| name)).expect("write csv header");
+    for i in 0..columns[0].1.len() {
+        writer
+            .write_record(columns.iter().map(|(_, values)| values[i].to_string()))
+            .expect("write csv row");
+    }
+    writer.flush().expect("flush csv");
+}
+
+/// The numeric column `name` of a CSV file.
+#[track_caller]
+pub(crate) fn read_column(path: &Path, name: &str) -> Vec<f64> {
+    let mut reader = csv::Reader::from_path(path).expect("open csv");
+    let headers = reader.headers().expect("csv headers").clone();
+    let Some(column) = headers.iter().position(|header| header == name) else {
+        panic!("no `{name}` column in {headers:?}");
+    };
+    let parse = |row: Result<StringRecord, csv::Error>| {
+        let row = row.expect("csv row");
+        row[column].parse().unwrap_or_else(|e| panic!("`{name}` holds {:?}: {e}", &row[column]))
+    };
+    reader.records().map(parse).collect()
+}
+
+/// `gam fit <data> <formula> <options> --out <model>`, which must succeed.
+pub(crate) fn cli_fit(data: &Path, formula: &str, options: &[&str], model: &Path) {
+    let mut command = Command::new(gam::gam_binary!());
+    command.arg("fit").arg(data).arg(formula).args(options).arg("--out").arg(model);
+    run_or_panic(command, &format!("gam fit `{formula}` {options:?}"));
+    assert!(model.is_file(), "gam fit `{formula}` wrote no model");
+}
+
+/// `gam predict <model> <rows> --out <out>`, which must succeed.
+pub(crate) fn cli_predict(model: &Path, rows: &Path, out: &Path) {
+    let mut command = Command::new(gam::gam_binary!());
+    command.arg("predict").arg(model).arg(rows).arg("--out").arg(out);
+    run_or_panic(command, "gam predict");
 }

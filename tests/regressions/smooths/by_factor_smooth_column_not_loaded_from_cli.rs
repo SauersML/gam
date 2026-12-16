@@ -27,9 +27,9 @@
 //! where the two true curves have opposite sign, and asserts the recovered
 //! predictions have the correct, distinct signs.
 
+use crate::common::{cli_fit, cli_predict};
 use gam::test_support::cli_harness::{read_prediction_means, write_predict_csv_rows};
 use std::path::Path;
-use std::process::Command;
 
 /// Per-level truth: `g="a"` follows `+sin(2πx)`, `g="b"` follows `-sin(2πx)`.
 fn truth(x: f64, level: &str) -> f64 {
@@ -71,24 +71,7 @@ fn by_factor_smooth_loads_its_by_column_and_recovers_per_level_curves() {
     // Fit the by-factor smooth straight from the CLI, with `g` referenced ONLY
     // through `by=g` (no redundant `+ g`). This is the exact documented syntax
     // (`s(x, by=g)`) used throughout the test suite.
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("y ~ s(x, by=g)")
-        .args(["--family", "gaussian"])
-        .arg("--out")
-        .arg(&model_path);
-    let fit_out = fit_cmd.output().expect("spawn gam fit");
-    assert!(
-        fit_out.status.success(),
-        "`gam fit 'y ~ s(x, by=g)'` failed; the required-column set must include \
-         the by= column `g`.\n\
-         --- stdout ---\n{}\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&fit_out.stdout),
-        String::from_utf8_lossy(&fit_out.stderr),
-    );
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(&train_path, "y ~ s(x, by=g)", &["--family", "gaussian"], &model_path);
 
     // x = 0.25: sin(2π·0.25) = +1, so level "a" ≈ +1 and level "b" ≈ −1.
     let probes: [(f64, &str); 2] = [(0.25, "a"), (0.25, "b")];
@@ -100,19 +83,7 @@ fn by_factor_smooth_loads_its_by_column_and_recovers_per_level_curves() {
             .map(|&(x, g)| [format!("{x:.10}"), "0.0".to_string(), g.to_string()]),
     );
 
-    let mut predict_cmd = Command::new(gam::gam_binary!());
-    predict_cmd
-        .arg("predict")
-        .arg(&model_path)
-        .arg(&predict_path)
-        .arg("--out")
-        .arg(&out_path);
-    let pred_out = predict_cmd.output().expect("spawn gam predict");
-    assert!(
-        pred_out.status.success(),
-        "`gam predict` failed for the by-factor smooth model.\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&pred_out.stderr),
-    );
+    cli_predict(&model_path, &predict_path, &out_path);
 
     let preds = read_prediction_means(&out_path);
     assert_eq!(preds.len(), 2, "expected one prediction per probe");

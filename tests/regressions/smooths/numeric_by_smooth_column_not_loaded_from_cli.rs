@@ -15,9 +15,9 @@
 //! both near ±1). Before the fix the fit aborts with
 //! `column 'z' not found in data. Available columns: [x, y]`.
 
+use crate::common::{cli_fit, cli_predict};
 use gam::test_support::cli_harness::{read_prediction_means, write_predict_csv_rows};
 use std::path::Path;
-use std::process::Command;
 
 fn write_training_csv(path: &Path) {
     use rand::SeedableRng;
@@ -52,23 +52,7 @@ fn numeric_by_smooth_loads_its_by_column_and_recovers_varying_coefficient() {
 
     // Fit the numeric varying-coefficient smooth straight from the CLI, with `z`
     // referenced ONLY through `by=z` (no redundant `+ z`).
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("y ~ s(x, by=z)")
-        .args(["--family", "gaussian"])
-        .arg("--out")
-        .arg(&model_path);
-    let fit_out = fit_cmd.output().expect("spawn gam fit");
-    assert!(
-        fit_out.status.success(),
-        "`gam fit 'y ~ s(x, by=z)'` failed — the numeric by= column was not loaded.\n\
-         --- stdout ---\n{}\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&fit_out.stdout),
-        String::from_utf8_lossy(&fit_out.stderr),
-    );
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(&train_path, "y ~ s(x, by=z)", &["--family", "gaussian"], &model_path);
 
     // x = 0.25: sin(2π·0.25) = +1, so prediction ≈ z. Probe z = +1 and z = −1.
     let probes: [(f64, f64); 2] = [(0.25, 1.0), (0.25, -1.0)];
@@ -80,19 +64,7 @@ fn numeric_by_smooth_loads_its_by_column_and_recovers_varying_coefficient() {
             .map(|&(x, z)| [format!("{x:.10}"), "0.0".to_string(), format!("{z:.10}")]),
     );
 
-    let mut predict_cmd = Command::new(gam::gam_binary!());
-    predict_cmd
-        .arg("predict")
-        .arg(&model_path)
-        .arg(&predict_path)
-        .arg("--out")
-        .arg(&out_path);
-    let pred_out = predict_cmd.output().expect("spawn gam predict");
-    assert!(
-        pred_out.status.success(),
-        "`gam predict` failed for the numeric by-smooth model.\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&pred_out.stderr),
-    );
+    cli_predict(&model_path, &predict_path, &out_path);
 
     let preds = read_prediction_means(&out_path);
     assert_eq!(preds.len(), 2, "expected one prediction per probe");

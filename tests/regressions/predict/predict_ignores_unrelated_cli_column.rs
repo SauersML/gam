@@ -18,6 +18,7 @@
 //! Before the fix the predict aborts; after it, predict succeeds and `g` does
 //! not influence the result.
 
+use crate::common::cli_fit;
 use gam::test_support::cli_harness::{read_prediction_means, write_predict_csv_rows};
 use std::path::Path;
 use std::process::Command;
@@ -45,21 +46,7 @@ fn write_training_csv(path: &Path) {
 }
 
 fn fit_model(train_path: &Path, model_path: &Path) {
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(train_path)
-        .arg("y ~ s(x)")
-        .args(["--family", "gaussian"])
-        .arg("--out")
-        .arg(model_path);
-    let fit_out = fit_cmd.output().expect("spawn gam fit");
-    assert!(
-        fit_out.status.success(),
-        "`gam fit 'y ~ s(x)'` failed.\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&fit_out.stderr),
-    );
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(train_path, "y ~ s(x)", &["--family", "gaussian"], model_path);
 }
 
 fn predict(model_path: &Path, predict_path: &Path, out_path: &Path) -> std::process::Output {

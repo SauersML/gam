@@ -36,8 +36,8 @@
 //! (recorded red in `bench/gha_results/rust-test-suite/MASTER_FAILURES.md`) with
 //! a deterministic generator so the fixture needs no RNG dependency.
 
+use crate::common::cli_fit;
 use std::path::Path;
-use std::process::Command;
 
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
@@ -46,7 +46,6 @@ use gam::families::survival::predict::{
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::cli_harness::run_or_panic;
 use ndarray::Array1;
 
 const N: usize = 1_200;
@@ -136,15 +135,7 @@ fn fit_and_survival(entry: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
     let model_path = dir.path().join("model.json");
     write_training_csv(&train_path, entry, &x, &exit, &event);
 
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("Surv(entry, exit, event) ~ s(x)")
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit Surv(entry, exit, event) ~ s(x)");
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(&train_path, "Surv(entry, exit, event) ~ s(x)", &[], &model_path);
 
     let model = FittedModel::load_from_path(&model_path).expect("load saved survival model");
     let dataset = predict_rows();

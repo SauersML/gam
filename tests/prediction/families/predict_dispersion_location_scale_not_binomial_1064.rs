@@ -18,8 +18,9 @@
 //! positive, monotone in `x`, and far outside the `[0, 1]` band a binomial
 //! threshold predictor would produce.
 
+use crate::common::cli_predict;
 use gam::test_support::cli_harness::{
-    read_prediction_means, run_capture_or_panic, run_or_panic, write_predict_csv_rows,
+    read_prediction_means, run_capture_or_panic, write_predict_csv_rows,
 };
 use std::path::Path;
 use std::process::Command;
@@ -92,14 +93,7 @@ fn dispersion_location_scale_predict_is_gamma_scale_not_binomial() {
         xs.iter().map(|x| [format!("{x:.10}")]),
     );
 
-    let mut predict_cmd = Command::new(gam::gam_binary!());
-    predict_cmd
-        .arg("predict")
-        .arg(&model_path)
-        .arg(&predict_path)
-        .arg("--out")
-        .arg(&out_path);
-    run_or_panic(predict_cmd, "gam predict dispersion location-scale");
+    cli_predict(&model_path, &predict_path, &out_path);
 
     let means = read_prediction_means(&out_path);
     assert_eq!(

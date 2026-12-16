@@ -27,8 +27,8 @@
 //!      hazard up to a single covariate-driven multiplicative shift that is
 //!      constant across the time grid.
 
+use crate::common::cli_fit;
 use std::path::Path;
-use std::process::Command;
 
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
@@ -37,7 +37,6 @@ use gam::families::survival::predict::{
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
-use gam::test_support::cli_harness::run_or_panic;
 use ndarray::Array1;
 
 const N: usize = 500;
@@ -124,16 +123,12 @@ fn weibull_saved_baseline_scale_recovered_from_anchor_not_stale_beta0() {
     // Intercept-only baseline so the entire log-cumulative-hazard sits in the
     // anchor-centered linear time coefficients (no covariate smooth to dilute
     // the baseline-recovery assertion).
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg("Surv(entry, exit, event) ~ 1")
-        .args(["--survival-likelihood", "weibull"])
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit Surv(entry, exit, event) ~ 1 (weibull)");
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(
+        &train_path,
+        "Surv(entry, exit, event) ~ 1",
+        &["--survival-likelihood", "weibull"],
+        &model_path,
+    );
 
     let model =
         FittedModel::load_from_path(&model_path).expect("load saved Weibull survival model");

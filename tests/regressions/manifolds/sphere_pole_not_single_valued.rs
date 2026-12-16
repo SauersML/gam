@@ -30,10 +30,10 @@
 //!   3. north pole, degrees mode (the `90.0` bound — guards against a
 //!      regression that hardcodes `π/2` regardless of the `radians` flag).
 
-use gam::test_support::cli_harness::{read_prediction_means, run_or_panic};
+use crate::common::{cli_fit, cli_predict};
+use gam::test_support::cli_harness::read_prediction_means;
 use std::f64::consts::PI;
 use std::path::Path;
-use std::process::Command;
 
 /// Deterministic Fibonacci-lattice cover of S². Returns (lat, lon) in radians,
 /// lon wrapped to `[-π, π]`. The lattice never lands exactly on a pole, which
@@ -128,28 +128,13 @@ fn pole_and_equator_spread(radians: bool, pole_lat_rad: f64) -> (f64, f64) {
         "y ~ sphere(lat, lon)"
     };
 
-    let mut fit_cmd = Command::new(gam::gam_binary!());
-    fit_cmd
-        .arg("fit")
-        .arg(&train_path)
-        .arg(formula)
-        .args(["--family", "gaussian"])
-        .arg("--out")
-        .arg(&model_path);
-    run_or_panic(fit_cmd, "gam fit sphere(lat, lon)");
-    assert!(model_path.is_file(), "gam fit did not write {model_path:?}");
+    cli_fit(&train_path, formula, &["--family", "gaussian"], &model_path);
 
     for (input, out, label) in [
         (&pole_path, &pole_out, "gam predict (pole ring)"),
         (&equator_path, &equator_out, "gam predict (equator ring)"),
     ] {
-        let mut cmd = Command::new(gam::gam_binary!());
-        cmd.arg("predict")
-            .arg(&model_path)
-            .arg(input)
-            .arg("--out")
-            .arg(out);
-        run_or_panic(cmd, label);
+        cli_predict(&model_path, &input, &out);
     }
 
     let pole = read_prediction_means(&pole_out);

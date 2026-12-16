@@ -32,9 +32,9 @@
 //! must contain the true S(t⋆ | x⋆) at the nominal rate, audited by the shared
 //! Wilson verdict over the 80/90/95 sweep; both tails gate (#3534).
 
+use crate::common::cli_fit;
 use crate::regressions::survival::reduced_aft_location_scale_predict_surface::write_training_csv as write_location_scale_training_csv;
 use crate::prediction::survival::predict_parametric_survival_linear_covariate::write_training_csv;
-use std::process::Command;
 
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
@@ -43,7 +43,6 @@ use gam::families::survival::predict::{
     predict_survival,
 };
 use gam::inference::model::FittedModel;
-use gam::test_support::cli_harness::run_or_panic;
 use gam_test_support::calibration::{CalibrationRng, audit_coverage, standard_normal_quantile};
 use ndarray::Array1;
 
@@ -120,19 +119,11 @@ fn survival_posterior_mean_se_covers_true_survival_probability_at_nominal() {
         let model_path = dir.path().join("model.json");
         write_training_csv(&train_path, &x, &exit, &event);
 
-        let mut fit_cmd = Command::new(gam::gam_binary!());
-        fit_cmd
-            .arg("fit")
-            .arg(&train_path)
-            .arg("Surv(entry, exit, event) ~ s(x)")
-            .arg("--survival-likelihood")
-            .arg("weibull")
-            .arg("--out")
-            .arg(&model_path);
-        run_or_panic(fit_cmd, "gam fit Weibull Surv(...) ~ s(x) for SE coverage");
-        assert!(
-            model_path.is_file(),
-            "gam fit did not write {model_path:?} (rep {rep})"
+        cli_fit(
+            &train_path,
+            "Surv(entry, exit, event) ~ s(x)",
+            &["--survival-likelihood", "weibull"],
+            &model_path,
         );
 
         let model = FittedModel::load_from_path(&model_path).expect("load Weibull survival model");
@@ -278,21 +269,11 @@ fn survival_location_scale_delta_method_se_covers_true_survival_probability_at_n
         let model_path = dir.path().join("model.json");
         write_location_scale_training_csv(&train_path, &x, &exit, &event);
 
-        let mut fit_cmd = Command::new(gam::gam_binary!());
-        fit_cmd
-            .arg("fit")
-            .arg(&train_path)
-            .arg("Surv(t, d) ~ x")
-            .args(["--survival-likelihood", "location-scale"])
-            .arg("--out")
-            .arg(&model_path);
-        run_or_panic(
-            fit_cmd,
-            "gam fit lognormal location-scale AFT for SE coverage",
-        );
-        assert!(
-            model_path.is_file(),
-            "gam fit did not write {model_path:?} (rep {rep})"
+        cli_fit(
+            &train_path,
+            "Surv(t, d) ~ x",
+            &["--survival-likelihood", "location-scale"],
+            &model_path,
         );
 
         let model = FittedModel::load_from_path(&model_path).expect("load lognormal AFT model");
