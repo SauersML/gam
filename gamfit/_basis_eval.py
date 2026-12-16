@@ -1,7 +1,7 @@
 """Rust-routed evaluators for gamfit basis descriptors.
 
 Every concrete ``_evaluate_torch`` implementation routes through the
-existing Rust kernels exposed by :mod:`gamfit._api` / :mod:`gamfit.torch._basis`,
+existing Rust kernels exposed by :mod:`gamfit._api` / :mod:`gamfit._torch_basis`,
 wrapped in :class:`torch.autograd.Function` where the analytic backward is
 already wired. Forward bytes are bit-equal to the standalone Rust calls.
 
@@ -77,12 +77,12 @@ def _ensure_bspline_knots(spec: Any, t_np: Any) -> Any:
 def bspline_evaluate(spec: Any, coords: Any) -> Any:
     """Evaluate a :class:`gamfit.smooth.BSpline` at stacked ``(B, 1)`` coords.
 
-    Routes forward + backward through :func:`gamfit.torch._basis.bspline_basis`,
+    Routes forward + backward through :func:`gamfit._torch_basis.bspline_basis`,
     which wraps the Rust ``bspline_basis`` PyFFI call inside a
     :class:`torch.autograd.Function`. The analytic VJP back to ``coords``
     uses the Rust ``bspline_basis_derivative`` kernel.
     """
-    from .torch._basis import bspline_basis
+    from ._torch_basis import bspline_basis
 
     if coords.shape[1] != 1:
         raise ValueError(
@@ -139,11 +139,11 @@ def _periodic_curve_basis(t: Any, n_knots: int, degree: int) -> Any:
     The periodic B-spline basis on the uniform lattice
     ``linspace(0, 1, n_knots + 1)``: the same Rust
     ``build_periodic_bspline_basis_1d`` design ``periodic_spline_curve_basis``
-    returns, routed through :func:`gamfit.torch._basis.bspline_basis` so the
+    returns, routed through :func:`gamfit._torch_basis.bspline_basis` so the
     first and second derivatives with respect to ``t`` come from the exact
     periodic derivative kernel.
     """
-    from .torch._basis import bspline_basis
+    from ._torch_basis import bspline_basis
 
     torch = _torch()
     if not isinstance(t, torch.Tensor):
@@ -163,14 +163,14 @@ def duchon_evaluate(spec: Any, coords: Any) -> Any:
     """Evaluate a :class:`gamfit.smooth.Duchon` at stacked ``(B, d)`` coords.
 
     Thin descriptor adapter over the canonical Torch Duchon primitive
-    :func:`gamfit.torch._basis.duchon_basis`, which owns the autograd engine:
+    :func:`gamfit._torch_basis.duchon_basis`, which owns the autograd engine:
     Rust ``duchon_basis`` forward plus an analytic backward through ``coords``
     (and second-order autograd) built from the input-location jets of the
     *built* design via the Rust ``duchon_basis_with_jets`` kernel. The spec's
     ``length_scale`` and ``periodic_per_axis`` are forwarded verbatim; the
     Rust kernel is the single source of math truth.
     """
-    from .torch._basis import duchon_basis
+    from ._torch_basis import duchon_basis
 
     centers = spec.centers
     if (centers is None or isinstance(centers, int)) and coords.shape[1] != 1:
@@ -479,13 +479,13 @@ def tensor_bspline_evaluate(spec: Any, coords: Any) -> Any:
     """Evaluate a :class:`gamfit.smooth.TensorBSpline` at ``(B, d)`` coords.
 
     Each marginal's 1D basis is evaluated through the Rust ``bspline_basis``
-    kernel (via :func:`gamfit.torch._basis.bspline_basis`, with analytic
+    kernel (via :func:`gamfit._torch_basis.bspline_basis`, with analytic
     grad through the input). The joint design is the row-wise Khatri-Rao
     (Hadamard outer) product of the marginals, computed with standard
     torch tensor ops — that's plain tensor algebra, not a gam-specific
     math kernel.
     """
-    from .torch._basis import bspline_basis
+    from ._torch_basis import bspline_basis
 
     marginals = list(spec.marginals)
     if len(marginals) != coords.shape[1]:
@@ -621,11 +621,11 @@ def pca_evaluate_numpy(spec: Any, coords: Any) -> Any:
 def sphere_evaluate(spec: Any, coords: Any) -> Any:
     """Evaluate a :class:`gamfit.smooth.Sphere` basis at ``(B, 2)`` coords.
 
-    Routes through :func:`gamfit.torch._basis.sphere_basis`, which calls
+    Routes through :func:`gamfit._torch_basis.sphere_basis`, which calls
     the Rust ``sphere_basis`` kernel. Its backward to ``points`` is analytic:
     the Rust design jet, whose own backward is the Rust design hessian.
     """
-    from .torch._basis import sphere_basis
+    from ._torch_basis import sphere_basis
 
     if coords.shape[1] != 2:
         raise ValueError(
