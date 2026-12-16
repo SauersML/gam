@@ -21,7 +21,7 @@
 //! ## What the artifact holds, and what it cannot
 //!
 //! The document is the shared saved-model envelope
-//! ([`gam_model_api::saved_model`]) of kind `event-history`, so a payload of
+//! ([`gam_problem::saved_model`]) of kind `event-history`, so a payload of
 //! another kind or another version is refused there, typed, and never
 //! migrated. It holds the schema, the law, the reference evolution
 //! ([`RiskSetCentring`], which carries the reference population's profiles and
@@ -47,7 +47,7 @@ use super::family::{
     reference_law, reference_normalisers,
 };
 use super::posterior::ParameterState;
-use gam_model_api::saved_model::{
+use gam_problem::saved_model::{
     SavedModelError, read_saved_model_file, read_saved_model_text, saved_model_text,
     write_saved_model,
 };

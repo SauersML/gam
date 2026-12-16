@@ -552,7 +552,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BernoulliMargi
     }
 }
 
-impl gam_model_api::families::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFamily>
+impl gam_problem::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFamily>
     for BernoulliMarginalSlopeFamily
 {
     fn outer_search_working_set_bytes(
@@ -678,7 +678,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     fn independent_outer_search(
         &self,
     ) -> Option<
-        &(dyn gam_model_api::families::custom_family::IndependentOuterSearch<Self> + Sync),
+        &(dyn gam_problem::custom_family::IndependentOuterSearch<Self> + Sync),
     > {
         Some(self)
     }
