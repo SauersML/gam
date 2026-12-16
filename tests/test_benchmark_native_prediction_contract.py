@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import types
 import unittest
 
 import numpy as np
@@ -45,6 +46,20 @@ class NativeBenchmarkPredictionContractTests(unittest.TestCase):
             model, {"x": np.array([-0.8, -0.1, 0.6])}, "gaussian")
         np.testing.assert_allclose(plugin, eta, rtol=0, atol=1e-12)
         np.testing.assert_allclose(expected, plugin, rtol=0, atol=1e-12)
+
+    def test_actual_gaussian_fit_is_scored_by_the_benchmark_lane(self):
+        # The mapping test fakes the model, so it kept passing while the saved model
+        # stopped carrying the sigma field this lane read and every Gaussian scenario
+        # failed. Run the lane on a real fit.
+        x = np.linspace(0.0, 1.0, 60)
+        y = np.sin(6.0 * x) + 0.1 * np.cos(97.0 * x)
+        rows = [{"range": float(a), "logratio": float(b)} for a, b in zip(x, y)]
+        ds = {"family": "gaussian", "rows": rows, "features": ["range"], "target": "logratio"}
+        split = np.arange(60) % 3 == 0
+        folds = [types.SimpleNamespace(train_idx=np.flatnonzero(~split), test_idx=np.flatnonzero(split))]
+        result = _RUN_SUITE.run_rust_scenario_cv({"name": "lidar_semipar"}, ds=ds, folds=folds)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertTrue(np.isfinite(result["logloss"]) and 0.0 < result["rmse"] < 0.2, result)
 
     def test_actual_binomial_predictions_keep_posterior_mean_distinct_from_plugin(self):
         x = np.repeat([-1.5, -0.5, 0.5, 1.5], 8)

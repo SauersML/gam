@@ -525,10 +525,10 @@ class RunSuiteMappingTests(unittest.TestCase):
             SimpleNamespace(train_idx=[2, 3], test_idx=[0, 1]),
         ]
         class _FakeModel:
+            scale = 1.5625
+
             def save(self, path: Path) -> None:
-                Path(path).write_text(
-                    json.dumps({"fit_result": {"standard_deviation": 1.25}})
-                )
+                Path(path).write_text("{}")
 
             def summary(self) -> SimpleNamespace:
                 return SimpleNamespace(lambdas=[], edf_total=None)
