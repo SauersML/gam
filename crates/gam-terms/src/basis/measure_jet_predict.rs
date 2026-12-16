@@ -82,12 +82,12 @@ use super::BasisError;
 /// The term's fitted contribution is the augmented representer expansion
 /// `f̂(x) = Σ_i z_i · K(x, c_i)  +  Σ_h h_h · ([1 | x]ᵀ T_aff)_h`, where
 /// `K(x, c_i) = exp(−‖x − c_i‖² / (2 ℓ²))` is the Gaussian representer, `z`
-/// the kernel weights of the representers, `T_aff` the AFFINE
+/// the raw-space representer coefficients (`z_full[..m]`), `T_aff` the AFFINE
 /// head lift (`(d+1) × head_width`, row 0 the constant — see
 /// [`crate::basis::measure_jet_affine_head_lift`]) and `h` the raw-space head
-/// coefficients. The frozen identifiability transform takes the fitted
-/// coefficients to target values at the centers and head weights, which
-/// [`crate::basis::measure_jet_function_weights`] turns into `z` and `h`.
+/// coefficients (`z_full[m..]`). Both coefficient blocks are the raw (pre-gauge)
+/// coefficients — lift the fitted reduced coefficients through the frozen
+/// identifiability transform first (`β_raw = Z · β̂`).
 ///
 /// Differentiating in `x` (exact, hand-derived — no FD, no autodiff):
 ///

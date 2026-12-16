@@ -21,12 +21,6 @@ fn assert_near(got: f64, expected: f64, relative: f64, what: impl std::fmt::Disp
     assert!((got - expected).abs() <= limit, "{what}: {got:e} is not {expected:e}");
 }
 
-fn moved(values: &[f64], axis: usize, step: f64) -> Vec<f64> {
-    let mut values = values.to_vec();
-    values[axis] += step;
-    values
-}
-
 /// The kernel with the transform `ρ^{-2p} (κ² + ρ²)^{-s}` in `d` dimensions.
 #[derive(Clone, Copy)]
 struct Hybrid {

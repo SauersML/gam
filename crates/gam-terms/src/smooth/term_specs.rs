@@ -360,17 +360,6 @@ impl SmoothBasisSpec {
             _ => false,
         }
     }
-
-    /// Whether the coefficients are the smooth's values at its centers. The curvature then
-    /// charges every direction but the affine functions, also where no row tells the value.
-    pub(crate) fn has_center_values(&self) -> bool {
-        match self {
-            Self::MeasureJet { .. } => true,
-            Self::ByVariable { inner, .. } => inner.has_center_values(),
-            Self::BySmooth { smooth, .. } => smooth.has_center_values(),
-            _ => false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
