@@ -14,6 +14,9 @@
 use super::*;
 use crate::survival::construction::LatentSurvivalOffsetGeometry;
 
+/// Rows whose primary lifts, up to 2 KB each, are held at a time.
+pub(super) const LIFT_BLOCK_ROWS: usize = 8192;
+
 /// What a row observes of its log survival.
 #[derive(Clone, Copy)]
 pub(super) enum LatentRowOutcome {
@@ -611,11 +614,9 @@ pub(super) trait LatentWindowFamily: Sync {
                     && self.time_design(time).row(row).iter().any(|&value| value != 0.0)
             }
         };
-        // A row's lifts take up to 2 KB.
-        const BLOCK_ROWS: usize = 8192;
         let mut axes = vec![Array2::<f64>::zeros((total, total)); total];
-        for start in (0..n).step_by(BLOCK_ROWS) {
-            let end = n.min(start + BLOCK_ROWS);
+        for start in (0..n).step_by(LIFT_BLOCK_ROWS) {
+            let end = n.min(start + LIFT_BLOCK_ROWS);
             let row_lifts: Vec<Vec<(usize, Array2<f64>)>> = (start..end)
                 .into_par_iter()
                 .map(|row| -> Result<Vec<(usize, Array2<f64>)>, String> {

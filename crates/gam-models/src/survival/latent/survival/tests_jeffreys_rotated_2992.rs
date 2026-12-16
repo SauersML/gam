@@ -251,6 +251,34 @@ fn assert_first_rows<F: LatentWindowFamily + CustomFamily>(
     }
 }
 
+/// Only rows at both sides of the edge between two blocks and at the ends carry weight, so a
+/// block that reads another block's rows is far off the pass per axis.
+#[test]
+fn latent_information_axes_do_not_depend_on_the_blocks_of_rows() {
+    let edge = joint_assembly::LIFT_BLOCK_ROWS;
+    let n = edge + 3;
+    let (beta, _) = beta_and_directions(true);
+    let mut family = stress_survival_family(n, true);
+    family.weights = Array1::from_shape_fn(n, |row| {
+        if [0, edge - 1, edge, n - 1].contains(&row) { 0.7 } else { 0.0 }
+    });
+    let states = states_at(&family, &beta);
+    let axes = family
+        .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&states)
+        .expect("all axes");
+    assert_eq!(axes.len(), beta.len());
+    let largest = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+    for (axis, got) in axes.iter().enumerate() {
+        let mut unit = Array1::<f64>::zeros(beta.len());
+        unit[axis] = 1.0;
+        let want = family
+            .exact_newton_joint_hessian_directional_derivative_dense(&states, &unit)
+            .expect("one axis");
+        let (error, scale) = (largest(&(got - &want)), largest(&want));
+        assert!(scale > 0.0 && error <= 1e-10 * scale, "axis {axis}: off by {error:e} of {scale:e}");
+    }
+}
+
 #[test]
 fn latent_rotated_first_information_rows_are_the_dense_axes_rotated_2992() {
     on_every_family!(assert_first_rows);
