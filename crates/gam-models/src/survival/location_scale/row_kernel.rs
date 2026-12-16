@@ -1587,16 +1587,17 @@ pub(crate) fn sls_row_nll_wiggle<'arena, S: RuntimeJetScalar<'arena>>(
     nll
 }
 
-/// Saved monotone time-wiggle inputs for one survival location-scale ALO row.
+/// One saved monotone warp of a survival location-scale ALO row: its
+/// coefficients, and its basis and derivatives at the unwarped entry and exit
+/// indices of that row.
 ///
-/// The affine time channels remain the first three ALO coordinates. `beta`
-/// owns the protected tail of the same raw time-coefficient block, and the row
-/// program composes
-/// `h = h_base + B(h_base) beta` and
-/// `h_dot = (1 + B'(h_base) beta) h_dot_base` inside its order-two jet. This is
-/// essential: a post-warp Jacobian alone omits score-times-map-Hessian
-/// curvature.
-pub struct SurvivalLocationScaleAloTimeWiggleInput<'a> {
+/// The time warp composes `h = h_base + B(h_base) beta` and
+/// `h_dot = (1 + B'(h_base) beta) h_dot_base`; the link warp does the same to the
+/// standardized residual. The row program composes them inside its order-two
+/// jet, because a post-warp Jacobian alone omits score-times-map-Hessian
+/// curvature. The exit third derivative is needed at order two because the
+/// event-rate multiplier contains `B'`.
+pub struct SurvivalLocationScaleAloWiggleInput<'a> {
     pub beta: &'a [f64],
     pub entry_basis: &'a [f64],
     pub entry_basis_d1: &'a [f64],
@@ -1608,21 +1609,34 @@ pub struct SurvivalLocationScaleAloTimeWiggleInput<'a> {
     pub exit_basis_d3: &'a [f64],
 }
 
-/// Saved link-wiggle inputs for one survival location-scale ALO row.
-///
-/// Every slice is evaluated at the unwarped standardized residual for the
-/// same row. The exit third derivative is required even for an order-two
-/// observed Hessian because the event-rate multiplier contains `B'(q_exit)`.
-pub struct SurvivalLocationScaleAloWiggleInput<'a> {
-    pub beta: &'a [f64],
-    pub entry_basis: &'a [f64],
-    pub entry_basis_d1: &'a [f64],
-    pub entry_basis_d2: &'a [f64],
-    pub entry_basis_d3: &'a [f64],
-    pub exit_basis: &'a [f64],
-    pub exit_basis_d1: &'a [f64],
-    pub exit_basis_d2: &'a [f64],
-    pub exit_basis_d3: &'a [f64],
+impl SurvivalLocationScaleAloWiggleInput<'_> {
+    /// The warp's coefficient count, once every basis row has that many entries.
+    fn dimension(&self, warp: &str) -> Result<usize, String> {
+        let dimension = self.beta.len();
+        if dimension == 0 {
+            return Err(format!(
+                "survival location-scale ALO {warp} metadata has zero coefficients"
+            ));
+        }
+        for (label, values) in [
+            ("entry basis", self.entry_basis),
+            ("entry basis d1", self.entry_basis_d1),
+            ("entry basis d2", self.entry_basis_d2),
+            ("entry basis d3", self.entry_basis_d3),
+            ("exit basis", self.exit_basis),
+            ("exit basis d1", self.exit_basis_d1),
+            ("exit basis d2", self.exit_basis_d2),
+            ("exit basis d3", self.exit_basis_d3),
+        ] {
+            if values.len() != dimension {
+                return Err(format!(
+                    "survival location-scale ALO {warp} {label} has {} entries; beta has {dimension}",
+                    values.len()
+                ));
+            }
+        }
+        Ok(dimension)
+    }
 }
 
 /// Exact affine local coordinates consumed by the fitted survival
@@ -1654,7 +1668,7 @@ pub struct SurvivalLocationScaleAloRowInput<'a> {
     /// Whether the row entered after the origin, so its likelihood conditions on
     /// surviving to its entry (`SurvivalLocationScaleFamily::entry_active`).
     pub entry_active: bool,
-    pub time_wiggle: Option<SurvivalLocationScaleAloTimeWiggleInput<'a>>,
+    pub time_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
     pub link_wiggle: Option<SurvivalLocationScaleAloWiggleInput<'a>>,
 }
 
@@ -1680,64 +1694,14 @@ pub fn survival_location_scale_alo_row_geometry(
             input.prior_weight
         ));
     }
-    let time_wiggle_dimension = input
-        .time_wiggle
-        .as_ref()
-        .map_or(0, |wiggle| wiggle.beta.len());
-    if let Some(wiggle) = input.time_wiggle.as_ref() {
-        for (label, values) in [
-            ("entry basis", wiggle.entry_basis),
-            ("entry basis d1", wiggle.entry_basis_d1),
-            ("entry basis d2", wiggle.entry_basis_d2),
-            ("entry basis d3", wiggle.entry_basis_d3),
-            ("exit basis", wiggle.exit_basis),
-            ("exit basis d1", wiggle.exit_basis_d1),
-            ("exit basis d2", wiggle.exit_basis_d2),
-            ("exit basis d3", wiggle.exit_basis_d3),
-        ] {
-            if values.len() != time_wiggle_dimension {
-                return Err(format!(
-                    "survival location-scale ALO time-wiggle {label} has {} entries; beta has {time_wiggle_dimension}",
-                    values.len()
-                ));
-            }
-        }
-        if time_wiggle_dimension == 0 {
-            return Err(
-                "survival location-scale ALO time-wiggle metadata has zero coefficients"
-                    .to_string(),
-            );
-        }
-    }
-    let link_wiggle_dimension = input
-        .link_wiggle
-        .as_ref()
-        .map_or(0, |wiggle| wiggle.beta.len());
-    if let Some(wiggle) = input.link_wiggle.as_ref() {
-        for (label, values) in [
-            ("entry basis", wiggle.entry_basis),
-            ("entry basis d1", wiggle.entry_basis_d1),
-            ("entry basis d2", wiggle.entry_basis_d2),
-            ("entry basis d3", wiggle.entry_basis_d3),
-            ("exit basis", wiggle.exit_basis),
-            ("exit basis d1", wiggle.exit_basis_d1),
-            ("exit basis d2", wiggle.exit_basis_d2),
-            ("exit basis d3", wiggle.exit_basis_d3),
-        ] {
-            if values.len() != link_wiggle_dimension {
-                return Err(format!(
-                    "survival location-scale ALO link-wiggle {label} has {} entries; beta has {link_wiggle_dimension}",
-                    values.len()
-                ));
-            }
-        }
-        if link_wiggle_dimension == 0 {
-            return Err(
-                "survival location-scale ALO link-wiggle metadata has zero coefficients"
-                    .to_string(),
-            );
-        }
-    }
+    let time_wiggle_dimension = match input.time_wiggle.as_ref() {
+        Some(wiggle) => wiggle.dimension("time-wiggle")?,
+        None => 0,
+    };
+    let link_wiggle_dimension = match input.link_wiggle.as_ref() {
+        Some(wiggle) => wiggle.dimension("link-wiggle")?,
+        None => 0,
+    };
     let dimension = SLS_ROW_K + time_wiggle_dimension + link_wiggle_dimension;
     let mut coordinate_values = vec![
         input.h_entry,
@@ -2025,47 +1989,22 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
         // shared by fit, prediction, and this derivative program.
         let q_exit = &dynamic.q_base_exit;
         let q_entry = &dynamic.q_base_entry;
-        let b_u0_0 = survival_wiggle_basis_with_options(
-            q_entry.view(),
-            knots,
-            degree,
-            BasisOptions::value(),
-        )?;
-        let b_u0_1 = survival_wiggle_basis_with_options(
-            q_entry.view(),
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
-        let b_u0_2 = survival_wiggle_basis_with_options(
-            q_entry.view(),
-            knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )?;
-        let b_u0_3 = survival_wiggle_third_basis(q_entry.view(), knots, degree)?;
-        let b_u0_4 = survival_wiggle_fourth_basis(q_entry.view(), knots, degree)?;
-        let b_u1_0 = survival_wiggle_basis_with_options(
-            q_exit.view(),
-            knots,
-            degree,
-            BasisOptions::value(),
-        )?;
-        let b_u1_1 = survival_wiggle_basis_with_options(
-            q_exit.view(),
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
-        let b_u1_2 = survival_wiggle_basis_with_options(
-            q_exit.view(),
-            knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )?;
-        let b_u1_3 = survival_wiggle_third_basis(q_exit.view(), knots, degree)?;
-        let b_u1_4 = survival_wiggle_fourth_basis(q_exit.view(), knots, degree)?;
-        let b_u1_5 = survival_wiggle_fifth_basis(q_exit.view(), knots, degree)?;
+        // The event Jacobian reads the exit basis one order up, so the order-4 lowering needs
+        // its fifth derivative, which is zero only up to degree 4 (gam#2695).
+        let basis = |q: &Array1<f64>, order: usize| {
+            monotone_wiggle_basis_with_derivative_order(q.view(), knots, degree, order)
+        };
+        let b_u0_0 = basis(q_entry, 0)?;
+        let b_u0_1 = basis(q_entry, 1)?;
+        let b_u0_2 = basis(q_entry, 2)?;
+        let b_u0_3 = basis(q_entry, 3)?;
+        let b_u0_4 = basis(q_entry, 4)?;
+        let b_u1_0 = basis(q_exit, 0)?;
+        let b_u1_1 = basis(q_exit, 1)?;
+        let b_u1_2 = basis(q_exit, 2)?;
+        let b_u1_3 = basis(q_exit, 3)?;
+        let b_u1_4 = basis(q_exit, 4)?;
+        let b_u1_5 = basis(q_exit, 5)?;
         let pw = b_u1_0.ncols();
         let design_pw = family
             .x_link_wiggle
@@ -4354,20 +4293,10 @@ impl SurvivalLocationScaleFamily {
         let (Some(knots), Some(degree)) = (self.wiggle_knots.as_ref(), self.wiggle_degree) else {
             return Ok(None);
         };
-        let basis = survival_wiggle_basis_with_options(q0, knots, degree, BasisOptions::value())?;
-        let basis_d1 = survival_wiggle_basis_with_options(
-            q0,
-            knots,
-            degree,
-            BasisOptions::first_derivative(),
-        )?;
-        let basis_d2 = survival_wiggle_basis_with_options(
-            q0,
-            knots,
-            degree,
-            BasisOptions::second_derivative(),
-        )?;
-        let basis_d3 = survival_wiggle_third_basis(q0, knots, degree)?;
+        let basis = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 0)?;
+        let basis_d1 = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 1)?;
+        let basis_d2 = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 2)?;
+        let basis_d3 = monotone_wiggle_basis_with_derivative_order(q0, knots, degree, 3)?;
         if basis.ncols() != beta_w.len()
             || basis_d1.ncols() != beta_w.len()
             || basis_d2.ncols() != beta_w.len()

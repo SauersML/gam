@@ -101,7 +101,7 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
 
 #[test]
 fn latent_time_constraints_use_exact_derivative_guard_rows() {
-    let constraints = structural_time_coefficient_constraints(
+    let constraints = time_derivative_guard_constraints(
         &DesignMatrix::from(array![[1.0, 1.0], [2.0, -1.0]]),
         &array![0.25, 0.75],
         1.0,

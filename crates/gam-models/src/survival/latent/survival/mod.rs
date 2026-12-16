@@ -38,7 +38,7 @@ use crate::survival::latent::interval::{
     validate_latent_interval_inputs,
 };
 use crate::survival::location_scale::{
-    TimeBlockInput, project_onto_linear_constraints, structural_time_coefficient_constraints,
+    TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_constraints,
 };
 use crate::survival::lognormal_kernel::{
     FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalEventType, LatentSurvivalRow,
@@ -1010,7 +1010,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
             ));
         }
         let geometry = chart.evaluate(&theta.slice(s![rho_dim..]).to_owned())?;
-        let time_linear_constraints = structural_time_coefficient_constraints(
+        let time_linear_constraints = time_derivative_guard_constraints(
             &time_block_input.design_derivative_exit,
             &geometry.derivative_offset_exit,
             derivative_guard,
@@ -1464,7 +1464,7 @@ fn prepare_latent_time_block(
         }
         None => design_exit.clone(),
     };
-    let linear_constraints = structural_time_coefficient_constraints(
+    let linear_constraints = time_derivative_guard_constraints(
         &input.design_derivative_exit,
         &input.derivative_offset_exit,
         derivative_guard,
