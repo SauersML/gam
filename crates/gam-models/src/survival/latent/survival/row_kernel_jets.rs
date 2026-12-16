@@ -892,8 +892,7 @@ type LatentTermBuffer = SmallVec<[LatentKernelPrimaryTerm; LATENT_TERM_INLINE_CA
 /// These are structural bounds, not tolerances: the rung bound keeps every
 /// falling-factorial coefficient an exact f64 integer (`|s(12,1)| = 11! =
 /// 39916800`), and the other two size the accumulation table. A term list that
-/// exceeds any of them routes to the rung basis instead, which is always
-/// available.
+/// exceeds any of them is summed over the rungs, which are always available.
 const LATENT_A_BASIS_MAX_RUNG: usize = 12;
 const LATENT_A_BASIS_MAX_TAU_EXP: usize = 12;
 const LATENT_A_BASIS_MAX_QDOT_POWER: usize = 4;
@@ -928,11 +927,57 @@ const fn latent_falling_factorial_table()
 const LATENT_FALLING_FACTORIAL: [[i64; LATENT_A_BASIS_MAX_RUNG + 1];
     LATENT_A_BASIS_MAX_RUNG + 1] = latent_falling_factorial_table();
 
+/// One evaluated kernel term list: the signed log magnitude of the sum, and the
+/// logarithm of its rounding error in units of the machine epsilon.
+struct LatentKernelSum {
+    log_abs: f64,
+    sign: f64,
+    log_error: f64,
+}
+
+/// The terms of a kernel sum in one basis. A term's error is its magnitude
+/// times one rounding plus the size of the logarithms it is exponentiated from.
+#[derive(Default)]
+struct LatentKernelSummands {
+    log_mags: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+    signs: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+    log_errors: SmallVec<[f64; LATENT_TERM_INLINE_CAPACITY]>,
+}
+
+impl LatentKernelSummands {
+    fn push(&mut self, log_mag: f64, sign: f64, log_cancellation: f64, log_size: f64) {
+        if log_mag == f64::NEG_INFINITY {
+            return;
+        }
+        self.log_mags.push(log_mag);
+        self.signs.push(sign);
+        self.log_errors
+            .push(log_mag + log_cancellation + log_size.ln_1p());
+    }
+
+    fn sum(&self) -> LatentKernelSum {
+        let (log_abs, sign) = signed_log_sum_exp(&self.log_mags, &self.signs);
+        LatentKernelSum {
+            log_abs,
+            sign,
+            log_error: positive_log_sum_exp(&self.log_errors),
+        }
+    }
+}
+
 /// Evaluate one latent kernel term list as a signed log magnitude.
 ///
-/// Shared by the packed order-two production path and the multi-direction
-/// oracle so the two cannot drift in either the basis they use or the
-/// accumulation order they use it in.
+/// A list can be summed over the rungs `K_k` or over the derivatives `∂_a^j K_0`
+/// (#2610). The two are related by an exact integer change of basis, so they are
+/// the same number with different rounding: the rungs cancel among each other as
+/// `σ` grows, the derivatives are each one integral with an absolute error of
+/// order `ε`, which is large next to `σ^j ∂_a^j K_0` when `σ` is small. Both sums
+/// carry their own error, and the smaller one decides. An even derivative that
+/// happens to pass through zero is therefore no reason to leave the derivative
+/// basis: what counts is its error next to the whole sum (#2566).
+///
+/// The choice depends only on the term list and the kernel values, so the value,
+/// gradient and curvature lifts of one row read the same list the same way.
 fn latent_kernel_evaluate_terms(
     bundle: &LogLognormalKernelBundle,
     state: LatentKernelPrimaryState,
@@ -951,63 +996,60 @@ fn latent_kernel_evaluate_terms(
         });
     }
     let log_qdot = if needs_qdot { state.qdot.ln() } else { 0.0 };
-    if let Some(sum) = latent_kernel_evaluate_terms_in_a_basis(bundle, state, terms, log_qdot) {
-        return Ok(sum);
-    }
-    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    for term in terms {
-        if term.coeff == 0.0 {
-            continue;
-        }
-        log_mags.push(
-            term.coeff.abs().ln()
-                + term.q_exp as f64 * state.q
-                + term.tau_exp as f64 * state.log_sigma_factor
-                + term.qdot_power as f64 * log_qdot
-                + bundle.get(term.k),
-        );
-        signs.push(term.coeff.signum());
-    }
-    if log_mags.is_empty() {
-        return Ok((f64::NEG_INFINITY, 0.0));
-    }
-    Ok(signed_log_sum_exp(&log_mags, &signs))
+    let rungs = latent_kernel_sum_over_rungs(bundle, state, terms, log_qdot);
+    let best = match latent_kernel_sum_over_a_derivatives(bundle, state, terms, log_qdot) {
+        Some(direct) if direct.log_error < rungs.log_error => direct,
+        _ => rungs,
+    };
+    Ok((best.log_abs, best.sign))
 }
 
-/// The same term list evaluated in the `∂_a^j K_0` basis, or `None` when that
-/// basis is unavailable for this bundle or this term list (#2610).
-///
-/// The rung basis and this one are related by an exact integer change of basis,
-/// so this is not an approximation — it is the same sum with the cancellation
-/// performed on the COEFFICIENTS instead of on the values. That is the whole
-/// repair. `∂_{log σ} K_0` reaches the rung basis as `σ²(−mK_1 + m²K_2)`, whose
-/// two summands agree to `~1/(120σ²)` of their own size; in this basis the
-/// identical quantity is `σ² ∂_a² K_0`, one entry, because the `∂_a` coefficient
-/// cancels ANALYTICALLY when like powers are collected. Past `log σ ≈ 5.4` that
-/// is the difference between a curvature and its roundoff.
-///
-/// Requires `q_exp == k` on every term. That is not a restriction in practice:
-/// the differentiation rules shift `q_exp` and `k` in lockstep, and every base
-/// term the row expression builds starts on the diagonal, so the whole
-/// derivative tree stays there. A term off the diagonal routes to the rung
-/// basis rather than being handled approximately.
-fn latent_kernel_evaluate_terms_in_a_basis(
+fn latent_kernel_sum_over_rungs(
     bundle: &LogLognormalKernelBundle,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     log_qdot: f64,
-) -> Option<(f64, f64)> {
-    let tower = bundle.log_scaled_a_derivatives.as_ref()?;
+) -> LatentKernelSum {
+    let mut summands = LatentKernelSummands::default();
+    for term in terms.iter().filter(|term| term.coeff != 0.0) {
+        let k = term.k as f64;
+        let log_kernel = bundle.get(term.k);
+        // `log K_k` is this prefix plus the log-survival at a shifted location,
+        // two numbers of order `k²σ²` whose sum is of order one.
+        let prefix = k * state.mu + 0.5 * (k * state.sigma).powi(2);
+        summands.push(
+            term.coeff.abs().ln()
+                + term.q_exp as f64 * state.q
+                + term.tau_exp as f64 * state.log_sigma_factor
+                + term.qdot_power as f64 * log_qdot
+                + log_kernel,
+            term.coeff.signum(),
+            0.0,
+            prefix.abs() + (log_kernel - prefix).abs(),
+        );
+    }
+    summands.sum()
+}
+
+/// The same term list over `∂_a^j K_0`, or `None` when this bundle has no such
+/// derivatives or the list leaves the table below.
+///
+/// Requires `q_exp == k` on every term. The differentiation rules shift `q_exp`
+/// and `k` in lockstep, and every base term the row expression builds starts on
+/// the diagonal, so the whole derivative tree stays there.
+fn latent_kernel_sum_over_a_derivatives(
+    bundle: &LogLognormalKernelBundle,
+    state: LatentKernelPrimaryState,
+    terms: &[LatentKernelPrimaryTerm],
+    log_qdot: f64,
+) -> Option<LatentKernelSum> {
+    let derivatives = bundle.a_derivatives.as_ref()?;
     let mut max_rung = 0usize;
     let mut max_tau_exp = 0usize;
     let mut max_qdot_power = 0usize;
-    for term in terms {
-        if term.coeff == 0.0 {
-            continue;
-        }
+    for term in terms.iter().filter(|term| term.coeff != 0.0) {
         if term.q_exp != term.k
-            || term.k >= tower.len()
+            || term.k > derivatives.order
             || term.k > LATENT_A_BASIS_MAX_RUNG
             || term.tau_exp > LATENT_A_BASIS_MAX_TAU_EXP
             || term.qdot_power > LATENT_A_BASIS_MAX_QDOT_POWER
@@ -1019,53 +1061,54 @@ fn latent_kernel_evaluate_terms_in_a_basis(
         max_qdot_power = max_qdot_power.max(term.qdot_power);
     }
     // One accumulator per `(qdot_power, tau_exp, j)` monomial. Terms sharing a
-    // cell share every factor except the integer coefficient, so collecting them
-    // here is where the analytic cancellation happens — exactly, in integers
-    // scaled by one common power of σ.
+    // cell share every factor except the coefficient, so collecting them here is
+    // where the analytic cancellation happens. A step along `log σ` brings `σ²`
+    // together with `∂_a²`, and a row starts without a `σ`, so the cells with
+    // `j < tau_exp` are zero and stay empty. Summing them would not give zero: the
+    // coefficients of an exact event carry its unloaded hazard, and what their
+    // rounding leaves is multiplied by `σ^{tau_exp − j}`.
     let rung_stride = max_rung + 1;
     let tau_stride = max_tau_exp + 1;
     let mut coefficients =
         SmallVec::<[f64; 256]>::from_elem(0.0, (max_qdot_power + 1) * tau_stride * rung_stride);
-    for term in terms {
-        if term.coeff == 0.0 {
-            continue;
-        }
+    for term in terms.iter().filter(|term| term.coeff != 0.0) {
         let rung_parity = if term.k % 2 == 0 { 1.0 } else { -1.0 };
         let cell = (term.qdot_power * tau_stride + term.tau_exp) * rung_stride;
-        for power in 0..=term.k {
-            let stirling = LATENT_FALLING_FACTORIAL[term.k][power];
-            if stirling != 0 {
-                coefficients[cell + power] += rung_parity * term.coeff * stirling as f64;
-            }
+        for power in term.tau_exp..=term.k {
+            coefficients[cell + power] +=
+                rung_parity * term.coeff * LATENT_FALLING_FACTORIAL[term.k][power] as f64;
         }
     }
-    let mut log_mags = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
-    let mut signs = SmallVec::<[f64; LATENT_TERM_INLINE_CAPACITY]>::new();
+    let mut summands = LatentKernelSummands::default();
     for qdot_power in 0..=max_qdot_power {
         for tau_exp in 0..=max_tau_exp {
             for power in 0..=max_rung {
                 let coefficient =
                     coefficients[(qdot_power * tau_stride + tau_exp) * rung_stride + power];
-                let entry = tower[power];
-                if coefficient == 0.0 || entry.sign == 0.0 {
+                if coefficient == 0.0 {
                     continue;
                 }
-                // `tower` holds `σ^j ∂_a^j K_0`, so the stored `σ^j` is divided
-                // back out alongside the term's own `σ^{tau_exp}`.
-                log_mags.push(
+                let entry = derivatives.scaled_mu_derivatives[power];
+                if entry.sign == 0.0 {
+                    // An empty or exactly cancelled integral has no error to
+                    // compare.
+                    return None;
+                }
+                // The entry holds `σ^j ∂_a^j K_0`, so its `σ^j` is divided out
+                // alongside the term's own `σ^{tau_exp}`.
+                summands.push(
                     coefficient.abs().ln()
                         + (tau_exp as f64 - power as f64) * state.log_sigma_factor
                         + qdot_power as f64 * log_qdot
                         + entry.log_abs,
+                    coefficient.signum() * entry.sign,
+                    entry.log_cancellation,
+                    entry.log_abs.abs(),
                 );
-                signs.push(coefficient.signum() * entry.sign);
             }
         }
     }
-    if log_mags.is_empty() {
-        return Some((f64::NEG_INFINITY, 0.0));
-    }
-    Some(signed_log_sum_exp(&log_mags, &signs))
+    Some(summands.sum())
 }
 
 #[inline]
@@ -1571,10 +1614,9 @@ fn latent_certified_cumulants<const M: usize>(
 /// term list is constructed.
 ///
 /// Extracted so the value-only lift and the order-two lift cannot drift: the
-/// bundle's `max_k` decides which rungs exist AND (through
-/// `log_scaled_a_derivative_tower`) how long the `∂_a` tower is, so two lifts
-/// that computed it differently would evaluate the same base term list on
-/// different data (#2714).
+/// bundle's `max_k` decides which rungs and which `∂_a` derivatives exist, so
+/// two lifts that computed it differently would evaluate the same base term list
+/// on different data (#2714).
 fn latent_kernel_sum_max_k<const K: usize>(
     base_terms: &[LatentKernelPrimaryTerm],
     primary_directions: &[LatentKernelPrimaryDirection; K],
