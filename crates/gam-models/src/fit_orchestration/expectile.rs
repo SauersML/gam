@@ -928,9 +928,6 @@ pub(super) fn fit_expectile_laws(
         }
         last_kkt = (kkt, kkt_bound);
         last_rho_checkpoint = result.fit.log_lambdas.to_vec();
-        // The next weights differ from these in the rows that changed sides, so
-        // its search starts where this one ended.
-        options.start_log_strengths = result.log_strengths();
         let target_asymmetry = Array1::from_shape_fn(n, |i| if sign[i] { tau } else { 1.0 - tau });
         let (entered_at, cycle_length) = match generalized_since {
             Some(entered) => entered,
@@ -968,7 +965,9 @@ pub(super) fn fit_expectile_laws(
         // that certificate. So the next one starts where the step sends λ̂,
         // `ρ̂ + (∂ρ̂/∂a_F)·Δa_F`. As soon as that point is within the search's
         // tolerance it is returned as it stands, `r_F` misses zero only by the
-        // second order of the step, and the certificate is reached.
+        // second order of the step, and the certificate is reached. Before the
+        // cycle every search starts cold: its result is then a function of the
+        // signs alone, which is what makes a repeated sign pattern a cycle.
         let generalized_failure = |reason: String| {
             raised_fit_failure(
                 FailureCategory::Convergence,
@@ -1066,6 +1065,7 @@ pub(super) fn fit_expectile_laws(
                 )));
             }
         }
+        options.start_log_strengths = result.log_strengths();
         if let Some(start) = options.start_log_strengths.as_mut() {
             let change = Array1::from_iter(free.iter().map(|&i| current[i])) - &before;
             for (strength, response) in start.iter_mut().zip(rho_jacobian.dot(&change)) {
