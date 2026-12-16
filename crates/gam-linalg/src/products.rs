@@ -67,7 +67,7 @@ pub(crate) fn fma_avx2_available() -> bool {
 
 /// Defines `$name` as `$body` on the CPU-feature variant this machine supports.
 macro_rules! compiled_for_fma {
-    ($(#[$doc:meta])* $name:ident, $fma_avx2:ident = $body:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
+    ($(#[$doc:meta])* $vis:vis $name:ident, $fma_avx2:ident = $body:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "fma,avx2")]
         fn $fma_avx2($($arg: $ty),*) $(-> $ret)? {
@@ -75,7 +75,7 @@ macro_rules! compiled_for_fma {
         }
 
         $(#[$doc])*
-        pub(crate) fn $name($($arg: $ty),*) $(-> $ret)? {
+        $vis fn $name($($arg: $ty),*) $(-> $ret)? {
             #[cfg(target_arch = "x86_64")]
             if fma_avx2_available() {
                 // SAFETY: the probe covers exactly the features this variant enables.
@@ -86,15 +86,21 @@ macro_rules! compiled_for_fma {
     };
 }
 
+/// `a + b` and its rounding error.
+#[inline(always)]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let total = a + b;
+    let added = total - a;
+    (total, (a - (total - added)) + (b - added))
+}
+
 #[inline(always)]
 fn compensated_dot_body(a: &[f64], b: &[f64]) -> f64 {
     #[inline(always)]
     fn add_product(x: f64, y: f64, sum: &mut f64, compensation: &mut f64) {
         let product = x * y;
         let product_error = x.mul_add(y, -product);
-        let total = *sum + product;
-        let added = total - *sum;
-        let sum_error = (*sum - (total - added)) + (product - added);
+        let (total, sum_error) = two_sum(*sum, product);
         *sum = total;
         *compensation += product_error + sum_error;
     }
@@ -107,15 +113,16 @@ fn compensated_dot_body(a: &[f64], b: &[f64]) -> f64 {
             add_product(x[lane], y[lane], &mut sum[lane], &mut compensation[lane]);
         }
     }
-    let (mut tail, mut tail_compensation) = (0.0, 0.0);
+    let (mut total, mut error) = (0.0, 0.0);
     for (&x, &y) in a_runs.remainder().iter().zip(b_runs.remainder()) {
-        add_product(x, y, &mut tail, &mut tail_compensation);
+        add_product(x, y, &mut total, &mut error);
     }
-    let mut total = tail + tail_compensation;
     for lane in 0..FMA_LANES {
-        total += sum[lane] + compensation[lane];
+        let (joined, sum_error) = two_sum(total, sum[lane]);
+        total = joined;
+        error += compensation[lane] + sum_error;
     }
-    total
+    total + error
 }
 
 #[inline(always)]
@@ -160,21 +167,21 @@ compiled_for_fma!(
     /// every product and sum is carried in a second accumulator per lane, so the
     /// result is as accurate as one computed in twice the precision and rounded.
     /// The extra arithmetic hides under the memory traffic of the matrix.
-    compensated_dot, compensated_dot_fma_avx2 = compensated_dot_body(a: &[f64], b: &[f64]) -> f64
+    pub compensated_dot, compensated_dot_fma_avx2 = compensated_dot_body(a: &[f64], b: &[f64]) -> f64
 );
 compiled_for_fma!(
     /// Dot product with one FMA per term and no compensation, for iterations that
     /// certify their own residual: at 2,000 terms its error is still four orders of
     /// magnitude below a `1e-8` contract.
-    fused_dot, fused_dot_fma_avx2 = fused_dot_body(a: &[f64], b: &[f64]) -> f64
+    pub(crate) fused_dot, fused_dot_fma_avx2 = fused_dot_body(a: &[f64], b: &[f64]) -> f64
 );
 compiled_for_fma!(
     /// `out += Σ_i v[i]·rows[i]`.
-    add_weighted_rows, add_weighted_rows_fma_avx2 = add_weighted_rows_body(rows: &[f64], v: &[f64], out: &mut [f64])
+    pub(crate) add_weighted_rows, add_weighted_rows_fma_avx2 = add_weighted_rows_body(rows: &[f64], v: &[f64], out: &mut [f64])
 );
 compiled_for_fma!(
     /// `y += alpha·x`.
-    fma_axpy_into, fma_axpy_into_fma_avx2 = fma_axpy_into_body(alpha: f64, x: &[f64], y: &mut [f64])
+    pub(crate) fma_axpy_into, fma_axpy_into_fma_avx2 = fma_axpy_into_body(alpha: f64, x: &[f64], y: &mut [f64])
 );
 
 // ── Matrix times vector ─────────────────────────────────────────────────────

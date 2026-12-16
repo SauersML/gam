@@ -457,6 +457,20 @@ fn fma_avx2_kernel_variants_are_bit_identical_to_the_baseline_bodies() {
     }
 }
 
+/// Terms of `1e16` that cancel leave the small ones, whether they meet in one lane,
+/// in the remainder or only when the lanes are added.
+#[test]
+fn compensated_dot_keeps_what_large_terms_cancel_around() {
+    for len in 3..40usize {
+        for (up, down) in [(0, len - 1), (len / 2, len / 2 + 1), (0, 8.min(len - 1))] {
+            let mut terms = vec![1.0; len];
+            (terms[up], terms[down]) = (1e16, -1e16);
+            let expected = (len - 2) as f64;
+            assert_eq!(compensated_dot(&vec![1.0; len], &terms), expected, "{len}: {up}, {down}");
+        }
+    }
+}
+
 /// `compensated_dot` error-vs-truth never exceeds the naive
 /// sum's and is strictly lower on the ill-conditioned ensemble in aggregate.
 #[test]

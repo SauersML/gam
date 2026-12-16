@@ -1,9 +1,9 @@
 //! A design with columns replaced by conditioned ones.
 
-use crate::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
+use crate::faer_ndarray::{fast_atv, fast_xt_diag_x, fast_xt_diag_y};
 use super::design::DesignMatrix;
 use super::gram::{certify_signed_weights, dense_diag_gram};
-use super::operator::{DenseDesignOperator, LinearOperator, certified_quadratic_form_diag};
+use super::operator::{DenseDesignOperator, LinearOperator};
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayViewMut2, Zip};
 use std::ops::Range;
@@ -27,18 +27,32 @@ impl ConditionedDesign {
         Self { inner, columns }
     }
 
-    /// The conditioned columns' own values, in the order of `self.columns`.
+    /// The columns that must be centred before they are squared, and the scale and
+    /// mean of the others, whose Gram entries are corrected afterwards.
     ///
-    /// A raw column's `Σwx²` is about `mean²/scale²` times its centred one, so
-    /// correcting the raw Gram afterwards would cancel that many digits. The
-    /// Gram entries of these columns come from the centred values instead.
-    fn conditioned_columns(&self) -> Array2<f64> {
+    /// A raw column's `Σwx²` is about `1 + mean²/scale²` times its centred one, and
+    /// the correction cancels that many digits. It costs one product with the
+    /// weights, where centring a sparse design's columns costs a dense copy.
+    fn split_columns(&self) -> (Vec<(usize, f64, f64)>, Array1<f64>, Array1<f64>) {
+        let (centred, shifted): (Vec<_>, Vec<_>) =
+            self.columns.iter().copied().partition(|&(_, mean, scale)| mean.abs() > scale);
+        let mut scales = Array1::ones(self.ncols());
+        let mut means = Array1::zeros(self.ncols());
+        for (j, mean, scale) in shifted {
+            scales[j] = scale;
+            means[j] = mean;
+        }
+        (centred, scales, means)
+    }
+
+    /// The conditioned values of `columns`.
+    fn centred_values(&self, columns: &[(usize, f64, f64)]) -> Array2<f64> {
         let Some(x) = self.inner.as_dense_ref() else {
-            return self.apply_columns(&self.columns.iter().map(|column| column.0).collect::<Vec<_>>());
+            return self.apply_columns(&columns.iter().map(|column| column.0).collect::<Vec<_>>());
         };
-        let mut centred = Array2::zeros((x.nrows(), self.columns.len()));
+        let mut centred = Array2::zeros((x.nrows(), columns.len()));
         Zip::from(centred.rows_mut()).and(x.rows()).par_for_each(|out, row| {
-            for (value, &(j, mean, scale)) in out.into_iter().zip(&self.columns) {
+            for (value, &(j, mean, scale)) in out.into_iter().zip(columns) {
                 *value = (row[j] - mean) / scale;
             }
         });
@@ -86,22 +100,38 @@ impl LinearOperator for ConditionedDesign {
         if self.columns.is_empty() {
             return Ok(gram);
         }
-        let centred = self.conditioned_columns();
+        let (columns, scales, means) = self.split_columns();
+        if columns.len() < self.columns.len() {
+            let sums = self.inner.apply_transpose(weights);
+            let total = weights.sum();
+            for ((i, j), value) in gram.indexed_iter_mut() {
+                let shift = means[i] * sums[j] + means[j] * sums[i];
+                *value = (*value - shift + means[i] * means[j] * total) / (scales[i] * scales[j]);
+            }
+        }
+        if columns.is_empty() {
+            return Ok(gram);
+        }
+        let centred = self.centred_values(&columns);
         let corner = fast_xt_diag_x(&centred, weights);
         let mut cross = match self.inner.as_dense_ref() {
             Some(x) => fast_xt_diag_y(x, weights, &centred),
             None => {
-                let mut cross = Array2::zeros((self.ncols(), self.columns.len()));
+                let mut cross = Array2::zeros((self.ncols(), columns.len()));
                 for (mut cross, centred) in cross.columns_mut().into_iter().zip(centred.columns()) {
                     cross.assign(&self.inner.apply_transpose(&(&centred * weights)));
                 }
                 cross
             }
         };
-        for (&(i, _, _), row) in self.columns.iter().zip(corner.rows()) {
+        let centred_sums = fast_atv(&centred, weights);
+        for ((i, k), value) in cross.indexed_iter_mut() {
+            *value = (*value - means[i] * centred_sums[k]) / scales[i];
+        }
+        for (&(i, _, _), row) in columns.iter().zip(corner.rows()) {
             cross.row_mut(i).assign(&row);
         }
-        for (&(j, _, _), column) in self.columns.iter().zip(cross.columns()) {
+        for (&(j, _, _), column) in columns.iter().zip(cross.columns()) {
             gram.row_mut(j).assign(&column);
             gram.column_mut(j).assign(&column);
         }
@@ -112,12 +142,20 @@ impl LinearOperator for ConditionedDesign {
     fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
         certify_signed_weights("ConditionedDesign::diag_gram", weights, self.nrows())?;
         let mut result = self.inner.diag_gram(weights)?;
-        if self.columns.is_empty() {
-            return Ok(result);
+        let (columns, scales, means) = self.split_columns();
+        if columns.len() < self.columns.len() {
+            let sums = self.inner.apply_transpose(weights);
+            let total = weights.sum();
+            for (j, value) in result.iter_mut().enumerate() {
+                let shift = means[j] * (2.0 * sums[j] - means[j] * total);
+                *value = (*value - shift) / (scales[j] * scales[j]);
+            }
         }
-        let conditioned = dense_diag_gram(&self.conditioned_columns(), weights.view());
-        for (&(j, _, _), &value) in self.columns.iter().zip(&conditioned) {
-            result[j] = value;
+        if !columns.is_empty() {
+            let conditioned = dense_diag_gram(&self.centred_values(&columns), weights.view());
+            for (&(j, _, _), &value) in columns.iter().zip(&conditioned) {
+                result[j] = value;
+            }
         }
         Ok(result)
     }
@@ -157,43 +195,6 @@ impl DenseDesignOperator for ConditionedDesign {
             result[j] = (result[j] - mean * sum_wy) / scale;
         }
         Ok(result)
-    }
-
-    /// diag(X_c M X_c') = diag(X(D_a M D_a)X') - 2·X(D_a M d) + d'Md
-    fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
-        if self.columns.is_empty() {
-            return self.inner.quadratic_form_diag(middle);
-        }
-        let p = self.ncols();
-        let mut d = Array1::zeros(p);
-        for &(j, mean, scale) in &self.columns {
-            d[j] = mean / scale;
-        }
-
-        // D_a M D_a: scale rows and columns for conditioned indices.
-        let mut ama = middle.clone();
-        for &(j, _, scale) in &self.columns {
-            for k in 0..p {
-                ama[[j, k]] /= scale;
-                ama[[k, j]] /= scale;
-            }
-        }
-
-        // D_a M d
-        let md = middle.dot(&d);
-        let mut amd = md;
-        for &(j, _, scale) in &self.columns {
-            amd[j] /= scale;
-        }
-
-        let dtmd: f64 = d.dot(&middle.dot(&d));
-
-        let mut result = self.inner.quadratic_form_diag(&ama)?;
-        let x_amd = self.inner.apply(&amd);
-        for i in 0..result.len() {
-            result[i] = result[i] - 2.0 * x_amd[i] + dtmd;
-        }
-        certified_quadratic_form_diag("ConditionedDesign", result)
     }
 
     fn row_chunk_into(

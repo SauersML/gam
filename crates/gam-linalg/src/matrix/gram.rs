@@ -192,7 +192,10 @@ pub(super) fn sparse_matvec(x: &SparseColMat<usize, f64>, v: &Array1<f64>) -> Ar
             }
         }
     };
-    if sparse_pass_is_parallel(x) {
+    // Every task searches every column for its rows, which pays only while it
+    // finds several entries there.
+    let searches = x.nrows().div_ceil(SPARSE_MATVEC_CHUNK_ROWS) * x.ncols();
+    if sparse_pass_is_parallel(x) && vals.len() >= 8 * searches {
         out.par_chunks_mut(SPARSE_MATVEC_CHUNK_ROWS)
             .enumerate()
             .for_each(|(chunk, part)| fill(chunk * SPARSE_MATVEC_CHUNK_ROWS, part));

@@ -797,44 +797,45 @@ fn random_effect_weighted_operators_preserve_signed_curvature() {
     assert_eq!(got_xtwy, expected_xtwy);
 }
 
+/// Columns whose mean exceeds their scale are centred first, the others corrected
+/// afterwards; a design may hold both.
 #[test]
 fn conditioned_design_signed_gram_and_response_match_materialized_reference() {
-    let raw = array![[1.0, 5.0], [2.0, -1.0], [-3.0, 2.0], [4.0, 7.0]];
-    let conditioned = ConditionedDesign::new(
-        DesignMatrix::Dense(DenseDesignMatrix::from(raw)),
-        vec![(1, 2.0, 3.0)],
-    );
-    let dense = conditioned.to_dense();
-    let weights = array![2.0, -4.0, 0.5, -1.5];
-    let weighted = &dense * &weights.view().insert_axis(Axis(1));
-    let expected_gram = dense.t().dot(&weighted);
-    let got_gram = conditioned
-        .diag_xtw_x(&weights)
-        .expect("fixture design and weight vector share n rows");
-    assert!(
-        (&got_gram - &expected_gram)
-            .iter()
-            .all(|value| value.abs() < 1e-12)
-    );
-    let got_diag = conditioned
-        .diag_gram(&weights)
-        .expect("fixture design and weight vector share n rows");
-    assert!(
-        (&got_diag - &expected_gram.diag())
-            .iter()
-            .all(|value| value.abs() < 1e-12)
-    );
+    let raw = array![[1.0, 5.0, 0.5], [2.0, -1.0, 1.5], [-3.0, 2.0, -0.5], [4.0, 7.0, 2.0]];
+    for columns in [vec![(1, 2.0, 3.0)], vec![(0, -5.0, 2.0)], vec![(0, -5.0, 2.0), (1, 2.0, 3.0)]] {
+        let conditioned = ConditionedDesign::new(DesignMatrix::from(raw.clone()), columns);
+        let dense = conditioned.to_dense();
+        let weights = array![2.0, -4.0, 0.5, -1.5];
+        let weighted = &dense * &weights.view().insert_axis(Axis(1));
+        let expected_gram = dense.t().dot(&weighted);
+        let got_gram = conditioned
+            .diag_xtw_x(&weights)
+            .expect("fixture design and weight vector share n rows");
+        assert!(
+            (&got_gram - &expected_gram)
+                .iter()
+                .all(|value| value.abs() < 1e-12)
+        );
+        let got_diag = conditioned
+            .diag_gram(&weights)
+            .expect("fixture design and weight vector share n rows");
+        assert!(
+            (&got_diag - &expected_gram.diag())
+                .iter()
+                .all(|value| value.abs() < 1e-12)
+        );
 
-    let y = array![0.5, -2.0, 3.0, 1.25];
-    let expected_xtwy = dense.t().dot(&(&weights * &y));
-    let got_xtwy = conditioned
-        .compute_xtwy(&weights, &y)
-        .expect("fixture design and weight vector share n rows");
-    assert!(
-        (&got_xtwy - &expected_xtwy)
-            .iter()
-            .all(|value| value.abs() < 1e-12)
-    );
+        let y = array![0.5, -2.0, 3.0, 1.25];
+        let expected_xtwy = dense.t().dot(&(&weights * &y));
+        let got_xtwy = conditioned
+            .compute_xtwy(&weights, &y)
+            .expect("fixture design and weight vector share n rows");
+        assert!(
+            (&got_xtwy - &expected_xtwy)
+                .iter()
+                .all(|value| value.abs() < 1e-12)
+        );
+    }
 }
 
 #[test]
