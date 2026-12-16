@@ -81,7 +81,7 @@ fn a_larger_basis_is_tested_with_more_degrees_of_freedom() {
         let fit = fit_standard(&format!("y ~ s(x, k={k})"), &data, &config("gaussian"));
         let row = &fit.basis_adequacy[0];
         let (freedom, p) = (row.enrichment_rank.expect("the degrees of freedom"), row.p_value);
-        eprintln!("k = {k}: {freedom} of {}, p = {p:?}", row.enrichment_dim);
+        eprintln!("k = {k}: {freedom} of {:?}, p = {p:?}", row.enrichment_dim);
         assert_eq!(row.provenance.label(), "radial_enrichment");
         assert!(freedom >= before.max(row.basis_dim), "k = {k}: {freedom} after {before}");
         assert!(p.is_some_and(|p| p < 1e-3), "k = {k}: the p-value is {p:?}");

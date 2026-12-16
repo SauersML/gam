@@ -20,12 +20,11 @@ fn the_averages_of_a_curve_and_of_its_slope_recover_the_truth() {
     let report = |terms: &str, weight: f64, target: &DebiasedFunctionalTarget| {
         let data = dataset(&[("x", &x), ("z", &z), ("y", &y), ("w", &[weight; N])]);
         let model = saved(&format!("y ~ {terms}"), &data, &config);
-        debiased_functional(&model, &config, &data, target)
+        debiased_functional(&model, &data, target)
             .unwrap_or_else(|error| panic!("{terms}, {}: {error}", target.label()))
     };
     let value = DebiasedFunctionalTarget::AverageValue { weights: None };
-    let derivative_column = None;
-    let slope = DebiasedFunctionalTarget::AverageDerivative { weights: None, derivative_column };
+    let slope = DebiasedFunctionalTarget::AverageDerivative { weights: None, covariate: None };
     for (target, truth) in [(&value, average(&mean)), (&slope, 2.0 * average(&x))] {
         let [one, seven] = [1.0, 7.0].map(|weight| report("s(x) + z", weight, target));
         let (what, estimate, error) = (target.label(), one.theta_debiased, one.se);
