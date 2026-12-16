@@ -4166,8 +4166,8 @@ pub trait LinearOperator {
         };
         let preconditioner = normal_op.jacobi_preconditioner()?;
         let attempt_started = std::time::Instant::now();
-        let Some((solution, info)) = crate::utils::solve_spd_pcg_with_info(
-            |v| normal_op.apply(v),
+        let Some((solution, info)) = crate::utils::solve_spd_pcg_with_info_into(
+            |v, out| out.assign(&normal_op.apply(v)),
             rhs,
             &preconditioner,
             0.0,

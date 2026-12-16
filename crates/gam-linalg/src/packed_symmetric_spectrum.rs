@@ -357,7 +357,7 @@ fn serial_packed_symmetric_matvec(
 /// `m × m` `S`.
 fn packed_symmetric_rank2_downdate(m: usize, packed: &mut [f64], v: &[f64], w: &[f64]) {
     if m < PARALLEL_MIN_ROWS {
-        serial_packed_symmetric_rank2_downdate(m, packed, v, w, 0);
+        serial_packed_symmetric_rank2_downdate(m, packed, v, w);
         return;
     }
     // Row `i` occupies `m - i` contiguous entries, so the triangle splits into
@@ -378,14 +378,8 @@ fn packed_symmetric_rank2_downdate(m: usize, packed: &mut [f64], v: &[f64], w: &
     });
 }
 
-fn serial_packed_symmetric_rank2_downdate(
-    m: usize,
-    packed: &mut [f64],
-    v: &[f64],
-    w: &[f64],
-    from_row: usize,
-) {
-    for i in from_row..m {
+fn serial_packed_symmetric_rank2_downdate(m: usize, packed: &mut [f64], v: &[f64], w: &[f64]) {
+    for i in 0..m {
         let base = packed_upper_row_offset(m, i);
         let vi = v[i];
         let wi = w[i];

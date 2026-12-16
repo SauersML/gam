@@ -16,7 +16,6 @@
 //! preserving the CPU solver's large-`p` parallelism.
 
 use ndarray::{Array1, ArrayView1, ArrayViewMut1, Zip};
-use rayon::prelude::*;
 
 /// The smallest relative residual a `rows`-dimensional CG recurrence can resolve.
 ///
@@ -142,30 +141,17 @@ pub enum PcgAttempt {
 }
 
 /// Per-iteration trace of the PCG recurrence, sufficient to reconstruct the
-/// Lanczos tridiagonal and hence Ritz-based condition estimates. Populated only
-/// when the caller requests diagnostics.
-#[derive(Debug, Clone)]
+/// Lanczos tridiagonal and hence Ritz-based condition estimates.
+#[derive(Debug, Clone, Default)]
 pub struct PcgDiagnostics {
-    pub residuals: Vec<f64>,
     pub alpha: Vec<f64>,
     pub beta: Vec<f64>,
 }
 
 impl PcgDiagnostics {
-    fn new(initial_residual_norm: f64) -> Self {
-        Self {
-            residuals: vec![initial_residual_norm],
-            alpha: Vec::new(),
-            beta: Vec::new(),
-        }
-    }
-
-    fn push_iteration(&mut self, alpha: f64, beta: Option<f64>, residual_norm: f64) {
+    fn push_iteration(&mut self, alpha: f64, beta: Option<f64>) {
         self.alpha.push(alpha);
-        if let Some(beta) = beta {
-            self.beta.push(beta);
-        }
-        self.residuals.push(residual_norm);
+        self.beta.extend(beta);
     }
 }
 
@@ -195,7 +181,7 @@ pub struct PcgCoreResult {
     pub iterations: usize,
     pub rhs_norm: f64,
     pub final_residual_norm: f64,
-    pub diagnostics: Option<PcgDiagnostics>,
+    pub diagnostics: PcgDiagnostics,
 }
 
 /// Strict sequential inner product. A plain left-to-right fold so the result is
@@ -231,8 +217,6 @@ fn serial_dot(a: &ArrayView1<f64>, b: &ArrayView1<f64>) -> f64 {
 ///   [`PcgStop::BadPreconditioner`].
 /// * `refresh_period` — recompute `r ← rhs − A x` every `refresh_period`
 ///   iterations to shed accumulated round-off; `0` disables refresh entirely.
-/// * `record_diagnostics` — when `true`, populate [`PcgCoreResult::diagnostics`]
-///   with the per-iteration `alpha`/`beta`/residual trace.
 ///
 /// The solution iterate is written into `solution` (which must have the same
 /// length as `rhs`). On [`PcgStop::Converged`]/[`PcgStop::MaxIters`]/
@@ -245,7 +229,6 @@ pub(crate) fn pcg_core<F>(
     rel_tol: f64,
     max_iters: usize,
     refresh_period: usize,
-    record_diagnostics: bool,
     solution: &mut ArrayViewMut1<f64>,
 ) -> PcgCoreResult
 where
@@ -255,7 +238,7 @@ where
     let rhs_norm = serial_dot(rhs, rhs).sqrt();
 
     solution.fill(0.0);
-    let mut diagnostics = record_diagnostics.then(|| PcgDiagnostics::new(rhs_norm));
+    let mut diagnostics = PcgDiagnostics::default();
     if precond_diag.len() != p || solution.len() != p {
         return PcgCoreResult {
             stop: PcgStop::Breakdown,
@@ -394,9 +377,7 @@ where
         let r_norm = serial_dot(&r.view(), &r.view()).sqrt();
         last_r_norm = r_norm;
         if r_norm.is_finite() && r_norm <= tol {
-            if let Some(d) = diagnostics.as_mut() {
-                d.push_iteration(alpha, None, r_norm);
-            }
+            diagnostics.push_iteration(alpha, None);
             return PcgCoreResult {
                 stop: PcgStop::Converged,
                 iterations: iter + 1,
@@ -431,9 +412,7 @@ where
                 diagnostics,
             };
         }
-        if let Some(d) = diagnostics.as_mut() {
-            d.push_iteration(alpha, Some(beta), r_norm);
-        }
+        diagnostics.push_iteration(alpha, Some(beta));
         // p <- z + beta * p (fused, SIMD-friendly via ndarray::Zip; parallel
         // over the coefficient dimension at large-scale p).
         Zip::from(&mut p_dir).and(&z).par_for_each(|pi, &zi| {
@@ -501,13 +480,12 @@ mod tests {
             1e-12,
             20,
             32,
-            true,
             &mut x.view_mut(),
         );
         assert_eq!(result.stop, PcgStop::Converged);
         assert!((x[0] - 0.0909090909).abs() < 1e-9, "x0={}", x[0]);
         assert!((x[1] - 0.6363636363).abs() < 1e-9, "x1={}", x[1]);
-        let d = result.diagnostics.expect("diagnostics recorded");
+        let d = result.diagnostics;
         assert!(!d.alpha.is_empty());
     }
 
@@ -532,11 +510,9 @@ mod tests {
             1e-12,
             p,
             0,
-            false,
             &mut w.view_mut(),
         );
         assert_eq!(result.stop, PcgStop::Converged);
-        assert!(result.diagnostics.is_none());
         for i in 0..p {
             let expected = b[i] / diag[i];
             assert!((w[i] - expected).abs() < 1e-10, "w[{i}]={}", w[i]);
@@ -558,7 +534,6 @@ mod tests {
             1e-12,
             20,
             32,
-            false,
             &mut x.view_mut(),
         );
         assert_eq!(result.stop, PcgStop::BadPreconditioner);
@@ -580,75 +555,10 @@ mod tests {
             1e-12,
             20,
             32,
-            false,
             &mut x.view_mut(),
         );
         assert_eq!(result.stop, PcgStop::BadPreconditioner);
         assert_eq!(x, Array1::<f64>::zeros(2));
-    }
-
-    use ndarray::Array2;
-
-    /// Deterministic sparse SPD test operator: diagonally dominant with a few
-    /// off-diagonal couplings, applied per column in a FIXED summation order
-    /// (diagonal first, then ascending neighbor index) so the single-RHS and
-    /// block applications are bit-identical by construction.
-    struct SparseSpd {
-        n: usize,
-        diag: Vec<f64>,
-        neigh: Vec<Vec<(usize, f64)>>,
-    }
-
-    impl SparseSpd {
-        fn seeded(n: usize, seed: u64) -> Self {
-            let mut state = seed.max(1);
-            let mut next = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state as f64 / u64::MAX as f64) - 0.5
-            };
-            let mut neigh: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    if (i * 31 + j * 17 + (seed as usize)) % 7 == 0 {
-                        let v = next();
-                        neigh[i].push((j, v));
-                        neigh[j].push((i, v));
-                    }
-                }
-            }
-            let diag: Vec<f64> = (0..n)
-                .map(|i| {
-                    let row_abs: f64 = neigh[i].iter().map(|&(_, v)| v.abs()).sum();
-                    row_abs + 0.5 + next().abs()
-                })
-                .collect();
-            Self { n, diag, neigh }
-        }
-
-        fn apply_column(&self, x: &[f64], out: &mut [f64]) {
-            for i in 0..self.n {
-                let mut acc = self.diag[i] * x[i];
-                for &(j, v) in &self.neigh[i] {
-                    acc += v * x[j];
-                }
-                out[i] = acc;
-            }
-        }
-
-        fn apply_block(&self, p: &Array2<f64>, ap: &mut Array2<f64>) {
-            let t = p.ncols();
-            for i in 0..self.n {
-                for c in 0..t {
-                    let mut acc = self.diag[i] * p[[i, c]];
-                    for &(j, v) in &self.neigh[i] {
-                        acc += v * p[[j, c]];
-                    }
-                    ap[[i, c]] = acc;
-                }
-            }
-        }
     }
 
     /// Convergence target is RELATIVE for sub-unit rhs.
@@ -686,7 +596,6 @@ mod tests {
             rel_tol,
             64,
             32,
-            false,
             &mut x.view_mut(),
         );
         assert_eq!(result.stop, PcgStop::Converged);

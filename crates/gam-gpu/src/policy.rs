@@ -38,6 +38,11 @@ impl GpuDispatchPolicy {
     /// so genuinely GPU-sized problems behave exactly as before.
     pub const MIN_CALIBRATABLE_GEMM_FLOPS: u128 = 524_288;
 
+    /// The smallest `p` at which the device Newton step takes one refinement
+    /// correction: a `2p²` residual product is then at least ten times cheaper
+    /// than the `p³/3` factorization.
+    pub const REFINEMENT_MIN_P: usize = 64;
+
     pub const fn xtwx_target_is_gpu(&self, n: usize, p: usize, materialized: bool) -> bool {
         materialized && n > 0 && p > 0 && self.xtwx_flops(n, p) >= self.dense_reduction_flops_min()
     }

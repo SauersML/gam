@@ -1008,11 +1008,8 @@ fn pcg_condition_estimate(diagnostics: &PcgDiagnostics) -> Option<f64> {
 fn pcg_solve_info(result: &PcgCoreResult) -> PcgSolveInfo {
     let rhs_norm = result.rhs_norm;
     let final_residual_norm = result.final_residual_norm;
-    let initial = result
-        .diagnostics
-        .as_ref()
-        .and_then(|d| d.residuals.first().copied())
-        .unwrap_or(rhs_norm);
+    // CG starts from zero, so the first residual is the right-hand side.
+    let initial = rhs_norm;
     // Report `‖r‖ / ‖rhs‖` — the textbook relative residual the
     // Eisenstat–Walker forcing term and the PCG stop condition both target.
     // When `‖rhs‖` is sub-unit, dividing by `max(‖rhs‖, 1)` understates the
@@ -1035,41 +1032,12 @@ fn pcg_solve_info(result: &PcgCoreResult) -> PcgSolveInfo {
         } else {
             0.0
         },
-        condition_estimate: result.diagnostics.as_ref().and_then(pcg_condition_estimate),
+        condition_estimate: pcg_condition_estimate(&result.diagnostics),
     }
 }
 
-pub(crate) fn solve_spd_pcg_with_info<F>(
-    apply: F,
-    rhs: &Array1<f64>,
-    preconditioner_diag: &Array1<f64>,
-    rel_tol: f64,
-    max_iter: usize,
-) -> Option<(Array1<f64>, PcgSolveInfo)>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-{
-    solve_spd_pcg_with_info_into(
-        |v, out| {
-            let applied = apply(v);
-            if applied.len() == out.len() {
-                out.assign(&applied);
-            } else {
-                out.fill(f64::NAN);
-            }
-        },
-        rhs,
-        preconditioner_diag,
-        rel_tol,
-        max_iter,
-    )
-}
-
-/// Write-into variant of `solve_spd_pcg_with_info` that takes an apply closure
-/// of the form `Fn(&Array1<f64>, &mut Array1<f64>)` so the matvec can write into
-/// a caller-owned buffer. This eliminates the per-iteration `Array1::<f64>`
-/// allocation for the matvec result that the legacy closure-returning variant
-/// forces. See commit 83369abb for the analogous penalty-vector elimination.
+/// Solve an SPD system by Jacobi-preconditioned CG. `apply(v, out)` writes `A·v`
+/// into `out`. `None` unless the run converges.
 pub fn solve_spd_pcg_with_info_into<F>(
     apply: F,
     rhs: &Array1<f64>,
@@ -1118,7 +1086,6 @@ where
         rel_tol,
         max_iter,
         crate::pcg::PCG_RESIDUAL_REFRESH_PERIOD,
-        true,
         &mut x.view_mut(),
     );
     if result.stop == PcgStop::BadPreconditioner {
@@ -1892,8 +1859,7 @@ mod ridge_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        boundary_hit_step_fraction, solve_spd_pcg_with_info,
-        solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
+        boundary_hit_step_fraction, solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
     };
     use ndarray::{Array1, array};
 

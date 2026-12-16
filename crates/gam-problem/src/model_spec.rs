@@ -263,6 +263,7 @@ impl std::fmt::Display for UnknownLinkName {
     }
 }
 
+impl std::error::Error for UnknownLinkName {}
 
 /// Legal-only link descriptor for the state-less `InverseLink::Standard` cell.
 ///
@@ -333,6 +334,7 @@ impl std::fmt::Display for StateBearingLinkInStandardSlot {
     }
 }
 
+impl std::error::Error for StateBearingLinkInStandardSlot {}
 
 impl TryFrom<LinkFunction> for StandardLink {
     type Error = StateBearingLinkInStandardSlot;
@@ -736,7 +738,6 @@ impl RhoPrior {
             scalar => scalar_rate(scalar),
         }
     }
-
 }
 
 /// `Flat`, because the *deterministic* criterion is REML/LAML by contract.
@@ -1245,6 +1246,7 @@ impl std::fmt::Display for ResponseSupportViolation {
     }
 }
 
+impl std::error::Error for ResponseSupportViolation {}
 
 /// Classifier for a [`ResponseDegeneracy`]. Each variant carries the family-
 /// specific evidence the caller needs to format a useful message without
@@ -1322,6 +1324,7 @@ impl std::fmt::Display for ResponseDegeneracy {
     }
 }
 
+impl std::error::Error for ResponseDegeneracy {}
 
 /// Caller-supplied description of the response column's *source* kind.
 ///
@@ -1395,6 +1398,7 @@ impl std::fmt::Display for ResponseInferenceRefusal {
     }
 }
 
+impl std::error::Error for ResponseInferenceRefusal {}
 
 /// Unified likelihood specification: response distribution + parameterized link.
 ///
@@ -1481,6 +1485,7 @@ impl std::fmt::Display for IllegalLikelihoodCell {
     }
 }
 
+impl std::error::Error for IllegalLikelihoodCell {}
 
 /// The half-line of linear predictors a likelihood cell's mean map sends into
 /// the family's mean domain; see [`LikelihoodSpec::eta_feasibility`].
@@ -2406,6 +2411,7 @@ impl std::fmt::Display for UnsupportedLinkError {
     }
 }
 
+impl std::error::Error for UnsupportedLinkError {}
 
 #[inline]
 pub(crate) fn inverse_link_diagnostic_name(link: &InverseLink) -> String {
@@ -2904,6 +2910,7 @@ impl std::fmt::Display for InvalidLikelihoodScale {
     }
 }
 
+impl std::error::Error for InvalidLikelihoodScale {}
 
 /// Whether a stored log-likelihood includes response-only normalization constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
