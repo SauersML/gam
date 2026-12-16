@@ -752,7 +752,7 @@ pub(crate) fn valid_negbin_theta(theta: f64) -> bool {
 /// copy whose predicate was `(y - y.round()).abs() <= 1e-9` under a
 /// byte-identical error message -- so `3.0 + 5e-10` was a valid count for joint
 /// HMC and an invalid one for P-IRLS on the same data and family. The
-/// predicate itself lives in `gam-spec` so the fit-boundary support check uses
+/// predicate itself lives in `gam-problem` so the fit-boundary support check uses
 /// the same definition.
 #[inline]
 pub fn valid_count_response(y: f64) -> bool {
@@ -775,7 +775,7 @@ pub fn certify_count_responses(
 ) -> Result<(), String> {
     for (i, (&yi, &wi)) in y.iter().zip(weights.iter()).enumerate() {
         if wi > 0.0 && !valid_count_response(yi) {
-            // The contract text is gam-spec's, not a second copy: the
+            // The contract text is gam-problem's, not a second copy: the
             // fit-boundary support check refuses the same responses first, and
             // two wordings for one contract left the earlier one shadowing this
             // one for every caller matching on text.

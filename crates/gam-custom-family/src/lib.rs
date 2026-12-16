@@ -7,9 +7,9 @@
 //!   `CustomFamilyError`, the `PenaltyMatrix` carrier, and the
 //!   internal-consistency validator now live in `gam-problem` (#1521); the
 //!   `CustomFamily` trait, fit options, and ψ design-derivative operators live in
-//!   `gam-model-api`. They are re-exported through the prelude below so the prior
+//!   `gam-problem`. They are re-exported through the prelude below so the prior
 //!   flat-namespace `crate::*` API is unchanged.
-//! - `psi_design`       — ψ design-derivative operators (now in `gam-model-api`).
+//! - `psi_design`       — ψ design-derivative operators (now in `gam-problem`).
 //! - `blockwise_solve`  — the inner block-coordinate solve + numeric kernels.
 //! - `joint_newton`     — joint (cross-block) Newton + trust region + PCG + KKT.
 //! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.

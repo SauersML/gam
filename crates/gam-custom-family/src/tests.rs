@@ -3625,7 +3625,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     let full_options = BlockwiseFitOptions::default();
     let subsample_options = BlockwiseFitOptions {
         outer_score_subsample: Some(Arc::new(
-            gam_problem::OuterScoreSubsample::from_uniform_inclusion_mask(vec![0], 2, 4313),
+            gam_problem::outer_subsample::OuterScoreSubsample::from_uniform_inclusion_mask(vec![0], 2, 4313),
         )),
         ..BlockwiseFitOptions::default()
     };

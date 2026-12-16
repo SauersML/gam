@@ -336,7 +336,7 @@ pub enum HessianSource {
 /// This enum is for the shared `eval` bridge where the runner needs value-only,
 /// first-order, or second-order information depending on the active plan.
 ///
-/// Single-sourced on the lower `gam-model-api` crate so the gam-models
+/// Single-sourced on the lower `gam-problem` crate so the gam-models
 /// fit_orchestration drivers and the gam-solve runner share one type (#1521).
 pub use gam_problem::OuterEvalOrder;
 
