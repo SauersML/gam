@@ -33,7 +33,7 @@ pub enum TransformationNormalError {
     MonotonicityViolated { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     TransformationNormalError {
         InvalidInput,
         DesignDegenerate,

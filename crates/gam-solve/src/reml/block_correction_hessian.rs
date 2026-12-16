@@ -798,7 +798,9 @@ fn piece_second_order(
     let mut node_gradients: Vec<(f64, Array1<f64>)> = Vec::with_capacity(feasible.len());
     for (tau, sensitivity, lw, ngs) in feasible {
         let prob = (lw - log_mass).exp();
-        let s = &axis.y * tau;
+        // The displacement the excess and score were evaluated at, bit for bit:
+        // on a truncated axis a node can sit one rounding from the end `η = 0`.
+        let s = piece_target.displacement(&Array1::from_elem(1, tau / sqrt_lambda));
         let row = NodeRows::new(piece_target, curvature, geometry, &s, &ngs, &ngs_base)?;
         // The node `s = Y τ` moves with the axis and, on a truncated axis, with
         // the ends: ṡ_j = Ẏ_j τ + Y τ̇_j with τ̇_j = Σ_a σ_a ė_a,j.
