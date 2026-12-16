@@ -28,7 +28,6 @@ pub mod parallel_strategy;
 pub mod penalty_invariance;
 pub mod persistent_warm_start;
 pub mod pirls;
-pub(crate) mod priority_selection;
 pub mod progress_log;
 pub mod psi_gram_tensor;
 pub mod psis;
@@ -42,20 +41,12 @@ pub mod seeding;
 pub mod segmented_gaussian_reml;
 pub mod sensitivity;
 pub(crate) mod startup_stats;
-pub mod topology_selector;
-pub mod topology_stack_gaussian;
 pub mod warm_start_artifact;
 pub mod warm_start_transfer;
 
 pub use evidence::{
     StackingCertificate, StackingCheckpoint, StackingConfig, StackingError, StackingWeights,
     solve_stacking_weights,
-};
-pub use topology_selector::{
-    TopologyCandidateEvidence, TopologyCandidateFailure, TopologyCandidateFailureStage,
-    TopologyCandidateOutcome, TopologyCandidateRanked, TopologyCandidateSelectionResult,
-    TopologyRaceParallelCandidate, TopologySelectionScoreKind, TopologySelectionScoreScale,
-    run_topology_race_parallel, select_topology_candidate_lifecycle,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.

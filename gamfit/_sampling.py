@@ -20,8 +20,6 @@ class PosteriorPredictive:
 
     eta: Any
     mean: Any
-    family_kind: str
-    model_class: str
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -42,10 +40,7 @@ class PosteriorPredictive:
         return bands
 
     def __repr__(self) -> str:
-        return (
-            f"PosteriorPredictive(n_draws={self.n_draws}, n_rows={self.n_rows}, "
-            f"family_kind={self.family_kind!r}, model_class={self.model_class!r})"
-        )
+        return f"PosteriorPredictive(n_draws={self.n_draws}, n_rows={self.n_rows})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,10 +64,11 @@ class PosteriorSamples:
     # Metropolis acceptance rate of the draws; ``None`` for a sampler with no
     # accept/reject step.
     acceptance_rate: float | None
+    # Whether the draws are from the posterior itself (HMC) and not from a Gaussian approximation of
+    # it (every Laplace form).
     exact: bool
     covariance_source: str
     model_class: str
-    family_kind: str
     config: SamplingConfig
     # Compiled fitted model (the ``Model``'s Rust handle) that drew these samples.
     _model: Any = field(repr=False, compare=False, default=None)
@@ -103,13 +99,6 @@ class PosteriorSamples:
     def n_coeffs(self) -> int: return int(self.samples.shape[1])
     @property
     def shape(self) -> tuple[int, int]: return (self.n_draws, self.n_coeffs)
-    @property
-    def is_exact(self) -> bool:
-        """Whether the draws target the exact posterior (HMC) rather than a
-        Gaussian approximation of it (any Laplace form). Decided by the
-        sampler that ran, not by the model class."""
-        return self.exact
-
     def __len__(self) -> int: return self.n_draws
     def __iter__(self) -> Iterator[Any]: return iter(self.samples)
 
@@ -144,8 +133,9 @@ class PosteriorSamples:
         )
 
     def _predict(self, binding: str, new_data: Any, *args: Any) -> Any:
-        from ._tables import normalize_table
-        rows, _ = normalize_table(new_data, columns=self._model.training_headers)
+        from ._tables import model_table
+
+        rows, _ = model_table(self._model, new_data)
         return getattr(rust_module(), binding)(self._model, rows, self.samples, *args)
 
     def predict(self, new_data: Any, *, level: float = 0.95) -> dict[str, Any]:
@@ -157,7 +147,7 @@ class PosteriorSamples:
         (``posterior_mean``, ``posterior_mean_lower``,
         ``posterior_mean_upper``), each a 1-D array of length ``n_rows``.
         The response-scale vocabulary is ``Model.predict``'s estimand-explicit
-        schema (#2785) — the draw average is the posterior mean of the
+        schema — the draw average is the posterior mean of the
         response — and no engine-internal ``eta`` key is exposed.
         """
         bands: dict[str, Any] = self._predict(
@@ -166,7 +156,7 @@ class PosteriorSamples:
         return bands
 
     def predict_draws(self, new_data: Any) -> PosteriorPredictive:
-        return PosteriorPredictive(**self._predict("posterior_predict_table", new_data))
+        return PosteriorPredictive(*self._predict("posterior_predict_table", new_data))
 
     def plot_trace(self, *, coefficients: Any = None, max_panels: int = 8) -> Any:
         from ._matplotlib import pyplot
