@@ -1432,7 +1432,14 @@ fn derive_smooth_collection_coefficient_transform(
     termname: &str,
 ) -> Result<Array2<f64>, BasisError> {
     let frame = derive_smooth_collection_span_frame(design_local, arm, block, block_is_owned)?;
-    penalty_balanced_collection_chart(design_local, block, frame, active_penalties, termname)
+    penalty_balanced_collection_chart(
+        design_local,
+        block,
+        block_is_owned,
+        frame,
+        active_penalties,
+        termname,
+    )
 }
 
 /// The orthonormal coefficient frame of the span a collection arm keeps.
@@ -1517,9 +1524,14 @@ fn derive_smooth_collection_span_frame(
 /// independently, and to the choice of orthonormal basis for the span, so no
 /// constant here is a tuning choice. With no penalty there is nothing to
 /// balance and the frame is kept.
+///
+/// When `G` is the rounding of `P_C X F` alone, terms of the model already fit
+/// everything this one can (the smooth of a factor level with one row), and an
+/// owned block keeps no coefficient.
 fn penalty_balanced_collection_chart(
     design_local: &DesignMatrix,
     block: ArrayView2<'_, f64>,
+    block_is_owned: bool,
     frame: Array2<f64>,
     active_penalties: &[ActivePenalty],
     termname: &str,
@@ -1579,6 +1591,11 @@ fn penalty_balanced_collection_chart(
     }
     let gram = symmetrized(gram);
     let design_scale = top_eigenvalue(&gram)?;
+    // Each entry of `P_C X F` accumulates over `p` columns and `n` rows of `X`.
+    let rounding = gam_linalg::roundoff::accumulation_growth(2 * (p + realized.nrows()));
+    if block_is_owned && design_scale.sqrt() <= rounding * design_frobenius_norm(design_local)? {
+        return Ok(Array2::zeros((p, 0)));
+    }
     let metric = &gram + &(penalty_sum * design_scale);
     let (eigenvalues, eigenvectors) =
         FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **`s(x, by=g)` fits when a level of `g` has a single row**, or all its rows at one `x`. Such a level
+  has its mean and no curve. The whole model was refused.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
