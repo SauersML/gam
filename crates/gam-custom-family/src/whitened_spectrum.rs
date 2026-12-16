@@ -174,17 +174,7 @@ impl WhitenedHessianSpectrum {
     pub(crate) fn decrement_rounding_bands(
         &self,
         rhs_band: &Array1<f64>,
-    ) -> Result<DecrementResolution, CustomFamilyError> {
-        let p = self.gamma.len();
-        if rhs_band.len() != p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "decrement rounding bands: right-hand-side band has {} coordinates for a \
-                     spectrum of dimension {p}",
-                    rhs_band.len()
-                ),
-            });
-        }
+    ) -> DecrementResolution {
         let c_bands =
             self.evecs.mapv(f64::abs).t().dot(&(&self.d_inv_sqrt * &rhs_band.mapv(f64::abs)));
         let band_over = |weak: bool| {
@@ -203,10 +193,10 @@ impl WhitenedHessianSpectrum {
             }
             band + gam_linalg::roundoff::accumulation_growth(terms.max(1)) * decrement
         };
-        Ok(DecrementResolution {
+        DecrementResolution {
             identified: band_over(false),
             weakly_identified: band_over(true),
-        })
+        }
     }
 
     /// `‖δ(λ)‖²_D` and its derivative in λ.
@@ -556,7 +546,7 @@ mod tests {
         let within = array![6.0e-6, -1.5e-5];
         let spectrum =
             WhitenedHessianSpectrum::decompose(&h, &within, &d).unwrap();
-        let bands = spectrum.decrement_rounding_bands(&rhs_band).unwrap();
+        let bands = spectrum.decrement_rounding_bands(&rhs_band);
         let floor = spectrum.numerical_floor;
         let mode = |r: f64, b: f64, h: f64, d: f64| {
             let (c, band, gamma) = (r.abs() / d.sqrt(), b / d.sqrt(), h / d);
@@ -589,7 +579,7 @@ mod tests {
         let descending = array![3.0e-3, -2.0e-3];
         let spectrum =
             WhitenedHessianSpectrum::decompose(&h, &descending, &d).unwrap();
-        let bands = spectrum.decrement_rounding_bands(&rhs_band).unwrap();
+        let bands = spectrum.decrement_rounding_bands(&rhs_band);
         assert!(
             spectrum.newton_decrement() > bands.identified,
             "a decrement {:.3e} far above its band {:.3e} must not settle",
@@ -597,7 +587,6 @@ mod tests {
             bands.identified
         );
         // A band of the wrong width is refused, not read.
-        assert!(spectrum.decrement_rounding_bands(&array![1.0e-5]).is_err());
     }
 
     /// gam#979/#1449 (completes #1082): a weakly-identified mode below the

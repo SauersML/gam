@@ -1229,7 +1229,11 @@ pub enum CurvatureEvidence {
     CriterionUnresolvable,
     /// A Hessian existed, but the model does not publish the terms `missing` names, so the
     /// matrix's signature settles nothing about the criterion's.
-    Incomplete { missing: &'static str },
+    Incomplete {
+        // The type is stored as `Option<bool>`. Without this the derive asks for `'de: 'static`.
+        #[serde(skip)]
+        missing: &'static str,
+    },
 }
 
 impl CurvatureEvidence {

@@ -3,94 +3,53 @@
 
 use super::*;
 use crate::face_model::FaceModel;
-use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysTerm;
 
-/// The rounding band of the joint stationarity residual `∇L − Sβ` on this
-/// arithmetic, in the `∞`-norm the certificate measures it in (#2812).
+/// How far rounding can move each coordinate of `∇F = S_λβ − ∇ℓ − ∇Φ` (#2812): `data`, the band
+/// of `∇ℓ`, with those of the penalty products and of the Jeffreys score (#3345).
 ///
-/// Per coordinate the data gradient accumulates `n` rows. Each local penalty
-/// product accumulates `p_k` terms; each full-width joint penalty accumulates
-/// `p` terms followed by strength scaling and summation across penalties.
-/// Both representations contribute their absolute summand magnitudes to the
-/// rounding budget. A residual target below it asks the solve for digits the
-/// arithmetic does not have — which is how the strengths a derived ρ domain
-/// admits left the joint Newton refusing a stationary mode. The data term is
-/// the assembled gradient's magnitude, a LOWER bound on its summands', which is
-/// the safe direction: this band can only fail to certify a stationary point,
-/// never certify a non-stationary one. It is not built from the penalty's
-/// entries — a band from `‖S‖` alone certified a residual of `0.15`.
-pub(super) fn joint_stationarity_rounding_band(
+/// A sum of `k` terms rounds by `γ_k` times the sum of their magnitudes, which cancellation does
+/// not reduce. The coefficients enter: a band from `‖S‖` alone certified a residual of 0.15.
+fn stationarity_bands(
+    mut data: Array1<f64>,
     s_lambdas: &[Array2<f64>],
-    block_betas: &[&Array1<f64>],
+    states: &[ParameterBlockState],
     joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    data_gradient_inf: f64,
-    total_n: usize,
-) -> f64 {
-    let (local_bands, joint_bands) = penalty_rounding_bands(s_lambdas, block_betas, joint_bundle);
-    let largest = |bands: &[f64]| bands.iter().copied().fold(0.0_f64, f64::max);
-    let penalty_band = largest(&local_bands) + largest(&joint_bands);
-    let data_band =
-        gam_linalg::roundoff::accumulation_growth(total_n.max(1)) * data_gradient_inf.abs();
-    data_band + penalty_band
-}
-
-/// The rounding band of the penalty product `Sβ` per coefficient in flattened
-/// block order, returned as the local penalties' band and the full-width joint
-/// penalty's band.
-///
-/// Each local penalty product accumulates `p_k` terms; each full-width joint
-/// penalty accumulates `p` terms followed by strength scaling and summation
-/// across penalties. Both are charged on their absolute summand magnitudes.
-pub(super) fn penalty_rounding_bands(
-    s_lambdas: &[Array2<f64>],
-    block_betas: &[&Array1<f64>],
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-) -> (Vec<f64>, Vec<f64>) {
-    let total_p: usize = block_betas.iter().map(|beta| beta.len()).sum();
-    // `accumulation_growth` is Wilkinson's `γ_k = k·u/(1 − k·u)`: the unit
-    // roundoff is inside it already (#2668 found the same `γ·u` in P-IRLS).
-    let mut local_bands = vec![0.0_f64; total_p];
-    let mut offset = 0usize;
-    for (s_lambda, beta) in s_lambdas.iter().zip(block_betas.iter()) {
-        let p_k = beta.len();
-        if p_k > 0 && s_lambda.nrows() == p_k && s_lambda.ncols() == p_k {
-            let growth = gam_linalg::roundoff::accumulation_growth(p_k + 1);
-            for j in 0..p_k {
-                let mut magnitude = 0.0_f64;
-                for l in 0..p_k {
-                    magnitude += (s_lambda[[j, l]] * beta[l]).abs();
-                }
-                local_bands[offset + j] = growth * magnitude;
-            }
-        }
-        offset += p_k;
+    jeffreys_score_band: Option<&Array1<f64>>,
+) -> Result<Array1<f64>, CustomFamilyError> {
+    let growth = gam_linalg::roundoff::accumulation_growth;
+    let magnitude = |matrix: &Array2<f64>, beta: &Array1<f64>| {
+        matrix.mapv(f64::abs).dot(&beta.mapv(f64::abs))
+    };
+    let mut start = 0;
+    for (s_lambda, state) in s_lambdas.iter().zip(states) {
+        let end = start + state.beta.len();
+        data.slice_mut(s![start..end])
+            .scaled_add(growth(end - start + 1), &magnitude(s_lambda, &state.beta));
+        start = end;
     }
-    let mut joint_bands = vec![0.0_f64; total_p];
     if let Some(bundle) = joint_bundle {
-        let beta: Vec<f64> = block_betas.iter().flat_map(|b| b.iter().copied()).collect();
+        let beta: Array1<f64> =
+            states.iter().flat_map(|state| state.beta.iter().copied()).collect();
+        let depth = beta.len() + bundle.specs().len() + 2;
         for (spec, lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
-            for (row, magnitude) in joint_bands.iter_mut().enumerate() {
-                *magnitude += lambda.abs()
-                    * spec.matrix.row(row).iter().zip(&beta)
-                        .map(|(entry, coefficient)| (entry * coefficient).abs())
-                        .sum::<f64>();
-            }
+            data.scaled_add(growth(depth) * lambda, &magnitude(&spec.matrix, &beta));
         }
-        let growth = gam_linalg::roundoff::accumulation_growth(
-            beta.len() + bundle.specs().len() + 2,
-        );
-        joint_bands.iter_mut().for_each(|magnitude| *magnitude *= growth);
     }
-    (local_bands, joint_bands)
+    if let Some(score_band) = jeffreys_score_band {
+        data += score_band;
+    }
+    if data.iter().any(|band| !band.is_finite()) {
+        return Err(CustomFamilyError::trial_point(
+            "joint Newton: the rounding bands of the gradient are not finite".to_string(),
+        ));
+    }
+    Ok(data)
 }
 
-/// The data term of the stationarity rounding band per coefficient, where the
-/// workspace measures the row summands of its gradient: `γ_depth · Σ|products|ⱼ`
-/// (#2976), plus the error those summands inherit from their predictors where the
-/// workspace also measures that
-/// ([`ExactNewtonJointHessianWorkspace::joint_gradient_formation_bands`]). `None`
-/// when it measures no summands.
-fn measured_gradient_rounding_bands(
+/// The band of `∇ℓ` where the workspace measures the row summands of its gradient (#2976), with
+/// the error they inherit from their predictors where it measures that as well. Near a mode the
+/// gradient is small while its rows are not, so a band read off the gradient is too narrow.
+fn measured_gradient_bands(
     workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     total_p: usize,
 ) -> Result<Option<Array1<f64>>, CustomFamilyError> {
@@ -100,186 +59,27 @@ fn measured_gradient_rounding_bands(
     let Some(accumulation) = workspace.joint_gradient_accumulation()? else {
         return Ok(None);
     };
-    if accumulation.absolute_sums.len() != total_p {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "joint Newton gradient accumulation has {} coordinates for {total_p} coefficients",
-            accumulation.absolute_sums.len()
-        ) });
-    }
-    if !accumulation.absolute_sums.iter().all(|value| value.is_finite()) {
-        return Err(CustomFamilyError::trial_point(
-            "joint Newton gradient accumulation is not finite at the returned mode".to_string(),
-        ));
-    }
     let growth = gam_linalg::roundoff::accumulation_growth(accumulation.accumulation_depth);
     let mut bands = accumulation.absolute_sums.mapv(|sum| growth * sum);
-    // The terms' own error from the predictors they are evaluated at, which a
-    // high signal-to-noise residual term carries in excess of the sum's.
-    if let Some(formation) = workspace.joint_gradient_formation_bands()? {
-        if formation.len() != total_p {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "joint Newton gradient formation bands have {} coordinates for {total_p} coefficients",
-                formation.len()
-            ) });
-        }
-        if !formation.iter().all(|value| value.is_finite() && *value >= 0.0) {
-            return Err(CustomFamilyError::trial_point(
-                "joint Newton gradient formation bands are not finite and non-negative at the \
-                 returned mode"
-                    .to_string(),
-            ));
-        }
+    let formation = workspace.joint_gradient_formation_bands()?;
+    if bands.len() != total_p || formation.as_ref().is_some_and(|band| band.len() != total_p) {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "joint Newton: the measured gradient bands do not have {total_p} coordinates"
+            ),
+        });
+    }
+    if let Some(formation) = formation {
         bands += &formation;
     }
     Ok(Some(bands))
 }
 
-/// `data_bands` plus the penalty product's band per coefficient
-/// ([`penalty_rounding_bands`]).
-fn with_penalty_rounding_bands(
-    mut data_bands: Array1<f64>,
-    s_lambdas: &[Array2<f64>],
-    block_betas: &[&Array1<f64>],
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let (local_bands, joint_bands) = penalty_rounding_bands(s_lambdas, block_betas, joint_bundle);
-    if local_bands.len() != data_bands.len() {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "joint Newton penalty rounding bands have {} coordinates for {} coefficients",
-            local_bands.len(),
-            data_bands.len()
-        ) });
-    }
-    for (j, band) in data_bands.iter_mut().enumerate() {
-        *band += local_bands[j] + joint_bands[j];
-    }
-    Ok(data_bands)
-}
-
-/// `bands` plus the Jeffreys score's rounding band per coefficient
-/// ([`JointJeffreysTerm::score_rounding_band`](gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysTerm::score_rounding_band)),
-/// the band of the `∇Φ` the stationarity system adds at the same β (#3345). `None`
-/// means the term is gated off or skipped there, so the system carries no score.
-fn with_jeffreys_score_band(
-    mut bands: Array1<f64>,
-    jeffreys_score_band: Option<&Array1<f64>>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let Some(score_band) = jeffreys_score_band else {
-        return Ok(bands);
-    };
-    if score_band.len() != bands.len() {
-        return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-            "joint Newton Jeffreys score rounding band has {} coordinates for {} coefficients",
-            score_band.len(),
-            bands.len()
-        ) });
-    }
-    if !score_band.iter().all(|value| value.is_finite() && *value >= 0.0) {
-        return Err(CustomFamilyError::trial_point(
-            "joint Newton Jeffreys score rounding band is not finite and non-negative".to_string(),
-        ));
-    }
-    bands += score_band;
-    Ok(bands)
-}
-
-/// The resolution a mode's Newton decrements settle within, read off `spectrum`, whose right-hand
-/// side is the stationarity system `∇ℓ − Sβ + ∇Φ` at `states` (#2977).
-///
-/// The right-hand side's band per coefficient is its data term (the row-sum band where the
-/// workspace measures its summands, otherwise `γ_n·‖∇ℓ‖∞`), the penalty product's band and the
-/// Jeffreys score's (#3345). Each decrement's band is raised to `objective_resolution`, the change
-/// one evaluation of the objective resolves: no trust region can referee a smaller one (#2695).
-fn spectrum_decrement_resolution(
-    spectrum: &WhitenedHessianSpectrum,
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    data_gradient_inf: f64,
-    total_n: usize,
-    s_lambdas: &[Array2<f64>],
-    states: &[ParameterBlockState],
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    jeffreys_score_band: Option<&Array1<f64>>,
-    objective_resolution: f64,
-) -> Result<DecrementResolution, CustomFamilyError> {
-    let block_betas: Vec<&Array1<f64>> = states.iter().map(|state| &state.beta).collect();
-    let total_p: usize = block_betas.iter().map(|beta| beta.len()).sum();
-    let data_bands = match measured_gradient_rounding_bands(workspace, total_p)? {
-        Some(bands) => bands,
-        None => Array1::from_elem(
-            total_p,
-            gam_linalg::roundoff::accumulation_growth(total_n.max(1)) * data_gradient_inf.abs(),
-        ),
-    };
-    let rhs_band = with_jeffreys_score_band(
-        with_penalty_rounding_bands(data_bands, s_lambdas, &block_betas, joint_bundle)?,
-        jeffreys_score_band,
-    )?;
-    let bands = spectrum.decrement_rounding_bands(&rhs_band)?;
-    let floor = if objective_resolution.is_finite() { objective_resolution.max(0.0) } else { 0.0 };
-    Ok(DecrementResolution {
-        identified: bands.identified.max(floor),
-        weakly_identified: bands.weakly_identified.max(floor),
-    })
-}
-
-/// The stationarity residual a returned mode settles on where the workspace
-/// measures the row summands of its gradient (#2976).
-///
-/// Near a mode the assembled gradient is small while every row's term is not, so
-/// `residual_tol`'s band, built on the assembled gradient, sits below what the row
-/// sum resolves. An anchored survival marginal-slope seed at n = 3e5 stalled at
-/// residual 2.98e-11 against a target of 1.03e-11, and 1469 of its 1625 cycles
-/// marked "no model-resolvable descent remains" only for the head to revoke the
-/// mark, until the cycle budget ended the seed.
-///
-/// A computed coordinate `r̂ⱼ = rⱼ + eⱼ` with `|eⱼ| ≤ bⱼ` is what any true residual
-/// within `bⱼ` of it could have produced. So the settlement measures
-/// `r′ⱼ = sign(r̂ⱼ)·(|r̂ⱼ| − bⱼ)₊` through the certificate's own KKT projection. If
-/// the projected `r′` meets the caller's target, a residual consistent with the
-/// arithmetic meets it, whatever the projection. The band enters per coordinate and never through a
-/// norm, which would let one coordinate settle on another's rounding. `bⱼ` is the
-/// data term `γ_depth · Σ|products|ⱼ`, the error the row terms inherit from their
-/// predictors where the workspace measures it, the penalty product's band
-/// ([`penalty_rounding_bands`]), and the band of the Jeffreys score `stationarity`
-/// carries at `states` (`jeffreys_score_band`, [`with_jeffreys_score_band`], #3345).
-/// It omits the rest of each row term's formation, so it can only fail to settle a
-/// state.
-///
-/// Only a returned-mode settlement reads it, where the Newton decrement is also at
-/// the objective's resolution; every residual-only exit keeps its residual. `None`
-/// means the workspace measures nothing, and the caller keeps its residual.
-fn returned_mode_band_shrunk_residual(
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    stationarity: &Array1<f64>,
-    states: &[ParameterBlockState],
-    s_lambdas: &[Array2<f64>],
-    joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    block_constraints: &[Option<ConstraintSet>],
-    jeffreys_score_band: Option<&Array1<f64>>,
-) -> Result<Option<f64>, CustomFamilyError> {
-    let Some(data_bands) = measured_gradient_rounding_bands(workspace, stationarity.len())? else {
-        return Ok(None);
-    };
-    let block_betas: Vec<&Array1<f64>> = states.iter().map(|state| &state.beta).collect();
-    let bands = with_jeffreys_score_band(
-        with_penalty_rounding_bands(data_bands, s_lambdas, &block_betas, joint_bundle)?,
-        jeffreys_score_band,
-    )?;
-    let shrunk = ndarray::Zip::from(stationarity)
-        .and(&bands)
-        .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(value));
-    Ok(Some(inf_norm(&projected_stationarity(
-        shrunk,
-        states,
-        block_constraints,
-    ))))
-}
-
 #[cfg(test)]
 mod rounding_tests {
-    use super::joint_stationarity_rounding_band;
-    use gam_problem::{JointPenaltyBundle, JointPenaltySpec};
-    use ndarray::{Array2, array};
+    use super::{inf_norm, stationarity_bands};
+    use gam_problem::{JointPenaltyBundle, JointPenaltySpec, ParameterBlockState};
+    use ndarray::{Array1, Array2, array};
     use std::sync::Arc;
 
     #[test]
@@ -298,19 +98,22 @@ mod rounding_tests {
             vec![log_lambda],
             2,
         ).expect("rank-one difference penalty is valid");
+        let band = |s_lambda: Array2<f64>, beta: &Array1<f64>, bundle: Option<&JointPenaltyBundle>| {
+            let state = ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) };
+            let bands = stationarity_bands(Array1::zeros(2), &[s_lambda], &[state], bundle, None)
+                .expect("finite bands");
+            inf_norm(&bands)
+        };
         // S beta vanishes, but the dense product subtracts two large terms.
-        let local = joint_stationarity_rounding_band(
-            &[matrix * log_lambda.exp()], &[&beta], None, 0.0, 1,
-        );
-        let joint = joint_stationarity_rounding_band(
-            &[Array2::zeros((2, 2))], &[&beta], Some(&bundle), 0.0, 1,
-        );
+        let local = band(matrix * log_lambda.exp(), &beta, None);
+        let joint = band(Array2::zeros((2, 2)), &beta, Some(&bundle));
         assert!(local > 0.0);
         assert!(joint >= local, "full-width representation lost the local rounding budget");
-        let zero_beta = array![0.0, 0.0];
-        assert_eq!(joint_stationarity_rounding_band(
-            &[Array2::zeros((2, 2))], &[&zero_beta], Some(&bundle), 0.0, 1,
-        ), 0.0, "matrix norm alone must not certify a nonstationary mode");
+        assert_eq!(
+            band(Array2::zeros((2, 2)), &array![0.0, 0.0], Some(&bundle)),
+            0.0,
+            "matrix norm alone must not certify a nonstationary mode",
+        );
     }
 }
 
@@ -334,106 +137,74 @@ enum DescendingRayReading {
 
 /// Read the direction the last accepted step was descending.
 ///
-/// Along `δ = β_new − β_old` the penalized objective changes to first order by
-/// `D = L + Σ_b P_b`, where `L = ∇(−ℓ)·δ` over the whole step and
-/// `P_b = (λ_b S_b β)·δ` is block `b`'s penalty slope. Multiplying block `b`'s
-/// strength by `r` changes only its own term, so the step is stationary at
-/// `r_b = −(L + Σ_{c≠b} P_c) / P_b`, which exceeds 1 exactly when `D < 0` and
-/// `P_b > 0`. A ray a coupled step carries is therefore read on the whole
-/// step's likelihood slope, not on one block's share of it: the unpenalized
-/// slope coefficient of the #3467 fixture descends while the time block's
-/// penalty is the one that rises. Of the blocks that close the ray, the one
-/// needing the smallest raise is reported: any one of them closes it at first
-/// order, and the smallest raise moves the seed least.
+/// Along `δ` the penalized objective changes to first order by `D = L + Σ_b P_b`, with the
+/// likelihood slope `L = −∇ℓ·δ` of the whole step and block `b`'s penalty slope
+/// `P_b = (S_λβ)_b·δ_b`. Raising block `b`'s strengths by the ratio `−(D − P_b)/P_b` makes the
+/// step stationary, and that ratio exceeds 1 exactly when `D < 0` and `P_b > 0`. Of several such
+/// blocks the one that needs the smallest raise is reported.
 ///
-/// When `D < 0` and no block's penalty rises along `δ`, raising any strength
-/// adds nothing that resists the step. That is a ray only while the objective
-/// is still falling: the step's realized decrease must exceed the objective's
-/// own tolerance, or the solve is parked at its resolution (gam#2977) and the
-/// slope is a rounding-scale reading. Then the reading is
-/// [`DescendingRayReading::Unpenalized`].
-///
-/// This is ONE owner deliberately: the quantity is a property of the accepted
-/// step, not of the exit that noticed it, and computing it at only one of the
-/// three non-converged exits is what left the #2695 seeds refusing "as
-/// evaluated" when they were merely under-penalized.
+/// Where `D < 0` and no block's penalty rises, no strength closes the ray. It is a ray only
+/// while the objective still falls by more than its tolerance. Below that the solve is parked at
+/// its resolution and the slope is rounding (gam#2977).
 fn descending_ray_reading(
-    old_beta: &[Array1<f64>],
+    from: &[Array1<f64>],
     states: &[ParameterBlockState],
-    grad_joint: &Array1<f64>,
+    gradient: &Array1<f64>,
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
     specs: &[ParameterBlockSpec],
     joint_bundle: Option<&gam_problem::JointPenaltyBundle>,
-    total_p: usize,
     realized_decrease: f64,
     objective_tol: f64,
 ) -> DescendingRayReading {
-    let beta_old_joint = Array1::from_iter(old_beta.iter().flat_map(|b| b.iter().copied()));
-    let beta_new_joint = Array1::from_iter(states.iter().flat_map(|s| s.beta.iter().copied()));
-    if beta_old_joint.len() != total_p
-        || beta_new_joint.len() != total_p
-        || grad_joint.len() != total_p
-    {
-        return DescendingRayReading::NoRay;
-    }
-    let delta = &beta_new_joint - &beta_old_joint;
-    let s_beta =
-        apply_joint_block_penalty(ranges, s_lambdas, &beta_old_joint, joint_bundle);
-    let likelihood_slope: f64 = -grad_joint.dot(&delta);
-    let block_penalty_slopes: Vec<f64> = ranges
-        .iter()
-        .map(|&(start, end)| (start..end).map(|i| s_beta[i] * delta[i]).sum())
-        .collect();
-    let penalty_slope: f64 = block_penalty_slopes.iter().sum();
+    let start: Array1<f64> = from.iter().flatten().copied().collect();
+    let delta =
+        states.iter().flat_map(|state| state.beta.iter().copied()).collect::<Array1<f64>>() - &start;
+    let penalty_change =
+        apply_joint_block_penalty(ranges, s_lambdas, &start, joint_bundle) * &delta;
+    let likelihood_slope = -gradient.dot(&delta);
+    let block_slopes: Vec<f64> =
+        ranges.iter().map(|&(start, end)| penalty_change.slice(s![start..end]).sum()).collect();
+    let penalty_slope = block_slopes.iter().sum::<f64>();
     let objective_slope = likelihood_slope + penalty_slope;
     if !(objective_slope < 0.0) {
         return DescendingRayReading::NoRay;
     }
-    let direction: std::sync::Arc<[f64]> = delta.iter().copied().collect();
+    let direction: Arc<[f64]> = delta.iter().copied().collect();
     let mut closing: Option<gam_problem::RayRestoration> = None;
-    let mut rho_offset = 0usize;
-    for (block, &(start, end)) in ranges.iter().enumerate() {
-        let n_pen = specs.get(block).map_or(0, |spec| spec.penalties.len());
-        let rho_first = rho_offset;
-        rho_offset += n_pen;
-        let block_penalty_slope = block_penalty_slopes[block];
-        if n_pen == 0 || !(block_penalty_slope > 0.0) {
-            continue;
-        }
-        let ratio = -(objective_slope - block_penalty_slope) / block_penalty_slope;
-        if !(ratio.is_finite() && ratio > 1.0) {
-            continue;
-        }
-        let candidate = gam_problem::RayRestoration {
-            block,
-            rho_first,
-            rho_count: n_pen,
-            log_strength_ratio: ratio.ln(),
-            likelihood_slope,
-            penalty_slope: block_penalty_slope,
-            block_step_inf: delta
-                .slice(ndarray::s![start..end])
-                .iter()
-                .fold(0.0_f64, |acc, v| acc.max(v.abs())),
-            direction: std::sync::Arc::clone(&direction),
-        };
-        if closing
-            .as_ref()
-            .is_none_or(|c| candidate.log_strength_ratio < c.log_strength_ratio)
+    let mut rho_first = 0;
+    for (block, (spec, &(start, end))) in specs.iter().zip(ranges).enumerate() {
+        let rho_count = spec.penalties.len();
+        let slope = block_slopes[block];
+        let ratio = -(objective_slope - slope) / slope;
+        if rho_count > 0
+            && slope > 0.0
+            && ratio.is_finite()
+            && ratio > 1.0
+            && closing.as_ref().is_none_or(|held| ratio.ln() < held.log_strength_ratio)
         {
-            closing = Some(candidate);
+            closing = Some(gam_problem::RayRestoration {
+                block,
+                rho_first,
+                rho_count,
+                log_strength_ratio: ratio.ln(),
+                likelihood_slope,
+                penalty_slope: slope,
+                block_step_inf: inf_norm(&delta.slice(s![start..end]).to_owned()),
+                direction: Arc::clone(&direction),
+            });
         }
+        rho_first += rho_count;
     }
     match closing {
         Some(ray) => DescendingRayReading::Closable(ray),
-        None if block_penalty_slopes.iter().all(|slope| *slope <= 0.0)
+        None if block_slopes.iter().all(|slope| *slope <= 0.0)
             && realized_decrease > objective_tol =>
         {
             DescendingRayReading::Unpenalized {
                 likelihood_slope,
                 penalty_slope,
-                step_inf: delta.iter().fold(0.0_f64, |acc, v| acc.max(v.abs())),
+                step_inf: inf_norm(&delta),
             }
         }
         None => DescendingRayReading::NoRay,
@@ -485,7 +256,7 @@ mod descending_ray_reading_4592_tests {
         // coefficients, the slope's toward larger ones.
         let grad_joint = array![-0.5, 0.0, 0.0, 0.2];
         descending_ray_reading(
-            &old_beta, &states, &grad_joint, &ranges, &s_lambdas, &specs, None, 4, realized_decrease, 1e-9,
+            &old_beta, &states, &grad_joint, &ranges, &s_lambdas, &specs, None, realized_decrease, 1e-9,
         )
     }
 
@@ -995,15 +766,20 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let residual = inf_norm(&projected_stationarity(-&rhs, &states, &block_constraints));
         let gradient_inf = inf_norm(&gradient);
         let stationarity_scale = gradient_inf.max(inf_norm(&penalty_score));
-        let rounding_band = {
-            let block_betas: Vec<&Array1<f64>> = states.iter().map(|state| &state.beta).collect();
-            joint_stationarity_rounding_band(
+        let assembled_band = Array1::from_elem(
+            total_p,
+            gam_linalg::roundoff::accumulation_growth(total_n.max(1)) * gradient_inf,
+        );
+        let rounding_band = if gradient_inf.is_finite() {
+            inf_norm(&stationarity_bands(
+                assembled_band.clone(),
                 &s_lambdas,
-                &block_betas,
+                &states,
                 joint_bundle,
-                gradient_inf,
-                total_n,
-            )
+                None,
+            )?)
+        } else {
+            0.0
         };
         let residual_tol = (inner_tol * (1.0 + stationarity_scale)).max(rounding_band);
         if residual < best_residual {
@@ -1106,19 +882,21 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         saddle = false;
         if let (StepModel::Dense(model), Some(likelihood)) = (&model, likelihood) {
             let spectrum = &model.spectrum;
-            let bands = spectrum_decrement_resolution(
-                spectrum,
-                workspace.as_ref(),
-                gradient_inf,
-                total_n,
+            let measured = measured_gradient_bands(workspace.as_ref(), total_p)?;
+            let rows_are_measured = measured.is_some();
+            let gradient_bands = stationarity_bands(
+                measured.unwrap_or(assembled_band),
                 &s_lambdas,
                 &states,
                 joint_bundle,
-                jeffreys
-                    .as_ref()
-                    .map(|jeffreys| &jeffreys.term.score_rounding_band),
-                joint_objective_roundoff_slack(objective, objective, resolution.measured()),
+                jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
             )?;
+            // No trust region can referee a decrement below what one evaluation of the
+            // objective resolves (#2695).
+            let floor = joint_objective_roundoff_slack(objective, objective, resolution.measured());
+            let mut bands = spectrum.decrement_rounding_bands(&gradient_bands);
+            bands.identified = bands.identified.max(floor);
+            bands.weakly_identified = bands.weakly_identified.max(floor);
             let decrement = spectrum.newton_decrement();
             let weak_decrement = spectrum.weakly_identified_decrement();
             nullity = spectrum
@@ -1128,22 +906,19 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 .count();
             reading = [residual, decrement, weak_decrement];
             targets = [residual_tol, bands.identified, bands.weakly_identified];
-            if residual > residual_tol
+            // With both decrements at their resolution, a true gradient within the bands of the
+            // computed one may meet the target where the computed one does not (#2976). The band
+            // enters per coordinate: a norm would let one settle on another's rounding.
+            if rows_are_measured
+                && residual > residual_tol
                 && decrement <= bands.identified
                 && weak_decrement <= bands.weakly_identified
             {
-                let shrunk = returned_mode_band_shrunk_residual(
-                    workspace.as_ref(),
-                    &-&rhs,
-                    &states,
-                    &s_lambdas,
-                    joint_bundle,
-                    &block_constraints,
-                    jeffreys
-                        .as_ref()
-                        .map(|jeffreys| &jeffreys.term.score_rounding_band),
-                )?;
-                reading[0] = shrunk.map_or(residual, |shrunk| residual.min(shrunk));
+                let shrunk = ndarray::Zip::from(&rhs)
+                    .and(&gradient_bands)
+                    .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(-value));
+                let shrunk = projected_stationarity(shrunk, &states, &block_constraints);
+                reading[0] = residual.min(inf_norm(&shrunk));
             }
             let distance = certificate_distance(&reading, &targets);
             saddle = spectrum.has_resolvable_negative_curvature()
@@ -1205,7 +980,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     &s_lambdas,
                     specs,
                     joint_bundle,
-                    total_p,
                     step.decrease,
                     inner_tol * (1.0 + objective.abs()),
                 );
