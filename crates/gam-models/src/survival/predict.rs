@@ -11,12 +11,11 @@ use ndarray::{Array1, Array2, ArrayView2, s};
 
 use crate::fit_orchestration::prepare_survival_time_stack;
 use crate::inference::model::{
-    FittedModel as SavedModel, FittedModelPayload,
-    SavedBaselineTimeWiggleRuntime, load_survival_time_basis_config_from_model,
+    FittedModel as SavedModel, SavedBaselineTimeWiggleRuntime, load_survival_time_basis_config_from_model,
     survival_baseline_config_from_model,
 };
 use gam_data::EncodedDataset;
-use crate::model_types::{BlockRole, FittedLinkState, UnifiedFitResult};
+use crate::model_types::{BlockRole, FittedBlock, FittedLinkState, UnifiedFitResult};
 use crate::probability::signed_probit_logcdf_and_mills_ratio;
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
@@ -1500,54 +1499,33 @@ fn saved_cause_specific_timewiggles(
     fit: &UnifiedFitResult,
     cause_count: usize,
 ) -> Result<Vec<Option<SavedBaselineTimeWiggleRuntime>>, SurvivalPredictError> {
-    let has_metadata = model.baseline_timewiggle_knots.is_some()
-        || model.baseline_timewiggle_degree.is_some()
-        || model.baseline_timewiggle_penalty_orders.is_some()
-        || model.baseline_timewiggle_double_penalty.is_some()
-        || model.beta_baseline_timewiggle_by_cause.is_some();
-    if !has_metadata {
-        return Ok(vec![None; cause_count]);
-    }
-    let knots = model.baseline_timewiggle_knots.clone().ok_or_else(|| {
-        "joint cause-specific survival missing baseline_timewiggle_knots".to_string()
-    })?;
-    let degree = model.baseline_timewiggle_degree.ok_or_else(|| {
-        "joint cause-specific survival missing baseline_timewiggle_degree".to_string()
-    })?;
-    let penalty_orders = model
-        .baseline_timewiggle_penalty_orders
-        .clone()
-        .ok_or_else(|| {
-            "joint cause-specific survival missing baseline_timewiggle_penalty_orders".to_string()
-        })?;
-    let double_penalty = model.baseline_timewiggle_double_penalty.ok_or_else(|| {
-        "joint cause-specific survival missing baseline_timewiggle_double_penalty".to_string()
-    })?;
-    let by_cause = model
-        .beta_baseline_timewiggle_by_cause
-        .as_ref()
-        .ok_or_else(|| {
-            "joint cause-specific survival missing beta_baseline_timewiggle_by_cause".to_string()
-        })?;
-    if by_cause.len() != cause_count {
-        return Err(SurvivalPredictError::IncompatibleSchema {
-            reason: format!(
-                "joint cause-specific survival has {} timewiggle coefficient blocks, expected {cause_count}",
-                by_cause.len()
-            ),
-        });
-    }
-    for (cause, (block, beta_w)) in fit.blocks.iter().zip(by_cause).enumerate() {
-        if beta_w.len() > block.beta.len() {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "joint cause-specific survival cause {} timewiggle beta has length {}, but endpoint beta has {} coefficients",
-                    cause + 1,
-                    beta_w.len(),
-                    block.beta.len()
-                ),
+    let (knots, degree, penalty_orders, double_penalty, by_cause) = match (
+        &model.baseline_timewiggle_knots,
+        model.baseline_timewiggle_degree,
+        &model.baseline_timewiggle_penalty_orders,
+        model.baseline_timewiggle_double_penalty,
+        &model.beta_baseline_timewiggle_by_cause,
+    ) {
+        (None, None, None, None, None) => return Ok(vec![None; cause_count]),
+        (Some(knots), Some(degree), Some(orders), Some(double_penalty), Some(by_cause)) => {
+            (knots, degree, orders, double_penalty, by_cause)
+        }
+        _ => {
+            return Err(SurvivalPredictError::MissingFitMetadata {
+                reason: "the saved competing-risks model has only a part of its baseline time wiggle"
+                    .to_string(),
             });
         }
+    };
+    let fits = |(beta, block): (&Vec<f64>, &FittedBlock)| beta.len() <= block.beta.len();
+    if by_cause.len() != cause_count || !by_cause.iter().zip(&fit.blocks).all(fits) {
+        return Err(SurvivalPredictError::IncompatibleSchema {
+            reason: format!(
+                "the baseline time wiggles of the saved competing-risks model have {:?} \
+                 coefficients, which are not the ends of its {cause_count} causes' blocks",
+                by_cause.iter().map(Vec::len).collect::<Vec<_>>()
+            ),
+        });
     }
     Ok(by_cause
         .iter()
@@ -1965,221 +1943,78 @@ pub fn saved_baseline_timewiggle_components(
     }
 }
 
-/// Typed hint appended to a survival time-coefficient / design mismatch when the
-/// saved model looks like a pre-#2301 linear Weibull fit. The built-in Weibull
-/// linear time basis dropped its redundant constant column (2 → 1 columns), so a
-/// model saved before that change carries exactly one extra time coefficient
-/// against the rebuilt 1-column basis. Naming it keeps the load path from
-/// silently misindexing the stale constant coefficient as the shape.
-fn stale_weibull_time_basis_hint(basisname: &str, extra_time_coefficient: bool) -> &'static str {
-    if basisname == "linear" && extra_time_coefficient {
-        " (this looks like a model saved before the #2301 Weibull time-basis \
-         change, which removed the redundant constant column; refit the model)"
-    } else {
-        ""
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
-/// Multiplier applied to the Weibull baseline scale when no time-basis knots are
-/// available, so the default surface grid reaches into the right tail of the
-/// fitted distribution rather than stopping at the characteristic time.
+/// How far past its scale a Weibull baseline without knots is shown, so that the default times reach
+/// into its right tail.
 const SURVIVAL_DEFAULT_GRID_SCALE_MARGIN: f64 = 5.0;
 
-/// Training-time upper bound for the default survival surface grid, read from
-/// the saved model rather than the prediction frame.
-///
-/// The default surface grid must be a property of the FITTED model, not of the
-/// `exit` placeholder a caller happens to put in the prediction frame. A small
-/// placeholder `exit` previously shrank the grid to `[entry, exit]` and silently
-/// truncated the surface (#896); a large one stretched the fixed grid past the
-/// fitted range and coarsened every in-range cell (#1717).
-///
-/// Returns `None` when the model carries neither a time-basis knot vector nor a
-/// usable training range / baseline scale (the caller then falls back to the
-/// prediction-frame range alone, preserving the prior behavior).
-pub fn survival_training_time_upper_bound(payload: &FittedModelPayload) -> Option<f64> {
-    if let Some(knots) = payload.survival_time_knots.as_ref() {
-        let max_log_knot = knots
-            .iter()
-            .copied()
-            .filter(|value| value.is_finite())
-            .fold(f64::NEG_INFINITY, f64::max);
-        if max_log_knot.is_finite() {
-            let hi = max_log_knot.exp();
-            if hi.is_finite() && hi > 0.0 {
-                return Some(hi);
-            }
-        }
-    }
-
-    // No time-basis knots (the linear Weibull baseline). Two candidate anchors:
-    //
-    //   * the model's recorded TRAINING time support — the upper end of the
-    //     survival exit column's training range — which is the true observed
-    //     upper bound of the fitted distribution; and
-    //   * a margin over the parametric Weibull `survival_baseline_scale`, to
-    //     reach into the right tail.
-    //
-    // Take the LARGER so the surface grid always covers the observed time range.
-    // The scale field alone is unreliable here: on the covariate-driven Weibull
-    // parameterization the baseline scale is absorbed into the linear predictor
-    // and `survival_baseline_scale` is left as a degenerate floor sentinel
-    // (≈ SURVIVAL_TIME_FLOOR ≈ 1e-9). Anchoring on it alone collapsed the grid
-    // to ~0 and truncated every `survival_at` query past the prediction frame's
-    // `exit` placeholder, even for times well inside the fitted range (#896).
-    let mut upper = f64::NEG_INFINITY;
-    if let Some(training_hi) = survival_training_exit_upper_bound(payload) {
-        upper = upper.max(training_hi);
-    }
-    if let Some(scale) = payload.survival_baseline_scale
-        && scale.is_finite()
-        && scale > 0.0
-    {
-        upper = upper.max(scale * SURVIVAL_DEFAULT_GRID_SCALE_MARGIN);
-    }
-    (upper.is_finite() && upper > 0.0).then_some(upper)
+/// The latest time a survival fit covers: its last time knot, or without knots (the linear Weibull
+/// baseline) the larger of the last training exit and a margin over the baseline's scale. That scale
+/// alone says nothing where the covariates absorb it (#896).
+fn survival_training_time_upper_bound(model: &SavedModel) -> Option<f64> {
+    let positive = |time: &f64| time.is_finite() && *time > 0.0;
+    let knots = model.survival_time_knots.iter().flatten().copied();
+    let last_knot = knots.filter(|knot| knot.is_finite()).reduce(f64::max);
+    last_knot.map(f64::exp).filter(positive).or_else(|| {
+        let column = |name: &String| model.training_headers.as_ref()?.iter().position(|h| h == name);
+        let exit = model
+            .survival_exit
+            .as_ref()
+            .and_then(column)
+            .and_then(|column| Some(model.training_feature_ranges.as_ref()?.get(column)?.1));
+        let tail = model
+            .survival_baseline_scale
+            .map(|scale| scale * SURVIVAL_DEFAULT_GRID_SCALE_MARGIN);
+        exit.into_iter().chain(tail).filter(positive).reduce(f64::max)
+    })
 }
 
-/// Upper end of the survival exit column's recorded training range.
+/// The times a survival surface is reported at when the caller names none: 64 uniform points from the
+/// table's first entry to the end of the fitted range, both ends exact. `None` for an empty table.
 ///
-/// Used to anchor the default survival-surface grid to the fitted model's
-/// observed time support when the parametric baseline carries no usable time
-/// signal (the linear Weibull basis: no knots, and a degenerate
-/// `survival_baseline_scale` sentinel — #896). Returns `None` when the model
-/// carries no training-range metadata or the exit column cannot be located.
-fn survival_training_exit_upper_bound(payload: &FittedModelPayload) -> Option<f64> {
-    let exit_name = payload.survival_exit.as_deref()?;
-    let headers = payload.training_headers.as_ref()?;
-    let ranges = payload.training_feature_ranges.as_ref()?;
-    let idx = headers.iter().position(|h| h == exit_name)?;
-    let (_, hi) = *ranges.get(idx)?;
-    (hi.is_finite() && hi > 0.0).then_some(hi)
-}
-
-/// The default survival-surface time grid: 64 uniform points spanning the
-/// prediction frame's `[min entry, max exit]`, with the upper edge anchored to
-/// the fitted model's training time support when one is supplied.
-///
-/// This is the SINGLE owner of the default-grid policy for every frontend
-/// (#2470); it used to live only in the Python bindings, so `gam predict` and
-/// `model.predict()` produced different survival surfaces by default.
-///
-/// The `entry_name == None` case is the right-censored shorthand
-/// `Surv(time, event)`: every subject enters at time zero, so the grid lower
-/// bound is zero and there is no entry column to read per row. The anchor CAPS
-/// (and floors) the frame's `hi` — the frame's `exit` placeholder is a
-/// semantically meaningless response value that `survival_at` ignores, so it
-/// must neither truncate the surface below the fitted range (#896) nor stretch
-/// the fixed 64-point grid past it (#1717); query times legitimately beyond
-/// the support are handled by `survival_at`'s extrapolation (#1595).
+/// The end is the model's, because the exit times of a prediction table are placeholders: one before
+/// the fitted range must not cut the surface short (#896), and one after it must not coarsen the grid
+/// (#1717). Only a model that records no range takes the table's last exit.
 pub fn default_survival_time_grid(
-    formula: &str,
+    model: &SavedModel,
     dataset: &EncodedDataset,
-    training_time_upper: Option<f64>,
-) -> Result<Option<Vec<f64>>, String> {
-    let parsed = gam_terms::inference::formula_dsl::parse_formula(formula)
-        .map_err(|err| format!("failed to parse survival formula: {err}"))?;
-    let Some((entry_name, exit_name, _event_name)) =
-        gam_terms::inference::formula_dsl::parse_surv_response(&parsed.response)
-            .map_err(|err| format!("failed to parse Surv(...) response: {err}"))?
-    else {
-        return Ok(None);
-    };
-
-    let header_to_index: HashMap<&str, usize> = dataset
-        .headers
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.as_str(), index))
-        .collect();
-    let entry_idx = match entry_name.as_deref() {
-        Some(name) => match header_to_index.get(name).copied() {
-            Some(idx) => Some(idx),
-            None => {
-                return Err(format!(
-                    "survival prediction data is missing required time column(s): {name}"
-                ));
-            }
-        },
-        None => None,
-    };
-    let exit_idx = match header_to_index.get(exit_name.as_str()).copied() {
-        Some(idx) => idx,
-        None => {
-            return Err(format!(
-                "survival prediction data is missing required time column(s): {exit_name}"
-            ));
+) -> Result<Option<Vec<f64>>, SurvivalPredictError> {
+    let columns = resolve_saved_survival_time_columns(model, &dataset.column_map())?;
+    for column in columns.entry_col.into_iter().chain([columns.exit_col]) {
+        if dataset.schema.columns[column].kind == gam_data::ColumnKindTag::Categorical {
+            return Err(SurvivalPredictError::InvalidInput {
+                reason: format!(
+                    "survival time column '{}' is categorical, expected numeric times",
+                    dataset.headers[column]
+                ),
+            });
         }
-    };
-
-    if let Some(index) = entry_idx
-        && matches!(
-            dataset.schema.columns[index].kind,
-            gam_data::ColumnKindTag::Categorical
-        )
-    {
-        return Err(format!(
-            "survival entry column '{}' is categorical, expected numeric times",
-            entry_name.as_deref().unwrap_or_default()
-        ));
     }
-    if matches!(
-        dataset.schema.columns[exit_idx].kind,
-        gam_data::ColumnKindTag::Categorical
-    ) {
-        return Err(format!(
-            "survival exit column '{exit_name}' is categorical, expected numeric times"
-        ));
-    }
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for row_index in 0..dataset.values.nrows() {
-        let entry_value = match entry_idx {
-            None => 0.0,
-            Some(index) => dataset.values[[row_index, index]],
-        };
-        let exit_value = dataset.values[[row_index, exit_idx]];
-        if !entry_value.is_finite() || !exit_value.is_finite() {
-            return Err("survival time columns must contain only finite values".to_string());
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (row, exit) in dataset.values.column(columns.exit_col).iter().enumerate() {
+        let entry = columns.row_entry_time(dataset.values.view(), row);
+        if !(entry.is_finite() && exit.is_finite()) {
+            return Err(SurvivalPredictError::InvalidInput {
+                reason: "survival time columns must contain only finite values".to_string(),
+            });
         }
-        lo = lo.min(entry_value);
-        hi = hi.max(exit_value);
+        (lo, hi) = (lo.min(entry), hi.max(*exit));
     }
     if dataset.values.nrows() == 0 {
         return Ok(None);
     }
-    if let Some(training_hi) = training_time_upper
-        && training_hi.is_finite()
-    {
-        hi = training_hi;
-    }
+    let hi = survival_training_time_upper_bound(model).unwrap_or(hi);
     if hi <= lo {
-        return Err(format!(
-            "survival exit times must extend beyond entry times; got min entry {lo:?} and max exit {hi:?}"
-        ));
+        return Err(SurvivalPredictError::InvalidInput {
+            reason: format!(
+                "survival exit times must extend beyond entry times; got min entry {lo:?} and max \
+                 exit {hi:?}"
+            ),
+        });
     }
-    // 64 uniform points with BOTH endpoints exact. The last point is `hi`
-    // itself, not the accumulation `lo + 63·step`, which lands off the frame's
-    // upper edge by the step's own rounding; the padding that used to hide that
-    // pushed the grid PAST `hi`, which is the stretch #1717 rules out and which
-    // this function's own contract ("spanning the prediction frame's
-    // `[min entry, max exit]`") forbids. Every interior point is
-    // `lo + (hi − lo)·t` with `t < 1`, so it lies strictly inside the frame and
-    // the sequence is monotone.
-    const GRID_POINTS: usize = 64;
-    let last = GRID_POINTS - 1;
-    Ok(Some(
-        (0..GRID_POINTS)
-            .map(|index| {
-                if index == last {
-                    hi
-                } else {
-                    lo + (hi - lo) * (index as f64 / last as f64)
-                }
-            })
-            .collect(),
-    ))
+    const LAST: u32 = 63;
+    let point = |index: u32| lo + (hi - lo) * (f64::from(index) / f64::from(LAST));
+    Ok(Some((0..LAST).map(point).chain([hi]).collect()))
 }

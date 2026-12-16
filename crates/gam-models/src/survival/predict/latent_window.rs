@@ -219,11 +219,10 @@ impl LatentWindows {
         )?;
         let (width, columns) = (self.time.len(), stack.time_design_exit.ncols());
         if width != columns {
-            let hint = stale_weibull_time_basis_hint(&time_build.basisname, width == columns + 1);
             return Err(SurvivalPredictError::IncompatibleSchema {
                 reason: format!(
                     "latent-window time/design mismatch: beta has {width} coefficients but design \
-                     has {columns} columns{hint}"
+                     has {columns} columns"
                 ),
             });
         }

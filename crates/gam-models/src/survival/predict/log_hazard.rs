@@ -216,18 +216,10 @@ impl<'a> LogHazardModel<'a> {
         let width = time.width() + covariates.ncols();
         for block in &blocks {
             if block.len() != width {
-                let hint = stale_weibull_time_basis_hint(
-                    if matches!(time.design.basis, SurvivalTimeBasisConfig::Linear) {
-                        "linear"
-                    } else {
-                        ""
-                    },
-                    block.len() == width + 1,
-                );
                 return Err(SurvivalPredictError::IncompatibleSchema {
                     reason: format!(
                         "survival coefficient mismatch: a cause has {} coefficients but its \
-                         design has {width} columns{hint}",
+                         design has {width} columns",
                         block.len()
                     ),
                 });

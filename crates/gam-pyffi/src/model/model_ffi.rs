@@ -751,13 +751,7 @@ fn default_survival_time_grid_from_model(
     if model.predict_model_class() != PredictModelClass::Survival || predicts_own_window(model) {
         return Ok(None);
     }
-    let training_hi =
-        gam::families::survival::predict::survival_training_time_upper_bound(model.payload());
-    gam::families::survival::predict::default_survival_time_grid(
-        model.payload().formula.as_str(),
-        dataset,
-        training_hi,
-    )
+    Ok(gam::families::survival::predict::default_survival_time_grid(model, dataset)?)
 }
 
 #[pyfunction(signature = (
