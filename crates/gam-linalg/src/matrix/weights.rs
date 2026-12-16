@@ -228,15 +228,6 @@ impl SignedWeightsArc {
     pub fn from_array(array: Array1<f64>) -> Self {
         Self(Arc::new(array))
     }
-
-    /// Inner `Arc<Array1<f64>>` for sites that genuinely need the shared
-    /// pointer (e.g. cloning into a sibling operator that holds its own
-    /// `SignedWeightsArc`). Prefer `Clone` on the newtype itself when the
-    /// destination accepts a `SignedWeightsArc`.
-    #[inline]
-    pub fn as_arc(&self) -> &Arc<Array1<f64>> {
-        &self.0
-    }
 }
 
 impl Deref for SignedWeightsArc {
