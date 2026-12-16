@@ -714,6 +714,17 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
+impl SmoothTermSpec {
+    /// Records that a basis parameter moved this term's design. Its frozen row-space
+    /// correction belongs to the design before the move
+    /// ([`ParametricResidualizationChart::correction_is_stale`]).
+    fn mark_design_moved(&mut self) {
+        if let Some(chart) = self.frozen_parametric_residualization.as_mut() {
+            chart.correction_is_stale = true;
+        }
+    }
+}
+
 /// The predict-time replay record of a span-preserving parametric
 /// orthogonalization (#2747): this term's realized block is `X·T − C·R`.
 ///
@@ -753,7 +764,8 @@ pub struct ParametricResidualizationChart {
     pub correction: Array2<f64>,
     /// Whether `correction` has stopped being the value of the fixed projection
     /// on this term's design: set when an outer search moves the term's own
-    /// basis parameters (its length scale or anisotropy) on a frozen spec.
+    /// basis parameters (its length scale, anisotropy or curvature) on a frozen
+    /// spec.
     ///
     /// `R` is a function of the realized design, so it moves with those
     /// parameters while `C` and `T` do not (the gauge's own contract,
@@ -3573,10 +3585,8 @@ pub fn set_spatial_length_scale(
     let Some(term) = spec.smooth_terms.get_mut(term_idx) else {
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
-    // The term's design moves with its length scale, and its frozen row-space
-    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
-    if moved && let Some(chart) = term.frozen_parametric_residualization.as_mut() {
-        chart.correction_is_stale = true;
+    if moved {
+        term.mark_design_moved();
     }
     match &mut term.basis {
         SmoothBasisSpec::ThinPlate { spec, .. } => {
@@ -3912,12 +3922,12 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    if cc.kappa != next_kappa {
-        cc.kappa = next_kappa;
-        Ok(true)
-    } else {
-        Ok(false)
+    if cc.kappa == next_kappa {
+        return Ok(false);
     }
+    cc.kappa = next_kappa;
+    term.mark_design_moved();
+    Ok(true)
 }
 
 pub(crate) fn spatial_identifiability_policy(
@@ -4283,12 +4293,8 @@ pub fn set_spatial_aniso_log_scales(
         SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.as_ref(),
         _ => None,
     };
-    // The term's design moves with its anisotropy, and its frozen row-space
-    // correction with it (see `ParametricResidualizationChart::correction_is_stale`).
-    if current != Some(&eta)
-        && let Some(chart) = term.frozen_parametric_residualization.as_mut()
-    {
-        chart.correction_is_stale = true;
+    if current != Some(&eta) {
+        term.mark_design_moved();
     }
     match &mut term.basis {
         SmoothBasisSpec::Matern { spec, .. } => {
