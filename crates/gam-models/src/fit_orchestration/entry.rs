@@ -3360,6 +3360,7 @@ fn fit_materialized_once_with_notes(
         }
         request => fit_model(request)?,
     };
+    inference_notes.advisories.extend(result.advisories());
     if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
         inference_notes
             .advisories
