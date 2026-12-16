@@ -1,5 +1,5 @@
-mod poincare_tangent_decode_backward_fd;
-mod bug_hunt_2351_constant_curvature_translation_sensitive;
 mod duchon_penalty_spectra;
+mod poincare_tangent_decode_backward_fd;
+mod response_curvature;
 mod sphere_latitude_bands;
 mod sphere_smooths;
