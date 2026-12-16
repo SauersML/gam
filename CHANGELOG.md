@@ -26,6 +26,11 @@
   mean, and models of the exact smoothers get them too. `Model.sample` on a survival model reads the
   event column of its table, which was dropped before the sampler saw it.
 
+- **`gam predict --uncertainty` publishes a multinomial model's intervals.** It wrote standard errors
+  alone, labelled them conditional on the smoothing parameters when they were not, and refused
+  `--covariance-mode smoothing`. It now writes what `MultinomialModel.predict` returns, with
+  `prob_lower_<class>`, `prob_upper_<class>` and `prob_decline`.
+
 - **`gam generate` and `Model.sample_replicates` draw from every model with a response law.**
   Residual-cascade fits have a sampler now, and location-scale binomial fits of trial proportions
   draw proportions. A survival row's window is conditioned on its own entry time directly; it used to

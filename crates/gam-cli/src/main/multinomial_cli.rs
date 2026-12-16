@@ -2,8 +2,9 @@ use super::*;
 
 use gam::families::multinomial::{
     MULTINOMIAL_MODEL_CLASS, MultinomialFitRequest, MultinomialModelEnvelope,
-    MultinomialSavedModel, MultinomialSpreadDecline, fit_penalized_multinomial_formula,
-    predict_multinomial_formula, predict_multinomial_formula_with_se,
+    MultinomialPredictionIntervals, MultinomialSavedModel, fit_penalized_multinomial_formula,
+    predict_multinomial_formula, predict_multinomial_formula_with_intervals,
+    predict_multinomial_formula_with_intervals_in_mode,
 };
 
 /// Peek a model file's JSON discriminator to detect a persisted multinomial
@@ -148,14 +149,10 @@ pub(crate) fn run_fit_multinomial(
     write_multinomial_model(out, saved)
 }
 
-/// Predict per-class softmax probabilities for a persisted multinomial model.
-/// Dispatched from `run_predict` on the multinomial file discriminator. Emits a
-/// CSV with one `prob_<class>` column per training class (columns aligned to the
-/// saved `class_levels` order); with `--uncertainty`, appends per-class
-/// delta-method standard-error columns `prob_se_<class>` when the saved model
-/// carries the joint coefficient covariance, and a `prob_se_decline` column. A
-/// row with no publishable standard error leaves its `prob_se_<class>` cells
-/// empty and names why in `prob_se_decline`; every other row publishes (#1082).
+/// `gam predict` on a multinomial model: one `prob_<class>` column per class, the posterior mean of
+/// its probability, then with `--uncertainty` the standard errors `prob_se_<class>` and the central
+/// interval `prob_lower_<class>`, `prob_upper_<class>` at `--level`. A row that can publish no
+/// interval leaves those cells empty and names why in `prob_decline` (#1082).
 pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> {
     let saved = load_multinomial_model(&args.model)?;
     let parsed = parse_formula(&saved.formula)?;
@@ -174,29 +171,16 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
 
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;
 
-    let (probs, prob_se) = if args.uncertainty {
-        // #2296: multinomial fits persist only the conditional joint-Laplace
-        // coefficient covariance. A smoothing-corrected request (the global
-        // default) must refuse rather than silently deliver the narrower
-        // conditional band under a corrected label.
-        if args.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected) {
-            return Err(
-                "multinomial uncertainty carries only the conditional-on-\u{3bb}\u{302} \
-                 joint-Laplace covariance; a smoothing-corrected (Vp) band is not \
-                 persisted for multinomial fits (#2296). Pass --covariance-mode \
-                 conditional to accept conditional standard errors."
-                    .to_string(),
-            );
+    let (probs, bands) = if args.uncertainty {
+        let bands = match args.covariance_mode {
+            Some(mode) => {
+                predict_multinomial_formula_with_intervals_in_mode(&saved, &ds, args.level, mode)
+            }
+            None => predict_multinomial_formula_with_intervals(&saved, &ds, args.level),
         }
-        let (probs, prob_se) = predict_multinomial_formula_with_se(&saved, &ds)
-            .map_err(|e| format!("multinomial predict failed: {e}"))?;
-        (probs, Some(prob_se))
+        .map_err(|e| format!("multinomial predict failed: {e}"))?;
+        (bands.mean.clone(), Some(bands))
     } else {
-        // The published probability is the posterior MEAN `E[softmax(η)]` over
-        // the Laplace posterior, the one point estimand every prediction
-        // surface reports (SPEC: never MAP). The plug-in softmax at the
-        // posterior mode stays a library function for its callers, but it is
-        // not a CLI estimand.
         let probs = predict_multinomial_formula(&saved, &ds)
             .map_err(|e| format!("multinomial predict failed: {e}"))?;
         (probs, None)
@@ -207,18 +191,14 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
         ids.as_ref(),
         &saved.class_levels,
         &probs,
-        prob_se.as_deref(),
+        bands.as_ref(),
     )?;
     cli_out!(
         "wrote predictions: {} (rows={}, classes={}){}",
         args.out.display(),
         probs.nrows(),
         saved.class_levels.len(),
-        covariance_provenance_note(
-            None,
-            args.uncertainty
-                .then_some(InferenceCovarianceMode::Conditional),
-        )
+        covariance_provenance_note(None, bands.as_ref().map(|bands| bands.covariance_source))
     );
     Ok(())
 }
@@ -228,7 +208,7 @@ fn write_multinomial_prediction_csv(
     ids: Option<&IdColumn>,
     class_levels: &[String],
     probs: &Array2<f64>,
-    prob_se: Option<&[Result<Array1<f64>, MultinomialSpreadDecline>]>,
+    bands: Option<&MultinomialPredictionIntervals>,
 ) -> CliResult<()> {
     let named = |prefix: &str| -> Vec<String> {
         class_levels
@@ -237,26 +217,33 @@ fn write_multinomial_prediction_csv(
             .collect()
     };
     let mut header = named("prob_");
-    if prob_se.is_some() {
-        header.extend(named("prob_se_"));
-        header.push("prob_se_decline".to_string());
+    if bands.is_some() {
+        for prefix in ["prob_se_", "prob_lower_", "prob_upper_"] {
+            header.extend(named(prefix));
+        }
+        header.push("prob_decline".to_string());
     }
     let header: Vec<&str> = header.iter().map(String::as_str).collect();
     write_csv_table(path, ids, &header, probs.nrows(), |row, record| {
-        let mut push = |values: &mut dyn Iterator<Item = f64>| {
-            values.for_each(|value| record.push_field(csv_float(value).as_bytes()));
-        };
-        push(&mut probs.row(row).iter().copied());
-        match prob_se.map(|se| &se[row]) {
-            None => {}
-            Some(Ok(values)) => {
-                push(&mut values.iter().copied());
-                record.push_field(b"");
+        let columns = [
+            Some(probs),
+            bands.map(|bands| &bands.standard_error),
+            bands.map(|bands| &bands.mean_lower),
+            bands.map(|bands| &bands.mean_upper),
+        ];
+        let decline = bands.and_then(|bands| bands.declined[row].as_ref());
+        for (block, values) in columns.into_iter().flatten().enumerate() {
+            for &value in values.row(row) {
+                if block > 0 && decline.is_some() {
+                    record.push_field(b"");
+                } else {
+                    record.push_field(csv_float(value).as_bytes());
+                }
             }
-            Some(Err(decline)) => {
-                (0..probs.ncols()).for_each(|_| record.push_field(b""));
-                record.push_field(decline.to_string().as_bytes());
-            }
+        }
+        if bands.is_some() {
+            let reason = decline.map(|decline| decline.to_string()).unwrap_or_default();
+            record.push_field(reason.as_bytes());
         }
     })
 }
@@ -264,45 +251,43 @@ fn write_multinomial_prediction_csv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gam::families::multinomial::MultinomialIntervalDecline;
 
-    /// #1082: one row with no publishable standard error leaves the other rows'
-    /// standard errors in place, blanks only its own cells, and names why.
+    /// #1082: a row with no publishable interval blanks only its own cells and names why.
     #[test]
-    fn a_declined_row_blanks_only_its_own_standard_errors_1082() {
+    fn a_declined_row_blanks_only_its_own_interval_1082() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("predictions.csv");
         let class_levels = vec!["a".to_string(), "b".to_string()];
-        let probs = ndarray::array![[0.3, 0.7], [0.5, 0.5], [0.9, 0.1]];
-        let prob_se = vec![
-            Ok(ndarray::array![0.1, 0.1]),
-            Err(MultinomialSpreadDecline {
-                class: 0,
-                variance: -0.02,
-                envelope: 2.5e-4,
-            }),
-            Ok(ndarray::array![0.02, 0.02]),
-        ];
-        write_multinomial_prediction_csv(&path, None, &class_levels, &probs, Some(prob_se.as_slice()))
+        let none = f64::NAN;
+        let bands = MultinomialPredictionIntervals {
+            mean: ndarray::array![[0.3, 0.7], [0.5, 0.5]],
+            standard_error: ndarray::array![[0.1, 0.1], [none, none]],
+            mean_lower: ndarray::array![[0.15, 0.5], [none, none]],
+            mean_upper: ndarray::array![[0.5, 0.85], [none, none]],
+            level: 0.95,
+            covariance_source: InferenceCovarianceMode::Conditional,
+            mass_defect: ndarray::array![0.0, 0.2],
+            declined: vec![
+                None,
+                Some(MultinomialIntervalDecline::MassDefectExceedsAlpha {
+                    mass_defect: 0.2,
+                    alpha: 0.05,
+                }),
+            ],
+        };
+        write_multinomial_prediction_csv(&path, None, &class_levels, &bands.mean, Some(&bands))
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
-        assert_eq!(lines[0], "prob_a,prob_b,prob_se_a,prob_se_b,prob_se_decline");
+        assert_eq!(lines.len(), 3, "{text}");
         assert_eq!(
-            lines[1],
-            "0.3,0.7,0.1,0.1,"
+            lines[0],
+            "prob_a,prob_b,prob_se_a,prob_se_b,prob_lower_a,prob_lower_b,prob_upper_a,prob_upper_b,\
+             prob_decline"
         );
-        let declined: Vec<&str> = lines[2].split(',').collect();
-        assert_eq!(declined.len(), 5, "{}", lines[2]);
-        assert_eq!(&declined[..4], &["0.5", "0.5", "", ""]);
-        assert!(
-            declined[4].contains("negative probability variance"),
-            "{}",
-            lines[2]
-        );
-        assert_eq!(
-            lines[3],
-            "0.9,0.1,0.02,0.02,"
-        );
+        assert_eq!(lines[1], "0.3,0.7,0.1,0.1,0.15,0.5,0.5,0.85,");
+        assert!(lines[2].starts_with("0.5,0.5,,,,,,,"), "{}", lines[2]);
+        assert!(lines[2].contains("missing predictive mass"), "{}", lines[2]);
     }
 }

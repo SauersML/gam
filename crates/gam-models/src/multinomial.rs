@@ -2405,49 +2405,6 @@ impl MultinomialSavedModel {
             .map(|moments| moments.class_mean)
     }
 
-    /// Posterior-mean class probabilities and integrated marginal standard
-    /// deviations at fresh design rows, under the covariance definition this
-    /// model can support — [`Self::predict_probabilities_with_se_in_mode`] with
-    /// `SmoothingCorrected` when the correction is present and `Conditional`
-    /// when it is not.
-    ///
-    /// The DEFAULT is the corrected definition, matching
-    /// `PredictUncertaintyOptions::default()` for every other family
-    /// (`gam-predict`), because `λ̂` is an estimate and a band that conditions on
-    /// it being exact is answering a narrower question than the caller asked.
-    pub fn predict_probabilities_with_se(
-        &self,
-        x_new: ArrayView2<'_, f64>,
-    ) -> Result<(Array2<f64>, Vec<Result<Array1<f64>, MultinomialSpreadDecline>>), EstimationError>
-    {
-        let (mean, standard_error, _) = self.predict_probabilities_with_se_and_source(x_new)?;
-        Ok((mean, standard_error))
-    }
-
-    /// The same pair, plus the covariance definition it was actually built
-    /// from. A caller that cannot tell a conditional band from an unconditional
-    /// one cannot reason about the interval it was handed, so the provenance is
-    /// returned rather than inferred.
-    pub fn predict_probabilities_with_se_and_source(
-        &self,
-        x_new: ArrayView2<'_, f64>,
-    ) -> Result<
-        (
-            Array2<f64>,
-            Vec<Result<Array1<f64>, MultinomialSpreadDecline>>,
-            InferenceCovarianceMode,
-        ),
-        EstimationError,
-    > {
-        let source = if self.smoothing_correction_flat.is_some() {
-            InferenceCovarianceMode::SmoothingCorrected
-        } else {
-            InferenceCovarianceMode::Conditional
-        };
-        let (mean, standard_error) = self.predict_probabilities_with_se_in_mode(x_new, source)?;
-        Ok((mean, standard_error, source))
-    }
-
     /// Posterior-mean class probabilities and their marginal standard
     /// deviations under an explicitly named covariance definition.
     ///
@@ -4810,20 +4767,6 @@ pub fn posterior_predict_multinomial_formula(
     model.validate()?;
     let x_dense = build_multinomial_predict_design(model, data)?;
     model.sample_replicate_classes(x_dense.view(), n_draws, seed)
-}
-
-/// Predict posterior-mean class probabilities and integrated marginal
-/// standard deviations for a saved multinomial model on fresh data, under the
-/// best covariance definition the model can support (see
-/// [`MultinomialSavedModel::predict_probabilities_with_se`]). Each row's standard
-/// errors are `Ok`, or `Err` carrying why that row has none (#1082).
-pub fn predict_multinomial_formula_with_se(
-    model: &MultinomialSavedModel,
-    data: &EncodedDataset,
-) -> Result<(Array2<f64>, Vec<Result<Array1<f64>, MultinomialSpreadDecline>>), EstimationError> {
-    model.validate()?;
-    let x_dense = build_multinomial_predict_design(model, data)?;
-    model.predict_probabilities_with_se(x_dense.view())
 }
 
 /// Why one prediction row has no publishable posterior standard deviation (#1082).

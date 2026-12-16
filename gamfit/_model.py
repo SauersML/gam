@@ -1817,13 +1817,10 @@ class MultinomialModel:
 
         With ``interval='confidence'`` returns a
         :class:`MultinomialPrediction` carrying the same ``(N, K)`` ``mean``
-        probabilities plus delta-method per-class probability standard errors
-        (``std_error``) and simplex-clamped confidence bounds (``mean_lower`` /
-        ``mean_upper``) at the requested ``level``. The bounds come from the
-        softmax-Jacobian delta method ``p_c ± z·SE(p_c)`` against the joint
-        Laplace posterior covariance ``H⁻¹`` (#1101). Available only for
-        REML-fitted models (which carry the covariance); a model without stored
-        covariance raises.
+        probabilities, the posterior standard deviation of each (``std_error``)
+        and its central interval (``mean_lower`` / ``mean_upper``) at ``level``,
+        built on the log-odds scale. A row that can publish no interval carries
+        NaN there.
         """
         headers, rows, _ = normalize_table(data)
         if interval is None:
@@ -1841,21 +1838,12 @@ class MultinomialModel:
             )
         if not (0.0 < level < 1.0):
             raise ValueError(f"level must be in (0, 1), got {level}")
-        # Pass the LEVEL, not a z-score. The pyfunction's signature is
-        # `(model_bytes, headers, rows, level = 0.95)` and the Rust side does its
-        # own `standard_normal_quantile(0.5 + 0.5 * level)`. Converting here sent
-        # z = 1.96 in as a "level", so the quantile was taken at 0.5 + 0.98.
         try:
             out = rust_module().predict_multinomial_intervals_pyfunc(
                 self._model_bytes, headers, rows, level
             )
         except Exception as exc:
             raise map_exception(exc) from exc
-        if out.get("prob_se") is None:
-            raise ValueError(
-                "MultinomialModel.predict(interval='confidence'): this model carries no "
-                "posterior covariance (refit with the current REML path to enable intervals)"
-            )
         return MultinomialPrediction(
             classes=self.classes_,
             mean=out["probs"],

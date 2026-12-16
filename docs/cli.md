@@ -114,6 +114,11 @@ mean `E[S(η)]`), and `failure_prob`, all at each row's own exit time. With
 (posterior SD of `survival_prob`), `mean_lower`, and `mean_upper`. A latent
 survival model predicts the survival of each row's own window; its law spans η
 and the window's baseline and has no single η SD, so it omits `eta_std_error`.
+Multinomial predictions write `prob_<class>`, the posterior mean of each class
+probability. With `--uncertainty` they add `prob_se_<class>`, the interval
+`prob_lower_<class>` and `prob_upper_<class>`, and `prob_decline`, which names why
+a row has no interval and is empty elsewhere.
+
 Competing-risks predictions write `eta_<cause>` and `failure_prob_<cause>` (the
 cumulative incidence) per cause and `overall_survival`; with `--uncertainty`,
 each is followed by its `_std_error`, `_lower` and `_upper`.
