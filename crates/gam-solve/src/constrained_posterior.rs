@@ -928,38 +928,68 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
-    /// The constraints near this projected posterior in the coordinates of its face,
-    /// `covariance` being that of its Gaussian and `correction` its moments.
+    /// The constraints of this projected posterior in the coordinates of the face that
+    /// `correction`, its moments, retains.
     fn projected_face(
         &self,
-        covariance: &Array2<f64>,
         correction: &ConstrainedPosteriorCorrection,
     ) -> Result<ProjectedFace, String> {
         let ConstraintLaw::Projected { normals } = &self.law else {
             return Err("a truncated posterior does not move its draws".to_string());
         };
         let rows = constraint_face_candidates(normals.view(), &self.mode, &self.constraints)?;
-        let retained = correction.face();
         let center = self.unconstrained_center()?;
-        let face = ProjectedFace::new(&rows, retained, center, &self.constraints)?;
-        if retained.len() == correction.rows.len() {
-            return Ok(face);
-        }
-        let own = covariance.dot(&self.constraints.a.t());
-        Ok(face.spread_by(&GaussianOnFace::new(own.view(), retained, &self.constraints)?.factor))
+        ProjectedFace::new(&rows, correction.face(), center, &self.constraints)
     }
 
-    /// Move each row of `draws`, a draw of the Gaussian with this `covariance`, to its
-    /// nearest feasible point: a draw of [`ConstraintLaw::Projected`].
+    /// Move each row of `draws`, a draw of this law's Gaussian, to its nearest feasible
+    /// point: a draw of [`ConstraintLaw::Projected`]. `precision` is `Σ⁻¹` of the metric up
+    /// to a factor.
+    ///
+    /// The face that carries the moments moves almost every draw. One that is still outside
+    /// has met a constraint that is too far away for the moments, or too close to a
+    /// combination of the others for the face. The quadratic program over all of them moves
+    /// that draw.
     pub fn project_draws(
         &self,
-        covariance: &Array2<f64>,
+        precision: &Array2<f64>,
         draws: &mut Array2<f64>,
     ) -> Result<(), String> {
-        let Some(correction) = self.correction()? else {
-            return Ok(());
-        };
-        let face = self.projected_face(covariance, correction)?;
+        let drawn = draws.clone();
+        if let Some(correction) = self.correction()? {
+            self.move_along_face(correction, draws)?;
+        }
+        // In the units of the solve, whose tolerance the program answers to.
+        let unit = self.coefficient_unit;
+        let mut constraints = self.constraints.canonicalized()?;
+        let slack = draws.dot(&constraints.a.t()) - &constraints.b;
+        constraints.b /= unit;
+        for (index, slack) in slack.outer_iter().enumerate() {
+            if slack.iter().all(|&value| value >= -self.feasibility_tolerance()) {
+                continue;
+            }
+            let start = &drawn.row(index) / unit;
+            let (moved, _) = crate::active_set::solve_quadratic_with_linear_constraints(
+                precision,
+                &precision.dot(&start),
+                &start,
+                &constraints,
+                None,
+            )
+            .map_err(|error| format!("draw {index} of a constrained posterior: {error}"))?;
+            draws.row_mut(index).assign(&(moved * unit));
+        }
+        Ok(())
+    }
+
+    /// Move each row of `draws` to the nearest point that satisfies the constraints as the
+    /// face of `correction` reads them.
+    fn move_along_face(
+        &self,
+        correction: &ConstrainedPosteriorCorrection,
+        draws: &mut Array2<f64>,
+    ) -> Result<(), String> {
+        let face = self.projected_face(correction)?;
         let retained = correction.face();
         let rows = self.constraints.a.select(Axis(0), retained);
         let bounds = self.constraints.b.select(Axis(0), retained);

@@ -50,9 +50,11 @@ const BINS: usize = 2048;
 /// two edge integrals loses `ε·sd/w`.
 const POINT_BIN: f64 = 1e-3;
 
-/// Half-width of a [`NodeHistogram`] in standard deviations of what it bins. A
-/// log-concave law, which every projection of a truncated Gaussian is, keeps at
-/// most `e^{1−16} < 4e-7` of its mass outside; it is counted in the end bins.
+/// Half-width of a [`NodeHistogram`] in standard deviations. A log-concave law, which
+/// every projection of a truncated Gaussian is, keeps at most `e^{1−16} < 4e-7` of its
+/// mass outside that many of its own; it is counted in the end bins. A law with most of
+/// its mass on a bound is no such law, and is binned in those of
+/// [`ProjectedFace::deviation`](super::projected_face::ProjectedFace::deviation).
 const HISTOGRAM_REACH: f64 = 16.0;
 
 /// Every scalar projection of one constrained posterior (see the module doc).
@@ -111,6 +113,8 @@ struct PendingProjection {
     mean: f64,
     /// `Var((Gᵀc)ᵀu)`.
     node_variance: f64,
+    /// The standard deviation that bounds the tails of `(Gᵀc)ᵀu`.
+    deviation: f64,
 }
 
 impl<'a> ConstrainedProjectionLaw<'a> {
@@ -266,13 +270,22 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 lift: lift.to_owned(),
                 residual_sd: residual_variance.sqrt(),
                 node_variance: f64::NAN,
+                deviation: f64::NAN,
             });
         }
         if let (Some(truncation), false) = (&self.truncation, pending.is_empty()) {
             let cubature = truncation.cubature()?;
+            let moved = match cubature.rule.projected_face() {
+                Some(face) => Some((face, face.widening()?)),
+                None => None,
+            };
             for projection in &mut pending {
                 projection.node_variance =
                     projection.lift.dot(&cubature.covariance.dot(&projection.lift));
+                projection.deviation = match moved {
+                    Some((face, width)) => face.deviation(projection.lift.view(), width),
+                    None => projection.node_variance.max(0.0).sqrt(),
+                };
             }
             let normal_mean =
                 &truncation.normal_center + &truncation.correction.normal_mean_shift;
@@ -352,9 +365,18 @@ impl ProjectionTruncation<'_> {
                         &self.upper_limits,
                         &self.normal_covariance,
                     )?,
-                    ConstraintLaw::Projected { .. } => OrthantRule::projected(
-                        self.geometry.projected_face(self.ambient_covariance, self.correction)?,
-                    ),
+                    ConstraintLaw::Projected { .. } => {
+                        let face = self.geometry.projected_face(self.correction)?;
+                        let retained = self.correction.face();
+                        OrthantRule::projected(if retained.len() == self.correction.rows.len() {
+                            face
+                        } else {
+                            let constraints = &self.geometry.constraints;
+                            let own = self.ambient_covariance.dot(&constraints.a.t());
+                            let own = GaussianOnFace::new(own.view(), retained, constraints)?;
+                            face.spread_by(&own.factor)
+                        })
+                    }
                 };
                 let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;
                 Ok(ProjectionCubature {
@@ -392,9 +414,7 @@ impl ProjectionCubature {
         let offsets = lifts.dot(normal_mean);
         let empty: Vec<NodeHistogram> = projections
             .iter()
-            .map(|projection| {
-                NodeHistogram::empty(projection.mean, projection.node_variance.max(0.0).sqrt())
-            })
+            .map(|projection| NodeHistogram::empty(projection.mean, projection.deviation))
             .collect();
         let mut total = empty.clone();
         let mut total_log_scale = f64::NEG_INFINITY;

@@ -2300,8 +2300,8 @@ pub fn standard_normal_quantile_from_tails(lower: f64, upper: f64) -> f64 {
         let horner = |c: &[f64; 8]| c.iter().fold(0.0, |value, &next| value * x + next);
         horner(numerator) / horner(denominator)
     }
-    // `p − ½`, formed from both tails: exact where it is small.
-    let centred = 0.5 * (lower - upper);
+    // `p − ½`, from the smaller tail: a number below one half is held with one bit more.
+    let centred = if lower < upper { lower - 0.5 } else { 0.5 - upper };
     if centred.abs() <= 0.425 {
         return centred
             * ratio(
@@ -4445,7 +4445,9 @@ mod tests {
     fn normal_quantile_is_ulp_accurate_through_the_median() {
         // `[p, Φ⁻¹(p)]`, the second entry correctly rounded from a 50-digit
         // `sqrt(2)·erfinv(2p − 1)` evaluated at the EXACT binary `p`.
-        const CENTRAL_REFERENCE: [[f64; 2]; 19] = [
+        const CENTRAL_REFERENCE: [[f64; 2]; 21] = [
+            [0.49999999999999994, -1.3914582123358836e-16],
+            [0.4999999999999944, -1.4053727944592423e-14],
             [0.5000000000000284, 7.124266047159724e-14],
             [0.4999999999999716, -7.124266047159724e-14],
             [0.5000000009313226, 2.3344794983332983e-09],

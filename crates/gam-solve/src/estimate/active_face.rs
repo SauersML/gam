@@ -147,6 +147,63 @@ mod tests {
     use gam_terms::smooth::BlockwisePenalty;
     use ndarray::array;
 
+    /// The fit of `y` on the columns of `x`, the second under a ridge and the third
+    /// under `sign·β₂ ≥ 0`.
+    fn bounded_fit(
+        x: &Array2<f64>,
+        y: &Array1<f64>,
+        family: LikelihoodSpec,
+        sign: f64,
+    ) -> UnifiedFitResult {
+        let bound = gam_problem::LinearInequalityConstraints::new(
+            array![[0.0, 0.0, sign]],
+            array![0.0],
+        )
+        .expect("one bound on one coefficient");
+        let options = FitOptions {
+            compute_inference: true,
+            max_iter: 200,
+            tol: 1e-10,
+            nullspace_dims: vec![0],
+            linear_constraints: Some(bound),
+            ..FitOptions::default()
+        };
+        fit_gamwith_heuristic_log_lambdas(
+            x.clone(),
+            y.view(),
+            Array1::ones(y.len()).view(),
+            Array1::zeros(y.len()).view(),
+            &[BlockwisePenalty::new(1..2, array![[1.0]])],
+            None,
+            family,
+            &options,
+        )
+        .expect("a bounded fit")
+    }
+
+    /// A slope that may not rise under counts that do is zero, and what is left of the model
+    /// has an intercept, so it fits the total of the counts. The curvature at the fit without
+    /// the bound, thousands of standard deviations away, would miss it.
+    #[test]
+    fn a_bound_far_from_the_free_fit_keeps_the_total_of_the_counts() {
+        let n = 400;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            1 => (3.0 * i as f64).sin(),
+            _ => 2.0 * i as f64 / (n - 1) as f64 - 1.0,
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            (1.5 + 0.3 * x[[i, 1]] + 1.5 * x[[i, 2]]).exp().round()
+        });
+        let family =
+            LikelihoodSpec::new(ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log));
+        let fit = bounded_fit(&x, &y, family, -1.0);
+        let beta = fit.beta_flat();
+        assert_eq!(beta[2], 0.0, "the slope sits on its bound");
+        let total = x.dot(&beta).mapv(f64::exp).sum();
+        assert!((total / y.sum() - 1.0).abs() < 1e-6, "{total} against {}", y.sum());
+    }
+
     /// `β₂ ≥ 0` binds, so the degrees of freedom are those of the ridge fit on the other
     /// two columns, while `σ̂²` is that of the fit without the bound.
     #[test]
@@ -160,31 +217,11 @@ mod tests {
         let y = Array1::from_shape_fn(n, |i| {
             1.0 + 1.5 * x[[i, 1]] - 0.6 * x[[i, 2]] + 0.3 * (1.7 * (i * i) as f64).sin()
         });
-        let options = FitOptions {
-            compute_inference: true,
-            max_iter: 200,
-            tol: 1e-10,
-            nullspace_dims: vec![0],
-            linear_constraints: Some(
-                gam_problem::LinearInequalityConstraints::new(array![[0.0, 0.0, 1.0]], array![0.0])
-                    .expect("one bound on one coefficient"),
-            ),
-            ..FitOptions::default()
-        };
-        let fit = fit_gamwith_heuristic_log_lambdas(
-            x.clone(),
-            y.view(),
-            Array1::ones(n).view(),
-            Array1::zeros(n).view(),
-            &[BlockwisePenalty::new(1..2, array![[1.0]])],
-            None,
-            LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            &options,
-        )
-        .expect("a bounded Gaussian fit");
+        let family = LikelihoodSpec::new(
+            ResponseFamily::Gaussian,
+            InverseLink::Standard(StandardLink::Identity),
+        );
+        let fit = bounded_fit(&x, &y, family, 1.0);
 
         let free = x.slice(s![.., 0..2]);
         let gram = free.t().dot(&free);

@@ -5334,7 +5334,7 @@ pub struct UnifiedFitResult {
     /// still deserializes as `Some`. The key itself stays mandatory: a payload
     /// that omits it is malformed, not a fit whose criterion is absent.
     reml_score: Option<f64>,
-    /// Stable quadratic penalty term βᵀSβ, including any solver ridge quadratic.
+    /// The quadratic penalty `βᵀSβ` of the published coefficients.
     pub stable_penalty_term: f64,
     /// Public objective value reported for the fit. For REML/LAML fits this is
     /// the same complete objective as `reml_score`, not `-ℓ + penalty + reml_score`,

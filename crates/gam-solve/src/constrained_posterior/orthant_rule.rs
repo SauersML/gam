@@ -1194,6 +1194,14 @@ impl OrthantRule {
         }
     }
 
+    /// The face a projected rule moves its nodes on.
+    pub(super) fn projected_face(&self) -> Option<&ProjectedFace> {
+        match &self.nodes {
+            NodeLaw::Truncated(_) => None,
+            NodeLaw::Projected(face) => Some(face),
+        }
+    }
+
     pub(super) fn replicates(&self) -> usize {
         self.shifts.len()
     }

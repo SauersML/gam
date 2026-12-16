@@ -90,14 +90,15 @@ impl ResponseUnits {
         self.center / self.scale
     }
 
-    /// The finished fit of the response as given, from the one in these units. `rows`
-    /// is the number of rows of positive weight.
+    /// The finished fit of the response as given, from the one in these units, where its
+    /// linear predictor is `eta`. `rows` is the number of rows of positive weight.
     ///
     /// Precisions, degrees of freedom and `λ̂` have no response units. The inner
     /// solve's gradients and KKT residuals stay in the units their tolerances hold in.
     pub(super) fn restore(
         &self,
         fit: &mut ExternalOptimResult,
+        eta: ArrayView1<'_, f64>,
         rows: usize,
     ) -> Result<(), EstimationError> {
         let &Self {
@@ -114,6 +115,7 @@ impl ResponseUnits {
             }
         };
         locate(&mut fit.beta);
+        fit.max_abs_eta = inf_norm(eta.iter().map(|&eta| respond(eta)));
         fit.standard_deviation *= scale;
         fit.deviance *= variance;
         fit.stable_penalty_term *= variance;
@@ -169,11 +171,7 @@ impl ResponseUnits {
             pirls.final_offset *= scale;
             pirls.deviance *= variance;
             pirls.stable_penalty_term *= variance;
-            pirls.max_abs_eta = pirls
-                .final_eta
-                .iter()
-                .fold(0.0_f64, |most, eta| most.max(eta.abs()));
-            fit.max_abs_eta = pirls.max_abs_eta;
+            pirls.max_abs_eta = inf_norm(pirls.final_eta.iter().copied());
             // Both are densities of the response, or neither exists (#2595). The profiled
             // criterion reads the response only through `½ν·ln D_p`, `ν = n − M_p`.
             if let Some(score) = fit.reml_score.as_mut() {

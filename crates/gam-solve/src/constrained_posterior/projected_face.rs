@@ -215,6 +215,21 @@ impl ProjectedFace {
         Ok(squares.iter().fold(0.0f64, |most, &square| most.max(square)).sqrt())
     }
 
+    /// A standard deviation whose normal tails bound, around their mean, those of
+    /// `lift·values` over the nodes. A move to the nearest point lengthens no distance of
+    /// the metric. `width` is what [`Self::widening`] gives.
+    pub(super) fn deviation(&self, lift: ArrayView1<'_, f64>, width: f64) -> f64 {
+        let q = self.dimension();
+        let factor = self.normals.slice(s![..q, ..]);
+        let length = |vector: &Array1<f64>| vector.dot(vector).sqrt();
+        let Some(spread) = &self.spread else {
+            return length(&factor.t().dot(&lift));
+        };
+        let after = factor.t().dot(&lift.slice(s![q..]));
+        let drawn = spread.t().dot(&(factor.t().dot(&lift.slice(s![..q])) + &after));
+        length(&drawn) + width * length(&after)
+    }
+
     /// The number of retained rows, the coordinates of a point.
     pub(super) fn dimension(&self) -> usize {
         self.normals.ncols()
@@ -347,6 +362,7 @@ impl ProjectedFace {
 mod tests {
     use super::super::{ConstrainedPosteriorGeometry, ConstrainedProjectionLaw};
     use super::*;
+    use gam_linalg::triangular::cholesky_solve_matrix;
     use gam_linalg::utils::splitmix64_hash;
     use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
     use ndarray::array;
@@ -458,6 +474,12 @@ mod tests {
         .expect("the moments of the projected law")
     }
 
+    fn inverse(covariance: &Array2<f64>) -> Array2<f64> {
+        let factor = cholesky_factor_in_place(covariance.view(), CholeskyGuard::FiniteStrict)
+            .expect("a definite covariance");
+        cholesky_solve_matrix(&factor, &Array2::eye(covariance.nrows()))
+    }
+
     /// `β₀ ≥ 0` alone leaves `max(β₀, 0)`, and `β₁` follows it by the regression of
     /// `β₁` on `β₀`.
     #[test]
@@ -561,6 +583,57 @@ mod tests {
         assert!(expected > 6.02, "the bound moves the mean by more than the tolerance");
     }
 
+    /// The wider Gaussian moves `β₀` far, and in the metric of the fit `β₁` goes along, to
+    /// a bound that is ten of its standard deviations away in either Gaussian.
+    #[test]
+    fn a_move_reaches_a_row_that_no_draw_does() {
+        let covariance = array![[1.0, -0.9], [-0.9, 1.0]];
+        let constraints = LinearInequalityConstraints::new(Array2::eye(2), array![0.0, -10.0])
+            .expect("two bounds");
+        let geometry = law(&covariance, &array![0.0, 0.0], &array![0.0, 0.0], &constraints);
+        assert_eq!(geometry.correction().expect("moments").expect("a near bound").face(), [0]);
+        let ambient = array![[26.0, -0.9], [-0.9, 1.0]];
+        let wider = geometry
+            .under(ambient.view(), &Array1::zeros(2))
+            .expect("the law of the wider Gaussian");
+        let correction = wider.correction().expect("moments").expect("near bounds");
+        assert_eq!(correction.face().len(), 2, "both bounds hold draws");
+    }
+
+    /// The upper end lies `z − 2.5` standard deviations above a bound that holds 99.4 % of
+    /// the mass, far outside the spread of what is left.
+    #[test]
+    fn an_interval_reaches_past_the_bound_that_holds_the_mass() {
+        let covariance = Array2::<f64>::eye(2);
+        let constraints = LinearInequalityConstraints::new(array![[1.0, 0.0]], array![0.0])
+            .expect("one bound");
+        let geometry = law(&covariance, &array![-2.5, 0.0], &array![0.0, 0.0], &constraints);
+        let (lower, upper) = ConstrainedProjectionLaw::new(&covariance, &geometry)
+            .expect("the law")
+            .equal_tailed_intervals(array![[1.0, 0.0]].view(), 0.999)
+            .expect("an interval")[0];
+        let expected = standard_normal_quantile(0.9995).expect("a normal quantile") - 2.5;
+        assert_eq!(lower, 0.0);
+        assert!((upper - expected).abs() < 0.04, "{upper} against {expected}");
+    }
+
+    /// A bound 4.6 standard deviations away moves no moment, and still holds the draws that
+    /// pass it.
+    #[test]
+    fn a_draw_past_a_bound_the_moments_leave_out_is_moved() {
+        let covariance = array![[4.0, 1.0], [1.0, 2.0]];
+        let constraints = LinearInequalityConstraints::new(array![[1.0, 0.0]], array![0.0])
+            .expect("one bound");
+        let center = array![9.2, -0.3];
+        let geometry = law(&covariance, &center, &center, &constraints);
+        assert!(geometry.correction().expect("moments").is_none(), "out of the moments' reach");
+        let mut draws = array![[-1.0, 0.7], [0.5, 0.7]];
+        geometry.project_draws(&inverse(&covariance), &mut draws).expect("projected draws");
+        for (found, expected) in draws.iter().zip([0.0, 0.95, 0.5, 0.7]) {
+            assert!((found - expected).abs() < 1e-7, "{draws}");
+        }
+    }
+
     /// Rising coefficients whose ends differ by at least one half: five rows on four
     /// independent normals. The certified moments and the interval of a contrast that
     /// no row carries agree with a hundred thousand projected draws, for the law of the
@@ -591,8 +664,9 @@ mod tests {
         )
         .expect("five rows");
         let mut mode = center.clone().insert_axis(Axis(0));
+        let precision = inverse(&covariance);
         law(&covariance, &center, &center, &constraints)
-            .project_draws(&covariance, &mut mode)
+            .project_draws(&precision, &mut mode)
             .expect("the projected centre");
         let of_fit = law(&covariance, &center, &mode.row(0).to_owned(), &constraints);
         let widening = Array2::from_shape_fn((5, 2), |_| 0.5 * normal());
@@ -607,7 +681,7 @@ mod tests {
         for (geometry, covariance, mut draws) in
             [(of_fit, covariance, draws_of_fit), (of_wide, wide, draws_of_wide)]
         {
-            geometry.project_draws(&covariance, &mut draws).expect("projected draws");
+            geometry.project_draws(&precision, &mut draws).expect("projected draws");
             for draw in draws.rows() {
                 let least = (constraints.a.dot(&draw) - &constraints.b)
                     .iter()

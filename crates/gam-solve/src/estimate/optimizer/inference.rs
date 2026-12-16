@@ -73,9 +73,11 @@ pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) outer: &'a OuterResult,
     pub(super) rho: &'a Array1<f64>,
     pub(super) lambdas: &'a Array1<f64>,
-    /// The fit without inequality constraints.
+    /// The fit whose score and Hessian give the reported Gaussian.
     pub(super) pirls: &'a PirlsResult,
-    /// Where the constraints move its mode, if there are any.
+    /// The fit without inequality constraints, whose criterion `ρ̂` minimizes.
+    pub(super) free: &'a PirlsResult,
+    /// Where the constraints move the centre of that Gaussian, if there are any.
     pub(super) nearest: Option<&'a NearestFeasible>,
     /// `H` in the conditioned original basis.
     pub(super) hessian: &'a Array2<f64>,
@@ -83,8 +85,9 @@ pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) railed: &'a [usize],
 }
 
-/// The feasible point nearest to a fit's mode in the metric of its penalized Hessian,
-/// with the constraints, in the transformed basis.
+/// The feasible point nearest to `β − H⁻¹g`, with `g` the penalized score of a fit at its
+/// `β` and `H` its penalized Hessian the metric, and the constraints, in the transformed
+/// basis. It is the mode of a fit that solved under them.
 pub(super) struct NearestFeasible {
     mode: Array1<f64>,
     constraints: pirls::LinearInequalityConstraints,
@@ -101,11 +104,11 @@ impl NearestFeasible {
         )
         .map_err(EstimationError::InvalidInput)?;
         let hessian = fit.stabilizedhessian_transformed.to_dense();
-        let center: &Array1<f64> = fit.beta_transformed.as_ref();
+        let start: &Array1<f64> = fit.beta_transformed.as_ref();
         let (mode, _) = crate::active_set::solve_quadratic_with_linear_constraints(
             &hessian,
-            &hessian.dot(center),
-            center,
+            &(hessian.dot(start) - &fit.penalized_gradient_transformed),
+            start,
             &constraints,
             None,
         )?;
@@ -329,8 +332,8 @@ impl FittedDispersion {
     }
 }
 
-/// The posterior of a fit under inequality constraints: the one of the fit without
-/// them, moved to its nearest feasible point.
+/// The posterior of a fit under inequality constraints: the Gaussian its score and its
+/// Hessian give, moved to its nearest feasible point.
 ///
 /// Its moments are taken in the original basis, from one solve a row and no dense
 /// inverse. Where the dispersion is zero, the moved mode is the whole law.
@@ -347,7 +350,13 @@ pub(super) fn constrained_posterior(
     let center = if dispersion.is_zero {
         mode.clone()
     } else {
-        qs.dot(pirls.beta_transformed.as_ref())
+        // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
+        let step = factor.certified_vector_solve(
+            &pirls.stabilizedhessian_transformed,
+            &pirls.penalized_gradient_transformed,
+            "constrained posterior unconstrained centre",
+        )?;
+        qs.dot(&(pirls.beta_transformed.as_ref() - &step))
     };
     ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, normals)
         .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))
@@ -537,7 +546,7 @@ impl CoefficientCovariance {
         let outcome = fit.state.compute_smoothing_correction_outcome(
             fit.rho,
             fit.lambdas,
-            fit.pirls,
+            fit.free,
             outer.final_gradient().unwrap_or(&no_gradient),
             outer.final_hessian.as_ref(),
             &measured_error,

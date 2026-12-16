@@ -1110,7 +1110,7 @@ fn sample_standard_bounded(
 /// each moved to its nearest feasible point, under the covariance the fit publishes.
 fn sample_projected(
     fit: &gam_solve::estimate::UnifiedFitResult,
-    gauge: &gam_problem::gauge::Gauge,
+    geometry: &gam_solve::estimate::FitGeometry,
     cfg: &NutsConfig,
 ) -> Result<NutsResult, String> {
     let mode = fit.published_covariance_mode();
@@ -1118,8 +1118,9 @@ fn sample_projected(
     let p = covariance.nrows();
     let factor = LaplaceDrawFactor::from_covariance(&covariance, p, mode, "constrained posterior")?;
     let mut draws = gaussian_draws(posterior.unconstrained_center()?, &factor, cfg);
-    posterior.project_draws(&covariance, &mut draws)?;
-    Ok(independent_draws(lift_active_samples_to_saved(draws, gauge)?, mode))
+    posterior.project_draws(geometry.penalized_hessian.as_array(), &mut draws)?;
+    let draws = lift_active_samples_to_saved(draws, &geometry.coefficient_gauge)?;
+    Ok(independent_draws(draws, mode))
 }
 
 /// Posterior draws for a fit whose coefficients carry linear
@@ -1159,7 +1160,7 @@ fn sample_standard_truncated(
             .to_string()
     })?;
     if matches!(constrained.law, ConstraintLaw::Projected { .. }) {
-        return sample_projected(fit, &geometry.coefficient_gauge, cfg);
+        return sample_projected(fit, geometry, cfg);
     }
     // In the units of the solve, whose tolerance the feasible start answers to.
     let unit = constrained.coefficient_unit();

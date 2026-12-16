@@ -3,8 +3,8 @@
 //! models leave a different number of directions unpenalized.
 
 use csv::StringRecord;
-use gam_data::encode_recordswith_inferred_schema;
-use gam_models::fit_orchestration::FitConfig;
+use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_models::fit_orchestration::{FitConfig, FitResult, fit_model, materialize};
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_solve::estimate::UnifiedFitResult;
 
@@ -40,29 +40,27 @@ fn fit_family(
         let [x, t, y] = row(i);
         [x * x_unit, t, response(y), 1.0]
     });
-    fit_rows(family, formula, rows)
+    fit_formula_to_payload(formula.to_string(), &encode(rows), &config(family))
+        .expect("the fit certifies")
+        .fit_result
+        .expect("a standard payload carries its fit")
 }
 
-/// The fit to rows of `[x, z, y, weight]`.
-fn fit_rows(
-    family: &str,
-    formula: &str,
-    rows: impl Iterator<Item = [f64; 4]>,
-) -> UnifiedFitResult {
+/// Rows of `[x, z, y, weight]`.
+fn encode(rows: impl Iterator<Item = [f64; 4]>) -> EncodedDataset {
     let headers = ["x", "z", "y", "w"].map(str::to_string).to_vec();
     let records = rows
         .map(|row| StringRecord::from(row.map(|value| format!("{value:.17e}")).to_vec()))
         .collect();
-    let data = encode_recordswith_inferred_schema(headers, records).expect("encode the fixture");
-    let config = FitConfig {
+    encode_recordswith_inferred_schema(headers, records).expect("encode the fixture")
+}
+
+fn config(family: &str) -> FitConfig {
+    FitConfig {
         family: Some(family.to_string()),
         weight_column: Some("w".to_string()),
         ..FitConfig::default()
-    };
-    fit_formula_to_payload(formula.to_string(), &data, &config)
-        .expect("the fit certifies")
-        .fit_result
-        .expect("a standard payload carries its fit")
+    }
 }
 
 fn score(fit: &UnifiedFitResult) -> f64 {
@@ -112,13 +110,23 @@ fn the_normalizer_of_an_unpenalized_intercept_has_its_closed_form() {
     }
 }
 
-/// A row of weight zero is an absent row, whatever its response.
+/// A row of weight zero is an absent row, whatever its response, also for a caller that
+/// builds its own request and so keeps such rows.
 #[test]
 fn weightless_rows_change_no_statistic_of_the_fit() {
+    let fit_rows = |rows: &mut dyn Iterator<Item = [f64; 4]>| {
+        let (data, config) = (encode(rows), config("gaussian"));
+        let formula = "y ~ linear(x) + linear(z, double_penalty=false)";
+        let request = materialize(formula, &data, &config).expect("a request").request;
+        let FitResult::Standard(result) = fit_model(request).expect("the fit certifies") else {
+            panic!("a standard formula gave another kind of fit");
+        };
+        result.fit
+    };
     let weighted = || (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, y, 1.0]);
     let weightless = (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, 9.0 - y, 0.0]);
-    let alone = fit_rows("gaussian", LARGE, weighted());
-    let padded = fit_rows("gaussian", LARGE, weighted().chain(weightless));
+    let alone = fit_rows(&mut weighted());
+    let padded = fit_rows(&mut weighted().chain(weightless));
     assert_eq!(padded.training_sample_size(), ROWS);
     let statistics = |fit: &UnifiedFitResult| {
         [

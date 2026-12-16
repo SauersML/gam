@@ -10,11 +10,13 @@
 //! 4. its inference ([`inference`], [`identified_rank`]), from the certified factors
 //!    in [`inference_factor`].
 //!
-//! Inequality constraints on the coefficients enter at the fourth stage. The search,
-//! the accepted fit and the dispersion are those of the fit without them, and the
-//! reported posterior is the Gaussian of that fit moved to its nearest feasible point
-//! ([`ConstraintLaw::Projected`](crate::constrained_posterior::ConstraintLaw)). The
-//! coefficients are its mean, and the likelihood is read there.
+//! Inequality constraints on the coefficients enter at the third stage. The search and
+//! the dispersion are those of the fit without them, and the reported posterior is a
+//! Gaussian moved to its nearest feasible point
+//! ([`ConstraintLaw::Projected`](crate::constrained_posterior::ConstraintLaw)). For a
+//! Gaussian response it is the one of that fit. The curvature of any other likelihood
+//! moves with the coefficients, so there it is the one the score and the Hessian give at
+//! the constrained mode. The coefficients are the mean, and the likelihood is read there.
 
 use super::*;
 use crate::estimate::prefit::{
@@ -22,6 +24,7 @@ use crate::estimate::prefit::{
     reject_prefit_unpenalized_rank_deficiency,
 };
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
+use gam_linalg::utils::inf_norm;
 use gam_problem::rho_posterior::{RhoPosteriorNotComputed, RhoPosteriorOutcome};
 use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::Ordering;
@@ -261,13 +264,19 @@ pub(crate) fn optimize_external_design_with_specs(
         outer.final_grad_norm = Some(finalgrad_norm);
     }
 
-    let accepted = accept_fit(&state, &cfg, y, w, offset, &rho)?;
+    let gaussian = cfg.likelihood.spec.is_gaussian_identity();
+    let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
+    let constrained = constraints
+        .as_ref()
+        .filter(|_| !gaussian)
+        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
+        .transpose()?;
+    let accepted = constrained.as_ref().unwrap_or(&free);
     let nearest = constraints
         .as_ref()
-        .map(|constraints| NearestFeasible::to(&accepted, constraints))
+        .map(|constraints| NearestFeasible::to(accepted, constraints))
         .transpose()?;
     let rows = crate::model_types::weighted_row_count(w);
-    let gaussian = cfg.likelihood.spec.is_gaussian_identity();
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
     let residual_sum_of_squares = |eta: ArrayView1<'_, f64>| {
@@ -283,7 +292,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
     let needs_factors = opts.compute_inference || constraints.is_some();
     let penalized_hessian = if needs_factors {
-        map_hessian_to_original_basis(&accepted)?
+        map_hessian_to_original_basis(accepted)?
     } else {
         Array2::zeros((0, 0))
     };
@@ -311,7 +320,8 @@ pub(crate) fn optimize_external_design_with_specs(
         outer: &outer,
         rho: &rho,
         lambdas: &lambdas,
-        pirls: &accepted,
+        pirls: accepted,
+        free: &free,
         nearest: nearest.as_ref(),
         hessian: &penalized_hessian,
         railed: &railed,
@@ -324,12 +334,11 @@ pub(crate) fn optimize_external_design_with_specs(
     let edf = factors.as_ref().map_or(0.0, |factors| factors.edf.edf_total);
     // What the constraints take out of the fit is not noise, so a profiled `σ̂²` is
     // that of the fit without them.
-    let free_edf = match &nearest {
-        Some(_) => {
-            let free = AcceptedFit { nearest: None, ..fit };
-            ModeFactors::at(&free, y.len(), false)?.edf.edf_total
-        }
-        None => edf,
+    let free_edf = if gaussian && nearest.is_some() {
+        let free = AcceptedFit { nearest: None, ..fit };
+        ModeFactors::at(&free, y.len(), false)?.edf.edf_total
+    } else {
+        edf
     };
     let dispersion = FittedDispersion::of(
         &accepted.likelihood,
@@ -339,7 +348,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let constrained_posterior = match (&constraints, &nearest, &factors) {
         (Some(constraints), Some(nearest), Some(factors)) => {
             Some(inference::constrained_posterior(
-                &accepted,
+                accepted,
                 nearest,
                 &factors.transformed,
                 &dispersion,
@@ -502,7 +511,7 @@ pub(crate) fn optimize_external_design_with_specs(
         deviance,
         stable_penalty_term: penalty,
         used_device: accepted.used_device,
-        max_abs_eta: accepted.max_abs_eta,
+        max_abs_eta: inf_norm(eta.iter().copied()),
         geometry: needs_factors.then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta.len()]),
             penalized_hessian: penalized_hessian.into(),
@@ -519,7 +528,7 @@ pub(crate) fn optimize_external_design_with_specs(
         reml_score: (!dispersion.is_zero)
             .then(|| outer.final_value + conditioning.criterion_shift()),
         artifacts: FitArtifacts {
-            pirls: Some(accepted),
+            pirls: Some(constrained.unwrap_or(free)),
             criterion_certificate: outer.criterion_certificate,
             lower_face_probe,
             rho_posterior,
@@ -545,7 +554,7 @@ pub(crate) fn optimize_external_design_with_specs(
         fitted_link,
     };
     if let Some(units) = units {
-        units.restore(&mut result, rows)?;
+        units.restore(&mut result, eta.view(), rows)?;
     }
     conditioning.backtransform_external_result(result)
 }
@@ -556,6 +565,7 @@ pub(crate) fn optimize_external_design_with_specs(
 fn accept_fit(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
+    constraints: Option<&pirls::LinearInequalityConstraints>,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
@@ -591,7 +601,7 @@ fn accept_fit(
                 reparam_invariant: None,
                 p: state.x().ncols(),
                 coefficient_lower_bounds: None,
-                linear_constraints_original: None,
+                linear_constraints_original: constraints,
             },
             &config,
             start,
