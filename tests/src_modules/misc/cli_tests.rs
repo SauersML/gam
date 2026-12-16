@@ -5302,16 +5302,6 @@ fn parse_link_choice_rejects_flexible_blended_link() {
     );
 }
 
-#[test]
-fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
-    let choice = parse_link_choice(None, true)
-        .expect("parse flexible shorthand")
-        .expect("link choice");
-    assert!(matches!(choice.mode, LinkMode::Flexible));
-    assert!(matches!(choice.link, LinkFunction::Probit));
-    assert!(choice.mixture_components.is_none());
-}
-
 fn parse_survival_inverse_link(
     link: &str,
     mixture_rho: Option<&str>,
@@ -5440,7 +5430,7 @@ fn parse_survival_inverse_link_supports_loglog_and_cauchit() {
 
 #[test]
 fn flexible_link_injects_default_linkwiggle_config() {
-    let link_choice = parse_link_choice(Some("flexible(logit)"), false)
+    let link_choice = parse_link_choice(Some("flexible(logit)"))
         .expect("parse flexible link choice");
     let cfg = effectivelinkwiggle_formulaspec(None, link_choice.as_ref())
         .expect("flexible link should inject wiggle config");
