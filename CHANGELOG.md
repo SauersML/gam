@@ -24,9 +24,9 @@
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
-  smooths have to explain now counts as an exact fit. An offset and terms without a penalty are left
-  out of that measure, so a large one no longer flattens the smooth beside it. A steep trend inside
-  `s(x)` does count: detail smaller than about 1e-4 of it is lost, and `x + s(x)` keeps it.
+  penalized terms have to explain now counts as an exact fit. An offset is left out of that measure,
+  so a large one no longer flattens the smooth beside it. A steep trend does count, inside `s(x)` or
+  as a linear term, which has a penalty by default: detail smaller than about 1e-4 of it is lost.
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
