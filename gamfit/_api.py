@@ -328,9 +328,20 @@ def fit(
         parameter near ``shape / rate``. Read by standard fits and by the survival
         likelihoods ``"transformation"`` and ``"weibull"``; other fits refuse it.
     config:
-        Request fields that have no dedicated keyword, such as
-        ``group_metadata``. A key that
-        duplicates a dedicated keyword is refused.
+        Request fields that have no keyword of their own; a key that has one is refused.
+
+        - Survival fits: ``time_num_internal_knots`` (default 8) and ``time_degree`` (3) of the
+          baseline's spline over log time. ``threshold_time_k`` and ``sigma_time_k`` let the
+          location and the scale of a ``"location-scale"`` fit change over follow-up, with that
+          many basis functions, and ``slope_time_k`` the slope of a ``"marginal-slope"`` fit.
+          ``survival_distribution`` is the residual law of a ``"location-scale"`` fit,
+          ``"gaussian"`` (the default), ``"logistic"`` or ``"gumbel"``.
+        - Marginal-slope fits: ``latent_measure``, ``declared_latent_law`` and
+          ``frozen_score``, see ``docs/marginal-slope.md``.
+        - ``family="transformation-normal"``: ``transformation_normal_config`` holds the options
+          of the response's basis, named as in :class:`CtnStage1`.
+        - ``gpu``, see ``docs/gpu_acceleration.md``.
+        - ``group_metadata``, a mapping that is saved with the model.
     smooths:
         Settings of the formula's smooth terms, by the term's column (``"x"``) or tuple of
         columns (``("lat", "lon")``), in the order of the formula: a smooth from
