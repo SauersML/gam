@@ -26,6 +26,7 @@ fn clean_criterion() -> OuterCriterionCertificate {
         curvature_floor: None,
         criterion_error: None,
         value_band: None,
+        starts_not_compared: Vec::new(),
     }
 }
 

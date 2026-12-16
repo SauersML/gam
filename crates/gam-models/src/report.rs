@@ -228,6 +228,8 @@ pub struct CriterionCertificateRow {
     pub railed_facts: Vec<(usize, f64, f64, f64, f64)>,
     pub stationary: bool,
     pub clean: bool,
+    /// Starts of the smoothing search whose value could not be compared with this one.
+    pub starts_not_compared: Vec<usize>,
 }
 
 pub struct CoefficientRow {
@@ -575,7 +577,7 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
     // optimum. A stationarity flag here names the broken criterion the moment
     // it is introduced, so surface it loudly.
     if let Some(cert) = &input.criterion_certificate {
-        let cert_value = if cert.clean {
+        let mut cert_value = if cert.clean {
             format!(
                 "<span class=\"conv-ok\">stationary</span> ({})",
                 cert.stationarity.rendered_metrics(true)
@@ -617,6 +619,13 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
                 esc(&flags.join("; "))
             )
         };
+        if !cert.starts_not_compared.is_empty() {
+            cert_value.push_str(&format!(
+                " <span class=\"conv-warn\">\u{26A0} not compared with the values that starts {:?} \
+                 of the smoothing search reached</span>",
+                cert.starts_not_compared
+            ));
+        }
         summary_pairs.push(("Optimality Certificate", cert_value));
     }
 
@@ -1652,6 +1661,7 @@ mod tests {
             railed_facts: vec![(3, 29.994, -30.0, 30.0, 0.5)],
             stationary: true,
             clean: false,
+            starts_not_compared: Vec::new(),
         });
         let html = render_html(&input).unwrap();
         assert!(
@@ -1681,6 +1691,7 @@ mod tests {
             railed_facts: Vec::new(),
             stationary: true,
             clean: true,
+            starts_not_compared: Vec::new(),
         });
         let html = render_html(&input).unwrap();
         assert!(html.contains("|g|=2.000e-9"));
@@ -1703,6 +1714,7 @@ mod tests {
             railed_facts: Vec::new(),
             stationary: true,
             clean: true,
+            starts_not_compared: Vec::new(),
         });
         let html = render_html(&input).unwrap();
         assert!(html.contains("fixed-point"));

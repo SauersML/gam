@@ -6185,6 +6185,7 @@ fn strict_curvature_requirement_does_not_reinterpret_floor_clearance_as_psd() {
         }),
         criterion_error: None,
         value_band: None,
+        starts_not_compared: Vec::new(),
     };
     assert!(
         floor_cleared.certifies(),
@@ -6236,6 +6237,7 @@ fn strict_curvature_requirement_does_not_reinterpret_floor_clearance_as_psd() {
         curvature_floor: None,
         criterion_error: None,
         value_band: None,
+        starts_not_compared: Vec::new(),
     };
     assert!(
         !certificate_meets_curvature_requirement(

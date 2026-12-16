@@ -1391,6 +1391,11 @@ pub struct OuterCriterionCertificate {
     /// band, and for a certificate stored before this field existed.
     #[serde(default)]
     pub value_band: Option<f64>,
+    /// The other starts of the same multistart that reached a value which could not be
+    /// compared with this one, because the criterion left out directions there or here by an
+    /// amount that is not known. One of them may be the better point. It decides no verdict.
+    #[serde(default)]
+    pub starts_not_compared: Vec<usize>,
 }
 
 /// The error the certified criterion value carries (#3331), in the
@@ -1759,8 +1764,13 @@ impl OuterCriterionCertificate {
             ),
             _ => String::new(),
         };
+        let not_compared = if self.starts_not_compared.is_empty() {
+            String::new()
+        } else {
+            format!(" starts_not_compared={:?}", self.starts_not_compared)
+        };
         format!(
-            "{stationarity} hessian_psd={}{curvature_detail} curvature_source={curvature_source} railed={} → {verdict}",
+            "{stationarity} hessian_psd={}{curvature_detail} curvature_source={curvature_source} railed={}{not_compared} → {verdict}",
             self.curvature, railed,
         )
     }
@@ -2105,6 +2115,7 @@ mod tests_certification_refusal_2550 {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         }
     }
 
@@ -2217,6 +2228,7 @@ mod tests_certification_refusal_2550 {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         assert!(matches!(
             certificate.refusal(),
@@ -2228,6 +2240,18 @@ mod tests_certification_refusal_2550 {
             !summary.contains("CURVATURE"),
             "curvature is admissible here and must not be named: {summary}"
         );
+    }
+
+    /// A start that could not be compared is named and decides nothing.
+    #[test]
+    fn a_start_that_could_not_be_compared_is_named_and_changes_no_verdict() {
+        let mut certificate = certifying(vec![proven_rail(0, 4.25)]);
+        assert!(certificate.certifies() && !certificate.summary().contains("not_compared"));
+        let clean = certificate.is_clean();
+        certificate.starts_not_compared = vec![1, 3];
+        assert!(certificate.certifies() && certificate.is_clean() == clean);
+        let summary = certificate.summary();
+        assert!(summary.contains("starts_not_compared=[1, 3]"), "{summary}");
     }
 
     /// A rail certificate with no rail at all is its own refusal, not a
@@ -2320,6 +2344,7 @@ mod rail_tail_evidence_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         }
     }
 
@@ -4282,6 +4307,7 @@ mod assembly_inner_status_gate_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         });
         parts.outer_gradient_norm = Some(2e-7);
         parts.outer_iterations = 7;
@@ -4333,6 +4359,7 @@ mod assembly_inner_status_gate_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         });
         parts.outer_gradient_norm = Some(2e-7);
         parts.outer_iterations = 7;
@@ -4522,6 +4549,7 @@ mod assembly_inner_status_gate_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         let encoded = serde_json::to_value(&certificate).expect("serialize the certificate");
         let decoded: OuterCriterionCertificate =
@@ -4578,6 +4606,7 @@ mod assembly_inner_status_gate_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         assert_eq!(
             search_seed_from(log_lambdas.clone(), Some(&certificate)),
@@ -4814,6 +4843,7 @@ mod assembly_inner_status_gate_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         });
         parts.outer_gradient_norm = Some(0.0);
         parts.outer_iterations = 1;
@@ -7465,6 +7495,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
                 curvature_floor: None,
                 criterion_error: None,
                 value_band: None,
+                starts_not_compared: Vec::new(),
             }
         };
         for (evidence, expected) in [
@@ -7564,6 +7595,7 @@ mod curvature_evidence_serialized_contract_2561_tests {
                 curvature_floor: None,
                 criterion_error: None,
                 value_band: None,
+                starts_not_compared: Vec::new(),
             }
         };
         let measured = certificate_with(CurvatureEvidence::Measured { psd: true });

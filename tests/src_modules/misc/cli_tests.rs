@@ -407,6 +407,7 @@ mod tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         UnifiedFitResult::try_from_parts(gam::estimate::UnifiedFitResultParts {
             blocks: vec![gam::estimate::FittedBlock {
@@ -520,6 +521,7 @@ mod tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         let result = UnifiedFitResult::try_from_parts(gam::estimate::UnifiedFitResultParts {
             blocks: vec![gam::estimate::FittedBlock {
@@ -719,6 +721,7 @@ fn saved_fit_summary_fixture() -> SavedFitSummary {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         }),
     }
 }
@@ -3861,6 +3864,7 @@ fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
                 curvature_floor: None,
                 criterion_error: None,
                 value_band: None,
+                starts_not_compared: Vec::new(),
             }),
             ..Default::default()
         },
@@ -3942,6 +3946,7 @@ fn core_saved_fit_result_json_roundtripswith_finite_summary() {
                 curvature_floor: None,
                 criterion_error: None,
                 value_band: None,
+                starts_not_compared: Vec::new(),
             }),
         },
     ).expect("saved fit reconstruction");

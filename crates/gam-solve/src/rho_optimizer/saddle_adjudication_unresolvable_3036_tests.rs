@@ -240,6 +240,7 @@ fn an_unresolvable_certificate_is_admissible_and_publishes_null_3036() {
         curvature_floor: None,
         criterion_error: None,
         value_band: None,
+        starts_not_compared: Vec::new(),
     };
     assert_eq!(certificate.hessian_psd(), None);
     assert_eq!(

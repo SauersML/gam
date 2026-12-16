@@ -390,8 +390,10 @@ class Summary:
         ``outer`` is ``None`` when no smoothing coordinate was optimized (there
         is no outer stationarity equation, which is *not* the same as a zero
         gradient), else a mapping carrying ``kind``, ``gradient_norm``,
-        ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd`` and
-        ``lambdas_railed``. The projected norm and the bound are in the same
+        ``projected_gradient_norm``, ``stationarity_bound``, ``hessian_psd``,
+        ``lambdas_railed`` and ``starts_not_compared`` (starts of the smoothing search
+        whose value could not be compared with the published one). The projected norm
+        and the bound are in the same
         gauge, so a caller can impose a tolerance of their own without reading a
         log. ``None`` for routes that certify no optimizer (the O(n) spline
         scan).
@@ -491,7 +493,8 @@ class Summary:
     #: ``outer_cost_evals``, ``inner_pirls_solves``, and ``outer`` — the last being
     #: ``None`` when no smoothing coordinate was optimized, else a mapping with
     #: ``kind``, ``gradient_norm``, ``projected_gradient_norm``,
-    #: ``stationarity_bound``, ``hessian_psd`` and ``lambdas_railed``.
+    #: ``stationarity_bound``, ``hessian_psd``, ``lambdas_railed`` and
+    #: ``starts_not_compared``.
     #: ``estimator`` names the objective the coefficients are the mode of:
     #: ``name`` (``"penalized likelihood"`` or ``"penalized likelihood with
     #: Jeffreys prior"``), ``reason`` (why the Jeffreys prior is in it, else

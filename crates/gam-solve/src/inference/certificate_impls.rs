@@ -249,6 +249,7 @@ mod tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         assert_eq!(clean.verdict(), Verdict::Certified);
         assert!(clean.verdict().is_certified());

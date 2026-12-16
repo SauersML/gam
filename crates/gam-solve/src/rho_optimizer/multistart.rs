@@ -19,7 +19,8 @@
 //! value by more than the dominance band, the certified optimum is not the lowest
 //! point the starts found, and the fit is refused instead ([`DominatedWinner`]).
 //! A value that left directions out is compared with what it lacks added
-//! ([`CriterionShortfall`]).
+//! ([`CriterionShortfall`]). Where that is not known, the published certificate names the
+//! starts it could not be compared with.
 //!
 //! Once a second certified run confirms the optimum keep-best would publish, a
 //! seed still searching whose own local model no longer forecasts a value below
@@ -294,6 +295,22 @@ impl SeedEnd {
         let certified = self.outcome.as_ref().ok()?;
         Some(certified.final_value() + self.shortfall.map_or(0.0, |lacks| lacks.amount))
     }
+}
+
+/// The starts other than `published` that reached a value which could not be compared with
+/// the published one, because what one of the two lacks is unknown.
+fn starts_not_compared(ends: &[SeedEnd], published: usize) -> Vec<usize> {
+    let known = ends[published].shortfall.is_some();
+    let reached_a_value = |end: &SeedEnd| match &end.outcome {
+        Ok(_) => true,
+        Err(error) => refused_checkpoint(error).is_some(),
+    };
+    ends.iter()
+        .enumerate()
+        .filter(|&(index, end)| index != published && !(known && end.shortfall.is_some()))
+        .filter(|(_, end)| reached_a_value(end))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// What one seed's run ended with and its wall time, or its panic.
@@ -1298,8 +1315,25 @@ impl OuterProblem {
         let dominated = lowest
             .zip(config)
             .and_then(|(lowest, config)| DominatedWinner::of(&ends, lowest, &config));
-        let outcomes: Vec<_> = ends.into_iter().map(|end| end.outcome).collect();
         let winner = lowest.filter(|_| dominated.is_none());
+        if let Some(winner) = winner {
+            let not_compared = starts_not_compared(&ends, winner);
+            if !not_compared.is_empty() {
+                log::info!(
+                    "[OUTER] {context}: the value seed {winner} is published with could not be \
+                     compared with the values seeds {not_compared:?} reached"
+                );
+            }
+            let certificate = ends[winner]
+                .outcome
+                .as_mut()
+                .ok()
+                .and_then(|certified| certified.result.criterion_certificate.as_mut());
+            if let Some(certificate) = certificate {
+                certificate.starts_not_compared = not_compared;
+            }
+        }
+        let outcomes: Vec<_> = ends.into_iter().map(|end| end.outcome).collect();
         // Every other payload was dropped when the outcomes ruled it out.
         let published = lowest.unwrap_or(0);
         let (payload, published_lane) = held.swap_remove(published).ok_or_else(|| {

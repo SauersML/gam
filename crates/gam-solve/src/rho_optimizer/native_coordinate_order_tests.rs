@@ -46,6 +46,7 @@ fn railed_on_canonical_slot_three() -> OuterCriterionCertificate {
         curvature_floor: None,
         criterion_error: None,
         value_band: None,
+        starts_not_compared: Vec::new(),
     }
 }
 

@@ -1256,6 +1256,7 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
                 curvature_floor: None,
                 criterion_error: None,
                 value_band: None,
+                starts_not_compared: Vec::new(),
             }),
             ..Default::default()
         },

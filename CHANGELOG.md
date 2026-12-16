@@ -17,6 +17,13 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **A Bernoulli marginal-slope fit is refused when another start of its smoothing search ended
+  lower.** The search runs from several starts, and the lowest certified one was published even when
+  a start without a certificate had reached a better point. Values that left directions out at heavy
+  smoothing are compared with the missing amount added. Where that amount is not known, the fit is
+  not refused, and its certificate, summary and report name the starts it could not be compared
+  with (`starts_not_compared`).
+
 - **Left-truncated survival fits start their smoothing search where the criterion has a value**
   (gam#4589). With delayed entry the marginal likelihood can have no value at the seed smoothing,
   and the fit was then refused. The seed is now raised by one e-fold at a time until the criterion

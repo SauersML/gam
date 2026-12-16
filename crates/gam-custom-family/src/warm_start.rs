@@ -891,6 +891,7 @@ mod assembly_convergence_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         let error =
             blockwise_fit_from_parts(parts_with_outer_evidence(1, true, Some(certificate)), &[])

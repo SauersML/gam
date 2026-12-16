@@ -359,6 +359,14 @@ fn convergence_text(convergence: &SummaryConvergence) -> String {
                 write!(text, "; smoothing parameters at a bound: [{railed}]")
                     .expect("writing to a String cannot fail");
             }
+            if !outer.starts_not_compared.is_empty() {
+                write!(
+                    text,
+                    "; NOT compared with the values that starts {:?} of the smoothing search reached",
+                    outer.starts_not_compared
+                )
+                .expect("writing to a String cannot fail");
+            }
         }
     }
     text
@@ -467,6 +475,7 @@ mod tests {
                     stationarity_bound: 1e-6,
                     hessian_psd: Some(true),
                     lambdas_railed: Vec::new(),
+                    starts_not_compared: Vec::new(),
                 }),
                 estimator: SummaryEstimator {
                     name: "penalized likelihood".to_string(),

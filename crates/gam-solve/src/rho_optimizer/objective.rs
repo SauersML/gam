@@ -2496,6 +2496,7 @@ mod native_certificate_index_tests {
             curvature_floor: None,
             criterion_error: None,
             value_band: None,
+            starts_not_compared: Vec::new(),
         };
         criterion_certificate_to_native(&mut certificate, &perm);
         assert_eq!(certificate.lambdas_railed, vec![1, 2, 5]);

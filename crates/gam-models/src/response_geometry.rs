@@ -233,6 +233,7 @@ pub fn fit_shared_tangent_reml(
                 curvature_floor: None,
                 criterion_error: None,
                 value_band: None,
+                starts_not_compared: Vec::new(),
             },
         )
     } else {

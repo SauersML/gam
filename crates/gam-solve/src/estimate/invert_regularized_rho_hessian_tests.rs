@@ -551,6 +551,7 @@ fn certificate_with(
         curvature_floor,
         criterion_error: None,
         value_band: None,
+        starts_not_compared: Vec::new(),
     }
 }
 

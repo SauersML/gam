@@ -501,7 +501,8 @@ fn lacks(amount: f64) -> Lacking {
 /// Lacking 2, the second start's point is worse than the certified one, and the right fit
 /// stands. Lacking 0.5 it is still better, and the wrong fit is refused, as it is without
 /// a correction. When the certified value lacks something itself, it is that much worse.
-/// A run that cannot say what it lacks proves nothing.
+/// A run that cannot say what it lacks proves nothing, and the published certificate says
+/// that the two were not compared.
 #[test]
 fn a_lower_value_that_left_directions_out_is_compared_with_what_it_lacks() {
     let (problem, levels) = problem_with_starts(0.0, &[4.0]);
@@ -538,8 +539,14 @@ fn a_lower_value_that_left_directions_out_is_compared_with_what_it_lacks() {
     };
     assert!((incumbent_value - 0.5).abs() < 1.0e-3 && gap == plateau_value - incumbent_value);
     assert_eq!(search(|| lacks(1.5), || lacks(2.0)).winner, None, "both lack something");
-    assert_eq!(search(|| Lacking(None), || lacks(0.0)).winner, Some(0));
-    assert_eq!(search(|| lacks(0.0), || Lacking(None)).winner, Some(0));
+    let not_compared = |outcome: &MultistartOutcome<Lacking>| {
+        assert_eq!(outcome.winner, Some(0));
+        let published = outcome.outcomes[0].as_ref().expect("the winner certified");
+        published.criterion_certificate().starts_not_compared.clone()
+    };
+    assert_eq!(not_compared(&search(|| lacks(0.0), || lacks(2.0))), Vec::<usize>::new());
+    assert_eq!(not_compared(&search(|| Lacking(None), || lacks(0.0))), vec![1]);
+    assert_eq!(not_compared(&search(|| lacks(0.0), || Lacking(None))), vec![1]);
 }
 
 /// Between two certified runs the same holds: the first start's rail at `V ≈ 1` beats the

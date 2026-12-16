@@ -864,6 +864,7 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         stationarity_bound: certificate.stationarity.bound(),
         hessian_psd: certificate.hessian_psd(),
         lambdas_railed: certificate.lambdas_railed.clone(),
+        starts_not_compared: certificate.starts_not_compared.clone(),
     });
     SummaryConvergence {
         // No outer coordinate was optimized in the `Fixed` arm, so there is no
@@ -1705,6 +1706,9 @@ pub struct SummaryOuterCertificate {
     pub hessian_psd: Option<bool>,
     /// Smoothing coordinates pinned at a box bound at the optimum.
     pub lambdas_railed: Vec<usize>,
+    /// Starts of the smoothing search whose value could not be compared with the published
+    /// one.
+    pub starts_not_compared: Vec<usize>,
 }
 
 
@@ -1859,6 +1863,7 @@ pub fn saved_model_report_input(
                 .collect(),
             stationary: cert.is_stationary(),
             clean: cert.is_clean(),
+            starts_not_compared: cert.starts_not_compared.clone(),
         }
     });
     let smoothing_forensics = smoothing_forensics_rows(&fit, &edf_blocks);
