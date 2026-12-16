@@ -2532,17 +2532,18 @@ pub(crate) fn fit_at_rank(
             let quadrature = quadrature(gauss_hermite, unchecked(refinement));
             return assemble(cohort, spec, frozen_specs, built, fit, &covariance, quadrature);
         }
-        if refinement + 1 > mesh_ceiling {
-            return Err(EventHistoryError::NumericalFailure {
-                reason: format!(
-                    "the fitted coefficients are still moving under mesh refinement at level {refinement}, where every cell is already narrower than the shortest interval this cohort's own breakpoints distinguish; the fit is not resolved by refining time further"
-                ),
-            });
-        }
         let mesh_candidate = build(order, refinement + 1)?;
         let mut mesh = check(&mesh_candidate, &fit, &current_gradient, &covariance, &sd)?;
         mesh.candidate = refinement + 1;
         if mesh.coefficient_shift > spec.quadrature_tolerance {
+            if refinement >= mesh_ceiling {
+                return Err(EventHistoryError::NumericalFailure {
+                    reason: format!(
+                        "mesh refinement {refinement} still moves the fitted coefficients by {:.3} posterior sd at the next level, where every cell is already narrower than the shortest interval this cohort's own breakpoints distinguish; the fit is not resolved by refining time further",
+                        mesh.coefficient_shift
+                    ),
+                });
+            }
             log::debug!(
                 "[event-history] mesh refinement {refinement} moves the coefficients by {:.3} posterior sd at refinement {}; refitting",
                 mesh.coefficient_shift,

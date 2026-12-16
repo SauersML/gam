@@ -199,9 +199,14 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     let transitions = [transition];
     let backward = BackwardKernel::new(&gh, &to, &transitions, None);
     let (inner, _) = gh.normal_rule(q.sqrt() / to.factor[0]);
+    let zero = backward.around(&LogFactor::zero(&0.0));
+    let read = |start: &[f64], values: &[f64]| -> Vec<f64> {
+        let weights = backward.terms(start, &zero, &vec![0.0; to.size()]);
+        backward.terms(start, &zero, values).iter().zip(weights).map(|(term, weight)| term - weight).collect()
+    };
     let ones = vec![1.0; to.size()];
     for i in 0..from.size() {
-        let at_inner = backward.read(&from.state(i), &ones);
+        let at_inner = read(&from.state(i), &ones);
         assert_eq!(at_inner.len(), inner.len());
         for v in at_inner {
             assert!((v - 1.0).abs() < 1e-9, "constant at inner point {i}: {v}");
@@ -213,7 +218,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     let spread = (2.0 * q).sqrt();
     let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.factor[0];
     for i in 0..from.size() {
-        let at_inner = backward.read(&from.state(i), &linear);
+        let at_inner = read(&from.state(i), &linear);
         for (l, &x) in inner.iter().enumerate() {
             let zeta = phi * from.coordinate(i, 0) + spread * x;
             if (zeta - to.centre[0]).abs() < hull {
@@ -918,17 +923,12 @@ fn simulate_latent_cohort(
                 if !at_risk[event.mark] {
                     continue;
                 }
-                match kinds[event.mark] {
-                    MarkKind::Recurrent => events.push(event),
-                    MarkKind::Once => {
-                        at_risk[event.mark] = false;
-                        events.push(event);
-                    }
-                    MarkKind::Terminal => {
-                        exit = event.time;
-                        events.push(event);
-                        break 'steps;
-                    }
+                let (kind, time) = (kinds[event.mark], event.time);
+                at_risk[event.mark] = kind == MarkKind::Recurrent;
+                events.push(event);
+                if kind == MarkKind::Terminal {
+                    exit = time;
+                    break 'steps;
                 }
             }
             for k in 0..atoms {
@@ -6307,7 +6307,7 @@ fn a_measured_mark_moves_the_risk_it_shares_a_state_with_2961() {
     let longer = SubjectHistory { exit: 1.5, ..history(&[(0.4, 140.0), (0.9, 143.0), (1.4, 90.0)]) };
     assert_eq!(risk(&predictor, &longer.prefix(1.0, &kinds).expect("prefix")), high);
     let text = predictor.saved_text().expect("saved");
-    let reloaded = EventHistoryPredictor::from_saved_text(&text).expect("reloaded");
+    let reloaded = EventHistoryPredictor::from_saved_bytes(text.as_bytes()).expect("reloaded");
     assert_eq!(risk(&reloaded, &history(&[(0.4, 140.0), (0.9, 143.0)])), high);
 }
 

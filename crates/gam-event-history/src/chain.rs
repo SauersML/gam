@@ -1641,11 +1641,7 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         Arrival { centre: centre.iter().zip(&steps).map(|(z, step)| z.add(step)).collect(), read: Some((shift, density)) }
     }
 
-    /// `values` on `to`, at every inner point of the state `start`.
-    pub fn read(&self, start: &[S], values: &[S]) -> Vec<S> {
-        self.read_around(&self.arrival(start).centre, values)
-    }
-
+    /// `values` on `to`, at every inner point around `centre`.
     fn read_around(&self, centre: &[S], values: &[S]) -> Vec<S> {
         let offset: Vec<S> = centre.iter().zip(&self.to.centre).map(|(z, mu)| z.sub(mu)).collect();
         let standardised: Vec<S> =
