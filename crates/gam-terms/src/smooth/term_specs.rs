@@ -4356,52 +4356,6 @@ impl LinearFitConditioning {
     }
 }
 
-pub(crate) fn freeze_raw_spatial_metadata(metadata: BasisMetadata, raw_cols: usize) -> BasisMetadata {
-    match metadata {
-        BasisMetadata::ThinPlate {
-            centers,
-            length_scale,
-            periodic,
-            identifiability_transform: None,
-            input_scale,
-            radial_reparam,
-        } => BasisMetadata::ThinPlate {
-            centers,
-            length_scale,
-            periodic,
-            identifiability_transform: Some(Array2::eye(raw_cols)),
-            input_scale,
-            radial_reparam,
-        },
-        BasisMetadata::Duchon {
-            centers,
-            length_scale,
-            periodic,
-            power,
-            nullspace_order,
-            identifiability_transform: None,
-            input_scale,
-            aniso_log_scales,
-            operator_collocation_points,
-            radial_reparam,
-            spectral_basis,
-        } => BasisMetadata::Duchon {
-            centers,
-            length_scale,
-            periodic,
-            power,
-            nullspace_order,
-            identifiability_transform: Some(Array2::eye(raw_cols)),
-            input_scale,
-            aniso_log_scales,
-            operator_collocation_points,
-            radial_reparam,
-            spectral_basis,
-        },
-        other => other,
-    }
-}
-
 pub(crate) fn tensor_product_design_from_sparse_marginals(
     marginal_sparse: &[&SparseColMat<usize, f64>],
 ) -> Result<SparseColMat<usize, f64>, BasisError> {
@@ -6792,6 +6746,11 @@ pub fn build_single_local_smooth_term(
     build_single_local_smooth_term_for(data, term, workspace, SmoothPenaltyDemand::Realize)
 }
 
+/// `length`, given in the data's units, on axes divided by `scale`.
+fn standardized_length(scale: crate::IsotropicScale, length: f64) -> f64 {
+    scale.to_standardized_units(crate::OriginalUnits::new(length)).standardized_value()
+}
+
 /// [`build_single_local_smooth_term`] for a caller that states which parts it
 /// consumes. Under [`SmoothPenaltyDemand::DesignOnly`] a term whose coefficient
 /// chart is already frozen returns no penalties; a numeric or level `by=`
@@ -6859,14 +6818,12 @@ pub(crate) fn build_single_local_smooth_term_for(
             input_scale,
         } => {
             let mut spec_local = spec.clone();
-            let (x, realized_input_scale) = standardize_euclidean_frame(
+            let (x, scale) = standardize_euclidean_frame(
                 select_columns(data, feature_cols)?,
                 *input_scale,
                 &mut spec_local.center_strategy,
             )?;
-            spec_local.length_scale = realized_input_scale
-                .to_standardized_units(crate::OriginalUnits::new(spec.length_scale))
-                .standardized_value();
+            spec_local.length_scale = standardized_length(scale, spec.length_scale);
             if matches!(
                 spec_local.identifiability,
                 SpatialIdentifiability::OrthogonalToParametric
@@ -6877,69 +6834,21 @@ pub(crate) fn build_single_local_smooth_term_for(
                 let err = rewrite_thin_plate_knots_error(err, &term.name, feature_cols.len(), spec);
                 name_thin_plate_outlier_span(err, &term.name, data, feature_cols)
             })?;
-            // Inject the input scale into metadata; also restore the user's
-            // original length_scale (not the σ_geom-compensated one) so a
-            // metadata-driven rebuild that re-applies compensation does not
-            // double-divide. The build may auto-promote to Duchon when
-            // canonical TPS is infeasible (k < polynomial-nullspace size);
-            // in that case patch the Duchon metadata variant so predict-time
-            // round-trips through the same standardized data path.
+            // The metadata keeps lengths in the data's units; a rebuild divides them again.
             match &mut result.metadata {
-                BasisMetadata::ThinPlate {
-                    input_scale: metadata_scale,
-                    length_scale,
-                    ..
-                } => {
-                    *metadata_scale = realized_input_scale;
+                BasisMetadata::ThinPlate { input_scale, length_scale, .. } => {
+                    *input_scale = scale;
                     *length_scale = crate::OriginalUnits::new(spec.length_scale);
                 }
-                BasisMetadata::Duchon {
-                    input_scale: metadata_scale,
-                    length_scale,
-                    ..
-                } => {
-                    // Auto-promotion (canonical TPS infeasible at this (d, k)).
-                    // Since #1091 the promotion does NOT forward the incoming
-                    // σ_geom-compensated `spec_local.length_scale` to the Duchon
-                    // builder — it DISCARDS it and substitutes the geometric mean
-                    // of the center pairwise distances (`promotion_length_scale`,
-                    // the natural radial-kernel scale where κ·r ≈ O(1)). So the
-                    // realized kernel bandwidth recorded in this metadata bears no
-                    // fixed relation to the user's `spec.length_scale`; clobbering
-                    // it to the user-facing value (the pre-#1091 behavior) makes
-                    // freeze→replay re-derive `compensate(spec.length_scale, σ) ≠
-                    // promotion_length_scale`, evaluating the kernel at the wrong
-                    // bandwidth and corrupting the replayed design (#1091 broke the
-                    // e7ff5ed83 freeze contract for the auto-promoted path).
-                    //
-                    // The freeze→replay round trip rebuilds through the Duchon arm,
-                    // which re-applies σ_geom compensation:
-                    //   replay_eff = compensate(metadata.length_scale, σ)
-                    //              = metadata.length_scale / σ_geom.
-                    // For replay_eff to reproduce the realized `promotion_length_scale`
-                    // we must store the UN-compensated value `promotion_length_scale
-                    // · σ_geom`. `compensate(1.0, σ) = 1/σ_geom`, so divide the
-                    // realized scale by it to multiply back through σ_geom. With no
-                    // standardization. Restore original units before freezing.
-                    if let Some(promoted) = *length_scale {
-                        // The promotion builder tagged its output against its
-                        // own `input_scale: ONE`, but the coordinates it saw
-                        // were already standardized by `realized_input_scale`.
-                        // So the value is a STANDARDIZED length wearing the
-                        // builder's local tag; re-base it onto the scale this
-                        // metadata is about to carry. Same arithmetic as
-                        // before (multiply through by σ_geom), now stated as
-                        // the frame conversion it always was.
-                        let promoted = crate::StandardizedUnits::new(promoted.original_value());
-                        *length_scale = Some(realized_input_scale.to_original_units(promoted));
-                    }
-                    *metadata_scale = realized_input_scale;
+                // With too few centers for the thin plate's polynomials the builder takes a
+                // Duchon spline and a length scale of its own, measured between the
+                // standardized centers (#1091).
+                BasisMetadata::Duchon { input_scale, length_scale, .. } => {
+                    *input_scale = scale;
+                    *length_scale = length_scale.map(|own| {
+                        scale.to_original_units(crate::StandardizedUnits::new(own.original_value()))
+                    });
                 }
-                // `build_thin_plate_basis` emits exactly one of the two arms
-                // above (TPS, or its Duchon auto-promotion). Any other metadata
-                // means the standardized-coordinate patch above silently did not
-                // run, which would leave the frozen input scale unset and break
-                // freeze→replay; refuse instead of shipping the unpatched design.
                 _ => {
                     crate::bail_invalid_basis!(
                         "term '{}' thin-plate build produced metadata that is neither ThinPlate \
@@ -6970,7 +6879,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             input_scale,
         } => {
             let mut spec_local = spec.clone();
-            let (x, realized_input_scale) = standardize_euclidean_frame(
+            let (x, scale) = standardize_euclidean_frame(
                 select_columns(data, feature_cols)?,
                 *input_scale,
                 &mut spec_local.center_strategy,
@@ -6979,17 +6888,11 @@ pub(crate) fn build_single_local_smooth_term_for(
             // range in the standardized frame, so only a fresh one is converted.
             // A non-positive range asks for the automatic one and has no units.
             if input_scale.is_none() && spec.length_scale > 0.0 {
-                spec_local.length_scale = realized_input_scale
-                    .to_standardized_units(crate::OriginalUnits::new(spec.length_scale))
-                    .standardized_value();
+                spec_local.length_scale = standardized_length(scale, spec.length_scale);
             }
             let mut result = build_measure_jet_basis(x.view(), &spec_local)?;
-            if let BasisMetadata::MeasureJet {
-                input_scale: metadata_scale,
-                ..
-            } = &mut result.metadata
-            {
-                *metadata_scale = realized_input_scale;
+            if let BasisMetadata::MeasureJet { input_scale, .. } = &mut result.metadata {
+                *input_scale = scale;
             }
             result
         }
@@ -7005,24 +6908,15 @@ pub(crate) fn build_single_local_smooth_term_for(
                 ))
             })?;
             let mut spec_local = spec.clone();
-            let (x, realized_input_scale) = standardize_euclidean_frame(
+            let (x, scale) = standardize_euclidean_frame(
                 select_columns(data, feature_cols)?,
                 *input_scale,
                 &mut spec_local.center_strategy,
             )?;
-            spec_local.length_scale.set_resolved(
-                realized_input_scale
-                    .to_standardized_units(crate::OriginalUnits::new(original_length_scale))
-                    .standardized_value(),
-            );
+            spec_local.length_scale.set_resolved(standardized_length(scale, original_length_scale));
             let mut result = build_matern_basiswithworkspace(x.view(), &spec_local, workspace)?;
-            if let BasisMetadata::Matern {
-                input_scale: metadata_scale,
-                length_scale,
-                ..
-            } = &mut result.metadata
-            {
-                *metadata_scale = realized_input_scale;
+            if let BasisMetadata::Matern { input_scale, length_scale, .. } = &mut result.metadata {
+                *input_scale = scale;
                 *length_scale = crate::OriginalUnits::new(original_length_scale);
             }
             result
@@ -7034,61 +6928,26 @@ pub(crate) fn build_single_local_smooth_term_for(
         } => {
             let mut spec_local = spec.clone();
             let original_length_scale = spec.hybrid_length_scale()?;
-            let (x, realized_input_scale) = standardize_euclidean_frame(
+            let (x, scale) = standardize_euclidean_frame(
                 select_columns(data, feature_cols)?,
                 *input_scale,
                 &mut spec_local.center_strategy,
             )?;
-            // The standardized-frame value replaces the numeric scale only; its
-            // owner (Auto / Fixed) travels with it unchanged.
-            if let (Some(scale), Some(original)) =
+            // Lengths and periods are given in the data's units and move with the axes: against
+            // a period left behind, the seam would not close (#1074).
+            if let (Some(length_scale), Some(original)) =
                 (spec_local.length_scale.as_mut(), original_length_scale)
             {
-                scale.set_resolved(
-                    realized_input_scale
-                        .to_standardized_units(crate::OriginalUnits::new(original))
-                        .standardized_value(),
-                );
+                length_scale.set_resolved(standardized_length(scale, original));
             }
-            // The Duchon input axis is standardized in place above (`x → x/σ`,
-            // scale-only, no centering). A 1-D cyclic boundary `[start, end)`
-            // declared in ORIGINAL covariate units must move into that same
-            // standardized frame, or the periodic wrap in
-            // `build_periodic_duchon_basis_1d` (which the cyclic-boundary
-            // dispatch in `build_duchon_basis_uncached` normalizes onto) folds
-            // the standardized coordinate against an original-unit period: the
-            // seam never closes and the basis silently degrades to
-            // non-periodic (#1074: `duchon(x, periodic=true)` predictions
-            // diverged across the wrap, f(0) ≠ f(2π)). Rescale by the same
-            // 1/σ applied to the data so training and predict share one
-            // periodic geometry.
             if let crate::basis::OneDimensionalBoundary::Cyclic { start, end } =
-                spec_local.boundary.clone()
+                &mut spec_local.boundary
             {
-                spec_local.boundary = crate::basis::OneDimensionalBoundary::Cyclic {
-                    start: realized_input_scale
-                        .to_standardized_units(crate::OriginalUnits::new(start))
-                        .standardized_value(),
-                    end: realized_input_scale
-                        .to_standardized_units(crate::OriginalUnits::new(end))
-                        .standardized_value(),
-                };
+                *start = standardized_length(scale, *start);
+                *end = standardized_length(scale, *end);
             }
-            // The SAME original-units-vs-standardized-frame reasoning applies
-            // to `spec.periodic` (the per-axis period vector the position API
-            // and mixed-periodicity tensor paths use): each declared period is
-            // in original covariate units and must be divided by that axis's
-            // uniform input scale, or the wrap folds standardized coordinates against an
-            // original-unit period (the #1074 seam failure, previously fixed
-            // only for the 1-D `boundary` spelling above).
-            if let Some(periods) = spec_local.periodic.as_mut() {
-                for axis_period in periods {
-                    if let Some(period) = axis_period.as_mut() {
-                        *period = realized_input_scale
-                            .to_standardized_units(crate::OriginalUnits::new(*period))
-                            .standardized_value();
-                    }
-                }
+            for period in spec_local.periodic.iter_mut().flatten().flatten() {
+                *period = standardized_length(scale, *period);
             }
             if matches!(
                 spec_local.identifiability,
@@ -7097,31 +6956,19 @@ pub(crate) fn build_single_local_smooth_term_for(
                 spec_local.identifiability = SpatialIdentifiability::None;
             }
             let mut result = build_duchon_basiswithworkspace(x.view(), &spec_local, workspace)?;
-            if let BasisMetadata::Duchon {
-                input_scale: metadata_scale,
-                length_scale,
-                periodic,
-                ..
-            } = &mut result.metadata
+            if let BasisMetadata::Duchon { input_scale, length_scale, periodic, .. } =
+                &mut result.metadata
             {
-                *metadata_scale = realized_input_scale;
+                *input_scale = scale;
                 *length_scale = original_length_scale.map(crate::OriginalUnits::new);
-                // Same convention as `length_scale`: metadata (and hence the
-                // frozen replay spec design_freezing copies it into) always
-                // stores the period in ORIGINAL covariate units, and the
-                // standardization rescale above recomputes the standardized
-                // period fresh from `input_scale` on EVERY build — fresh fit
-                // and frozen replay alike — so the compensation stays
-                // idempotent with no fit-vs-replay branch. Leaving the
-                // builder-resolved (standardized-frame) period here would
-                // double-divide on replay. The formula declares
-                // periodicity in `spec.periodic` alone; a spec built by hand may
-                // still use `boundary`.
-                if spec.periodic.is_some() || spec.boundary.period().is_some() {
-                    *periodic = spec
-                        .periodic
-                        .clone()
-                        .or_else(|| spec.boundary.period().map(|(_, _, p)| vec![Some(p)]));
+                // A formula states its periods in `periodic`; a spec built by hand may use
+                // `boundary`.
+                if let Some(declared) = spec
+                    .periodic
+                    .clone()
+                    .or_else(|| spec.boundary.period().map(|(_, _, period)| vec![Some(period)]))
+                {
+                    *periodic = Some(declared);
                 }
             }
             result
@@ -7170,29 +7017,29 @@ pub(crate) fn build_single_local_smooth_term_for(
             term.name
         );
     }
-    let p_local = built.design.ncols();
-    let affine_offset = built.affine_offset;
-    let mut metadata = built.metadata.clone();
-    let design_t = built.design;
+    let dim = built.design.ncols();
     if matches!(
         spatial_identifiability_policy(term),
         Some(SpatialIdentifiability::OrthogonalToParametric)
-    ) {
-        metadata = freeze_raw_spatial_metadata(metadata, design_t.ncols());
+    ) && let Some(chart) = chart_slot(&mut built.metadata)
+        && chart.is_none()
+    {
+        *chart = Some(Array2::eye(dim));
     }
-
-    // PCA, constant curvature and spherical harmonics leave the scale of their penalties to
-    // this place.
-    let active_penalties =
-        built.active_penalties.into_iter().map(ActivePenalty::normalized).collect();
-    let linear_constraints = shape_constraint_rows(term, &metadata, p_local)?;
+    let linear_constraints = shape_constraint_rows(term, &built.metadata, dim)?;
     Ok(LocalSmoothTermBuild {
-        dim: p_local,
-        design: design_t,
-        affine_offset,
-        active_penalties,
+        dim,
+        design: built.design,
+        affine_offset: built.affine_offset,
+        // PCA, constant curvature and spherical harmonics leave the scale of their penalties
+        // to this place.
+        active_penalties: built
+            .active_penalties
+            .into_iter()
+            .map(ActivePenalty::normalized)
+            .collect(),
         dropped_penalties: built.dropped_penalties,
-        metadata,
+        metadata: built.metadata,
         linear_constraints,
     })
 }
