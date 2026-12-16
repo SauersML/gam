@@ -2117,7 +2117,9 @@ fn louis_hessian_converges_to_the_computed_curvature_as_the_quadrature_resolves(
 
 /// The forward basis keeps value, slope and curvature where it leaves the hull and
 /// where the end quadratic has taken over, one node gap further out, and it carries
-/// every quadratic exactly on the whole way.
+/// every quadratic exactly on the whole way. Coefficient `k` of a twice
+/// differentiable basis moves across a join by no more than `k + 1` times the next
+/// coefficient on either side times the distance to it, plus its rounding.
 #[test]
 fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
     for order in [3, 5, 9, 21] {
@@ -2125,15 +2127,21 @@ fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
         let (edge, inner) = (gh.nodes[order - 1], gh.nodes[order - 2]);
         for side in [-1.0, 1.0] {
             for join in [edge, 2.0 * edge - inner] {
-                let near = 1e-9;
+                let near = 1e-7;
                 let (below, above) = (
-                    gh.forward_basis(&[side * (join - near)], 2),
-                    gh.forward_basis(&[side * (join + near)], 2),
+                    gh.forward_basis(&[side * (join - near)], 3),
+                    gh.forward_basis(&[side * (join + near)], 3),
                 );
-                for (at, (a, b)) in below.iter().zip(&above).enumerate() {
+                for at in 0..3 * order {
+                    let (k, i, next) = (at / order, at % order, at + order);
+                    let size = (0..4).map(|k| below[k * order + i].abs()).fold(1.0, f64::max);
+                    let allowed = 1.01 * near * (k + 1) as f64 * (below[next].abs() + above[next].abs())
+                        + 8.0 * f64::EPSILON * size;
                     assert!(
-                        (a - b).abs() < 1e-5 * (1.0 + a.abs()),
-                        "order {order}, side {side}, join {join}, entry {at}: {a} before and {b} after"
+                        (below[at] - above[at]).abs() <= allowed,
+                        "order {order}, side {side}, join {join}, coefficient {k} of node {i}: {} before and {} after",
+                        below[at],
+                        above[at]
                     );
                 }
             }
@@ -2150,22 +2158,22 @@ fn the_forward_basis_joins_its_end_quadratic_smoothly_4594() {
 
 /// A subject's log marginal has a continuous slope in the loading where an inner
 /// point crosses the hull's edge (the first history) and where the interpolant meets
-/// a bound (the second). Switched at once, those left steps of 5.5e-4 and 5.9e-4 in
-/// these slopes, a hundred times what a fit's inner solve must reach. The values are
+/// a bound (the second). Switched at once, those left steps of 1.2e-4 and 1.7e-4 in
+/// these slopes, more than a fit's inner solve must reach. The values are
 /// an independent implementation's of the same filter.
 #[test]
 fn a_subjects_marginal_has_no_step_in_its_slope_4594() {
     let times: Vec<f64> = (0..9).map(f64::from).collect();
-    for (order, counts, exposures, expected) in [
-        (5, [1, 1, 0, 0, 0, 0, 1, 1, 1], [0.3, 1.5, 4.0, 1.5, 0.3, 0.3, 4.0, 4.0, 0.3], -12.54031485260915),
-        (7, [1, 1, 1, 0, 0, 0, 0, 0, 1], [0.3, 4.0, 4.0, 0.3, 1.5, 4.0, 1.5, 1.5, 1.5], -12.002922846081987),
+    for (order, start, counts, exposures, expected) in [
+        (5, 1.3, [1, 1, 1, 0, 0, 0, 0, 0, 1], [0.3, 4.0, 4.0, 0.3, 1.5, 4.0, 1.5, 1.5, 1.5], -12.005397658889366),
+        (7, 2.0, [0, 1, 1, 0, 0, 0, 0, 0, 0], [0.3, 0.3, 0.3, 1.5, 4.0, 0.3, 0.3, 1.5, 1.5], -6.359451906365159),
     ] {
         let nodes = subject(&times, &exposures, &counts.map(|count| vec![f64::from(count)]));
         let gh = GaussHermite::new(order).expect("rule");
-        let step = 1e-3;
-        let values: Vec<f64> = (0..16)
+        let step = 2.5e-4;
+        let values: Vec<f64> = (0..61)
             .map(|k| {
-                let loading = 1.3 + step * f64::from(k);
+                let loading = start + step * f64::from(k);
                 subject_marginal(
                     &SubjectInputs {
                         nodes: &nodes,
@@ -2192,7 +2200,7 @@ fn a_subjects_marginal_has_no_step_in_its_slope_4594() {
                 fourth.abs() / (2.0 * step) < 1e-6,
                 "order {order}: a step of {:.1e} in the slope near loading {}",
                 fourth.abs() / (2.0 * step),
-                1.3 + step * (k + 2) as f64
+                start + step * (k + 2) as f64
             );
         }
     }
