@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **The smoothing-corrected covariance of a multi-block fit carries its curvature half** (gam#3229).
+  The correction for the uncertainty of the smoothing parameters has two terms of the same order:
+  the spread of the coefficients, `J V_ρ Jᵀ`, and the mean change of their covariance,
+  `½ tr(V'' V_ρ)`. Families that hand over a finished coefficient mode published both, and
+  `fit_custom_family` published only the first. All routes now share one function, so an
+  unconstrained fit through `fit_custom_family` reports slightly different corrected standard
+  errors. A fit with an active inequality constraint, or with shape hyperparameters beside its
+  smoothing parameters, still carries only the first term.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

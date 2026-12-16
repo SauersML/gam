@@ -176,8 +176,7 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
             outer_gradient_norm: Some(0.0),
             criterion_certificate: None,
             inner_cycles: 0,
-            outer_converged: true,
-            geometry: Some(FitGeometry {
+            geometry: FitGeometry {
                 coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
                 penalized_hessian: Array2::eye(1).into(),
                 constrained_posterior: None,
@@ -185,8 +184,14 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
                     weights: Array1::ones(2),
                     response: Array1::zeros(2),
                 }),
-            }),
-            precomputed_edf: Some((1.0, Vec::new(), vec![1.0], Vec::new(), Vec::new())),
+            },
+            edf: BlockwiseEdf {
+                total: 1.0,
+                by_penalty: Vec::new(),
+                by_block: vec![1.0],
+                penalty_trace: Vec::new(),
+                rank_bound: Vec::new(),
+            },
             joint_log_lambdas: None,
             smoothing_corrected: None,
             smoothing_correction_absence: None,

@@ -182,7 +182,18 @@ pub(crate) fn warm_start_without_cached_inner_for_psi_derivatives(
     })
 }
 
-/// Helper struct mirroring the old `BlockwiseFitResultParts`.
+/// The trace EDF of a blockwise fit ([`custom_family_blockwise_edf`]).
+#[derive(Debug)]
+pub struct BlockwiseEdf {
+    pub total: f64,
+    pub by_penalty: Vec<f64>,
+    pub by_block: Vec<f64>,
+    /// `λ_k·tr(H⁻¹S_k)`, which the per-term decomposition reads (#1219).
+    pub penalty_trace: Vec<f64>,
+    pub rank_bound: Vec<gam_solve::estimate::EdfRankBound>,
+}
+
+/// What [`blockwise_fit_from_parts`] assembles.
 pub struct BlockwiseFitResultParts {
     pub block_states: Vec<ParameterBlockState>,
     pub log_likelihood: f64,
@@ -207,23 +218,10 @@ pub struct BlockwiseFitResultParts {
     /// non-converged and is rejected before result assembly.
     pub criterion_certificate: Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
     pub inner_cycles: usize,
-    pub outer_converged: bool,
-    pub geometry: Option<FitGeometry>,
-    /// Effective degrees of freedom computed by the caller in the *reduced*
-    /// (canonical) coefficient space, where the penalized Hessian is full rank,
-    /// as `(edf_total, edf_by_penalty, block_edf)`. The trace edf is invariant
-    /// under the canonical reparameterization, so computing it in the reduced
-    /// space and reporting it on the raw fit is exact — and it avoids the
-    /// `tr((H_raw + εI)⁻¹ S_raw)` blow-up that a rank-deficient raw-lifted
-    /// Hessian (zero rows/cols on canonicalization-dropped directions) would
-    /// otherwise inject. `None` when the caller has no reduced geometry, in
-    /// which case `blockwise_fit_from_parts` falls back to computing edf from
-    /// whatever geometry it was handed.
-    /// Tuple layout: `(edf_total, edf_by_penalty, block_edf, penalty_trace)`,
-    /// where `penalty_trace[k] = λ_k·tr(H⁻¹S_k)` feeds the per-term EDF
-    /// decomposition `|coeff_range| − Σ tr_k` (issue #1219).
-    pub precomputed_edf:
-        Option<(f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>)>,
+    pub geometry: FitGeometry,
+    /// Taken in the frame where the penalized Hessian has full rank. The trace is
+    /// invariant under the gauge, so it is also the raw fit's.
+    pub edf: BlockwiseEdf,
     /// Selected per-component log-smoothing parameters of the full-width JOINT
     /// penalty at ρ* (gam#1587/#561). Surfaced on `FitArtifacts.joint_log_lambdas`
     /// so a joint-penalized family (the multinomial centered metric) can recover
@@ -396,29 +394,18 @@ pub(crate) fn custom_family_likelihood_curvature_in_gauge(
 /// correct column range), so the trace solve runs in the full joint space and
 /// no per-block offset bookkeeping is required.
 ///
-/// The custom-family path (CTN transformation-normal, Dirichlet, …) builds its
-/// fit through `blockwise_fit_from_parts` and previously left `inference` at
-/// `None`, so `edf_total` was unavailable for every custom family even though
-/// the converged geometry already carries the penalized Hessian. This mirrors
-/// the survival-path repair (`survival_transformation_edf`, #565) for the
-/// blockwise engine: the same trace formula, evaluated against the exact
-/// fitted penalized Hessian.
-///
-/// `edf_penalty` is returned aligned 1:1 with the flattened `lambdas`
+/// `by_penalty` is aligned 1:1 with the flattened `lambdas`
 /// (one entry per penalty across all blocks), matching the
 /// `FitInference::edf_by_block` ↔ `lambdas` length invariant. Per-penalty EDFs
 /// are not additive when penalty ranges overlap: each starts from its own
 /// `rank(S_k)`. The per-parameter-block aggregate is therefore computed
 /// independently as `p_block - Σ_k λ_k tr(H⁻¹S_k)`; an unpenalized block
 /// contributes its full column count.
-pub(crate) fn custom_family_blockwise_edf(
+pub fn custom_family_blockwise_edf(
     penalized_hessian: &Array2<f64>,
     specs: &[ParameterBlockSpec],
     lambdas: &ndarray::ArrayView1<'_, f64>,
-) -> Result<
-    (f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>),
-    CustomFamilyError,
-> {
+) -> Result<BlockwiseEdf, CustomFamilyError> {
     use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 
     let p = penalized_hessian.nrows();
@@ -637,51 +624,12 @@ pub(crate) fn custom_family_blockwise_edf(
     {
         return Err(CustomFamilyError::trial_point("custom-family edf: non-finite effective degrees of freedom".to_string()));
     }
-    Ok((edf_total, edf_by_penalty, block_edf, penalty_trace, rank_bound))
-}
-
-/// Compute reduced-space effective degrees of freedom for a converged fit,
-/// to be carried through `BlockwiseFitResultParts::precomputed_edf`.
-///
-/// The reduced (canonical) geometry's penalized Hessian is full rank and its
-/// `reduced_specs` carry the pulled-back penalties `T_iᵀ S_k T_i`, so the trace
-/// edf is computed exactly here (no rank-deficiency ridge bias). Because the
-/// trace edf is invariant under the canonical reparameterization, the resulting
-/// `edf_total` / per-penalty / per-block values are the same as they would be
-/// in the raw basis and are reported directly on the lifted raw fit. Returns
-/// `Ok(None)` when no reduced geometry is available, so the caller can leave
-/// `precomputed_edf` unset (and the raw-geometry fallback applies). A reduced
-/// geometry whose trace fails is an error: the lifted raw geometry carries a
-/// non-identity gauge that refuses the raw fallback, so returning `None` here
-/// would replace the trace's own reason with that refusal.
-pub(crate) fn reduced_blockwise_edf(
-    reduced_geometry: Option<&FitGeometry>,
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
-    lambdas: &Array1<f64>,
-) -> Result<
-    Option<(f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>)>,
-    CustomFamilyError,
-> {
-    let Some(geom) = reduced_geometry else {
-        return Ok(None);
-    };
-    custom_family_blockwise_edf(
-        geom.penalized_hessian.as_array(),
-        &canonical.reduced_specs,
-        &lambdas.view(),
-    )
-    .map(Some)
-}
-
-fn require_converged_outer_for_assembly(outer_converged: bool) -> Result<(), CustomFamilyError> {
-    if outer_converged {
-        return Ok(());
-    }
-    Err(CustomFamilyError::Optimization {
-        context: "blockwise_fit_from_parts",
-        reason: "refusing to assemble a fit from a non-converged outer optimization; \
-                 the solver must return its checkpoint as nonconvergence evidence instead"
-            .to_string(),
+    Ok(BlockwiseEdf {
+        total: edf_total,
+        by_penalty: edf_by_penalty,
+        by_block: block_edf,
+        penalty_trace,
+        rank_bound,
     })
 }
 
@@ -822,7 +770,6 @@ mod assembly_convergence_tests {
 
     fn parts_with_outer_evidence(
         outer_iterations: usize,
-        outer_converged: bool,
         criterion_certificate: Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
     ) -> BlockwiseFitResultParts {
         BlockwiseFitResultParts {
@@ -838,9 +785,19 @@ mod assembly_convergence_tests {
             outer_gradient_norm: None,
             criterion_certificate,
             inner_cycles: 0,
-            outer_converged,
-            geometry: None,
-            precomputed_edf: None,
+            geometry: FitGeometry {
+                coefficient_gauge: gam_problem::gauge::Gauge::identity(&[]),
+                penalized_hessian: Array2::zeros((0, 0)).into(),
+                constrained_posterior: None,
+                working: None,
+            },
+            edf: BlockwiseEdf {
+                total: 0.0,
+                by_penalty: Vec::new(),
+                by_block: Vec::new(),
+                penalty_trace: Vec::new(),
+                rank_bound: Vec::new(),
+            },
             joint_log_lambdas: None,
             smoothing_corrected: None,
             smoothing_correction_absence: None,
@@ -848,20 +805,8 @@ mod assembly_convergence_tests {
     }
 
     #[test]
-    fn nonconverged_outer_state_cannot_reach_fit_assembly() {
-        let error = blockwise_fit_from_parts(parts_with_outer_evidence(1, false, None), &[])
-            .expect_err("nonconverged outer state must be rejected");
-        assert!(matches!(
-            error,
-            CustomFamilyError::Optimization { context, reason }
-                if context == "blockwise_fit_from_parts"
-                    && reason.contains("non-converged outer optimization")
-        ));
-    }
-
-    #[test]
     fn outer_run_without_certificate_cannot_reach_fit_assembly() {
-        let error = blockwise_fit_from_parts(parts_with_outer_evidence(1, true, None), &[])
+        let error = blockwise_fit_from_parts(parts_with_outer_evidence(1, None), &[])
             .expect_err("an outer run without a certificate must be rejected");
         assert!(matches!(
             error,
@@ -893,7 +838,7 @@ mod assembly_convergence_tests {
             value_band: None,
         };
         let error =
-            blockwise_fit_from_parts(parts_with_outer_evidence(1, true, Some(certificate)), &[])
+            blockwise_fit_from_parts(parts_with_outer_evidence(1, Some(certificate)), &[])
                 .expect_err("a failed analytic certificate must be rejected");
         assert!(matches!(
             error,
@@ -922,21 +867,15 @@ pub fn blockwise_fit_from_parts(
         outer_gradient_norm,
         criterion_certificate,
         inner_cycles,
-        outer_converged,
-        geometry,
-        precomputed_edf,
+        geometry: geom,
+        edf,
         joint_log_lambdas,
         smoothing_corrected,
         smoothing_correction_absence,
     } = parts;
 
-    // SPEC 20: a fit object only ever comes from a converged optimization.
-    // Assembling a `UnifiedFitResult` from a non-converged outer state would
-    // mint a degraded fit (previously surfaced as `StalledAtValidMinimum`);
-    // non-convergence must instead be raised as a typed error at the solver,
-    // with a checkpoint, before ever reaching this assembler. This defensive
-    // gate prevents direct assembly callers from bypassing that contract.
-    require_converged_outer_for_assembly(outer_converged)?;
+    // SPEC 20: a fit only ever comes from a converged optimization, so an outer search
+    // brings the certificate that says so.
     match criterion_certificate.as_ref() {
         Some(certificate) => {
             if !certificate.certifies() {
@@ -1043,29 +982,15 @@ pub fn blockwise_fit_from_parts(
         }
     }
 
-    let geom = geometry.as_ref().ok_or_else(|| CustomFamilyError::InvalidInput {
-        context: "blockwise_fit_from_parts",
-        reason: "a converged custom-family fit must retain coefficient gauge and penalized Hessian geometry"
-            .to_string(),
-    })?;
+    geom.validate_numeric_finiteness()
+        .map_err(|e| e.to_string())?;
     {
-        geom.validate_numeric_finiteness()
-            .map_err(|e| e.to_string())?;
-        let mut raw_block_starts = Vec::with_capacity(block_states.len() + 1);
-        raw_block_starts.push(0usize);
-        for state in &block_states {
-            raw_block_starts.push(
-                raw_block_starts
-                    .last()
-                    .copied()
-                    .expect("raw block starts contain the initial zero")
-                    .checked_add(state.beta.len())
-                    .ok_or_else(|| CustomFamilyError::DimensionMismatch {
-                        reason: "blockwise_fit raw coefficient partition overflows usize"
-                            .to_string(),
-                    })?,
-            );
-        }
+        let mut end = 0;
+        let mut raw_block_starts = vec![0];
+        raw_block_starts.extend(block_states.iter().map(|state| {
+            end += state.beta.len();
+            end
+        }));
         if geom.coefficient_gauge.block_starts_raw != raw_block_starts {
             return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
@@ -1081,13 +1006,6 @@ pub fn blockwise_fit_from_parts(
                 reason: format!(
                     "blockwise_fit.geometry active penalized_hessian must be {active_dimension}x{active_dimension}, got {rows}x{cols}"
                 ),
-            });
-        }
-        if !geom.coefficient_gauge.is_identity() && precomputed_edf.is_none() {
-            return Err(CustomFamilyError::InvalidInput {
-                context: "blockwise_fit_from_parts",
-                reason: "non-identity active geometry requires its reduced-coordinate EDF; raw penalties cannot be paired with an active-coordinate Hessian"
-                    .to_string(),
             });
         }
         if let Some(working) = geom.working.as_ref()
@@ -1110,46 +1028,6 @@ pub fn blockwise_fit_from_parts(
             expected_rho
         ) });
     }
-    // Effective degrees of freedom and the inference block. The converged
-    // coefficient geometry always carries the joint penalized Hessian; compute the
-    // mgcv trace edf `p − Σ_k λ_k·tr(H⁻¹ S_k)` here so every custom-family fit
-    // (CTN transformation-normal, Dirichlet, …) reports `edf_total` /
-    // per-block `edf` like the standard GAM path, instead of leaving inference
-    // unpopulated. Optional row evidence is not part of this calculation.
-    let (edf_total, edf_by_penalty, block_edf, penalty_trace, rank_bound): (
-        f64,
-        Vec<f64>,
-        Vec<f64>,
-        Vec<f64>,
-        Vec<gam_solve::estimate::EdfRankBound>,
-    ) =
-        match precomputed_edf {
-            // Reduced-space edf supplied by the caller (the principled path:
-            // the trace is computed where the Hessian is full rank, then
-            // reported on the raw fit — exact because the trace edf is
-            // reparameterization-invariant).
-            Some((edf_total, edf_by_penalty, block_edf, penalty_trace, rank_bound)) => {
-                (edf_total, edf_by_penalty, block_edf, penalty_trace, rank_bound)
-            }
-            // Compute from coefficient precision when the caller did not already
-            // supply the basis-invariant reduced-space traces.
-            None => {
-                let (edf_total, edf_by_penalty, block_edf, penalty_trace, rank_bound) =
-                    custom_family_blockwise_edf(
-                        geom.penalized_hessian.as_array(),
-                        specs,
-                        &lambdas.view(),
-                    )
-                    .map_err(|reason| CustomFamilyError::Optimization {
-                        context: "blockwise_fit_from_parts coefficient-geometry EDF",
-                        reason: format!(
-                            "{reason}; refusing to assemble a fit without EDF/inference"
-                        ),
-                    })?;
-                (edf_total, edf_by_penalty, block_edf, penalty_trace, rank_bound)
-            }
-        };
-
     let mut lambda_offset = 0usize;
     let blocks: Vec<FittedBlock> = block_states
         .iter()
@@ -1164,7 +1042,7 @@ pub fn blockwise_fit_from_parts(
             FittedBlock {
                 beta: bs.beta.clone(),
                 role,
-                edf: block_edf.get(i).copied().unwrap_or(0.0),
+                edf: edf.by_block[i],
                 lambdas: block_lambdas,
             }
         })
@@ -1233,10 +1111,10 @@ pub fn blockwise_fit_from_parts(
         &geom.coefficient_gauge,
     )?);
     let inference = Some(gam_solve::model_types::FitInference {
-        edf_by_block: edf_by_penalty,
-        penalty_block_trace: penalty_trace,
-        edf_rank_bound: rank_bound,
-        edf_total,
+        edf_by_block: edf.by_penalty,
+        penalty_block_trace: edf.penalty_trace,
+        edf_rank_bound: edf.rank_bound,
+        edf_total: edf.total,
         // This custom-family lane only ever computes the first-order IFT
         // correction (never a cubature upgrade — see `smoothing_corrected`'s
         // doc comment above), so its retained "first-order" pair is exactly
@@ -1275,7 +1153,7 @@ pub fn blockwise_fit_from_parts(
         penalized_objective: Some(penalized_objective),
         used_device: false,
         outer_iterations,
-        outer_converged,
+        outer_converged: true,
         outer_gradient_norm,
         standard_deviation: 1.0,
         covariance_conditional,
@@ -1285,10 +1163,8 @@ pub fn blockwise_fit_from_parts(
         covariance_corrected: corrected_cov,
         inference,
         fitted_link: FittedLinkState::Standard(None),
-        geometry,
+        geometry: Some(geom),
         block_states,
-        // `outer_converged == true` is guaranteed by the SPEC-20 gate at the
-        // top of this assembler, so the assembled status is always honest.
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
         constraint_kkt: None,
@@ -2071,7 +1947,12 @@ mod edf_trace_admission_2901_tests {
             stacked_offset: None,
         }];
         let lambdas = array![1.0];
-        let (edf_total, _, _, penalty_trace, rank_bound) = custom_family_blockwise_edf(
+        let BlockwiseEdf {
+            total: edf_total,
+            penalty_trace,
+            rank_bound,
+            ..
+        } = custom_family_blockwise_edf(
             &Array2::from_diag(&array![5.0, 5.0]),
             &specs,
             &lambdas.view(),
@@ -2089,7 +1970,13 @@ mod edf_trace_admission_2901_tests {
             "{rank_bound:?}"
         );
 
-        let (unbounded_total, edf_by_penalty, block_edf, unbounded_trace, unbounded_bound) =
+        let BlockwiseEdf {
+            total: unbounded_total,
+            by_penalty: edf_by_penalty,
+            by_block: block_edf,
+            penalty_trace: unbounded_trace,
+            rank_bound: unbounded_bound,
+        } =
             custom_family_blockwise_edf(&Array2::eye(2), &specs, &lambdas.view())
                 .expect("an indefinite data curvature publishes its raw trace");
         assert!(
@@ -2105,7 +1992,13 @@ mod edf_trace_admission_2901_tests {
         approx::assert_relative_eq!(block_edf[0], -6.0, epsilon = 1e-12);
         approx::assert_relative_eq!(unbounded_total, -6.0, epsilon = 1e-12);
 
-        let (negative_total, negative_by_penalty, negative_block, negative_trace, negative_bound) =
+        let BlockwiseEdf {
+            total: negative_total,
+            by_penalty: negative_by_penalty,
+            by_block: negative_block,
+            penalty_trace: negative_trace,
+            rank_bound: negative_bound,
+        } =
             custom_family_blockwise_edf(&(-Array2::<f64>::eye(2)), &specs, &lambdas.view())
                 .expect("an uncertified negative trace publishes raw");
         assert!(

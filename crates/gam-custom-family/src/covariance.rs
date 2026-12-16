@@ -1347,282 +1347,132 @@ pub(crate) fn joint_penalty_subspace_trace_parts(
     ))
 }
 
-/// First-order ρ-uncertainty inflation of the joint coefficient covariance for
-/// custom-family fits (#2346): the correction term `C = A · V_ρ · Aᵀ` with
-/// `A = V_cond · U` and `U[:, o] = (∂S_λ/∂ρ_o) · β̂` — each outer smoothing
-/// coordinate's penalty derivative applied to the fitted coefficients. By
-/// first-order IFT `J_o = ∂β̂/∂ρ_o = −V_cond · U[:, o]`, so
-/// `Σ_{o,t} J_o · V_ρ[o,t] · J_tᵀ = C` and `V_c = V_cond + C` is the Vc-style
-/// corrected covariance the standard lane ships, with the same typed
-/// `FirstOrderIdentifiedSubspace` provenance.
+/// Where a fit's hyperparameters sit in the outer coordinate `θ = [ρ | ψ]` its
+/// certificate judged.
+pub(crate) struct OuterCoordinates<'a> {
+    pub(crate) rho: &'a Array1<f64>,
+    /// The ρ coordinate of each per-block penalty slot; `None` is a fixed strength.
+    pub(crate) physical_to_outer: &'a [Option<usize>],
+    pub(crate) joint_specs: &'a [gam_problem::JointPenaltySpec],
+    pub(crate) joint_to_outer: &'a [usize],
+    pub(crate) psi_dimension: usize,
+    /// `g_j = ∂_{ψ_j}∇_β F` at the mode, one column per ψ coordinate, where the
+    /// evaluation that owns the mode recorded them.
+    pub(crate) psi_scores: Option<&'a Array2<f64>>,
+}
+
+/// The first-order θ-uncertainty correction `C` of a certified fit's covariance
+/// (#2346, #2677) with its identified rank, or why there is none. A constrained
+/// posterior in `geometry` also receives its θ-mixture over the same `V_θ`
+/// (gam#3229).
 ///
-/// Rail-aware (#2337 Thm 2.3): outer coordinates in `excluded_outer` (box
-/// rails and typed AsymptoteRail coordinates) have no finite ρ-variance and
-/// are excluded from the inflation. The interior sub-Hessian is inverted on its
-/// identified subspace (see [`first_order_smoothing_correction`]); a refused
-/// interior returns `Ok(None)` — a typed absence, not an error, because the
-/// deep-smoothing regime legitimately reaches it. Returns the correction
-/// together with the identified interior rank.
+/// The implicit function theorem at the mode gives `∂β̂/∂θ_o = −V U[:, o]` with
+/// `U = [D_k β̂ | g_j]`, `D_k = Σ λ S` over the penalties tied to `ρ_k`
+/// ([`outer_precision_drifts`]).
 ///
-/// When EVERY outer coordinate is excluded the answer is not an absence: with
-/// no free ρ direction `Var(ρ)` is the zero-dimensional zero matrix, so the
-/// correction is exactly `0` at identified rank `0` and `V_c = V_cond`. That
-/// is returned as a value, so an exactly-known zero correction is never
-/// confused with an undefined one.
-pub(crate) fn joint_smoothing_correction(
+/// The curvature half `½ tr(V'' V_ρ)` is of the same order as `J V_ρ Jᵀ` and is
+/// carried where the reported covariance is the penalized precision's inverse: an
+/// interior mode over ρ coordinates alone. At a constrained mode the reported
+/// covariance is a truncated one, and a ψ axis's second precision derivative is
+/// published nowhere, so there it is named in the log and left out (gam#3229).
+pub(crate) fn smoothing_correction_at_mode(
     v_cond: &Array2<f64>,
     specs: &[ParameterBlockSpec],
-    layout: &crate::penalty_labels::PenaltyLabelLayout,
-    rho_outer: &Array1<f64>,
     block_states: &[ParameterBlockState],
+    coordinates: &OuterCoordinates<'_>,
     outer_hessian: &Array2<f64>,
     outer_gradient: &Array1<f64>,
     excluded_outer: &[usize],
-) -> Result<
-    Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>,
-    CustomFamilyError,
-> {
-    let u_mat = penalty_score_columns(
-        specs,
-        block_states,
-        rho_outer,
-        &layout.physical_to_outer,
-        &layout.joint_specs,
-        &layout.joint_to_outer,
-        rho_outer.len(),
-    )?;
-    first_order_smoothing_correction(
-        v_cond,
-        &u_mat,
-        outer_hessian,
-        outer_gradient,
-        excluded_outer,
-        &[],
-    )
-    .map_err(CustomFamilyError::trial_point)
-}
-
-/// The smoothing columns of the score matrix `U`, `U[:, o] = ∂(S_λ β̂)/∂ρ_o =
-/// Σ_{slots tied to o} λ_slot · S_slot · β̂`, in the stacked coefficient frame
-/// of `block_states`, with `n_columns ≥` every tied outer index. Per-block
-/// penalties act on their block slice (physical slot `i` is tied to outer
-/// `physical_to_outer[i]`); joint specs act on the full stacked space (spec `t`
-/// is tied to `joint_to_outer[t]`). Fixed (untied) slots carry no ρ coordinate,
-/// so no ρ-uncertainty flows through them.
-fn penalty_score_columns(
-    specs: &[ParameterBlockSpec],
-    block_states: &[ParameterBlockState],
-    rho_outer: &Array1<f64>,
-    physical_to_outer: &[Option<usize>],
-    joint_specs: &[gam_problem::JointPenaltySpec],
-    joint_to_outer: &[usize],
-    n_columns: usize,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    let p_total: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-    if block_states.len() != specs.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "joint smoothing correction: {} block states vs {} specs",
-            block_states.len(),
-            specs.len()
-        )));
-    }
-
-    // β̂ stacked in block order — the reduced coefficient frame V_cond lives in.
-    let mut beta_flat = Array1::<f64>::zeros(p_total);
-    let mut offsets = Vec::with_capacity(specs.len() + 1);
-    let mut at = 0usize;
-    for (spec, state) in specs.iter().zip(block_states) {
-        let width = spec.design.ncols();
-        if state.beta.len() != width {
-            return Err(CustomFamilyError::trial_point(format!(
-                "joint smoothing correction: block '{}' beta length {} ≠ design width {width}",
-                spec.name,
-                state.beta.len()
-            )));
-        }
-        offsets.push(at);
-        beta_flat
-            .slice_mut(ndarray::s![at..at + width])
-            .assign(&state.beta);
-        at += width;
-    }
-    offsets.push(at);
-
-    // U[:, o] = Σ_{slots tied to outer o} λ_slot · S_slot · β̂. Per-block
-    // penalties act on their block slice; joint specs act on the full stacked
-    // space. Fixed (untied) physical slots carry no ρ coordinate — no
-    // ρ-uncertainty flows through them.
-    let mut u_mat = Array2::<f64>::zeros((p_total, n_columns));
-    let mut physical = 0usize;
-    for (block_idx, spec) in specs.iter().enumerate() {
-        let base = offsets[block_idx];
-        let width = spec.design.ncols();
-        for penalty in &spec.penalties {
-            let outer = physical_to_outer.get(physical).copied().flatten();
-            physical += 1;
-            let Some(outer) = outer else {
-                continue;
-            };
-            let lambda = rho_outer[outer].exp();
-            if lambda == 0.0 {
-                continue;
-            }
-            let s_dense = penalty.to_dense();
-            if s_dense.dim() != (width, width) {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "joint smoothing correction: block '{}' penalty shape {:?} ≠ ({width}, {width})",
-                    spec.name,
-                    s_dense.dim()
-                )));
-            }
-            let s_beta = s_dense.dot(&beta_flat.slice(ndarray::s![base..base + width]));
-            for i in 0..width {
-                u_mat[[base + i, outer]] += lambda * s_beta[i];
-            }
-        }
-    }
-    for (joint_idx, spec) in joint_specs.iter().enumerate() {
-        let outer = joint_to_outer[joint_idx];
-        let lambda = rho_outer[outer].exp();
-        if lambda == 0.0 {
-            continue;
-        }
-        if spec.matrix.dim() != (p_total, p_total) {
-            return Err(CustomFamilyError::trial_point(format!(
-                "joint smoothing correction: joint penalty '{}' shape {:?} ≠ ({p_total}, {p_total})",
-                spec.label.as_deref().unwrap_or("<unlabeled>"),
-                spec.matrix.dim()
-            )));
-        }
-        let m_beta = spec.matrix.dot(&beta_flat);
-        for i in 0..p_total {
-            u_mat[[i, outer]] += lambda * m_beta[i];
-        }
-    }
-
-    Ok(u_mat)
-}
-
-/// First-order hyperparameter-uncertainty inflation of an owned-mode fit's
-/// conditional covariance over its full certified outer coordinate
-/// `θ = [ρ | ψ]` (#2677). The implicit function theorem at the converged mode
-/// `∇_β F(β̂(θ), θ) = 0` gives `∂β̂/∂θ_o = −H⁻¹ ∂_{θ_o}∇_β F`, so the score
-/// matrix is `U = [λ_k S_k β̂ | g_j]`: the ρ columns are the smoothing
-/// penalty derivatives (each spec penalty slot is its own outer ρ coordinate,
-/// the owned mode's `rho` being the flattened spec log-λ vector) and the ψ
-/// columns are the evaluation's fixed-β inner-gradient scores
-/// `g_j = ∂_{ψ_j}∇_β F`. The correction `C = (V_cond U) V_θ (V_cond U)ᵀ` is
-/// then minted by [`first_order_smoothing_correction`] from the certified
-/// outer Hessian over the same `θ`, exactly as the ρ-only mint does.
-pub(crate) fn owned_mode_smoothing_correction(
-    v_cond: &Array2<f64>,
-    specs: &[ParameterBlockSpec],
-    rho: &Array1<f64>,
-    block_states: &[ParameterBlockState],
-    psi_scores: &Array2<f64>,
-    outer_hessian: &Array2<f64>,
-    outer_gradient: &Array1<f64>,
-    excluded_outer: &[usize],
-    // Whether the mode is interior, i.e. no inequality row is active, so the reported
-    // conditional covariance is the penalized precision's inverse (gam#3229).
     mode_is_interior: bool,
+    geometry: &mut FitGeometry,
 ) -> Result<
     Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>,
     CustomFamilyError,
 > {
-    let k_rho = rho.len();
-    let physical_slots: usize = specs.iter().map(|spec| spec.penalties.len()).sum();
-    if physical_slots != k_rho {
-        return Err(CustomFamilyError::trial_point(format!(
-            "owned-mode smoothing correction: {k_rho} rho coordinate(s) for {physical_slots} \
-             penalty slot(s)"
-        )));
+    let p_total = v_cond.nrows();
+    let (k_rho, psi_dimension) = (coordinates.rho.len(), coordinates.psi_dimension);
+    let drifts = outer_precision_drifts(specs, coordinates, p_total)?;
+    let beta = flatten_state_betas(block_states, specs);
+    let mut scores = Array2::<f64>::zeros((p_total, k_rho + psi_dimension));
+    for (o, drift) in drifts.iter().enumerate() {
+        scores.column_mut(o).assign(&drift.dot(&beta));
     }
-    let psi_dim = psi_scores.ncols();
-    let rho_slots: Vec<Option<usize>> = (0..k_rho).map(Some).collect();
-    let mut u_mat = penalty_score_columns(
-        specs,
-        block_states,
-        rho,
-        &rho_slots,
-        &[],
-        &[],
-        k_rho + psi_dim,
-    )?;
-    if psi_scores.nrows() != u_mat.nrows() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "owned-mode smoothing correction: psi scores have {} row(s) for {} coefficient(s)",
-            psi_scores.nrows(),
-            u_mat.nrows()
-        )));
+    if psi_dimension > 0 {
+        let Some(psi_scores) = coordinates.psi_scores else {
+            return Ok(Err(
+                gam_solve::model_types::SmoothingCorrectionAbsence::FamilyHyperScoresUnrecorded {
+                    psi_dimension,
+                },
+            ));
+        };
+        if psi_scores.dim() != (p_total, psi_dimension) {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "smoothing correction: psi scores are {:?} for {p_total} coefficient(s) and \
+                     {psi_dimension} family hyperparameter(s)",
+                    psi_scores.dim()
+                ),
+            });
+        }
+        scores
+            .slice_mut(ndarray::s![.., k_rho..])
+            .assign(psi_scores);
     }
-    u_mat
-        .slice_mut(ndarray::s![.., k_rho..])
-        .assign(psi_scores);
-    // gam#3229: the curvature half `½ tr(V'' V_ρ)` is carried exactly where the reported
-    // conditional covariance IS the penalized precision's inverse, which is an interior mode
-    // over ρ coordinates alone. At a constrained mode the reported `V` is the truncated
-    // covariance on the cone, whose second θ-derivative is a cumulant object; a ψ axis's `M̈`
-    // is the family's own second design derivative and is published nowhere. Both are named
-    // in the log and left uncarried rather than priced with the ambient identity, which
-    // would be a third convention on top of the two this issue already reports.
-    let drifts = if !mode_is_interior {
-        log::debug!(
-            "[smoothing-correction] curvature=absent reason=truncated-conditional-covariance \
-             (gam#3229)"
-        );
-        Vec::new()
-    } else if psi_dim > 0 {
-        log::debug!(
-            "[smoothing-correction] curvature=absent reason=design-axes psi_dimension={psi_dim} \
-             (gam#3229)"
-        );
-        Vec::new()
+    let curvature_drifts: &[Array2<f64>] = if mode_is_interior && psi_dimension == 0 {
+        &drifts
     } else {
-        penalty_precision_drifts(specs, rho, v_cond.nrows())?
+        log::debug!(
+            "[smoothing-correction] curvature=absent interior={mode_is_interior} \
+             psi_dimension={psi_dimension} (gam#3229)"
+        );
+        &[]
     };
-    first_order_smoothing_correction(
+    let correction = match first_order_smoothing_correction(
         v_cond,
-        &u_mat,
+        &scores,
         outer_hessian,
         outer_gradient,
         excluded_outer,
-        &drifts,
+        curvature_drifts,
     )
-    .map_err(CustomFamilyError::trial_point)
+    .map_err(CustomFamilyError::trial_point)?
+    {
+        Ok(correction) => correction,
+        Err(absence) => return Ok(Err(absence)),
+    };
+    Ok(
+        match attach_constrained_smoothing_mixture(
+            geometry,
+            &drifts,
+            outer_hessian,
+            outer_gradient,
+            excluded_outer,
+            psi_dimension,
+        )? {
+            None => Ok(correction),
+            Some(absence) => Err(absence),
+        },
+    )
 }
 
-/// The ρ-drifts of the penalized precision, `D_k = λ_k S̃_k`, in the joint coefficient frame
-/// the conditional covariance lives in (gam#3229).
-///
-/// These are exact rather than modelled: the penalties carry no ρ, so `Ṁ_k = λ_k S̃_k` and
-/// `M̈_jk = δ_jk λ_k S̃_k`. The slot order is the one `penalty_score_columns` lays the ρ
-/// columns of `U` down in — block-major, then the block's own penalty order — so drift `o`
-/// and column `o` of `U` name the same coordinate, which is the invariant
-/// `first_order_smoothing_correction` indexes them by.
-pub(crate) fn penalty_precision_drifts(
-    specs: &[ParameterBlockSpec],
-    rho: &Array1<f64>,
-    p_total: usize,
-) -> Result<Vec<Array2<f64>>, CustomFamilyError> {
-    let slots: Vec<Option<usize>> = (0..rho.len()).map(Some).collect();
-    outer_precision_drifts(specs, rho, &slots, &[], &[], p_total)
-}
-
-/// The precision's drift along every outer coordinate `o`,
+/// The precision's drift along every ρ coordinate `o`,
 /// `D_o = Σ_{slots tied to o} λ_slot S_slot`, in the stacked coefficient frame
-/// (gam#3229): the ρ-block of `Ṁ`, laid out as [`penalty_score_columns`] lays
-/// out `U`, with per-block penalties on their block slice and joint penalties
-/// on the full stacked space. Fixed (untied) slots carry no coordinate and no
-/// drift. An owned-mode fit ties physical slot `i` to outer `i`.
-pub(crate) fn outer_precision_drifts(
+/// (gam#3229), with per-block penalties on their block slice and joint penalties
+/// on the full stacked space. The penalties carry no ρ, so `D_o` is exact, and it
+/// is also the precision's own second derivative along `ρ_o`. Fixed (untied) slots
+/// carry no coordinate and no drift.
+fn outer_precision_drifts(
     specs: &[ParameterBlockSpec],
-    rho_outer: &Array1<f64>,
-    physical_to_outer: &[Option<usize>],
-    joint_specs: &[gam_problem::JointPenaltySpec],
-    joint_to_outer: &[usize],
+    coordinates: &OuterCoordinates<'_>,
     p_total: usize,
 ) -> Result<Vec<Array2<f64>>, CustomFamilyError> {
+    let OuterCoordinates {
+        rho: rho_outer,
+        physical_to_outer,
+        joint_specs,
+        joint_to_outer,
+        ..
+    } = *coordinates;
     let strength = |outer: usize, context: &str| -> Result<f64, CustomFamilyError> {
         let value = rho_outer.get(outer).copied().ok_or_else(|| {
             CustomFamilyError::trial_point(format!(
@@ -2076,14 +1926,39 @@ mod required_covariance_tests {
         );
     }
 
-    /// The owned-mode correction spans `θ = [ρ | ψ]` (#2677): with
+    /// One penalty slot tied to the one ρ coordinate.
+    fn coordinates<'a>(
+        rho: &'a Array1<f64>,
+        psi_scores: Option<&'a Array2<f64>>,
+        psi_dimension: usize,
+    ) -> OuterCoordinates<'a> {
+        OuterCoordinates {
+            rho,
+            physical_to_outer: &[Some(0)],
+            joint_specs: &[],
+            joint_to_outer: &[],
+            psi_dimension,
+            psi_scores,
+        }
+    }
+
+    fn unconstrained_geometry() -> FitGeometry {
+        FitGeometry {
+            coefficient_gauge: gam_problem::gauge::Gauge::identity(&[2]),
+            penalized_hessian: Array2::eye(2).into(),
+            constrained_posterior: None,
+            working: None,
+        }
+    }
+
+    /// The correction spans `θ = [ρ | ψ]` (#2677): with
     /// `V = [[2, ½], [½, 1]]`, `S = diag(2, 1)`, `β̂ = (1, −1)`, `λ = 3` and
     /// ψ score `g = (½, 2)`, the columns are `V λ S β̂ = (21/2, 0)` and
     /// `V g = (2, 9/4)`; `V_θ = diag(¼, ⅛)` gives
     /// `C = ¼ (21/2, 0)(21/2, 0)ᵀ + ⅛ (2, 9/4)(2, 9/4)ᵀ`. Excluding the ψ
     /// coordinate (a rail) leaves only the ρ term.
     #[test]
-    fn owned_mode_smoothing_correction_spans_family_hyperparameters_2677() {
+    fn smoothing_correction_spans_family_hyperparameters_2677() {
         let specs = vec![ParameterBlockSpec {
             name: "owned-mode-theta".to_string(),
             design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
@@ -2109,16 +1984,16 @@ mod required_covariance_tests {
         let outer_hessian = array![[4.0, 0.0], [0.0, 8.0]];
         let no_gradient = Array1::<f64>::zeros(0);
 
-        let (correction, active_rank) = owned_mode_smoothing_correction(
+        let (correction, active_rank) = smoothing_correction_at_mode(
             &v_cond,
             &specs,
-            &rho,
             &states,
-            &psi_scores,
+            &coordinates(&rho, Some(&psi_scores), 1),
             &outer_hessian,
             &no_gradient,
             &[],
             true,
+            &mut unconstrained_geometry(),
         )
         .expect("well-formed inputs")
         .expect("a positive-definite outer Hessian mints the correction");
@@ -2128,16 +2003,16 @@ mod required_covariance_tests {
             assert!((actual - want).abs() <= 1.0e-12 * 28.0625, "{correction:?}");
         }
 
-        let (rho_only, rho_rank) = owned_mode_smoothing_correction(
+        let (rho_only, rho_rank) = smoothing_correction_at_mode(
             &v_cond,
             &specs,
-            &rho,
             &states,
-            &psi_scores,
+            &coordinates(&rho, Some(&psi_scores), 1),
             &outer_hessian,
             &no_gradient,
             &[1],
             true,
+            &mut unconstrained_geometry(),
         )
         .expect("well-formed inputs")
         .expect("excluding the psi rail leaves the rho correction");
@@ -2148,17 +2023,17 @@ mod required_covariance_tests {
         }
 
         assert!(
-            owned_mode_smoothing_correction(
-                &v_cond,
-                &specs,
-                &rho,
-                &states,
-                &array![[0.5], [2.0], [1.0]],
-                &outer_hessian,
-                &no_gradient,
-                &[],
-                true,
-            )
+            smoothing_correction_at_mode(
+            &v_cond,
+            &specs,
+            &states,
+            &coordinates(&rho, Some(&array![[0.5], [2.0], [1.0]]), 1),
+            &outer_hessian,
+            &no_gradient,
+            &[],
+            true,
+            &mut unconstrained_geometry(),
+        )
             .is_err(),
             "psi scores in another coefficient frame are refused"
         );
@@ -2193,33 +2068,32 @@ mod required_covariance_tests {
         }];
         let v_cond = array![[2.0_f64, 0.5], [0.5, 1.0]];
         let rho = array![3.0_f64.ln()];
-        let no_psi = Array2::<f64>::zeros((2, 0));
         let outer_hessian = array![[4.0_f64]];
         let no_gradient = Array1::<f64>::zeros(0);
 
-        let (interior, interior_rank) = owned_mode_smoothing_correction(
+        let (interior, interior_rank) = smoothing_correction_at_mode(
             &v_cond,
             &specs,
-            &rho,
             &states,
-            &no_psi,
+            &coordinates(&rho, None, 0),
             &outer_hessian,
             &no_gradient,
             &[],
             true,
+            &mut unconstrained_geometry(),
         )
         .expect("well-formed inputs")
         .expect("a positive-definite outer Hessian mints the correction");
-        let (constrained, constrained_rank) = owned_mode_smoothing_correction(
+        let (constrained, constrained_rank) = smoothing_correction_at_mode(
             &v_cond,
             &specs,
-            &rho,
             &states,
-            &no_psi,
+            &coordinates(&rho, None, 0),
             &outer_hessian,
             &no_gradient,
             &[],
             false,
+            &mut unconstrained_geometry(),
         )
         .expect("well-formed inputs")
         .expect("a constrained mode still mints the first-order correction");

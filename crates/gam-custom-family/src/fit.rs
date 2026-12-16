@@ -196,44 +196,6 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
     )
 }
 
-/// Lift a reduced-space conditional covariance and retain the exact active
-/// precision frame used by the solver.
-///
-/// Covariance is a contravariant coefficient uncertainty and therefore pushes
-/// forward as `T Σθ Tᵀ`. Precision is a quadratic form on the active tangent
-/// space: it must remain `Hθ`, accompanied by the affine gauge
-/// `βraw = T θ + a`. A rectangular `T` has no full raw-coordinate inverse, so
-/// sandwiching `Hθ` as if it were covariance manufactures a rank-deficient
-/// matrix that is not a precision. Saved ALO pulls raw row Jacobians back as
-/// `Jθ = Jraw T` and solves this retained `Hθ` exactly.
-pub(crate) fn lift_fit_geometry_to_raw(
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
-    covariance_conditional: Option<Array2<f64>>,
-    geometry: Option<FitGeometry>,
-) -> Result<(Option<Array2<f64>>, Option<FitGeometry>), CustomFamilyError> {
-    let lifted_cov = covariance_conditional.map(|c| canonical.gauge.lift_covariance(&c));
-    let lifted_geom = lift_fit_geometry_through_gauge(&canonical.gauge, geometry)?;
-    Ok((lifted_cov, lifted_geom))
-}
-
-pub(crate) fn lift_fit_geometry_through_gauge(
-    raw_from_geometry: &Gauge,
-    geometry: Option<FitGeometry>,
-) -> Result<Option<FitGeometry>, CustomFamilyError> {
-    geometry
-        .map(|mut geometry| {
-            geometry.coefficient_gauge = geometry
-                .coefficient_gauge
-                .left_compose(raw_from_geometry)
-                .map_err(|reason| CustomFamilyError::InvalidInput {
-                    context: "lift_fit_geometry_through_gauge",
-                    reason,
-                })?;
-            Ok::<_, CustomFamilyError>(geometry)
-        })
-        .transpose()
-}
-
 fn fixed_lambda_warm_start_for_reduced_specs<'a>(
     warm_start: Option<&'a CustomFamilyWarmStart>,
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
@@ -256,138 +218,221 @@ fn fixed_lambda_warm_start_for_reduced_specs<'a>(
     widths_match.then_some(&warm.inner)
 }
 
-pub(crate) struct BlockwiseFitAssembly<'a> {
-    pub(crate) rho_physical: Array1<f64>,
-    /// `CustomFamily::classical_deviance` at the converged mode; `None` when
-    /// the family declares none (see `BlockwiseFitResultParts::deviance`).
-    pub(crate) deviance: Option<f64>,
-    pub(crate) covariance_conditional: Option<Array2<f64>>,
-    pub(crate) geometry: Option<FitGeometry>,
-    /// EDF derived in the reduced coefficient frame before a non-square gauge
-    /// lift. Row-wise working evidence is orthogonal to this precision path.
-    pub(crate) precomputed_edf:
-        Option<(f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>)>,
-    pub(crate) canonical: Option<&'a gam_identifiability::canonical::CanonicalSpecs>,
-    pub(crate) result_specs: &'a [ParameterBlockSpec],
-    pub(crate) penalized_objective: f64,
-    pub(crate) outer_iterations: usize,
-    pub(crate) outer_gradient_norm: Option<f64>,
-    pub(crate) criterion_certificate: Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
-    pub(crate) outer_converged: bool,
-    /// Selected per-component log-smoothing parameters of the full-width JOINT
-    /// penalty at ρ* (gam#1587/#561), surfaced on `FitArtifacts` so a
-    /// joint-penalized family (the multinomial centered metric) can recover its
-    /// converged smoothing. `None` for every per-block-only family.
-    pub(crate) joint_log_lambdas: Option<Array1<f64>>,
-    /// First-order ρ-uncertainty smoothing correction `C` (in the REDUCED
-    /// coefficient frame; lifted through the gauge alongside the conditional
-    /// covariance) with its typed provenance (#2346). `V_c = V_cond + C` is
-    /// published as `beta_covariance_corrected`. `None` when no outer ρ
-    /// curvature was retained or the interior V_ρ is not honestly finite.
-    pub(crate) smoothing_corrected: Option<(
-        Array2<f64>,
-        gam_solve::model_types::SmoothingCorrectionMethod,
-    )>,
-    /// Why no correction was minted on a fit that selected ρ (#2677).
-    pub(crate) smoothing_correction_absence: Option<gam_solve::model_types::SmoothingCorrectionAbsence>,
-    /// Which rule selected the coefficient mode the fit reports (#2366, #2661).
-    pub(crate) coefficient_mode_selection: gam_solve::model_types::CoefficientModeSelection,
-    /// The terminal posterior assembly's improper-posterior evidence (#3164),
-    /// published on `FitArtifacts::improper_penalty_null_posterior`.
-    pub(crate) improper_penalty_null_posterior:
-        Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
+/// A certified outer optimum with the meaning of its coordinates.
+struct CertifiedOuter<'a> {
+    result: &'a gam_solve::rho_optimizer::CertifiedOuterResult,
+    coordinates: OuterCoordinates<'a>,
+    /// Why the search declared no analytic Hessian, where it declared none.
+    hessian_absence: Option<gam_solve::model_types::OuterHessianAbsence>,
 }
 
-/// The family's classical deviance at the converged mode, as a typed
-/// `CustomFamilyError` so the four assembly sites share one mapping.
-fn classical_deviance_at_mode<F: CustomFamily + ?Sized>(
-    family: &F,
-    block_states: &[ParameterBlockState],
-    context: &'static str,
-) -> Result<Option<f64>, CustomFamilyError> {
-    family
-        .classical_deviance(block_states)
-        .map_err(|reason| CustomFamilyError::Optimization { context, reason })
+/// What a route knows of its fit beside the converged inner solve.
+struct FitAtMode<'a> {
+    route: &'static str,
+    raw_specs: &'a [ParameterBlockSpec],
+    canonical: &'a gam_identifiability::canonical::CanonicalSpecs,
+    specs: &'a [ParameterBlockSpec],
+    per_block: &'a [Array1<f64>],
+    options: &'a BlockwiseFitOptions,
+    /// One log strength per per-block penalty.
+    log_lambdas: Array1<f64>,
+    penalized_objective: f64,
+    /// `None` where the smoothing parameters were given, not selected.
+    outer: Option<CertifiedOuter<'a>>,
+    /// The log strengths of the full-width joint penalties, which have no per-block
+    /// slot (gam#1587, #561).
+    joint_log_lambdas: Option<Array1<f64>>,
+    coefficient_mode_selection: gam_solve::model_types::CoefficientModeSelection,
 }
 
-pub(crate) fn assemble_custom_family_fit_result(
-    inner: BlockwiseInnerResult,
-    assembly: BlockwiseFitAssembly<'_>,
-) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    let BlockwiseFitAssembly {
-        rho_physical,
-        deviance,
-        covariance_conditional,
+/// The covariance correction for the uncertainty of the selected hyperparameters, from the
+/// outer Hessian the certificate judged (#2346, #2677), or why there is none.
+fn certified_smoothing_correction(
+    outer: CertifiedOuter<'_>,
+    specs: &[ParameterBlockSpec],
+    inner: &BlockwiseInnerResult,
+    v_cond: &Array2<f64>,
+    geometry: &mut FitGeometry,
+) -> Result<
+    Result<
+        (Array2<f64>, gam_solve::model_types::SmoothingCorrectionMethod),
+        gam_solve::model_types::SmoothingCorrectionAbsence,
+    >,
+    CustomFamilyError,
+> {
+    let CertifiedOuter {
+        result,
+        coordinates,
+        hessian_absence,
+    } = outer;
+    let Some(outer_hessian) = result.final_hessian() else {
+        // The search refuses a declared analytic Hessian that publishes none, so the reason
+        // it declared none is the absence's.
+        let reason = hessian_absence.ok_or_else(|| CustomFamilyError::Optimization {
+            context: "custom-family smoothing correction",
+            reason: "the outer search declared an analytic Hessian but the certified outer \
+                     published none"
+                .to_string(),
+        })?;
+        log::debug!("[smoothing-correction] branch=unavailable reason={reason}");
+        return Ok(Err(
+            gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared { reason },
+        ));
+    };
+    // A coordinate on a rail has no finite variance (#2337).
+    let certificate = result.criterion_certificate();
+    let mut excluded = certificate.lambdas_railed.clone();
+    excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
+    let no_gradient = Array1::<f64>::zeros(0);
+    let correction = smoothing_correction_at_mode(
+        v_cond,
+        specs,
+        &inner.block_states,
+        &coordinates,
+        outer_hessian,
+        result.final_gradient().unwrap_or(&no_gradient),
+        &excluded,
+        inner.active_constraints.is_none(),
         geometry,
-        precomputed_edf,
+    )?;
+    Ok(correction.map(|(correction, active_rank)| {
+        (
+            correction,
+            gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+                active_rank,
+                rho_dimension: coordinates.rho.len() + coordinates.psi_dimension,
+            },
+        )
+    }))
+}
+
+/// Build the fit at a converged coefficient mode. Every route ends here. The mode, its
+/// curvature and its score come from the inner solve and are not evaluated again.
+fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    mut inner: BlockwiseInnerResult,
+    fit: FitAtMode<'_>,
+) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
+    let FitAtMode {
+        route,
+        raw_specs,
         canonical,
-        result_specs,
+        specs,
+        per_block,
+        options,
+        log_lambdas,
         penalized_objective,
-        outer_iterations,
-        outer_gradient_norm,
-        criterion_certificate,
-        outer_converged,
+        outer,
         joint_log_lambdas,
-        smoothing_corrected,
-        smoothing_correction_absence,
         coefficient_mode_selection,
-        improper_penalty_null_posterior,
-    } = assembly;
-    let log_lambdas = rho_physical;
+    } = fit;
     let lambdas =
         exact_lambdas_from_log_strengths(&log_lambdas, "custom-family fitted log strength")?;
-    let (block_states, covariance_conditional, geometry, precomputed_edf, smoothing_corrected) =
-        if let Some(canonical) = canonical {
-            let precomputed_edf = match precomputed_edf {
-                Some(edf) => Some(edf),
-                None => reduced_blockwise_edf(geometry.as_ref(), canonical, &lambdas)?,
-            };
-            let block_states = lift_block_states_to_raw(canonical, inner.block_states);
-            let (covariance_conditional, geometry) =
-                lift_fit_geometry_to_raw(canonical, covariance_conditional, geometry)?;
-            // The correction is a coefficient-space bilinear form exactly like
-            // the conditional covariance: same gauge congruence (#2346).
-            let smoothing_corrected = smoothing_corrected
-                .map(|(c, method)| (canonical.gauge.lift_covariance(&c), method));
-            (
-                block_states,
-                covariance_conditional,
-                geometry,
-                precomputed_edf,
-                smoothing_corrected,
-            )
-        } else {
-            (
-                inner.block_states,
-                covariance_conditional,
-                geometry,
-                precomputed_edf,
-                smoothing_corrected,
-            )
+    let refused = |stage: &str, reason: String| CustomFamilyError::Optimization {
+        context: route,
+        reason: format!("{stage}: {reason}; rho_checkpoint={log_lambdas:?}; no fit was assembled"),
+    };
+    audit_converged_identifiability(family, raw_specs, canonical, &inner.block_states)?;
+    let hessian = materialize_owned_terminal_unpenalized_hessian(
+        family,
+        specs,
+        &inner.block_states,
+        inner.joint_workspace.as_ref(),
+        inner.terminal_working_sets.as_deref(),
+        "custom-family terminal Hessian",
+    )
+    .map_err(|error| refused("terminal curvature", error.to_string()))?;
+    let JointPosteriorAssembly {
+        covariance_conditional,
+        mut geometry,
+        reported_beta,
+        improper_penalty_null_posterior,
+    } = compute_joint_posterior(
+        family,
+        specs,
+        &inner.block_states,
+        per_block,
+        options,
+        Some(&hessian),
+        inner.terminal_working_sets.as_deref(),
+        inner.joint_workspace.as_ref(),
+        inner.terminal_likelihood_score.as_ref(),
+    )
+    .map_err(|error| refused("terminal posterior", error.to_string()))?;
+    // The trace is invariant under the gauge, so it is taken in the reduced frame, where
+    // the Hessian has full rank.
+    let edf = custom_family_blockwise_edf(
+        geometry.penalized_hessian.as_array(),
+        &canonical.reduced_specs,
+        &lambdas.view(),
+    )
+    .map_err(|error| refused("effective degrees of freedom", error.to_string()))?;
+    let (outer_iterations, outer_gradient_norm, criterion_certificate) = match outer.as_ref() {
+        Some(CertifiedOuter { result, .. }) => (
+            result.iterations(),
+            result.final_grad_norm(),
+            Some(result.criterion_certificate().clone()),
+        ),
+        None => (0, None, None),
+    };
+    let (smoothing_corrected, smoothing_correction_absence) =
+        match (covariance_conditional.as_ref(), outer) {
+            (Some(v_cond), Some(outer))
+                if outer.coordinates.rho.len() + outer.coordinates.psi_dimension > 0 =>
+            {
+                match certified_smoothing_correction(outer, specs, &inner, v_cond, &mut geometry)? {
+                    Ok((correction, method)) => (
+                        Some((canonical.gauge.lift_covariance(&correction), method)),
+                        None,
+                    ),
+                    Err(absence) => (None, Some(absence)),
+                }
+            }
+            _ => (None, None),
         };
-
+    install_reported_posterior_mean(
+        family,
+        specs,
+        &mut inner,
+        &mut geometry,
+        reported_beta.as_ref(),
+    )
+    .map_err(|error| refused("reported posterior mean", error.to_string()))?;
+    let deviance = family
+        .classical_deviance(&inner.block_states)
+        .map_err(|reason| refused("classical deviance", reason))?;
+    // A covariance pushes forward as `T Σ Tᵀ`. The precision is a form on the active tangent
+    // space and has no full raw-frame inverse, so it stays in its own frame beside the gauge
+    // `β_raw = T θ + a`.
+    geometry.coefficient_gauge = geometry
+        .coefficient_gauge
+        .left_compose(&canonical.gauge)
+        .map_err(|reason| CustomFamilyError::InvalidInput {
+            context: route,
+            reason,
+        })?;
     let mut fit = blockwise_fit_from_parts(
         BlockwiseFitResultParts {
-            block_states,
+            block_states: lift_block_states_to_raw(canonical, inner.block_states),
             log_likelihood: inner.log_likelihood,
             deviance,
             log_lambdas,
             lambdas,
-            covariance_conditional,
+            covariance_conditional: covariance_conditional
+                .map(|covariance| canonical.gauge.lift_covariance(&covariance)),
             stable_penalty_term: 2.0 * inner.penalty_value,
             penalized_objective,
             outer_iterations,
             outer_gradient_norm,
             criterion_certificate,
             inner_cycles: inner.cycles,
-            outer_converged,
             geometry,
-            precomputed_edf,
+            edf,
             joint_log_lambdas,
             smoothing_corrected,
             smoothing_correction_absence,
         },
-        result_specs,
+        raw_specs,
     )?;
     fit.artifacts.coefficient_mode_selection = coefficient_mode_selection;
     fit.artifacts.improper_penalty_null_posterior = improper_penalty_null_posterior;
@@ -2278,13 +2323,7 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
                 .to_string(),
         }
     })?;
-    if terminal.theta.len() != certified_outer.rho().len()
-        || terminal
-            .theta
-            .iter()
-            .zip(certified_outer.rho().iter())
-            .any(|(terminal, certified)| terminal.to_bits() != certified.to_bits())
-    {
+    if !same_bits(&terminal.theta, certified_outer.rho()) {
         return Err(CustomFamilyError::InvalidInput {
             context: "fit_custom_family terminal theta identity",
             reason: format!(
@@ -2305,13 +2344,7 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
             ),
         });
     }
-    if terminal.gradient.len() != certified_gradient.len()
-        || terminal
-            .gradient
-            .iter()
-            .zip(certified_gradient.iter())
-            .any(|(terminal, certified)| terminal.to_bits() != certified.to_bits())
-    {
+    if !same_bits(&terminal.gradient, certified_gradient) {
         return Err(CustomFamilyError::Optimization {
             context: "fit_custom_family terminal gradient identity",
             reason: "terminal coefficient-mode gradient does not bitwise match the optimizer-owned analytic certificate gradient"
@@ -2319,13 +2352,7 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
         });
     }
     if terminal.mode.objective.to_bits() != terminal.objective.to_bits()
-        || terminal.mode.rho.len() != terminal.theta.len()
-        || terminal
-            .mode
-            .rho
-            .iter()
-            .zip(terminal.theta.iter())
-            .any(|(mode, terminal)| mode.to_bits() != terminal.to_bits())
+        || !same_bits(&terminal.mode.rho, &terminal.theta)
     {
         return Err(CustomFamilyError::Optimization {
             context: "fit_custom_family terminal carrier identity",
@@ -2468,72 +2495,39 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             return Err(refusal);
         }
         refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-        audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
-        let hessian = materialize_owned_terminal_unpenalized_hessian(
-            family,
-            specs,
-            &inner.block_states,
-            inner.joint_workspace.as_ref(),
-            inner.terminal_working_sets.as_deref(),
-            "custom-family no-smoothing terminal Hessian",
-        )
-        .map_err(|reason| CustomFamilyError::Optimization {
-            context: "fit_custom_family no-smoothing terminal curvature ownership",
-            reason: reason.to_string(),
-        })?;
-        let posterior = compute_joint_posterior(
-            family,
-            specs,
-            &inner.block_states,
-            &per_block,
-            options,
-            Some(&hessian),
-            inner.terminal_working_sets.as_deref(),
-            inner.joint_workspace.as_ref(),
-            inner.terminal_likelihood_score.as_ref(),
-        )
-        .map_err(|reason| CustomFamilyError::Optimization {
-            context: "fit_custom_family no-smoothing terminal posterior",
-            reason: format!("{reason}; no fit was assembled"),
-        })?;
-        let JointPosteriorAssembly {
-            covariance_conditional,
-            mut geometry,
-            reported_beta,
-            improper_penalty_null_posterior,
-        } = posterior;
-        let reml_term = if options.use_remlobjective {
-            let logdet_h = inner
-                .block_logdet_h
-                .ok_or_else(|| CustomFamilyError::Optimization {
-                    context: "fit_custom_family no-smoothing inner solve",
-                    reason: "certified inner mode is missing its Hessian logdet".to_string(),
-                })?;
-            let logdet_s = inner
-                .block_logdet_s
-                .ok_or_else(|| CustomFamilyError::Optimization {
-                    context: "fit_custom_family no-smoothing inner solve",
-                    reason: "certified inner mode is missing its penalty logdet".to_string(),
-                })?;
-            0.5 * (logdet_h - logdet_s)
-        } else {
-            0.0
-        };
-        let penalized_objective = checked_penalizedobjective(
-            inner.log_likelihood,
-            inner.penalty_value,
-            reml_term,
+        let penalized_objective = inner_penalized_objective(
+            &inner,
+            include_exact_newton_logdet_h(family, options),
+            include_exact_newton_logdet_s(family, options),
             "custom-family fit without smoothing parameters",
-        )
-        .map_err(|reason| CustomFamilyError::Optimization {
-            context: "fit_custom_family no-smoothing penalized objective",
-            reason: reason.to_string(),
-        })?;
-        // Cross-fit FitArtifact capture (Phase 0/1): persist the converged
-        // raw-β + ρ under the descriptor-indexed keyspace so a later fold
-        // can warm-start its ρ. Best-effort; never affects this fit. Gated on
-        // the same opt-in as the consume side (gam#1607) so opt-out families
-        // publish nothing and stay bit-reproducible across repeat fits/runs.
+        )?;
+        let fit = assemble_fit_at_mode(
+            family,
+            inner,
+            FitAtMode {
+                route: "fit_custom_family without smoothing parameters",
+                raw_specs,
+                canonical: &canonical,
+                specs,
+                per_block: &per_block,
+                options,
+                log_lambdas: physical_rho0,
+                penalized_objective,
+                outer: None,
+                joint_log_lambdas: None,
+                coefficient_mode_selection: if family.exact_newton_joint_hessian_beta_dependent()
+                    && !family.inner_coefficient_objective_is_globally_convex()
+                {
+                    gam_solve::model_types::CoefficientModeSelection::SeedSelected {
+                        reason: "the fit has no smoothing parameter to anchor at".to_string(),
+                    }
+                } else {
+                    gam_solve::model_types::CoefficientModeSelection::UniqueMode
+                },
+            },
+        )?;
+        // A later fold can warm-start from this fit. The store is opt-in, so other families
+        // stay reproducible across repeated fits (gam#1607).
         if let Some(cache) = persistent_warm_start_cache.as_ref() {
             capture_fit_artifact::<F>(
                 &cache.store,
@@ -2546,53 +2540,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 true,
             );
         }
-        install_reported_posterior_mean(
-            family,
-            specs,
-            &mut inner,
-            &mut geometry,
-            reported_beta.as_ref(),
-        )
-        .map_err(|reason| CustomFamilyError::Optimization {
-            context: "fit_custom_family no-smoothing reported posterior mean",
-            reason: reason.to_string(),
-        })?;
-        let geometry = Some(geometry);
-        let deviance = classical_deviance_at_mode(
-            family,
-            &inner.block_states,
-            "fit_custom_family no-smoothing classical deviance",
-        )?;
-        return assemble_custom_family_fit_result(
-            inner,
-            BlockwiseFitAssembly {
-                rho_physical: physical_rho0,
-                deviance,
-                covariance_conditional,
-                geometry,
-                precomputed_edf: None,
-                canonical: Some(&canonical),
-                result_specs: raw_specs,
-                penalized_objective,
-                outer_iterations: 0,
-                outer_gradient_norm: None,
-                criterion_certificate: None,
-                outer_converged: true,
-                joint_log_lambdas: None,
-                smoothing_corrected: None,
-                smoothing_correction_absence: None,
-                coefficient_mode_selection: if family.exact_newton_joint_hessian_beta_dependent()
-                    && !family.inner_coefficient_objective_is_globally_convex()
-                {
-                    gam_solve::model_types::CoefficientModeSelection::SeedSelected {
-                        reason: "the fit has no smoothing parameter to anchor at".to_string(),
-                    }
-                } else {
-                    gam_solve::model_types::CoefficientModeSelection::UniqueMode
-                },
-                improper_penalty_null_posterior,
-            },
-        );
+        return Ok(fit);
     }
 
     use gam_problem::OuterEval;
@@ -3550,7 +3498,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         objective: penalized_objective,
         rho: mode_rho,
         hyper_values: mode_hyper_values,
-        mut inner,
+        inner,
         psi_scores: _,
     } = mode;
     if !mode_hyper_values.is_empty() {
@@ -3592,57 +3540,44 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         specs,
         &final_warm_start,
     );
-    audit_converged_identifiability(
+    // The certified point in the outer objective's own coordinates, for a later fit that
+    // resumes from this model. The fit entry adds the input fingerprint.
+    let outer_warm_start = gam_solve::model_types::OuterWarmStartRecord {
+        theta: rho_star.to_vec(),
+        value: Some(certified_outer.final_value()),
+        beta: flatten_state_betas(&inner.block_states, specs).to_vec(),
+        input_fingerprint: None,
+    };
+    let mut fit = assemble_fit_at_mode(
         family,
-        raw_specs,
-        &canonical,
-        &inner.block_states,
+        inner,
+        FitAtMode {
+            route: "fit_custom_family",
+            raw_specs,
+            canonical: &canonical,
+            specs,
+            per_block: &per_block,
+            options: &final_options,
+            log_lambdas: expand_labeled_log_lambdas(&rho_star, &label_layout)?,
+            penalized_objective,
+            outer: Some(CertifiedOuter {
+                result: &certified_outer,
+                coordinates: OuterCoordinates {
+                    rho: &rho_star,
+                    physical_to_outer: &label_layout.physical_to_outer,
+                    joint_specs: &label_layout.joint_specs,
+                    joint_to_outer: &label_layout.joint_to_outer,
+                    psi_dimension: 0,
+                    psi_scores: None,
+                },
+                hessian_absence: outer_hessian_absence,
+            }),
+            joint_log_lambdas: (!label_layout.joint_specs.is_empty())
+                .then(|| Array1::from(label_layout.joint_log_lambdas(&rho_star))),
+            coefficient_mode_selection,
+        },
     )?;
-
-    // Consume the exact returned-beta authority retained by the inner solve.
-    // Coupled paths own a joint workspace; explicitly uncoupled paths own
-    // terminal block working sets. Neither path re-evaluates the likelihood.
-    let hessian = materialize_owned_terminal_unpenalized_hessian(
-        family,
-        specs,
-        &inner.block_states,
-        inner.joint_workspace.as_ref(),
-        inner.terminal_working_sets.as_deref(),
-        "custom-family certified terminal Hessian",
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family terminal curvature ownership",
-        reason: reason.to_string(),
-    })?;
-    let posterior = compute_joint_posterior(
-        family,
-        specs,
-        &inner.block_states,
-        &per_block,
-        &final_options,
-        Some(&hessian),
-        inner.terminal_working_sets.as_deref(),
-        inner.joint_workspace.as_ref(),
-        inner.terminal_likelihood_score.as_ref(),
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family final posterior assembly",
-        reason: format!(
-            "{reason}; rho_checkpoint={:?}; no fit was assembled",
-            rho_star.as_slice().unwrap_or(&[])
-        ),
-    })?;
-    let JointPosteriorAssembly {
-        covariance_conditional,
-        mut geometry,
-        reported_beta,
-        improper_penalty_null_posterior,
-    } = posterior;
-    // Cross-fit FitArtifact capture (Phase 0/1) for the converged smoothing
-    // fit: persist the descriptor-indexed raw-β + ρ so a later fold transfers
-    // ρ. Best-effort; never affects this fit's result. Gated on the same opt-in
-    // as the consume side (gam#1607) so opt-out families publish nothing and
-    // stay bit-reproducible across repeat fits/runs.
+    fit.artifacts.outer_warm_start = Some(outer_warm_start);
     if let Some(cache) = persistent_warm_start_cache.as_ref() {
         capture_fit_artifact::<F>(
             &cache.store,
@@ -3655,209 +3590,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             true,
         );
     }
-    let rho_star_physical = expand_labeled_log_lambdas(&rho_star, &label_layout)?;
-    let physical_lambdas = exact_lambdas_from_log_strengths(
-        &rho_star_physical,
-        "custom-family terminal EDF log strength",
-    )?;
-    let precomputed_edf = if label_layout.joint_specs.is_empty() {
-        Some(
-            custom_family_blockwise_edf(
-                geometry.penalized_hessian.as_array(),
-                specs,
-                &physical_lambdas.view(),
-            )
-            .map_err(|reason| CustomFamilyError::Optimization {
-                context: "fit_custom_family terminal EDF",
-                reason: reason.to_string(),
-            })?,
-        )
-    } else {
-        // The public per-penalty EDF vectors are aligned to per-block lambdas.
-        // A full-width joint penalty has no truthful slot in that schema; do
-        // not report p as if the owned joint penalty spent zero degrees of
-        // freedom. `joint_log_lambdas` below preserves the selected strengths
-        // until a typed joint-EDF channel exists.
-        None
-    };
-    // gam#1587/#561: a family whose smoothing rides on the full-width JOINT
-    // penalty (the multinomial centered `Σ_t λ_t (M ⊗ S_t)` metric) leaves its
-    // per-block penalty lists — and hence the physical `rho_physical`/`lambdas`
-    // expansion above — EMPTY, so the selected per-component `ρ_t` would be lost
-    // at assembly. Surface it on `FitArtifacts.joint_log_lambdas` so the
-    // reporting path can rebuild per-(class, term) λ and the influence-matrix
-    // EDF. `None` (no allocation) for every per-block-only family.
-    let joint_log_lambdas = (!label_layout.joint_specs.is_empty())
-        .then(|| Array1::from(label_layout.joint_log_lambdas(&rho_star)));
-    // #2346: first-order ρ-uncertainty smoothing correction for the joint
-    // coefficient covariance, from the SAME analytic outer ρ-Hessian the
-    // certificate judged. Rail coordinates (box rails + typed AsymptoteRail
-    // rails) have no finite ρ-variance and are excluded (#2337 Thm 2.3);
-    // directions under the certificate's gradient floor are dropped from V_ρ,
-    // and a refused interior yields a typed absence, never an error.
-    let (smoothing_corrected, smoothing_correction_absence) = match (
-        covariance_conditional.as_ref(),
-        certified_outer.final_hessian(),
-    ) {
-        (Some(v_cond), Some(outer_hessian)) => {
-            let certificate = certified_outer.criterion_certificate();
-            let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-            for rail in certificate.stationarity.rails() {
-                if !excluded.contains(&rail.index) {
-                    excluded.push(rail.index);
-                }
-            }
-            let no_gradient = Array1::<f64>::zeros(0);
-            match crate::covariance::joint_smoothing_correction(
-                v_cond,
-                specs,
-                &label_layout,
-                &rho_star,
-                &inner.block_states,
-                outer_hessian,
-                certified_outer.final_gradient().unwrap_or(&no_gradient),
-                &excluded,
-            )
-            .map_err(|reason| CustomFamilyError::Optimization {
-                context: "fit_custom_family smoothing correction",
-                reason: reason.to_string(),
-            })? {
-                Ok((correction, active_rank)) => (
-                    Some((
-                        correction,
-                        gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                            active_rank,
-                            rho_dimension: rho_star.len(),
-                        },
-                    )),
-                    None,
-                ),
-                Err(absence) => (None, Some(absence)),
-            }
-        }
-        (Some(_), None) if rho_star.is_empty() => (None, None),
-        (Some(_), None) => {
-            // The run's mint refuses a declared analytic Hessian that publishes none, so a
-            // certified outer without one is exactly an undeclared Hessian, and the predicate
-            // that withheld it is the absence's reason.
-            let reason = outer_hessian_absence.ok_or_else(|| CustomFamilyError::Optimization {
-                context: "fit_custom_family smoothing correction",
-                reason: "the outer search declared an analytic rho-Hessian but the certified \
-                         outer published none"
-                    .to_string(),
-            })?;
-            log::debug!(
-                "[smoothing-correction] branch=unavailable reason={reason} rho_dimension={}",
-                rho_star.len(),
-            );
-            (
-                None,
-                Some(gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
-                    reason,
-                }),
-            )
-        }
-        (None, _) => (None, None),
-    };
-    // gam#3229: a constrained posterior publishes the θ-mixture of its truncated node laws as
-    // its smoothing-corrected posterior, over the same `V_ρ` the first-order `C` above was
-    // minted from; `C` stays the channel the corrected-EDF reads.
-    let (smoothing_corrected, smoothing_correction_absence) =
-        match (smoothing_corrected, certified_outer.final_hessian()) {
-            (Some(corrected), Some(outer_hessian)) => {
-                let certificate = certified_outer.criterion_certificate();
-                let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                for rail in certificate.stationarity.rails() {
-                    if !excluded.contains(&rail.index) {
-                        excluded.push(rail.index);
-                    }
-                }
-                let no_gradient = Array1::<f64>::zeros(0);
-                let drifts = crate::covariance::outer_precision_drifts(
-                    specs,
-                    &rho_star,
-                    &label_layout.physical_to_outer,
-                    &label_layout.joint_specs,
-                    &label_layout.joint_to_outer,
-                    geometry.penalized_hessian.as_array().nrows(),
-                )?;
-                match crate::covariance::attach_constrained_smoothing_mixture(
-                    &mut geometry,
-                    &drifts,
-                    outer_hessian,
-                    certified_outer.final_gradient().unwrap_or(&no_gradient),
-                    &excluded,
-                    0,
-                )? {
-                    None => (Some(corrected), None),
-                    Some(absence) => (None, Some(absence)),
-                }
-            }
-            (corrected, _) => (corrected, smoothing_correction_absence),
-        };
-    install_reported_posterior_mean(
-        family,
-        specs,
-        &mut inner,
-        &mut geometry,
-        reported_beta.as_ref(),
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family reported posterior mean",
-        reason: reason.to_string(),
-    })?;
-    let geometry = Some(geometry);
-    let deviance = classical_deviance_at_mode(
-        family,
-        &inner.block_states,
-        "fit_custom_family classical deviance",
-    )?;
-    // The certified point in the outer objective's own coordinates, for a later
-    // fit that resumes from this model (`warm_start_from`).
-    // The input fingerprint is the fit entry's to add; this layer does not see
-    // the request.
-    let outer_warm_start = gam_solve::model_types::OuterWarmStartRecord {
-        theta: rho_star.to_vec(),
-        value: Some(certified_outer.final_value()),
-        beta: inner
-            .block_states
-            .iter()
-            .flat_map(|state| state.beta.iter().copied())
-            .collect(),
-        input_fingerprint: None,
-    };
-    let mut fit = assemble_custom_family_fit_result(
-        inner,
-        BlockwiseFitAssembly {
-            rho_physical: rho_star_physical,
-            deviance,
-            covariance_conditional,
-            geometry,
-            precomputed_edf,
-            canonical: Some(&canonical),
-            result_specs: raw_specs,
-            penalized_objective,
-            outer_iterations: certified_outer.iterations(),
-            outer_gradient_norm: certified_outer.final_grad_norm(),
-            criterion_certificate: Some(certified_outer.criterion_certificate().clone()),
-            outer_converged: true,
-            joint_log_lambdas,
-            smoothing_corrected,
-            smoothing_correction_absence,
-            coefficient_mode_selection,
-            improper_penalty_null_posterior,
-        },
-    )?;
-    fit.artifacts.outer_warm_start = Some(outer_warm_start);
     Ok(fit)
-}
-
-enum OwnedModeProvenance<'a> {
-    UserFixed,
-    CertifiedOuter {
-        selected_theta: &'a Array1<f64>,
-        outer: &'a gam_solve::rho_optimizer::CertifiedOuterResult,
-    },
 }
 
 /// Pull the family's raw-coordinate joint penalty specs back through the
@@ -3957,9 +3690,9 @@ fn pulled_back_joint_penalty_specs<F: CustomFamily + Clone + Send + Sync + 'stat
         .collect::<Result<Vec<_>, CustomFamilyError>>()
 }
 
-fn fit_custom_family_user_fixed_log_lambdas_impl<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
+/// Fit coefficients at user-fixed smoothing strengths. No outer coordinate is
+/// optimized, so a converged inner mode is the complete fit provenance.
+pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     raw_specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
@@ -4031,232 +3764,89 @@ fn fit_custom_family_user_fixed_log_lambdas_impl<
         reason: reason.to_string(),
     })?;
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-    audit_converged_identifiability(family, raw_specs, &canonical, &inner.block_states)?;
-    let hessian = materialize_owned_terminal_unpenalized_hessian(
+    assemble_fit_at_mode(
         family,
-        specs,
-        &inner.block_states,
-        inner.joint_workspace.as_ref(),
-        inner.terminal_working_sets.as_deref(),
-        "custom-family fixed-log-lambda terminal Hessian",
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas terminal curvature ownership",
-        reason: reason.to_string(),
-    })?;
-    let posterior = compute_joint_posterior(
-        family,
-        specs,
-        &inner.block_states,
-        &per_block,
-        options,
-        Some(&hessian),
-        inner.terminal_working_sets.as_deref(),
-        inner.joint_workspace.as_ref(),
-        inner.terminal_likelihood_score.as_ref(),
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas terminal posterior",
-        reason: format!(
-            "{reason}; rho_checkpoint={:?}; no fit was assembled",
-            rho.as_slice().unwrap_or(&[])
-        ),
-    })?;
-    let JointPosteriorAssembly {
-        covariance_conditional,
-        mut geometry,
-        reported_beta,
-        improper_penalty_null_posterior,
-    } = posterior;
-    install_reported_posterior_mean(
-        family,
-        specs,
-        &mut inner,
-        &mut geometry,
-        reported_beta.as_ref(),
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas reported posterior mean",
-        reason: reason.to_string(),
-    })?;
-    let geometry = Some(geometry);
-    let deviance = classical_deviance_at_mode(
-        family,
-        &inner.block_states,
-        "fit_custom_family_fixed_log_lambdas classical deviance",
-    )?;
-    assemble_custom_family_fit_result(
         inner,
-        BlockwiseFitAssembly {
-            rho_physical: rho,
-            deviance,
-            covariance_conditional,
-            geometry,
-            precomputed_edf: None,
-            canonical: Some(&canonical),
-            result_specs: raw_specs,
+        FitAtMode {
+            route: "fit_custom_family_fixed_log_lambdas",
+            raw_specs,
+            canonical: &canonical,
+            specs,
+            per_block: &per_block,
+            options,
+            log_lambdas: rho,
             penalized_objective,
-            outer_iterations: 0,
-            outer_gradient_norm: None,
-            criterion_certificate: None,
-            outer_converged: true,
+            outer: None,
             joint_log_lambdas,
-            smoothing_corrected: None,
-            smoothing_correction_absence: None,
-            // These entries take their mode from CustomFamilyJointHyperModeSelection,
-            // which does not yet carry the rule it applied (#2661).
+            // The mode comes from one start, and no rule chose it (#2661).
             coefficient_mode_selection:
                 gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-            improper_penalty_null_posterior,
         },
     )
 }
 
-/// Fit coefficients at user-fixed smoothing strengths. No outer coordinate is
-/// optimized, so a converged inner mode is the complete fit provenance.
-pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    raw_specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    warm_start: Option<&CustomFamilyWarmStart>,
-) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    fit_custom_family_user_fixed_log_lambdas_impl(family, raw_specs, options, warm_start)
+fn same_bits<'a>(
+    left: impl IntoIterator<Item = &'a f64>,
+    right: impl IntoIterator<Item = &'a f64>,
+) -> bool {
+    let bits = |value: &f64| value.to_bits();
+    left.into_iter().map(bits).eq(right.into_iter().map(bits))
 }
 
-#[derive(Clone, Copy)]
-enum OwnedModeCurvatureRequirement {
-    CertifiedStationaryPoint,
-    CertifiedLocalMinimum,
-}
-
-/// Assemble a fixed-hyperparameter fit from the exact coefficient mode owned
-/// by the terminal outer evaluation.
+/// Build the fit from the exact coefficient mode a terminal evaluation owns.
 ///
-/// This consuming boundary deliberately performs no canonicalization, warm
-/// restart, objective replay, or inner solve. The mode, its objective, its
-/// smoothing prefix, and its returned-beta Hessian workspace are one identity;
-/// changing any one of them would silently switch the Laplace branch after
-/// outer optimization.
-fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
+/// Nothing is reduced, evaluated or solved again: the mode, its objective, its smoothing
+/// coordinates and its Hessian are one identity, and changing any one would switch the
+/// Laplace branch after the outer search. `certified` is the outer optimum the mode must
+/// belong to bit for bit; `None` where the hyperparameters were given.
+fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
     mode: CustomFamilyOwnedMode,
-    provenance: OwnedModeProvenance<'_>,
-    curvature_requirement: OwnedModeCurvatureRequirement,
+    certified: Option<(&Array1<f64>, &gam_solve::rho_optimizer::CertifiedOuterResult)>,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    let (outer_iterations, outer_gradient_norm, criterion_certificate, certified_theta, certified_outer) =
-        match provenance {
-            OwnedModeProvenance::UserFixed => (0, None, None, None, None),
-            OwnedModeProvenance::CertifiedOuter {
-                selected_theta,
-                outer,
-            } => {
-                // The curvature question is answered by the certificate's own
-                // verdict, the object the outer search accepted the point on —
-                // not by the raw analytic flag. An analytic negative direction the
-                // criterion CONTRADICTED (probed along its eigenvector at every
-                // scale down to the criterion's resolution and found not to
-                // descend, #2612) is a minimum as far as the objective can tell;
-                // refusing it on the flag alone took a fit the outer had
-                // certified and threw it away one call later (gam#2765).
-                // Inadmissible curvature and unevaluated curvature are still
-                // refused: the first is a saddle, the second is no evidence.
-                if matches!(
-                    curvature_requirement,
-                    OwnedModeCurvatureRequirement::CertifiedLocalMinimum
-                ) && !matches!(
-                    outer.criterion_certificate().curvature_verdict(),
-                    gam_solve::model_types::CurvatureAdmissibility::Admissible
-                        | gam_solve::model_types::CurvatureAdmissibility::CriterionContradicted
-                ) {
-                    return Err(CustomFamilyError::Optimization {
-                        context:
-                            "fit_custom_family_fixed_log_lambdas_from_owned_mode outer curvature",
-                        reason: format!(
-                            "a profiled nonconvex coefficient mode requires an outer curvature certificate that admits a local minimum; this one is {}",
-                            outer.criterion_certificate().curvature_verdict()
-                        ),
-                    });
-                }
-                if selected_theta.len() != outer.rho().len()
-                    || selected_theta
-                        .iter()
-                        .zip(outer.rho().iter())
-                        .any(|(selected, certified)| selected.to_bits() != certified.to_bits())
-                {
-                    return Err(CustomFamilyError::InvalidInput {
-                        context:
-                            "fit_custom_family_fixed_log_lambdas_from_owned_mode outer identity",
-                        reason: "the selected full hyperparameter vector does not bitwise match the certified outer optimum"
-                            .to_string(),
-                    });
-                }
-                (
-                    outer.iterations(),
-                    outer.final_grad_norm(),
-                    Some(outer.criterion_certificate().clone()),
-                    Some((outer.rho(), outer.final_value())),
-                    Some(outer),
-                )
-            }
-        };
-
+    let context = "fit_custom_family_fixed_log_lambdas_from_owned_mode";
+    let refused = |reason: String| CustomFamilyError::InvalidInput { context, reason };
     let CustomFamilyOwnedMode {
-        objective: selected_objective,
+        objective,
         rho,
         hyper_values,
-        mut inner,
+        inner,
         psi_scores,
     } = mode;
     if !inner.converged {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family_fixed_log_lambdas_from_owned_mode",
-            reason: "the selected coefficient branch was not converged; no fit was assembled"
-                .to_string(),
-        });
+        return Err(refused("the selected coefficient branch was not converged".to_string()));
     }
-
-    if let Some((_, certified_objective)) = certified_theta
-        && selected_objective.to_bits() != certified_objective.to_bits()
-    {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family_fixed_log_lambdas_from_owned_mode objective identity",
-            reason: format!(
-                "selected profile objective does not belong to the certified outer optimum: selected={selected_objective:.17e}, certified={certified_objective:.17e}",
-            ),
-        });
-    }
-
-    if let Some((certified_theta, _)) = certified_theta {
-        let expected_len = rho.len() + hyper_values.len();
-        let identity_matches = certified_theta.len() == expected_len
-            && certified_theta
-                .iter()
-                .zip(rho.iter().chain(hyper_values.iter()))
-                .all(|(certified, selected)| certified.to_bits() == selected.to_bits());
-        if !identity_matches {
-            return Err(CustomFamilyError::InvalidInput {
-                context: "fit_custom_family_fixed_log_lambdas_from_owned_mode full hyper identity",
-                reason: "the owned mode's [rho | manifest values] do not bitwise match the certified outer optimum"
+    if let Some((selected_theta, outer)) = certified {
+        if !same_bits(selected_theta, outer.rho()) {
+            return Err(refused(
+                "the selected full hyperparameter vector does not bitwise match the certified \
+                 outer optimum"
                     .to_string(),
-            });
+            ));
+        }
+        if objective.to_bits() != outer.final_value().to_bits() {
+            return Err(refused(format!(
+                "selected profile objective does not belong to the certified outer optimum: \
+                 selected={objective:.17e}, certified={:.17e}",
+                outer.final_value()
+            )));
+        }
+        if !same_bits(rho.iter().chain(&hyper_values), outer.rho()) {
+            return Err(refused(
+                "the owned mode's [rho | manifest values] do not bitwise match the certified \
+                 outer optimum"
+                    .to_string(),
+            ));
         }
     }
-    let spec_rho = flatten_log_lambdas(specs);
-    if rho.len() != spec_rho.len()
-        || rho
-            .iter()
-            .zip(spec_rho.iter())
-            .any(|(selected, configured)| selected.to_bits() != configured.to_bits())
-    {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "fit_custom_family_fixed_log_lambdas_from_owned_mode",
-            reason: "selected smoothing coordinates do not bitwise match the supplied coefficient-mode geometry"
+    if !same_bits(&rho, &flatten_log_lambdas(specs)) {
+        return Err(refused(
+            "selected smoothing coordinates do not bitwise match the supplied coefficient-mode \
+             geometry"
                 .to_string(),
-        });
+        ));
     }
     let penalty_counts = validate_blockspecs(specs)?;
     crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
@@ -4266,224 +3856,49 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
     // family's constant log-σ column reads as an alias of the mean intercept and
     // a certified mode is refused as still needing reduction (#2714).
     let wired = wire_output_channels(family, specs)?;
-    let audit_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
+    let raw_specs: &[ParameterBlockSpec] = wired.as_deref().unwrap_or(specs);
     let canonical =
         gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
-            audit_specs,
-            &pre_fit_coefficient_coordinates(family, audit_specs),
-            pre_fit_operating_scalars(family, audit_specs)?,
+            raw_specs,
+            &pre_fit_coefficient_coordinates(family, raw_specs),
+            pre_fit_operating_scalars(family, raw_specs)?,
         )?;
-    if !canonical.gauge.is_identity()
-        || canonical.reduced_specs.len() != specs.len()
-        || canonical
-            .reduced_specs
-            .iter()
-            .zip(specs.iter())
-            .any(|(reduced, exact)| reduced.design.ncols() != exact.design.ncols())
-    {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "fit_custom_family_fixed_log_lambdas_from_owned_mode canonical geometry",
-            reason: "the terminal outer evaluator returned a mode in a coefficient geometry that still requires identifiability reduction; exact outer evaluation must own the canonical geometry before certification"
+    if !canonical.gauge.is_identity() {
+        return Err(refused(
+            "the terminal outer evaluator returned a mode in a coefficient geometry that still \
+             requires identifiability reduction"
                 .to_string(),
-        });
+        ));
     }
-    audit_converged_identifiability(
+    let own_coordinates: Vec<Option<usize>> = (0..rho.len()).map(Some).collect();
+    assemble_fit_at_mode(
         family,
-        audit_specs,
-        &canonical,
-        &inner.block_states,
-    )?;
-
-    let hessian = materialize_owned_terminal_unpenalized_hessian(
-        family,
-        specs,
-        &inner.block_states,
-        inner.joint_workspace.as_ref(),
-        inner.terminal_working_sets.as_deref(),
-        "selected-mode final Hessian",
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas_from_owned_mode curvature identity",
-        reason: reason.to_string(),
-    })?;
-
-    let posterior = compute_joint_posterior(
-        family,
-        specs,
-        &inner.block_states,
-        &per_block,
-        options,
-        Some(&hessian),
-        inner.terminal_working_sets.as_deref(),
-        inner.joint_workspace.as_ref(),
-        inner.terminal_likelihood_score.as_ref(),
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas_from_owned_mode posterior",
-        reason: reason.to_string(),
-    })?;
-    let JointPosteriorAssembly {
-        covariance_conditional,
-        mut geometry,
-        reported_beta,
-        improper_penalty_null_posterior,
-    } = posterior;
-    // #2677: first-order hyperparameter-uncertainty correction over the full
-    // certified outer coordinate θ = [ρ | ψ], from the SAME analytic outer
-    // Hessian the certificate judged and the ψ scores the owning evaluation
-    // assembled. A user-fixed mode has no outer uncertainty to propagate.
-    let (smoothing_corrected, smoothing_correction_absence) = match (
-        covariance_conditional.as_ref(),
-        certified_outer,
-    ) {
-        (Some(v_cond), Some(outer)) if !rho.is_empty() || !hyper_values.is_empty() => {
-            let theta_dimension = rho.len() + hyper_values.len();
-            let psi_dimension = hyper_values.len();
-            match (outer.final_hessian(), psi_scores.as_ref()) {
-                (None, _) => (
-                    None,
-                    Some(
-                        gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
-                            reason: gam_solve::model_types::OuterHessianAbsence::NotPublished,
-                        },
-                    ),
-                ),
-                (Some(_), None) if psi_dimension > 0 => (
-                    None,
-                    Some(
-                        gam_solve::model_types::SmoothingCorrectionAbsence::FamilyHyperScoresUnrecorded {
-                            psi_dimension,
-                        },
-                    ),
-                ),
-                (Some(outer_hessian), recorded) => {
-                    let no_psi_scores = Array2::<f64>::zeros((v_cond.nrows(), 0));
-                    let scores = recorded.unwrap_or(&no_psi_scores);
-                    if scores.ncols() != psi_dimension {
-                        return Err(CustomFamilyError::DimensionMismatch {
-                            reason: format!(
-                                "owned-mode smoothing correction: {} psi score column(s) for {psi_dimension} family hyperparameter(s)",
-                                scores.ncols()
-                            ),
-                        });
-                    }
-                    let certificate = outer.criterion_certificate();
-                    let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                    for rail in certificate.stationarity.rails() {
-                        if !excluded.contains(&rail.index) {
-                            excluded.push(rail.index);
-                        }
-                    }
-                    let no_gradient = Array1::<f64>::zeros(0);
-                    match crate::covariance::owned_mode_smoothing_correction(
-                        v_cond,
-                        specs,
-                        &rho,
-                        &inner.block_states,
-                        scores,
-                        outer_hessian,
-                        outer.final_gradient().unwrap_or(&no_gradient),
-                        &excluded,
-                        inner.active_constraints.is_none(),
-                    )? {
-                        Ok((correction, active_rank)) => (
-                            Some((
-                                correction,
-                                gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                    active_rank,
-                                    rho_dimension: theta_dimension,
-                                },
-                            )),
-                            None,
-                        ),
-                        Err(absence) => (None, Some(absence)),
-                    }
-                }
-            }
-        }
-        _ => (None, None),
-    };
-    // gam#3229: a constrained posterior publishes the θ-mixture of its truncated node laws as
-    // its smoothing-corrected posterior, over the same `V_ρ` the first-order `C` above was
-    // minted from; `C` stays the channel the corrected-EDF reads.
-    let (smoothing_corrected, smoothing_correction_absence) = match (
-        smoothing_corrected,
-        certified_outer.and_then(|outer| outer.final_hessian()),
-    ) {
-        (Some(corrected), Some(outer_hessian)) => {
-            let outer = certified_outer.ok_or_else(|| CustomFamilyError::Optimization {
-                context: "fit_custom_family_fixed_log_lambdas_from_owned_mode smoothing mixture",
-                reason: "a certified outer Hessian was read without its certified outer optimum"
-                    .to_string(),
-            })?;
-            let certificate = outer.criterion_certificate();
-            let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-            for rail in certificate.stationarity.rails() {
-                if !excluded.contains(&rail.index) {
-                    excluded.push(rail.index);
-                }
-            }
-            let no_gradient = Array1::<f64>::zeros(0);
-            let drifts = crate::covariance::penalty_precision_drifts(
-                specs,
-                &rho,
-                geometry.penalized_hessian.as_array().nrows(),
-            )?;
-            match crate::covariance::attach_constrained_smoothing_mixture(
-                &mut geometry,
-                &drifts,
-                outer_hessian,
-                outer.final_gradient().unwrap_or(&no_gradient),
-                &excluded,
-                hyper_values.len(),
-            )? {
-                None => (Some(corrected), None),
-                Some(absence) => (None, Some(absence)),
-            }
-        }
-        (corrected, _) => (corrected, smoothing_correction_absence),
-    };
-    install_reported_posterior_mean(
-        family,
-        specs,
-        &mut inner,
-        &mut geometry,
-        reported_beta.as_ref(),
-    )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas_from_owned_mode reported posterior mean",
-        reason: reason.to_string(),
-    })?;
-    let geometry = Some(geometry);
-
-    let deviance = classical_deviance_at_mode(
-        family,
-        &inner.block_states,
-        "fit_custom_family_fixed_log_lambdas classical deviance",
-    )?;
-    assemble_custom_family_fit_result(
         inner,
-        BlockwiseFitAssembly {
-            rho_physical: rho,
-            deviance,
-            covariance_conditional,
-            geometry,
-            precomputed_edf: None,
-            canonical: Some(&canonical),
-            result_specs: specs,
-            penalized_objective: selected_objective,
-            outer_iterations,
-            outer_gradient_norm,
-            criterion_certificate,
-            outer_converged: true,
+        FitAtMode {
+            route: context,
+            raw_specs,
+            canonical: &canonical,
+            specs,
+            per_block: &per_block,
+            options,
+            log_lambdas: rho.clone(),
+            penalized_objective: objective,
+            outer: certified.map(|(_, result)| CertifiedOuter {
+                result,
+                coordinates: OuterCoordinates {
+                    rho: &rho,
+                    physical_to_outer: &own_coordinates,
+                    joint_specs: &[],
+                    joint_to_outer: &[],
+                    psi_dimension: hyper_values.len(),
+                    psi_scores: psi_scores.as_ref(),
+                },
+                hessian_absence: Some(gam_solve::model_types::OuterHessianAbsence::NotPublished),
+            }),
             joint_log_lambdas: None,
-            smoothing_corrected,
-            smoothing_correction_absence,
-            // These entries take their mode from CustomFamilyJointHyperModeSelection,
-            // which does not yet carry the rule it applied (#2661).
+            // The selection does not carry the rule it applied yet (#2661).
             coefficient_mode_selection:
                 gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-            improper_penalty_null_posterior,
         },
     )
 }
@@ -4510,24 +3925,13 @@ fn owned_mode_from_selection(
         });
     }
     let carried = &result.warm_start.inner;
-    let rho_matches = carried.rho.len() == mode.rho.len()
-        && carried
-            .rho
-            .iter()
-            .zip(mode.rho.iter())
-            .all(|(left, right)| left.to_bits() == right.to_bits());
+    let rho_matches = same_bits(&carried.rho, &mode.rho);
     let beta_matches = carried.block_beta.len() == mode.inner.block_states.len()
         && carried
             .block_beta
             .iter()
-            .zip(mode.inner.block_states.iter())
-            .all(|(left, state)| {
-                left.len() == state.beta.len()
-                    && left
-                        .iter()
-                        .zip(state.beta.iter())
-                        .all(|(left, right)| left.to_bits() == right.to_bits())
-            });
+            .zip(&mode.inner.block_states)
+            .all(|(beta, state)| same_bits(beta, &state.beta));
     if !rho_matches || !beta_matches {
         return Err(CustomFamilyError::Optimization {
             context: "owned coefficient-mode selection state identity",
@@ -4548,15 +3952,7 @@ pub fn fit_custom_family_user_fixed_log_lambdas_from_mode_selection<
     options: &BlockwiseFitOptions,
     selection: CustomFamilyJointHyperModeSelection,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    let mode = owned_mode_from_selection(selection)?;
-    fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance(
-        family,
-        specs,
-        options,
-        mode,
-        OwnedModeProvenance::UserFixed,
-        OwnedModeCurvatureRequirement::CertifiedLocalMinimum,
-    )
+    fit_from_owned_mode(family, specs, options, owned_mode_from_selection(selection)?, None)
 }
 
 /// Assemble the coefficient mode that belongs bit-for-bit to a certified
@@ -4572,17 +3968,24 @@ pub fn fit_custom_family_fixed_log_lambdas_from_mode_selection<
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
     let mode = owned_mode_from_selection(selection)?;
-    fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance(
-        family,
-        specs,
-        options,
-        mode,
-        OwnedModeProvenance::CertifiedOuter {
-            selected_theta,
-            outer,
-        },
-        OwnedModeCurvatureRequirement::CertifiedLocalMinimum,
-    )
+    // The certificate's verdict decides, not the raw definiteness flag: a negative direction
+    // along which the criterion was probed and does not descend is a minimum as far as the
+    // objective can tell (#2612, gam#2765). A saddle and unevaluated curvature are refused.
+    let verdict = outer.criterion_certificate().curvature_verdict();
+    if !matches!(
+        verdict,
+        gam_solve::model_types::CurvatureAdmissibility::Admissible
+            | gam_solve::model_types::CurvatureAdmissibility::CriterionContradicted
+    ) {
+        return Err(CustomFamilyError::Optimization {
+            context: "fit_custom_family_fixed_log_lambdas_from_mode_selection outer curvature",
+            reason: format!(
+                "a profiled nonconvex coefficient mode requires an outer curvature certificate \
+                 that admits a local minimum; this one is {verdict}"
+            ),
+        });
+    }
+    fit_from_owned_mode(family, specs, options, mode, Some((selected_theta, outer)))
 }
 
 /// Assemble the exact coefficient mode installed by the outer optimizer's
@@ -4598,17 +4001,7 @@ pub fn fit_custom_family_fixed_log_lambdas_from_owned_mode<
     selected_theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance(
-        family,
-        specs,
-        options,
-        mode,
-        OwnedModeProvenance::CertifiedOuter {
-            selected_theta,
-            outer,
-        },
-        OwnedModeCurvatureRequirement::CertifiedStationaryPoint,
-    )
+    fit_from_owned_mode(family, specs, options, mode, Some((selected_theta, outer)))
 }
 
 pub fn fit_custom_family_fixed_log_lambda_warm_start<
