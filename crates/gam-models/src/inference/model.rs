@@ -1479,8 +1479,7 @@ pub fn location_scale_noise_beta(fit: &UnifiedFitResult) -> Option<Array1<f64>> 
 /// threshold-scale predictor. The binomial location-scale (BMS ordinal) path is
 /// the only other non-Gaussian location-scale family, with a `Binomial`
 /// response.
-fn is_dispersion_location_scale_response(response: &gam_problem::types::ResponseFamily) -> bool {
-    use gam_problem::types::ResponseFamily;
+fn is_dispersion_location_scale_response(response: &ResponseFamily) -> bool {
     matches!(
         response,
         ResponseFamily::NegativeBinomial { .. }
