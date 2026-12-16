@@ -4116,7 +4116,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         None => baseline_saved_eta_beta,
         Some(shift) => {
             return Err(format!(
-                "baseline binomial mean-wiggle fit reported a {}-coefficient frozen-index                  shift for a {}-coefficient mean block",
+                "baseline binomial mean-wiggle fit reported a {}-coefficient frozen-index shift for a {}-coefficient mean block",
                 shift.len(),
                 baseline_saved_eta_beta.len(),
             ));
