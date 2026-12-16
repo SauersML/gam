@@ -754,8 +754,6 @@ jobs:
             # hiding a non-convergence. The three variants are matched with their
             # trailing `{` so a test's prose about its own reference computation
             # ("... Newton refit did not converge") cannot be swept in.
-            # `REML optimum is value-resolved` is `residual_cascade.rs` refusing to
-            # certify an outer optimum: a fit failure, not a missed quality bound.
             # One more missing variant, and the one that shows the rule this
             # list needs. `EstimationError::CustomFamilyFit` renders as
             # `Custom-family fit failed: {0}`
@@ -772,7 +770,7 @@ jobs:
             # depending on what wrapped it. The variant's own rendering is the key,
             # as it is for the six above it: a test describing its reference tool
             # cannot produce gam's own prose.
-            gamfit_re='IntegrationFailed|InvalidConfig|IdentifiabilityFailure|LayoutError|identifiability audit|Invalid input|could not broadcast|Newton step|transformation fit failed|workflow survival baseline failed|RemlOptimizationFailed|REML smoothing optimization|Custom-family fit failed|Optimization \{ context:|OrderFailures \{|NonConvergence \{|REML optimum is value-resolved|Fit\((Raised|Estimation|Context|Annotated|CustomFamily|SurvivalMarginalSlope|Workflow)'
+            gamfit_re='IntegrationFailed|InvalidConfig|IdentifiabilityFailure|LayoutError|identifiability audit|Invalid input|could not broadcast|Newton step|transformation fit failed|workflow survival baseline failed|RemlOptimizationFailed|REML smoothing optimization|Custom-family fit failed|Optimization \{ context:|OrderFailures \{|NonConvergence \{|Fit\((Raised|Estimation|Context|Annotated|CustomFamily|SurvivalMarginalSlope|Workflow)'
             if [ "$outcome" = TEST_ERROR ]; then
               testerr=$((testerr+1))
             elif [ "$outcome" = BUILDFAIL ]; then

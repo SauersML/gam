@@ -86,9 +86,16 @@
   - `gam fit` no longer prints `rel_resid`, and the Rust fit has no `certificate` field.
 
 - **Rust code that nothing in this repository used is gone:** the arrow-Schur solver, the
-  randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, and the
-  dictionary, ANOVA-atom, gated and interchange decoder modules. The Apple-GPU matrix products and
-  the GPU version of the sphere kernel are gone too; the CPU computes both.
+  randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, the dictionary,
+  ANOVA-atom, gated and interchange decoder modules, the Gaussian activation kernels, the
+  constrained partition function, the structure search with its residual factor and its evidence for
+  gates, the predictive race between topologies with its certificates, and the metric per row. The
+  Apple-GPU matrix products and the GPU version of the sphere kernel are gone too; the CPU computes
+  both.
+
+- **A control group whose memory files cannot be read sets no limit.** gam took it for a group
+  without free memory and refused every large allocation, also on machines with plenty of it. The
+  limits of the other groups and the memory of the machine still hold.
 
 - **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
   one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
