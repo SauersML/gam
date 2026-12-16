@@ -46,7 +46,7 @@ beside the new one. A fit that gam refuses counts as a failure of gam.
   The electricity series are real data without a known mean, so there the error is against the
   observed values and includes their noise.
 - All tools get the same rows and the same number of threads (all cores unless `--threads` says
-  otherwise). Medians are over `--repeats` data sets.
+  otherwise). Medians are over `--repeats` data sets; the error of the worst one is in brackets.
 - A process over `--limit` seconds is stopped and reported, and that tool skips the larger sizes
   of that model. A failed fit is reported, never dropped.
 

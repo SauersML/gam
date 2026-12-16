@@ -142,7 +142,11 @@ def report(records: list[dict]) -> str:
             for tool, value in values.items():
                 if value is not None:
                     text = format(value, digits)
-                    row.append(f"**{text}**" if value == best else text)
+                    text = f"**{text}**" if value == best else text
+                    fits = [r for r in cells[model, rows, tool] if "failed" not in r]
+                    if measure == "error" and len(fits) > 1:  # a median hides a fault that only some data sets have
+                        text += f" ({max(r['error'] for r in fits):{digits}})"
+                    row.append(text)
                 else:
                     failed = [r["failed"] for r in cells.get((model, rows, tool), [])]
                     row.append("" if not failed else failed[0] if failed[0].startswith("over") else "failed")
@@ -180,7 +184,7 @@ def report(records: list[dict]) -> str:
         ("Fit time, seconds", "fit_s", ".3g"),
         ("Prediction time for as many new rows, seconds", "predict_s", ".3g"),
         ("Peak memory of the process, MB", "peak_mb", ".0f"),
-        ("Error: RMSE to the true mean, as a share of its standard deviation", "error", ".3f"),
+        ("Error: RMSE to the true mean, as a share of its standard deviation (worst data set)", "error", ".3f"),
     ):
         lines += ["", f"## {title}", "", *table(measure, digits)]
     known = [(model, rows) for model, rows in keys if MODELS[model].last]

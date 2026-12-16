@@ -76,3 +76,12 @@ def test_a_refused_hard_model_counts_as_a_failure_of_gam(tmp_path: Path) -> None
     text = subprocess.run([*RUN, "--report", str(path)], capture_output=True, text=True, check=True).stdout
     assert "in 1 of 1 cases" in text and "gam failed 1 of 1" in text
     assert f"| {name} |  | 0.6000 | {model.last['gam_loss']} | {model.last['mgcv_loss']} |" in text
+
+
+def test_the_report_shows_a_bad_fit_that_the_median_hides(tmp_path: Path) -> None:
+    host = {"machine": "m", "threads": 4, "date": "2026-01-01", "tool": "gam", "model": "4 smooths", "rows": 100_000}
+    fit = {"fit_s": 0.1, "predict_s": 0.1, "peak_mb": 90.0, "version": "1"}
+    path = tmp_path / "speed.jsonl"
+    path.write_text("".join(json.dumps(host | fit | {"seed": i, "error": e}) + "\n" for i, e in enumerate((0.02, 0.07, 0.021))))
+    text = subprocess.run([*RUN, "--report", str(path)], capture_output=True, text=True, check=True).stdout
+    assert "| 4 smooths | 100,000 | **0.021** (0.070) |" in text
