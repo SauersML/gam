@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
+import numpy as np
+
 from ._binding import rust_module
 from ._diagnostics import Diagnostics
 from .errors import FormulaError
@@ -40,87 +42,50 @@ def diagnose(model: "Model", data: Any, *, interval: float | None) -> Diagnostic
 
 def plot(model: "Model", data: Any, *, interval: float | None, kind: str, ax: Any | None) -> Any:
     plt = pyplot()
-
-    columns, _table_kind = table_columns(data)
-    diagnostics = diagnose(model, data, interval=interval if kind == "prediction" else None)
+    if kind not in ("prediction", "residuals", "observed_vs_predicted"):
+        raise ValueError(
+            f"plot kind must be one of: prediction, residuals, observed_vs_predicted; got {kind!r}"
+        )
+    features = model._prediction_model.prediction_columns
+    # With more features, rows sorted by one column trace a zigzag through the others' values.
+    if kind == "prediction" and len(features) != 1:
+        raise FormulaError(
+            f"prediction plots draw the model against its one feature column, but the model "
+            f"reads {len(features)} ({features}); use "
+            "model.plot_terms() to draw each term's partial effect"
+        )
+    found = diagnose(model, data, interval=interval if kind == "prediction" else None)
+    point, observed = found.predicted[found.point_column], np.asarray(found.observed)
     if ax is None:
         _, ax = plt.subplots()
-    if ax is None:
-        raise RuntimeError("matplotlib did not return an axes object")
-
+    rows = {"color": "#0f172a", "s": 18, "alpha": 0.75}
+    reference = {"color": "#94a3b8", "linestyle": "--", "linewidth": 1}
     if kind == "prediction":
-        features = model._prediction_model.prediction_columns
-        candidate_columns = [name for name in columns if name in features]
-        # The full-model prediction is a curve in one column only when it is the
-        # model's sole feature: with more, rows sorted by that column trace a
-        # zigzag through the other features' values. A term's own effect is a
-        # partial effect, which plot_terms draws.
-        if len(candidate_columns) != 1:
-            raise FormulaError(
-                f"prediction plots draw the model against its one feature column, but the model "
-                f"reads {len(candidate_columns)} ({candidate_columns}); use "
-                "model.plot_terms() to draw each term's partial effect"
-            )
-        x_name = candidate_columns[0]
-        x_values = columns[x_name]
-        ordering = sorted(range(len(x_values)), key=lambda index: x_values[index])
-        x_sorted = [x_values[index] for index in ordering]
-        point = diagnostics.predicted[diagnostics.point_column]
-        mean_sorted = [point[index] for index in ordering]
-        ax.plot(x_sorted, mean_sorted, color="#1d4ed8", linewidth=2, label=diagnostics.point_column)
-        if f"{diagnostics.point_column}_lower" in diagnostics.predicted:
-            lower, upper = (
-                [diagnostics.predicted[f"{diagnostics.point_column}_{end}"][index] for index in ordering]
-                for end in ("lower", "upper")
-            )
+        x = np.asarray(table_columns(data)[0][features[0]])
+        order = np.argsort(x, kind="stable")
+        ax.plot(x[order], point[order], color="#1d4ed8", linewidth=2, label=found.point_column)
+        if f"{found.point_column}_lower" in found.predicted:
+            lower = found.predicted[f"{found.point_column}_lower"]
+            upper = found.predicted[f"{found.point_column}_upper"]
             ax.fill_between(
-                x_sorted, lower, upper, color="#93c5fd", alpha=0.35, label="interval"
+                x[order], lower[order], upper[order], color="#93c5fd", alpha=0.35, label="interval"
             )
-        if diagnostics.observed:
-            observed_sorted = [diagnostics.observed[index] for index in ordering]
-            ax.scatter(
-                x_sorted,
-                observed_sorted,
-                color="#0f172a",
-                s=18,
-                alpha=0.7,
-                label="observed",
-            )
-        ax.set_xlabel(x_name)
-        ax.set_ylabel(diagnostics.response_name)
+        ax.scatter(x, observed, label="observed", **rows)
+        ax.set_xlabel(features[0])
+        ax.set_ylabel(found.response_name)
+        ax.legend()
     elif kind == "residuals":
-        ax.scatter(
-            diagnostics.predicted[diagnostics.point_column],
-            diagnostics.residuals,
-            color="#0f172a",
-            s=18,
-            alpha=0.75,
-        )
-        ax.axhline(0.0, color="#94a3b8", linestyle="--", linewidth=1)
+        ax.scatter(point, found.residuals, **rows)
+        ax.axhline(0.0, **reference)
         ax.set_xlabel("predicted mean")
         ax.set_ylabel("residual")
-    elif kind == "observed_vs_predicted":
-        point = diagnostics.predicted[diagnostics.point_column]
-        ax.scatter(
-            point,
-            diagnostics.observed,
-            color="#0f172a",
-            s=18,
-            alpha=0.75,
-        )
-        lo = min(min(point), min(diagnostics.observed))
-        hi = max(max(point), max(diagnostics.observed))
-        ax.plot([lo, hi], [lo, hi], color="#94a3b8", linestyle="--", linewidth=1)
+    else:
+        ax.scatter(point, observed, **rows)
+        ends = [min(point.min(), observed.min()), max(point.max(), observed.max())]
+        ax.plot(ends, ends, **reference)
         ax.set_xlabel("predicted mean")
         ax.set_ylabel("observed")
-    else:
-        raise FormulaError(
-            "plot kind must be one of: prediction, residuals, observed_vs_predicted"
-        )
-
     ax.set_title(f"{model.family_name} ({kind.replace('_', ' ')})")
-    if kind == "prediction":
-        ax.legend()
     return ax
 
 
