@@ -23,7 +23,7 @@ fn assert_corrected(formula: &str, data: &EncodedDataset, config: &FitConfig) {
             assert_eq!(rho_dimension, fit.lambdas.len());
             assert!((1..=rho_dimension).contains(&active_rank), "rank {active_rank}");
         }
-        other => panic!("the correction is {other:?}"),
+        other => panic!("the correction is {other:?}: {:?}", fit.smoothing_correction_absence()),
     }
     let conditional = fit.covariance_conditional.as_ref().expect("the conditional covariance");
     let corrected = fit.beta_covariance_corrected().expect("the corrected covariance");

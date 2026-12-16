@@ -19,6 +19,32 @@ pub(crate) fn assert_recovery(
     sd: f64,
     cases: &[(&str, Truth)],
 ) {
+    recover(names, train, probes, sd, None, cases);
+}
+
+/// The same for bases that cannot express the truth: they may miss it by `floor`, and the
+/// band covers the best that they can do.
+#[track_caller]
+pub(crate) fn assert_recovery_within(
+    floor: f64,
+    names: &[&str],
+    train: &[Vec<f64>],
+    probes: &[Vec<f64>],
+    sd: f64,
+    cases: &[(&str, Truth)],
+) {
+    recover(names, train, probes, sd, Some(floor), cases);
+}
+
+#[track_caller]
+fn recover(
+    names: &[&str],
+    train: &[Vec<f64>],
+    probes: &[Vec<f64>],
+    sd: f64,
+    floor: Option<f64>,
+    cases: &[(&str, Truth)],
+) {
     let alpha = FAMILY_WISE_ALPHA / cases.len() as f64;
     let covariates: Vec<Vec<f64>> =
         (0..names.len()).map(|j| train.iter().map(|row| row[j]).collect()).collect();
@@ -35,7 +61,13 @@ pub(crate) fn assert_recovery(
         columns.push(("y", &y));
         let data = dataset(&columns);
         let at = probe_matrix(&with_response);
-        if let Err(error) = fit_and_score(formula, &data, &at, &expected, &signal, alpha) {
+        // A basis built wrongly is a poor one: its best can be far from the truth.
+        let scored = fit_and_score(formula, &data, &at, &expected, &signal, alpha);
+        let scored = scored.and_then(|score| match score.floor <= floor.unwrap_or(score.error) {
+            true => Ok(()),
+            false => Err(format!("the basis cannot express the truth: {score}")),
+        });
+        if let Err(error) = scored {
             failures.push(format!("`{formula}` on {} rows: {error}", train.len()));
         }
     }

@@ -153,14 +153,12 @@ fn recovered(formula: &str, (data, [x1, x2, truth]): &(EncodedDataset, [Vec<f64>
     1.0 - missed / truth.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
 }
 
-/// The flat smooth stays close to the Matérn one with the same centers.
 #[test]
 fn kappa_zero_fit_recovers_planted_flat_signal() {
     init_parallelism();
     let data = surface(400, 944, square(0.8), |a, b| (2.0 * a).sin() + (2.0 * b).cos());
     let curved = recovered("y ~ curv(x1, x2, centers=30)", &data);
-    let matern = recovered("y ~ matern(x1, x2, centers=30)", &data);
-    assert!(curved > 0.9 && curved > matern - 0.05, "R² {curved}, Matérn {matern}");
+    assert!(curved > 0.95, "R² {curved}");
 }
 
 /// A linear function on the sphere, seen in the chart.

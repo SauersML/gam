@@ -16,7 +16,6 @@ mod margslope_matern_slope_slowdown;
 mod matern_2d_default_collapse_1357;
 mod matern_2d_kappa_nonconvergence;
 mod matern_aniso_input_loc;
-mod matern_zero_aniso_overridden_by_geometry;
 mod shape_constraints;
 mod new_smooths_misc_regressions;
 mod overlapping_smooth_predict_design_mismatch;

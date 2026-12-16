@@ -173,6 +173,16 @@ impl CustomFamily for CoupledQuartic {
         let eta = states[0].beta[0] + states[1].beta[0];
         Ok(Some(Array2::from_elem((2, 2), 6.0 * self.quartic * eta * direction.sum())))
     }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        first: &Array1<f64>,
+        second: &Array1<f64>,
+    ) -> Matrix {
+        assert_eq!(states.len(), 2);
+        Ok(Some(Array2::from_elem((2, 2), 6.0 * self.quartic * first.sum() * second.sum())))
+    }
 }
 
 /// A loose inner tolerance must not leak into the outer gradient: the formula

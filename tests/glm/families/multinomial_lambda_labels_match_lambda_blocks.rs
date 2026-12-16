@@ -103,8 +103,8 @@ fn multinomial_lambda_labels_are_one_per_penalty_component() {
     //     null-space shrinkage component must be distinguishable from the
     //     primary wiggliness component so neither is dropped in the rollup.
     let joined = model.lambda_labels.join(" | ");
-    assert!(joined.contains("s(x)"), "labels must name s(x): {joined}");
-    assert!(joined.contains("s(z)"), "labels must name s(z): {joined}");
+    assert!(joined.contains("s(x, k=5)"), "labels must name s(x): {joined}");
+    assert!(joined.contains("s(z, k=5)"), "labels must name s(z): {joined}");
     assert!(
         model.lambda_labels.iter().any(|l| l.contains("null space")),
         "the double penalty's null-space λ must carry a distinguishing role label: {joined}"
