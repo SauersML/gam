@@ -275,7 +275,7 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
     let mut mixing = (f64::INFINITY, 0.0);
     loop {
         // The window, and the two copies a refit of the reference makes of it.
-        let _window_memory = MemoryGovernor::global()
+        let window_memory = MemoryGovernor::global()
             .try_reserve_dense_f64_copies(NUTS_CHAINS * window_len, p, 3, "HMC burn-in window")
             .map_err(|err| {
                 let (rhat, ess) = mixing;
@@ -333,6 +333,8 @@ fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usiz
         } else {
             disagreeing_windows = 0;
         }
+        drop(window);
+        drop(window_memory);
         window_len = window_len.checked_mul(2).ok_or_else(|| {
             format!("HMC burn-in window cannot double after {transitions} transitions per chain")
         })?;

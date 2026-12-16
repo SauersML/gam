@@ -285,7 +285,7 @@ mod tests {
     /// at any number of trials.
     #[test]
     fn tails_match_closed_forms_up_to_the_largest_trial_count() {
-        for m in [1.0, 10.0, 1.0e4, 1.0e9, 9.0e15] {
+        for m in [1.0_f64, 10.0, 1.0e4, 1.0e9, 9.0e15] {
             for share in [0.0, 0.03, 0.5, 0.98] {
                 let k = (share * m).floor();
                 let rest = (m - k) / (m + 1.0);
