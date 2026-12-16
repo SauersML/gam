@@ -55,6 +55,7 @@ fn cohort(subjects: usize, marks: usize, follow_up: f64, seed: u64) -> EventHist
         }
         events.sort_by(|a, b| a.time.total_cmp(&b.time));
         histories.push(SubjectHistory {
+            readings: Vec::new(),
             id: format!("s{s}"),
             entry: 0.0,
             exit: follow_up,

@@ -16,6 +16,11 @@
 //! shift, raising the heterogeneity would raise the population rate unless
 //! the baseline moved to compensate.
 //!
+//! A measured mark is a reading of the state instead of a rate: its value at a node
+//! is `y = η⁰_d + a_d · z + σ_d ε` with standard normal `ε`, whose mean over the
+//! atoms is `η⁰_d` without a shift. Its node term is Gaussian in the state, and the
+//! grids and kernels integrate it exactly ([`super::chain::Readings`]).
+//!
 //! The chain is marginalised by forward filtering on the adaptive product
 //! Gauss-Hermite grid of [`super::chain`]; derivatives come from the two
 //! identities that hold for any latent-variable model whose complete-data
@@ -52,7 +57,7 @@
 //! [`super::family`]).
 
 use super::chain::{
-    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor,
+    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, Readings,
     SourceGivenTarget, SplitDensity, axis_order, covariance_factor, log_standard_prior, log_sum_exp,
     predicted_covariance, product, transposed,
 };
@@ -90,12 +95,82 @@ pub(crate) struct SubjectInputs<'a, S> {
     /// `n * marks + d`. `None` centres on the stationary prior instead, the
     /// constant `½|a_d|²` (see `super::preserve`).
     pub log_normaliser: Option<&'a [S]>,
+    /// Every measured mark, in mark order, with the log `ln σ_d` of its noise scale.
+    pub log_noise: &'a [(usize, S)],
 }
 
 impl<S: JetField> SubjectInputs<'_, S> {
+    /// The slot of the measured mark `d` in `log_noise`.
+    fn noise_slot(&self, d: usize) -> usize {
+        self.log_noise
+            .iter()
+            .position(|(mark, _)| *mark == d)
+            .expect("only a measured mark is read, and every one has a noise scale")
+    }
+
     /// Node `n`'s likelihood pieces on `grid`, with the compensators of the
     /// `compensated` marks.
     pub fn node_likelihood(&self, grid: &Grid<S>, n: usize, compensated: &[bool], derivatives: bool) -> NodeLikelihood<S> {
+        let mut node = self.count_likelihood(grid, n, compensated, derivatives);
+        if let Some(readings) = self.readings_at(n) {
+            self.read(&mut node, readings, grid, n, derivatives);
+        }
+        node
+    }
+
+    /// The readings of node `n`, each divided by its noise scale.
+    pub fn readings_at(&self, n: usize) -> Option<Readings<S>> {
+        let read = &self.nodes.readings[n];
+        let (marks, atoms) = (self.nodes.counts.ncols(), self.rates.len());
+        let mut constant = self.eta0[0].constant_like(-0.5 * read.len() as f64 * (2.0 * std::f64::consts::PI).ln());
+        let mut residuals = Vec::with_capacity(read.len());
+        let mut loadings = Vec::with_capacity(read.len() * atoms);
+        for &(d, value) in read {
+            let log_noise = &self.log_noise[self.noise_slot(d)].1;
+            let root_precision = exp(&log_noise.neg());
+            residuals.push(add_real(&self.eta0[n * marks + d].neg(), value).mul(&root_precision));
+            loadings.extend(self.loadings[d * atoms..(d + 1) * atoms].iter().map(|a| a.mul(&root_precision)));
+            constant = constant.sub(log_noise);
+        }
+        (!read.is_empty()).then_some(Readings { residuals, loadings, constant })
+    }
+
+    /// Adds node `n`'s `readings` to its likelihood pieces on `grid`.
+    fn read(&self, node: &mut NodeLikelihood<S>, readings: Readings<S>, grid: &Grid<S>, n: usize, derivatives: bool) {
+        let size = grid.size();
+        let rules = grid.rules();
+        let states = grid.states(&rules);
+        let zero = self.eta0[0].constant_like(0.0);
+        let differentiated = if derivatives { self.nodes.readings[n].as_slice() } else { &[] };
+        for (r, &(d, _)) in differentiated.iter().enumerate() {
+            let slot = self.noise_slot(d);
+            let root_precision = exp(&self.log_noise[slot].1.neg());
+            let precision = square(&root_precision);
+            let at = node.noise.iter().position(|noise| noise.slot == slot).unwrap_or_else(|| {
+                let zeros = || vec![zero.clone(); size];
+                node.noise.push(NoiseTerms { slot, mark: d, score: zeros(), mixed: zeros(), curvature: zeros() });
+                node.noise.len() - 1
+            });
+            let noise = &mut node.noise[at];
+            for (i, error) in readings.remainders(r, &states).enumerate() {
+                let (scaled, squared) = (error.mul(&root_precision), square(&error));
+                node.score[d * size + i] = node.score[d * size + i].add(&scaled);
+                node.curvature[d * size + i] = node.curvature[d * size + i].add(&precision);
+                noise.score[i] = noise.score[i].add(&add_real(&squared, -1.0));
+                noise.mixed[i] = noise.mixed[i].add(&scaled.scale(2.0));
+                noise.curvature[i] = noise.curvature[i].add(&squared.scale(2.0));
+            }
+            node.informative[d] = true;
+        }
+        let values = readings.log_likelihood(&states);
+        for (ell, value) in node.ell.iter_mut().zip(&values) {
+            *ell = ell.add(value);
+        }
+        node.shift = node.ell.iter().map(|v| v.value()).fold(f64::NEG_INFINITY, f64::max);
+        node.read = Some((readings, values));
+    }
+
+    fn count_likelihood(&self, grid: &Grid<S>, n: usize, compensated: &[bool], derivatives: bool) -> NodeLikelihood<S> {
         let marks = self.nodes.counts.ncols();
         let row = n * marks..(n + 1) * marks;
         node_likelihood(
@@ -114,7 +189,7 @@ impl<S: JetField> SubjectInputs<'_, S> {
 }
 
 /// Marginal log-likelihood and its derivatives in the subject-local parameter
-/// vector `[β_0 | … | β_{D−1} | a (marks × atoms) | ν (atoms)]`.
+/// vector `[β_0 | … | β_{D−1} | a (marks × atoms) | ν (atoms) | ln σ (measured marks)]`.
 pub(crate) struct SubjectOutput<S> {
     pub loglik: S,
     /// The Fisher-identity gradient `E[∂L_c/∂θ | y]`; empty when derivatives
@@ -382,11 +457,11 @@ pub(crate) fn pairwise_sum<S: JetField>(terms: &[S], zero: &S) -> S {
 pub(crate) struct NodeLikelihood<S> {
     /// The node term's score in `η_d` at every grid point, index
     /// `d * size + i`: `∂/∂η_d` of the mark's contribution, which for a
-    /// counting mark is `y − w e^{η}`.
+    /// counting mark is `y − w e^{η}` and for a measured one `(y − η)/σ²`.
     pub score: Vec<S>,
     /// Its curvature in `η_d`, `−∂²/∂η_d²`, at every grid point: `w e^{η}`
-    /// for a counting mark. Zero exactly where the mark contributes nothing
-    /// at this node.
+    /// for a counting mark, `1/σ²` for a reading. Zero exactly where the mark
+    /// contributes nothing at this node.
     pub curvature: Vec<S>,
     /// Whether each mark's curvature is anything but zero at this node, so
     /// the accumulation can skip the marks that carry no term.
@@ -395,9 +470,36 @@ pub(crate) struct NodeLikelihood<S> {
     pub ell: Vec<S>,
     /// `max_i ell[i].value()`.
     pub shift: f64,
-    /// The same node term as an explicit function of the latent state, for
-    /// the forward kernel to evaluate off the grid.
+    /// The counting marks' share of the node term as an explicit function of the
+    /// latent state, for the kernels to evaluate off the grid.
     pub factor: LogFactor<S>,
+    /// The readings at this node and their log-likelihood at every grid point,
+    /// which `ell` includes.
+    pub read: Option<(Readings<S>, Vec<S>)>,
+    /// What the noise scale of every mark read here adds to the derivatives.
+    noise: Vec<NoiseTerms<S>>,
+}
+
+impl<S> NodeLikelihood<S> {
+    /// The scores on a grid of `size` points: every mark's in its `η`, then those of
+    /// the noise scales.
+    fn scores(&self, size: usize) -> Vec<&[S]> {
+        self.score.chunks_exact(size).chain(self.noise.iter().map(|noise| noise.score.as_slice())).collect()
+    }
+}
+
+/// The derivatives in `τ = ln σ` of one measured mark's readings at a node, at every
+/// grid point, over their standardised errors `e`.
+struct NoiseTerms<S> {
+    /// The scale's slot in [`SubjectInputs::log_noise`].
+    slot: usize,
+    mark: usize,
+    /// `Σ (e² − 1)`.
+    score: Vec<S>,
+    /// `−∂²/∂η∂τ = Σ 2e/σ`.
+    mixed: Vec<S>,
+    /// `−∂²/∂τ² = Σ 2e²`.
+    curvature: Vec<S>,
 }
 
 pub(crate) fn node_likelihood<S: JetField>(
@@ -475,6 +577,8 @@ pub(crate) fn node_likelihood<S: JetField>(
         ell,
         shift,
         factor,
+        read: None,
+        noise: Vec::new(),
     }
 }
 
@@ -601,6 +705,24 @@ pub(crate) struct FilteredNode<S> {
     pub density: SplitDensity<S>,
 }
 
+impl FilteredNode<f64> {
+    /// Of a node filtered with derivatives, every measured mark read here with the
+    /// score of its readings' predictive density in the predictor `η` and the
+    /// information there: the posterior mean of the complete-data score and, by Louis'
+    /// identity, its curvature less its variance.
+    pub fn reading_scores(&self) -> impl Iterator<Item = (usize, f64, f64)> {
+        let size = self.grid.size();
+        let mass: Vec<f64> = self.grid.weights.iter().zip(&self.alpha).map(|(w, a)| w * a).collect();
+        self.likelihood.noise.iter().map(move |noise| {
+            let row = noise.mark * size..(noise.mark + 1) * size;
+            let (score, curvature) = (&self.likelihood.score[row.clone()], self.likelihood.curvature[row.start]);
+            let mean: f64 = mass.iter().zip(score).map(|(m, s)| m * s).sum();
+            let variance: f64 = mass.iter().zip(score).map(|(m, s)| m * (s - mean).powi(2)).sum();
+            (noise.mark, mean, curvature - variance)
+        })
+    }
+}
+
 impl<S: JetField> FilteredNode<S> {
     /// The log predictive probability of the node's counts given the history
     /// before it.
@@ -617,8 +739,9 @@ fn normalised_factor<S: JetField>(likelihood: &NodeLikelihood<S>, log_normaliser
 /// The split of a density conditioned on a node:
 /// `ln α = s + f_prior + (ell − shift − ln c)`, with `s` the smooth part on
 /// the node's grid, `f_prior` the factors the conditioned-on density already
-/// carried explicitly (across a gap of zero length), and the node's own term
-/// kept as the function it is.
+/// carried explicitly (across a gap of zero length), and the counting marks' term
+/// kept as the function it is. A reading joins `s`: the node's grid already
+/// follows it, so against that grid's Gaussian `s` stays as smooth as it was.
 pub(crate) fn conditioned_density<S: JetField>(
     smooth: Vec<S>,
     prior: Option<&LogFactor<S>>,
@@ -630,7 +753,15 @@ pub(crate) fn conditioned_density<S: JetField>(
         Some(prior) => prior.joined(&node),
         None => node,
     };
-    SplitDensity { smooth, factor }
+    SplitDensity { smooth: with_readings(smooth, likelihood), factor }
+}
+
+/// `smooth` plus the node's readings, on the grid `likelihood` was formed on.
+fn with_readings<S: JetField>(smooth: Vec<S>, likelihood: &NodeLikelihood<S>) -> Vec<S> {
+    match &likelihood.read {
+        Some((_, values)) => smooth.iter().zip(values).map(|(s, value)| s.add(value)).collect(),
+        None => smooth,
+    }
 }
 
 /// Where a node's grid goes: at the posterior mean, with the predictive
@@ -673,7 +804,8 @@ fn filter_start<S: JetField>(
 }
 
 /// The grid a node conditions on: at the posterior mean its factor gives the
-/// Gaussian envelope of the `predictive` grid, with that grid's spread. The
+/// Gaussian envelope of the `predictive` grid, with that grid's spread. Readings of
+/// the state come first: they narrow the envelope itself, exactly. The
 /// envelope has the predicted density's own mean and covariance, and any centre
 /// near the posterior mean serves: the density is evaluated on this grid through
 /// the forward kernel, not through the envelope.
@@ -684,9 +816,28 @@ fn placed_grid<S: JetField>(
     label: &str,
 ) -> Result<Grid<S>, EventHistoryError> {
     let node = node_terms(predictive, false);
-    let state = condition(predictive, &predictive.log_envelope(), &node.ell, node.shift, label)?;
-    let (means, _) = posterior_moments(predictive, &state.alpha, label)?;
-    Ok(predictive.recentred(gh, means))
+    let Some((readings, _)) = &node.read else {
+        return centred_grid(gh, predictive, &predictive.log_envelope(), &node, label);
+    };
+    let given = predictive.given(gh, readings);
+    let node = node_terms(&given, false);
+    // The envelope of `given` holds the readings that `node.ell` adds once more.
+    let read = node.read.iter().flat_map(|(_, values)| values);
+    let without: Vec<S> = given.log_envelope().iter().zip(read).map(|(envelope, value)| envelope.sub(value)).collect();
+    centred_grid(gh, &given, &without, &node, label)
+}
+
+/// `grid` moved to the mean of the density `log_density` on it given `node`.
+fn centred_grid<S: JetField>(
+    gh: &GaussHermite,
+    grid: &Grid<S>,
+    log_density: &[S],
+    node: &NodeLikelihood<S>,
+    label: &str,
+) -> Result<Grid<S>, EventHistoryError> {
+    let state = condition(grid, log_density, &node.ell, node.shift, label)?;
+    let (means, _) = posterior_moments(grid, &state.alpha, label)?;
+    Ok(grid.recentred(gh, means))
 }
 
 /// The node conditioned on `grid`, which `transitions` reached with the
@@ -869,6 +1020,8 @@ struct Layout {
     a0: usize,
     /// Offset of the log-rate slots.
     rho0: usize,
+    /// Offset of the log noise scales of the measured marks.
+    noise0: usize,
     total: usize,
 }
 
@@ -943,7 +1096,8 @@ pub(crate) fn subject_marginal<S: Jet>(
         atoms,
         a0: acc,
         rho0: acc + marks * atoms,
-        total: acc + marks * atoms + atoms,
+        noise0: acc + marks * atoms + atoms,
+        total: acc + marks * atoms + atoms + inputs.log_noise.len(),
     };
     let p_total = layout.total;
     // Design row `x_{n,d,·}` as (coefficient, value) pairs.
@@ -999,7 +1153,12 @@ pub(crate) fn subject_marginal<S: Jet>(
     // its own score contribution `−Σ_events ∂log M + ∫ R λ ∂log M` has
     // expectation zero by the compensator identity, and the estimating
     // equation the held normaliser defines is unbiased.
-    let prior_centred = inputs.log_normaliser.is_none();
+    //
+    // A measured mark has no shift under either: `ζ_{dk} = z_k`. Its noise scale
+    // adds one more function per node, with its own score and curvatures
+    // ([`NoiseTerms`]).
+    let shifted: Vec<bool> =
+        (0..marks).map(|d| inputs.log_normaliser.is_none() && inputs.log_noise.iter().all(|(e, _)| *e != d)).collect();
     let mut mean = vec![zero.clone(); p_total];
     let mut second = vec![zero.clone(); p_total * p_total];
     let mut curvature = vec![zero.clone(); p_total * p_total];
@@ -1032,7 +1191,7 @@ pub(crate) fn subject_marginal<S: Jet>(
                         (0..grid.size())
                             .map(|i| {
                                 let z = grid.coordinate(i, k);
-                                if prior_centred { z.sub(a) } else { z.clone() }
+                                if shifted[d] { z.sub(a) } else { z.clone() }
                             })
                             .collect()
                     })
@@ -1061,19 +1220,18 @@ pub(crate) fn subject_marginal<S: Jet>(
             })
             .collect()
     };
-    // Node `d`'s functions join a carried vector on `grid`: `s_d x` in every
-    // design slot and `s_d ζ_{dk}` in every loading slot.
+    // The functions of a node join a carried vector on `grid`: `s x` in every slot of
+    // `rows` and, for a mark, `s_d ζ_{dk}` in every loading slot.
     let absorb = |target: &mut [S], rows: &[Vec<(usize, f64)>], likelihood: &NodeLikelihood<S>,
                   centred: &[Vec<Vec<S>>], size: usize| {
-        for d in 0..marks {
-            let scores = &likelihood.score[d * size..(d + 1) * size];
+        for (d, scores) in likelihood.scores(size).into_iter().enumerate() {
             for &(col, x) in &rows[d] {
                 let row = &mut target[col * size..(col + 1) * size];
                 for i in 0..size {
                     row[i] = row[i].add(&scores[i].scale(x));
                 }
             }
-            for k in 0..atoms {
+            for k in 0..if d < marks { atoms } else { 0 } {
                 let col = layout.a(d, k);
                 let row = &mut target[col * size..(col + 1) * size];
                 for i in 0..size {
@@ -1094,7 +1252,7 @@ pub(crate) fn subject_marginal<S: Jet>(
         let w: Vec<S> = (0..size)
             .map(|i| grid.weights[i].mul(&smoothed[i]))
             .collect();
-        let rows: Vec<Vec<(usize, f64)>> = (0..marks).map(|d| design_row(m, d)).collect();
+        let mut rows: Vec<Vec<(usize, f64)>> = (0..marks).map(|d| design_row(m, d)).collect();
         let centred = centred_on(grid);
         // The node's score and curvature in every mark's `η`, formed once
         // with the node factor itself, on the smoothed grid.
@@ -1102,24 +1260,23 @@ pub(crate) fn subject_marginal<S: Jet>(
             smoothed_chain.grids[m].as_ref().map(|grid| inputs.node_likelihood(grid, m, &compensated, true));
         let node = own_likelihood.as_ref().unwrap_or(&filtered[m].likelihood);
         let contracted: &[S] = carried_smoothed.as_deref().unwrap_or(&carried);
-        let scores: Vec<&[S]> = (0..marks)
-            .map(|d| &node.score[d * size..(d + 1) * size])
-            .collect();
+        rows.extend(node.noise.iter().map(|noise| vec![(layout.noise0 + noise.slot, 1.0)]));
+        let scores = node.scores(size);
+        // The atoms whose loadings function `f` of this node enters.
+        let loaded = |f: usize| if f < marks { atoms } else { 0 };
         // The three passes below must not overlap: the carried vector holds
         // the functions of nodes strictly before `m` (plus the gaps before
         // it) while every node function of `m` is contracted against it, and
         // only then does it absorb them. Absorbing mark `d` before mark `d'`
         // is contracted would count the same-node pair twice — once through
         // the carry and once through the same-node block below.
-        let ws_all: Vec<Vec<S>> = (0..marks)
-            .map(|d| (0..size).map(|i| w[i].mul(&scores[d][i])).collect())
-            .collect();
+        let ws_all: Vec<Vec<S>> =
+            scores.iter().map(|s| (0..size).map(|i| w[i].mul(&s[i])).collect()).collect();
         // ---- pass 1: this node's functions against everything carried ------
-        for d in 0..marks {
-            let ws = &ws_all[d];
+        for (d, ws) in ws_all.iter().enumerate() {
             // B[q] = Σ_i W s_d C[q];  A_k[q] = Σ_i W s_d ζ_{dk} C[q]
             let mut b = vec![zero.clone(); if latent_variance { p_total } else { 0 }];
-            let mut a_k = vec![vec![zero.clone(); p_total]; atoms];
+            let mut a_k = vec![vec![zero.clone(); p_total]; loaded(d)];
             if latent_variance {
                 // `W s_d C[q]` is formed once per grid point and reused for the
                 // atom contractions, which is the same arithmetic in the same
@@ -1132,7 +1289,7 @@ pub(crate) fn subject_marginal<S: Jet>(
                         acc = acc.add(&weighted[i]);
                     }
                     b[q] = acc;
-                    for k in 0..atoms {
+                    for k in 0..loaded(d) {
                         let mut acc = zero.clone();
                         for i in 0..size {
                             acc = acc.add(&weighted[i].mul(&centred[d][k][i]));
@@ -1149,7 +1306,7 @@ pub(crate) fn subject_marginal<S: Jet>(
                         second[q * p_total + col] = second[q * p_total + col].add(&value);
                         second[col * p_total + q] = second[col * p_total + q].add(&value);
                     }
-                    for k in 0..atoms {
+                    for k in 0..loaded(d) {
                         let col = layout.a(d, k);
                         second[q * p_total + col] = second[q * p_total + col].add(&a_k[k][q]);
                         second[col * p_total + q] = second[col * p_total + q].add(&a_k[k][q]);
@@ -1160,6 +1317,9 @@ pub(crate) fn subject_marginal<S: Jet>(
             let s_mean = ws.iter().fold(zero.clone(), |acc, v| acc.add(v));
             for &(col, x) in &rows[d] {
                 mean[col] = mean[col].add(&s_mean.scale(x));
+            }
+            if d >= marks {
+                continue;
             }
             for k in 0..atoms {
                 let mut acc = zero.clone();
@@ -1186,7 +1346,7 @@ pub(crate) fn subject_marginal<S: Jet>(
                     }
                 }
             }
-            if prior_centred {
+            if shifted[d] {
                 for k in 0..atoms {
                     // −s δ_{kj}: the curvature of the stationary prior's
                     // shift. A held risk-set normaliser has none.
@@ -1216,10 +1376,28 @@ pub(crate) fn subject_marginal<S: Jet>(
                 }
             }
         }
-        // ---- pass 2: the same-node block, every ordered pair of marks -------
-        for d in 0..if latent_variance { marks } else { 0 } {
-            let ws = &ws_all[d];
-            for d2 in 0..marks {
+        // The curvature of a noise scale, with itself and with its mark's slots.
+        for noise in &node.noise {
+            let own = layout.noise0 + noise.slot;
+            let expect = |values: &mut dyn Iterator<Item = S>| {
+                w.iter().zip(values).fold(zero.clone(), |sum, (w, value)| sum.add(&w.mul(&value)))
+            };
+            curvature[own * p_total + own] =
+                curvature[own * p_total + own].sub(&expect(&mut noise.curvature.iter().cloned()));
+            let mixed = expect(&mut noise.mixed.iter().cloned());
+            let with_rows = rows[noise.mark].iter().map(|&(col, x)| (col, mixed.scale(x)));
+            let with_loadings = (0..atoms).map(|k| {
+                let centred = &centred[noise.mark][k];
+                (layout.a(noise.mark, k), expect(&mut noise.mixed.iter().zip(centred).map(|(c, z)| c.mul(z))))
+            });
+            for (col, value) in with_rows.chain(with_loadings) {
+                curvature[own * p_total + col] = curvature[own * p_total + col].sub(&value);
+                curvature[col * p_total + own] = curvature[col * p_total + own].sub(&value);
+            }
+        }
+        // ---- pass 2: the same-node block, every ordered pair of functions ---
+        for (d, ws) in ws_all.iter().enumerate().filter(|_| latent_variance) {
+            for d2 in 0..scores.len() {
                 let mut m00 = zero.clone();
                 let mut m0k = vec![zero.clone(); atoms];
                 let mut mk0 = vec![zero.clone(); atoms];
@@ -1227,11 +1405,13 @@ pub(crate) fn subject_marginal<S: Jet>(
                 for i in 0..size {
                     let ss = ws[i].mul(&scores[d2][i]);
                     m00 = m00.add(&ss);
-                    for k in 0..atoms {
+                    for k in 0..loaded(d2) {
                         m0k[k] = m0k[k].add(&ss.mul(&centred[d2][k][i]));
+                    }
+                    for k in 0..loaded(d) {
                         let ssz = ss.mul(&centred[d][k][i]);
                         mk0[k] = mk0[k].add(&ssz);
-                        for j in 0..atoms {
+                        for j in 0..loaded(d2) {
                             mkj[k * atoms + j] =
                                 mkj[k * atoms + j].add(&ssz.mul(&centred[d2][j][i]));
                         }
@@ -1243,19 +1423,19 @@ pub(crate) fn subject_marginal<S: Jet>(
                         second[c1 * p_total + c2] =
                             second[c1 * p_total + c2].add(&m001.scale(x2));
                     }
-                    for k in 0..atoms {
+                    for k in 0..loaded(d2) {
                         let c2 = layout.a(d2, k);
                         second[c1 * p_total + c2] =
                             second[c1 * p_total + c2].add(&m0k[k].scale(x1));
                     }
                 }
-                for k in 0..atoms {
+                for k in 0..loaded(d) {
                     let c1 = layout.a(d, k);
                     for &(c2, x2) in &rows[d2] {
                         second[c1 * p_total + c2] =
                             second[c1 * p_total + c2].add(&mk0[k].scale(x2));
                     }
-                    for j in 0..atoms {
+                    for j in 0..loaded(d2) {
                         let c2 = layout.a(d2, j);
                         second[c1 * p_total + c2] =
                             second[c1 * p_total + c2].add(&mkj[k * atoms + j]);
@@ -1546,7 +1726,7 @@ pub(crate) fn subject_marginal<S: Jet>(
             };
             hessian[rho_k * p_total + rho_j] = converted;
         }
-        for q in 0..layout.rho0 {
+        for q in (0..layout.rho0).chain(layout.noise0..p_total) {
             let value = hessian[rho_k * p_total + q].mul(inv_k);
             hessian[rho_k * p_total + q] = value.clone();
             hessian[q * p_total + rho_k] = value;
@@ -1569,8 +1749,8 @@ struct Smoothed<S> {
     /// lives on the node's filtered grid: the last node, whose smoothed
     /// marginal is its filtered one, and every node of a static chain.
     grids: Vec<Option<Grid<S>>>,
-    /// `ln p̂_n` on the node's own smoothed grid: the SMOOTH half of the
-    /// filtered log density `ln α_n = ln p̂_n + f_n`, and the only half that is
+    /// `ln p̂_n` and the node's readings on the node's own smoothed grid: the SMOOTH
+    /// half of the filtered log density `ln α_n = ln p̂_n + f_n`, and the only half that is
     /// bound to a grid. `f_n` is a [`LogFactor`], the explicit node function the
     /// kernel evaluates wherever it needs it, so the filtered density on the
     /// smoothed grid is `SplitDensity { smooth: predicted[n], factor:
@@ -1808,9 +1988,10 @@ fn backward_smoother<S: Jet>(
         // The node's log-likelihood is an explicit formula, so it is
         // evaluated exactly at every inner point; only the smoother residual
         // `log β_{n+1}` is interpolated.
-        let kernel = BackwardKernel::new(gh, next, transitions);
+        let arriving = &filtered[n + 1].likelihood;
+        let kernel = BackwardKernel::new(gh, next, transitions, arriving.read.as_ref().map(|(readings, _)| readings));
         let factor =
-            kernel.around(&normalised_factor(&filtered[n + 1].likelihood, &filtered[n + 1].log_normaliser));
+            kernel.around(&normalised_factor(arriving, &filtered[n + 1].log_normaliser));
         let mut log_beta_n = vec![zero.clone(); size];
         let mut moments: Vec<(&Vec<u8>, Vec<f64>, Vec<S>)> = innovation_exponents
             .iter()
@@ -1824,8 +2005,15 @@ fn backward_smoother<S: Jet>(
                     .iter()
                     .map(|term| exp(&term.sub(&log_total)))
                     .collect();
-                for (_, powers, moment) in &mut moments {
-                    moment[i] = weights.iter().zip(powers.iter()).fold(zero.clone(), |acc, (w, u)| acc.add(&w.scale(*u)));
+                let innovations = kernel.innovations(&grid.state(i));
+                for (e, powers, moment) in &mut moments {
+                    moment[i] = match &innovations {
+                        None => weights.iter().zip(powers.iter()).fold(zero.clone(), |acc, (w, u)| acc.add(&w.scale(*u))),
+                        Some(by_atom) => weights.iter().enumerate().fold(zero.clone(), |acc, (p, w)| {
+                            let powers = e.iter().zip(by_atom).flat_map(|(&e, u)| std::iter::repeat_n(&u[p], usize::from(e)));
+                            acc.add(&powers.fold(w.clone(), |product, u| product.mul(u)))
+                        }),
+                    };
                 }
             }
             log_beta_n[i] = log_total;
@@ -1835,7 +2023,7 @@ fn backward_smoother<S: Jet>(
         log_beta[n] = log_beta_n;
         innovation_moments[n] = moments.into_iter().map(|(e, _, moment)| (e.clone(), moment)).collect();
         grids[n] = Some(grid);
-        predicted[n] = Some(log_predicted);
+        predicted[n] = Some(with_readings(log_predicted, &likelihood));
     }
     Ok(Smoothed {
         grids,
@@ -1919,7 +2107,8 @@ pub(crate) struct Spell {
 }
 
 /// The spells of a subject's follow-up in time order: one per event node, and
-/// the open tail when exposure follows the last event.
+/// the open tail when exposure follows the last event. A reading moves the state a
+/// spell conditions on from there, and its own density enters no survival.
 ///
 /// Every value conditions on the history before the spell's end alone, so
 /// appending later nodes cannot change it. A dynamic factor's filter places
@@ -1951,6 +2140,9 @@ pub(crate) fn spells(
     let (mut log_survival, mut log_survival_roundoff) = (0.0_f64, 0.0_f64);
     let mut open = false;
     for n in 0..n_nodes {
+        if nodes.only_reads(n) {
+            continue;
+        }
         if !nodes.is_event(n) {
             let log_evidence = filtered[n].log_evidence();
             log_survival += log_evidence;
@@ -1959,9 +2151,20 @@ pub(crate) fn spells(
             open = true;
             continue;
         }
+        // A node's grid follows its own readings, and the density before them is wider.
+        let before_reading = match (nodes.readings[n].is_empty(), n) {
+            (false, 1..) => {
+                let from = &filtered[n - 1];
+                let label = format!("node {n}");
+                Some(predict(inputs.gh, &from.grid, &from.log_alpha, &from.density, &filtered[n].transitions, &label)?)
+            }
+            _ => None,
+        };
+        let (grid, log_predicted) =
+            before_reading.as_ref().map_or((&*filtered[n].grid, &filtered[n].log_predicted), |(grid, log)| (grid, log));
         let intensities = expected_intensities(
-            &filtered[n].grid,
-            &filtered[n].log_predicted,
+            grid,
+            log_predicted,
             &inputs.eta0[n * marks..(n + 1) * marks],
             inputs.loadings,
             inputs
@@ -2236,6 +2439,7 @@ mod tests {
             exposures: Array2::from_elem((n_nodes, 1), 0.25),
             counts: Array2::from_shape_fn((n_nodes, 1), |(n, _)| events[n]),
             covariate_rows: vec![0; n_nodes],
+            readings: vec![Vec::new(); n_nodes],
         };
         let design = Array2::from_shape_fn((n_nodes, 2), |(n, j)| if j == 0 { 1.0 } else { times[n] });
         let views = [design.view()];
@@ -2258,10 +2462,12 @@ mod tests {
             for order in [9, 17] {
                 let gh = GaussHermite::new(order).unwrap();
                 let louis_inputs = SubjectInputs {
+                    log_noise: &[],
                     nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0,
                     gh: &gh, continuation_gap: 0.0, designs: Some(&views[..]), log_normaliser: None,
                 };
                 let block_inputs = SubjectInputs {
+                    log_noise: &[],
                     nodes: &nodes, eta0: &block_eta0, loadings: &block_loadings, rates: &block_rates,
                     time_scale: 1.0, gh: &gh, continuation_gap: 0.0, designs: None, log_normaliser: None,
                 };
@@ -2313,6 +2519,7 @@ mod tests {
             exposures: Array2::from_elem((n_nodes, 1), spacing),
             counts: Array2::from_elem((n_nodes, 1), 1.0),
             covariate_rows: vec![0; n_nodes],
+            readings: vec![Vec::new(); n_nodes],
         };
         let eta0 = vec![eta0_value; n_nodes];
         let loadings = [loading];
@@ -2406,6 +2613,7 @@ mod tests {
         for &order in &orders {
             let gh = GaussHermite::new(order).unwrap();
             let inputs = SubjectInputs {
+                log_noise: &[],
                 nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0,
                 gh: &gh, continuation_gap: 0.0, designs: None, log_normaliser: None,
             };

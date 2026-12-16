@@ -82,6 +82,7 @@ impl EventHistoryFamily {
             tables.check_carry(values.log_normaliser.len(), marks, self.nodes.total_nodes)?;
             Some((tables, values.log_normaliser))
         } else { None };
+        let log_noise: Vec<(usize, S)> = self.measured_marks().zip(beta[self.noise_offset()..].iter().cloned()).collect();
         let results: Result<Vec<S>, EventHistoryError> = self.nodes.subjects.par_iter().map(|subject| {
             let first = subject.first_row;
             let held = normalisers.as_ref().map(|(tables, held)|
@@ -102,6 +103,7 @@ impl EventHistoryFamily {
                 }
             }
             let inputs = SubjectInputs {
+                log_noise: &log_noise,
                 nodes: subject, eta0: &eta0, loadings, rates: &rates,
                 time_scale: self.time_scale, gh: &self.gh, continuation_gap: 0.0,
                 designs: None,
@@ -429,6 +431,7 @@ mod tests {
             covariate_names: Vec::new(), covariate_levels: Vec::new(),
             covariates: Array2::zeros((1, 0)),
             subjects: vec![SubjectHistory {
+                readings: Vec::new(),
                 id: "one".to_string(), entry: 0.0, exit: 6.0,
                 events: vec![Event { time: 6.0, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],
@@ -585,7 +588,7 @@ mod tests {
         let mut cohort = EventHistoryCohort {
             mark_names: vec!["event".to_string()], mark_kinds: vec![MarkKind::Recurrent],
             covariate_names: Vec::new(), covariate_levels: Vec::new(), covariates: Array2::zeros((1, 0)),
-            subjects: vec![SubjectHistory { id: "one".to_string(), entry: 0.0, exit: 1.0,
+            subjects: vec![SubjectHistory { readings: Vec::new(), id: "one".to_string(), entry: 0.0, exit: 1.0,
                 events: vec![Event { time: event_time, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }] }],
         };
@@ -880,6 +883,7 @@ mod tests {
         let subjects: Vec<SubjectHistory> = (0..4).map(|i| {
             let exit = 6.0 - 0.75 * i as f64;
             SubjectHistory {
+                readings: Vec::new(),
                 id: format!("s{i}"), entry: 0.0, exit,
                 events: if i % 2 == 0 { vec![Event { time: exit, mark: 0 }] } else { Vec::new() },
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }],

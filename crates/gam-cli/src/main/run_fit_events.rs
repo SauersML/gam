@@ -85,6 +85,7 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
             ));
         }
         subjects.push(SubjectHistory {
+            readings: Vec::new(),
             id: (*id).to_string(),
             entry: parse_f64(entry, "entry")?,
             exit: parse_f64(exit, "exit")?,

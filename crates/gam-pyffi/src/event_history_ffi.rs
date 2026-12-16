@@ -526,6 +526,7 @@ impl PyEventHistoryPredictor {
             )));
         }
         let history = SubjectHistory {
+            readings: Vec::new(),
             id: "history".to_string(),
             entry,
             exit,
@@ -653,6 +654,7 @@ fn fit_event_history(
         .iter()
         .zip(entry.iter().zip(exit.iter()))
         .map(|(id, (&entry, &exit))| SubjectHistory {
+            readings: Vec::new(),
             id: id.clone(),
             entry,
             exit,

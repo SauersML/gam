@@ -70,6 +70,7 @@ fn subject(times: &[f64], exposures: &[f64], counts: &[Vec<f64>]) -> SubjectNode
         exposures: exposure_matrix,
         counts: matrix,
         covariate_rows: vec![0; times.len()],
+        readings: vec![Vec::new(); times.len()],
     }
 }
 
@@ -282,6 +283,7 @@ fn single_node_marginal_matches_numerical_integration() {
     let loadings = [0.9];
     let rates = [1.0];
     let inputs = SubjectInputs {
+        log_noise: &[],
         nodes: &nodes,
         eta0: &eta0,
         loadings: &loadings,
@@ -320,6 +322,7 @@ fn two_node_marginal_matches_brute_force_double_integral() {
     let loadings = [1.1];
     let rates = [1.2];
     let inputs = SubjectInputs {
+        log_noise: &[],
         nodes: &nodes,
         eta0: &eta0,
         loadings: &loadings,
@@ -372,6 +375,7 @@ fn zero_loadings_reduce_to_the_poisson_likelihood() {
     let loadings = [0.0, 0.0, 0.0, 0.0];
     let rates = [1.0, 1.35];
     let inputs = SubjectInputs {
+        log_noise: &[],
         nodes: &nodes,
         eta0: &eta0,
         loadings: &loadings,
@@ -452,6 +456,7 @@ fn evaluate_at(
     let rates = &theta[n * marks + marks * atoms..];
     subject_marginal(
         &SubjectInputs {
+            log_noise: &[],
             nodes,
             eta0,
             loadings,
@@ -532,6 +537,7 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
         let jets = seed(theta, &u, &v);
         subject_marginal(
             &SubjectInputs {
+                log_noise: &[],
                 nodes: &nodes,
                 eta0: &jets[0..n * marks],
                 loadings: &jets[n * marks..n * marks + marks * atoms],
@@ -574,6 +580,7 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
             .collect();
         let out = subject_marginal(
             &SubjectInputs {
+                log_noise: &[],
                 nodes: &nodes,
                 eta0: &jets[0..n * marks],
                 loadings: &jets[n * marks..n * marks + marks * atoms],
@@ -610,6 +617,7 @@ fn node_expansion_integrates_exposure_and_places_events() {
         covariate_levels: vec![Vec::new()],
         covariates: array![[1.0], [2.0], [3.0]],
         subjects: vec![SubjectHistory {
+            readings: Vec::new(),
             id: "s".to_string(),
             entry: 1.0,
             exit: 4.0,
@@ -712,6 +720,7 @@ fn validation_rejects_ill_formed_cohorts() {
         ],
         covariates: array![[0.3, 0.0], [-0.1, 1.0]],
         subjects: vec![SubjectHistory {
+            readings: Vec::new(),
             id: "a".to_string(),
             entry: 0.0,
             exit: 5.0,
@@ -926,6 +935,7 @@ fn simulate_latent_cohort(
         // the sort, and an event at exactly zero is impossible.
         events.retain(|e| e.time > 0.0 && e.time <= exit);
         histories.push(SubjectHistory {
+            readings: Vec::new(),
             id: format!("s{s}"),
             entry: 0.0,
             exit,
@@ -1941,6 +1951,7 @@ fn the_louis_output_is_finite_for_every_subject_at_order_21() {
     for (s, nodes) in family.nodes().subjects.iter().enumerate() {
         let eta0: Vec<f64> = (0..nodes.len()).map(|i| eta[nodes.first_row + i]).collect();
         let inputs = SubjectInputs {
+            log_noise: &[],
             nodes,
             eta0: &eta0,
             loadings: &[1.2054],
@@ -2269,6 +2280,7 @@ fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
             .iter()
             .map(|&order| {
                 let inputs = SubjectInputs {
+                    log_noise: &[],
                     nodes: &nodes,
                     eta0: &vec![0.0; events.len()],
                     loadings: &vec![loading; atoms],
@@ -2328,6 +2340,7 @@ fn two_atoms_on_one_mark_are_one_atom_of_their_joint_loading_4594() {
     let nodes = subject(&times, &exposures, &counts);
     let loglik = |loadings: &[f64], order: usize| {
         let inputs = SubjectInputs {
+            log_noise: &[],
             nodes: &nodes,
             eta0: &vec![1.0; count],
             loadings,
@@ -2389,6 +2402,7 @@ fn the_curvature_at_zero_loading_is_exact_at_every_order_4594() {
         }
         for order in [5, 9, 17, 33] {
             let inputs = SubjectInputs {
+                log_noise: &[],
                 nodes: &nodes,
                 eta0: &vec![constant(0.0); count],
                 loadings: &[Rows::seed(Rows::seed(0.0, [1.0]), [1.0])],
@@ -2425,6 +2439,7 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
         let value = |a: f64| -> f64 {
             let eta0 = vec![0.3; nodes];
             let inputs = SubjectInputs {
+                log_noise: &[],
                 nodes: &subj,
                 eta0: &eta0,
                 loadings: &[a],
@@ -2439,6 +2454,7 @@ fn dual_loading_derivative_matches_finite_difference_at_zero_loading() {
         };
         let eta0: Vec<OneSeed> = (0..nodes).map(|_| Rows::seed(0.3, [0.0])).collect();
         let inputs = SubjectInputs {
+            log_noise: &[],
             nodes: &subj,
             eta0: &eta0,
             loadings: &[Rows::seed(0.0, [1.0])],
@@ -2582,6 +2598,7 @@ fn simulate_score_cohort(
             }
         }
         histories.push(SubjectHistory {
+            readings: Vec::new(),
             id: format!("s{s}"),
             entry: 0.0,
             exit: follow_up,
@@ -3372,6 +3389,7 @@ fn a_saved_predictor_forecasts_what_its_fit_forecasts_2966() {
             .collect();
         let table = Array2::<f64>::zeros((1, cohort.covariates.ncols()));
         let history = SubjectHistory {
+            readings: Vec::new(),
             id: censored.id.clone(),
             entry: censored.entry,
             exit: censored.exit,
@@ -4644,6 +4662,7 @@ fn reference_midpoint_resolves_the_documented_cohort_2627() {
             events.push(Event { time: death, mark: 1 });
         }
         subjects.push(SubjectHistory {
+            readings: Vec::new(),
             id: format!("s{i}"),
             entry: 0.0,
             exit,
@@ -5497,6 +5516,7 @@ fn every_reference_grid_time_inside_a_window_is_a_breakpoint_of_its_mesh() {
         stratum: 0,
         opening: None,
         path: SubjectHistory {
+            readings: Vec::new(),
             id: "window".to_string(),
             entry: 1.0,
             exit: 3.5,

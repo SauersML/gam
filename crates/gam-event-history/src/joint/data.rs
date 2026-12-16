@@ -536,6 +536,7 @@ fn build_cohort(
         .iter()
         .zip(tables.subjects.entry.iter().zip(&tables.subjects.exit))
         .map(|(id, (&entry, &exit))| SubjectHistory {
+            readings: Vec::new(),
             id: id.clone(),
             entry,
             exit,

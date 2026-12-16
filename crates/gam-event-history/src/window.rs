@@ -415,6 +415,7 @@ impl Window<'_> {
                 exposures: Array2::from_shape_fn((count, marks), |(n, d)| if run.exposed[d] { weights[n] } else { 0.0 }),
                 counts: Array2::zeros((count, marks)),
                 covariate_rows: vec![0; count],
+                readings: vec![Vec::new(); count],
                 times,
                 weights,
             };

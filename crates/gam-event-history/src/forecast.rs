@@ -320,6 +320,7 @@ fn future_table(
 /// The covariate path of a window from `start` to its last horizon.
 fn covariate_path(start: f64, horizons: &[f64], segments: Vec<CovariateSegment>) -> SubjectHistory {
     SubjectHistory {
+        readings: Vec::new(),
         id: "forecast".to_string(),
         entry: start,
         exit: horizons[horizons.len() - 1],
@@ -379,6 +380,7 @@ impl EventHistoryPredictor {
                 Some(Opening {
                     covariates: snapshot.profiles.view(),
                     history: SubjectHistory {
+                        readings: Vec::new(),
                         id: "reference::entry".to_string(),
                         entry: origin,
                         exit: start,

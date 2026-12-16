@@ -98,8 +98,11 @@ pub(crate) struct SubjectResiduals {
     pub times: Vec<f64>,
     /// `s̄_{nd}`, index `n * marks + d`.
     pub scores: Vec<f64>,
-    /// `c̄_{nd}`, index `n * marks + d`.
+    /// `c̄_{nd}`, index `n * marks + d`: the variance of the score.
     pub curvatures: Vec<f64>,
+    /// The fourth cumulant of the score, same index: `c̄_{nd}` for a count, zero for a
+    /// reading, which is Gaussian.
+    pub fourth_cumulants: Vec<f64>,
 }
 
 /// `Σ_m |t_n − t_m|^j e^{−r |t_n − t_m|} x_m` for `j = 0, 1, 2` at every
@@ -212,14 +215,16 @@ pub(crate) fn covariance_score(
 ///
 /// The score of the variance component `τ` along `v` at `τ = 0` is
 /// `U = ½ vᵀ M v`, and `J` is twice its variance under the fitted null so
-/// that the second-order evidence is `½ μ τ − ¼ J τ²`. For a marked counting
-/// process the compensated score `s = y − wμ` has, at each node and mark,
-/// the Poisson cumulants `Var s = c`, `Var s² = c + 2c²`, so
+/// that the second-order evidence is `½ μ τ − ¼ J τ²`. With `c` the variance of a
+/// score and `k` its fourth cumulant, `Var s² = k + 2c²`, so
 ///
 /// ```text
-/// J = Σ_{n,m} e^{−2r|t_n−t_m|} κ_n κ_m + ½ Σ_n Σ_d v_d⁴ c_{nd},
+/// J = Σ_{n,m} e^{−2r|t_n−t_m|} κ_n κ_m + ½ Σ_n Σ_d v_d⁴ k_{nd},
 /// κ_n = Σ_d v_d² c_{nd}.
 /// ```
+///
+/// The compensated score `s = y − wμ` of a counting mark has the Poisson cumulants
+/// `k = c`; a reading's score is Gaussian, with `k = 0`.
 ///
 /// The second term is the process's own diagonal — the variance a count
 /// carries at a single instant — and it is what stops the standardised gain
@@ -250,9 +255,9 @@ fn direction_information(
         for node in 0..n {
             information += kappa[node] * sums[0][node];
             for d in 0..marks {
-                let c = subject.curvatures[node * marks + d];
+                let k = subject.fourth_cumulants[node * marks + d];
                 let v2 = v[d] * v[d];
-                information += 0.5 * v2 * v2 * c;
+                information += 0.5 * v2 * v2 * k;
             }
         }
         if let Some(v_slope) = v_slope {
@@ -271,8 +276,8 @@ fn direction_information(
                 information_slope += -2.0 * rate * kappa[node] * sums[1][node]
                     + 2.0 * kappa_slope[node] * sums[0][node];
                 for d in 0..marks {
-                    let c = subject.curvatures[node * marks + d];
-                    information_slope += 2.0 * v[d] * v[d] * v[d] * v_slope[d] * c;
+                    let k = subject.fourth_cumulants[node * marks + d];
+                    information_slope += 2.0 * v[d] * v[d] * v[d] * v_slope[d] * k;
                 }
             }
         }
