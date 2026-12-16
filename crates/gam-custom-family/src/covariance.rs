@@ -339,28 +339,17 @@ pub(crate) struct JointPosteriorAssembly {
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
 }
 
-/// Whether a certified unarmed mode's Laplace posterior is improper on the
-/// directions no smoothing parameter reaches (#3164, #979 ruling (b)).
+/// Whether a certified mode without a Jeffreys term has an improper Laplace posterior on
+/// `ker(S_λ)` (#3164, #979).
 ///
-/// `penalty` is the selected `S_λ` and `precision` is `H + S_λ` at the mode. On
-/// `ker(S_λ)` the precision IS the likelihood information for every `λ`, so a
-/// singular reduced information there is curvature no smoothing parameter can
-/// supply: the objective is non-coercive along it, the posterior is improper,
-/// and the "mode" is a point on a likelihood ray where the solve stopped because
-/// its Newton decrement fell below the objective's resolution. A separated
-/// binary likelihood saturating along an unpenalized coefficient is the case:
-/// its information along the ray decays with the likelihood itself, so the
-/// decrement vanishes before any iterate is refused.
+/// On that kernel `precision = H + S_λ` is the likelihood information for every `λ`. Where it is
+/// singular there, no smoothing parameter supplies the curvature, and the mode is a point on a
+/// likelihood ray where the Newton decrement fell below the objective's resolution. A separated
+/// binary likelihood does that along an unpenalized coefficient.
 ///
-/// `ker(S_λ)` is measured by `jeffreys_subspace_from_penalty`, the rule the
-/// Jeffreys term's own span is built with, and the singularity verdict is
-/// `JointJeffreysPlan::reduced_information_is_singular`, the plan's own zero
-/// for "a proper prior is required": the same two decisions the multinomial
-/// separation certificate reads, so both lifecycles arm on one geometry.
-///
-/// REJECTED: the penalized Hessian's numerical rank (`λ_max·√p·ε`). Its zero
-/// scales with the largest penalized eigenvalue, so the same saturated ray reads
-/// singular on one route and resolved on another whose penalty is weaker.
+/// The kernel and the singularity verdict are those of the Jeffreys term itself, as in the
+/// multinomial separation certificate. The numerical rank of the penalized Hessian does not
+/// serve: its zero scales with the largest penalized eigenvalue.
 fn improper_penalty_null_posterior(
     penalty: &Array2<f64>,
     precision: &Array2<f64>,
@@ -587,19 +576,11 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     })
 }
 
-/// Publish the constrained posterior mean as the returned coefficients, and
-/// re-evaluate the log-likelihood at them (gam#2921).
+/// Publish the constrained posterior mean as the returned coefficients, with the
+/// log-likelihood at them (gam#2921).
 ///
-/// The truncated posterior's mean is not the mode the inner solve returned, so
-/// the log-likelihood the inner solve recorded belongs to different
-/// coefficients than the ones installed here. The fit's deviance is already
-/// read at the installed states; leaving the log-likelihood at the mode made a
-/// constrained fit report a log-likelihood its own returned model does not
-/// reproduce (7.9e-6 on gnomon's 48-row Gaussian location-scale wiggle fit).
-/// The profiled objective is untouched: it is the certified criterion at the
-/// mode, not a property of the published coefficients. The mode's
-/// log-likelihood is kept on the constrained-posterior geometry beside the mode
-/// itself, for the statistics that belong to the mode.
+/// The profiled objective stays the certified criterion at the mode. The mode's log-likelihood
+/// is kept on the constrained-posterior geometry, for the statistics that belong to the mode.
 pub(crate) fn install_reported_posterior_mean<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -667,50 +648,34 @@ pub(crate) fn projected_log_determinant(
         }
         None => (precision, full_rank),
     };
-    let (m_evals, m_evecs) = precision.eigh(Side::Lower).map_err(|e| {
-        format!("joint penalty subspace full Hessian eigendecomposition failed: {e}")
-    })?;
-    let m_slice = m_evals
-        .as_slice()
-        .expect("eigh returns an owned standard-layout eigenvalue vector");
-    let kept = laplace_precision_kept_eigenpairs(m_slice, penalty_rank).map_err(|reason| {
+    let (eigenvalues, eigenvectors) = precision
+        .eigh(Side::Lower)
+        .map_err(|error| format!("projected log-determinant: {error}"))?;
+    let spectrum = eigenvalues.as_slice().expect("eigh returns contiguous eigenvalues");
+    let kept = laplace_precision_kept_eigenpairs(spectrum, penalty_rank).map_err(|reason| {
         CustomFamilyError::trial_point(format!("joint penalty subspace: {reason}"))
     })?;
-    let logdet: f64 = kept.iter().map(|&eig_idx| m_evals[eig_idx].ln()).sum();
     if kept.is_empty() {
         return Ok(None);
     }
-    let r_kept = kept.len();
-    let precision_dim = m_evecs.nrows();
-    let mut kept_basis = Array2::<f64>::zeros((precision_dim, r_kept));
-    let mut h_proj_inverse = Array2::<f64>::zeros((r_kept, r_kept));
-    for (out_col, &src_col) in kept.iter().enumerate() {
-        for row in 0..precision_dim {
-            kept_basis[[row, out_col]] = m_evecs[[row, src_col]];
+    // The derivative of the kernel couples the eigenpairs it drops to the kept ones
+    // (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
+    let dropped: Vec<usize> = (0..spectrum.len()).filter(|index| !kept.contains(index)).collect();
+    let basis = |indices: &[usize]| {
+        let columns = eigenvectors.select(ndarray::Axis(1), indices);
+        match face_tangent {
+            Some(z) => z.dot(&columns),
+            None => columns,
         }
-        h_proj_inverse[[out_col, out_col]] = 1.0 / m_evals[src_col];
-    }
-    // The eigenpairs the kernel drops, from the same decomposition: its derivative couples them to
-    // the kept ones (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
-    let dropped: Vec<usize> = (0..m_evals.len()).filter(|index| !kept.contains(index)).collect();
-    let mut dropped_basis = Array2::<f64>::zeros((precision_dim, dropped.len()));
-    let mut dropped_eigenvalues = Array1::<f64>::zeros(dropped.len());
-    for (out_col, &src_col) in dropped.iter().enumerate() {
-        dropped_basis.column_mut(out_col).assign(&m_evecs.column(src_col));
-        dropped_eigenvalues[out_col] = m_evals[src_col];
-    }
-    let (u_m, dropped_basis) = match face_tangent {
-        Some(z) => (z.dot(&kept_basis), z.dot(&dropped_basis)),
-        None => (kept_basis, dropped_basis),
     };
-
+    let kept_eigenvalues = eigenvalues.select(ndarray::Axis(0), &kept);
     Ok(Some((
-        logdet,
+        kept_eigenvalues.iter().map(|value| value.ln()).sum(),
         PenaltySubspaceTrace {
-            u_s: u_m,
-            h_proj_inverse,
-            dropped_basis,
-            dropped_eigenvalues,
+            u_s: basis(&kept),
+            h_proj_inverse: Array2::from_diag(&kept_eigenvalues.mapv(f64::recip)),
+            dropped_basis: basis(&dropped),
+            dropped_eigenvalues: eigenvalues.select(ndarray::Axis(0), &dropped),
             // The caller holds the operator whose log-determinant this one replaces.
             logdet_correction: 0.0,
         },

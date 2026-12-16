@@ -596,169 +596,64 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
     Ok((efs_eval, warm, inner.converged, inner))
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Section: joint outer hyper surface — unified calculus for [rho, psi]
-// ═══════════════════════════════════════════════════════════════════════════
+// The outer derivatives over `θ = [ρ, ψ]`. The caller has put the design coordinates `ψ` into
+// the family, its specs and the derivative blocks. With `F = V_β`, `H = V_ββ`, and fixed-`β`
+// derivatives written as subscripts,
 //
-// The callers have already applied the current spatial coordinates `psi` when
-// constructing `family`, `specs`, and `derivative_blocks`, so the explicit
-// input into the section below is still only the smoothing vector
-// `rho_current`. Mathematically, however, the surface being differentiated
-// is the full joint profiled/Laplace objective in
+//     J    = V + ½ log|H| − ½ log|S|₊
+//     β_i  = −H⁻¹ F_i
+//     β_ij = −H⁻¹(F_ij + H_i β_j + H_j β_i + D_βH[β_i] β_j)
+//     Ḣ_i  = H_i + D_βH[β_i]
+//     Ḧ_ij = H_ij + D_βH_i[β_j] + D_βH_j[β_i] + D_βH[β_ij] + D²_βH[β_i, β_j]
+//     J_i  = V_i + ½ tr(H⁻¹Ḣ_i) − ½ ∂_i log|S|₊
+//     J_ij = V_ij − F_iᵀH⁻¹F_j + ½ tr(H⁻¹Ḧ_ij) − ½ tr(H⁻¹Ḣ_j H⁻¹Ḣ_i) − ½ ∂²_ij log|S|₊
 //
-//     theta = [rho, psi].
-//
-// The exact outer calculus is unified across all hypercoordinates:
-//
-//     J(theta)
-//     = V(beta^(theta), theta)
-//       + 0.5 log|H(beta^(theta), theta)|
-//       - 0.5 log|S(theta)|_+,
-//
-// with stationarity and joint curvature
-//
-//     F(beta, theta) := V_beta(beta, theta) = 0,
-//     H(beta, theta) := V_beta_beta(beta, theta).
-//
-// For each theta_i we need the fixed-beta objects
-//
-//     V_i, g_i := F_i, H_i,
-//
-// and for each pair (i, j)
-//
-//     V_ij, g_ij, H_ij,
-//
-// together with the beta-curvature contractions
-//
-//     D_beta H[u], D_beta^2 H[u, v], T_i[u] := D_beta H_i[u].
-//
-// These determine the exact joint mode responses
-//
-//     beta_i  = -H^{-1} g_i,
-//     beta_ij = -H^{-1}(g_ij + H_i beta_j + H_j beta_i + D_beta H[beta_i] beta_j),
-//
-// and the total Hessian drifts
-//
-//     dot H_i
-//     = H_i + D_beta H[beta_i],
-//
-//     ddot H_ij
-//     = H_ij
-//       + T_i[beta_j]
-//       + T_j[beta_i]
-//       + D_beta H[beta_ij]
-//       + D_beta^2 H[beta_i, beta_j].
-//
-// Therefore the exact joint outer derivatives are
-//
-//     J_i
-//     = V_i
-//       + 0.5 tr(H^{-1} dot H_i)
-//       - 0.5 partial_i log|S(theta)|_+,
-//
-//     J_ij
-//     = (V_ij - g_i^T H^{-1} g_j)
-//       + 0.5 [ tr(H^{-1} ddot H_ij)
-//               - tr(H^{-1} dot H_j H^{-1} dot H_i) ]
-//       - 0.5 partial^2_{ij} log|S(theta)|_+.
-//
-// In this unified view rho and psi differ only in the likelihood-side
-// fixed-beta derivative objects contributed by the family. The generic exact
-// assembler always adds realized penalty motion through `S(theta)` for every
-// hypercoordinate:
-//
-// - `rho` coordinates usually have zero likelihood-side objects and pick up
-//   their fixed-beta derivatives entirely from `S_rho` / `S_{rho rho}`
-// - `psi` coordinates contribute likelihood-side objects from the family's
-//   joint exact psi hooks and may also pick up extra penalty terms through
-//   `S_psi`, `S_{rho psi}`, and `S_{psi psi}` when realized penalties move
-//   with `psi`
-//
-// The implementation below follows this unified calculus directly. Once a
-// family supplies the joint fixed-beta psi objects and the mixed
-// `D_beta H_psi[u]` contraction, exact joint hyper evaluation treats `rho`
-// and `psi` identically and returns the full profiled/Laplace Hessian over
-// `theta = [rho, psi]`.
-//
-// ═══════════════════════════════════════════════════════════════════════════
-//  Unified HyperCoord builders for ψ coordinates
-// ═══════════════════════════════════════════════════════════════════════════
+// A `ρ` coordinate moves `S` alone. A `ψ` coordinate moves `S` where a penalty depends on it,
+// and the likelihood through the family's own derivatives.
 
-/// Assemble the penalty derivative matrix S_ψ = Σ_k exp(ρ_k) ∂S_k/∂ψ
-/// in the *block-local* coefficient space (p_block × p_block).
-///
-/// When the derivative carries multi-penalty components the sum iterates
-/// over all `(penalty_idx, s_part)` pairs.  When only a single
-/// `penalty_index` is stored the derivative `s_psi` is scaled by that
-/// penalty's current lambda.  If neither is present, the derivative is
-/// zero (the ψ coordinate does not move any realized penalty).
+/// `S_ψ = Σ_k λ_k ∂S_k/∂ψ` in the block's own coefficients.
 pub(crate) fn assemble_block_local_s_psi(
     deriv: &CustomFamilyBlockPsiDerivative,
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
 ) -> Array2<f64> {
-    if let Some(ref components) = deriv.s_psi_penalty_components {
-        let mut s = Array2::<f64>::zeros((p_block, p_block));
-        for (penalty_idx, s_part) in components {
-            s_part.add_scaled_to(per_block_lambdas[*penalty_idx], &mut s);
+    let mut s = Array2::<f64>::zeros((p_block, p_block));
+    if let Some(parts) = &deriv.s_psi_penalty_components {
+        for (penalty, part) in parts {
+            part.add_scaled_to(per_block_lambdas[*penalty], &mut s);
         }
-        return s;
-    }
-    if let Some(ref components) = deriv.s_psi_components {
-        let mut s = Array2::<f64>::zeros((p_block, p_block));
-        for (penalty_idx, s_part) in components {
-            s.scaled_add(per_block_lambdas[*penalty_idx], s_part);
+    } else if let Some(parts) = &deriv.s_psi_components {
+        for (penalty, part) in parts {
+            s.scaled_add(per_block_lambdas[*penalty], part);
         }
-        s
-    } else if let Some(penalty_idx) = deriv.penalty_index {
-        deriv.s_psi.mapv(|v| per_block_lambdas[penalty_idx] * v)
-    } else {
-        Array2::<f64>::zeros((p_block, p_block))
+    } else if let Some(penalty) = deriv.penalty_index {
+        s.scaled_add(per_block_lambdas[penalty], &deriv.s_psi);
     }
+    s
 }
 
-/// Assemble the second penalty derivative matrix S_{ψ_i ψ_j} in block-local
-/// coefficient space.
-///
-/// This mirrors the psi/psi branch of `joint_theta_penaltysecond_matrix` but
-/// returns the block-local matrix directly instead of embedding it into the
-/// full flattened coefficient space.
+/// `S_{ψ_i ψ_j} = Σ_k λ_k ∂²S_k/∂ψ_i∂ψ_j` in the block's own coefficients.
 pub(crate) fn assemble_block_local_s_psi_psi(
     deriv_i: &CustomFamilyBlockPsiDerivative,
     local_j: usize,
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
 ) -> Array2<f64> {
-    if let Some(ref parts) = deriv_i.s_psi_psi_penalty_components {
-        let mut s = Array2::<f64>::zeros((p_block, p_block));
-        if let Some(pair_parts) = parts.get(local_j) {
-            for (penalty_idx, s_part) in pair_parts {
-                s_part.add_scaled_to(per_block_lambdas[*penalty_idx], &mut s);
-            }
+    let mut s = Array2::<f64>::zeros((p_block, p_block));
+    if let Some(rows) = &deriv_i.s_psi_psi_penalty_components {
+        for (penalty, part) in rows.get(local_j).into_iter().flatten() {
+            part.add_scaled_to(per_block_lambdas[*penalty], &mut s);
         }
-        return s;
+    } else if let Some(rows) = &deriv_i.s_psi_psi_components {
+        for (penalty, part) in rows.get(local_j).into_iter().flatten() {
+            s.scaled_add(per_block_lambdas[*penalty], part);
+        }
+    } else if let Some(part) = deriv_i.s_psi_psi.as_ref().and_then(|parts| parts.get(local_j))
+        && let Some(penalty) = deriv_i.penalty_index
+    {
+        s.scaled_add(per_block_lambdas[penalty], part);
     }
-    if let Some(ref parts) = deriv_i.s_psi_psi_components {
-        let mut s = Array2::<f64>::zeros((p_block, p_block));
-        if let Some(pair_parts) = parts.get(local_j) {
-            for (penalty_idx, s_part) in pair_parts {
-                s.scaled_add(per_block_lambdas[*penalty_idx], s_part);
-            }
-        }
-        s
-    } else if let Some(ref parts) = deriv_i.s_psi_psi {
-        if let Some(s_part) = parts.get(local_j) {
-            if let Some(penalty_index) = deriv_i.penalty_index {
-                s_part.mapv(|v| per_block_lambdas[penalty_index] * v)
-            } else {
-                Array2::<f64>::zeros((p_block, p_block))
-            }
-        } else {
-            Array2::<f64>::zeros((p_block, p_block))
-        }
-    } else {
-        Array2::<f64>::zeros((p_block, p_block))
-    }
+    s
 }
 
 /// Refuse an EFS update at a mode whose family declares linear constraints (gam#2765).
@@ -782,35 +677,53 @@ pub(crate) fn refuse_efs_where_the_cone_normalizer_is_priced<F: CustomFamily + ?
     Ok(())
 }
 
-/// The constrained Laplace normalizer's inputs at an inner mode (gam#2765): every linear
-/// inequality row the family declares over the joint coefficients, and the unprojected gradient
-/// `∇F(β̂) = S_λβ̂ + Jβ̂ − ∇ℓ(β̂) − ∇Φ(β̂)` of the objective the inner solve drove to its KKT
-/// point. `None` when the family declares no constraint.
-///
-/// `F` is the objective the inner certificate measures: with the Jeffreys term armed it is
-/// `−ℓ + ½βᵀSβ − Φ`, so its stationarity is `∇ℓ + ∇Φ − Sβ = 0` off the active rows. The gradient
-/// is formed as the certificate's residual is, from the penalty's gradient
-/// ([`apply_joint_block_penalty`]) and the likelihood score plus `∇Φ`. Without `∇Φ` the
-/// normalizer reads `−∇Φ` as a KKT gradient at an unconstrained mode, where the evaluator takes
-/// the gradient to be stationary, so the criterion's gradient does not differentiate its value.
-/// The constraint system's ψ motion for a family that publishes it (gam#3171), assembled into
-/// the same joint row space the value's rows were concatenated into.
-///
-/// It answers on demand: the engine asks once per ψ coordinate for the gradient and once per ψ
-/// PAIR for the Hessian, and a cone with `n·(p_resp − 1)` rows is already the largest object the
-/// term reads, so materializing the whole grid would square it.
+/// A block that declares linear inequality rows: how many, and over which joint coefficients.
+struct ConedBlock {
+    block: usize,
+    rows: usize,
+    columns: std::ops::Range<usize>,
+}
+
+/// One system per coned block, `None` for a zero one, stacked over the joint coefficients.
+fn stack_cone_rows(
+    blocks: &[ConedBlock],
+    systems: &[Option<LinearInequalityConstraints>],
+    total: usize,
+) -> Result<(Array2<f64>, Array1<f64>), String> {
+    let count = blocks.iter().map(|coned| coned.rows).sum::<usize>();
+    let mut rows = Array2::<f64>::zeros((count, total));
+    let mut bounds = Array1::<f64>::zeros(count);
+    let mut start = 0;
+    for (coned, system) in blocks.iter().zip(systems) {
+        let end = start + coned.rows;
+        if let Some(system) = system {
+            if system.a.dim() != (coned.rows, coned.columns.len()) {
+                return Err(format!(
+                    "block {} has a {:?} constraint rate for a system of {} rows over {} \
+                     coefficients",
+                    coned.block,
+                    system.a.dim(),
+                    coned.rows,
+                    coned.columns.len(),
+                ));
+            }
+            rows.slice_mut(s![start..end, coned.columns.clone()]).assign(&system.a);
+            bounds.slice_mut(s![start..end]).assign(&system.b);
+        }
+        start = end;
+    }
+    Ok((rows, bounds))
+}
+
+/// The motion with ψ of a constraint system built on a design (gam#3171), in the row order of
+/// the system itself. It is formed on demand, per coordinate and per pair: a system of
+/// `n·(p_resp − 1)` rows is already the largest object the normalizer reads.
 struct CustomFamilyConeRowMotion<F> {
     family: F,
     specs: Vec<ParameterBlockSpec>,
     states: Vec<ParameterBlockState>,
     hyper_layout: CustomFamilyHyperLayout,
-    /// The blocks that carry a cone, in the order the value's rows were laid down.
-    coned_blocks: Vec<usize>,
-    /// Each coned block's row count and its coefficient columns, so a rate whose shape disagrees
-    /// with the value it differentiates is refused rather than placed.
-    block_rows: Vec<usize>,
-    ranges: Vec<(usize, usize)>,
-    nrows: usize,
+    blocks: Vec<ConedBlock>,
     total: usize,
 }
 
@@ -818,63 +731,28 @@ impl<F> std::fmt::Debug for CustomFamilyConeRowMotion<F> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CustomFamilyConeRowMotion")
-            .field("coned_blocks", &self.coned_blocks)
-            .field("nrows", &self.nrows)
+            .field("coned_blocks", &self.blocks.len())
             .field("total", &self.total)
             .finish()
     }
 }
 
-impl<F: CustomFamily + Clone + Send + Sync + 'static> CustomFamilyConeRowMotion<F> {
-    /// Place one rate per coned block into the joint row space, in the value's own row order.
-    /// `None` when no block moves: that is every family whose cone is a statement about
-    /// coefficients alone, and it is the default the trait hooks return.
+impl<F> CustomFamilyConeRowMotion<F> {
+    /// The rates of all blocks, stacked. `None` when no block moves.
     fn assemble(
         &self,
-        per_block: impl Fn(usize) -> Result<Option<gam_problem::ConstraintSet>, String>,
+        rate: impl Fn(usize) -> Result<Option<ConstraintSet>, String>,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
-        let mut rates: Vec<Option<gam_problem::LinearInequalityConstraints>> =
-            Vec::with_capacity(self.coned_blocks.len());
-        for &block in &self.coned_blocks {
-            rates.push(match per_block(block)? {
-                Some(set) => Some(set.to_dense()?),
-                None => None,
-            });
-        }
+        let rates = self
+            .blocks
+            .iter()
+            .map(|coned| rate(coned.block)?.map(|set| set.to_dense()).transpose())
+            .collect::<Result<Vec<_>, String>>()?;
         if rates.iter().all(Option::is_none) {
             return Ok(None);
         }
-        let mut rows = Array2::<f64>::zeros((self.nrows, self.total));
-        let mut bounds = Array1::<f64>::zeros(self.nrows);
-        let mut out_row = 0usize;
-        for (position, &block) in self.coned_blocks.iter().enumerate() {
-            let count = self.block_rows[position];
-            let Some(dense) = rates[position].as_ref() else {
-                out_row += count;
-                continue;
-            };
-            let (start, end) = self.ranges[block];
-            if dense.a.nrows() != count || dense.a.ncols() != end - start {
-                return Err(format!(
-                    "block {block}'s constraint rate is {}x{} but its constraint system is \
-                     {count}x{}; a rate must differentiate the rows it is the rate of",
-                    dense.a.nrows(),
-                    dense.a.ncols(),
-                    end - start,
-                ));
-            }
-            for row in 0..count {
-                rows.row_mut(out_row + row)
-                    .slice_mut(s![start..end])
-                    .assign(&dense.a.row(row));
-                bounds[out_row + row] = dense.b[row];
-            }
-            out_row += count;
-        }
-        Ok(Some(gam_solve::constrained_posterior::ConeRowMotion {
-            rows,
-            bounds,
-        }))
+        let (rows, bounds) = stack_cone_rows(&self.blocks, &rates, self.total)?;
+        Ok(Some(gam_solve::constrained_posterior::ConeRowMotion { rows, bounds }))
     }
 }
 
@@ -915,6 +793,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
     }
 }
 
+/// The inputs of the constrained Laplace normalizer at a mode (gam#2765): every inequality row
+/// of the family, and the gradient of the objective the certificate measured, `∇Φ` included.
+/// Without `∇Φ` the normalizer would read `−∇Φ` as a multiplier at an unconstrained mode.
+/// `None` when the family declares no constraint.
 pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -924,60 +806,35 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
 {
     let states = &inner.block_states;
     let sets = collect_block_linear_constraints(family, states, specs)?;
-    if sets.iter().all(Option::is_none) {
+    let ranges = block_param_ranges(specs);
+    let total = ranges.last().map_or(0, |(_, end)| *end);
+    let mut blocks = Vec::new();
+    let mut systems = Vec::new();
+    for (block, (set, &(start, end))) in sets.iter().zip(&ranges).enumerate() {
+        let Some(set) = set else { continue };
+        let system = set.to_dense()?;
+        blocks.push(ConedBlock { block, rows: system.a.nrows(), columns: start..end });
+        systems.push(Some(system));
+    }
+    if blocks.is_empty() {
         return Ok(None);
     }
-    let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, end)| *end).unwrap_or(0);
-    let mut rows: Vec<Array1<f64>> = Vec::new();
-    let mut bounds: Vec<f64> = Vec::new();
-    let mut coned_blocks: Vec<usize> = Vec::new();
-    let mut block_rows: Vec<usize> = Vec::new();
-    for (block, set) in sets.iter().enumerate() {
-        let Some(set) = set else { continue };
-        let dense = set.to_dense().map_err(|reason| CustomFamilyError::Optimization {
-            context: "constrained Laplace normalizer rows",
-            reason,
-        })?;
-        let (start, end) = ranges[block];
-        coned_blocks.push(block);
-        block_rows.push(dense.a.nrows());
-        for row in 0..dense.a.nrows() {
-            let mut joint = Array1::<f64>::zeros(total);
-            joint.slice_mut(s![start..end]).assign(&dense.a.row(row));
-            rows.push(joint);
-            bounds.push(dense.b[row]);
-        }
-    }
-    let q = rows.len();
-    let mut row_matrix = Array2::<f64>::zeros((q, total));
-    for (index, row) in rows.into_iter().enumerate() {
-        row_matrix.row_mut(index).assign(&row);
-    }
+    let (rows, bounds) = stack_cone_rows(&blocks, &systems, total)?;
     Ok(Some(Arc::new(
         gam_solve::estimate::reml::reml_outer_engine::ConeNormalizerInput {
-            rows: row_matrix,
-            bounds: Array1::from(bounds),
+            rows,
+            bounds,
             gradient: inner.gradient.clone(),
             gradient_motion: gam_solve::estimate::reml::reml_outer_engine::ConeGradientMotion::Stationary,
-            // gam#3171: the rows of a cone built on a DESIGN move with that design's ψ
-            // coordinates. The source answers per coordinate and per pair; a family whose rows
-            // are a statement about coefficients alone answers `None` from the trait defaults,
-            // which is the fixed-row case this criterion priced before.
             constraint_motion: Some(Arc::new(CustomFamilyConeRowMotion {
                 family: family.clone(),
                 specs: specs.to_vec(),
                 states: states.to_vec(),
                 hyper_layout: hyper_layout.clone(),
-                coned_blocks,
-                block_rows,
-                ranges: ranges.clone(),
-                nrows: q,
+                blocks,
                 total,
-            })
-                as Arc<dyn gam_solve::estimate::reml::reml_outer_engine::ConeRowMotionSource>),
-            // Every custom family evaluates at fixed dispersion, so the posterior the term
-            // truncates is the objective's own and no scale divides it (gam#3234).
+            })),
+            // The dispersion is fixed, so no scale divides the posterior (gam#3234).
             profiled_scale: None,
         },
     )))
