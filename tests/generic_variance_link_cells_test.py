@@ -11,9 +11,9 @@ rejection inside the solver. These tests pin:
   maximum-likelihood fit, checked against an independent Fisher-scoring
   reference written here in numpy from the textbook ``V(mu)`` and ``mu(eta)``;
 * identity-Poisson, log-Gaussian, inverse-Gamma and log-binomial GAMs each
-  recover a smooth truth drawn from that cell, and over replicate data sets
-  their pointwise credible bands cover the truth at the nominal rate, neither
-  under nor over;
+  recover smooth truths drawn from the prior of the penalty, and over these
+  draws their pointwise credible bands cover the truth at the nominal rate,
+  neither under nor over;
 * a likelihood whose maximum sits on the feasibility boundary is a typed
   error, not a clamped fit;
 * binomial + identity stays illegal, with the message that says what to write
@@ -21,6 +21,8 @@ rejection inside the solver. These tests pin:
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -146,13 +148,29 @@ def test_parametric_generic_cell_fit_is_the_glm_mle(family, link, beta_true, phi
     np.testing.assert_allclose(estimates, reference, rtol=1e-6, atol=1e-8)
 
 
-# Recovery cells: (family, link, truth mu(x), dispersion, n).
+# Recovery cells: (family, link, middle and half range of eta, dispersion, n).
 _RECOVERY_CELLS = [
-    ("poisson", "identity", lambda x: 6.0 + 4.0 * np.sin(2.0 * np.pi * x), 1.0, 3000),
-    ("gaussian", "log", lambda x: np.exp(0.5 + 0.6 * np.sin(2.0 * np.pi * x)), 0.04, 2000),
-    ("gamma", "inverse", lambda x: 1.0 / (0.6 + 0.3 * np.sin(2.0 * np.pi * x)), 0.1, 3000),
-    ("binomial", "log", lambda x: np.exp(-1.2 + 0.6 * np.sin(2.0 * np.pi * x)), 1.0, 6000),
+    ("poisson", "identity", 6.0, 4.0, 1.0, 3000),
+    ("gaussian", "log", 0.5, 0.6, 0.04, 2000),
+    ("gamma", "inverse", 0.6, 0.3, 0.1, 3000),
+    ("binomial", "log", -1.2, 0.6, 1.0, 6000),
 ]
+
+
+def _random_curve(rng: np.random.Generator) -> Callable[[np.ndarray], np.ndarray]:
+    """A draw from the prior behind a second-derivative penalty, with largest size 1.
+
+    The penalty of ``cos(pi j x)`` grows with ``j**4``, so under that prior its
+    coefficient has a standard deviation proportional to ``j**-2``.
+    """
+    order = np.arange(1, 9)
+    weights = rng.standard_normal(order.size) / order**2
+
+    def curve(x: np.ndarray) -> np.ndarray:
+        return np.cos(np.pi * np.outer(x, order)) @ weights
+
+    largest = np.max(np.abs(curve(np.linspace(0.0, 1.0, 401))))
+    return lambda x: curve(x) / largest
 
 
 _N_REP = 40
@@ -162,15 +180,17 @@ _NOMINAL = 0.95
 _Z_GATE = 4.0
 
 
-@pytest.mark.parametrize(("family", "link", "truth", "phi", "n"), _RECOVERY_CELLS)
-def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, truth, phi, n) -> None:
+@pytest.mark.parametrize(("family", "link", "middle", "half_range", "phi", "n"), _RECOVERY_CELLS)
+def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, middle, half_range, phi, n) -> None:
     grid = np.linspace(0.02, 0.98, 97)
-    mu_grid = truth(grid)
+    mean = _INVERSE_LINK[link][0]
     per_rep = []
     for rep in range(_N_REP):
         rng = np.random.default_rng(101 + rep)
+        curve = _random_curve(rng)
+        mu_grid = mean(middle + half_range * curve(grid))
         x = rng.uniform(0.0, 1.0, n)
-        y = _draw(rng, family, truth(x), phi)
+        y = _draw(rng, family, mean(middle + half_range * curve(x)), phi)
 
         model = gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family=family, link=link)
 
@@ -185,12 +205,12 @@ def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, truth,
 
         per_rep.append(np.mean((lower <= mu_grid) & (mu_grid <= upper)))
 
-    # Bayesian credible bands have across-the-function coverage that is
-    # nominal on average over replicate data sets (Nychka 1988; Marra & Wood
-    # 2012). The gate is two-sided on that replicate mean against its own
-    # Monte-Carlo SE. A band built on the wrong curvature or the wrong
-    # dispersion misses in either direction, and a band that is too wide
-    # over-covers, which a lower bar alone cannot see.
+    # A credible band has nominal coverage on average over truths from the prior,
+    # not for each single truth: one smooth sine is covered more often. The gate
+    # is two-sided on the mean over the draws against its own Monte-Carlo SE. A
+    # band built on the wrong curvature or the wrong dispersion misses in either
+    # direction, and a band that is too wide over-covers, which a lower bar alone
+    # cannot see.
     hits = np.asarray(per_rep, dtype=float)
     cover = float(hits.mean())
     mcse = float(hits.std(ddof=1) / np.sqrt(hits.size))
