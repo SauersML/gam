@@ -15,6 +15,24 @@
   stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the
   surface, and one row far from all others could leave a whole curve nearly straight.
 
+- **Fits of yes/no and count data no longer search twice for the same curve** (gam#784, gam#4595).
+  Where few rows make the posterior skewed, the smoothing search used to be repeated under a
+  corrected criterion. That second search now runs only if the correction moves the curve by more
+  than 2 % of its posterior variance. Otherwise the correction is added once to the reported
+  criterion.
+- **A yes/no fit no longer stops at a row whose fitted probability is nearly zero.** With `link=log`
+  a row at a linear predictor of -326 has a probability of 1e-142, and its derivatives were formed
+  through the cube of its inverse variance, which overflows. The beta-logistic and sinh-arcsinh
+  links divided by a tail probability that was rounded to zero. Both now work far out in the tails.
+- **A constraint is no longer dropped without a word.** `nonnegative()`, `nonpositive()`, `bounded()`,
+  `linear(min=, max=)` and `shape=` are read by standard fits only. Location-scale, survival,
+  marginal-slope, transformation and link-wiggle models accepted them and fitted the term as if it
+  were free. They now refuse it and name the term.
+- **One routine now evaluates every spline of one covariate, which corrects three results.** A cyclic
+  smooth fitted on data too large to hold its design in memory predicted a shifted curve. A knot
+  repeated at the right end of the data gave zeros there. A latent tensor smooth was flat outside
+  its range while its slope was not. A covariate with a single value is now refused.
+
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
   threw away the lowest range it had visited when no search could certify it. On five test curves

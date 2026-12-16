@@ -13,8 +13,7 @@
 //! exempt a column that feeds an ordinary spline smooth `s(x)`.
 //!
 //! That clamp silently defeats the basis layer's own linear-extension machinery.
-//! `apply_dense_bspline_extrapolation` / `apply_linear_extension_from_first_derivative`
-//! (`src/terms/basis.rs:534,390`) evaluate the smooth outside the knot domain as
+//! `BsplineRows` evaluates the smooth outside the knot domain as
 //! `B_ext(z) = B(z_clamped) + (z - z_clamped) · B'(z_clamped)`, i.e. a bounded
 //! *linear* extension off the boundary slope — exactly mgcv's behaviour. But the
 //! predict pipeline hands the basis an already-clamped `z`, so `z == z_clamped`,
@@ -161,7 +160,7 @@ fn smooth_term_predict_extrapolates_instead_of_flat_clamping_to_training_range()
         violations.is_empty(),
         "smooth term `s(x)` did not extrapolate — predict-time input was clamped to the \
          training range [{TRAIN_LO}, {TRAIN_HI}] by FittedModel::axis_clip_to_training_ranges, \
-         defeating the basis linear-extension (apply_linear_extension_from_first_derivative):\n  - {}",
+         defeating the basis linear-extension:\n  - {}",
         violations.join("\n  - "),
     );
 }
