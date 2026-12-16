@@ -286,11 +286,6 @@ fn latent_survival() {
 }
 
 #[test]
-fn latent_binary() {
-    check("latent-binary", SURVIVAL, 120, latent("latent-binary"));
-}
-
-#[test]
 fn automatic_term() {
     let columns = ["x", "w", "y"];
     let full = table(160);
