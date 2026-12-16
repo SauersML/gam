@@ -3282,6 +3282,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                         outer.record_value_probe(rho, seed_identity, eval.warm_start.clone());
                     }
                     outer.last_criterion_rank = eval.criterion_rank;
+                    outer.note_shortfall(rho, eval.shortfall);
                     outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
                     let inner_beta_hint = Some(Array1::from_iter(
                         eval.warm_start
@@ -3407,6 +3408,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                 );
                 outer.last_error = None;
                 outer.last_criterion_rank = eval.criterion_rank;
+                outer.note_shortfall(rho, eval.shortfall);
                 outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
                 eval
             }
@@ -3545,6 +3547,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                         outer.record_value_probe(rho, seed_identity, eval.warm_start.clone());
                     }
                     outer.last_criterion_rank = eval.criterion_rank;
+                    outer.note_shortfall(rho, eval.shortfall);
                     outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
                     outer.last_error = None;
                     Ok(eval.objective)

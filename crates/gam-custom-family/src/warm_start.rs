@@ -1475,6 +1475,8 @@ pub(crate) struct CustomOuterState {
     /// Kept rank of the criterion the most recent successful evaluation priced (#2765),
     /// published to the outer search through `OuterObjective::criterion_rank`.
     pub(crate) last_criterion_rank: Option<usize>,
+    /// Every evaluated point with what its value lacks.
+    pub(crate) shortfalls: Vec<(Array1<f64>, Option<CriterionShortfall>)>,
     /// How far the incumbent's own mode sat above the mode the most recent successful
     /// evaluation published (gam#3173), through `OuterObjective::incumbent_mode_excess`.
     pub(crate) last_incumbent_mode_excess: Option<f64>,
@@ -1543,6 +1545,7 @@ impl CustomOuterState {
             walk_endpoints: Vec::new(),
             value_probe: None,
             last_criterion_rank: None,
+            shortfalls: Vec::new(),
             last_incumbent_mode_excess: None,
             fixed_starts: Vec::new(),
         }
@@ -1818,6 +1821,16 @@ impl CustomOuterState {
         });
     }
 
+    /// Keep what the value at `rho` lacks.
+    pub(crate) fn note_shortfall(
+        &mut self,
+        rho: &Array1<f64>,
+        shortfall: Option<CriterionShortfall>,
+    ) {
+        self.shortfalls.retain(|(evaluated, _)| evaluated != rho);
+        self.shortfalls.push((rho.clone(), shortfall));
+    }
+
     pub(crate) fn seed_cached_beta(
         &mut self,
         rho_dim: usize,
@@ -1937,6 +1950,9 @@ pub(crate) struct OuterObjectiveEvalResult {
     /// criterion is not projected. Two evaluations whose kept ranks differ price two
     /// different criteria (#2765).
     pub(crate) criterion_rank: Option<usize>,
+    /// How much `objective` lacks because its log-determinant lost directions; `None` when
+    /// that cannot be said. No search reads it: it makes the values of two starts comparable.
+    pub(crate) shortfall: Option<CriterionShortfall>,
     /// How far the mode the INCUMBENT's own start reached sat above the mode this evaluation
     /// published, at this θ (gam#3173). `None` when the incumbent's start won, certified no
     /// mode, or was not among the starts. It is the inner penalized objective `f`, not the
@@ -2018,6 +2034,15 @@ pub(crate) fn outer_eval_result_into_joint_hyper_owned_result(
             inner,
             psi_scores,
         },
+    }
+}
+
+impl SeedState for CustomOuterState {
+    fn shortfall_at(&self, rho: &[f64]) -> Option<CriterionShortfall> {
+        self.shortfalls
+            .iter()
+            .find(|(evaluated, _)| evaluated.iter().eq(rho))
+            .and_then(|(_, shortfall)| *shortfall)
     }
 }
 

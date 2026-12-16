@@ -4,6 +4,7 @@
 //! `outer_objective.rs` by concern (#1145). Re-exported via `custom_family`.
 
 use super::*;
+use crate::full_logdet::{WeightedRoot, full_logdet};
 
 /// Build the canonical unified REML/LAML assembly for a custom-family outer
 /// evaluation.
@@ -794,6 +795,46 @@ pub(crate) fn assembled_joint_operator(
     Ok(operator)
 }
 
+/// How much a criterion with `½·log|M|₊` from `operator` lacks because `operator` lost
+/// directions of `M = curvature + scale·S_λ` ([`full_logdet`]); `None` when `M` has a
+/// direction nothing determines, or is no minimum's Hessian.
+fn logdet_shortfall(
+    operator: &dyn HessianFactorization,
+    mut curvature: Array2<f64>,
+    specs: &[ParameterBlockSpec],
+    per_block: &[Array1<f64>],
+    ranges: &[(usize, usize)],
+    joint_penalties: Option<&gam_problem::JointPenaltyBundle>,
+    scale: f64,
+) -> Result<Option<CriterionShortfall>, CustomFamilyError> {
+    if operator.active_rank() == operator.dim() {
+        return Ok(Some(CriterionShortfall::NONE));
+    }
+    let mut terms = Vec::new();
+    for (b, spec) in specs.iter().enumerate() {
+        let (_, block) = crate::blockwise_solve::block_penalty_roots(b, spec, &per_block[b])?;
+        terms.extend(block.into_iter().map(|term| (ranges[b].0 + term.columns.start, term)));
+    }
+    let mut roots: Vec<WeightedRoot<'_>> = terms
+        .iter()
+        .map(|(start, term)| WeightedRoot {
+            lambda: scale * term.lambda,
+            root: term.root.as_ref(),
+            start: *start,
+        })
+        .collect();
+    if let Some(bundle) = joint_penalties {
+        roots.extend(bundle.roots().iter().zip(bundle.log_lambdas()).map(
+            |(root, log_lambda)| WeightedRoot { lambda: scale * log_lambda.exp(), root, start: 0 },
+        ));
+    }
+    symmetrize_dense_in_place(&mut curvature);
+    Ok(full_logdet(&curvature, &roots).map(|full| CriterionShortfall {
+        amount: 0.5 * (full.value - operator.logdet()),
+        error: 0.5 * full.error,
+    }))
+}
+
 /// Shared implementation for the joint exact-Newton and surrogate outer paths.
 ///
 /// Both paths differ only in:
@@ -1222,21 +1263,24 @@ pub(crate) fn joint_outer_evaluate(
     // keyed on the assembled matrix itself, which includes `J`, so the two
     // objects never collide and a hit is the operator a fresh build would
     // return. See `AssembledOperatorCache`.
+    // Beside the operator comes the same matrix without its penalties.
     let assemble_operator = |jeffreys_for_operator: Option<&Array2<f64>>| -> Result<
-        Arc<dyn HessianFactorization>,
+        (Arc<dyn HessianFactorization>, Array2<f64>),
         CustomFamilyError,
     > {
-        let mut j_for_traces = materialize_joint_hessian_source(
+        let mut curvature = materialize_joint_hessian_source(
             &h_joint_unpen,
             total,
             "joint exact-newton Hessian materialization",
         )?;
+        let mut j_for_traces = curvature.clone();
         add_joint_penalty_to_matrix(&mut j_for_traces, ranges, &scaled_s_lambdas, 0.0, None);
         if let Some(joint) = scaled_joint_penalty.as_ref() {
             j_for_traces += joint;
         }
         if let Some(hphi) = jeffreys_for_operator {
             j_for_traces.scaled_add(rho_curvature_scale, hphi);
+            curvature.scaled_add(rho_curvature_scale, hphi);
         }
         // gam#1395/#1854: `BlockCoupledOperator::from_joint_hessian_with_mode`
         // eigendecomposes via `eigh(Side::Lower)`, which reads ONLY the lower
@@ -1250,10 +1294,23 @@ pub(crate) fn joint_outer_evaluate(
         // (and logdet) than the symmetrized matrix. Symmetrize so the operator
         // realizes the penalized joint Hessian its logdet is meant to price.
         symmetrize_dense_in_place(&mut j_for_traces);
-        assembled_joint_operator(j_for_traces, pseudo_logdet_mode)
+        Ok((assembled_joint_operator(j_for_traces, pseudo_logdet_mode)?, curvature))
     };
 
-    let hessian_op = assemble_operator(robust_jeffreys_hphi_for_operator.as_ref())?;
+    let (hessian_op, curvature) = assemble_operator(robust_jeffreys_hphi_for_operator.as_ref())?;
+    let shortfall = if include_logdet_h && pseudo_logdet_mode == PseudoLogdetMode::HardPseudo {
+        logdet_shortfall(
+            hessian_op.as_ref(),
+            curvature,
+            specs,
+            per_block,
+            ranges,
+            options.joint_penalties.as_deref(),
+            rho_curvature_scale,
+        )?
+    } else {
+        Some(CriterionShortfall::NONE)
+    };
 
     // THE IFT OPERATOR IS NOT THE LOGDET OPERATOR (#2612).
     //
@@ -1288,7 +1345,7 @@ pub(crate) fn joint_outer_evaluate(
         robust_jeffreys_hphi.as_ref(),
         robust_jeffreys_completion.as_ref(),
     ) {
-        (Some(hphi), Some(completion)) => Some(assemble_operator(Some(&(hphi + completion)))?),
+        (Some(hphi), Some(completion)) => Some(assemble_operator(Some(&(hphi + completion)))?.0),
         _ => None,
     };
 
@@ -1521,6 +1578,7 @@ pub(crate) fn joint_outer_evaluate(
         ext_mode_response_cols,
         psi_scores,
         criterion_rank,
+        shortfall,
         // Only a mode SELECTION names this, and the selection happens above this assembly
         // (gam#3173): one coefficient mode priced here is its own publication.
         incumbent_mode_excess: None,

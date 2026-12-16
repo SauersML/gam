@@ -40,6 +40,7 @@ pub(crate) use crate::custom_family_persistent_warm_start::{
     store_persistent_custom_family_warm_start,
 };
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
+pub(crate) use gam_solve::rho_optimizer::{CriterionShortfall, SeedState};
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
     BlockCoupledOperator,
@@ -150,6 +151,7 @@ mod blockwise_solve;
 mod branch_continuation;
 mod covariance;
 mod fit;
+mod full_logdet;
 mod inner_blockwise_fit;
 mod jeffreys;
 mod jeffreys_arming;

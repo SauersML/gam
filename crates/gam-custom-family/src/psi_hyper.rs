@@ -3337,6 +3337,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     ext_mode_response_cols: None,
                     psi_scores: None,
                     criterion_rank: value_only.criterion_rank,
+                    shortfall: value_only.shortfall,
                     incumbent_mode_excess: None,
                     inner_mode_fold: value_only.inner_mode_fold,
                     inner: inner.clone(),
@@ -3845,6 +3846,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         ext_mode_response_cols: None,
                         psi_scores: None,
                         criterion_rank: value_only.criterion_rank,
+                        shortfall: value_only.shortfall,
                         incumbent_mode_excess: None,
                         inner_mode_fold: value_only.inner_mode_fold,
                         inner: inner.clone(),
@@ -4865,6 +4867,7 @@ mod mode_selection_value_tests {
             ext_mode_response_cols: None,
             psi_scores: None,
             criterion_rank: None,
+            shortfall: Some(CriterionShortfall::NONE),
             incumbent_mode_excess: None,
             inner_mode_fold: None,
             inner: BlockwiseInnerResult {

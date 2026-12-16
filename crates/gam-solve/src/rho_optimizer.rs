@@ -70,6 +70,7 @@ pub mod rail_face;
 mod rail_projection_tests;
 mod run;
 mod run_plan;
+mod shortfall;
 mod inner_progress;
 mod saddle_escape_latch;
 pub mod zero_smoothing_face;
@@ -90,6 +91,7 @@ pub(crate) use run::*;
 // Re-export the outer-problem driver at `pub` (not just `pub(crate)`) so the
 // gam-pyffi crate can construct it directly for the SAE joint-fit FFI path.
 pub use run::OuterProblem;
+pub use shortfall::{CriterionShortfall, SeedState};
 // Re-export the outer-loop result struct at `pub` (the blanket `run` re-export
 // above is `pub(crate)`) so the lifted gam-models fit-orchestration driver can
 // name `gam_solve::rho_optimizer::OuterResult` (#1521).
