@@ -29,7 +29,7 @@
 //! ([`AffineRemlProfile`]) encloses the score and its derivatives over whole λ cells, and
 //! the search certifies the global maximum. The eigenvalues are computed once per design;
 //! their memory bounds the widest design that λ can be selected for
-//! ([`CERTIFIED_SPECTRUM_MAX`]).
+//! (`CERTIFIED_SPECTRUM_MAX`).
 //!
 //! Refinement. One more level is warranted when the restricted likelihood of the design
 //! with every candidate center appended, at the same λ, is higher (#2759). Appending
@@ -1646,7 +1646,7 @@ fn level_evidence(
     })
 }
 
-/// Fit the cascade: start at [`INITIAL_LEVELS`], select λ, and add levels until one more no
+/// Fit the cascade: start at `INITIAL_LEVELS`, select λ, and add levels until one more no
 /// longer raises the restricted likelihood.
 pub fn fit_residual_cascade(
     xs: &[&[f64]],
