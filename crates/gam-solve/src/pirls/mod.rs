@@ -29,6 +29,7 @@ mod residuals;
 mod reweight;
 mod row_pass;
 mod sparse_system;
+mod start;
 mod state;
 mod student_t;
 mod working_model_trait;
@@ -119,15 +120,15 @@ pub use state::{
     WorkingModelIterationInfo, WorkingModelPirlsResult, WorkingState,
 };
 
-// loop_driver owns: default_beta_guess_external, solve_intercept_for_prevalence,
-// assemble_pirls_result,
+// loop_driver owns: assemble_pirls_result,
 // PirlsProblem, PenaltyConfig, fit_model_for_fixed_rho,
 // fit_model_for_fixed_rho_configured, PirlsConfig, make_reparam_operator,
 // build_transformed_lower_bound_constraints*, build_transformed_linear_constraints*,
 // merge_linear_constraints, sparse_from_denseview.
 use loop_driver::assert_symmetric_tol;
 
-pub(crate) use loop_driver::{fit_model_for_fixed_rho_configured, start_working_weights};
+pub(crate) use loop_driver::fit_model_for_fixed_rho_configured;
+pub(crate) use start::{start_coefficients, start_working_weights};
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,

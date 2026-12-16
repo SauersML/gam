@@ -90,7 +90,8 @@ pub(crate) use super::*;
 
 #[cfg(test)]
 mod tests {
-    use super::loop_driver::{default_beta_guess_external, exact_lambdas_from_rho};
+    use super::loop_driver::exact_lambdas_from_rho;
+    use super::start_coefficients;
     use super::reweight::madsen_lm_accept_factor;
     use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WorkingDerivativeBuffersMut, WorkingRowRule, LogLinkRule, bernoulli_row_from_jet, beta_logit_observed_information, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta};
     use crate::estimate::EstimationError;
@@ -1137,11 +1138,11 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn default_beta_guess_logit_uses_log_odds_prevalence() {
+    pub(crate) fn logit_start_uses_log_odds_prevalence() {
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            default_beta_guess_external(3, &ResponseFamily::Binomial, LinkFunction::Logit, y.view(), w.view(), None, None);
+            start_coefficients(3, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Logit), y.view(), w.view());
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let expected = (prevalence / (1.0 - prevalence)).ln();
         assert!((beta[0] - expected).abs() < 1e-12);
@@ -1150,11 +1151,11 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn default_beta_guess_probit_uses_standard_normal_quantile() {
+    pub(crate) fn probit_start_uses_standard_normal_quantile() {
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            default_beta_guess_external(3, &ResponseFamily::Binomial, LinkFunction::Probit, y.view(), w.view(), None, None);
+            start_coefficients(3, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Probit), y.view(), w.view());
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let log_odds = (prevalence / (1.0 - prevalence)).ln();
         let expected =
