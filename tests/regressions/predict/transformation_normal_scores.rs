@@ -37,7 +37,7 @@ fn lognormal() -> (Vec<f64>, EncodedDataset, FittedModel) {
 /// A density divided by the mass between the fitted ends of the response had no mode, and
 /// the fit was refused. In this sample the fitted scores are nearer to `z` than the normal
 /// quantiles of the ranks, which use the same data without any smoothness. That is not so in
-/// most samples: over 19 others the squared errors add up to 101, those of the ranks to 63.
+/// most samples: over 20 others the squared errors add up to 101, those of the ranks to 63.
 #[test]
 fn ctn_recovers_the_true_lognormal_transform_2600() {
     let (z, _, model) = lognormal();

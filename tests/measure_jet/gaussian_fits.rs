@@ -13,7 +13,7 @@ use std::f64::consts::TAU;
 use std::time::Instant;
 
 /// The search for the range did not end for most samples like these, which ended the fit
-/// (#1126). It still does not for one in six, so the seeds of these samples matter: `shift` is
+/// (#1126). It still does not for one in five, so the seeds of these samples matter: `shift` is
 /// the one of the uneven points, and `step` and `seed` are those of the noise.
 #[test]
 fn waves_are_recovered_from_even_and_uneven_points_1126() {
