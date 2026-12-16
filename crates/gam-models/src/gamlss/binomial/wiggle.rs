@@ -302,7 +302,7 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         match outer {
             BinomialWiggleRowOuter::Observed => self.objective_stack(row, derivative_order),
             BinomialWiggleRowOuter::ExpectedInformation => {
-                let [information, first, second, ..] = binomial_expected_q_information(
+                let (information, first, second) = binomial_expected_q_information_derivatives(
                     self.family.weights[row],
                     self.core().q0[row] + self.etaw[row],
                     &self.family.link_kind,
@@ -310,7 +310,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
                     self.core().dmu_dq[row],
                     self.core().d2mu_dq2[row],
                     self.core().d3mu_dq3[row],
-                    false,
                 )?;
                 Ok([0.0, 0.0, information, first, second])
             }
@@ -573,7 +572,7 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         assert_eq!(d_eta_ls.len(), n);
         let mut rows = BinomialWiggleFirstDirectionalRows::zeros(n);
         for row in 0..n {
-            let [f, f1, ..] = binomial_expected_q_information(
+            let (f, f1, _) = binomial_expected_q_information_derivatives(
                 self.family.weights[row],
                 self.core().q0[row] + self.etaw[row],
                 &self.family.link_kind,
@@ -581,7 +580,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
                 self.core().dmu_dq[row],
                 self.core().d2mu_dq2[row],
                 self.core().d3mu_dq3[row],
-                false,
             )?;
             // Row carries no expected information (weight 0 / saturated tail):
             // every coefficient below is a multiple of f or f1, so leave the
@@ -651,7 +649,7 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
         assert_eq!(d_eta_ls_v.len(), n);
         let mut rows = BinomialWiggleSecondDirectionalRows::zeros(n);
         for row in 0..n {
-            let [f, f1, f2, ..] = binomial_expected_q_information(
+            let (f, f1, f2) = binomial_expected_q_information_derivatives(
                 self.family.weights[row],
                 self.core().q0[row] + self.etaw[row],
                 &self.family.link_kind,
@@ -659,7 +657,6 @@ impl<'a> BinomialLocationScaleWiggleRowProgram<'a> {
                 self.core().dmu_dq[row],
                 self.core().d2mu_dq2[row],
                 self.core().d3mu_dq3[row],
-                false,
             )?;
             if f == 0.0 && f1 == 0.0 && f2 == 0.0 {
                 continue;

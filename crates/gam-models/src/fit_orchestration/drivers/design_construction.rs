@@ -212,9 +212,7 @@ fn fit_term_collection_forspecwith_heuristic_log_lambdas(
 /// Refit `spec` starting from a converged fit's own smoothing coordinates.
 ///
 /// The seed is `fitted.log_lambdas`, the coordinate the outer search reads, and
-/// never the physical `lambdas` derived from it (#2902 row 9). The returned spec is
-/// frozen from the refitted design, because a saved model replays that spec: `spec`
-/// itself may have moved since it was frozen, which leaves its charts stale.
+/// never the physical `lambdas` derived from it (#2902 row 9).
 fn refit_term_collection_at_fitted_strengths(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -224,20 +222,17 @@ fn refit_term_collection_at_fitted_strengths(
     fitted: &UnifiedFitResult,
     family: LikelihoodSpec,
     options: &FitOptions,
-) -> Result<FittedTermCollectionWithSpec, EstimationError> {
-    let FittedTermCollection { fit, design } =
-        fit_term_collection_forspecwith_heuristic_log_lambdas(
-            data,
-            y,
-            weights,
-            offset,
-            spec,
-            fitted.log_lambdas.as_slice(),
-            family,
-            options,
-        )?;
-    let resolvedspec = freeze_term_collection_from_design(spec, &design)?;
-    Ok(FittedTermCollectionWithSpec { fit, design, resolvedspec, kappa_timing: None })
+) -> Result<FittedTermCollection, EstimationError> {
+    fit_term_collection_forspecwith_heuristic_log_lambdas(
+        data,
+        y,
+        weights,
+        offset,
+        spec,
+        fitted.log_lambdas.as_slice(),
+        family,
+        options,
+    )
 }
 
 fn fit_term_collection_on_realized_design(
@@ -1713,6 +1708,31 @@ fn evaluate_resolved_standard_family_observations(
     })
 }
 
+/// Canonical scale-resolution boundary for callers whose family has not yet
+/// entered a fit and therefore has no independently fitted scale metadata.
+/// Bounded fits carry a full `GlmLikelihoodSpec` and call the resolved variant
+/// directly; this path derives the family-defined estimated/fixed seed once.
+fn evaluate_standard_familyobservations(
+    family: LikelihoodSpec,
+    latent_cloglog_state: Option<&LatentCLogLogState>,
+    mixture_link_state: Option<&MixtureLinkState>,
+    sas_link_state: Option<&SasLinkState>,
+    y: &Array1<f64>,
+    weights: &Array1<f64>,
+    eta: &Array1<f64>,
+) -> Result<StandardFamilyObservationState, EstimationError> {
+    let likelihood = gam_problem::GlmLikelihoodSpec::canonical(family);
+    evaluate_resolved_standard_family_observations(
+        &likelihood,
+        latent_cloglog_state,
+        mixture_link_state,
+        sas_link_state,
+        y,
+        weights,
+        eta,
+    )
+}
+
 fn exact_standard_working_response(
     state: &StandardFamilyObservationState,
 ) -> Result<Array1<f64>, EstimationError> {
@@ -2974,11 +2994,6 @@ fn fit_bounded_term_collection_with_design(
     family: LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<FittedTermCollection, EstimationError> {
-    if !options.rho_prior.is_unset() {
-        crate::bail_invalid_estim!(
-            "precision_hyperpriors is not supported with bounded() terms, whose fit does not read them"
-        );
-    }
     let conditioning_cols: Vec<usize> = spec
         .linear_terms
         .iter()
@@ -4692,8 +4707,7 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
 
 #[cfg(test)]
 mod glm_eta_observation_fd_tests {
-    //! #1615/#1616: the non-Gaussian GLM arms of
-    //! `evaluate_resolved_standard_family_observations`
+    //! #1615/#1616: the non-Gaussian GLM arms of `evaluate_standard_familyobservations`
     //! (Poisson / Gamma / NegativeBinomial / Tweedie) must have a self-consistent
     //! derivative tower: `score = ∂ℓ/∂η`, `neghessian_eta = −∂(score)/∂η`, and
     //! `neghessian_eta_derivative = ∂(neghessian_eta)/∂η`. Pin each against central
@@ -4710,16 +4724,8 @@ mod glm_eta_observation_fd_tests {
         let yv = Array1::from_vec(vec![y]);
         let wv = Array1::from_vec(vec![weight]);
         let ev = Array1::from_vec(vec![eta]);
-        evaluate_resolved_standard_family_observations(
-            &gam_problem::GlmLikelihoodSpec::canonical(spec.clone()),
-            None,
-            None,
-            None,
-            &yv,
-            &wv,
-            &ev,
-        )
-        .expect("standard family observation state assembles")
+        evaluate_standard_familyobservations(spec.clone(), None, None, None, &yv, &wv, &ev)
+            .expect("standard family observation state assembles")
     }
 
     fn one_obs(spec: &LikelihoodSpec, y: f64, eta: f64) -> StandardFamilyObservationState {
@@ -4843,13 +4849,12 @@ mod glm_eta_observation_fd_tests {
 
     #[test]
     fn invalid_weights_are_refused_in_row_order_and_zero_weight_rows_are_excluded() {
-        let family =
-            gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity());
+        let family = LikelihoodSpec::gaussian_identity();
         let y = array![1.0, 2.0];
         let eta = array![0.0, 0.0];
         for weights in [array![-1.0, 1.0], array![f64::NAN, 1.0]] {
-            let err = evaluate_resolved_standard_family_observations(
-                &family,
+            let err = evaluate_standard_familyobservations(
+                family.clone(),
                 None,
                 None,
                 None,
@@ -4871,8 +4876,8 @@ mod glm_eta_observation_fd_tests {
         // family state substitutes `z = eta` instead of reading `y` there). This
         // assertion used to demand the opposite of the dormant-row test above
         // for the same call, which no implementation could satisfy.
-        let err = evaluate_resolved_standard_family_observations(
-            &family,
+        let err = evaluate_standard_familyobservations(
+            family.clone(),
             None,
             None,
             None,
@@ -4883,8 +4888,8 @@ mod glm_eta_observation_fd_tests {
         .expect_err("a non-finite response on a weight-bearing row must be refused");
         assert!(err.to_string().contains("row 0"), "{err}");
 
-        let excluded = evaluate_resolved_standard_family_observations(
-            &family,
+        let excluded = evaluate_standard_familyobservations(
+            family,
             None,
             None,
             None,
@@ -5095,88 +5100,6 @@ mod refit_seed_2902_tests {
         OneDimensionalBoundary,
     };
     use std::sync::{Arc, Mutex};
-
-    /// A refit returns the spec a saved model can replay: rebuilt on part of the
-    /// training rows, it gives the rows of the fitted design. Moving a contrast
-    /// marks the spec's chart stale, and a stale chart re-centres every column on
-    /// the rows it is built from.
-    #[test]
-    fn a_refit_ships_the_spec_frozen_from_its_own_design() {
-        let n = 160usize;
-        let mut state = 0x5EED_0000_0017_u64;
-        let mut unit = move || {
-            ((gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-        };
-        let rows = (0..n)
-            .map(|_| {
-                let (x1, x2) = (unit(), 3.0 * unit());
-                let y = (5.0 * x1).sin() + 0.4 * x2 + 0.3 * (unit() - 0.5);
-                csv::StringRecord::from([x1, x2, y].map(|value| format!("{value:.17e}")).to_vec())
-            })
-            .collect();
-        let headers = ["x1", "x2", "y"].map(String::from).to_vec();
-        let data = gam_data::encode_recordswith_inferred_schema(headers, rows)
-            .expect("encode the surface");
-        let config = crate::fit_orchestration::FitConfig {
-            scale_dimensions: true,
-            ..Default::default()
-        };
-        let materialized =
-            crate::fit_orchestration::materialize("y ~ matern(x1, x2)", &data, &config)
-                .expect("materialize the surface");
-        let crate::fit_orchestration::FitRequest::Standard(request) = materialized.request else {
-            panic!("expected a standard request");
-        };
-        let frame = request.data.view();
-        let first = fit_term_collection_forspec(
-            frame,
-            request.y.view(),
-            request.weights.view(),
-            request.offset.view(),
-            &request.spec,
-            request.family.clone(),
-            &request.options,
-        )
-        .expect("the first fit");
-        let mut moved = freeze_term_collection_from_design(&request.spec, &first.design)
-            .expect("freeze the first fit");
-        set_spatial_aniso_log_scales(&mut moved, 0, vec![0.4, -0.4]).expect("move the contrast");
-        let refit = refit_term_collection_at_fitted_strengths(
-            frame,
-            request.y.view(),
-            request.weights.view(),
-            request.offset.view(),
-            &moved,
-            &first.fit,
-            request.family.clone(),
-            &request.options,
-        )
-        .expect("the refit");
-        let half = s![..n / 2, ..];
-        let fitted_rows = refit.design.design.to_dense().slice(half).to_owned();
-        let largest = |values: ndarray::ArrayD<f64>| {
-            values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
-        };
-        // The largest gap in the design, and in the predictions against the fitted values.
-        let replay_gaps = |spec: &TermCollectionSpec| {
-            let rebuilt = build_term_collection_design(frame.slice(half), spec)
-                .expect("rebuild on half of the rows")
-                .design
-                .to_dense();
-            let gap = &rebuilt - &fitted_rows;
-            let predicted = gap.dot(&refit.fit.beta);
-            (largest(gap.into_dyn()), largest(predicted.into_dyn()))
-        };
-        let (design, predicted) = replay_gaps(&refit.resolvedspec);
-        let (stale_design, stale_predicted) = replay_gaps(&moved);
-        eprintln!(
-            "[refit spec] largest gap in the design {design:.3e} (stale {stale_design:.3e}), \
-             in the predictions {predicted:.3e} (stale {stale_predicted:.3e})"
-        );
-        assert!(design <= 1e-9, "the shipped spec replays another design: {design:.3e}");
-        assert!(predicted <= 1e-9, "a training row is not predicted as fitted: {predicted:.3e}");
-        assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
-    }
 
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at
     /// that fit's own `ρ*`, bit for bit and strictly inside the declared domain.

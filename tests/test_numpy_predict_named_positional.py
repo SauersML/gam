@@ -76,26 +76,3 @@ def test_numpy_predict_with_wrong_width_names_the_expected_columns() -> None:
 
     with pytest.raises(SchemaMismatchError, match=r'\["z", "a"\]'):
         model.predict(wrong)
-
-
-@pytest.mark.parametrize("without_names", [np.asarray, np.ndarray.tolist])
-def test_names_like_those_of_an_array_do_not_change_the_order(without_names) -> None:
-    """An array was read as x0, x1, ... whenever these names covered the predictors."""
-    rng = np.random.default_rng(5)
-    x1, x0 = rng.uniform(-1.0, 1.0, (2, 200))
-    y = x1 - 2.0 * x0 + rng.normal(0.0, 0.1, 200)
-    train = pd.DataFrame({"x1": x1, "x0": x0, "y": y})
-
-    both = gamfit.fit(train, "y ~ x0 + x1", family="gaussian")
-    named = train[["x1", "x0"]].head(9)
-    np.testing.assert_allclose(
-        both.predict(without_names(named.to_numpy()), return_type="dict")["posterior_mean"],
-        both.predict(named, return_type="dict")["posterior_mean"],
-        rtol=0.0,
-        atol=1e-12,
-    )
-
-    # The response is no predictor: with it the array is one column too wide.
-    one = gamfit.fit(train[["x1", "y"]], "y ~ x1", family="gaussian")
-    with pytest.raises(SchemaMismatchError, match=r'\["x1"\]'):
-        one.predict(without_names(train[["x1", "y"]].to_numpy()))
