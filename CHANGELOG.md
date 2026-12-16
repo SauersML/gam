@@ -166,7 +166,6 @@
   accepted, with `a` once, and a period can start at `origin=-pi`.
   `penalty_order=` of `linkwiggle()` and `timewiggle()` takes `1`, `2`, `3` or a list such as
   `[1, 2]`, not `slope`, `curvature`, `curvature-change` or `all`.
-||||||| 48064fe375
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
