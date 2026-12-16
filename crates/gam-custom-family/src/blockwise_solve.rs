@@ -100,18 +100,8 @@ pub(crate) fn add_labeled_rho_prior_to_outer_eval(
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    // For tied physical penalties, the likelihood/LAML contribution is first
-    // evaluated in the expanded physical coordinates and then pulled back to
-    // the user-facing labeled coordinates.  The configured prior lives on the
-    // labeled precision itself, so it is added once after that pullback:
-    //
-    //   V_label(rho) = V_base(E rho) + pi(rho),
-    //   ∇V_label     = E' ∇V_base(E rho) + ∇pi(rho),
-    //   ∇²V_label    = E' ∇²V_base(E rho) E + ∇²pi(rho),
-    //
-    // where E maps each physical penalty piece to its outer label.  This is
-    // the same change-of-variables identity used for overlapping/nested group
-    // penalties; the prior is not repeated for each physical child component.
+    // The prior is on the labeled strength, so it is added once, after the pullback from the
+    // physical penalties: `V_label(ρ) = V_base(Eρ) + π(ρ)`.
     if matches!(rho_prior, gam_problem::RhoPrior::Flat) {
         return Ok(result);
     }
@@ -284,9 +274,6 @@ pub(crate) fn split_log_lambdas(
             ),
         });
     }
-    // Certify the complete vector before producing any partial block output.
-    // Every downstream physical conversion is therefore dominated by the
-    // shared exact-domain contract even when it operates block-by-block.
     gam_problem::validate_log_strengths(flat.iter().copied()).map_err(|error| {
         CustomFamilyError::ConstraintViolation {
             reason: format!("log-smoothing vector: {error}"),
@@ -319,33 +306,13 @@ pub(crate) fn buildblock_states<F: CustomFamily + Clone + Send + Sync + 'static>
         })?;
         states.push(ParameterBlockState { beta, eta });
     }
-    // After every block state is populated, pass each β through
-    // `post_update_block_beta` so the invariant "every `states[b].beta`
-    // in `inner_blockwise_fit` is feasible" holds from the first eval
-    // call onward — matching the same projection the warm-start seed
-    // path at 5932 already applies.  Defers projection to this second
-    // pass because some family overrides (e.g.
-    // `SurvivalMarginalSlopeFamily::post_update_block_beta`) read
-    // `block_states[block_idx]` during projection, and `block_idx == b`
-    // is only populated once the first pass has pushed all states.
-    //
-    // Without this, a caller that supplies `initial_beta = Some(infeasible)`
-    // — or leaves it `None` for a family whose zero vector violates the
-    // family's bounds — feeds an infeasible β into
-    // `exact_newton_joint_hessian` / `evaluate` before the first
-    // line-search trial, silently corrupting the fit or tripping
-    // `max_feasible_step_size` guards on iteration 1.  The warm-start
-    // path (5925-5938) projects on entry for exactly this reason; this
-    // extends the invariant to the cold-start path too.
+    // The family's own projection reads the state of the block it projects, so it follows once
+    // every state exists. The caller refreshes the predictors at the projected β.
     for b in 0..specs.len() {
         let raw = states[b].beta.clone();
         let projected = family.post_update_block_beta(&states, b, &specs[b], raw)?;
         states[b].beta.assign(&projected);
     }
-    // Note: the caller (`inner_blockwise_fit`) calls `refresh_all_block_etas`
-    // immediately after this returns, so η is recomputed against the
-    // projected β before any family evaluation runs.  We don't duplicate
-    // the refresh here.
     Ok(states)
 }
 
@@ -456,16 +423,8 @@ pub(crate) fn reject_constrained_post_update_repair(
         .fold(0.0_f64, f64::max);
     let raw_scale = raw_beta.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let updated_scale = updated_beta.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    // Calibrate to the constrained QP's OWN primal feasibility tolerance. The
-    // active-set solve holds a binding coordinate at its boundary only up to
-    // `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL` (1e-8), so an accepted step can leave a
-    // bound coordinate a few ULPs to ~1e-8 inside the feasible side; a post-update
-    // feasibility projection that snaps such sub-tolerance slop EXACTLY onto the
-    // boundary (e.g. the monotone link-wiggle β≥0 clamp) does not change the KKT
-    // point to feasibility tolerance — it is not the "repair an unrepresented
-    // constraint" this guard rejects. A genuine post-hoc repair moves β by ≫1e-8
-    // and still fails. The previous `1e-10` band was an order of magnitude tighter
-    // than the solver can deliver, so it flagged legitimate KKT-slop cleanup.
+    // The solve holds a binding coordinate at its wall only up to its own feasibility
+    // tolerance. A hook that snaps such a coordinate onto the wall repairs nothing.
     let tol = gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
         * (1.0 + raw_scale.max(updated_scale));
     if max_change > tol {
@@ -519,7 +478,6 @@ pub(crate) fn assemble_joint_linear_constraints(
         .iter()
         .all(|constraints| matches!(constraints, None | Some(ConstraintSet::Dense(_))));
     if all_dense {
-        // Explicit-row concatenation, exactly the historical joint system.
         let mut a = Array2::<f64>::zeros((total_rows, total_p));
         let mut b = Array1::<f64>::zeros(total_rows);
         let mut row_offset = 0usize;
@@ -540,7 +498,7 @@ pub(crate) fn assemble_joint_linear_constraints(
             b,
         })));
     }
-    // At least one factored member: keep the joint system factored too.
+    // One factored member keeps the joint system factored.
     let mut placed = Vec::new();
     for (block_idx, constraints_opt) in block_constraints.iter().enumerate() {
         let Some(constraints) = constraints_opt else {
@@ -553,19 +511,16 @@ pub(crate) fn assemble_joint_linear_constraints(
     }
     Ok(Some(ConstraintSet::block_diagonal(placed, total_p)?))
 }
-/// The rows of a tight face that carry a POSITIVE KKT multiplier at this mode (gam#2695).
+
+/// The rows of a tight face that carry a positive KKT multiplier at this mode (gam#2695).
 ///
-/// At a KKT point of `min E` on `Aβ ≥ b` the objective's gradient is a nonnegative combination
-/// of the ACTIVE rows' normals, `∇E = Σ μᵢaᵢ` with `μ ≥ 0`. A tight row with `μᵢ = 0` carries
-/// none of that gradient: it touches the mode without blocking it, and it constrains the mode to a
-/// HALF-SPACE rather than to its own hyperplane. Which rows carry a positive multiplier is
-/// therefore a property of the point, and it is read here through the one routine the reduced-face
-/// solver already reads it through — the operator-native Lawson–Hanson projection onto the cone
-/// the rows generate, which returns only the positive multipliers.
+/// At a constrained mode `∇E = Σ μᵢaᵢ` with `μ ≥ 0` over the active rows. A tight row with
+/// `μᵢ = 0` touches the mode without holding it, and leaves it a half-space and not its own
+/// hyperplane. The multipliers are the projection of `∇E` onto the cone the rows generate.
 ///
-/// `rows` are the tight face's rows over the joint coefficients, at any row scale; `gradient` is
-/// `∇E(β̂)` in the same layout. `None` when the projection cannot be certified, which is a refusal
-/// rather than an empty face: an unprojected residual names no support at all.
+/// `rows` are the tight face's rows over the joint coefficients, at any row scale, and
+/// `gradient` is `∇E(β̂)`. `None` where the projection cannot be certified, which is a refusal
+/// and not an empty face.
 pub(crate) fn positive_multiplier_face(
     rows: &Array2<f64>,
     gradient: &Array1<f64>,
@@ -666,19 +621,11 @@ pub(crate) struct PenaltyValue {
 }
 
 /// The custom-family penalty as one function (#2954): every value, gradient and
-/// curvature of `½Σ_k λ_k β_kᵀS_kβ_k` (plus the joint bundle's full-width terms) is
+/// curvature of `½Σ_k λ_k β_kᵀS_kβ_k`, with the joint bundle's full-width terms, is
 /// formed from the same structural roots `S_k = R_kᵀR_k`.
 ///
-/// The dense `½βᵀS_λβ` this replaces was an unstable formula for a
-/// well-conditioned quantity. The stored `S_k`'s null eigenvalues are
-/// `O(u·‖S_k‖)`, so near the `λ → ∞` limit, where `β` lies in `S_k`'s null
-/// space, the dense value carries `½λσ_null(uᵀβ)²` while the structural value
-/// vanishes. On `declared_latent_law_2923` that is `λ·2.14e-16` at every point,
-/// 1.8e-3 at `ρ = 29.78`, and the root form's error there is 2.8e-15. The
-/// curvature `S_λ = Σ_k λ_k R_kᵀR_k` and the gradient `S_λβ` are the exact
-/// Hessian and gradient of the root value, so an inner Newton model and the
-/// objective it is accepted against describe one function, and the outer
-/// criterion's value and its ρ-gradient read the same roots.
+/// A dense `½βᵀS_λβ` is unstable where `λ` is large: a stored null eigenvalue of
+/// `O(u·‖S_k‖)` times `λ` reads as a penalty on directions the penalty leaves free.
 #[derive(Clone, Debug)]
 pub(crate) struct BlockPenaltyRoots {
     terms: Vec<PenaltyRootTerm>,
@@ -690,13 +637,8 @@ pub(crate) struct BlockPenaltyRoots {
 
 impl BlockPenaltyRoots {
     /// Root every block penalty of `specs` at the strengths `block_log_lambdas`,
-    /// and take the joint bundle's own validated roots.
-    ///
-    /// A block penalty's rank is [`gam_problem::structural_penalty_root`]'s: the
-    /// one rank rule's resolved count, capped by a declared nullity
-    /// (`nullspace_dims`, one per penalty), each of which only removes
-    /// directions. Undeclared, the count is the rank; that is a named step toward
-    /// declared null bases (gam#3023), not a second rule.
+    /// and take the joint bundle's own validated roots. A penalty's rank is
+    /// [`gam_problem::structural_penalty_root`]'s, capped by its declared nullity.
     pub(crate) fn new(
         specs: &[ParameterBlockSpec],
         block_log_lambdas: &[Array1<f64>],
@@ -712,8 +654,6 @@ impl BlockPenaltyRoots {
                 ),
             });
         }
-        // Each block's roots depend only on that block's penalties, so blocks are
-        // rooted on rayon workers and collected in block order.
         let per_block = (0..specs.len())
             .into_par_iter()
             .map(|b| block_penalty_roots(b, &specs[b], &block_log_lambdas[b]))
@@ -825,13 +765,8 @@ pub(crate) fn block_penalty_roots(
     let mut s_lambda = Array2::<f64>::zeros((p, p));
     let mut terms = Vec::with_capacity(spec.penalties.len());
     for (k, penalty) in spec.penalties.iter().enumerate() {
-        // A block-local penalty declares the nullity of its own local matrix, the
-        // convention the standard route's rank analysis reads
-        // (`penalty_spec_local_matrix`), so it is rooted on those columns alone;
-        // every other form is rooted as the block-wide matrix it is. No producer
-        // carries its construction's formation band yet, so it is 0 here and a
-        // declared nullity removes the structural zeros that rounding left
-        // resolved (#2954).
+        // A block-local penalty declares the nullity of its own local matrix, so it is
+        // rooted on those columns alone.
         let (matrix, columns) = penalty_structure(penalty, p);
         let root = gam_problem::structural_penalty_root(
             &matrix,
@@ -914,29 +849,13 @@ pub(crate) fn symmetrize_dense_in_place(matrix: &mut Array2<f64>) {
 /// [`DenseSpectralOperator::identified_rank`] eigenpairs, the rule standard REML
 /// prices `log|H|₊` on (#2901 V22), returned in index order.
 ///
-/// An eigenvalue is resolved when it exceeds `M`'s rounding band `p·ε·‖M‖₂`.
-/// `M ⪰ S_λ` puts `M`'s `k`-th largest eigenvalue at or above `S_λ`'s, so while
-/// that many eigenvalues are positive the kept rank never falls below
-/// `penalty_rank`, the rank of `S_λ` on `M`'s geometry
-/// ([`penalty_rank_at_rounding_band`]). This replaces two rules standard REML
-/// does not use: a Cholesky that certified `M` positive definite kept every
-/// eigenpair however deep inside the band, and otherwise the cutoff
-/// `100·p·ε·max σ` had a picked factor of 100 and no penalty floor (#2695). On
-/// the #1569 survival location-scale fixture (job 445401) `max σ = 7.788e16`
-/// put that cutoff at `4.5e4` beside eigenvalues of `0.013`–`0.5`. The band
-/// there is `450`, and the eigensolver's backward error bounds each computed
-/// eigenvalue only to within it.
+/// An eigenvalue is resolved when it exceeds `M`'s rounding band `p·ε·‖M‖₂`. `M ⪰ S_λ` puts
+/// `M`'s `k`-th largest eigenvalue at or above `S_λ`'s, so the kept rank never falls below
+/// `penalty_rank`, the rank of `S_λ` on `M`'s geometry ([`penalty_rank_at_rounding_band`]).
 ///
-/// Every eigenvalue the rank drops must itself lie inside that band. A dropped
-/// positive eigenvalue always does (every resolved positive one is kept), but a
-/// negative one below `−band` is resolved curvature: `M` is indefinite, `β̂` is
-/// a saddle of the penalized objective, and no Laplace approximation exists
-/// there. Pricing `log|M₊|` over the positive part would be a different
-/// criterion, so that precision is refused by name, as
-/// `DenseSpectralOperator::from_eigenpairs` refuses an excluded eigenvalue
-/// outside the band (#3303). At the survival location-scale link-wiggle modes
-/// of #3303 the floor kept 8 of 10 eigenpairs and silently dropped `−4.577` and
-/// `−2.217` against a band of `1.3e-11`.
+/// Every dropped eigenvalue must lie inside that band. One below `−band` is resolved
+/// curvature: the mode is a saddle, no Laplace approximation exists there, and the log
+/// determinant of the positive part would be a different criterion (#3303).
 pub(crate) fn laplace_precision_kept_eigenpairs(
     eigenvalues: &[f64],
     penalty_rank: usize,

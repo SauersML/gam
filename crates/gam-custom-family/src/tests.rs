@@ -1841,14 +1841,12 @@ pub(crate) fn advertised_workspace_gradient_missing_fails_before_row_measure_fal
 
 /// The quartic's joint curvature served through an HVP workspace AND declared as a
 /// dense p×p, counting every materialization of the declaration (#979, gam#1088).
-/// `declared_non_finite` puts a NaN in the declaration only; `consumed_non_finite`
-/// puts it in the source the inner solve consumes (the workspace's dense build,
+/// `consumed_non_finite` puts a NaN in the source the inner solve consumes (the workspace's dense build,
 /// matvec and diagonal). `source_preference` picks which of the workspace's two
 /// representations the inner solve forms its source from.
 #[derive(Clone)]
 struct DeclaredDenseQuarticWorkspaceFamily {
     inner: OneBlockQuarticExactFamily,
-    declared_non_finite: bool,
     consumed_non_finite: bool,
     source_preference: JointHessianSourcePreference,
     dense_declarations: Arc<AtomicUsize>,
@@ -1947,7 +1945,7 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
         self.dense_declarations.fetch_add(1, Ordering::Relaxed);
         let beta = block_states[0].beta[0];
         let curvature = 1.0 + self.inner.curvature * beta * beta;
-        Ok(Some(array![[if self.declared_non_finite { f64::NAN } else { curvature }]]))
+        Ok(Some(array![[curvature]]))
     }
 
     fn exact_newton_joint_hessian_workspace(
@@ -1974,7 +1972,6 @@ impl CustomFamily for DeclaredDenseQuarticWorkspaceFamily {
 }
 
 fn declared_dense_quartic_family(
-    declared_non_finite: bool,
     consumed_non_finite: bool,
     source_preference: JointHessianSourcePreference,
 ) -> DeclaredDenseQuarticWorkspaceFamily {
@@ -1984,7 +1981,6 @@ fn declared_dense_quartic_family(
             curvature: 0.5,
             second_scale: 1.0,
         },
-        declared_non_finite,
         consumed_non_finite,
         source_preference,
         dense_declarations: Arc::new(AtomicUsize::new(0)),
@@ -2019,50 +2015,20 @@ fn declared_dense_quartic_options() -> BlockwiseFitOptions {
 
 const NON_FINITE_CURVATURE_REFUSAL: &str = "smooth-regularized logdet Hessian contains non-finite entry";
 
-/// #979: a workspace-source family's declared dense curvature is materialized once per
-/// fit, by the fit entry, and never by the inner solves, which consume the workspace's
-/// source. Before, every inner solve materialized it at the same spec seed state.
+/// #979: a fit of a workspace-source family reads its curvature off the workspace alone, and
+/// never materializes the dense one the family declares beside it.
 #[test]
-pub(crate) fn a_workspace_family_materializes_its_declared_curvature_once_per_fit_979() {
-    let family = declared_dense_quartic_family(false, false, JointHessianSourcePreference::Dense);
+pub(crate) fn a_workspace_family_never_materializes_its_declared_curvature_979() {
+    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
     let specs = declared_dense_quartic_specs();
     let options = declared_dense_quartic_options();
-
-    for _ in 0..3 {
-        let inner = inner_blockwise_fit(&family, &specs, &[array![0.0]], &options, None)
-            .expect("the quartic inner solve converges through its workspace");
-        assert!(inner.converged, "the quartic inner solve must converge");
-    }
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        0,
-        "an inner solve consumes the workspace's source and must not materialize the declaration",
-    );
-    assert!(
-        family.workspace_builds.load(Ordering::Relaxed) >= 3,
-        "the three solves must have run through the workspace for the zero above to mean anything",
-    );
-
-    family.dense_declarations.store(0, Ordering::Relaxed);
     fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None)
         .expect("the fixed-lambda quartic fit assembles");
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        1,
-        "the fixed-lambda entry examines the declaration exactly once",
-    );
-
-    family.dense_declarations.store(0, Ordering::Relaxed);
-    family.workspace_builds.store(0, Ordering::Relaxed);
     fit_custom_family(&family, &specs, &options).expect("the quartic REML fit must certify");
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        1,
-        "the searching entry examines the declaration exactly once, whatever the number of inner solves",
-    );
+    assert_eq!(family.dense_declarations.load(Ordering::Relaxed), 0);
     assert!(
-        family.workspace_builds.load(Ordering::Relaxed) > 1,
-        "the search must run several inner solves for one materialization to pin anything",
+        family.workspace_builds.load(Ordering::Relaxed) > 2,
+        "both fits must have run through the workspace for the zero above to mean anything",
     );
 }
 
@@ -2072,7 +2038,7 @@ pub(crate) fn a_workspace_family_materializes_its_declared_curvature_once_per_fi
 /// the key, before the store is opened, so the root is never touched.
 #[test]
 pub(crate) fn a_configured_store_is_refused_by_a_family_without_a_fingerprint_3002() {
-    let family = declared_dense_quartic_family(false, false, JointHessianSourcePreference::Dense);
+    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
     let specs = declared_dense_quartic_specs();
     assert!(
         family
@@ -2108,38 +2074,6 @@ pub(crate) fn a_configured_store_is_refused_by_a_family_without_a_fingerprint_30
         .expect("the quartic REML fit without a store must certify");
 }
 
-/// #979, gam#1088: a NaN only in the declared curvature of a workspace-source family is
-/// refused, with the canonical message, by both fit entries.
-#[test]
-pub(crate) fn a_non_finite_declared_curvature_refuses_at_both_fit_entries_979() {
-    let family = declared_dense_quartic_family(true, false, JointHessianSourcePreference::Dense);
-    let specs = declared_dense_quartic_specs();
-    let options = declared_dense_quartic_options();
-
-    let searched = fit_custom_family(&family, &specs, &options)
-        .expect_err("a non-finite declared curvature must refuse the searching entry");
-    assert!(
-        searched.to_string().contains(NON_FINITE_CURVATURE_REFUSAL),
-        "unexpected searching-entry refusal: {searched}",
-    );
-    let fixed = fit_custom_family_fixed_log_lambdas(&family, &specs, &options, None)
-        .expect_err("a non-finite declared curvature must refuse the fixed-lambda entry");
-    assert!(
-        fixed.to_string().contains(NON_FINITE_CURVATURE_REFUSAL),
-        "unexpected fixed-lambda refusal: {fixed}",
-    );
-    assert_eq!(
-        family.dense_declarations.load(Ordering::Relaxed),
-        2,
-        "each entry examines the declaration once and refuses before any inner solve",
-    );
-    assert_eq!(
-        family.workspace_builds.load(Ordering::Relaxed),
-        0,
-        "the refusal must precede every inner solve",
-    );
-}
-
 /// #979, gam#1088: an inner solve of a workspace-source family whose consumed source
 /// carries a NaN is refused where its prevalidation forms that source from the workspace,
 /// as a `NumericalFailure` naming the inner-solve boundary, without materializing the
@@ -2161,7 +2095,7 @@ pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_
             "joint Newton Hessian source: operator diagonal contains non-finite values",
         ),
     ] {
-        let family = declared_dense_quartic_family(false, true, source_preference);
+        let family = declared_dense_quartic_family(true, source_preference);
 
         let direct = inner_blockwise_fit(&family, &specs, &[array![0.0]], &options, None)
             .expect_err("a non-finite consumed source must refuse the inner solve");
@@ -3924,7 +3858,7 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
 #[test]
 pub(crate) fn nonconverged_inner_refuses_profile_derivatives() {
     // One Newton step cannot reach the mode of a quartic.
-    let family = declared_dense_quartic_family(false, false, JointHessianSourcePreference::Dense);
+    let family = declared_dense_quartic_family(false, JointHessianSourcePreference::Dense);
     let hyper_layout = test_design_hyper_layout(vec![vec![]]);
     let result = evaluate_custom_family_joint_hyper(
         &family,

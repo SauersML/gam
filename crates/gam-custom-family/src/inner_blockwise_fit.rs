@@ -49,31 +49,13 @@ mod accepted_face_tests {
     }
 }
 
-/// Seat every constrained block's starting β inside the constraint set THIS
-/// evaluation declares, before anything evaluates the family there (#2714).
+/// Seat every constrained block's starting β inside the constraints this evaluation
+/// declares, before the family is evaluated there (#2714).
 ///
-/// A warm seed is the mode another evaluation solved, under that evaluation's
-/// constraints. When a family's constraints move with an outer coordinate, the
-/// seed can sit outside the moved set. The latent survival chart is the case
-/// this was measured on: its derivative guard `X_D β + o_D(θ) ≥ guard` moves
-/// with θ, and job 657828 (`8c00ee3bb`) refused every backtracking probe of
-/// `latent_loaded_vs_unloaded_fit_selects_its_background_with_rho_2714` at
-/// entry, 0.009 s each, with `latent survival exact event requires positive
-/// finite baseline hazard derivative, got -0.558`. No inner cycle ran. Those
-/// trial points have nonempty feasible sets. They were refused only because the
-/// seed came from an earlier probe at another θ. Seeds 1–8 then inherited the
-/// same seed and were refused before solver start with the identical value.
-///
-/// `post_update_block_beta` cannot supply this. A constrained block's hook may
-/// not repair (`reject_constrained_post_update_repair`), and the latent families
-/// answer with the identity. The constraint is represented analytically, so the
-/// repair belongs here, once, against the represented set. The gate is the one
-/// the constrained joint-Newton cycle already refuses on
-/// (`check_linear_feasibility`). A seed within the solver's own primal-feasibility
-/// contract passes through unchanged, so feasible warm starts keep their exact
-/// bits. A seed beyond it takes the strictly interior projection that the
-/// reduced-face solve uses for an infeasible base. A set with no certified
-/// interior point stays a typed trial-point refusal.
+/// A warm start is a mode of another evaluation. Where a family's constraints move with an
+/// outer coordinate it can lie outside the moved set, although that set has points. A start
+/// within the solver's own feasibility contract keeps its exact bits; one beyond it is
+/// projected strictly inside. A set without a certified interior point refuses the trial point.
 fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -110,44 +92,6 @@ fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sy
         refresh_all_block_etas(family, specs, states)?;
     }
     Ok(())
-}
-
-/// Refuse a workspace-source family whose declared dense joint curvature carries a
-/// non-finite entry at the spec seed state (gam#1088, #979).
-///
-/// An inner solve of a workspace-source family consumes the workspace's source, not
-/// the dense matrix the family declares through `exact_newton_joint_hessian_with_specs`,
-/// so the solve examines only what it consumes: its prevalidation forms that source
-/// through `exact_newton_joint_hessian_source_from_workspace`, which refuses a non-finite
-/// dense build or operator diagonal as a `NumericalFailure` naming the inner-solve boundary.
-/// This examines the declaration itself, once per fit, at the state `buildblock_states`
-/// builds from the specs' `initial_beta`, with the canonical message the per-solve probe
-/// of a no-workspace family raises. A family answering `false` to
-/// `has_explicit_joint_hessian` materializes nothing here, and a family with no HVP
-/// workspace is examined by each of its inner solves instead.
-///
-/// Every fit entry calls this. A route that searches through the joint-hyper evaluators
-/// without entering one, such as the spatial exact-joint drivers BMS flex uses, reaches
-/// it at its owned-mode finish. During that search each solve's prevalidation refuses a
-/// non-finite entry in the source it consumes; an entry present only in the declaration
-/// is refused at the finish.
-pub(crate) fn refuse_non_finite_declared_joint_curvature<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-) -> Result<(), CustomFamilyError> {
-    if !(family.inner_coefficient_hessian_hvp_available(specs) && family.has_explicit_joint_hessian()) {
-        return Ok(());
-    }
-    let mut states = buildblock_states(family, specs)?;
-    refresh_all_block_etas(family, specs, &mut states)?;
-    match family.exact_newton_joint_hessian_with_specs(&states, specs)? {
-        Some(joint_hessian) => crate::joint_newton::joint_hessian_source_finite_check(
-            &crate::joint_newton::JointHessianSource::Dense(joint_hessian),
-        ),
-        None => Ok(()),
-    }
 }
 
 /// Solve the coefficient mode at the given penalty strengths.

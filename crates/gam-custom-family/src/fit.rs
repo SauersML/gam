@@ -190,7 +190,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
-    crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
 
     // gam#1587: full-width cross-block joint penalties (the reference-symmetric
     // `M⊗S_t` multinomial smoothing penalty). Empty for every other family, so
@@ -785,7 +784,6 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
-    crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
     let rho = flatten_log_lambdas(specs);
     let per_block = split_log_lambdas(&rho, &penalty_counts)?;
     // #2349: carry the family's joint penalty specs exactly like the outer
@@ -911,7 +909,6 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
         ));
     }
     let penalty_counts = validate_blockspecs(specs)?;
-    crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
     let per_block = split_log_lambdas(&rho, &penalty_counts)?;
     // Audit the geometry the outer entry audits: a family's declared output
     // channels are installed first (#558). Without them the latent survival
@@ -1074,7 +1071,6 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
     let penalty_counts = validate_blockspecs(specs)?;
-    crate::inner_blockwise_fit::refuse_non_finite_declared_joint_curvature(family, specs)?;
     let rho = flatten_log_lambdas(specs);
     let per_block = split_log_lambdas(&rho, &penalty_counts)?;
     let inner = inner_blockwise_fit(family, specs, &per_block, options, None)?;
