@@ -791,7 +791,6 @@ pub fn survival_fit_from_parts(
             smoothing_correction_method,
             smoothing_correction_absence: smoothing_correction_absence.clone(),
             penalized_hessian: geom.penalized_hessian.clone(),
-            reparam_qs: None,
             dispersion: gam_solve::estimate::Dispersion::UNIT,
             factorized_standard_errors: None,
             smoothing_correction_factorized: None,

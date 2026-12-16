@@ -29,12 +29,8 @@ pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-
 /// One-dimensional periodic B-spline basis (one latent axis). `t` is the
 /// `(n_rows, 1)` latent matrix; each row evaluates a length-`num_basis`
 /// derivative stencil w.r.t. the scalar latent coordinate. The result is
-/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the row-normalized
-/// design returned by [`build_periodic_bspline_basis_1d`], for
-/// `1 <= order <= degree`. The raw derivatives `Φ⁽ⁿ⁾` of the unnormalized row
-/// and `S⁽ⁿ⁾` of its sum `S = Σ_j Φ_j` come from the cardinal difference
-/// formula, and `Φ̃ = Φ / S` is differentiated by Leibniz on `Φ = Φ̃ S`:
-/// `Φ̃⁽ⁿ⁾ = (Φ⁽ⁿ⁾ − Σ_{k<n} C(n, k) Φ̃⁽ᵏ⁾ S⁽ⁿ⁻ᵏ⁾) / S`.
+/// `(n_rows, num_basis, 1)`: the `order`-th derivative of the design returned by
+/// [`build_periodic_bspline_basis_1d`], for `1 <= order <= degree`.
 pub fn periodic_bspline_derivative_nd(
     t: ArrayView2<'_, f64>,
     data_range: (f64, f64),
@@ -48,81 +44,19 @@ pub fn periodic_bspline_derivative_nd(
             t.ncols()
         );
     }
-    if degree == 0 {
-        crate::bail_invalid_basis!("periodic_bspline_derivative_nd requires degree >= 1");
-    }
     if order == 0 || order > degree {
         crate::bail_invalid_basis!(
             "periodic_bspline_derivative_nd requires 1 <= order <= degree (got order={order}, degree={degree})"
         );
     }
-    if num_basis < degree + 1 {
-        crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd requires num_basis >= degree + 1 (got num_basis={num_basis}, degree={degree})"
-        );
-    }
     let (start, end) = data_range;
-    if !(start.is_finite() && end.is_finite()) || end <= start {
+    if let Some((row, xi)) = t.column(0).iter().enumerate().find(|(_, xi)| !xi.is_finite()) {
         crate::bail_invalid_basis!(
-            "periodic_bspline_derivative_nd: data_range must be finite and ordered, got {data_range:?}"
+            "periodic_bspline_derivative_nd: non-finite latent {xi} at row {row}"
         );
     }
-    let period = end - start;
-    let n_rows = t.nrows();
-    let t_col = t.column(0);
-
-    // raw[n] = Φ⁽ⁿ⁾, raw_sums[n] = S⁽ⁿ⁾ and normalized[n] = Φ̃⁽ⁿ⁾ for n = 0..=order.
-    let mut raw = vec![vec![0.0_f64; num_basis]; order + 1];
-    let mut raw_sums = vec![0.0_f64; order + 1];
-    let mut normalized = vec![vec![0.0_f64; num_basis]; order + 1];
-    let mut out = Array3::<f64>::zeros((n_rows, num_basis, 1));
-    for row in 0..n_rows {
-        let xi = t_col[row];
-        if !xi.is_finite() {
-            crate::bail_invalid_basis!(
-                "periodic_bspline_derivative_nd: non-finite latent at row {row}"
-            );
-        }
-        let rowsum =
-            fill_periodic_bspline_unnormalized_value_row(xi, start, period, degree, &mut raw[0]);
-        if !rowsum.is_finite() || rowsum <= 0.0 {
-            crate::bail_invalid_basis!(
-                "periodic_bspline_derivative_nd: non-positive rowsum at row {row}: {rowsum}"
-            );
-        }
-        raw_sums[0] = rowsum;
-        for n in 1..=order {
-            let rowsum_derivative = fill_periodic_bspline_unnormalized_derivative_row(
-                xi,
-                start,
-                period,
-                degree,
-                n,
-                &mut raw[n],
-            );
-            if !rowsum_derivative.is_finite() {
-                crate::bail_invalid_basis!(
-                    "periodic_bspline_derivative_nd: non-finite order-{n} rowsum derivative at row {row}: {rowsum_derivative}"
-                );
-            }
-            raw_sums[n] = rowsum_derivative;
-        }
-        for n in 0..=order {
-            for i in 0..num_basis {
-                let mut numerator = raw[n][i];
-                let mut binomial = 1.0_f64;
-                for k in 0..n {
-                    numerator -= binomial * normalized[k][i] * raw_sums[n - k];
-                    binomial = binomial * (n - k) as f64 / (k + 1) as f64;
-                }
-                normalized[n][i] = numerator / rowsum;
-            }
-        }
-        for i in 0..num_basis {
-            out[[row, i, 0]] = normalized[order][i];
-        }
-    }
-    Ok(out)
+    let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, order)?;
+    Ok(rows.dense(t.column(0)).insert_axis(Axis(2)))
 }
 
 #[inline]

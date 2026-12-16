@@ -207,7 +207,6 @@ pub use gam_models::fit_orchestration::{
     BernoulliMarginalSlopeFitRequest, CtnStage1Recipe, DispersionLocationScaleFitResult, FitConfig,
     FitRequest, FitResult, FormulaFitResult, MaterializedModel, ResidualCascadeSignature,
     StandardFitRequest, StandardFitResult, SurvivalLocationScaleFitResult,
-    SurvivalTransformationFitResult, WorkflowError, fit_residual_cascade_from_formula,
-    fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
+    SurvivalTransformationFitResult, WorkflowError, materialize, residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
 };

@@ -38,7 +38,7 @@
 //! the fixture is exercised through `fit_from_formula` in `gam-models`, which
 //! builds standalone — mirroring the #1788 repro.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

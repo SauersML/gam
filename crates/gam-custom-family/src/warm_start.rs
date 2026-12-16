@@ -1248,7 +1248,6 @@ pub fn blockwise_fit_from_parts(
         smoothing_correction_method,
         smoothing_correction_absence,
         penalized_hessian: geom.penalized_hessian.clone(),
-        reparam_qs: None,
         dispersion: gam_solve::model_types::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,

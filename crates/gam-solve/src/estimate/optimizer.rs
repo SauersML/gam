@@ -951,6 +951,7 @@ where
         specs,
         heuristic_log_lambdas,
         None,
+        false,
         opts,
     )
 }
@@ -1468,6 +1469,7 @@ pub(crate) fn optimize_external_designwith_heuristic_log_lambdas_andwarm_start<X
     s_list: Vec<PenaltySpec>,
     heuristic_log_lambdas: Option<&[f64]>,
     warm_start_beta: Option<ArrayView1<'_, f64>>,
+    evidence_only: bool,
     opts: &ExternalOptimOptions,
 ) -> Result<ExternalOptimResult, EstimationError>
 where
@@ -2633,20 +2635,11 @@ where
                 );
                 // #1082: the certified joint Laplace optimum decides the #784
                 // correction's admission, as for the rho-only search below.
-                if mixture_dim == 0
+                if !evidence_only
+                    && mixture_dim == 0
                     && sas_dim == 0
                     && reml_state.block_correction_admission_deferred()
-                    && reml_state.decide_block_correction_admission(
-                        &final_rho,
-                        // The certificate's own value resolution at the point the
-                        // admission is decided: the correction's Gauss–Hermite
-                        // order target (#3004).
-                        outer_result
-                            .criterion_certificate
-                            .as_ref()
-                            .and_then(|certificate| certificate.criterion_error)
-                            .map(|error| error.value_band),
-                    )?
+                    && reml_state.decide_block_correction_admission(&final_rho, &outer_result)?
                 {
                     // The corrected search continues from that optimum, its one
                     // start (#1082).
@@ -2720,7 +2713,8 @@ where
         // admission. An admitted correction changes the criterion, so the search
         // continues from this optimum under it. A search that did not certify
         // never decides, and the certificate gate after the loop refuses it typed.
-        if mixture_dim == 0
+        if !evidence_only
+            && mixture_dim == 0
             && sas_dim == 0
             && student_t_dim == 0
             && outer_result.converged()
@@ -2729,16 +2723,7 @@ where
                 .as_ref()
                 .is_some_and(|certificate| certificate.certifies())
             && reml_state.block_correction_admission_deferred()
-            && reml_state.decide_block_correction_admission(
-                &final_rho,
-                // As above: the order target is the band the certificate at this
-                // point judges the criterion against (#3004).
-                outer_result
-                    .criterion_certificate
-                    .as_ref()
-                    .and_then(|certificate| certificate.criterion_error)
-                    .map(|error| error.value_band),
-            )?
+            && reml_state.decide_block_correction_admission(&final_rho, &outer_result)?
         {
             // The corrected search continues from that optimum, its one start
             // (#1082).
@@ -4550,7 +4535,6 @@ where
         smoothing_correction_method_first_order,
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone().into(),
-        reparam_qs: Some(pirls_res.reparam_result.qs.clone()),
         dispersion,
         factorized_standard_errors,
         smoothing_correction_factorized,
@@ -4711,6 +4695,21 @@ where
         )
     };
 
+    let mut reml_score = outer_result.final_value;
+    let mut criterion_certificate = outer_result.criterion_certificate.clone();
+    if let Some(correction) = reml_state.negligible_block_correction() {
+        reml_score += correction.cost;
+        if let Some(certificate) = criterion_certificate.as_mut() {
+            if let Some(band) = certificate.value_band.as_mut() {
+                *band += correction.error;
+            }
+            if let Some(error) = certificate.criterion_error.as_mut() {
+                error.value_band += correction.error;
+                error.decrease_left += correction.decrease_left;
+            }
+        }
+    }
+
     let result = ExternalOptimResult {
         beta: reported_beta_orig_internal,
         log_lambdas,
@@ -4748,7 +4747,7 @@ where
         }),
         artifacts: FitArtifacts {
             pirls: Some(pirls_res),
-            criterion_certificate: outer_result.criterion_certificate.clone(),
+            criterion_certificate,
             lower_face_probe,
             rho_posterior,
             rho_posterior_escalation,
@@ -4762,7 +4761,7 @@ where
         inference,
         covariance_conditional: beta_covariance.map(Array2::from),
         covariance_corrected: beta_covariance_corrected,
-        reml_score: (!zero_covariance_boundary).then_some(outer_result.final_value),
+        reml_score: (!zero_covariance_boundary).then_some(reml_score),
         outer_cost_evals: usize::try_from(
             // A panic elsewhere can poison this lock, but the count it guards is
             // a diagnostic that is still perfectly readable; recover it rather

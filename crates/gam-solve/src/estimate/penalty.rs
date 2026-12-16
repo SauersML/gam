@@ -546,7 +546,6 @@ impl ParametricColumnConditioning {
             if let Some(subspace) = inf.identified_subspace.as_mut() {
                 subspace.unidentified_basis = self.left_multiply_by_m(&subspace.unidentified_basis);
             }
-            inf.reparam_qs = None;
         }
         result.constraint_kkt = None;
         // `result.artifacts.pirls` is a self-consistent geometric bundle in the

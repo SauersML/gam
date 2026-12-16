@@ -115,678 +115,279 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     spec: &BSplineBasisSpec,
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
-    // Natural cubic regression spline (bs="cr", #1074): a dense
-    // value-at-knot basis with its own roughness penalty, not a B-spline
-    // derivative penalty. Route to the dedicated builder BEFORE the B-spline-only
-    // auto-shrink and periodic logic so neither touches a cr spec.
+    // A natural cubic regression spline is parameterized by its values at the
+    // knots and carries its own metadata.
     if let BSplineKnotSpec::NaturalCubicRegression { knots } = &spec.knotspec {
         return build_cubic_regression_basis_1d(data, spec, knots, realize_penalties);
     }
-
     if let OneDimensionalBoundary::Cyclic { start, end } = spec.boundary
         && end <= start
     {
         return Err(BasisError::InvalidRange(start, end));
     }
 
-    // Issue #340: auto-shrink the requested (degree, num_internal_knots) when
-    // `n = data.len()` is too small for the user's request. The shrink only
-    // touches the auto/data-driven knot specs — when the caller provides an
-    // explicit clamped knot vector or periodic geometry, we respect it
-    // verbatim (their knots already encode a deliberate degree choice).
+    // Issue #340: a request too large for `n = data.len()` is shrunk when its
+    // knots come from the data; explicit knots and periodic geometry are not.
     let (spec_owned, auto_shrink_note) = maybe_auto_shrink_bspline_spec(spec, data.len());
     let spec = &spec_owned;
-
-    let periodic_build = match &spec.knotspec {
-        BSplineKnotSpec::PeriodicUniform {
-            data_range,
-            num_basis, ..
-        } => {
-            if let Some((boundary_start, boundary_end, _)) = spec.boundary.period() {
-                let scale = (boundary_end - boundary_start).abs().max(1.0);
-                let tol = 1e-12 * scale;
-                if (data_range.0 - boundary_start).abs() > tol
-                    || (data_range.1 - boundary_end).abs() > tol
-                {
-                    crate::bail_invalid_basis!(
-                        "periodic B-spline knot range ({}, {}) conflicts with cyclic boundary ({}, {})",
-                        data_range.0,
-                        data_range.1,
-                        boundary_start,
-                        boundary_end
-                    );
-                }
-            }
-            Some((data_range.0, data_range.1, *num_basis))
+    let degree = spec.degree;
+    let periodic = periodic_bspline_geometry(spec)?;
+    let knots = match periodic {
+        Some((start, period, num_basis)) => {
+            cyclic_uniform_knot_vector(start, start + period, degree, num_basis)
         }
-        BSplineKnotSpec::Generate {
-            num_internal_knots, ..
-        } => spec
-            .boundary
-            .period()
-            .map(|(start, end, _)| (start, end, num_internal_knots + spec.degree + 1)),
-        BSplineKnotSpec::Automatic {
-            num_internal_knots, ..
-        } => spec
-            .boundary
-            .period()
-            .map(|(start, end, _)| (start, end, num_internal_knots + spec.degree + 1)),
-        BSplineKnotSpec::Provided(knots) => spec
-            .boundary
-            .period()
-            .map(|(start, end, _)| (start, end, knots.len().saturating_sub(spec.degree + 1))),
-        // cr is routed away by the early dispatch; its basis dimension
-        // equals the knot count (no degree offset).
-        BSplineKnotSpec::NaturalCubicRegression { knots } => {
-            spec.boundary.period().map(|(start, end, _)| (start, end, knots.len()))
-        }
+        None => bspline_knot_vector(data, spec)?,
     };
-
-    if let Some((start, end, num_basis)) = periodic_build {
-        if spec.degree < 1 {
-            crate::bail_invalid_basis!(
-                "cyclic P-splines require degree >= 1, got degree={}",
-                spec.degree
-            );
-        }
-        if !spec.boundary_conditions.is_free() {
-            crate::bail_invalid_basis!(
-                "periodic B-splines cannot also declare endpoint boundary conditions"
-            );
-        }
-        let knots = cyclic_uniform_knot_vector(start, end, spec.degree, num_basis);
-        // A periodic function has no linear trend: the smoothest periodic
-        // functions are the constant and the fundamental harmonic. Roughness of
-        // order `m ≥ 2` is therefore the HARMONIC cyclic roughness
-        // `∮(f^{(m)} + ω²(f − f̄)^{(m−2)})²` (see
-        // `cyclic_bspline_harmonic_penalty_factor`), which leaves exactly
-        // `{1, sin ωθ, cos ωθ}` unpenalized, the way `∫(f'')²` leaves `{1, x}`
-        // unpenalized on an open interval. The plain derivative roughness
-        // `∮(f^{(m)})²` charges the fundamental, so a single λ cannot keep a
-        // strong low-frequency cycle without also admitting its higher
-        // harmonics. Order `m = 1` has no real harmonic analogue and keeps
-        // `∮(f')²`, whose only null direction is the constant.
-        //
-        // The harmonic null space is DECLARED as a structural frame rather than
-        // measured: the fundamental's representer on the spline chart carries
-        // alias energy at frequencies `1 ± K, 1 ± 2K, …`, small but above any
-        // rank cutoff, and the double-penalty rebuild must not read that alias
-        // energy as curvature (#2445).
-        let penalties_raw = if realize_penalties {
-            let harmonic_null_frame = (spec.penalty_order >= 2)
-                .then(|| cyclic_harmonic_null_frame(num_basis))
-                .transpose()?;
-            let s_bend_raw = match &harmonic_null_frame {
-                Some(frame) => ConstructiveQuadratic::from_energy_factor(
-                    cyclic_bspline_harmonic_penalty_factor(
-                        spec.degree,
-                        num_basis,
-                        end - start,
-                        spec.penalty_order,
-                    )?,
-                    "cyclic B-spline harmonic roughness",
-                )?
-                .with_structural_null_frame(
-                    frame.clone(),
-                    "cyclic harmonic roughness structural null declaration",
-                )?,
-                None => ConstructiveQuadratic::from_energy_factor(
-                    cyclic_bspline_derivative_penalty_factor(
-                        spec.degree,
-                        num_basis,
-                        end - start,
-                        spec.penalty_order,
-                    )?,
-                    "cyclic B-spline roughness",
-                )?,
-            };
-            // The null-space-shrinkage ("double") ridge charges the null component
-            // its own smoothing parameter, so REML can still recover the null. The
-            // candidate set is assembled exactly like every other 1-D basis, and
-            // `rebuild_double_penalty_nullspace_in_constrained_chart` rebuilds the
-            // ridge on the null directions that survive the identifiability chart.
-            // Under the periodic sum-to-zero constraint (the default) the centering
-            // removes one direction: the fundamental survives for the harmonic
-            // roughness, so the ridge keeps rank 2 and an identified λ; for `m = 1`
-            // nothing survives, the ridge collapses to `ConstructiveQuadratic::zero`,
-            // and `filter_penalty_candidates` drops it as
-            // `PenaltyDropReason::ZeroMatrix`. A zero block contributes nothing to
-            // the REML cost or penalty log-determinant, so its log-λ coordinate would
-            // be completely unidentified and the outer loop could not certify a step
-            // (#874).
-            //
-            // Under `identifiability='none'` the constant direction SURVIVES into the
-            // design, is exactly aliased with the global intercept, and — with no
-            // ridge to penalize it — the pre-fit rank audit refused the model
-            // ("rank 1 < 2 unpenalized columns"). With the ridge the constant is a
-            // penalized direction, the unpenalized block is the intercept alone, and
-            // an uncentered cyclic smooth fits the same way an uncentered open one
-            // does (#2783).
-            //
-            // Frobenius-normalize the cyclic wiggliness penalty (recording the norm
-            // in `normalization_scale`) so its smoothing parameter `λ` is on the same
-            // unit-Frobenius scale as every other basis (cr / duchon / tensor / the
-            // open-knot ps path, #1365). The shipped design penalty is `β'(S/c)β`; a
-            // raw `S` (scale 1.0) put `λ` on a basis-dependent scale and the outer
-            // λ-search heuristics under-smoothed exactly as for the open ps single
-            // penalty. Fit-invariant at the REML optimum (only `λ̂` rescales by `c`).
-            let (_, s_bend_scale) = normalize_penalty(s_bend_raw.dense());
-            let mut penalties_raw = vec![PenaltyCandidate {
-                matrix: s_bend_raw
-                    .scaled(1.0 / s_bend_scale, "normalized cyclic B-spline roughness")?,
-                source: PenaltySource::Primary,
-                normalization_scale: s_bend_scale,
-            }];
-            if spec.double_penalty {
-                // Same function-space ridge the open path builds (SPEC rule 5): the
-                // metric is the exact L² Gram of the *periodic* cardinal basis over
-                // one period, so the penalized quantity is `∫(null component of f)²`
-                // and is invariant to how the cyclic basis happens to be scaled.
-                let gram = periodic_bspline_function_gram(start, end, spec.degree, num_basis)?;
-                let shrinkage = match &harmonic_null_frame {
-                    // The declared frame IS the null space; a rank test on the
-                    // harmonic roughness would keep only the constant.
-                    Some(frame) => Some(function_space_subspace_trend_ridge(frame, &gram)?),
-                    None => function_space_nullspace_shrinkage(s_bend_raw.dense(), &gram)?,
-                };
-                if let Some(shrinkage) = shrinkage {
-                    let (ridge_norm, ridge_scale) = normalize_penalty(&shrinkage);
-                    penalties_raw.push(PenaltyCandidate {
-                        matrix: ConstructiveQuadratic::try_from_dense_psd(
-                            ridge_norm,
-                            "cyclic B-spline null-function ridge",
-                        )?,
-                        source: PenaltySource::DoublePenaltyNullspace,
-                        normalization_scale: ridge_scale,
-                    });
-                }
-            }
-            penalties_raw
-        } else {
-            Vec::new()
-        };
-        let auto_chunk = auto_streaming_chunk_size_for_dense(data.len(), num_basis);
-        let (design, transformed_candidates, identifiability_transform) =
-            if let Some(chunk) = auto_chunk {
-                log::debug!(
-                    "B-spline basis auto-streaming evaluator: n={} p={} chunk_size={}",
-                    data.len(),
-                    num_basis,
-                    chunk,
-                );
-                build_streaming_bspline_design_and_candidates(
-                    data,
-                    &knots,
-                    spec.degree,
-                    Some((start, end - start, num_basis)),
-                    &spec.identifiability,
-                    penalties_raw,
-                    Some(chunk),
-                )?
-            } else {
-                let (basis, _) =
-                    create_cyclic_bspline_basis_dense(data, start, end, spec.degree, num_basis)?;
-                let (design_c, identifiability_transform) = apply_bspline_identifiability_policy(
-                    basis,
-                    &knots,
-                    spec.degree,
-                    &spec.identifiability,
-                )?;
-                // The fit candidates follow the same transform through their
-                // energy factors, preserving PSD/null provenance.
-                let transformed_candidates = restrict_penalty_candidates(
-                    penalties_raw,
-                    identifiability_transform.as_ref(),
-                    "cyclic B-spline identifiability",
-                )?;
-                (
-                    DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design_c)),
-                    transformed_candidates,
-                    identifiability_transform,
-                )
-            };
-        let transformed_candidates =
-            rebuild_double_penalty_nullspace_in_constrained_chart(transformed_candidates)?;
-        let filtered = filter_penalty_candidates(renormalize_constrained_penalty_candidates(
-            transformed_candidates,
-        )?)?;
-        return Ok(BasisBuildResult {
-            design,
-            affine_offset: None,
-            active_penalties: filtered.active,
-            dropped_penalties: filtered.dropped,
-            metadata: BasisMetadata::BSpline1D {
-                knots,
-                identifiability_transform,
-                periodic: Some((start, end - start, num_basis)),
-                degree: Some(spec.degree),
-                auto_shrink_note: auto_shrink_note.clone(),
-                // Periodic B-splines wrap and carry no endpoint anchor.
-                anchor_offset_coeffs: None,
-            },
-        });
-    }
-    // Auto-streaming decision for non-periodic B-spline: we need `p_raw` to
-    // size the dense buffer estimate, which requires materializing the knot
-    // vector first. We build it here (cheap relative to a full N×P design)
-    // and check the auto threshold; if streaming activates we use the same
-    // knots/penalties downstream, otherwise we fall through to the regular
-    // dense/sparse path below (which will build its own knots — that path is
-    // shared with several knot-spec shapes and is not worth refactoring).
-    let auto_chunk_streaming = if spec.boundary_conditions.is_free() {
-        let knots_for_estimate = match &spec.knotspec {
-            BSplineKnotSpec::Generate {
-                data_range,
-                num_internal_knots,
-            } => Some(internal::generate_full_knot_vector(
-                *data_range,
-                *num_internal_knots,
-                spec.degree,
-            )?),
-            BSplineKnotSpec::Provided(knots) => Some(knots.clone()),
-            // cr is routed away by the early dispatch; the knots index the basis
-            // directly, so they are the estimate set verbatim.
-            BSplineKnotSpec::NaturalCubicRegression { knots } => Some(knots.clone()),
-            BSplineKnotSpec::Automatic {
-                num_internal_knots,
-                placement,
-                ..
-            } => {
-                Some(automatic_knot_vector(
-                    data,
-                    *num_internal_knots,
-                    *placement,
-                    spec.degree,
-                )?)
-            }
-            BSplineKnotSpec::PeriodicUniform { .. } => None,
-        };
-        match knots_for_estimate {
-            Some(knots_est) => {
-                let p_raw_est = knots_est
-                    .len()
-                    .checked_sub(spec.degree + 1)
-                    .ok_or_else(|| {
-                        BasisError::InvalidInput(
-                            "invalid B-spline knot/degree combination".to_string(),
-                        )
-                    })?;
-                auto_streaming_chunk_size_for_dense(data.len(), p_raw_est)
-                    .map(|chunk| (knots_est, p_raw_est, chunk))
-            }
-            None => None,
-        }
-    } else {
-        None
+    let rows: Arc<dyn BandedRows> = match periodic {
+        Some((start, period, num_basis)) => Arc::new(PeriodicBsplineRows::new(
+            start, period, degree, num_basis, 0,
+        )?),
+        None => Arc::new(BsplineRows::new(knots.view(), degree, 0)?.into_owned()),
     };
-    if let Some((knots, p_raw, chunk)) = auto_chunk_streaming {
-        let penalties_raw = if realize_penalties {
-            let s_bend_raw = ConstructiveQuadratic::from_energy_factor(
-                bspline_derivative_penalty_factor(knots.view(), spec.degree, spec.penalty_order)?,
-                "streaming B-spline roughness",
-            )?;
-            bspline_penalty_candidates(&s_bend_raw, spec, &knots)?
-        } else {
-            Vec::new()
-        };
-        log::debug!(
-            "B-spline basis auto-streaming evaluator: n={} p={} chunk_size={}",
-            data.len(),
-            p_raw,
-            chunk,
-        );
-        let mean_slope = if realize_penalties && uses_mean_slope_ridge(spec) {
-            Some(bspline_mean_slope_row(&knots, spec.degree)?)
-        } else {
-            None
-        };
-        let (design, transformed_candidates, identifiability_transform) =
-            build_streaming_bspline_design_and_candidates(
-                data,
-                &knots,
-                spec.degree,
-                None,
-                &spec.identifiability,
-                penalties_raw,
-                Some(chunk),
-            )?;
-        let transformed_candidates = charge_null_ridge_along_mean_slope(
-            rebuild_double_penalty_nullspace_in_constrained_chart(transformed_candidates)?,
-            identifiability_transform.as_ref(),
-            mean_slope.as_ref(),
-        )?;
-        let filtered = filter_penalty_candidates(renormalize_constrained_penalty_candidates(
-            transformed_candidates,
-        )?)?;
-        return Ok(BasisBuildResult {
-            design,
-            affine_offset: None,
-            active_penalties: filtered.active,
-            dropped_penalties: filtered.dropped,
-            metadata: BasisMetadata::BSpline1D {
-                knots,
-                identifiability_transform,
-                periodic: None,
-                degree: Some(spec.degree),
-                auto_shrink_note: auto_shrink_note.clone(),
-                // The auto-streaming path only activates for free boundary
-                // conditions (see the `is_free()` gate above), so no anchor.
-                anchor_offset_coeffs: None,
-            },
-        });
-    }
-    // Non-free endpoint boundary conditions are structural: they must be baked
-    // into the raw B-spline coefficient chart before identifiability handling.
-    // The sparse path is reserved for free endpoints; non-free endpoints take
-    // the dense path below, where the boundary nullspace transform is composed
-    // into the stored raw-basis identifiability transform.
-    let prefer_sparse_design = spec.boundary_conditions.is_free()
-        && matches!(
-            spec.identifiability,
-            BSplineIdentifiability::None | BSplineIdentifiability::WeightedSumToZero { .. }
-        );
-    let (design_sparse_opt, design_dense_opt, knots) = if prefer_sparse_design {
-        match &spec.knotspec {
-            BSplineKnotSpec::Generate {
-                data_range,
-                num_internal_knots,
-            } => {
-                let (basis, knots) = create_basis::<Sparse>(
-                    data,
-                    KnotSource::Generate {
-                        data_range: *data_range,
-                        num_internal_knots: *num_internal_knots,
-                    },
-                    spec.degree,
-                    BasisOptions::value(),
-                )?;
-                (Some(basis), None, knots)
-            }
-            BSplineKnotSpec::NaturalCubicRegression { knots } => {
-                // Unreachable in practice (the early dispatch returns the cr
-                // basis), but keeps this match exhaustive and self-consistent.
-                return build_cubic_regression_basis_1d(data, spec, knots, realize_penalties);
-            }
-            BSplineKnotSpec::Provided(knots) => {
-                let (basis, knots) = create_basis::<Sparse>(
-                    data,
-                    KnotSource::Provided(knots.view()),
-                    spec.degree,
-                    BasisOptions::value(),
-                )?;
-                (Some(basis), None, knots)
-            }
-            BSplineKnotSpec::PeriodicUniform { .. } => {
-                crate::bail_invalid_basis!(
-                    "periodic B-spline must be handled before storage selection; \
-                     this branch is reserved for non-periodic knot specs"
-                        .to_string(),
-                );
-            }
-            BSplineKnotSpec::Automatic {
-                num_internal_knots,
-                placement,
-                ..
-            } => {
-                let knots =
-                    automatic_knot_vector(data, *num_internal_knots, *placement, spec.degree)?;
-                let (basis, knots) = create_basis::<Sparse>(
-                    data,
-                    KnotSource::Provided(knots.view()),
-                    spec.degree,
-                    BasisOptions::value(),
-                )?;
-                (Some(basis), None, knots)
-            }
-        }
-    } else {
-        match &spec.knotspec {
-            BSplineKnotSpec::Generate {
-                data_range,
-                num_internal_knots,
-            } => {
-                let (basis, knots) = create_basis::<Dense>(
-                    data,
-                    KnotSource::Generate {
-                        data_range: *data_range,
-                        num_internal_knots: *num_internal_knots,
-                    },
-                    spec.degree,
-                    BasisOptions::value(),
-                )?;
-                (None, Some(std::sync::Arc::unwrap_or_clone(basis)), knots)
-            }
-            BSplineKnotSpec::NaturalCubicRegression { knots } => {
-                // Unreachable in practice (the early dispatch returns the cr
-                // basis), but keeps this match exhaustive and self-consistent.
-                return build_cubic_regression_basis_1d(data, spec, knots, realize_penalties);
-            }
-            BSplineKnotSpec::Provided(knots) => {
-                let (basis, knots) = create_basis::<Dense>(
-                    data,
-                    KnotSource::Provided(knots.view()),
-                    spec.degree,
-                    BasisOptions::value(),
-                )?;
-                (None, Some(std::sync::Arc::unwrap_or_clone(basis)), knots)
-            }
-            BSplineKnotSpec::PeriodicUniform { .. } => {
-                crate::bail_invalid_basis!(
-                    "periodic B-spline must be handled before storage selection; \
-                     this branch is reserved for non-periodic knot specs"
-                        .to_string(),
-                );
-            }
-            BSplineKnotSpec::Automatic {
-                num_internal_knots,
-                placement,
-                ..
-            } => {
-                let knots =
-                    automatic_knot_vector(data, *num_internal_knots, *placement, spec.degree)?;
-                let (basis, knots) = create_basis::<Dense>(
-                    data,
-                    KnotSource::Provided(knots.view()),
-                    spec.degree,
-                    BasisOptions::value(),
-                )?;
-                (None, Some(std::sync::Arc::unwrap_or_clone(basis)), knots)
-            }
-        }
+    let raw = BandedRowsDesign::new(data, rows);
+
+    // The endpoint conditions `C·β = c` leave `β = β_p + Z·γ`: `Z` starts the
+    // chart of the free coefficients and `B·β_p` is a fixed offset (#2297). A
+    // frozen transform had `Z` composed into it when the smooth was fitted
+    // (#1238, #1265).
+    let endpoint_chart = match &spec.identifiability {
+        BSplineIdentifiability::FrozenTransform { .. } => None,
+        _ => bspline_boundary_nullspace_transform(&knots, degree, spec.boundary_conditions)?,
     };
     let anchor_offset_coeffs =
-        bspline_anchor_offset_coeffs(&knots, spec.degree, spec.boundary_conditions)?;
-    let affine_offset = match anchor_offset_coeffs.as_ref() {
-        Some(beta_p) => {
-            let raw_design = design_dense_opt.as_ref().ok_or_else(|| {
-                BasisError::InvalidInput(
-                    "anchored B-spline affine offset requires the dense raw basis".to_string(),
-                )
-            })?;
-            if raw_design.ncols() != beta_p.len() {
-                crate::bail_dim_basis!(
-                    "anchored B-spline affine offset coefficient length {} does not match raw basis width {}",
-                    beta_p.len(),
-                    raw_design.ncols()
-                );
-            }
-            let offset = raw_design.dot(beta_p);
-            if offset.iter().any(|value| !value.is_finite()) {
-                crate::bail_invalid_basis!(
-                    "anchored B-spline affine offset produced a non-finite row value"
-                );
-            }
-            Some(offset)
-        }
-        None => None,
-    };
-    let penalties_raw = if realize_penalties {
-        let s_bend_raw = ConstructiveQuadratic::from_energy_factor(
-            bspline_derivative_penalty_factor(knots.view(), spec.degree, spec.penalty_order)?,
-            "B-spline roughness",
-        )?;
-        bspline_penalty_candidates(&s_bend_raw, spec, &knots)?
-    } else {
-        Vec::new()
-    };
-    let mean_slope = if realize_penalties && uses_mean_slope_ridge(spec) {
-        Some(bspline_mean_slope_row(&knots, spec.degree)?)
-    } else {
-        None
-    };
-    let (design, transformed_candidates, identifiability_transform) =
-        if let Some(sparse_basis) = design_sparse_opt {
-            match &spec.identifiability {
-                BSplineIdentifiability::None => (
-                    DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(sparse_basis)),
-                    penalties_raw,
-                    None,
-                ),
-                BSplineIdentifiability::WeightedSumToZero { weights } => {
-                    let (constrained_basis, z) = apply_sum_to_zero_constraint_sparse(
-                        &sparse_basis,
-                        weights.as_ref().map(|w| w.view()),
-                    )?;
-                    let gauge = gam_problem::Gauge::sum_to_zero(z);
-                    let z = gauge.block_transform(0);
-                    let transformed_candidates = penalties_raw
-                        .into_iter()
-                        .map(|candidate| -> Result<PenaltyCandidate, BasisError> {
-                            let matrix = candidate
-                                .matrix
-                                .restricted(&gauge, "sparse B-spline sum-to-zero restriction")?;
-                            Ok(PenaltyCandidate {
-                                matrix,
-                                source: candidate.source,
-                                normalization_scale: candidate.normalization_scale,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    // `B Z` is dense because `Z` is orthonormal, so that `ZZᵀ` is a
-                    // true projector. The design keeps `B` and `Z` beside it: a
-                    // solver that can work through them never pays for the fill.
-                    let design = gam_linalg::matrix::DenseDesignMatrix::from_sparse_product(
-                        constrained_basis,
-                        &gam_linalg::matrix::SparseDesignMatrix::new(sparse_basis),
-                        &z,
-                    );
-                    (
-                        DesignMatrix::Dense(design),
-                        transformed_candidates,
-                        Some(z),
-                    )
-                }
-                BSplineIdentifiability::RemoveLinearTrend
-                | BSplineIdentifiability::OrthogonalToDesignColumns { .. }
-                | BSplineIdentifiability::FrozenTransform { .. } => {
-                    crate::bail_invalid_basis!(
-                        "sparse B-spline identifiability only supports None or \
-                     WeightedSumToZero; RemoveLinearTrend, \
-                     OrthogonalToDesignColumns, and FrozenTransform require \
-                     the dense path"
-                            .to_string(),
-                    );
-                }
-            }
-        } else {
-            let raw_design = design_dense_opt.expect("dense B-spline basis should be present");
-            // A `FrozenTransform` already maps from the RAW knot basis with the
-            // endpoint boundary projection baked in (it was composed as
-            // `boundary ∘ identifiability` at fit time). Re-deriving and re-applying
-            // the boundary nullspace transform here would project the raw basis a
-            // second time and shrink its width before the frozen transform replays,
-            // so a frozen anchored/clamped spec must NOT re-run the boundary step.
-            // Skipping it lets the frozen spec keep its original
-            // `boundary_conditions` (the single source of truth the intercept-
-            // suppression decision reads, #1238/#1265) without double-projecting.
-            let boundary_transform = if matches!(
-                spec.identifiability,
-                BSplineIdentifiability::FrozenTransform { .. }
-            ) {
-                None
-            } else {
-                bspline_boundary_nullspace_transform(&knots, spec.degree, spec.boundary_conditions)?
-            };
-            let boundary_design = match boundary_transform.as_ref() {
-                Some(z_bc) => fast_ab(&raw_design, z_bc),
-                None => raw_design,
-            };
-            let (design, identifiability_local) = apply_bspline_identifiability_policy_in_chart(
-                boundary_design,
-                &knots,
-                spec.degree,
-                &spec.identifiability,
-                boundary_transform.as_ref(),
-            )?;
-            let identifiability_transform =
-                compose_optional_bspline_transform(boundary_transform, identifiability_local)?;
-            let transformed_candidates = restrict_penalty_candidates(
-                penalties_raw,
-                identifiability_transform.as_ref(),
-                "B-spline boundary and identifiability restriction",
-            )?;
-            (
-                DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
-                transformed_candidates,
-                identifiability_transform,
-            )
-        };
-    let transformed_candidates = charge_null_ridge_along_mean_slope(
-        rebuild_double_penalty_nullspace_in_constrained_chart(transformed_candidates)?,
-        identifiability_transform.as_ref(),
-        mean_slope.as_ref(),
+        bspline_anchor_offset_coeffs(&knots, degree, spec.boundary_conditions)?;
+    let affine_offset = anchor_offset_coeffs.as_ref().map(|coeffs| raw.apply(coeffs));
+    if affine_offset
+        .iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
+        crate::bail_invalid_basis!(
+            "anchored B-spline affine offset produced a non-finite row value"
+        );
+    }
+    let constraint = bspline_identifiability_transform(
+        &raw.in_chart(endpoint_chart.as_ref())?,
+        &knots,
+        degree,
+        &spec.identifiability,
     )?;
-    let filtered = filter_penalty_candidates(renormalize_constrained_penalty_candidates(
-        transformed_candidates,
-    )?)?;
-    // Non-zero endpoint anchor (#2297): the constrained design above spans the
-    // zero-anchor nullspace `Z`; the anchor value is carried by the raw-basis
-    // particular solution `β_p` as an affine offset function `B_raw · β_p`. This
-    // is recomputed identically on the FrozenTransform predict rebuild (the
-    // frozen spec retains `boundary_conditions`), so `save → load → predict`
-    // replays the same offset. `None` for free / clamped / zero-anchor specs.
+    let transform = match (endpoint_chart, constraint) {
+        (Some(chart), Some(constraint)) => Some(fast_ab(&chart, &constraint)),
+        (chart, constraint) => chart.or(constraint),
+    };
+
+    let filtered = if realize_penalties {
+        let (candidates, mean_slope) = match periodic {
+            Some((start, period, num_basis)) => (
+                cyclic_penalty_candidates(spec, start, period, num_basis)?,
+                None,
+            ),
+            None => (
+                bspline_penalty_candidates(spec, &knots)?,
+                uses_mean_slope_ridge(spec)
+                    .then(|| bspline_mean_slope_row(&knots, degree))
+                    .transpose()?,
+            ),
+        };
+        constrained_penalties(candidates, transform.as_ref(), mean_slope.as_ref())?
+    } else {
+        filter_penalty_candidates(Vec::new())?
+    };
     Ok(BasisBuildResult {
-        design,
+        design: raw.in_chart(transform.as_ref())?.into_design_matrix(),
         affine_offset,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
         metadata: BasisMetadata::BSpline1D {
             knots,
-            identifiability_transform,
-            periodic: None,
-            degree: Some(spec.degree),
+            identifiability_transform: transform,
+            periodic,
+            degree: Some(degree),
             auto_shrink_note,
             anchor_offset_coeffs,
         },
     })
 }
 
-/// Build a natural cubic regression spline (`bs="cr"`, #1074) basis
-/// from a fixed Lancaster–Salkauskas knot set.
+/// `(start, period, number of functions)` of a smooth on a circle, `None` on an
+/// interval.
+fn periodic_bspline_geometry(
+    spec: &BSplineBasisSpec,
+) -> Result<Option<(f64, f64, usize)>, BasisError> {
+    let boundary = spec.boundary.period().map(|(start, end, _)| (start, end));
+    let (start, end, num_basis) = match (&spec.knotspec, boundary) {
+        (
+            BSplineKnotSpec::PeriodicUniform {
+                data_range,
+                num_basis,
+                ..
+            },
+            boundary,
+        ) => {
+            if let Some((start, end)) = boundary {
+                let tol = 1e-12 * (end - start).abs().max(1.0);
+                if (data_range.0 - start).abs() > tol || (data_range.1 - end).abs() > tol {
+                    crate::bail_invalid_basis!(
+                        "periodic B-spline knot range ({}, {}) conflicts with cyclic boundary ({start}, {end})",
+                        data_range.0,
+                        data_range.1
+                    );
+                }
+            }
+            (data_range.0, data_range.1, *num_basis)
+        }
+        (_, None) => return Ok(None),
+        (
+            BSplineKnotSpec::Generate {
+                num_internal_knots, ..
+            }
+            | BSplineKnotSpec::Automatic {
+                num_internal_knots, ..
+            },
+            Some((start, end)),
+        ) => (start, end, num_internal_knots + spec.degree + 1),
+        (BSplineKnotSpec::Provided(knots), Some((start, end))) => {
+            (start, end, knots.len().saturating_sub(spec.degree + 1))
+        }
+        (BSplineKnotSpec::NaturalCubicRegression { knots }, Some((start, end))) => {
+            (start, end, knots.len())
+        }
+    };
+    if spec.degree < 1 {
+        crate::bail_invalid_basis!(
+            "cyclic P-splines require degree >= 1, got degree={}",
+            spec.degree
+        );
+    }
+    if !spec.boundary_conditions.is_free() {
+        crate::bail_invalid_basis!(
+            "periodic B-splines cannot also declare endpoint boundary conditions"
+        );
+    }
+    Ok(Some((start, end - start, num_basis)))
+}
+
+/// The full knot vector a spec realizes on `data`.
+fn bspline_knot_vector(
+    data: ArrayView1<'_, f64>,
+    spec: &BSplineBasisSpec,
+) -> Result<Array1<f64>, BasisError> {
+    match &spec.knotspec {
+        BSplineKnotSpec::Generate {
+            data_range,
+            num_internal_knots,
+        } => internal::generate_full_knot_vector(*data_range, *num_internal_knots, spec.degree),
+        BSplineKnotSpec::Automatic {
+            num_internal_knots,
+            placement,
+            ..
+        } => automatic_knot_vector(data, *num_internal_knots, *placement, spec.degree),
+        BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::NaturalCubicRegression { knots } => {
+            Ok(knots.clone())
+        }
+        BSplineKnotSpec::PeriodicUniform {
+            data_range,
+            num_basis,
+            ..
+        } => Ok(cyclic_uniform_knot_vector(
+            data_range.0,
+            data_range.1,
+            spec.degree,
+            *num_basis,
+        )),
+    }
+}
+
+/// The raw penalties of a cyclic smooth.
 ///
-/// Mirrors the dense-penalty tail of the other dense bases (design + penalty
-/// formed, then identifiability congruence → double-penalty nullspace rebuild →
-/// filter), but with the cr design ([`CubicRegressionBasis::partials`]) and cr
-/// roughness penalty ([`CubicRegressionBasis::penalty`], null space `{const,
-/// linear}`, dim 2) instead of the B-spline design + derivative penalty, and
-/// emits [`BasisMetadata::CubicRegression1D`]. The stored
-/// `identifiability_transform` is the SAME raw→constrained transform a
-/// `BSpline1D` stores, so predict-time replay reconstructs the fit-time design.
+/// A periodic function has no linear trend: the smoothest periodic functions
+/// are the constant and the fundamental harmonic. Roughness of order `m ≥ 2` is
+/// therefore the HARMONIC cyclic roughness `∮(f^{(m)} + ω²(f − f̄)^{(m−2)})²` (see
+/// `cyclic_bspline_harmonic_penalty_factor`), which leaves exactly
+/// `{1, sin ωθ, cos ωθ}` unpenalized, the way `∫(f'')²` leaves `{1, x}`
+/// unpenalized on an open interval. The plain derivative roughness `∮(f^{(m)})²`
+/// charges the fundamental, so a single λ cannot keep a strong low-frequency
+/// cycle without also admitting its higher harmonics. Order `m = 1` has no real
+/// harmonic analogue and keeps `∮(f')²`, whose only null direction is the
+/// constant.
 ///
-/// `cs` (shrinkage) differs from `cr` only via `spec.double_penalty`: when set,
-/// the Marra & Wood (2011) null-space ridge is emitted as a separate REML
-/// coordinate, then rebuilt in the constrained chart.
+/// The harmonic null space is DECLARED as a structural frame rather than
+/// measured: the fundamental's representer on the spline chart carries alias
+/// energy at frequencies `1 ± K, 1 ± 2K, …`, small but above any rank cutoff, and
+/// the double-penalty rebuild must not read that alias energy as curvature
+/// (#2445).
+///
+/// The ridge is needed even where centering leaves it nothing to charge: under
+/// `identifiability='none'` the constant survives, is aliased with the global
+/// intercept, and is unpenalized without it, which the rank audit refuses
+/// (#2783). Where nothing survives, the rebuilt ridge is zero and is dropped
+/// (#874).
+fn cyclic_penalty_candidates(
+    spec: &BSplineBasisSpec,
+    start: f64,
+    period: f64,
+    num_basis: usize,
+) -> Result<Vec<PenaltyCandidate>, BasisError> {
+    let harmonic_null_frame = (spec.penalty_order >= 2)
+        .then(|| cyclic_harmonic_null_frame(num_basis))
+        .transpose()?;
+    let factor = match &harmonic_null_frame {
+        Some(_) => cyclic_bspline_harmonic_penalty_factor,
+        None => cyclic_bspline_derivative_penalty_factor,
+    };
+    let mut roughness = ConstructiveQuadratic::from_energy_factor(
+        factor(spec.degree, num_basis, period, spec.penalty_order)?,
+        "cyclic B-spline roughness",
+    )?;
+    if let Some(frame) = &harmonic_null_frame {
+        roughness = roughness.with_structural_null_frame(
+            frame.clone(),
+            "cyclic harmonic roughness structural null declaration",
+        )?;
+    }
+    let ridge = if spec.double_penalty {
+        let gram = periodic_bspline_function_gram(start, start + period, spec.degree, num_basis)?;
+        match &harmonic_null_frame {
+            Some(frame) => Some(function_space_subspace_trend_ridge(frame, &gram)?),
+            None => function_space_nullspace_shrinkage(roughness.dense(), &gram)?,
+        }
+    } else {
+        None
+    };
+    roughness_and_ridge_candidates(&roughness, ridge.as_ref())
+}
+
+/// Carry raw penalties into the constrained chart `β = T·θ`: restrict them,
+/// rebuild the null-space ridge on what is left of the null space, and bring
+/// every block back to unit Frobenius norm.
+fn constrained_penalties(
+    candidates: Vec<PenaltyCandidate>,
+    transform: Option<&Array2<f64>>,
+    raw_mean_slope: Option<&Array1<f64>>,
+) -> Result<FilteredPenalties, BasisError> {
+    let restricted =
+        restrict_penalty_candidates(candidates, transform, "B-spline coefficient chart")?;
+    let charged = charge_null_ridge_along_mean_slope(
+        rebuild_double_penalty_nullspace_in_constrained_chart(restricted)?,
+        transform,
+        raw_mean_slope,
+    )?;
+    filter_penalty_candidates(renormalize_constrained_penalty_candidates(charged)?)
+}
+
+/// Build a natural cubic regression spline (`bs="cr"`, #1074) from its knots.
+///
+/// The smooth is a cubic B-spline smooth in the chart of
+/// [`CubicRegressionBasis`]: its coefficients are its values at the knots. The
+/// stored `identifiability_transform` maps from those values. `bs="cs"` differs
+/// only by `spec.double_penalty`.
 pub(crate) fn build_cubic_regression_basis_1d(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
     knots: &Array1<f64>,
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
-    // cr has no B-spline knot/degree geometry: a `RemoveLinearTrend`
-    // identifiability would mis-apply Greville-based linear removal to the
-    // value-at-knot parameterization. Reject it explicitly; every other
-    // `BSplineIdentifiability` variant is a pure design+penalty congruence and
-    // is delegated to the shared dense policy below.
     if matches!(
         spec.identifiability,
         BSplineIdentifiability::RemoveLinearTrend
@@ -803,154 +404,56 @@ pub(crate) fn build_cubic_regression_basis_1d(
     }
 
     let cr = CubicRegressionBasis::new(knots.clone())?;
-    let raw_design = cr.partials(data, 0);
-    let penalties_raw = if realize_penalties {
-        let s_bend_raw = cr.penalty();
-
-        // Raw (pre-identifiability) candidates: Frobenius-normalized bending penalty
-        // plus, for `cs`/double-penalty, the null-space shrinkage ridge — exactly as
-        // `bspline_penalty_candidates` assembles them.
-        let want_nullspace = spec.double_penalty;
-        let (bend_norm, bend_scale) = normalize_penalty(&s_bend_raw);
-        let mut penalties_raw = vec![PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                bend_norm,
-                "cubic-regression roughness",
-            )?,
-            source: PenaltySource::Primary,
-            normalization_scale: bend_scale,
-        }];
-        // The cr basis is piecewise cubic between its knots, so its exact L² Gram
-        // supplies the function metric for the null-component shrinkage (SPEC 5).
-        let cr_shrinkage = if want_nullspace {
-            let gram = cubic_regression_function_gram(knots)?;
-            function_space_nullspace_shrinkage(&s_bend_raw, &gram)?
+    let rows = Arc::new(BsplineRows::new(cr.clamped.view(), 3, 0)?.into_owned());
+    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&cr.chart))?;
+    let transform =
+        bspline_identifiability_transform(&values, &cr.clamped, 3, &spec.identifiability)?;
+    let filtered = if realize_penalties {
+        let roughness = ConstructiveQuadratic::from_energy_factor(
+            cr.penalty_factor()?,
+            "cubic-regression roughness",
+        )?;
+        let ridge = if spec.double_penalty {
+            function_space_nullspace_shrinkage(
+                roughness.dense(),
+                &cubic_regression_function_gram(knots)?,
+            )?
         } else {
             None
         };
-        if let Some(shrinkage) = cr_shrinkage {
-            let (ridge_norm, ridge_scale) = normalize_penalty(&shrinkage);
-            penalties_raw.push(PenaltyCandidate {
-                matrix: ConstructiveQuadratic::try_from_dense_psd(
-                    ridge_norm,
-                    "cubic-regression null-function ridge",
-                )?,
-                source: PenaltySource::DoublePenaltyNullspace,
-                normalization_scale: ridge_scale,
-            });
-        }
-        penalties_raw
+        constrained_penalties(
+            roughness_and_ridge_candidates(&roughness, ridge.as_ref())?,
+            transform.as_ref(),
+            None,
+        )?
     } else {
-        Vec::new()
+        filter_penalty_candidates(Vec::new())?
     };
-
-    // Apply the identifiability constraint to the dense design.
-    // `apply_bspline_identifiability_policy` is design-generic for every variant
-    // except RemoveLinearTrend (rejected above); the `knots`/`degree` arguments
-    // it takes are only consumed by that rejected branch, so passing the cr
-    // knots and `spec.degree` here is inert. The returned transform is the raw→
-    // constrained map stored in metadata for predict-time replay.
-    let (design_c, identifiability_transform) =
-        apply_bspline_identifiability_policy(raw_design, knots, spec.degree, &spec.identifiability)?;
-    let transformed_candidates = restrict_penalty_candidates(
-        penalties_raw,
-        identifiability_transform.as_ref(),
-        "cubic-regression identifiability restriction",
-    )?;
-
-    // Rebuild the double-penalty ridge in the constrained chart (no-op when no
-    // ridge candidate is present) and renormalize every constrained block to
-    // unit Frobenius norm, exactly as the 1-D B-spline path does.
-    let transformed_candidates =
-        rebuild_double_penalty_nullspace_in_constrained_chart(transformed_candidates)?;
-    let filtered = filter_penalty_candidates(renormalize_constrained_penalty_candidates(
-        transformed_candidates,
-    )?)?;
-
     Ok(BasisBuildResult {
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design_c)),
+        design: values.in_chart(transform.as_ref())?.into_design_matrix(),
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
         metadata: BasisMetadata::CubicRegression1D {
             knots: knots.clone(),
-            identifiability_transform,
+            identifiability_transform: transform,
         },
     })
 }
 
-pub(crate) fn compose_bspline_transform(
-    existing: Option<Array2<f64>>,
-    next: Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    match existing {
-        Some(prev) => {
-            if prev.ncols() != next.nrows() {
-                crate::bail_dim_basis!(
-                    "B-spline streaming transform composition mismatch: previous is {}x{}, next is {}x{}",
-                    prev.nrows(),
-                    prev.ncols(),
-                    next.nrows(),
-                    next.ncols()
-                );
-            }
-            Ok(fast_ab(&prev, &next))
-        }
-        None => Ok(next),
-    }
-}
-
-fn compose_optional_bspline_transform(
-    existing: Option<Array2<f64>>,
-    next: Option<Array2<f64>>,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    match (existing, next) {
-        (Some(prev), Some(next)) => Ok(Some(compose_bspline_transform(Some(prev), next)?)),
-        (Some(prev), None) => Ok(Some(prev)),
-        (None, Some(next)) => Ok(Some(next)),
-        (None, None) => Ok(None),
-    }
-}
-
-fn bspline_boundary_endpoint(
+/// The row of the `order`-th derivative of the raw basis at an end of its domain.
+fn bspline_endpoint_row(
     knots: &Array1<f64>,
     degree: usize,
+    order: usize,
     right: bool,
-) -> Result<f64, BasisError> {
-    if knots.len() <= degree + 1 {
-        crate::bail_invalid_basis!("B-spline boundary condition requires a valid knot vector");
-    }
-    let n_basis = knots.len() - degree - 1;
-    Ok(if right { knots[n_basis] } else { knots[degree] })
-}
-
-fn bspline_endpoint_value_row(
-    knots: &Array1<f64>,
-    degree: usize,
-    endpoint: f64,
 ) -> Result<Array1<f64>, BasisError> {
-    let point = Array1::from_vec(vec![endpoint]);
-    let (raw, _) = create_basis::<Dense>(
-        point.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )?;
-    Ok(raw.row(0).to_owned())
-}
-
-fn bspline_endpoint_derivative_row(
-    knots: &Array1<f64>,
-    degree: usize,
-    endpoint: f64,
-) -> Result<Array1<f64>, BasisError> {
-    let n_basis = knots
-        .len()
-        .checked_sub(degree + 1)
-        .ok_or_else(|| BasisError::InvalidInput("invalid B-spline knot vector".to_string()))?;
-    let mut row = vec![0.0; n_basis];
-    evaluate_bspline_derivative_scalar(endpoint, knots.view(), degree, &mut row)?;
-    Ok(Array1::from_vec(row))
+    let rows = BsplineRows::new(knots.view(), degree, order)?;
+    let (left_end, right_end) = rows.domain();
+    let end = if right { right_end } else { left_end };
+    Ok(rows
+        .dense(ndarray::aview1(&[end]))
+        .index_axis_move(Axis(0), 0))
 }
 
 /// The double-penalty ridge is charged along the mean slope for an open smooth
@@ -1029,17 +532,10 @@ fn bspline_mean_slope_row(
     knots: &Array1<f64>,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
-    let left_end = bspline_boundary_endpoint(knots, degree, false)?;
-    let right_end = bspline_boundary_endpoint(knots, degree, true)?;
-    let width = right_end - left_end;
-    if !width.is_finite() || width <= 0.0 {
-        crate::bail_invalid_basis!(
-            "mean-slope ridge: the modeling interval [{left_end}, {right_end}] has no width"
-        );
-    }
-    let left = bspline_endpoint_value_row(knots, degree, left_end)?;
-    let right = bspline_endpoint_value_row(knots, degree, right_end)?;
-    Ok((&right - &left) / width)
+    let (left_end, right_end) = BsplineRows::new(knots.view(), degree, 0)?.domain();
+    let left = bspline_endpoint_row(knots, degree, 0, false)?;
+    let right = bspline_endpoint_row(knots, degree, 0, true)?;
+    Ok((right - left) / (right_end - left_end))
 }
 
 /// Charge the double-penalty ridge along the mean slope (#1561, #2668 row 23,
@@ -1125,88 +621,42 @@ fn charge_null_ridge_along_mean_slope(
     Ok(candidates)
 }
 
-fn push_bspline_boundary_rows_for_endpoint(
-    rows: &mut Vec<Array1<f64>>,
-    rhs: &mut Vec<f64>,
+/// The endpoint conditions `C·β = c` on the raw coefficients, `None` when both
+/// ends are free. A clamped end has zero slope; an anchored end has zero slope
+/// and the given value, which enters only `c`.
+fn bspline_boundary_constraints(
     knots: &Array1<f64>,
     degree: usize,
-    condition: BSplineEndpointBoundaryCondition,
-    right: bool,
-) -> Result<(), BasisError> {
-    let endpoint = bspline_boundary_endpoint(knots, degree, right)?;
-    match condition {
-        BSplineEndpointBoundaryCondition::Free => {}
-        BSplineEndpointBoundaryCondition::Clamped => {
-            rows.push(bspline_endpoint_derivative_row(knots, degree, endpoint)?);
-            rhs.push(0.0);
-        }
-        BSplineEndpointBoundaryCondition::Anchored { value } => {
+    boundary_conditions: BSplineBoundaryConditions,
+) -> Result<Option<(Array2<f64>, Array1<f64>)>, BasisError> {
+    let mut rows = Vec::<Array1<f64>>::new();
+    let mut targets = Vec::<f64>::new();
+    for (condition, right) in [
+        (boundary_conditions.left, false),
+        (boundary_conditions.right, true),
+    ] {
+        let anchor = match condition {
+            BSplineEndpointBoundaryCondition::Free => continue,
+            BSplineEndpointBoundaryCondition::Clamped => None,
+            BSplineEndpointBoundaryCondition::Anchored { value } => Some(value),
+        };
+        if let Some(value) = anchor {
             if !value.is_finite() {
                 crate::bail_invalid_basis!(
                     "anchored B-spline boundary value must be finite; got {value}"
                 );
             }
-            // The *homogeneous* constraint rows (value + derivative at the
-            // endpoint) are independent of the anchor value — a non-zero anchor
-            // shares the same nullspace transform `Z` as the zero anchor. The
-            // value only enters the RHS: `f(endpoint) = value`, with the first
-            // derivative still structurally pinned to zero (the Hermite pin).
-            // A non-zero RHS is realized by the caller as an affine offset
-            // function `B_raw · β_p` (see `bspline_anchor_offset_coeffs`).
-            rows.push(bspline_endpoint_value_row(knots, degree, endpoint)?);
-            rhs.push(value);
-            rows.push(bspline_endpoint_derivative_row(knots, degree, endpoint)?);
-            rhs.push(0.0);
+            rows.push(bspline_endpoint_row(knots, degree, 0, right)?);
+            targets.push(value);
         }
+        rows.push(bspline_endpoint_row(knots, degree, 1, right)?);
+        targets.push(0.0);
     }
-    Ok(())
-}
-
-fn bspline_boundary_constraint_rows(
-    knots: &Array1<f64>,
-    degree: usize,
-    boundary_conditions: BSplineBoundaryConditions,
-) -> Result<Option<(Array2<f64>, Array1<f64>)>, BasisError> {
-    if boundary_conditions.is_free() {
-        return Ok(None);
-    }
-    let p_raw = knots
-        .len()
-        .checked_sub(degree + 1)
-        .ok_or_else(|| BasisError::InvalidInput("invalid B-spline knot vector".to_string()))?;
-    let mut rows = Vec::<Array1<f64>>::new();
-    let mut rhs_vals = Vec::<f64>::new();
-    push_bspline_boundary_rows_for_endpoint(
-        &mut rows,
-        &mut rhs_vals,
-        knots,
-        degree,
-        boundary_conditions.left,
-        false,
-    )?;
-    push_bspline_boundary_rows_for_endpoint(
-        &mut rows,
-        &mut rhs_vals,
-        knots,
-        degree,
-        boundary_conditions.right,
-        true,
-    )?;
     if rows.is_empty() {
         return Ok(None);
     }
-    let mut c = Array2::<f64>::zeros((rows.len(), p_raw));
-    for (i, row) in rows.into_iter().enumerate() {
-        if row.len() != p_raw {
-            crate::bail_dim_basis!(
-                "B-spline boundary row has {} columns but raw basis has {}",
-                row.len(),
-                p_raw
-            );
-        }
-        c.row_mut(i).assign(&row);
-    }
-    Ok(Some((c, Array1::from_vec(rhs_vals))))
+    let constraints = Array2::from_shape_fn((rows.len(), rows[0].len()), |(i, j)| rows[i][j]);
+    Ok(Some((constraints, Array1::from_vec(targets))))
 }
 
 /// Raw-basis particular solution `β_p` of the (possibly inhomogeneous) endpoint
@@ -1232,8 +682,7 @@ pub(crate) fn bspline_anchor_offset_coeffs(
     degree: usize,
     boundary_conditions: BSplineBoundaryConditions,
 ) -> Result<Option<Array1<f64>>, BasisError> {
-    let Some((c, rhs)) = bspline_boundary_constraint_rows(knots, degree, boundary_conditions)?
-    else {
+    let Some((c, rhs)) = bspline_boundary_constraints(knots, degree, boundary_conditions)? else {
         return Ok(None);
     };
     if rhs.iter().all(|value| *value == 0.0) {
@@ -1251,371 +700,66 @@ pub(crate) fn bspline_anchor_offset_coeffs(
     Ok(Some(beta_p))
 }
 
+/// Orthonormal basis of the raw coefficients that meet the endpoint conditions
+/// with zero right-hand side.
 fn bspline_boundary_nullspace_transform(
     knots: &Array1<f64>,
     degree: usize,
     boundary_conditions: BSplineBoundaryConditions,
 ) -> Result<Option<Array2<f64>>, BasisError> {
-    let Some((c, _rhs)) = bspline_boundary_constraint_rows(knots, degree, boundary_conditions)?
-    else {
-        return Ok(None);
+    bspline_boundary_constraints(knots, degree, boundary_conditions)?
+        .map(|(constraints, _)| {
+            constraint_nullspace(&constraints.t(), "bspline_boundary_nullspace_transform")
+        })
+        .transpose()
+}
+
+/// The transform from the coefficients of `basis` to those that meet an
+/// identifiability constraint, `None` without one. `knots` and `degree` are those
+/// of the raw B-splines under `basis`.
+fn bspline_identifiability_transform(
+    basis: &BandedRowsDesign,
+    knots: &Array1<f64>,
+    degree: usize,
+    identifiability: &BSplineIdentifiability,
+) -> Result<Option<Array2<f64>>, BasisError> {
+    let n = basis.nrows();
+    let or_ones = |weights: &Option<Array1<f64>>| match weights {
+        Some(weights) if weights.len() != n => Err(BasisError::WeightsDimensionMismatch {
+            expected: n,
+            found: weights.len(),
+        }),
+        Some(weights) => Ok(weights.clone()),
+        None => Ok(Array1::ones(n)),
     };
-    let p_raw = c.ncols();
-    let frob = c.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let (z, rank) = rrqr_nullspace_basis(&c.t()).map_err(BasisError::LinalgError)?;
-    if rank >= p_raw || z.ncols() == 0 {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "bspline_boundary_nullspace_transform",
-            cross_rank: rank,
-            coeff_dim: p_raw,
-            cross_frobenius: frob,
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-    if rank == 0 { Ok(None) } else { Ok(Some(z)) }
-}
-
-fn bspline_geometric_constraint_rows(
-    knots: &Array1<f64>,
-    degree: usize,
-) -> Result<Array2<f64>, BasisError> {
-    let g = compute_greville_abscissae(knots, degree)?;
-    let k = g.len();
-    if k < 3 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
-    }
-    let mut c_geom = Array2::<f64>::zeros((2, k));
-    for j in 0..k {
-        c_geom[[0, j]] = 1.0;
-        c_geom[[1, j]] = g[j];
-    }
-    let g_mean = g.mean().unwrap_or(0.0);
-    let gvar = g.iter().map(|&x| (x - g_mean).powi(2)).sum::<f64>() / (k as f64);
-    let g_std = gvar.sqrt();
-    // Coincident abscissae leave a centred row of zeros, which the rank-revealing QR
-    // downstream already reads as rank-deficient; only a genuine spread rescales.
-    for j in 0..k {
-        c_geom[[1, j]] -= g_mean;
-        if g_std > 0.0 {
-            c_geom[[1, j]] /= g_std;
+    Ok(match identifiability {
+        BSplineIdentifiability::None => None,
+        BSplineIdentifiability::WeightedSumToZero { weights } => Some(sum_to_zero_transform(
+            &basis.apply_transpose(&or_ones(weights)?),
+        )?),
+        BSplineIdentifiability::RemoveLinearTrend => Some(compute_geometric_constraint_transform(
+            knots,
+            degree,
+            basis.chart(),
+        )?),
+        BSplineIdentifiability::OrthogonalToDesignColumns { columns, weights } => {
+            if columns.nrows() != n {
+                return Err(BasisError::ConstraintMatrixRowMismatch {
+                    basisrows: n,
+                    constraintrows: columns.nrows(),
+                });
+            }
+            if columns.ncols() == 0 {
+                return Ok(Some(Array2::eye(basis.ncols())));
+            }
+            let weighted = columns * &or_ones(weights)?.insert_axis(Axis(1));
+            Some(orthogonality_transform_from_cross_and_gram(
+                &basis.cross(weighted.view()),
+                &basis.gram(None),
+            )?)
         }
-    }
-    Ok(c_geom)
-}
-
-fn compute_geometric_constraint_transform_in_chart(
-    knots: &Array1<f64>,
-    degree: usize,
-    raw_to_current: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, BasisError> {
-    if let Some(t) = raw_to_current {
-        let c_geom_raw = bspline_geometric_constraint_rows(knots, degree)?;
-        if c_geom_raw.ncols() != t.nrows() {
-            crate::bail_dim_basis!(
-                "B-spline geometric constraint transform mismatch: raw constraint has {} columns but transform has {} rows",
-                c_geom_raw.ncols(),
-                t.nrows()
-            );
-        }
-        let c_geom = fast_ab(&c_geom_raw, t);
-        let k = c_geom.ncols();
-        let frob = c_geom.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let (z, rank) = rrqr_nullspace_basis(&c_geom.t()).map_err(BasisError::LinalgError)?;
-        if rank >= k || z.ncols() == 0 {
-            return Err(BasisError::ConstraintNullspaceCollapsed {
-                site: "compute_geometric_constraint_transform_in_chart",
-                cross_rank: rank,
-                coeff_dim: k,
-                cross_frobenius: frob,
-                gram_spectrum: "not computed (structural rank collapse before Gram \
-                                eigendecomposition)"
-                    .to_string(),
-            });
-        }
-        Ok(z)
-    } else {
-        compute_geometric_constraint_transform(knots, degree)
-    }
-}
-
-pub(crate) fn bspline_sum_to_zero_transform_from_cross(
-    c: &Array1<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let k = c.len();
-    if k < 2 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
-    }
-    let pivot_abs = c.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if pivot_abs == 0.0 {
-        return Ok(Array2::eye(k));
-    }
-    let mut c_mat = Array2::<f64>::zeros((k, 1));
-    c_mat.column_mut(0).assign(c);
-    let (z, rank) = rrqr_nullspace_basis(&c_mat).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "bspline_sum_to_zero_transform_from_cross",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: c.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-    Ok(z)
-}
-
-pub(crate) fn streaming_bspline_current_chunk(
-    data: ArrayView1<'_, f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-    periodic: Option<(f64, f64, usize)>,
-    transform: Option<&Array2<f64>>,
-    start: usize,
-    end: usize,
-) -> Result<Array2<f64>, BasisError> {
-    let raw = bspline_raw_row_chunk(data, knots.view(), degree, periodic, start, end)?;
-    Ok(match transform {
-        Some(z) => fast_ab(&raw, z),
-        None => raw,
+        BSplineIdentifiability::FrozenTransform { transform } => Some(transform.clone()),
     })
-}
-
-pub(crate) fn streaming_bspline_sum_cross(
-    data: ArrayView1<'_, f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-    periodic: Option<(f64, f64, usize)>,
-    transform: Option<&Array2<f64>>,
-    weights: Option<ArrayView1<'_, f64>>,
-    chunk_size: usize,
-) -> Result<Array1<f64>, BasisError> {
-    if let Some(w) = weights.as_ref()
-        && w.len() != data.len()
-    {
-        return Err(BasisError::WeightsDimensionMismatch {
-            expected: data.len(),
-            found: w.len(),
-        });
-    }
-    let cols = transform.map(Array2::ncols).unwrap_or(
-        bspline_raw_column_count(knots, degree, periodic).map_err(BasisError::InvalidInput)?,
-    );
-    let mut out = Array1::<f64>::zeros(cols);
-    for start in (0..data.len()).step_by(chunk_size.max(1)) {
-        let end = (start + chunk_size.max(1)).min(data.len());
-        let current =
-            streaming_bspline_current_chunk(data, knots, degree, periodic, transform, start, end)?;
-        let w_chunk = match weights.as_ref() {
-            Some(w) => w.slice(s![start..end]).to_owned(),
-            None => Array1::<f64>::ones(end - start),
-        };
-        out += &current.t().dot(&w_chunk);
-    }
-    Ok(out)
-}
-
-pub(crate) fn streaming_bspline_orthogonality_transform(
-    data: ArrayView1<'_, f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-    periodic: Option<(f64, f64, usize)>,
-    transform: Option<&Array2<f64>>,
-    columns: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    chunk_size: usize,
-) -> Result<Array2<f64>, BasisError> {
-    if columns.nrows() != data.len() {
-        return Err(BasisError::ConstraintMatrixRowMismatch {
-            basisrows: data.len(),
-            constraintrows: columns.nrows(),
-        });
-    }
-    if let Some(w) = weights.as_ref()
-        && w.len() != data.len()
-    {
-        return Err(BasisError::WeightsDimensionMismatch {
-            expected: data.len(),
-            found: w.len(),
-        });
-    }
-    let cols = transform.map(Array2::ncols).unwrap_or(
-        bspline_raw_column_count(knots, degree, periodic).map_err(BasisError::InvalidInput)?,
-    );
-    if columns.ncols() == 0 {
-        return Ok(Array2::eye(cols));
-    }
-    let mut cross = Array2::<f64>::zeros((cols, columns.ncols()));
-    let mut gram = Array2::<f64>::zeros((cols, cols));
-    for start in (0..data.len()).step_by(chunk_size.max(1)) {
-        let end = (start + chunk_size.max(1)).min(data.len());
-        let current =
-            streaming_bspline_current_chunk(data, knots, degree, periodic, transform, start, end)?;
-        let mut weighted_constraints = columns.slice(s![start..end, ..]).to_owned();
-        if let Some(w) = weights.as_ref() {
-            for (mut row, &weight) in weighted_constraints
-                .axis_iter_mut(Axis(0))
-                .zip(w.slice(s![start..end]).iter())
-            {
-                row *= weight;
-            }
-        }
-        cross += &current.t().dot(&weighted_constraints);
-        gram += &fast_ata(&current);
-    }
-    orthogonality_transform_from_cross_and_gram(&cross, &gram)
-}
-
-pub(crate) fn build_streaming_bspline_design_and_candidates(
-    data: ArrayView1<'_, f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-    periodic: Option<(f64, f64, usize)>,
-    identifiability: &BSplineIdentifiability,
-    penalties_raw: Vec<PenaltyCandidate>,
-    chunk_size: Option<usize>,
-) -> Result<(DesignMatrix, Vec<PenaltyCandidate>, Option<Array2<f64>>), BasisError> {
-    let chunk = chunk_size.unwrap_or(DEFAULT_STREAMING_CHUNK_ROWS).max(1);
-    // Streaming is selected only for free endpoint boundary conditions. Non-free
-    // endpoints route through the dense structural boundary transform first.
-    let mut transform_opt: Option<Array2<f64>> = None;
-
-    match identifiability {
-        BSplineIdentifiability::None => {}
-        BSplineIdentifiability::WeightedSumToZero { weights } => {
-            let cross = streaming_bspline_sum_cross(
-                data,
-                knots,
-                degree,
-                periodic,
-                transform_opt.as_ref(),
-                weights.as_ref().map(|w| w.view()),
-                chunk,
-            )?;
-            let z = bspline_sum_to_zero_transform_from_cross(&cross)?;
-            let z = gam_problem::Gauge::sum_to_zero(z).block_transform(0);
-            transform_opt = Some(compose_bspline_transform(transform_opt, z)?);
-        }
-        BSplineIdentifiability::RemoveLinearTrend => {
-            let z = compute_geometric_constraint_transform(knots, degree)?;
-            transform_opt = Some(compose_bspline_transform(transform_opt, z)?);
-        }
-        BSplineIdentifiability::OrthogonalToDesignColumns { columns, weights } => {
-            let z = streaming_bspline_orthogonality_transform(
-                data,
-                knots,
-                degree,
-                periodic,
-                transform_opt.as_ref(),
-                columns.view(),
-                weights.as_ref().map(|w| w.view()),
-                chunk,
-            )?;
-            transform_opt = Some(compose_bspline_transform(transform_opt, z)?);
-        }
-        BSplineIdentifiability::FrozenTransform { transform } => {
-            let raw_cols = transform_opt.as_ref().map(Array2::ncols).unwrap_or(
-                bspline_raw_column_count(knots, degree, periodic)
-                    .map_err(BasisError::InvalidInput)?,
-            );
-            if raw_cols != transform.nrows() {
-                crate::bail_dim_basis!(
-                    "frozen identifiability transform mismatch: design has {} columns but transform has {} rows",
-                    raw_cols,
-                    transform.nrows()
-                );
-            }
-            transform_opt = Some(compose_bspline_transform(transform_opt, transform.clone())?);
-        }
-    }
-
-    // Candidates are restricted through their energy factors exactly once by the
-    // composed raw-to-final transform.
-    let transformed_candidates = restrict_penalty_candidates(
-        penalties_raw,
-        transform_opt.as_ref(),
-        "streaming B-spline identifiability restriction",
-    )?;
-    let op = StreamingBSplineEvaluator::new(
-        Arc::new(data.to_owned()),
-        Arc::new(knots.clone()),
-        degree,
-        periodic,
-        transform_opt.as_ref().map(|z| Arc::new(z.clone())),
-        chunk_size,
-    )
-    .map_err(BasisError::InvalidInput)?;
-    Ok((
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))),
-        transformed_candidates,
-        transform_opt,
-    ))
-}
-
-pub(crate) fn apply_bspline_identifiability_policy(
-    design: Array2<f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-    identifiability: &BSplineIdentifiability,
-) -> Result<(Array2<f64>, Option<Array2<f64>>), BasisError> {
-    apply_bspline_identifiability_policy_in_chart(design, knots, degree, identifiability, None)
-}
-
-/// Constrain a raw dense design by the identifiability policy and return the
-/// constrained design with the raw-to-constrained transform. Penalty candidates
-/// are restricted through their energy factors by `restrict_penalty_candidates`,
-/// never as dense matrices here.
-fn apply_bspline_identifiability_policy_in_chart(
-    design: Array2<f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-    identifiability: &BSplineIdentifiability,
-    raw_to_current: Option<&Array2<f64>>,
-) -> Result<(Array2<f64>, Option<Array2<f64>>), BasisError> {
-    let (design_c, z_opt): (Array2<f64>, Option<Array2<f64>>) = match identifiability {
-        BSplineIdentifiability::None => (design, None),
-        BSplineIdentifiability::WeightedSumToZero { weights } => {
-            let (_, z) =
-                apply_sum_to_zero_constraint(design.view(), weights.as_ref().map(|w| w.view()))?;
-            let gauge = gam_problem::Gauge::sum_to_zero(z);
-            let b_c = gauge.restrict_design(&design);
-            let z = gauge.block_transform(0);
-            (b_c, Some(z))
-        }
-        BSplineIdentifiability::RemoveLinearTrend => {
-            let z = compute_geometric_constraint_transform_in_chart(knots, degree, raw_to_current)?;
-            (fast_ab(&design, &z), Some(z))
-        }
-        BSplineIdentifiability::OrthogonalToDesignColumns { columns, weights } => {
-            let (b_c, z) = applyweighted_orthogonality_constraint(
-                design.view(),
-                columns.view(),
-                weights.as_ref().map(|w| w.view()),
-            )?;
-            (b_c, Some(z))
-        }
-        BSplineIdentifiability::FrozenTransform { transform } => {
-            let z = transform.clone();
-            if design.ncols() != z.nrows() {
-                if let Some(t) = raw_to_current {
-                    if t.nrows() == z.nrows() {
-                        crate::bail_dim_basis!(
-                            "frozen B-spline transform already maps from the raw basis; clear boundary_conditions before replaying FrozenTransform"
-                        );
-                    }
-                }
-                crate::bail_dim_basis!(
-                    "frozen identifiability transform mismatch: design has {} columns but transform has {} rows",
-                    design.ncols(),
-                    z.nrows()
-                );
-            }
-            (fast_ab(&design, &z), Some(z))
-        }
-    };
-
-    Ok((design_c, z_opt))
 }
 
 pub fn estimate_penalty_nullity(penalty: &Array2<f64>) -> Result<usize, BasisError> {
@@ -2620,68 +1764,51 @@ fn rebuild_double_penalty_nullspace_in_constrained_chart(
 /// common (unit-Frobenius) scale the coordinate is identified and the double
 /// penalty shrinks — never inflates — null-space / unsupported terms.
 fn bspline_penalty_candidates(
-    s_bend_raw: &ConstructiveQuadratic,
     spec: &BSplineBasisSpec,
     knots: &Array1<f64>,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    // Build in the raw chart whenever requested. Endpoint conditions and
-    // identifiability transforms may remove only part of the polynomial null
-    // space; the metric-consistent constrained-chart rebuild below retains the
-    // surviving function component and the active-candidate filter drops the
-    // block only when no null direction remains.
-    let want_nullspace = spec.double_penalty;
-    let shrinkage = if want_nullspace {
-        // Function-space shrinkage (SPEC rule 5): the ridge penalizes
-        // `∫(null component of f)²` via the exact basis Gram, so the penalized
-        // quantity is a property of the fitted function, invariant to how the
-        // B-spline basis happens to be scaled or parameterized.
+    let roughness = ConstructiveQuadratic::from_energy_factor(
+        bspline_derivative_penalty_factor(knots.view(), spec.degree, spec.penalty_order)?,
+        "B-spline roughness",
+    )?;
+    let ridge = if spec.double_penalty {
         let gram = bspline_function_gram(knots, spec.degree)?;
-        function_space_nullspace_shrinkage(s_bend_raw.dense(), &gram)?
+        function_space_nullspace_shrinkage(roughness.dense(), &gram)?
     } else {
         None
     };
+    roughness_and_ridge_candidates(&roughness, ridge.as_ref())
+}
 
-    // Without an active null-space block, still Frobenius-normalize the bending
-    // penalty (recording the norm in `normalization_scale`) exactly the way the
-    // double-penalty branch below and the cr / duchon / constant-curvature /
-    // tensor paths already do. The shipped design penalty is `β'(S/c)β`; the
-    // REML smoothing parameter `λ` multiplies that *normalized* block, and the
-    // outer optimizer's λ-search (log-λ brackets, seed screening, the implicit
-    // prior on λ) is calibrated for a unit-Frobenius penalty. Shipping the raw
-    // `S` (scale 1.0) put `λ` on a basis-dependent scale, so REML stopped at a
-    // smaller effective `λ` and failed to fully shrink the penalty null space:
-    // `s(x, bs="ps")` over-fit data whose signal is the null space (a straight
-    // line), landing at EDF ~5 with spurious curvature while the normalized
-    // `bs="cr"` correctly collapsed to EDF ≈ 2 on the same data (#1365). At the
-    // REML optimum the fit is invariant to this normalization (only the recorded
-    // `λ̂` rescales by `c`); it just removes the scale miscalibration of the
-    // λ-search heuristics.
-    let Some(shrinkage) = shrinkage else {
-        let (_, bend_scale) = normalize_penalty(s_bend_raw.dense());
-        return Ok(vec![PenaltyCandidate {
-            matrix: s_bend_raw.scaled(1.0 / bend_scale, "normalized B-spline roughness")?,
-            source: PenaltySource::Primary,
-            normalization_scale: bend_scale,
-        }]);
+/// The roughness of a one-dimensional smooth and, with a double penalty, the
+/// ridge `∫(null component of f)²` on what the roughness leaves free (SPEC rule
+/// 5). Each block has unit Frobenius norm, the scale the outer optimizer's
+/// λ-brackets and prior are set for (#1365); the fit at the REML optimum does not
+/// depend on it.
+fn roughness_and_ridge_candidates(
+    roughness: &ConstructiveQuadratic,
+    ridge: Option<&Array2<f64>>,
+) -> Result<Vec<PenaltyCandidate>, BasisError> {
+    let candidate = |matrix, source, normalization_scale| PenaltyCandidate {
+        matrix,
+        source,
+        normalization_scale,
     };
-
-    let (_, bend_scale) = normalize_penalty(s_bend_raw.dense());
-    let (ridge_norm, ridge_scale) = normalize_penalty(&shrinkage);
-    Ok(vec![
-        PenaltyCandidate {
-            matrix: s_bend_raw.scaled(1.0 / bend_scale, "normalized B-spline roughness")?,
-            source: PenaltySource::Primary,
-            normalization_scale: bend_scale,
-        },
-        PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                ridge_norm,
-                "B-spline null-function ridge",
-            )?,
-            source: PenaltySource::DoublePenaltyNullspace,
-            normalization_scale: ridge_scale,
-        },
-    ])
+    let (_, scale) = normalize_penalty(roughness.dense());
+    let mut candidates = vec![candidate(
+        roughness.scaled(1.0 / scale, "normalized roughness")?,
+        PenaltySource::Primary,
+        scale,
+    )];
+    if let Some(ridge) = ridge {
+        let (normalized, scale) = normalize_penalty(ridge);
+        candidates.push(candidate(
+            ConstructiveQuadratic::try_from_dense_psd(normalized, "null-function ridge")?,
+            PenaltySource::DoublePenaltyNullspace,
+            scale,
+        ));
+    }
+    Ok(candidates)
 }
 
 /// Exact L² Gram `G = ∫ b(x) b(x)ᵀ dx` of a piecewise-polynomial 1-D basis,
@@ -2786,9 +1913,8 @@ pub(crate) fn cubic_regression_function_gram(
     knots: &Array1<f64>,
 ) -> Result<Array2<f64>, BasisError> {
     let cr = CubicRegressionBasis::new(knots.clone())?;
-    // A cubic-by-cubic product has degree six on each span, exactly integrated
-    // by four Gauss–Legendre points.
-    piecewise_polynomial_function_gram(&knots.to_vec(), 4, &mut |pts| Ok(cr.partials(pts, 0)))
+    let gram = bspline_function_gram(&cr.clamped, 3)?;
+    Ok(fast_atb(&cr.chart, &fast_ab(&gram, &cr.chart)))
 }
 
 /// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
@@ -2801,16 +1927,9 @@ pub(crate) fn periodic_bspline_function_gram(
     if !(start.is_finite() && end.is_finite() && end > start) {
         return Err(BasisError::InvalidRange(start, end));
     }
-    if num_basis <= degree {
-        crate::bail_invalid_basis!(
-            "periodic function Gram requires more basis functions ({num_basis}) than degree ({degree})"
-        );
-    }
+    let rows = PeriodicBsplineRows::new(start, end - start, degree, num_basis, 0)?;
     let breaks = Array1::linspace(start, end, num_basis + 1).to_vec();
-    piecewise_polynomial_function_gram(&breaks, degree + 1, &mut |pts| {
-        create_cyclic_bspline_basis_dense(pts, start, end, degree, num_basis)
-            .map(|(basis, _)| basis)
-    })
+    piecewise_polynomial_function_gram(&breaks, degree + 1, &mut |pts| Ok(rows.dense(pts)))
 }
 
 /// Generalized-null frame for `S v = μ H v`, with `H` strictly positive
@@ -3511,7 +2630,7 @@ pub(crate) fn maybe_auto_shrink_bspline_spec(
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on
 /// `data`: the one place each [`BSplineKnotPlacement`] becomes knots.
-fn automatic_knot_vector(
+pub(crate) fn automatic_knot_vector(
     data: ArrayView1<'_, f64>,
     num_internal_knots: usize,
     placement: BSplineKnotPlacement,
@@ -4082,10 +3201,6 @@ mod anchor_offset_tests {
         internal::generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
     }
 
-    fn endpoint(knots: &Array1<f64>, degree: usize, right: bool) -> f64 {
-        bspline_boundary_endpoint(knots, degree, right).expect("endpoint")
-    }
-
     /// The minimum-norm particular solution reproduces the endpoint pin exactly:
     /// value = anchor, first derivative = 0, for a one-sided left anchor.
     #[test]
@@ -4100,9 +3215,8 @@ mod anchor_offset_tests {
         let beta_p = bspline_anchor_offset_coeffs(&knots, degree, bc)
             .expect("offset solve")
             .expect("non-zero anchor yields a particular solution");
-        let left = endpoint(&knots, degree, false);
-        let value_row = bspline_endpoint_value_row(&knots, degree, left).expect("value row");
-        let deriv_row = bspline_endpoint_derivative_row(&knots, degree, left).expect("deriv row");
+        let value_row = bspline_endpoint_row(&knots, degree, 0, false).expect("value row");
+        let deriv_row = bspline_endpoint_row(&knots, degree, 1, false).expect("deriv row");
         assert!(
             (value_row.dot(&beta_p) - anchor).abs() < 1e-10,
             "offset value at endpoint = {} (want {anchor})",
@@ -4129,9 +3243,8 @@ mod anchor_offset_tests {
             .expect("offset solve")
             .expect("non-zero anchors yield a particular solution");
         for (right, want) in [(false, a_left), (true, a_right)] {
-            let x = endpoint(&knots, degree, right);
-            let v = bspline_endpoint_value_row(&knots, degree, x).expect("value row");
-            let d = bspline_endpoint_derivative_row(&knots, degree, x).expect("deriv row");
+            let v = bspline_endpoint_row(&knots, degree, 0, right).expect("value row");
+            let d = bspline_endpoint_row(&knots, degree, 1, right).expect("deriv row");
             assert!((v.dot(&beta_p) - want).abs() < 1e-10, "value at endpoint");
             assert!(d.dot(&beta_p).abs() < 1e-9, "slope at endpoint");
         }

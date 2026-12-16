@@ -14,7 +14,7 @@
 //! coverage returns to nominal. This test fails if the pipeline's σ̂ (via the
 //! scale or the EDF feeding it) collapses again.
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

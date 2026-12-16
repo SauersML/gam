@@ -11,8 +11,9 @@
 //! smooth whose length scale is optimized, and the issue's caps. Both carry
 //! `WigglePenaltyConfig::cubic_triple_operator_default()` as the link wiggle.
 
-use super::entry::fit_model;
-use super::request::{FitRequest, FitResult, GaussianLocationScaleFitRequest, LinkWiggleConfig};
+use super::fit_model;
+use super::LinkWiggleFormulaSpec;
+use super::request::{FitRequest, FitResult, GaussianLocationScaleFitRequest};
 use crate::custom_family::BlockwiseFitOptions;
 use crate::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
 use gam_solve::model_types::CurvatureAdmissibility;
@@ -112,9 +113,9 @@ fn termspec(request: Request) -> TermCollectionSpec {
     }
 }
 
-fn default_link_wiggle() -> LinkWiggleConfig {
+fn default_link_wiggle() -> LinkWiggleFormulaSpec {
     let cfg = WigglePenaltyConfig::cubic_triple_operator_default();
-    LinkWiggleConfig {
+    LinkWiggleFormulaSpec {
         degree: cfg.degree,
         num_internal_knots: cfg.num_internal_knots,
         penalty_orders: cfg.penalty_orders,
@@ -125,7 +126,7 @@ fn default_link_wiggle() -> LinkWiggleConfig {
 fn fit(
     request: Request,
     table: &Table,
-    wiggle: Option<LinkWiggleConfig>,
+    wiggle: Option<LinkWiggleFormulaSpec>,
 ) -> GaussianLocationScaleFitResult {
     let label = format!(
         "{}, {}",

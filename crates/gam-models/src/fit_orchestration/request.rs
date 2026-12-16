@@ -1,13 +1,5 @@
 use super::*;
 
-#[derive(Clone, Debug)]
-pub struct LinkWiggleConfig {
-    pub degree: usize,
-    pub num_internal_knots: usize,
-    pub penalty_orders: Vec<usize>,
-    pub double_penalty: bool,
-}
-
 /// Configuration for the second-stage binomial-mean wiggle fit appended to a
 /// standard pilot. The blockwise refit options live inside this struct so the
 /// pilot config (`link_kind` + `wiggle`) and its required `refit_options` can
@@ -18,7 +10,7 @@ pub struct LinkWiggleConfig {
 #[derive(Clone)]
 pub struct StandardBinomialWiggleConfig {
     pub link_kind: InverseLink,
-    pub wiggle: LinkWiggleConfig,
+    pub wiggle: LinkWiggleFormulaSpec,
     pub refit_options: BlockwiseFitOptions,
 }
 
@@ -43,7 +35,7 @@ pub struct StandardFitRequest<'a> {
 pub struct GaussianLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: GaussianLocationScaleTermSpec,
-    pub wiggle: Option<LinkWiggleConfig>,
+    pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -51,7 +43,7 @@ pub struct GaussianLocationScaleFitRequest<'a> {
 pub struct BinomialLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: BinomialLocationScaleTermSpec,
-    pub wiggle: Option<LinkWiggleConfig>,
+    pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -66,7 +58,7 @@ pub struct DispersionLocationScaleFitRequest<'a> {
 pub struct SurvivalLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: SurvivalLocationScaleTermSpec,
-    pub wiggle: Option<LinkWiggleConfig>,
+    pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
 
@@ -144,51 +136,6 @@ pub enum FitRequest<'a> {
     TransformationNormal(TransformationNormalFitRequest<'a>),
 }
 
-impl FitRequest<'_> {
-    /// Refuses a term with a shape or coefficient bounds in the models that solve for several
-    /// blocks of coefficients: a term's inequalities reach the solver of a standard fit only.
-    pub(crate) fn refuse_restricted_terms(&self) -> Result<(), WorkflowError> {
-        let (model, specs) = match self {
-            Self::Standard(_) => return Ok(()),
-            Self::GaussianLocationScale(GaussianLocationScaleFitRequest { spec, .. }) => {
-                ("a model with a noise formula", vec![&spec.meanspec, &spec.log_sigmaspec])
-            }
-            Self::BinomialLocationScale(BinomialLocationScaleFitRequest { spec, .. }) => {
-                ("a model with a noise formula", vec![&spec.thresholdspec, &spec.log_sigmaspec])
-            }
-            Self::DispersionLocationScale(DispersionLocationScaleFitRequest { spec, .. }) => {
-                ("a model with a noise formula", vec![&spec.meanspec, &spec.log_dispspec])
-            }
-            Self::SurvivalLocationScale(SurvivalLocationScaleFitRequest { spec, .. }) => {
-                ("a survival model", vec![&spec.thresholdspec, &spec.log_sigmaspec])
-            }
-            Self::SurvivalTransformation(SurvivalTransformationFitRequest { spec, .. }) => {
-                ("a survival model", vec![&spec.covariate_spec])
-            }
-            Self::BernoulliMarginalSlope(BernoulliMarginalSlopeFitRequest { spec, .. }) => {
-                ("a marginal-slope model", vec![&spec.marginalspec, &spec.slopespec])
-            }
-            Self::SurvivalMarginalSlope(SurvivalMarginalSlopeFitRequest { spec, .. }) => {
-                ("a marginal-slope model", vec![&spec.marginalspec, &spec.slopespec])
-            }
-            Self::LatentSurvival(LatentSurvivalFitRequest { spec, .. }) => {
-                ("a survival model with frailty", vec![&spec.meanspec])
-            }
-            Self::LatentBinary(LatentBinaryFitRequest { spec, .. }) => {
-                ("a binary model with frailty", vec![&spec.meanspec])
-            }
-            Self::TransformationNormal(request) => {
-                ("a transformation-normal model", vec![&request.covariate_spec])
-            }
-        };
-        for spec in specs {
-            spec.refuse_restricted_terms(model)
-                .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-        }
-        Ok(())
-    }
-}
-
 pub struct StandardFitResult {
     pub fit: UnifiedFitResult,
     pub design: TermCollectionDesign,
@@ -207,6 +154,8 @@ pub struct StandardFitResult {
     /// loop reads the fitted resolution, its data support and its next
     /// refinement from these specs (see [`gam_terms::smooth::AdaptiveResolution`]).
     pub adaptive_bases: Vec<Option<gam_terms::smooth::SmoothBasisSpec>>,
+    /// The fit stopped at its Laplace evidence ([`FitOptions::evidence_only`]).
+    pub evidence_only: bool,
     pub kappa_timing: Option<SpatialLengthScaleOptimizationTiming>,
     pub saved_link_state: FittedLinkState,
     pub wiggle_knots: Option<Array1<f64>>,
@@ -219,6 +168,22 @@ pub struct StandardFitResult {
     /// evaluate the warp basis at the frozen index `η̂` the fit pinned it at,
     /// rather than at the de-aliased base predictor.
     pub wiggle_saved_index_shift: Option<Vec<f64>>,
+}
+
+impl StandardFitResult {
+    /// The strengths the fit ended at ([`FitOptions::start_log_strengths`]),
+    /// where its smoothing parameters are those of its design's penalty blocks.
+    pub(super) fn log_strengths(&self) -> Option<Vec<f64>> {
+        let blocks = &self.design.penaltyinfo;
+        let log_lambdas = &self.fit.log_lambdas;
+        (log_lambdas.len() == blocks.len()).then(|| {
+            log_lambdas
+                .iter()
+                .zip(blocks)
+                .map(|(log_lambda, block)| log_lambda - block.penalty.normalization_scale.ln())
+                .collect()
+        })
+    }
 }
 
 /// The basis of every smooth term of `spec` that carries an adaptive
@@ -599,6 +564,12 @@ pub struct FitConfig {
     /// evidence-backed resolution for that smooth only. This is in-process
     /// orchestration state, never a user knob or environment setting.
     pub adaptive_resolution: Option<Vec<Option<gam_terms::smooth::AdaptiveResolution>>>,
+    /// Whether that loop still compares sizes, so the fit needs its evidence
+    /// alone ([`FitOptions::evidence_only`]).
+    pub evidence_only: bool,
+    /// The strengths that loop's last fit ended at
+    /// ([`FitOptions::start_log_strengths`]).
+    pub start_log_strengths: Option<Vec<f64>>,
     /// Whether the fit computes and publishes a coefficient covariance (and the
     /// standard errors derived from it). `None` keeps each family's own
     /// default, which for every path that reaches this field today is "yes";
@@ -681,6 +652,8 @@ impl Default for FitConfig {
             smooths: Vec::new(),
             persistent_warm_start_store: None,
             adaptive_resolution: None,
+            evidence_only: false,
+            start_log_strengths: None,
         }
     }
 }

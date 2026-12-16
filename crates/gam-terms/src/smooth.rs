@@ -59,6 +59,9 @@ pub use adaptive_resolution::{
     levels_of_one_smooth, realized_basis_nests, refined_adaptive_resolution, starting_resolution,
 };
 
+mod bspline_size;
+pub use bspline_size::{WorkingData, needed_internal_knots};
+
 mod design_freezing;
 pub use design_freezing::freeze_term_collection_from_design;
 

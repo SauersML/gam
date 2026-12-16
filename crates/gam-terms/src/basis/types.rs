@@ -35,10 +35,10 @@ pub use gam_problem::{BasisError, CovariateSpan};
 // Unified Basis Generation API
 // ============================================================================
 
-/// Options for basis generation, controlling derivative order.
+/// Which functions `create_basis` evaluates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BasisOptions {
-    /// Derivative order: 0 = value (default), 1 = first derivative, 2 = second derivative
+    /// Derivative order; 0 is the value.
     pub derivative_order: usize,
     /// Basis family to evaluate.
     pub basis_family: BasisFamily,
@@ -84,8 +84,6 @@ pub enum BasisFamily {
     /// Standard B-splines.
     #[default]
     BSpline,
-    /// M-splines: normalized B-splines, M_i = ((k+1)/(t_{i+k+1}-t_i)) B_i.
-    MSpline,
     /// I-splines: integrated M-splines, implemented by right-cumulative
     /// sums of B-splines at degree k+1.
     ISpline,
@@ -2688,23 +2686,13 @@ pub(crate) fn orthogonality_transform_from_cross_and_gram(
     // ≥ k - q is always positive when k > q. The constraint nullspace is a
     // property of M alone; conditioning of the design only matters for the
     // downstream stabilization of B*K_raw.
-    let k = constraint_cross.nrows();
-    if k == 0 {
+    if constraint_cross.nrows() == 0 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
     }
-    let (transform_raw, rank) =
-        rrqr_nullspace_basis(constraint_cross).map_err(BasisError::LinalgError)?;
-    if rank >= k || transform_raw.ncols() == 0 {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "orthogonality_transform_from_cross_and_gram",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: constraint_cross.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            gram_spectrum: "not computed (structural cross-rank collapse: null(Mᵀ) is empty, \
-                            so no constrained design exists to eigendecompose)"
-                .to_string(),
-        });
-    }
+    let transform_raw = constraint_nullspace(
+        &constraint_cross.view(),
+        "orthogonality_transform_from_cross_and_gram",
+    )?;
 
     // Restrict K_raw to the directions the design actually spans. If the
     // constrained Gram K_raw^T G K_raw is rank-deficient (because some

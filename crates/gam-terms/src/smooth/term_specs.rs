@@ -1088,23 +1088,34 @@ impl TermCollectionSpec {
         })
     }
 
-    /// Refuses a term with coefficient bounds or a shape, for a model whose solver takes no
-    /// inequalities and would fit as if the formula did not ask for them.
-    pub fn refuse_restricted_terms(&self, model: &str) -> Result<(), String> {
-        let bounded = self.linear_terms.iter().find(|term| {
+    /// The terms whose coefficients are restricted to less than the whole space:
+    /// a linear term with a box or a [`LinearCoefficientGeometry::Bounded`]
+    /// interval, and a smooth with a shape.
+    fn constrained_terms(&self) -> impl Iterator<Item = &str> {
+        let linear = self.linear_terms.iter().filter(|term| {
             term.coefficient_min.is_some()
                 || term.coefficient_max.is_some()
                 || matches!(term.coefficient_geometry, LinearCoefficientGeometry::Bounded { .. })
         });
-        let shaped = self.smooth_terms.iter().find(|term| !term.shape.is_none());
-        let (what, name) = match (bounded, shaped) {
-            (Some(term), _) => ("coefficient bounds", &term.name),
-            (None, Some(term)) => ("shape", &term.name),
-            (None, None) => return Ok(()),
-        };
+        let smooth = self.smooth_terms.iter().filter(|term| !term.shape.is_none());
+        linear.map(|term| term.name.as_str()).chain(smooth.map(|term| term.name.as_str()))
+    }
+
+    /// Refuses the constrained terms of `specs`, for a model whose solver reads no term
+    /// constraints and would fit the coefficients as if they were free.
+    pub fn refuse_constrained_terms<'a>(
+        specs: impl IntoIterator<Item = &'a Self>,
+        model: &str,
+    ) -> Result<(), String> {
+        let terms: BTreeSet<&str> =
+            specs.into_iter().flat_map(Self::constrained_terms).collect();
+        if terms.is_empty() {
+            return Ok(());
+        }
         Err(format!(
-            "{model} cannot hold the {what} of the term '{name}'; only a standard fit with a fixed \
-             link can"
+            "{model} does not support constrained terms, and these are constrained: {}. Remove \
+             shape=, min=/max=, bounded(), nonnegative() or nonpositive() from them",
+            terms.into_iter().collect::<Vec<_>>().join(", ")
         ))
     }
 
@@ -4032,24 +4043,6 @@ pub(crate) fn tensor_product_design_from_sparse_marginals(
     })
 }
 
-pub(crate) fn dense_local_margin_to_sparse(
-    dense: &Array2<f64>,
-) -> Result<SparseColMat<usize, f64>, BasisError> {
-    let expected_row_nnz = dense.ncols().min(4);
-    let mut triplets =
-        Vec::<Triplet<usize, usize, f64>>::with_capacity(dense.nrows() * expected_row_nnz);
-    for ((row, col), &value) in dense.indexed_iter() {
-        if value != 0.0 {
-            triplets.push(Triplet::new(row, col, value));
-        }
-    }
-    SparseColMat::try_new_from_triplets(dense.nrows(), dense.ncols(), &triplets).map_err(|e| {
-        BasisError::SparseCreation(format!(
-            "failed to convert tensor marginal design to sparse form: {e:?}"
-        ))
-    })
-}
-
 /// `S₁ ⊗ S₂ ⊗ …`, the product over the margins of a tensor smooth.
 fn tensor_quadratic(parts: &[&ConstructiveQuadratic]) -> ConstructiveQuadratic {
     let (first, rest) = parts.split_first().expect("a tensor smooth has margins");
@@ -4675,18 +4668,10 @@ pub(crate) fn build_tensor_bspline_basis(
         // marginal cache used by `tensor_product_design_from_marginals`
         // and `TensorProductDesignOperator`.
         let dense_marginal = built.design.to_dense();
-        let sparse_view: Option<SparseColMat<usize, f64>> = match built.design.as_sparse() {
-            Some(sd) => {
-                let inner: &SparseColMat<usize, f64> = sd;
-                Some(inner.clone())
-            }
-            None => match (&marginalspec.knotspec, marginal_periodic) {
-                (BSplineKnotSpec::PeriodicUniform { .. }, _) | (_, Some(_)) => {
-                    Some(dense_local_margin_to_sparse(&dense_marginal)?)
-                }
-                _ => None,
-            },
-        };
+        let sparse_view = built.design.as_sparse().map(|sparse| {
+            let inner: &SparseColMat<usize, f64> = sparse;
+            inner.clone()
+        });
         marginal_sparse.push(sparse_view);
         marginal_designs.push(dense_marginal);
         // A periodic margin carries the plain derivative roughness `∮(f^{(m)})²`,

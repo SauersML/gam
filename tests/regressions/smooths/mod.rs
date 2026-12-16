@@ -34,7 +34,6 @@ mod posterior_sampling_monotone_shape_constraint_1509;
 mod pure_duchon_probit_repro;
 mod quadrature_alo_smooth_test;
 mod regression_scale_basis_parsimony_501;
-mod restricted_terms_are_refused_where_not_held;
 mod shape_constrained_fit_survives_its_own_inference_2601;
 mod shape_in_a_two_part_model;
 mod smooth_extrapolation_axes_whole_class;

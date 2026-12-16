@@ -72,7 +72,7 @@
 //! enforces rather than a claim in a filename.
 #![cfg(test)]
 
-use super::entry::fit_from_formula;
+use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;

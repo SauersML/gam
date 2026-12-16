@@ -3453,8 +3453,7 @@ pub(crate) fn penalized_multinomial_formula_parts(
     reject_unsupported_multinomial_config(config)?;
     let (raw_spec, design, y_col, response_name, y_kind) =
         build_formula_design_for_multinomial(formula, data, config)?;
-    raw_spec
-        .refuse_restricted_terms("a multinomial model")
+    TermCollectionSpec::refuse_constrained_terms([&raw_spec], "a multinomial model")
         .map_err(EstimationError::InvalidInput)?;
     // Freeze the data-derived basis state (B-spline knot vectors, by-factor
     // level sets, spatial centers, residualization charts) from the fit design back onto the spec. The raw geometry spec

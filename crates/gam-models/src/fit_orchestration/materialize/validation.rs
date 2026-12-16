@@ -26,15 +26,7 @@ pub(crate) fn reject_marginal_slope_controls_for_transformation_normal(
 /// Reject `timewiggle(...)` / `survmodel(...)` in a formula whose response is
 /// not `Surv(...)`.
 ///
-/// These two DSL controls only have meaning under the survival likelihood: a
-/// `timewiggle(...)` term parameterizes the time-varying baseline-hazard /
-/// log-cumulative-hazard surface, and `survmodel(...)` selects the survival
-/// likelihood mode. Both are read exclusively by `materialize_survival`. When
-/// the main formula has no `Surv(...)` response, leaving them unguarded means
-/// the term is parsed and option-validated and then dropped on the floor —
-/// the contract violation reported in #371. We error instead, with the same
-/// "only supported in the main survival formula" phrasing the auxiliary-formula
-/// path already uses.
+/// Only `materialize_survival` reads them, so they would be dropped (#371).
 pub(crate) fn reject_survival_only_terms_for_nonsurvival(
     parsed: &ParsedFormula,
 ) -> Result<(), WorkflowError> {
@@ -57,38 +49,8 @@ pub(crate) fn reject_survival_only_terms_for_nonsurvival(
     Ok(())
 }
 
-/// Reject an explicitly-requested survival-only `FitConfig` knob when the
-/// response is not `Surv(...)`.
-///
-/// Two knobs qualify, and they qualify for the same reason: both are read
-/// exclusively inside `materialize_survival`, and both are `Option`-typed, so
-/// "the caller asked for this" is carried by the type instead of guessed from a
-/// value.
-///
-/// * `survival_likelihood` selects the likelihood mode.
-/// * `survival_time_anchor` names the baseline time-basis centering anchor
-///   (#2631). It reached this struct as part of collapsing the anchor rule to one
-///   place; the CLI had always refused `--survival-time-anchor` without a
-///   `Surv(...)` response, and the engine must refuse it identically or the two
-///   front ends disagree again — this time about which configurations are legal.
-///
-
-/// `survival_likelihood` selects the survival likelihood mode
-/// (`"transformation"`, `"location-scale"`, `"weibull"`, `"marginal-slope"`,
-/// `"latent"`, `"latent-binary"`, …) and is read *exclusively* inside
-/// `materialize_survival`. When the main formula has no `Surv(...)` response the
-/// survival materializer is never reached, so a survival-only knob like
-/// `survival_likelihood="weibull"` is parsed, validated, and then dropped on the
-/// floor — the request silently degrades to an ordinary Gaussian GAM (#1767),
-/// the same silent-no-op contract violation as the survival-only *terms* guarded
-/// by [`reject_survival_only_terms_for_nonsurvival`].
-///
-/// `survival_likelihood` is now `Option<String>` defaulting to `None` at every
-/// entrance (#2301): the single canonical default (`"transformation"`) is
-/// resolved at the `Surv(...)` seam, not stored. So `None` is unambiguously
-/// "unset" (allowed through), and ANY `Some(mode)` is an explicit request that
-/// must be rejected on a non-survival response — the type carries the intent, so
-/// this seam no longer has to guess default-vs-explicit from a string value.
+/// Reject a survival-only setting when the response is not `Surv(...)`: only
+/// `materialize_survival` reads it, so an ordinary GAM would be fitted (#1767, #2631).
 pub(crate) fn reject_survival_only_config_for_nonsurvival(
     config: &FitConfig,
 ) -> Result<(), WorkflowError> {
@@ -103,11 +65,6 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
             ),
         });
     }
-    // The baseline, follow-up time basis and time-varying block settings are
-    // read only by `materialize_survival`. On a non-survival response they would
-    // be dropped and an ordinary GAM fitted. The CLI refused them, but a
-    // `gamfit.fit` call or a Rust caller did not, so the refusal lives here,
-    // where every front end arrives.
     let defaults = FitConfig::default();
     let survival_only_settings: Vec<&str> = [
         ("baseline_scale", config.baseline_scale.is_some()),
@@ -155,15 +112,6 @@ pub(crate) fn reject_survival_only_config_for_nonsurvival(
             ),
         });
     }
-    // `survival_likelihood` is `None` by default across every entrance (#2301):
-    // the sole canonical default is resolved to `"transformation"` at the
-    // `Surv(...)` seam, not stored here. So `None` is genuinely "unset" and must
-    // not poison ordinary GAM materialization, while ANY explicit `Some(mode)`
-    // on a non-survival response is a survival knob that only
-    // `materialize_survival` reads — it would be silently dropped, degrading the
-    // fit to an ordinary GAM (#1767). Reject it, exactly as the survival-only
-    // formula terms are rejected. Carrying intent in the `Option` is what lets
-    // this seam distinguish default from explicit without guessing.
     let Some(mode) = config.survival_likelihood.as_deref() else {
         return Ok(());
     };

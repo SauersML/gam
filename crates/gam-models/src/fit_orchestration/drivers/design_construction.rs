@@ -139,6 +139,18 @@ fn fit_term_collection_on_realized_design(
         );
     }
     let base_fit_opts = adaptive_fit_options_base(options, design);
+    let carried_start = options
+        .start_log_strengths
+        .as_ref()
+        .filter(|start| start.len() == design.penaltyinfo.len())
+        .map(|start| {
+            start
+                .iter()
+                .zip(&design.penaltyinfo)
+                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
+                .collect::<Vec<_>>()
+        });
+    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -3429,7 +3441,6 @@ fn fit_bounded_term_collection_with_design(
                 // Boundary adapter: `penalized_hessian` storage is now
                 // `UnscaledPrecision`.
                 penalized_hessian: penalized_hessian.clone().into(),
-                reparam_qs: None,
                 dispersion,
                 factorized_standard_errors: None,
                 smoothing_correction_factorized: None,
@@ -3903,34 +3914,6 @@ fn evaluate_joint_reml_efs_at_theta(
         "evaluate_joint_reml_efs_at_theta",
         design_revision,
     )
-}
-
-fn exact_joint_spatial_outer_hessian_available(
-    family: &LikelihoodSpec,
-    design: &TermCollectionDesign,
-) -> bool {
-    // Every supported response (Gaussian, Binomial-*, Poisson, Tweedie,
-    // NegativeBinomial, Beta, Gamma, inverse Gaussian, Royston-Parmar) routes
-    // through the unified evaluator's outer-Hessian path, which chooses the
-    // matrix-free operator representation when dense assembly is too large.
-    // Match every response explicitly so any future family addition (which
-    // may not yet provide outer-Hessian ingredients) forces an authoring
-    // decision here rather than silently inheriting `true`.
-    let family_supported = match &family.response {
-        ResponseFamily::Gaussian
-        | ResponseFamily::Binomial
-        | ResponseFamily::Poisson
-        | ResponseFamily::Tweedie { .. }
-        | ResponseFamily::NegativeBinomial { .. }
-        | ResponseFamily::Beta { .. }
-        | ResponseFamily::Gamma
-        | ResponseFamily::InverseGaussian
-        | ResponseFamily::StudentT { .. }
-        | ResponseFamily::RoystonParmar => true,
-    };
-    // A design with zero columns has no joint outer-Hessian to compute;
-    // the analytic path is only meaningful for non-empty parameter blocks.
-    family_supported && design.design.ncols() > 0
 }
 
 fn try_build_spatial_term_log_kappa_derivativeinfo(

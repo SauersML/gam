@@ -14,7 +14,7 @@ use gam_linalg::faer_ndarray::FaerEigh;
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, drop_zero_weight_rows};
 use gam_models::inference::model::FittedModel;
-use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
+use gam_models::fit_orchestration::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
 use gam_terms::inference::formula_dsl::formula_with_response;
@@ -239,9 +239,10 @@ pub fn fit_response_geometry(
         &gaussian_identity(&fit_config),
     )
     .map_err(ResponseGeometryError::Fit)?;
-    if let Some(spec) = &payload.resolved_termspec {
-        spec.refuse_restricted_terms("a response-geometry model")?;
-    }
+    TermCollectionSpec::refuse_constrained_terms(
+        &payload.resolved_termspec,
+        "a response-geometry model",
+    )?;
     if design.affine_offset.iter().any(|value| *value != 0.0) {
         return Err(ResponseGeometryError::Invalid(
             "a smooth with a non-zero anchor is not supported with response_geometry: the anchor \
@@ -607,7 +608,7 @@ mod tests {
             .expect("the shape would not be held")
             .to_string();
         assert!(
-            refusal.contains("a response-geometry model cannot hold the shape of"),
+            refusal.contains("a response-geometry model does not support constrained terms"),
             "{refusal}"
         );
     }
