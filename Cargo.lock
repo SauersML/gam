@@ -3635,7 +3635,6 @@ dependencies = [
  "libm",
  "log",
  "ndarray 0.17.2",
- "rayon",
  "serde",
  "serde_json",
  "tempfile",
