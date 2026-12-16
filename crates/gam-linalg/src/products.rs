@@ -292,9 +292,6 @@ pub fn fast_av<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     a: &ArrayBase<S1, Ix2>,
     v: &ArrayBase<S2, Ix1>,
 ) -> Array1<f64> {
-    if let Some(out) = gpu_dispatch().and_then(|d| d.try_fast_av(a.view(), v.view())) {
-        return out;
-    }
     let mut out = Array1::zeros(a.nrows());
     fast_av_into(a, v, &mut out);
     out
@@ -346,9 +343,6 @@ pub fn fast_atv<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     a: &ArrayBase<S1, Ix2>,
     v: &ArrayBase<S2, Ix1>,
 ) -> Array1<f64> {
-    if let Some(out) = gpu_dispatch().and_then(|d| d.try_fast_atv(a.view(), v.view())) {
-        return out;
-    }
     let mut out = Array1::zeros(a.ncols());
     fast_atv_into(a, v, &mut out);
     out
