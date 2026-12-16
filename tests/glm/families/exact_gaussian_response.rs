@@ -129,6 +129,27 @@ fn an_exact_fit_has_no_criterion_2595() {
     }
 }
 
+/// A tensor has penalties for its curvature and for each part of what that leaves. A plane has
+/// the two slopes but no part in `x z`, so the penalty of that part does not give way.
+#[test]
+fn an_exact_plane_takes_three_degrees_of_freedom_2663() {
+    let point = |i: usize| [(i / 12) as f64 * 2.0 / 11.0 - 1.0, (i % 12) as f64 * 1.6 / 11.0 - 0.8];
+    let [x, z] = [0, 1].map(|axis| (0..144).map(|i| point(i)[axis]).collect::<Vec<f64>>());
+    let y: Vec<f64> = x.iter().zip(&z).map(|(x, z)| 0.5 + 1.25 * x - 0.75 * z).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    let fit = fit_standard("y ~ te(x, z)", &data, &config("gaussian"));
+    assert_no_criterion(&fit.fit, "te(x, z)");
+    assert_eq!(fit.fit.standard_deviation, 0.0);
+    let rho = &fit.fit.log_lambdas;
+    let free = rho.iter().filter(|rho| **rho == LOG_STRENGTH_MIN).count();
+    assert!(0 < free && free < rho.len(), "{rho}");
+    let edf = fit.fit.edf_total().expect("the degrees of freedom");
+    assert!((edf - 3.0).abs() < 1e-5, "{edf} degrees of freedom");
+    for (fitted, y) in fit.design.design.dot(&fit.fit.beta).iter().zip(&y) {
+        assert!((fitted - y).abs() < 1e-9, "{fitted} is not {y}");
+    }
+}
+
 #[test]
 fn a_fit_with_noise_has_a_criterion_2595() {
     let x: Vec<f64> = grid(80).iter().map(|x| 2.0 * x - 1.0).collect();

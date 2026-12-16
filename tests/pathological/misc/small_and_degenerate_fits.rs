@@ -5,7 +5,7 @@ use crate::common::{config, dataset, eta_at, fit_standard, grid, numbers, table}
 use gam::families::fit_orchestration::WorkflowError;
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
-use gam::{FitResult, StandardFitResult, fit_from_formula};
+use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::TAU;
 
 const MODELS: [(&str, &str); 12] = [
@@ -131,6 +131,25 @@ fn small_fits_are_finite_and_repeatable() {
         }
     }
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+/// One response was a degenerate binomial one if no family was named, and one `x` a constant
+/// covariate otherwise. Rows without weight do not count.
+#[test]
+fn a_single_row_is_refused_as_too_few_rows() {
+    let row = dataset(&[("x", &[0.5]), ("y", &[1.0])]);
+    let y = [0.0, 1.0, 0.0, 1.0];
+    let counted = dataset(&[("x", &grid(4)), ("y", &y), ("w", &[1.0, 0.0, 0.0, 0.0])]);
+    let weighted = FitConfig { weight_column: Some("w".to_string()), ..FitConfig::default() };
+    let spread = FitConfig { noise_formula: Some("s(x)".to_string()), ..config("gaussian") };
+    let mut cases = vec![(&counted, weighted), (&row, spread), (&row, FitConfig::default())];
+    cases.extend(["binomial", "gaussian", "poisson"].map(|family| (&row, config(family))));
+    for (data, config) in cases {
+        let what = format!("{:?}, {} rows", config.family, data.values.nrows());
+        let error = fit_from_formula("y ~ s(x)", data, &config).err();
+        let error = error.unwrap_or_else(|| panic!("{what}: fitted")).to_string();
+        assert!(error.contains("too few rows"), "{what}: {error}");
+    }
 }
 
 /// Twenty functions of 12 rows, and a product of two default bases on 15.
