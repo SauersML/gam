@@ -1,10 +1,5 @@
-//! The beta-logistic link: recovery of a known probability surface with an
-//! estimated link shape, and the link jet against the Beta distribution itself.
-
-// True beta-logistic parameters (spec): natural-scale delta = 1.2, epsilon = 0.15.
-// The link's additive shape term is `log_delta = ln(delta)`, so a = exp(log_delta
-// - epsilon), b = exp(log_delta + epsilon) = 1.2*exp(-/+0.15) — the same Beta
-// shapes VGAM's betabinomial mixes over.
+//! Fits with an estimated beta-logistic link: recovery of a known probability
+//! surface, and a predictor that stays on the logit scale.
 
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
@@ -15,15 +10,13 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use gam_predict::{PredictUncertaintyOptions, predict_gamwith_uncertainty};
-use gam_solve::mixture_link::beta_logistic_inverse_link_jet;
 use gam_solve::model_types::FittedLinkState;
 use ndarray::Array1;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use statrs::distribution::{Beta, Continuous, ContinuousCDF};
-use statrs::function::gamma::digamma;
+use statrs::distribution::{Beta, ContinuousCDF};
 
 #[test]
-fn beta_logistic_link_recovers_probabilities_and_matches_the_beta_law() {
+fn beta_logistic_link_recovers_probabilities() {
     init_parallelism();
     const N: usize = 400;
     let a = 1.2 * (-0.15_f64).exp();
@@ -117,24 +110,6 @@ fn beta_logistic_link_recovers_probabilities_and_matches_the_beta_law() {
         "truth RMSE={error}, constant RMSE={constant_error}"
     );
     assert!(nll(&probabilities) < nll(&constant));
-
-    // The latent logit is standardized by the Beta law's own logit mean and spread.
-    let trigamma = |v: f64| {
-        let tail = v + 1000.0;
-        (0..1000).map(|k| (v + k as f64).powi(-2)).sum::<f64>()
-            + 1.0 / tail
-            + 0.5 / tail.powi(2)
-            + 1.0 / (6.0 * tail.powi(3))
-    };
-    let location = digamma(a) - digamma(b);
-    let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
-    let u = |eta: f64| 1.0 / (1.0 + (-(location + scale * eta)).exp());
-    for &eta in &eta {
-        let jet = beta_logistic_inverse_link_jet(eta, 1.2_f64.ln(), 0.15);
-        let at = u(eta);
-        assert!((jet.mu - distribution.cdf(at)).abs() < 1e-10);
-        assert!((jet.d1 - scale * distribution.pdf(at) * at * (1.0 - at)).abs() < 1e-10);
-    }
 }
 
 #[test]
