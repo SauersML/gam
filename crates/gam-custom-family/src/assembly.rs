@@ -180,42 +180,6 @@ fn joint_operator(
     }
 }
 
-/// gam#2945 positive controls, for tests only: nothing outside a test sets it. An outer
-/// finite-difference gate must show that it catches a missing second-order completion term, so a test
-/// can omit one term from every value+gradient+Hessian evaluation in this process until it clears the
-/// setting. Unset, the check is one atomic read per such evaluation and changes nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompletionCurvatureAblation {
-    /// Omit `∂²C/∂ψ_i∂ψ_j|_β` from each ψ pair's drift.
-    PsiPair,
-    /// Omit `∂_ψ D_β C[v]` from the fixed-drift derivative.
-    BetaPsi,
-}
-
-static COMPLETION_CURVATURE_ABLATION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-impl CompletionCurvatureAblation {
-    fn code(self) -> u8 {
-        match self {
-            Self::PsiPair => 1,
-            Self::BetaPsi => 2,
-        }
-    }
-}
-
-/// Set or clear the [`CompletionCurvatureAblation`] every later Hessian evaluation in this process reads.
-/// For tests only.
-pub fn set_completion_curvature_ablation(term: Option<CompletionCurvatureAblation>) {
-    COMPLETION_CURVATURE_ABLATION.store(
-        term.map_or(0, CompletionCurvatureAblation::code),
-        std::sync::atomic::Ordering::SeqCst,
-    );
-}
-
-pub(crate) fn completion_curvature_ablated(term: CompletionCurvatureAblation) -> bool {
-    COMPLETION_CURVATURE_ABLATION.load(std::sync::atomic::Ordering::SeqCst) == term.code()
-}
-
 /// Whether the criterion's log-determinant is the projected one, `½ log|Zᵀ M Z|₊` on the inner
 /// mode's active face (`Z = I` when no row is active).
 ///

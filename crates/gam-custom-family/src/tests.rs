@@ -6864,6 +6864,8 @@ mod joint_hessian_drift_fd_979;
 mod residual_summand_floor_2976;
 mod walk_endpoint_mode_2627;
 
+mod completion_psi_partials_2945;
+
 // ── `D_β H_Φ`: the Jeffreys curvature's own β-drift (#2765) ─────────────────
 //
 // The outer criterion folds `H_Φ` into `½ log|H + S_λ + H_Φ|`, so its analytic

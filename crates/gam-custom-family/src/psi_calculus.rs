@@ -396,9 +396,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let total = self.total();
         if let Some((jeffreys, along)) = jeffreys {
             let mixed = mixed.unwrap_or_else(|| dense_drift(&row.hessian));
-            let completion = self.completion_priced
-                && !completion_curvature_ablated(CompletionCurvatureAblation::PsiPair);
-            let motion = jeffreys.psi_pair(i, along, &mixed, completion)?;
+            let motion = jeffreys.psi_pair(i, along, &mixed, self.completion_priced)?;
             row.objective -= motion.value;
             row.score -= &motion.score;
             row.hessian = add_dense(Some(row.hessian), motion.curvature, total);
@@ -754,9 +752,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let Some(jeffreys) = self.jeffreys.as_ref() else {
             return Ok(likelihood);
         };
-        let completion = self.completion_priced
-            && !completion_curvature_ablated(CompletionCurvatureAblation::BetaPsi);
-        let drift = jeffreys.psi_drift(psi, direction, completion)?;
+        let drift = jeffreys.psi_drift(psi, direction, self.completion_priced)?;
         Ok(Some(add_dense(likelihood, drift, self.total())))
     }
 }
