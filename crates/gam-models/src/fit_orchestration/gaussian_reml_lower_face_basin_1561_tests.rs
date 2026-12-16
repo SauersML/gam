@@ -17,6 +17,10 @@
 //! control is a smooth signal whose optimum is interior, where the face value
 //! is above the optimum and nothing runs.
 //!
+//! The face says nothing about a basin inside the box. Where the trend penalty
+//! starts far out on its `λ → ∞` tail, the search has to follow the tail inward
+//! (`rho_optimizer/smoothing_tail.rs`); the last test holds a fit to that.
+//!
 //! The single declaration of this module in `fit_orchestration.rs` is
 //! `#[cfg(test)] mod ...;`, so this file is test-only.
 #![cfg(test)]
@@ -25,28 +29,26 @@ use super::entry::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_solve::model_types::{FaceProbe, FaceSearch, FaceValue};
+use gam_solve::model_types::{FaceProbe, FaceSearch, FaceValue, UnifiedFitResult};
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
 
-/// A Gaussian `duchon(x, k=20)` fit of `truth` on `n = 200` evenly spaced `x`
-/// with `N(0, noise_sd²)` noise, the probe record it published, and the truth
-/// RMSE of the fitted smooth on an interior grid with the truth's own RMS there
-/// (the error of a flat predictor).
-fn fit_duchon(truth: fn(f64) -> f64, noise_sd: f64) -> (FaceProbe, f64, f64) {
-    let n = 200usize;
-    let mut rng = StdRng::seed_from_u64(123);
-    let noise = Normal::new(0.0, noise_sd).expect("normal");
-    let x: Vec<f64> = (0..n).map(|i| i as f64 / (n as f64 - 1.0)).collect();
+/// The Gaussian fit of `formula` to `(x, y)`, with the truth RMSE of the fitted
+/// smooth on an interior grid and the truth's own RMS there (the error of a flat
+/// predictor).
+fn fit_smooth(
+    formula: &str,
+    x: &[f64],
+    y: &[f64],
+    truth: fn(f64) -> f64,
+) -> (UnifiedFitResult, f64, f64) {
     let rows = x
         .iter()
-        .map(|&t| {
-            let y = truth(t) + noise.sample(&mut rng);
-            StringRecord::from(vec![t.to_string(), y.to_string()])
-        })
+        .zip(y)
+        .map(|(t, y)| StringRecord::from(vec![t.to_string(), y.to_string()]))
         .collect();
     let headers = ["x", "y"].into_iter().map(String::from).collect();
     let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode");
@@ -57,15 +59,10 @@ fn fit_duchon(truth: fn(f64) -> f64, noise_sd: f64) -> (FaceProbe, f64, f64) {
     };
     let StandardFitResult {
         fit, resolvedspec, ..
-    } = match fit_from_formula("y ~ duchon(x, k=20)", &ds, &cfg).expect("gam duchon fit") {
+    } = match fit_from_formula(formula, &ds, &cfg).expect("gam duchon fit") {
         FitResult::Standard(standard) => standard,
         _ => panic!("expected a standard fit for a Gaussian Duchon smooth"),
     };
-    let probe = fit
-        .artifacts
-        .lower_face_probe
-        .clone()
-        .expect("the standard REML path's first search is probed at the lower face");
 
     let m = 201usize;
     let grid_x: Vec<f64> = (0..m).map(|i| 0.005 + 0.99 * i as f64 / (m as f64 - 1.0)).collect();
@@ -79,16 +76,34 @@ fn fit_duchon(truth: fn(f64) -> f64, noise_sd: f64) -> (FaceProbe, f64, f64) {
         grid_x.iter().zip(fitted.iter()).map(|(&t, &f)| (f - truth(t)).powi(2)).sum();
     let squared_truth: f64 = grid_x.iter().map(|&t| truth(t).powi(2)).sum();
     eprintln!(
-        "[1561-LOWER-FACE] probe {probe:?} reml {:?} log_lambdas {:?} edf {:?}",
+        "[1561-LOWER-FACE] {formula}: probe {:?} reml {:?} log_lambdas {:?} edf {:?}",
+        fit.artifacts.lower_face_probe,
         fit.reml_score(),
         fit.log_lambdas.to_vec(),
         fit.edf_total(),
     );
     (
-        probe,
+        fit,
         (squared_error / m as f64).sqrt(),
         (squared_truth / m as f64).sqrt(),
     )
+}
+
+/// `duchon(x, k=20)` on `n = 200` evenly spaced `x` with `N(0, noise_sd²)`
+/// noise, and the probe record it published.
+fn fit_duchon(truth: fn(f64) -> f64, noise_sd: f64) -> (FaceProbe, f64, f64) {
+    let n = 200usize;
+    let mut rng = StdRng::seed_from_u64(123);
+    let noise = Normal::new(0.0, noise_sd).expect("normal");
+    let x: Vec<f64> = (0..n).map(|i| i as f64 / (n as f64 - 1.0)).collect();
+    let y: Vec<f64> = x.iter().map(|&t| truth(t) + noise.sample(&mut rng)).collect();
+    let (fit, rmse, flat) = fit_smooth("y ~ duchon(x, k=20)", &x, &y, truth);
+    let probe = fit
+        .artifacts
+        .lower_face_probe
+        .clone()
+        .expect("the standard REML path's first search is probed at the lower face");
+    (probe, rmse, flat)
 }
 
 fn eight_periods(x: f64) -> f64 {
@@ -97,6 +112,10 @@ fn eight_periods(x: f64) -> f64 {
 
 fn one_period(x: f64) -> f64 {
     (2.0 * std::f64::consts::PI * x).sin()
+}
+
+fn one_and_three_periods(x: f64) -> f64 {
+    one_period(x) + 0.4 * one_period(3.0 * x)
 }
 
 /// The derived start certifies the `λ → ∞` plateau; the face is below it, the
@@ -149,4 +168,29 @@ fn a_face_above_the_certified_optimum_changes_nothing_1561() {
         probe.certified_criterion
     );
     assert_eq!(probe.second_search, FaceSearch::NotRun);
+}
+
+/// The derived start puts the trend penalty at `ln λ ≈ 1.7`, on a tail whose
+/// slope is below the criterion's resolution, and the optimum is near
+/// `ln λ = −12.5`, with the criterion 30 lower. A search that takes the tail for
+/// a minimum shrinks the trend away: truth RMSE 0.035 against 0.005 at the
+/// optimum. The noise is a fixed low-discrepancy sequence of standard deviation
+/// 0.07, so the data do not depend on a generator.
+#[test]
+fn a_trend_penalty_that_starts_on_its_tail_reaches_the_optimum() {
+    let n = 300usize;
+    let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 + 0.5) / n as f64).collect();
+    let y: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let uniform = ((i + 1) as f64 * golden).fract() - 0.5;
+            one_and_three_periods(t) + 0.07 * 12.0_f64.sqrt() * uniform
+        })
+        .collect();
+    let (fit, rmse, _) = fit_smooth("y ~ duchon(x, k=30)", &x, &y, one_and_three_periods);
+    assert!(rmse < 0.01, "truth RMSE {rmse}, log lambdas {:?}", fit.log_lambdas);
+    let certificate = fit.artifacts.criterion_certificate.as_ref().expect("a certified fit");
+    assert_eq!(certificate.hessian_psd(), Some(true), "{certificate:?}");
 }

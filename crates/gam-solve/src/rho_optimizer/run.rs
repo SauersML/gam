@@ -4562,7 +4562,47 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         clearance.cleared && clearance.interior_min_eigenvalue < -clearance.decided_at_resolution
     });
     result.saddle_escape_reseed = None;
+    // The quadratic model below cannot see a descent that only shows several
+    // e-folds in, so a point on a tail is judged by the tail's own law first.
+    let mut tail_descent = None;
     if certificate.is_stationary()
+        && let Some(hessian) = result.final_hessian.as_ref()
+        && let Some(gradient) = result.final_gradient()
+    {
+        let tails =
+            super::smoothing_tail::inward_tail_coordinates(layout, &certificate_railed, gradient, hessian);
+        if !tails.is_empty() {
+            probes_ran = true;
+            tail_descent = super::smoothing_tail::descend_inward_tails(
+                &result.rho,
+                gradient,
+                &tails,
+                &bounds.0,
+                result.final_value,
+                asymptote_objective_tol,
+                |trial| obj.eval_cost(trial),
+            );
+            // The refusal path measures the checkpoint, not the last trial.
+            if let Err(err) = obj.eval_cost(&result.rho) {
+                log::debug!(
+                    "[CERTIFICATE] {context}: failed to restore the objective to the checkpoint \
+                     after walking its smoothing tails: {err}"
+                );
+            }
+        }
+    }
+    if let Some(point) = tail_descent {
+        log::debug!(
+            "[CERTIFICATE] {context}: {} lies on a tail that falls inward to {point}; refused",
+            result.rho
+        );
+        certificate.curvature = CurvatureEvidence::Measured { psd: false };
+        certificate.curvature_floor = None;
+        result.criterion_certificate = Some(certificate.clone());
+        if allow_certify_reseed {
+            result.saddle_escape_reseed = Some(point);
+        }
+    } else if certificate.is_stationary()
         && (!certificate.curvature_not_refused()
             || strict_curvature_refused
             || floor_cleared_resolvable_negative)

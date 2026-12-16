@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A smoothing parameter that starts far too large no longer stays there.** Far out on its
+  `λ → ∞` tail the REML criterion changes by less per e-fold than the search resolves, and the
+  certificate took such a point for a minimum although the criterion fell all the way in from it.
+  `duchon(x, k=30)` and `duchon(x, centers=50)` lost the smooth's linear trend that way in 13 of 16
+  simulated data sets, with about twice the error of the optimum. The certificate now follows the
+  tail's own law to where a decrease has to show, and the search goes on from there if it does.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
