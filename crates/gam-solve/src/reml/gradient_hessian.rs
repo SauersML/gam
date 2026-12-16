@@ -7894,19 +7894,8 @@ pub(crate) fn predict_warm_start_beta_ift_inner_with_outcome(
     // prediction is rejected in toto. It is never partially clipped: a
     // clipped step is not the first-order prediction the radius measures.
     let mut max_abs_drho = 0.0_f64;
-    let model_upper_bounds = current_outer_rho_model_upper_bounds_for_ift();
-    let upper_active = |idx: usize| -> bool {
-        model_upper_bounds
-            .as_ref()
-            .and_then(|bounds| bounds.get(idx))
-            .is_some_and(|upper| cache.rho[idx] >= upper - 1.0e-8)
-    };
-
     let drho: Array1<f64> = (0..k)
         .map(|i| {
-            if upper_active(i) {
-                return 0.0;
-            }
             let d = new_rho[i] - cache.rho[i];
             if !d.is_finite() {
                 max_abs_drho = f64::INFINITY;
@@ -8160,19 +8149,8 @@ pub(crate) fn predict_warm_start_beta_ift_from_mode_response_cols(
     }
 
     let mut max_abs_drho = 0.0_f64;
-    let model_upper_bounds = current_outer_rho_model_upper_bounds_for_ift();
-    let upper_active = |idx: usize| -> bool {
-        model_upper_bounds
-            .as_ref()
-            .and_then(|bounds| bounds.get(idx))
-            .is_some_and(|upper| cache.rho[idx] >= upper - 1.0e-8)
-    };
-
     let drho: Array1<f64> = (0..k)
         .map(|i| {
-            if upper_active(i) {
-                return 0.0;
-            }
             let d = new_rho[i] - cache.rho[i];
             if !d.is_finite() {
                 max_abs_drho = f64::INFINITY;

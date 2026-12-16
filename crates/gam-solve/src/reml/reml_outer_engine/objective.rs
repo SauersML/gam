@@ -191,7 +191,6 @@ pub(crate) fn reml_laml_evaluate(
         .map(|lambda| rho_curvature_lambda(solution, lambda))
         .collect();
     let hop = &*solution.hessian_op;
-    let upper_active_rho = active_upper_rho_mask(rho);
 
     // ─── Shared intermediates (computed once, used by both cost and gradient) ───
 
@@ -1583,12 +1582,6 @@ pub(crate) fn reml_laml_evaluate(
                 ext_frozen_drifts[idx - k].apply(v)
             }
         };
-        // No coordinate is frozen while the correction is FORMED. Which
-        // components the feasible set removes is decided once, on the assembled
-        // gradient, by the KKT projection below (#2615); masking them here made
-        // the correction and the envelope block disagree about what was being
-        // differentiated.
-        let active = vec![false; k + ext_dim];
         // The KKT-correction self-derivative term `δ_ij·C_i` is non-zero only
         // for coordinates whose r_i and A_i scale multiplicatively with their
         // own coordinate. ρ coordinates do (`λ_i = exp(ρ_i)` ⇒ `∂_ρᵢrᵢ = rᵢ`,
@@ -1602,7 +1595,6 @@ pub(crate) fn reml_laml_evaluate(
             drift_apply,
             r,
             mode == EvalMode::ValueGradientHessian,
-            &active,
             &exponential_self_coupling,
         )?)
     } else {
@@ -1826,38 +1818,6 @@ pub(crate) fn reml_laml_evaluate(
         }
     }
 
-    // KKT projection onto the model's canonical upper face (#197, corrected by
-    // #2615).
-    //
-    // `active_upper_rho_mask` answers a PRIMAL question — "does this coordinate
-    // sit on its upper bound?" — and #197 used that answer alone to return
-    // exactly 0 for the entry. Sitting on the bound is not activity. At an upper
-    // bound the feasible directions are DECREASING rho, so an entry with
-    // `dV/drho_k > 0` is feasible descent the search must be allowed to take;
-    // only a NEGATIVE entry (whose descent step `-g` leaves the box) is the
-    // infeasible bound multiplier. Dropping both made the box a one-way trap:
-    // any coordinate that ever touched its upper bound reported zero derivative
-    // forever, so no optimizer could leave it, and a seed projected onto the box
-    // certified as stationary at iteration 0 with `|g| = 0`. Measured on the
-    // penguins multinomial, whose effective-df-floor walls sit ABOVE the seed:
-    // all 24 coordinates pinned, `raw_g = 0.0` at each, "→ stationary", and the
-    // shipped smoothing parameters equal the walls to the last bit — i.e. the
-    // floor constant, not REML, was selecting lambda (#2615).
-    //
-    // This is the same rule `project_gradient_vector` applies in the optimizer,
-    // stated here so the criterion's own reported gradient and the optimizer's
-    // active-set verdict cannot disagree.
-    for idx in 0..k {
-        if upper_active_rho[idx] && grad[idx] < 0.0 {
-            log::trace!(
-                "[RHO-GRAD] idx={idx} entry {:+.6e} is the infeasible upper-bound multiplier; \
-                 projected to 0",
-                grad[idx],
-            );
-            grad[idx] = 0.0;
-        }
-    }
-
     if let Some((idx, value)) = grad.iter().enumerate().find(|(_, v)| !v.is_finite()) {
         return Err(RemlError::NonFiniteValue {
             reason: format!("REML/LAML gradient contains non-finite entry at index {idx}: {value}"),
@@ -1941,6 +1901,23 @@ pub(crate) fn reml_laml_evaluate(
     // (Active-constraint tangent-space dispatch lives at the very top of
     // this function; by the time we reach this point we are already on
     // the post-projection recursion or the unconstrained path.)
+
+    // A missing pair callback would leave its Hessian block at zero, which reads
+    // as an exact flat coupling.
+    if mode == EvalMode::ValueGradientHessian
+        && ext_dim > 0
+        && ((k > 0 && solution.rho_ext_pair_fn.is_none())
+            || (solution.ext_coord_pair_fn.is_none()
+                && solution.contracted_psi_second_order.is_none()))
+    {
+        return Err(RemlError::ContractViolation {
+            reason: format!(
+                "an outer Hessian over {ext_dim} non-ρ coordinate(s) needs their second-order \
+                 pair callbacks"
+            ),
+        }
+        .into());
+    }
 
     // Outer Hessian (if requested).
     // gam#2765: the constrained Laplace term's exact outer Hessian, added to whichever route
@@ -2159,43 +2136,18 @@ pub(crate) fn reml_laml_evaluate(
                 Some(&reml_workspace),
             ) {
                 Ok(mut h) => {
-                    // KKT-residual Hessian correction. The correction adds back
-                    // `r_iᵀKr_j + C_ij`, valid only where the base outer Hessian
-                    // already carries the exact-KKT profile term `−r_iᵀKr_j`.
-                    // The dense path computes that profile term for the cross-ρψ
-                    // and ψψ blocks ONLY when the family supplies the pair
-                    // callbacks (`rho_ext_pair_fn` / `ext_coord_pair_fn`); absent
-                    // them those blocks are left at zero, so applying the full-θ
-                    // correction there would inject an uncancelled profile term.
-                    // Apply the full k_outer × k_outer correction when the cross/
-                    // ψψ blocks exist (or there are no ext coords); otherwise add
-                    // only the ρρ sub-block, exactly as before.
+                    // KKT-residual Hessian correction. It adds back
+                    // `r_iᵀKr_j + C_ij`, where the base outer Hessian carries the
+                    // exact-KKT profile term `−r_iᵀKr_j` on every block.
                     if let Some(kkt_hessian) = kkt_theta_corrections
                         .as_ref()
                         .and_then(|corrections| corrections.hessian.as_ref())
                     {
-                        let dense_has_ext_blocks = ext_dim == 0
-                            || (solution.rho_ext_pair_fn.is_some()
-                                && solution.ext_coord_pair_fn.is_some());
-                        if dense_has_ext_blocks {
-                            h += kkt_hessian;
-                        } else {
-                            let mut sl = h.slice_mut(ndarray::s![..k, ..k]);
-                            sl += &kkt_hessian.slice(ndarray::s![..k, ..k]);
-                        }
+                        h += kkt_hessian;
                     }
-                    // gam#2765: the constrained normalizer's Hessian, on the blocks this route
-                    // assembles.
+                    // gam#2765: the constrained normalizer's Hessian.
                     if let Some(ref normalizer_hessian) = cone_hessian {
-                        let dense_has_ext_blocks = ext_dim == 0
-                            || (solution.rho_ext_pair_fn.is_some()
-                                && solution.ext_coord_pair_fn.is_some());
-                        if dense_has_ext_blocks {
-                            h += normalizer_hessian;
-                        } else {
-                            let mut sl = h.slice_mut(ndarray::s![..k, ..k]);
-                            sl += &normalizer_hessian.slice(ndarray::s![..k, ..k]);
-                        }
+                        h += normalizer_hessian;
                     }
                     // Add prior Hessian (second derivatives of the soft prior on ρ, ρ-only).
                     if let Some((_, _, Some(ref ph))) = prior_cost_gradient {

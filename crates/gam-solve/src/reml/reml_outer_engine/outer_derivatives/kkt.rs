@@ -1,12 +1,11 @@
 //! KKT-residual θ corrections and the shared REML derivative workspace.
 //!
 //! Holds the precomputed gradient-pass intermediates threaded into the dense
-//! Hessian assembler, the active-upper-ρ box mask, the residual solve kernel,
+//! Hessian assembler, the residual solve kernel,
 //! and the exact derivatives of the Newton/IFT residual correction that the
 //! cost uses (so the additive block vanishes at exact KKT).
 
 use super::*;
-use crate::estimate::reml::outer_eval;
 
 /// Shared precomputed REML derivative intermediates threaded from the
 /// gradient pass into the dense Hessian assembler so the per-coordinate
@@ -70,18 +69,12 @@ pub(crate) struct KktThetaCorrections {
 /// valid only at `r = 0`, so the correction adds back `r_iᵀ K r_j + C_ij`; the
 /// additive block vanishes identically at exact KKT (`r = 0 ⇒ q = 0`, and the
 /// diagonal self-term is `Cᵢ = 0` there too).
-///
-/// `active[i]` masks a coordinate at an active upper box bound (only ρ
-/// coordinates can be masked; the ψ entries are always `false`): a masked
-/// coordinate freezes (its θ does not move), so its row/column correction is
-/// zero.
 pub(crate) fn compute_kkt_residual_theta_corrections<F>(
     mode_kernel: &dyn HessianFactorization,
     score_derivs: &[Array1<f64>],
     drift_apply: F,
     residual: &Array1<f64>,
     include_hessian: bool,
-    active: &[bool],
     exponential_self_coupling: &[bool],
 ) -> Result<KktThetaCorrections, String>
 where
@@ -93,16 +86,6 @@ where
             gradient: Array1::zeros(0),
             hessian: include_hessian.then(|| Array2::zeros((0, 0))),
         });
-    }
-    if active.len() != m {
-        return Err(RemlError::DimensionMismatch {
-            reason: format!(
-                "KKT theta correction active-bound mask mismatch: mask={} coords={}",
-                active.len(),
-                m
-            ),
-        }
-        .into());
     }
     if exponential_self_coupling.len() != m {
         return Err(RemlError::DimensionMismatch {
@@ -131,12 +114,6 @@ where
     let mut q_a_i_q = Vec::with_capacity(m);
 
     for idx in 0..m {
-        if active[idx] {
-            r_i_dot_q.push(0.0);
-            q_a_i_q.push(0.0);
-            a_i_qs.push(Array1::<f64>::zeros(mode_kernel.dim()));
-            continue;
-        }
         let a_i_q = drift_apply(idx, &q);
         let linear = score_derivs[idx].dot(&q);
         let quadratic = q.dot(&a_i_q);
@@ -154,22 +131,12 @@ where
         a_i_qs.push(a_i_q);
     }
 
-    let mut gradient = Array1::<f64>::zeros(m);
-    for idx in 0..m {
-        if !active[idx] {
-            gradient[idx] = -r_i_dot_q[idx] + 0.5 * q_a_i_q[idx];
-        }
-    }
+    let gradient = Array1::from_shape_fn(m, |idx| -r_i_dot_q[idx] + 0.5 * q_a_i_q[idx]);
 
     let hessian = if include_hessian {
         let mut a_solutions = Vec::with_capacity(m);
         let mut q_derivs = Vec::with_capacity(m);
         for idx in 0..m {
-            if active[idx] {
-                a_solutions.push(Array1::<f64>::zeros(mode_kernel.dim()));
-                q_derivs.push(Array1::<f64>::zeros(mode_kernel.dim()));
-                continue;
-            }
             a_solutions.push(mode_kernel.solve(&score_derivs[idx]));
             let mut rhs = score_derivs[idx].clone();
             rhs -= &a_i_qs[idx];
@@ -183,9 +150,6 @@ where
         // them, and duplicating them in this residual-only correction inflates
         // the diagonal.
         let entry = |i: usize, j: usize| -> f64 {
-            if active[i] || active[j] {
-                return 0.0;
-            }
             let cancel_exact_kkt_profile_term = score_derivs[i].dot(&a_solutions[j]);
             cancel_exact_kkt_profile_term - score_derivs[i].dot(&q_derivs[j])
                 + q_derivs[j].dot(&a_i_qs[i])
@@ -201,7 +165,7 @@ where
                     // equals `C_i = −r_iᵀq + ½qᵀA_iq`, and `∂_ρᵢrᵢ = rᵢ`,
                     // `∂_ρᵢAᵢ = Aᵢ` collapse the bracket to exactly C_i. Affine/
                     // frozen coordinates (`∂²r = ∂²H = 0`) get no such term.
-                    let self_term = if exponential_self_coupling[i] && !active[i] {
+                    let self_term = if exponential_self_coupling[i] {
                         gradient[i]
                     } else {
                         0.0
@@ -231,44 +195,4 @@ where
     };
 
     Ok(KktThetaCorrections { gradient, hessian })
-}
-
-/// Freeze residual/IFT response only on the model's canonical upper face.
-///
-/// A singleton active-set search interval is solver geometry, not a model
-/// constraint. Letting its upper endpoint enter this mask erases a real inward
-/// derivative at a model lower rail (#2514).
-///
-/// The face is the one the outer engine recorded for this θ. With no face
-/// recorded there is no rail to freeze on: reading a fixed ±RHO_BOUND instead
-/// froze an interior ρ̂ above 30 on a derived domain whose face is wider
-/// (#2902 row 8).
-///
-/// A coordinate is on the face when it equals the recorded upper bound, which
-/// is where opt's box projection puts an iterate that reaches it. The
-/// optimizer's own activity test has no band either (`project_gradient_vector`
-/// passes tolerance 0), so a band here would freeze coordinates the optimizer
-/// still treats as interior (#2469).
-pub(crate) fn active_upper_rho_mask(rho: &[f64]) -> Vec<bool> {
-    let latest_theta = outer_eval::latest_outer_theta_for_ift();
-    let matching_outer_theta = latest_theta.as_ref().is_some_and(|theta| {
-        theta.len() >= rho.len()
-            && theta
-                .iter()
-                .take(rho.len())
-                .zip(rho.iter())
-                .all(|(&recorded, &current)| recorded.to_bits() == current.to_bits())
-    });
-    let model_upper_bounds = matching_outer_theta
-        .then(outer_eval::current_outer_rho_model_upper_bounds_for_ift)
-        .flatten();
-    rho.iter()
-        .enumerate()
-        .map(|(idx, &value)| {
-            model_upper_bounds
-                .as_ref()
-                .and_then(|bounds| bounds.get(idx))
-                .is_some_and(|upper| value >= upper)
-        })
-        .collect()
 }

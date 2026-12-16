@@ -23,7 +23,6 @@ pub(crate) fn compute_outer_hessian(
     let ext_dim = solution.ext_coords.len();
     let total = k + ext_dim;
     let mut hess = Array2::zeros((total, total));
-    let upper_active_rho = active_upper_rho_mask(rho);
     let curvature_lambdas_storage: Option<Vec<f64>> = if workspace.is_some() {
         None
     } else {
@@ -110,20 +109,11 @@ pub(crate) fn compute_outer_hessian(
     let v_ks_storage: Option<Vec<Array1<f64>>> = match workspace.and_then(|ws| ws.rho_v_ks) {
         Some(_) => None,
         None => {
-            // IFT mode responses `v = K · a_k` via the shared kernel; the
-            // box-masked coordinates short-circuit to
-            // exact zeros without a solve, exactly as before.
+            // IFT mode responses `v = K · a_k` via the shared kernel.
             Some(
                 curvature_a_k_betas
                     .iter()
-                    .enumerate()
-                    .map(|(idx, a_k_beta)| {
-                        if upper_active_rho[idx] {
-                            Array1::<f64>::zeros(hop.dim())
-                        } else {
-                            mode_kernel.solve(a_k_beta)
-                        }
-                    })
+                    .map(|a_k_beta| mode_kernel.solve(a_k_beta))
                     .collect(),
             )
         }
@@ -643,7 +633,6 @@ pub(crate) fn compute_outer_hessian(
                 let fused_diag: Option<f64> = if kk == ll
                     && incl_logdet_h
                     && subspace.is_none()
-                    && !upper_active_rho[kk]
                     && a_k_matrices[kk].is_none()
                     && solution.penalty_coords[kk].is_block_local()
                 {
