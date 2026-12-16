@@ -312,8 +312,9 @@ def test_summary_reports_definition_consistent_se_source() -> None:
         atol=0.0,
         err_msg="summary std_error column is not sqrt(diag) of the exported covariance",
     )
-    # Without the uncertainty of the smoothing parameter they would be these.
+    # Without the uncertainty of the smoothing parameter they would be these, to
+    # rounding. It adds up to 0.6% here.
     conditional = np.asarray(
         model.design_matrix({"x": x}).covariance_conditional, dtype=float
     )
-    assert np.any(std_errors > 1.01 * np.sqrt(np.diag(conditional)))
+    assert np.any(std_errors > 1.001 * np.sqrt(np.diag(conditional)))

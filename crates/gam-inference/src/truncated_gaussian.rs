@@ -67,9 +67,11 @@ const TRAVEL_JITTER: f64 = 0.2;
 /// through the force there, much as an independence sampler's, and where the target
 /// falls off more slowly than the reference such a chain seldom enters the tail and
 /// then stays in it. A burn-in that has not been there sees no rejection to choose
-/// more kicks by. On a nearly separated logit, sparse counts, a weakly identified
-/// smooth and a group without events, two kicks gave 2.2 to 4.3 times the effective
-/// draws of variances and tails per gradient that one gave.
+/// more kicks by. Two kicks on every transition gave 2.2 to 4.3 times the effective
+/// draws per gradient of one kick on every transition, for the worst variance or tail
+/// probability of each of four posteriors: a nearly separated logit, sparse counts, a
+/// weakly identified smooth and a group without events. The effective draws are from
+/// the spread of 200 runs of 8000 draws.
 const FEWEST_KICKS: usize = 2;
 
 /// One chain's `log π(β)` up to a constant. It writes the gradient and returns
