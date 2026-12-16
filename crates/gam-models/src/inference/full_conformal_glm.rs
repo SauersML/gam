@@ -2703,7 +2703,7 @@ mod tests {
     fn rank_threshold_at_a_decimal_level_is_the_intended_integer() {
         // 1 − 0.9 is 0.0999…98 in binary, so the raw product is below 6 and
         // would admit the sixth-smallest rank as well.
-        assert!((1.0 - 0.9) * 60.0 < 6.0);
+        const { assert!((1.0 - 0.9) * 60.0 < 6.0) };
         assert_eq!(conformal_rank_threshold(1.0 - 0.9, 60), 6.0);
         assert_eq!(conformal_rank_threshold(1.0 - 0.95, 100), 5.0);
         assert_eq!(conformal_rank_threshold(0.1, 51), 0.1 * 51.0);

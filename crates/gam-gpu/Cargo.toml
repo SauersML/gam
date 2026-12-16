@@ -6,8 +6,8 @@ description = "GPU (CUDA/NVRTC) dispatch, device runtime, and BLAS kernels for t
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 faer = "0.24.4"

@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(UNIT_ROUNDOFF * 2.0, f64::EPSILON);
         // 1.0 + u rounds to 1.0 (ties-to-even), 1.0 + 2u does not.
         assert_eq!(1.0_f64 + UNIT_ROUNDOFF, 1.0);
-        assert!(1.0_f64 + 2.0 * UNIT_ROUNDOFF > 1.0);
+        assert_ne!(1.0_f64 + 2.0 * UNIT_ROUNDOFF, 1.0);
     }
 
     #[test]

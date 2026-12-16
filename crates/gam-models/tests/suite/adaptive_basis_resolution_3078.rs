@@ -79,8 +79,8 @@ fn cyclic_signal(x: f64) -> f64 {
 
 fn cyclic_data(n: usize, seed: u64, signal: fn(f64) -> f64) -> (EncodedDataset, Vec<f64>) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let ux = Uniform::new(0.0, 1.0).unwrap();
-    let noise = Normal::new(0.0, NOISE_SD).unwrap();
+    let ux = Uniform::new(0.0, 1.0).expect("valid distribution");
+    let noise = Normal::new(0.0, NOISE_SD).expect("valid distribution");
     let mut rows = Vec::with_capacity(n);
     let mut truth = Vec::with_capacity(n);
     for _ in 0..n {

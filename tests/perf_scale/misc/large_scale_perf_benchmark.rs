@@ -439,7 +439,7 @@ fn time_design_build_and_apply(
 
     // Build a fixed RNG so both sparse and dense runs see identical β draws.
     let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF_BAD_C0DE);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = Normal::new(0.0, 1.0).expect("valid distribution");
     let betas: Vec<ndarray::Array1<f64>> = (0..num_apply_trials)
         .map(|_| ndarray::Array1::from_iter((0..p).map(|_| normal.sample(&mut rng))))
         .collect();

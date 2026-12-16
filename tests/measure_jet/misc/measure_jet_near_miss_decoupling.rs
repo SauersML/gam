@@ -137,11 +137,9 @@ fn coincident_crossing_floor(
     a: usize,
     b: usize,
 ) -> f64 {
-    assert!(ALPHA >= 0.5, "the q-factor bound needs 1 − 2α ≤ 0");
-    assert!(
-        1.5 <= PROFILE_CUTOFF,
-        "the net member must see the crossing inside the kernel cutoff"
-    );
+    // The q-factor bound needs 1 − 2α ≤ 0, and the net member must see the crossing inside the
+    // kernel cutoff.
+    const { assert!(ALPHA >= 0.5 && 1.5 <= PROFILE_CUTOFF) };
     assert_eq!(
         centers.row(a),
         centers.row(b),

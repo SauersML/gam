@@ -208,7 +208,7 @@ fn fit_arm(body: &str, fixture: &Fixture, data: &gam::data::EncodedDataset) -> O
         Ok(FitResult::Standard(fit)) => fit,
         Ok(_) => return None,
         Err(error) => {
-            println!("[2750-state] {} {body}: REFUSED: {error}", fixture.name);
+            eprintln!("[2750-state] {} {body}: REFUSED: {error}", fixture.name);
             return None;
         }
     };

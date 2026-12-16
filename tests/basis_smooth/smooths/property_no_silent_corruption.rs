@@ -1,13 +1,8 @@
 //! PROPERTY / INVARIANT tests: penalty and derivative builders must emit
 //! all-FINITE output on ordinary small inputs.
 //!
-//! These tests are the structural complement to the source-text scanners in
-//! `build.rs`. A comment can lie and a banned keyword can be reworded around,
-//! but a property test that drives the REAL code and asserts a numerical
-//! invariant cannot be reworded away: if a penalty / derivative builder ever
-//! launders a NaN or an Inf into its output (the "Pattern-1" silent-corruption
-//! shortcut), then the finiteness assertion FAILS regardless of how any
-//! surrounding comment is phrased.
+//! They drive the real code: if a penalty or derivative builder ever launders a
+//! NaN or an Inf into its output, the finiteness assertion fails.
 //!
 //! Each property below constructs a representative, low-setup input through the
 //! crate's PUBLIC basis API and asserts that the emitted basis / penalty /

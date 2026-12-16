@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let independent_wall = independent_start.elapsed();
 
-    println!(
+    eprintln!(
         "POSTERIOR_RULE_REUSE_2612 rows={ROWS} batched_wall_ms={:.3} independent_wall_ms={:.3}",
         batched_wall.as_secs_f64() * 1.0e3,
         independent_wall.as_secs_f64() * 1.0e3,

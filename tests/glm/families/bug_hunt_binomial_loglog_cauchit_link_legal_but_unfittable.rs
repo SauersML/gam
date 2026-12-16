@@ -178,8 +178,8 @@ fn assert_valid_monotone_probs(link: &str, probs: &[f64]) {
     }
     // Recovery: the fit spans a wide probability range (it tracks the strong
     // covariate signal, not a flat collapse-to-mean).
-    let lo = probs.first().copied().unwrap();
-    let hi = probs.last().copied().unwrap();
+    let lo = probs.first().copied().expect("one probability per row");
+    let hi = probs.last().copied().expect("one probability per row");
     assert!(
         hi - lo > 0.5,
         "link={link}: fitted probability range {lo:.3}..{hi:.3} is too flat — the covariate \

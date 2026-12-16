@@ -142,7 +142,7 @@ fn backtick_column_names_fit_and_c_is_refused_through_the_cli() {
     ]);
     assert_eq!(
         out.status.code(),
-        Some(gam::ErrorCategory::Formula.exit_code()),
+        Some(gam::ErrorCategory::Formula.exit_code().into()),
         "{}",
         stderr(&out)
     );
@@ -172,7 +172,7 @@ fn domain_that_excludes_training_data_is_rejected_by_name() {
     ]);
     assert_eq!(
         out.status.code(),
-        Some(gam::ErrorCategory::Formula.exit_code()),
+        Some(gam::ErrorCategory::Formula.exit_code().into()),
         "{}",
         stderr(&out)
     );
@@ -209,7 +209,7 @@ fn malformed_option_values_fail_naming_term_and_option() {
         let out = gam(&["fit", path_str(&data), formula, "--out", path_str(&model)]);
         assert_eq!(
             out.status.code(),
-            Some(gam::ErrorCategory::Formula.exit_code()),
+            Some(gam::ErrorCategory::Formula.exit_code().into()),
             "`{formula}`: {}",
             stderr(&out)
         );

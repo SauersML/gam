@@ -61,7 +61,7 @@ fn jittered_sine_dataset() -> gam::data::EncodedDataset {
             (base + jitter).clamp(0.0, 1.0)
         })
         .collect();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    xs.sort_by(|a, b| a.total_cmp(b));
     let rows = xs
         .iter()
         .enumerate()
