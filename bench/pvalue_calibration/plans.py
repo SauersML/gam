@@ -5,8 +5,7 @@ structure (see ``worker.NULLS``). Every rep of a cell draws one dataset under
 the null and one under its matched alternative from the rep's seed, and fits
 every library in ``libs`` to both.
 
-``timeout_s`` and ``memcap_mb`` are a HARNESS SAFETY NET ONLY, as in
-``bench/pygam_compare``. They stop one runaway chunk from stalling the plan.
+``timeout_s`` and ``memcap_mb`` are a HARNESS SAFETY NET ONLY. They stop one runaway chunk from stalling the plan.
 They are not a solver budget. A chunk that trips one is recorded with that
 status, rep by rep, and the report counts those reps as unusable. They are
 never dropped.

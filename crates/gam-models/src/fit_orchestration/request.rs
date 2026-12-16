@@ -270,6 +270,18 @@ pub enum FitResult {
     ResidualCascade(gam_solve::residual_cascade::ResidualCascadeFit),
 }
 
+impl FitResult {
+    /// What the fit itself found to differ from the request, for the reader of its notes.
+    pub(crate) fn advisories(&self) -> Vec<String> {
+        match self {
+            Self::BernoulliMarginalSlope(result) => {
+                result.cross_block_warnings.iter().map(|warning| warning.advisory()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Joint multi-level expectile fit `e_τ(x) = μ(x) + c_τ·E[σ(x)]`.
 ///
 /// `location_scale` is the REML/LAML-certified Gaussian location-scale GAM in
