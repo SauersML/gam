@@ -446,7 +446,6 @@ fn the_outer_hessian_matches_differences_of_its_gradient_3201() {
     let basis = warp_basis(&mean.base);
     let family = mean_wiggle(StandardLink::Probit, case_weights(), Some(Arc::new(basis.clone())));
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         inner_tol: 1e-11,
         ..BlockwiseFitOptions::default()
     };
