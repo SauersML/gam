@@ -728,13 +728,10 @@ impl<'a> RemlState<'a> {
         // exactly `-0.5 * deviance` for any phi (deviance = Σ w·(y-μ)²/phi,
         // log-lik = Σ -0.5·w·(y-μ)²/phi). PIRLS already carries the k-space
         // `deviance` on `pirls_result`, computed from the sufficient statistics
-        // on the #1033 ψ-tensor fast path where `finalmu` is a STALE reference
-        // surface (`= offset`). Recomputing the log-likelihood from `finalmu`
-        // here would (a) cost an O(n) row reduction every outer trial and
-        // (b) read the stale rows, yielding a β̂/ψ-independent wrong value.
-        // Reuse the cached deviance to stay n-free AND correct; this is
-        // bit-identical to the recompute whenever the rows are live. Non-
-        // Gaussian families never arm the n-free cache, so they recompute.
+        // on the criterion-only path, where `finalmu` is a placeholder
+        // (`= offset`). Recomputing from `finalmu` would cost an O(n) reduction
+        // per outer trial and read those placeholder rows, giving a value that
+        // does not depend on β̂. The two agree bit for bit when the rows are live.
         let log_likelihood = if is_gaussian_identity {
             -0.5 * pirls_result.deviance
         } else {
@@ -865,12 +862,9 @@ impl<'a> RemlState<'a> {
         };
 
         // Gaussian: omitting-constants log-likelihood ≡ -0.5·deviance for any
-        // phi. PIRLS carries the k-space `deviance` on the result; on the #1033
-        // ψ-tensor fast path `finalmu` is a STALE reference surface (= offset),
-        // so recomputing from it would be an O(n) row reduction AND a wrong,
-        // β̂/ψ-independent value. Reuse the cached deviance: n-free + correct,
-        // bit-identical to the recompute when the rows are live. Non-Gaussian
-        // families never arm the n-free cache, so they keep the row recompute.
+        // phi. Reuse the `deviance` PIRLS carries: on the criterion-only path
+        // `finalmu` is a placeholder (= offset), so recomputing from it would be
+        // an O(n) reduction and a wrong value.
         let log_likelihood = if is_gaussian_identity {
             -0.5 * pirls_result.deviance
         } else {

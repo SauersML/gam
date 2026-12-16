@@ -658,62 +658,12 @@ impl SpatialHyperKind {
 /// `kind` whose only effect is the diagnostic label routed into the cost-only
 /// evaluation path. The `eval_full / eval_efs / eval_cost` methods are the
 /// single source of truth for both anisotropic and isotropic spatial terms.
-struct SpatialFrozenGlmInputs {
-    y: Array1<f64>,
-    weights: Array1<f64>,
-    offset: Array1<f64>,
-    family: LikelihoodSpec,
-}
-
-/// True when the frozen-weight GLM ψ-tensor (#1111 / #1033 mechanism (c)) is a
-/// faithful first-Fisher-step provider for this family.
-///
-/// The mechanism freezes the working weight `w = w(η_warm)` and working response
-/// `z = z(η_warm)` once per outer ψ-sweep, so it is exact for ANY family whose
-/// per-iteration PIRLS reduces to a Gaussian working model with a SINGLE
-/// canonical Fisher weight at a FIXED dispersion — i.e. the one-parameter
-/// exponential families Binomial, Poisson, Gamma, and Negative-Binomial (the
-/// θ-fixed running-seed weight `W = μθ/(θ+μ)` is a clean per-row Fisher weight).
-/// These are precisely the "Poisson/Binomial/etc" families the issue names.
-///
-/// Tweedie and Beta jointly estimate an extra dispersion parameter that moves
-/// the working weight outside the frozen snapshot, so the frozen-W stand-in is
-/// not faithful for them and they keep the exact per-trial PIRLS rebuild.
-/// Gaussian-identity is served by the (exact, converged) `PsiGramTensor` lane,
-/// and Royston-Parmar is the survival path, neither of which routes here.
-fn frozen_glm_tensor_eligible_family(family: &LikelihoodSpec) -> bool {
-    !family.is_gaussian_identity()
-        && matches!(
-            &family.response,
-            ResponseFamily::Binomial
-                | ResponseFamily::Poisson
-                | ResponseFamily::Gamma
-                | ResponseFamily::NegativeBinomial { .. }
-        )
-}
-
 struct SpatialJointContext<'d> {
     data: ArrayView2<'d, f64>,
     rho_dim: usize,
     kind: SpatialHyperKind,
     cache: SingleBlockExactJointDesignCache<'d>,
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
-    frozen_glm_inputs: Option<SpatialFrozenGlmInputs>,
-    frozen_glm_psi_bounds: Option<(f64, f64)>,
-    frozen_glm_tensor: Option<gam_solve::glm_sufficient_lane::FrozenWeightGramTensor>,
-    frozen_glm_tensor_attempted: bool,
-    /// #1033: memo of the frozen-W trial Fisher weights keyed on the warm β that
-    /// produced them. `stage_frozen_glm_trial_statistics` runs on EVERY κ trial
-    /// (every cost / gradient probe), and the only β-dependent quantity it needs
-    /// is the current Fisher weight vector `W(η)` (η = Xβ + offset) for the
-    /// drift check and the n-free gradient soundness gate. Computing `W` is an
-    /// O(n·p) GEMV + O(n) family evaluation; β only changes when the inner solve
-    /// re-converges (after an accepted outer step), so recomputing it on every
-    /// same-β probe was a redundant per-trial n-touch. Cache `(β, W)` and reuse
-    /// `W` whenever β is unchanged — the GEMV runs once per distinct β, i.e.
-    /// O(outer steps), not O(trials). `None` until the first compute / when no
-    /// frozen-W inputs are installed.
-    frozen_glm_weight_memo: Option<(Array1<f64>, Array1<f64>)>,
     /// #2481: failed value-probe attempts, split by the stage that refused.
     /// Recoverable trial-point failures remain ordinary `Ok(+∞)` domain refusals;
     /// every other failure is propagated through the typed outer-objective seam.
@@ -721,69 +671,6 @@ struct SpatialJointContext<'d> {
     /// recoverable walls before converging.
     value_realization_failures: usize,
     value_evaluation_failures: usize,
-    /// `Some((slow_path_resets, nfree_skip_row_touches))` read at the instant
-    /// `begin_exact_polish` retired the #1033b n-free surrogate; `None` while
-    /// the SEARCH is still running (gam#2760).
-    ///
-    /// The `[KAPPA-PHASE-SUMMARY]` counters — and the #1868 / #1264 gates that
-    /// consume them — are statements about the SEARCH: "an in-window
-    /// hyperparameter TRIAL touches only k×k objects", "the exact-lane fallback
-    /// COUNT is n-independent". The exact polish is not a trial phase; it is the
-    /// deliberate, once-per-fit transition onto the exact streamed criterion,
-    /// and every one of its evaluations takes the O(n) lane BY CONSTRUCTION.
-    /// Charging those to the search's counters would make a correctness repair
-    /// read as a broken skip. Splitting them here keeps both facts reportable
-    /// and neither hidden: the search's counts stay exactly what they measured
-    /// before, and the polish's own O(n) cost is published beside them.
-    nfree_polish_boundary: Option<(u64, u64)>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct NfreeSkipGateStatus {
-    shape: bool,
-    value: bool,
-    gradient: bool,
-    penalty: bool,
-    revision: bool,
-    second_order: bool,
-}
-
-impl NfreeSkipGateStatus {
-    fn would_skip(self, require_gradient: bool) -> bool {
-        self.shape
-            && self.value
-            && (!require_gradient || self.gradient)
-            && self.penalty
-            && self.revision
-            && !self.second_order
-    }
-}
-
-fn nfree_skip_gate_status_from_parts(
-    shape: bool,
-    covers_value: bool,
-    covers_skip: bool,
-    covers_gradient: bool,
-    penalty: bool,
-    revision: bool,
-    allow_second_order: bool,
-    require_gradient: bool,
-) -> NfreeSkipGateStatus {
-    NfreeSkipGateStatus {
-        shape,
-        // A value-only cost probe consumes only the Chebyshev Gram value; it
-        // does not expose a beta/row-space object, so the #1264 reduced-basis
-        // skip witness is not part of the value soundness certificate. Requiring
-        // `covers_skip` here forces harmless cost probes across basis-rotation
-        // seams onto `reset_surface`, reintroducing an O(n) pass into the κ
-        // trial loop. Gradient probes still require the skip witness because
-        // they return a stationary beta/gradient in the frozen reduced basis.
-        value: shape && covers_value && (!require_gradient || covers_skip),
-        gradient: shape && (!require_gradient || covers_gradient),
-        penalty,
-        revision,
-        second_order: allow_second_order,
-    }
 }
 
 /// Give the value and derivative lanes one typed answer for a failed trial.
@@ -806,230 +693,6 @@ fn classify_spatial_value_probe_failure(error: EstimationError) -> EstimationErr
 }
 
 impl<'d> SpatialJointContext<'d> {
-    fn nfree_skip_gate_status(
-        &self,
-        theta: &Array1<f64>,
-        allow_second_order: bool,
-        require_gradient: bool,
-    ) -> NfreeSkipGateStatus {
-        let shape = theta.len() == self.rho_dim + 1;
-        let (covers_value, covers_skip, covers_gradient) = if shape {
-            let psi = theta[self.rho_dim];
-            (
-                self.evaluator.psi_gram_tensor_covers(psi),
-                self.evaluator.psi_gram_tensor_covers_skip(psi),
-                self.evaluator.psi_gram_tensor_covers_gradient(psi),
-            )
-        } else {
-            (false, false, false)
-        };
-        nfree_skip_gate_status_from_parts(
-            shape,
-            covers_value,
-            covers_skip,
-            covers_gradient,
-            self.evaluator.supports_nfree_penalty_rekey(),
-            self.evaluator.nfree_fast_path_revision().is_some(),
-            allow_second_order,
-            require_gradient,
-        )
-    }
-
-    fn frozen_glm_working_state(
-        &self,
-        beta: &Array1<f64>,
-    ) -> Result<Option<(Array1<f64>, Array1<f64>)>, EstimationError> {
-        let Some(inputs) = self.frozen_glm_inputs.as_ref() else {
-            return Ok(None);
-        };
-        if beta.len() != self.cache.design().design.ncols() {
-            return Ok(None);
-        }
-        let mut eta = self.cache.design().design.matrixvectormultiply(beta);
-        if eta.len() != inputs.offset.len() {
-            crate::bail_invalid_estim!(
-                "frozen GLM tensor warm-state row mismatch: eta={}, offset={}",
-                eta.len(),
-                inputs.offset.len()
-            );
-        }
-        eta += &inputs.offset;
-        let obs = evaluate_standard_familyobservations(
-            inputs.family.clone(),
-            None,
-            None,
-            None,
-            &inputs.y,
-            &inputs.weights,
-            &eta,
-        )?;
-        let mut working_response = obs.eta.clone();
-        for i in 0..working_response.len() {
-            // A row with positive Fisher weight has the working response
-            // `η + score/W` exactly. A row with none enters every weighted sum
-            // with zero weight, so its working response stays `η`.
-            let wi = obs.fisherweight[i];
-            if wi > 0.0 {
-                working_response[i] += obs.score[i] / wi;
-            }
-        }
-        Ok(Some((obs.fisherweight, working_response)))
-    }
-
-    /// #1033: the trial Fisher weight vector `W(η)` for `beta`, memoized on
-    /// `beta`. `stage_frozen_glm_trial_statistics` consults `W` on EVERY κ trial
-    /// (drift check + n-free gradient soundness gate) but `W` is a deterministic
-    /// function of β (η = Xβ + offset), and β only changes when the inner solve
-    /// re-converges — many cost / gradient probes share one β. Recompute the
-    /// O(n·p) working state only when β differs from the memoized key; otherwise
-    /// return the cached weights. Returns `None` exactly when
-    /// `frozen_glm_working_state` does (no frozen-W inputs / β shape mismatch).
-    fn frozen_glm_trial_weights(
-        &mut self,
-        beta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, EstimationError> {
-        if let Some((memo_beta, memo_w)) = self.frozen_glm_weight_memo.as_ref()
-            && memo_beta.len() == beta.len()
-            && memo_beta
-                .iter()
-                .zip(beta.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        {
-            return Ok(Some(memo_w.clone()));
-        }
-        match self.frozen_glm_working_state(beta)? {
-            Some((current_w, _)) => {
-                self.frozen_glm_weight_memo = Some((beta.clone(), current_w.clone()));
-                Ok(Some(current_w))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn ensure_frozen_glm_tensor(
-        &mut self,
-        theta: &Array1<f64>,
-        warm_beta: Option<&Array1<f64>>,
-    ) -> Result<(), EstimationError> {
-        if self.frozen_glm_tensor.is_some() || self.frozen_glm_tensor_attempted {
-            return Ok(());
-        }
-        let Some((psi_lo, psi_hi)) = self.frozen_glm_psi_bounds else {
-            return Ok(());
-        };
-        if theta.len() != self.rho_dim + 1 {
-            self.frozen_glm_tensor_attempted = true;
-            return Ok(());
-        }
-        let Some(beta) = warm_beta else {
-            return Ok(());
-        };
-        let Some((frozen_w, working_z)) = self.frozen_glm_working_state(beta)? else {
-            self.frozen_glm_tensor_attempted = true;
-            return Ok(());
-        };
-        let theta_probe_base = theta.clone();
-        let rho_dim = self.rho_dim;
-        // Build through the evaluator so the frozen-W Gram is assembled in the
-        // SAME conditioned `x_fit` column frame the inner PIRLS solve uses
-        // (the evaluator owns the ψ-invariant parametric conditioning). Disjoint
-        // mutable borrows of `cache` (in the realizer) and `evaluator` (the
-        // build host) — both fields of `self` — exactly as the Gaussian
-        // `build_and_set_psi_gram_tensor` site does.
-        let Self {
-            cache, evaluator, ..
-        } = self;
-        let tensor = evaluator.build_frozen_glm_gram_tensor(
-            |psi| {
-                let mut theta_probe = theta_probe_base.clone();
-                theta_probe[rho_dim] = psi;
-                cache.ensure_theta(&theta_probe).map_err(|e| e.to_string())?;
-                Ok(cache.design().design.clone())
-            },
-            frozen_w.view(),
-            working_z.view(),
-            psi_lo,
-            psi_hi,
-        );
-        self.cache
-            .ensure_theta(theta)?;
-        self.frozen_glm_tensor_attempted = true;
-        if let Some(tensor) = tensor {
-            self.frozen_glm_tensor = Some(tensor);
-            log::debug!(
-                "[STAGE] {} certified frozen-W GLM ψ tensor over [{psi_lo:.3}, {psi_hi:.3}]",
-                self.kind.label(),
-            );
-        } else {
-            log::debug!(
-                "[STAGE] {} frozen-W GLM ψ tensor did not certify over [{psi_lo:.3}, {psi_hi:.3}]",
-                self.kind.label(),
-            );
-        }
-        Ok(())
-    }
-
-    fn stage_frozen_glm_trial_statistics(
-        &mut self,
-        theta: &Array1<f64>,
-        warm_beta: Option<&Array1<f64>>,
-        allow_gradient: bool,
-    ) -> Result<(), EstimationError> {
-        let kind = self.kind;
-        let mut staged_gram: Option<Array2<f64>> = None;
-        let mut staged_deriv: Option<(Array2<f64>, Array1<f64>)> = None;
-        if theta.len() == self.rho_dim + 1 {
-            let psi = theta[self.rho_dim];
-            // Compute the β-memoized trial Fisher weights up front (mutable
-            // self borrow) so the immutable `self.frozen_glm_tensor` borrow
-            // below does not alias it. `frozen_glm_trial_weights` recomputes the
-            // O(n·p) working state only on a β change, so a same-β probe pays
-            // nothing here (#1033). Only proceed when a tensor is installed and
-            // covers this ψ — otherwise skip the weight compute entirely.
-            let tensor_covers = self
-                .frozen_glm_tensor
-                .as_ref()
-                .is_some_and(|t| t.contains(psi));
-            let current_w = if tensor_covers {
-                match warm_beta {
-                    Some(beta) => self.frozen_glm_trial_weights(beta)?,
-                    None => None,
-                }
-            } else {
-                None
-            };
-            if let (Some(tensor), Some(current_w)) =
-                (self.frozen_glm_tensor.as_ref(), current_w.as_ref())
-            {
-                const FROZEN_GLM_WEIGHT_DRIFT_RTOL: f64 = 1e-3;
-                if tensor.weight_drift_within(current_w.view(), FROZEN_GLM_WEIGHT_DRIFT_RTOL) {
-                    staged_gram = Some(tensor.gram_at(psi));
-                    log::trace!(
-                        "[STAGE] {} trial at psi={psi:.6}: serving frozen-W GLM \
-                         first-Fisher-step XᵀWX n-free (weight drift within tol)",
-                        kind.label(),
-                    );
-                }
-                if allow_gradient
-                    && tensor.contains_for_gradient(psi)
-                    && let Some((dgram_dpsi, drhs_dpsi)) =
-                        tensor.gradient_pair_if_sound(psi, current_w.view())
-                {
-                    staged_deriv = Some((dgram_dpsi, drhs_dpsi));
-                    log::trace!(
-                        "[STAGE] {} trial at psi={psi:.6}: serving frozen-W GLM \
-                         ψ-gradient (∂G/∂ψ, ∂b/∂ψ) n-free (gradient weight drift within \
-                         tight tol); B_j stays exact",
-                        kind.label(),
-                    );
-                }
-            }
-        }
-        self.evaluator.stage_glm_first_step_gram(staged_gram);
-        self.evaluator.stage_glm_psi_gram_deriv(staged_deriv);
-        Ok(())
-    }
-
     /// Full evaluation on the current realized design + hyper_dirs.
     fn eval_full(
         &mut self,
@@ -1059,162 +722,12 @@ impl<'d> SpatialJointContext<'d> {
             }
         }
         let kind = self.kind;
-        // #1033: the per-trial n×k design re-realization (`ensure_theta` →
-        // `apply_log_kappa`) plus the downstream n-row reconditioning
-        // (`reset_surface`) are the LAST n-passes in the certified κ loop. They
-        // are redundant on the Gaussian-identity certified path: the inner
-        // Gaussian PLS reads its `XᵀWX(ψ)/XᵀW(y−offset)(ψ)` entirely from the
-        // ψ-keyed `GaussianFixedCache` the certified tensor installs (zero row
-        // access), and the ψ-gradient HyperCoord is served from the k-space
-        // `(∂G/∂ψ, ∂b/∂ψ)` tensor derivatives — never the n×k ∂X/∂ψ slab. So when
-        //   (a) this is the single design-moving ψ coordinate (`rho_dim + 1`),
-        //   (b) the certified ψ-Gram tensor covers ψ for BOTH the value lane
-        //       (`psi_gram_tensor_covers`) AND the gradient window
-        //       (`psi_gram_tensor_covers_gradient`) — so neither channel reads
-        //       the realized rows,
-        //   (c) this eval is gradient-only (`!allow_second_order`) — the exact
-        //       outer-Hessian `B_j` path DOES read the slab, so a Hessian trial
-        //       must keep a faithful (freshly realized) design, and
-        //   (d) the evaluator has a pinned canonical slow-path revision — i.e.
-        //       a prior slow-path eval already built a faithful reference surface,
-        //       which `prepare_eval_state` will reuse while re-installing the
-        //       ψ-keyed cache,
-        // we SKIP `ensure_theta`. The realizer revision then does not advance, so
-        // `prepare_eval_state` takes its design-revision fast path by receiving
-        // that pinned revision back: it skips `reset_surface` + the n×k
-        // `apply_to_design`, keeps the reference surface, and re-keys the
-        // `GaussianFixedCache` to this ψ. The hyper_dirs built below are a pure
-        // function of (data, frozen spec, column layout) — ψ-invariant — so they
-        // are bit-identical whether or not the design was re-realized, and the
-        // tensor branch never reads their n×k slab anyway. Net: criterion +
-        // gradient + inner solve come from k-space statistics only, with no
-        // per-trial O(n·k) pass.
-        //
-        // When ANY gate clause fails (non-Gaussian, off-window, off the gradient
-        // sub-window, a Hessian eval, or no pinned canonical surface yet) we
-        // realize the design as before so the slow path rebuilds a faithful
-        // surface — the existing exact lane runs unchanged.
-        let nfree_fast_path_revision = self.evaluator.nfree_fast_path_revision();
-        let skip_design_realization = !allow_second_order && theta.len() == self.rho_dim + 1 && {
-            let psi = theta[self.rho_dim];
-            self.evaluator.psi_gram_tensor_covers(psi)
-                    // #1033 gradient coverage: the skip serves the ψ-gradient n-free
-                    // only where the analytic Chebyshev derivative is CERTIFIED.
-                    // The kappa sufficient-statistic outer loop is routed here only
-                    // when the certified gradient window spans the entire optimizer
-                    // bounds, so a measured trial cannot pay an edge streamed
-                    // ∂X/∂ψ pass after the initial priming eval.
-                    && self.evaluator.psi_gram_tensor_covers_gradient(psi)
-                    // #1264 (RESTORED) reduced-basis-rotation soundness precondition.
-                    // The Gaussian inner penalized solve `(QsᵀGQs+S)β=b` runs in the
-                    // CONDITIONED reduced basis. On the near-singular production
-                    // Duchon Gram (κ(G)≈9.5e14) that basis ROTATES with ψ, and the
-                    // skip installs the Chebyshev-interpolated `gram_at(ψ)` (≤1e-10
-                    // vs streamed exact). When the trial-ψ basis differs from the
-                    // reference surface's, the κ-amplified round-off moves β̂ by
-                    // ~1.7e-5 — 17× the issue's 1e-6 bar — EVEN at a ψ the n-free
-                    // VALUE window admits (cluster: β̂rel=1.749e-5 at ψ=2.803). The
-                    // "stale-penalty-not-stale-basis" theory that dropped this gate
-                    // was empirically refuted. So the skip is β̂-sound ONLY where the
-                    // gauge-invariant range projector is unchanged vs the pinning ψ:
-                    // `reduced_basis_equal(psi_ref, psi)`. Value coverage is NOT
-                    // sufficient. This forces the exact O(n) `reset_surface` fallback
-                    // across a basis rotation — correctness over n-independence
-                    // (#1033 is frontier-blocked on rotating Duchon geometry).
-                    && self.evaluator.psi_gram_tensor_covers_skip(psi)
-                    // #1033 penalty lane: ψ moves S(ψ) too, and the skip leaves
-                    // `reset_surface` un-run; only skip when the penalty can be
-                    // rebuilt EXACTLY and n-free on the fast path, else the inner
-                    // solve would pair XᵀWX(ψ_new) with the stale S(ψ_old).
-                    && self.evaluator.supports_nfree_penalty_rekey()
-                    && nfree_fast_path_revision.is_some()
-        };
-        // #1868: the #1033 n-free design-realization skip is armed above. A prior
-        // debug override (`TEMP-SKIPOFF-1122`) hard-forced `skip_design_realization`
-        // to `false` here to test whether the n-free ψ-Gram Chebyshev interpolant
-        // was the source of the #1122 H-side FD-vs-analytic gap. That override was
-        // never removed, so every in-window κ `eval_full` trial fell through to the
-        // O(n) `ensure_theta` → `apply_log_kappa` + `reset_surface` lane — the O(n)
-        // per-callback regression #1868 reports. The skip is already gated on
-        // `!allow_second_order`, so it never fires on the H (Hessian) trials the
-        // #1122 diagnostic was probing; the override only ever suppressed the
-        // n-free gradient/value lane. Removing it routes the gradient eval through
-        // the k-space `GaussianFixedCache` + ψ-derivative tensor as intended.
-        if skip_design_realization {
-            log::trace!(
-                "[STAGE] {} eval_full at psi={:.6}: skipping n×k design re-realization \
-                 + reconditioning — criterion/gradient/inner-solve served n-free from \
-                 the certified ψ-gram tensor (GaussianFixedCache + k-space ψ-derivatives)",
-                kind.label(),
-                theta[self.rho_dim],
-            );
-        } else {
-            self.cache
-                .ensure_theta(theta)?;
-        }
+        self.cache.ensure_theta(theta)?;
         let warm_beta = self.evaluator.current_beta();
-        self.ensure_frozen_glm_tensor(theta, warm_beta.as_ref())?;
-        // #1033 / #1111: stage the GLM frozen-W first-step Gram and conditioned
-        // ψ-gradient whenever the certified frozen-weight tensor covers this
-        // trial's ψ. The provider applies its drift guards, so misses clear the
-        // staged slots and the exact streamed path runs.
-        //
-        // Stage through a shared helper because cost-only line-search probes use
-        // the same first-Fisher-step Gram; they simply pass `allow_gradient=false`.
-        self.stage_frozen_glm_trial_statistics(theta, warm_beta.as_ref(), !allow_second_order)?;
-        // #1033: on the certified Gaussian skip path the value and ψ-gradient
-        // are both served by k-space tensor statistics, so the row-wise X_ψ slab
-        // is dead. Build only the exact n-free S_ψ components from frozen
-        // geometry and attach a zero-storage design derivative placeholder.
-        // Edge-gradient/Hessian/non-certified trials keep the exact row-wise
-        // builder, because those lanes genuinely consume X_ψ.
-        let hyper_dirs = if skip_design_realization {
-            self.cache.nfree_tensor_gradient_hyper_dirs(theta)?
-        } else {
-            self.cache.hyper_dirs_for_current_design(self.data, kind)?
-        };
-
-        let design_revision = if skip_design_realization {
-            nfree_fast_path_revision
-        } else {
-            Some(self.cache.design_revision())
-        };
-        // #1033 penalty lane: stage the EXACT n-free `S(ψ)` for this trial so the
-        // evaluator's design-revision fast path can re-key the kept reference
-        // surface without `reset_surface`. Built from the FROZEN basis geometry
-        // (centers + identifiability transform + operator collocation points) at
-        // the trial length-scale — no data rows — so it is valid even on the
-        // design-realization skip path (where the design was not re-realized). The
-        // caller (holding `cache`) computes it and hands the owned result to the
-        // evaluator, sidestepping a `&mut cache` borrow alias. On the slow path
-        // the evaluator ignores + clears the staged value (it rebuilds S from the
-        // realized design). A build error here clears the stage; if the skip
-        // already fired (fast path), the evaluator then hard-errors rather than
-        // pairing a stale S — the safe outcome, since a rebuild from frozen
-        // geometry should never fail in practice.
-        if self.evaluator.supports_nfree_penalty_rekey() {
-            match self
-                .cache
-                .canonical_penalties_at(theta, self.evaluator.frozen_penalty_ranks())
-            {
-                Ok(penalty) => self.evaluator.stage_fast_path_penalty(Some(penalty)),
-                Err(e) => {
-                    log::debug!(
-                        "[STAGE] {} eval_full at psi={:.6}: exact n-free S(ψ) rebuild failed \
-                         ({e}); clearing stage (eval falls to slow path)",
-                        kind.label(),
-                        theta[self.rho_dim],
-                    );
-                    self.evaluator.stage_fast_path_penalty(None);
-                }
-            }
-        }
-        // Warm-start PIRLS from the previous outer step's converged β. This is
-        // especially impactful for GLM families (Poisson, NB, Binomial) that
-        // cannot use the Gaussian Gram tensor n-free shortcut: without the warm
-        // β every outer step cold-solves a full PIRLS from β=0, paying the full
-        // O(n·p²) cost × PIRLS-iters × outer-iters budget. With the warm β the
-        // inner solve typically converges in 1-2 Newton steps instead of 4-8.
+        let hyper_dirs = self.cache.hyper_dirs_for_current_design(self.data, kind)?;
+        let design_revision = Some(self.cache.design_revision());
+        // Warm-start PIRLS from the previous outer step's converged β. Without it
+        // a GLM family cold-solves a full PIRLS from β=0 at every outer step.
         let eval = evaluate_joint_reml_outer_eval_at_theta(
             &mut self.evaluator,
             self.cache.design(),
@@ -1302,74 +815,10 @@ impl<'d> SpatialJointContext<'d> {
                     .sqrt()
             })
             .unwrap_or(f64::NAN);
-        // #1033: a VALUE-only line-search probe needs only the certified ψ-Gram
-        // tensor's value lane (`XᵀWX(ψ)/XᵀW(y−offset)(ψ)`), which the inner
-        // Gaussian PLS reads n-free from the ψ-keyed `GaussianFixedCache`. So when
-        // the single design-moving ψ is covered for the VALUE lane and the
-        // evaluator has a pinned canonical slow-path revision, skip the n×k
-        // design re-realization: `evaluate_cost_only` receives that pinned
-        // revision, takes its `prepare_eval_state_cost_only` fast path (which
-        // skips `reset_surface` + the n×k `apply_to_design` and re-keys the cache
-        // to this probe's ψ), and the probe cost comes from k-space statistics
-        // only. Line-search probes are the bulk of the κ-loop per-trial work, so
-        // this is the dominant n-flat lever. Any miss (non-Gaussian, off-window,
-        // missing penalty re-key support, or no pinned surface yet) realizes the
-        // design and runs the exact streamed probe unchanged.
-        let nfree_fast_path_revision = self.evaluator.nfree_fast_path_revision();
-        let skip_value_realization = theta.len() == self.rho_dim + 1 && {
-            let psi = theta[self.rho_dim];
-            self.evaluator.psi_gram_tensor_covers(psi)
-                    // #1868: a VALUE-only line-search probe does NOT need the
-                    // #1264 `reduced_basis_equal` (`covers_skip`) soundness gate the
-                    // ACCEPTED gradient eval (`eval_full`, still gated) requires. That
-                    // gate exists because the design-realization skip freezes the
-                    // conditioned reduced basis at the pinning ψ, and on the near-
-                    // singular Duchon Gram (κ(G)≈9.5e14) a ψ-rotation makes the
-                    // frozen basis interpolate β̂ with a κ-amplified round-off of
-                    // β̂rel≈1.7e-5 — which matters for the RETURNED coefficients/
-                    // gradient. A cost probe returns only the scalar REML criterion
-                    // for the line search, and that criterion is STATIONARY in β̂ at
-                    // the inner minimizer (envelope theorem): a β̂ perturbation δβ
-                    // moves the data-fit+penalty term by O(δβ²) and leaves the
-                    // `log|H|` term (built from the EXACT tensor Gram G(ψ), not β̂)
-                    // untouched, so the RELATIVE cost error is ~δβ² ≈ 3e-10 — orders
-                    // below the line search's 1e-5 Armijo tolerance. So the probe
-                    // cannot be mis-ranked, and the converged κ/β̂ (pinned by the
-                    // covers_skip-gated `eval_full` at accepted iterates) is
-                    // unchanged. Gating the probe on `covers_skip` instead forced the
-                    // O(n) `reset_surface` lane for every line-search step that
-                    // overshoots the (n-drifting) reduced-basis-stable band — the
-                    // #1868 per-callback reset climb: the band's rotation rate dP/dψ
-                    // grows with n (sample-std standardization), so more probes fall
-                    // just past PSI_GRAM_SKIP_PROJ_ATOL as n grows, defeating the
-                    // n-independence the tensor lane was built for. The evaluator's
-                    // own value-probe fast path (`prepare_eval_state_cost_only`) is
-                    // gated on VALUE coverage exactly for this reason; aligning the
-                    // driver here lets the probe cost come from the n-free k-space
-                    // Gram/penalty statistics across the rotation.
-                    //
-                    // #1033 penalty lane: the value-probe fast path also skips
-                    // `reset_surface`, so the probe must be able to re-key S(ψ)
-                    // EXACTLY and n-free; otherwise its cost would use the stale
-                    // S(ψ_old) and mis-rank the line search.
-                    && self.evaluator.supports_nfree_penalty_rekey()
-                    && nfree_fast_path_revision.is_some()
-        };
-        if theta.len() == self.rho_dim + 1
-            && self.evaluator.has_psi_gram_tensor()
-            && !self.evaluator.psi_gram_tensor_covers(theta[self.rho_dim])
-        {
-            return Err(EstimationError::TrialPointRefused {
-                reason: format!(
-                    "psi={:.6e} lies outside the certified psi-Gram tensor window",
-                    theta[self.rho_dim]
-                ),
-            });
-        }
         // #2481: preserve the derivative-lane contract. A basis or inner-solve
         // refusal at this trial is a recoverable domain wall; layout, topology,
         // and arbitrary invalid-input failures are fatal evaluation failures.
-        if !skip_value_realization && let Err(error) = self.cache.ensure_theta(theta) {
+        if let Err(error) = self.cache.ensure_theta(theta) {
             self.value_realization_failures += 1;
             let (theta_norm, log_kappa_norm) = kphase_log_norms(theta, self.rho_dim);
             if !is_recoverable_trial_point_error(&error) {
@@ -1380,55 +829,8 @@ impl<'d> SpatialJointContext<'d> {
             }
             return Err(classify_spatial_value_probe_failure(error));
         }
-        // #1033 penalty lane: stage the EXACT n-free `S(ψ)` for this probe's ψ so
-        // the cost-only fast path re-keys the kept surface without `reset_surface`
-        // (built from frozen geometry — valid even when the design was not
-        // re-realized). The slow path clears it. A rebuild failure clears the
-        // stage; the evaluator then takes the slow path or hard-errors (safe).
-        if self.evaluator.supports_nfree_penalty_rekey() {
-            match self
-                .cache
-                .canonical_penalties_at(theta, self.evaluator.frozen_penalty_ranks())
-            {
-                Ok(penalty) => self.evaluator.stage_fast_path_penalty(Some(penalty)),
-                Err(_) => self.evaluator.stage_fast_path_penalty(None),
-            }
-        }
         let warm_beta = self.evaluator.current_beta();
-        if let Err(err) = self.ensure_frozen_glm_tensor(theta, warm_beta.as_ref()) {
-            log::debug!(
-                "[STAGE] {} value-probe at psi={:.6}: frozen-W GLM tensor setup failed ({err}); \
-                 falling back to exact streamed Gram",
-                self.kind.label(),
-                if theta.len() > self.rho_dim {
-                    theta[self.rho_dim]
-                } else {
-                    f64::NAN
-                },
-            );
-            self.evaluator.stage_glm_first_step_gram(None);
-            self.evaluator.stage_glm_psi_gram_deriv(None);
-        } else if let Err(err) =
-            self.stage_frozen_glm_trial_statistics(theta, warm_beta.as_ref(), false)
-        {
-            log::debug!(
-                "[STAGE] {} value-probe at psi={:.6}: frozen-W GLM staging failed ({err}); \
-                 falling back to exact streamed Gram",
-                self.kind.label(),
-                if theta.len() > self.rho_dim {
-                    theta[self.rho_dim]
-                } else {
-                    f64::NAN
-                },
-            );
-            self.evaluator.stage_glm_first_step_gram(None);
-            self.evaluator.stage_glm_psi_gram_deriv(None);
-        }
-        let design_revision = if skip_value_realization {
-            nfree_fast_path_revision
-        } else {
-            Some(self.cache.design_revision())
-        };
+        let design_revision = Some(self.cache.design_revision());
         let cost_label = self.kind.label();
         let result = {
             let design = self.cache.design();
@@ -1581,11 +983,8 @@ fn run_exact_joint_spatial_optimization(
     // dispersion moves. Off the identity-link Gaussian path the helper returns
     // `None` and `y` is borrowed verbatim — no allocation, no behavioural change.
     //
-    // `y` is shadowed rather than threaded so that ALL THREE consumers below take
-    // the conditioned response together: the evaluator, the frozen-GLM inputs,
-    // and the `z = y − offset` vector the certified ψ-Gram tensor is built from.
-    // A partial application would pair an n-free fast path with a differently
-    // conditioned slow path.
+    // `y` is shadowed so that the evaluator below can only take the conditioned
+    // response.
     let y = inputs.response(y);
     let offset = inputs.offset.view();
     use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
@@ -1596,9 +995,6 @@ fn run_exact_joint_spatial_optimization(
     let PreparedExactJointSpatialRoute {
         mut ctx,
         analytic_outer_hessian_available,
-        suppress_outer_hessian_for_nfree,
-        psi_rank_stable_floor,
-        psi_rank_stable_ceiling,
     } = prepare_exact_joint_spatial_route(
         kind,
         data,
@@ -1634,11 +1030,10 @@ fn run_exact_joint_spatial_optimization(
         .eval_full(theta0, kphase_prime_order, analytic_outer_hessian_available)?
         .0;
     log::debug!(
-        "[KAPPA-PHASE-PRIME] n_rows={} order={:?} seed_value={seed_value:.12e} elapsed_s={:.4} slow_path_resets_total={} design_revision={}",
+        "[KAPPA-PHASE-PRIME] n_rows={} order={:?} seed_value={seed_value:.12e} elapsed_s={:.4} design_revision={}",
         data.nrows(),
         kphase_prime_order,
         kphase_prime_start.elapsed().as_secs_f64(),
-        ctx.evaluator.slow_path_reset_count(),
         ctx.cache.design_revision(),
     );
 
@@ -1648,54 +1043,9 @@ fn run_exact_joint_spatial_optimization(
     let kphase_cost_total_s = std::cell::Cell::new(0.0);
     let kphase_eval_total_s = std::cell::Cell::new(0.0);
     let kphase_efs_total_s = std::cell::Cell::new(0.0);
-    let kphase_nfree_miss_shape = std::cell::Cell::new(0u64);
-    let kphase_nfree_miss_value = std::cell::Cell::new(0u64);
-    let kphase_nfree_miss_gradient = std::cell::Cell::new(0u64);
-    let kphase_nfree_miss_penalty = std::cell::Cell::new(0u64);
-    let kphase_nfree_miss_revision = std::cell::Cell::new(0u64);
-    let kphase_nfree_miss_second_order = std::cell::Cell::new(0u64);
-    let kphase_nfree_miss_other = std::cell::Cell::new(0u64);
     let kphase_optim_start = std::time::Instant::now();
     let kphase_log_kappa_dim = coord_dim;
-    let kphase_slow_resets_start = ctx.evaluator.slow_path_reset_count();
     let kphase_design_revision_start = ctx.cache.design_revision();
-    // #1868: snapshot the deterministic n-free skip-path row-touch accumulator
-    // AFTER the one-time priming eval above, so the reported delta measures only
-    // the per-trial inner-synthesis row work across the κ-optimisation phase.
-    let kphase_nfree_skip_touches_start = gam_solve::pirls::nfree_skip_row_element_touches();
-
-    // #1033: lift the ψ (log-κ) lower bound to the n-free rank-stable floor so the
-    // optimizer never line-searches into the rank-deficient sliver where the
-    // design-realization skip is soundly refused (→ O(n) reset_surface). The lift
-    // touches ONLY the single design-moving ψ coordinate at `rho_dim`; all ρ
-    // bounds are untouched. `psi_rank_stable_floor` is already constrained to lie
-    // strictly inside `(psi_lo, theta0[rho_dim])`, so theta0 stays feasible.
-    let lower_effective: std::borrow::Cow<'_, Array1<f64>> = match psi_rank_stable_floor {
-        Some(floor) if coord_dim == 1 && floor > lower[rho_dim] => {
-            let mut lifted = lower.clone();
-            lifted[rho_dim] = floor;
-            std::borrow::Cow::Owned(lifted)
-        }
-        _ => std::borrow::Cow::Borrowed(lower),
-    };
-    let lower = lower_effective.as_ref();
-
-    // #1033: clamp the ψ (log-κ) upper bound DOWN to the n-free rank-stable ceiling
-    // so the optimizer never line-searches into the high-edge rank-deficient sliver
-    // where the design-realization skip is soundly refused (→ O(n) reset_surface,
-    // plus a second reset from the deficient pinning ψ). Touches ONLY the single
-    // design-moving ψ coordinate at `rho_dim`; all ρ bounds are untouched.
-    // `psi_rank_stable_ceiling` is already constrained to lie strictly inside
-    // `(theta0[rho_dim], psi_hi)`, so theta0 stays feasible.
-    let upper_effective: std::borrow::Cow<'_, Array1<f64>> = match psi_rank_stable_ceiling {
-        Some(ceiling) if coord_dim == 1 && ceiling < upper[rho_dim] => {
-            let mut clamped = upper.clone();
-            clamped[rho_dim] = ceiling;
-            std::borrow::Cow::Owned(clamped)
-        }
-        _ => std::borrow::Cow::Borrowed(upper),
-    };
-    let upper = upper_effective.as_ref();
 
     let problem = exact_joint_outer_problem(
         theta0,
@@ -1705,92 +1055,15 @@ fn run_exact_joint_spatial_optimization(
         coord_dim,
         theta_dim,
         Derivative::Analytic,
-        if analytic_outer_hessian_available && !suppress_outer_hessian_for_nfree {
-            // `Either` even when the #1033 n-free ψ-lane is armed (gam#2760).
-            //
-            // The suppression used to force `Unavailable` here, on the stated
-            // grounds that "the planner then selects BFGS instead of ARC". It
-            // does not need to: `with_prefer_gradient_only(true)` below is
-            // unconditional, and `capability::plan` reads
-            // `(Analytic, Analytic) if prefer_gradient_only -> S::Bfgs` BEFORE
-            // the ARC arm. Gradient-only ROUTING was already secured; the
-            // declaration was not what secured it.
-            //
-            // What `Unavailable` actually did was erase the ONE terminal
-            // curvature evaluation the mint is entitled to — the arrangement
-            // `with_prefer_gradient_only`'s own doc describes three lines below
-            // ("Hessian availability is a terminal-certification capability, not
-            // a warrant to rebuild that tower at every accepted iterate";
-            // "reserve it for that one terminal evaluation"). With curvature
-            // gone, this lane silently forfeits FOUR certification mechanisms
-            // that every other outer route has: the `curvature-resolvability`
-            // rung (the only bound in the ladder derived from the criterion's
-            // own resolution), the #2348 asymptote-rail certificate, the
-            // curvature-scaled flat-valley widening, and the #2299 large-step
-            // flatness certificate. Its refusals then rest entirely on a raw
-            // gradient-magnitude band, which is how a converged fit at the
-            // criterion's noise floor reads as `NOT STATIONARY` (gam#2760: the
-            // n = 4000 rung refuses at `|Pg| = 7.677e-1` against `2.566e-1`
-            // after a line search that spent 48 consecutive probes below the
-            // fifth digit of θ without improving the objective — the signature
-            // of a remaining decrement under the criterion's own resolution,
-            // which is exactly the question `curvature-resolvability` answers
-            // and this lane could not ask).
-            //
-            // This costs ONE O(n) evaluation per minted candidate. #1033's
-            // invariant is per-TRIAL cost — "an in-window hyperparameter trial
-            // touches only k×k objects" — and a terminal certification is not a
-            // trial; the fit already pays O(n) for its final PIRLS assembly.
-            // The per-trial skip is untouched: BFGS still issues only
-            // `ValueAndGradient`, so every in-window trial stays n-free.
-            //
-            // This is the same shape as #2706's repair one flag over, where
-            // `suppress_outer_hessian_for_nfree` was also answering both "how
-            // should the SEARCH route?" and a second question it had no
-            // business answering (there, `with_require_measured_psd`).
-            //
-            // NOT RESTORED HERE, AND THE REASON IS A MEASUREMENT. Restoring it
-            // makes `exact_spatial_joint_engine_aniso_iso_parity_1d` refuse —
-            // and the refusal is honest, which is exactly why it cannot ride in
-            // on this issue:
-            //
-            //   aniso-psi joint REML: |Pg| = 5.143e-3 vs bound 8.100e-3 (STATIONARY)
-            //   hessian_psd=NO curvature_source=terminal-analytic
-            //   INDEFINITE CURVATURE AT INTERIOR OPTIMUM (curvature floor did not clear)
-            //   [interior lambda_min = -1.585e-3, gradient_floor = 3.061e-3]
-            //
-            // That fit is at a stationary point (`|Pg|` a third of its bound)
-            // whose interior curvature is measurably indefinite, with `ψ` railed
-            // at its own box edge. Before this it shipped with
-            // `curvature_source=unavailable` — nobody had checked. Turning "not
-            // checked" into "refused, with the eigenvalue that refused it" is
-            // the right direction, and it is a real finding about this lane's
-            // terminal geometry. It is not, however, #2760's defect, and #2760's
-            // repair does not need it: the ladder is green at all five rungs
-            // WITHOUT the restoration, because what fixed the line search was
-            // retiring the ψ-Gram surrogate at the polish, not the mint's
-            // curvature. Restoring curvature was the INSTRUMENT that found the
-            // surrogate — the value-agreement guard only fires when the mint
-            // asks for the analytic lane — and an instrument is not a fix.
-            //
-            // So it stays off here, with the measurement written down, and the
-            // indefinite-curvature question gets its own issue rather than
-            // arriving as a side effect of this one.
+        if analytic_outer_hessian_available {
             DeclaredHessianForm::Either
         } else {
             DeclaredHessianForm::Unavailable
         },
-        // Single-block spatial path: penalty-like rho + spatial psi.
-        // EFS/HybridEFS remain eligible (the Wood-Fasiolo PSD structure holds
-        // for single-block families with β-independent joint H_L) UNLESS the
-        // n-free Gaussian ψ-lane is armed (#1033): HybridEFS forms the trace Gram
-        // `tr(H⁻¹ B_d H⁻¹ B_e)` from the n-dependent curvature slab `B_d`, so it
-        // realizes O(n) per step exactly like a Hessian eval. Disabling the
-        // fixed-point lane there forces the planner to BFGS (`(Analytic,
-        // Unavailable)` → `S::Bfgs`), keeping every in-window κ-trial on the
-        // n-free `ValueAndGradient` skip even when `n_params` exceeds the small-
-        // BFGS threshold (aniso / multi-ψ).
-        suppress_outer_hessian_for_nfree,
+        // Penalty-like rho plus spatial psi keeps EFS/HybridEFS eligible: the
+        // Wood-Fasiolo PSD structure holds for single-block families with a
+        // β-independent joint H_L.
+        false,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // Calibrate the outer to the n-scaled profiled REML/LAML objective for
@@ -1805,46 +1078,7 @@ fn run_exact_joint_spatial_optimization(
                       order: OuterEvalOrder|
      -> Result<OuterEval, EstimationError> {
         let t0 = std::time::Instant::now();
-        let allow_second_order_for_call = matches!(order, OuterEvalOrder::ValueGradientHessian)
-            && analytic_outer_hessian_available;
-        let requires_gradient = !matches!(order, OuterEvalOrder::Value);
-        let gate = ctx.nfree_skip_gate_status(theta, allow_second_order_for_call, requires_gradient);
-        let resets_before = ctx.evaluator.slow_path_reset_count();
         let raw = ctx.eval_full(theta, order, analytic_outer_hessian_available);
-        let reset_delta = ctx
-            .evaluator
-            .slow_path_reset_count()
-            .saturating_sub(resets_before);
-        if reset_delta > 0 {
-            if !gate.shape {
-                kphase_nfree_miss_shape.set(kphase_nfree_miss_shape.get() + reset_delta);
-            }
-            if gate.shape && !gate.value {
-                kphase_nfree_miss_value.set(kphase_nfree_miss_value.get() + reset_delta);
-            }
-            if gate.shape && gate.value && !gate.gradient {
-                kphase_nfree_miss_gradient.set(kphase_nfree_miss_gradient.get() + reset_delta);
-            }
-            if gate.shape && gate.value && gate.gradient && !gate.penalty {
-                kphase_nfree_miss_penalty.set(kphase_nfree_miss_penalty.get() + reset_delta);
-            }
-            if gate.shape && gate.value && gate.gradient && gate.penalty && !gate.revision {
-                kphase_nfree_miss_revision.set(kphase_nfree_miss_revision.get() + reset_delta);
-            }
-            if gate.shape
-                && gate.value
-                && gate.gradient
-                && gate.penalty
-                && gate.revision
-                && gate.second_order
-            {
-                kphase_nfree_miss_second_order
-                    .set(kphase_nfree_miss_second_order.get() + reset_delta);
-            }
-            if gate.would_skip(requires_gradient) {
-                kphase_nfree_miss_other.set(kphase_nfree_miss_other.get() + reset_delta);
-            }
-        }
         let elapsed_s = t0.elapsed().as_secs_f64();
         kphase_eval_calls.set(kphase_eval_calls.get() + 1);
         kphase_eval_total_s.set(kphase_eval_total_s.get() + elapsed_s);
@@ -1888,30 +1122,7 @@ fn run_exact_joint_spatial_optimization(
         &mut ctx,
         |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
             let t0 = std::time::Instant::now();
-            let gate = ctx.nfree_skip_gate_status(theta, false, false);
-            let resets_before = ctx.evaluator.slow_path_reset_count();
             let cost = ctx.eval_cost(theta);
-            let reset_delta = ctx
-                .evaluator
-                .slow_path_reset_count()
-                .saturating_sub(resets_before);
-            if reset_delta > 0 {
-                if !gate.shape {
-                    kphase_nfree_miss_shape.set(kphase_nfree_miss_shape.get() + reset_delta);
-                }
-                if gate.shape && !gate.value {
-                    kphase_nfree_miss_value.set(kphase_nfree_miss_value.get() + reset_delta);
-                }
-                if gate.shape && gate.value && !gate.penalty {
-                    kphase_nfree_miss_penalty.set(kphase_nfree_miss_penalty.get() + reset_delta);
-                }
-                if gate.shape && gate.value && gate.penalty && !gate.revision {
-                    kphase_nfree_miss_revision.set(kphase_nfree_miss_revision.get() + reset_delta);
-                }
-                if gate.would_skip(false) {
-                    kphase_nfree_miss_other.set(kphase_nfree_miss_other.get() + reset_delta);
-                }
-            }
             let elapsed_s = t0.elapsed().as_secs_f64();
             kphase_cost_calls.set(kphase_cost_calls.get() + 1);
             kphase_cost_total_s.set(kphase_cost_total_s.get() + elapsed_s);
@@ -1976,47 +1187,7 @@ fn run_exact_joint_spatial_optimization(
             |ctx: &mut &mut SpatialJointContext<'_>, rho: &Array1<f64>| {
                 ctx.evaluator.criterion_invariant_directions(rho)
             },
-        )
-        // gam#2760: the #1033b ψ-Gram tensor is a certified n-free SURROGATE for
-        // the criterion, not the criterion. It is certified on the GRAM
-        // (`PSI_GRAM_CERT_RTOL = 1e-9`) and on the reduced-basis SUBSPACE
-        // (`PSI_GRAM_SKIP_PROJ_ATOL = 1e-7`); nothing in it bounds the scalar the
-        // optimizer ranks, and the weakly-penalized inner solve amplifies a Gram
-        // residual by the radial-kernel conditioning. MEASURED at `n = 2000` on
-        // the #2760 ladder, at the point the search stopped: the surrogate and
-        // the exact lane price the criterion as `-1.2781058170149880e4` and
-        // `-1.2781006804748626e4`, a `5.137e-2` gap against a `1.905e-4` roundoff
-        // envelope — `270×` `outer_value_agreement_bound`, `4e-6` relative where
-        // `√ε` is the contract.
-        //
-        // That makes the surrogate an optimization stage, never a certifiable
-        // measure, so it gets an exact exit. `run_outer` calls this once, after
-        // the search has
-        // converged, and then re-runs the optimizer from that checkpoint on
-        // whatever measure the objective now prices — here the exact streamed
-        // criterion — before the mandatory analytic certificate. The n-free
-        // property is kept where it pays (every in-window TRIAL of the search)
-        // and dropped where it cannot be certified (the terminal polish).
-        .with_exact_polish(|ctx: &mut &mut SpatialJointContext<'_>| {
-            if !ctx.evaluator.retire_psi_gram_tensor() {
-                return false;
-            }
-            // Objective memoization is theta-only, so a surrogate value at the
-            // warm checkpoint must not alias the exact value at the same theta.
-            ctx.cache.forget_eval_memo();
-            // The SEARCH's n-independence counters stop here; the polish's own
-            // O(n) work is measured from this boundary and reported beside them.
-            ctx.nfree_polish_boundary = Some((
-                ctx.evaluator.slow_path_reset_count(),
-                gam_solve::pirls::nfree_skip_row_element_touches(),
-            ));
-            log::debug!(
-                "[KAPPA-PHASE-POLISH] the certified n-free psi-Gram surrogate is retired at \
-                 the search checkpoint; the optimizer continues and certifies on the exact \
-                 streamed criterion (gam#2760)"
-            );
-            true
-        });
+        );
 
     let run_label = match kind {
         SpatialHyperKind::Anisotropic => "aniso-psi joint REML",
@@ -2034,33 +1205,12 @@ fn run_exact_joint_spatial_optimization(
     }
     drop(obj);
     let kphase_total_s = kphase_optim_start.elapsed().as_secs_f64();
-    let slow_resets_end = ctx.evaluator.slow_path_reset_count();
-    let skip_touches_end = gam_solve::pirls::nfree_skip_row_element_touches();
-    // gam#2760: the SEARCH's counters stop at the exact-polish boundary. Every
-    // polish evaluation takes the O(n) lane by construction — that IS the
-    // repair — so charging them to gates whose subject is "an in-window
-    // hyperparameter TRIAL touches only k×k objects" would report a correctness
-    // fix as a broken skip. Both halves are published; neither is hidden.
-    let (search_slow_resets_end, search_skip_touches_end) =
-        ctx.nfree_polish_boundary.unwrap_or((slow_resets_end, skip_touches_end));
-    let kphase_slow_resets = search_slow_resets_end.saturating_sub(kphase_slow_resets_start);
-    let kphase_polish_slow_resets = slow_resets_end.saturating_sub(search_slow_resets_end);
     let kphase_design_revision_delta = ctx
         .cache
         .design_revision()
         .saturating_sub(kphase_design_revision_start);
-    let kphase_nfree_skip_touches =
-        search_skip_touches_end.saturating_sub(kphase_nfree_skip_touches_start);
-    let kphase_polish_skip_touches = skip_touches_end.saturating_sub(search_skip_touches_end);
     log::debug!(
-        "[KAPPA-PHASE-POLISH-SUMMARY] n_rows={} exact_polish_ran={} polish_slow_path_resets={} polish_nfree_skip_row_touches={}",
-        data.nrows(),
-        ctx.nfree_polish_boundary.is_some(),
-        kphase_polish_slow_resets,
-        kphase_polish_skip_touches,
-    );
-    log::debug!(
-        "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs={} efs_total_s={:.4} value_realization_failures={} value_evaluation_failures={} slow_path_resets={} design_revision_delta={} nfree_skip_row_touches={} nfree_miss_shape={} nfree_miss_value={} nfree_miss_gradient={} nfree_miss_penalty={} nfree_miss_revision={} nfree_miss_second_order={} nfree_miss_other={} optim_total_s={:.4}",
+        "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs={} efs_total_s={:.4} value_realization_failures={} value_evaluation_failures={} design_revision_delta={} optim_total_s={:.4}",
         data.nrows(),
         kphase_log_kappa_dim,
         kphase_cost_calls.get(),
@@ -2071,16 +1221,7 @@ fn run_exact_joint_spatial_optimization(
         kphase_efs_total_s.get(),
         ctx.value_realization_failures,
         ctx.value_evaluation_failures,
-        kphase_slow_resets,
         kphase_design_revision_delta,
-        kphase_nfree_skip_touches,
-        kphase_nfree_miss_shape.get(),
-        kphase_nfree_miss_value.get(),
-        kphase_nfree_miss_gradient.get(),
-        kphase_nfree_miss_penalty.get(),
-        kphase_nfree_miss_revision.get(),
-        kphase_nfree_miss_second_order.get(),
-        kphase_nfree_miss_other.get(),
         kphase_total_s,
     );
     let timing = SpatialLengthScaleOptimizationTiming {
@@ -2091,19 +1232,7 @@ fn run_exact_joint_spatial_optimization(
         eval_total_s: kphase_eval_total_s.get(),
         efs_calls: kphase_efs_calls.get(),
         efs_total_s: kphase_efs_total_s.get(),
-        slow_path_resets: kphase_slow_resets,
         design_revision_delta: kphase_design_revision_delta,
-        nfree_skip_row_touches: kphase_nfree_skip_touches,
-        nfree_miss_shape: kphase_nfree_miss_shape.get(),
-        nfree_miss_value: kphase_nfree_miss_value.get(),
-        nfree_miss_gradient: kphase_nfree_miss_gradient.get(),
-        nfree_miss_penalty: kphase_nfree_miss_penalty.get(),
-        nfree_miss_revision: kphase_nfree_miss_revision.get(),
-        nfree_miss_second_order: kphase_nfree_miss_second_order.get(),
-        nfree_miss_other: kphase_nfree_miss_other.get(),
-        exact_polish_ran: ctx.nfree_polish_boundary.is_some(),
-        polish_slow_path_resets: kphase_polish_slow_resets,
-        polish_nfree_skip_row_touches: kphase_polish_skip_touches,
         optim_total_s: kphase_total_s,
     };
     log::trace!(
@@ -2174,16 +1303,13 @@ fn exact_joint_spatial_inputs(
     })
 }
 
-/// The joint [ρ, ψ] route as the search receives it: the evaluation context with
-/// any certified ψ-Gram lane attached, and the routing facts the search reads.
+/// The joint [ρ, ψ] route as the search receives it: the evaluation context and
+/// the routing facts the search reads.
 /// `y` is the search response from [`ExactJointSpatialInputs::response`] and
 /// `offset` its composed offset.
 struct PreparedExactJointSpatialRoute<'d> {
     ctx: SpatialJointContext<'d>,
     analytic_outer_hessian_available: bool,
-    suppress_outer_hessian_for_nfree: bool,
-    psi_rank_stable_floor: Option<f64>,
-    psi_rank_stable_ceiling: Option<f64>,
 }
 
 fn prepare_exact_joint_spatial_route<'d>(
@@ -2235,22 +1361,6 @@ fn prepare_exact_joint_spatial_route<'d>(
             "[{label}] analytic outer Hessian unavailable for family/design; routing without second-order geometry (coord_dim={coord_dim})"
         );
     }
-    // #1033: set when the n-free Gaussian ψ-lane arms below. It keeps the SEARCH
-    // gradient-only — the outer Hessian curvature slab `B_j` is irreducibly
-    // n-dependent, so a `ValueGradientHessian` eval forces the O(n) design
-    // re-realization and an in-window κ-trial must never issue one. It also
-    // disables the EFS/HybridEFS fixed-point lane, whose trace Gram
-    // `tr(H⁻¹ B_d H⁻¹ B_e)` realizes the same slab.
-    //
-    // It no longer suppresses the DECLARED Hessian (gam#2760). Declaring
-    // `Unavailable` never was what routed the search to BFGS —
-    // `with_prefer_gradient_only(true)` is — and erasing the declaration cost
-    // the mint the one terminal curvature evaluation #2359 reserves for it,
-    // together with every certificate rung that reads curvature. See the
-    // `DeclaredHessianForm` argument at the `exact_joint_outer_problem`
-    // call below.
-    let mut suppress_outer_hessian_for_nfree = false;
-
     log::trace!(
         "[{}] starting analytic optimization: rho_dim={}, coord_dim={}, dims_per_term={:?}",
         label,
@@ -2259,13 +1369,12 @@ fn prepare_exact_joint_spatial_route<'d>(
         dims_per_term,
     );
 
-    let mut ctx = SpatialJointContext {
+    let ctx = SpatialJointContext {
         data,
         rho_dim,
         kind,
         value_realization_failures: 0,
         value_evaluation_failures: 0,
-        nfree_polish_boundary: None,
         cache: SingleBlockExactJointDesignCache::new_with_policy(
             data,
             resolvedspec.clone(),
@@ -2285,279 +1394,11 @@ fn prepare_exact_joint_spatial_route<'d>(
             &external_opts,
             label,
         )?,
-        frozen_glm_inputs: if coord_dim == 1 && frozen_glm_tensor_eligible_family(&family) {
-            Some(SpatialFrozenGlmInputs {
-                y: y.to_owned(),
-                weights: weights.to_owned(),
-                offset: offset.to_owned(),
-                family: family.clone(),
-            })
-        } else {
-            None
-        },
-        frozen_glm_psi_bounds: if coord_dim == 1 && frozen_glm_tensor_eligible_family(&family) {
-            Some((lower[rho_dim], upper[rho_dim]))
-        } else {
-            None
-        },
-        frozen_glm_tensor: None,
-        frozen_glm_tensor_attempted: false,
-        frozen_glm_weight_memo: None,
     };
 
-    // #1033b: single isotropic design-moving coordinate on a Gaussian-identity
-    // fit — build the certified Chebyshev-in-ψ Gram tensor ONCE over the
-    // optimizer's ψ window and hand it to the evaluator. Every in-window trial
-    // then receives its Gaussian sufficient statistics (XᵀWX(ψ), XᵀW(y−offset),
-    // (y−offset)ᵀW(y−offset)) assembled n-free instead of paying the per-trial
-    // O(n·p²) Gram re-stream after the design rebuild. The realizer closure
-    // returns the RAW realized design; the evaluator threads it through its
-    // own (fixed, ψ-invariant) parametric column conditioning so the tensor
-    // lives in the same frame as the streamed Gram. Certification failure,
-    // off-window trials, or any other ineligibility silently keep the exact
-    // streamed path (same numbers, the tensor is certified to
-    // PSI_GRAM_SPOT_RTOL against the exact rebuild).
-    // #1033 (rank-stable κ-floor): set to the lowest ψ at which the certified
-    // tensor's conditioned Gram holds maximal numerical rank. Below it the
-    // reduced basis collapses/rotates and the design-realization skip is SOUNDLY
-    // refused (→ O(n) reset_surface); the κ window floor lands inside that
-    // degenerate sliver and DRIFTS with n through the sample-std
-    // standardization, so n=2000's line search re-enters the slow lane while
-    // n=1000's does not. Lifting the optimizer's lower bound to this n-FREE
-    // (k-space) floor keeps every in-window trial on the fast path for all n,
-    // and only excludes long length scales at which the conditioned Gram has
-    // already lost a direction.
-    let mut psi_rank_stable_floor: Option<f64> = None;
-    // #1033 (rank-stable κ-ceiling): symmetric twin of the floor. The conditioned
-    // Gram is rank-deficient at the HIGH window edge too (the longest-frequency
-    // radial mode goes collinear), so a line-search overshoot above the maximal-
-    // rank band soundly refuses the design-realization skip → O(n) reset_surface,
-    // and the deficient pinning ψ it records makes the NEXT in-band trial reset a
-    // second time. Clamping the optimizer's UPPER bound to this n-free k-space
-    // ceiling keeps every trial inside the band. The κ-optimum lives well inside
-    // it, so the clamp only excludes over-fit (too-short) length scales.
-    let mut psi_rank_stable_ceiling: Option<f64> = None;
-    let nfree_penalty_capable =
-        coord_dim == 1 && family.is_gaussian_identity() && ctx.cache.supports_nfree_penalty_rekey();
-    if nfree_penalty_capable {
-        let psi_lo = lower[rho_dim];
-        let psi_hi = upper[rho_dim];
-        let z = Array1::from_iter(y.iter().zip(offset.iter()).map(|(yi, oi)| yi - oi));
-        let theta_probe_base = theta0.clone();
-        // Disjoint mutable borrows of `cache` (in the realizer) and
-        // `evaluator` (the build target) — both fields of `ctx`.
-        let SpatialJointContext {
-            cache, evaluator, ..
-        } = &mut ctx;
-        let attached = match evaluator.build_and_set_psi_gram_tensor(
-            |psi| {
-                let mut theta_probe = theta_probe_base.clone();
-                theta_probe[rho_dim] = psi;
-                cache.ensure_theta(&theta_probe).map_err(|e| e.to_string())?;
-                Ok(cache.design().design.clone())
-            },
-            weights,
-            z.view(),
-            psi_lo,
-            psi_hi,
-        ) {
-            Ok(()) => true,
-            Err(why) => {
-                log::debug!("[{label}] {why}");
-                false
-            }
-        };
-        if attached {
-            log::debug!(
-                "[{label}] certified ψ-gram tensor over [{psi_lo:.3}, {psi_hi:.3}]: \
-                 in-window trials assemble Gaussian sufficient statistics n-free"
-            );
-            // #1033: read the n-free rank-stable κ-floor off the k-space tensor.
-            // Only lift INTO the window (never below psi_lo, never above the seed
-            // ψ — the seed is the geometric-mean midpoint and is well clear of the
-            // degenerate band), so the optimizer never starts outside its bounds.
-            let psi_anchor = theta0[rho_dim];
-            // #2448: the band search and the skip witness both decide on the
-            // anchor's range projector, so its Davis–Kahan bar is what says whether
-            // an edge that came back AT the anchor means "the band is that narrow"
-            // or "the instrument could not resolve the question and everything
-            // soundly refused". Read once and log it alongside the edge.
-            let psi_projector_bar = evaluator.psi_gram_projector_error_bar(psi_anchor);
-            // One bisection, not two: each `rank_stable_psi_floor` call is a
-            // 64-step search with an O(k³) eigendecomposition per step.
-            let psi_rank_stable_floor_raw = evaluator.psi_gram_rank_stable_floor(psi_anchor);
-            psi_rank_stable_floor = psi_rank_stable_floor_raw
-                .filter(|&f| f.is_finite() && f > psi_lo && f < psi_anchor);
-            log::debug!(
-                "[KAPPA-PHASE-FLOOR] n_rows={} psi_lo={psi_lo:.6} psi_anchor={psi_anchor:.6} \
-                 rank_stable_floor={psi_rank_stable_floor_raw:?} lifted={} \
-                 projector_error_bar={psi_projector_bar:?}",
-                data.nrows(),
-                psi_rank_stable_floor.is_some(),
-            );
-            if let Some(floor) = psi_rank_stable_floor {
-                log::debug!(
-                    "[{label}] rank-stable κ-floor ψ_floor={floor:.6} > window floor \
-                     ψ_lo={psi_lo:.6}: lifting the optimizer lower bound to keep every \
-                     in-window trial on the n-free design-realization skip (#1033). The \
-                     conditioned Gram is rank-deficient below ψ_floor (longest-length-scale \
-                     radial mode collapses into the nullspace), where the skip is soundly \
-                     refused. The SEARCH is n-free — O(iters·k³) off the k-space tensor, \
-                     zero row access — but the EDGE IS NOT AN n-INVARIANT CONSTANT of the \
-                     design (#2408): the tensor is built from n rows, so its Gram is an \
-                     O(1/n) relative perturbation of the continuum Gram, which moves the \
-                     rank margin additively and displaces this root by \
-                     sup|δ margin| / inf|d margin/dψ|. A steep cliff pins it to machine \
-                     precision; a grazing crossing does not. Treat it as a clamp carrying \
-                     that transport bound, not as the n-independent answer."
-                );
-            }
-            // #1033: read the n-free rank-stable κ-CEILING (symmetric twin of the
-            // floor). Only clamp INTO the window (strictly below psi_hi, strictly
-            // above the seed ψ — the seed is the geometric-mean midpoint, well
-            // inside the maximal-rank band), so the optimizer never starts outside
-            // its bounds. This is the fix for the n=16000 fast-ladder resets: the
-            // line search overshot to ψ≈1.0 (rank 11→10 at the high edge), tripping
-            // two O(n) reset_surface calls; clamping the upper bound keeps the
-            // search inside the band where the n-free skip stays sound.
-            let psi_rank_stable_ceiling_raw = evaluator.psi_gram_rank_stable_ceiling(psi_anchor);
-            psi_rank_stable_ceiling = psi_rank_stable_ceiling_raw
-                .filter(|&c| c.is_finite() && c < psi_hi && c > psi_anchor);
-            log::debug!(
-                "[KAPPA-PHASE-CEIL] n_rows={} psi_hi={psi_hi:.6} psi_anchor={psi_anchor:.6} \
-                 rank_stable_ceiling={psi_rank_stable_ceiling_raw:?} clamped={} \
-                 projector_error_bar={psi_projector_bar:?}",
-                data.nrows(),
-                psi_rank_stable_ceiling.is_some(),
-            );
-            if let Some(ceiling) = psi_rank_stable_ceiling {
-                log::debug!(
-                    "[{label}] rank-stable κ-ceiling ψ_ceil={ceiling:.6} < window ceiling \
-                     ψ_hi={psi_hi:.6}: clamping the optimizer upper bound to keep every \
-                     in-window trial on the n-free design-realization skip (#1033). The \
-                     conditioned Gram is rank-deficient above ψ_ceil (longest-frequency \
-                     radial mode goes collinear), where the skip is soundly refused; a \
-                     line-search overshoot there trips the O(n) reset_surface lane (and the \
-                     deficient pinning ψ it records resets the next in-band trial too)."
-                );
-            }
-            // #2448: when the anchor's range projector is not resolved to the
-            // subspace tolerance, `reduced_basis_equal` refuses EVERY non-trivial
-            // pair, so both band edges collapse onto the anchor and get filtered
-            // out above — indistinguishable in the log from "the band already
-            // covers the window". It is not the same thing at all: the n-free
-            // design-realization skip is dead for the whole fit and every trial
-            // falls to the O(n) exact path. Say so once, loudly, so the resulting
-            // wall-clock is attributable to the geometry rather than mysterious.
-            if let Some(bar) = psi_projector_bar
-                && bar > gam_solve::psi_gram_tensor::PSI_GRAM_SKIP_PROJ_ATOL
-            {
-                log::debug!(
-                    "[{label}] ψ-gram range projector at the anchor ψ={psi_anchor:.6} is \
-                     UNRESOLVED: Davis–Kahan bar {bar:.3e} exceeds the {:.3e} subspace \
-                     tolerance the design-revision skip gates on (#2448). The conditioned \
-                     Gram has no kept/dropped eigen-gap wide enough to decide subspace \
-                     identity at double precision here — its spectrum decays smoothly \
-                     through the rank cutoff instead of cliffing — so the skip witness \
-                     soundly refuses every trial and the n-free fast path will not fire \
-                     at all. Results are unaffected (the exact O(n) path runs); the cost \
-                     is the fast path. The lever is the geometry (basis size / centers) \
-                     or the rank cutoff, not this clamp.",
-                    gam_solve::psi_gram_tensor::PSI_GRAM_SKIP_PROJ_ATOL
-                );
-            }
-            let gradient_covers_full_window = evaluator.psi_gram_tensor_covers_gradient(psi_lo)
-                && evaluator.psi_gram_tensor_covers_gradient(psi_hi);
-            if gradient_covers_full_window {
-                log::debug!(
-                    "[{label}] certified ψ-gram tensor gradient lane covers the full \
-                     optimizer window [{psi_lo:.3}, {psi_hi:.3}]"
-                );
-            } else {
-                log::debug!(
-                    "[{label}] ψ-gram tensor value lane certified, but the gradient lane \
-                     does not cover the full optimizer window [{psi_lo:.3}, {psi_hi:.3}]; \
-                     keeping exact streamed kappa routing"
-                );
-            }
-            // #1033 penalty lane: ψ also moves the penalty `S(ψ)` (the
-            // Duchon/ThinPlate Hilbert scale is an analytic function of the
-            // length-scale, built from the FROZEN basis CENTERS — not the data
-            // rows). The design-revision fast path that the Gram tensor enables
-            // SKIPS `reset_surface`, the only place the canonical penalty surface
-            // is rebuilt; without re-keying, the inner solve would pair
-            // `XᵀWX(ψ_new)` with the stale `S(ψ_old)` and converge to the wrong
-            // β̂ / κ-optimum. Rather than interpolate `S(ψ)`, the fast path rebuilds
-            // it EXACTLY and n-free per trial from the frozen geometry via
-            // `cache.canonical_penalties_at(theta)` (the SAME
-            // `canonicalize_penalty_specs` pipeline the slow `reset_surface` runs).
-            // Here we only DECLARE the capability to the evaluator; the per-trial
-            // staging happens in `eval_full` / `eval_cost`. The skip is enabled
-            // exactly when the single spatial term's frozen metadata
-            // (Duchon/ThinPlate) admits the exact rebuild. Matérn deliberately
-            // does not enter this block: mixing tensor value probes with exact
-            // streamed gradients/Hessians changed its selected κ enough to miss
-            // the truth-recovery quality gate, so Matérn stays on one exact
-            // streamed objective for value, gradient, and Hessian.
-            evaluator.set_supports_nfree_penalty_rekey(true);
-            log::debug!(
-                "[{label}] exact n-free ψ-penalty re-key enabled over [{psi_lo:.3}, \
-                 {psi_hi:.3}]: in-window fast-path trials rebuild S(ψ) n-free from frozen \
-                 geometry (no reset_surface)"
-            );
-        } else {
-            log::debug!(
-                "[{label}] ψ-gram tensor did not certify over [{psi_lo:.3}, {psi_hi:.3}]; \
-                 keeping the exact per-trial path"
-            );
-        }
-        // #1033 (n-independent outer loop): with the n-free Gaussian lane fully
-        // armed (Gram tensor attached + exact n-free penalty re-key), the design-
-        // realization skip serves the criterion AND the ψ-gradient `(a_j, g_j)`
-        // n-free for every in-window trial — but ONLY a `ValueAndGradient` eval
-        // takes that skip. A `ValueGradientHessian` eval sets `allow_second_order`,
-        // which forces `ensure_theta` → `reset_surface` (the O(n) design re-
-        // realization) because the outer Hessian curvature `B_j` is the exact
-        // n-dependent slab. So second-order outer steps are the LAST O(n) per-trial
-        // cost in the κ search, and they make the outer loop scale with n. Route
-        // gradient-only here: the spatial length-scale objective is smooth and the
-        // budget policy already establishes that gradient-only quasi-Newton
-        // converges to the same optimum strictly cheaper per eval past the pair-
-        // Hessian budget — and with the tensor, the realized Hessian is the only
-        // remaining expensive operation, so the same argument applies for ANY n
-        // once the lane is armed. This keeps every in-window κ-trial on the n-free
-        // `ValueAndGradient` skip, delivering the n-independent outer loop. The
-        // exact second-order geometry is preserved whenever the lane is NOT armed
-        // for gradient-only routing (non-Gaussian, multi-term, Matérn, or an
-        // uncertified window), where it still pays O(n) per Hessian but keeps the
-        // quality-sensitive exact second-order path.
-        if attached
-            && evaluator.psi_gram_tensor_covers_gradient(psi_lo)
-            && evaluator.psi_gram_tensor_covers_gradient(psi_hi)
-            && evaluator.supports_nfree_penalty_rekey()
-            && cache.supports_nfree_gradient_only_routing()
-        {
-            suppress_outer_hessian_for_nfree = true;
-            log::debug!(
-                "[{label}] n-free Gaussian ψ-lane armed; routing the SEARCH gradient-only \
-                 (BFGS, fixed-point lane off) so no in-window κ-trial realizes the O(n) \
-                 second-order slab — n-independent outer loop (#1033). The terminal \
-                 certificate keeps its one exact curvature evaluation (gam#2760)."
-            );
-        }
-    } else if coord_dim == 1 && family.is_gaussian_identity() {
-        log::debug!(
-            "[{label}] exact n-free ψ-penalty re-key unavailable; skipping ψ-gram tensor \
-             attachment so value, gradient, and Hessian remain on the same exact streamed \
-             objective"
-        );
-    }
     Ok(PreparedExactJointSpatialRoute {
         ctx,
         analytic_outer_hessian_available,
-        suppress_outer_hessian_for_nfree,
-        psi_rank_stable_floor,
-        psi_rank_stable_ceiling,
     })
 }
 
@@ -3398,603 +2239,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
 
     fn design(&self) -> &TermCollectionDesign {
         &self.design
-    }
-
-    /// True when this realizer carries exactly ONE spatial smooth term whose
-    /// frozen basis geometry (`BasisMetadata::Duchon`/`ThinPlate`)
-    /// admits an EXACT, n-free penalty rebuild at a new length-scale (#1033).
-    /// The κ-loop fast path gates its design-realization skip on this: the skip
-    /// leaves `reset_surface` un-run, so it is only sound when `S(ψ_new)` can be
-    /// re-keyed n-free from the frozen geometry (centers + identifiability
-    /// transform + operator collocation points), never from the data rows, AND
-    /// the re-keyed penalty's block topology is IDENTICAL to the one the frozen
-    /// design carries.
-    ///
-    /// Matérn stays on the exact slow re-key path here, but NOT for the reason
-    /// #1270 originally pinned. The operator-triplet penalty re-key (#1274) IS
-    /// fully landed: `canonical_penalties_at_psi` and
-    /// `canonical_penalty_derivatives_at_psi` both rebuild the realized Matérn
-    /// `{mass, tension, stiffness}` triplet (and its analytic ψ-derivative)
-    /// n-free from the frozen collocation geometry, routed through the SAME
-    /// shared `matern_operator_penalty_triplet_at_length_scale` builder the
-    /// design uses — so the block topology is ψ-stable by construction and the
-    /// surface is byte-identical to the slow path across the ψ window (pinned
-    /// to <1e-10 by `matern_nfree_rekey_topology_tests`). The historical
-    /// "the re-key cannot reproduce the operator triplet" rationale is resolved.
-    ///
-    /// Re-admission is nonetheless withheld because it is net-negative on the
-    /// CURRENT architecture, for two independent reasons the #1274 acceptance
-    /// gates surface:
-    ///   1. NO SPEED WIN. Even with the penalty re-keyed, the #1264
-    ///      reduced-basis-rotation soundness gate (`psi_gram_tensor_covers_skip`)
-    ///      refuses Matérn's rotating collocation geometry, so the design-
-    ///      realization skip still falls to the exact O(n) `reset_surface`
-    ///      re-realization every trial — admitting the penalty rekey alone buys
-    ///      no n-independence. Closing this needs an n-free re-key of the Matérn
-    ///      *design* (Chebyshev-in-ψ Gram over the rotating basis), which is the
-    ///      remaining design-scope work, not a flag flip.
-    ///   2. QUALITY REGRESSION. Re-admitting Matérn (as #1033 `6a5a2e1` did,
-    ///      reverted by `feb0eb5`) perturbs the selected fit enough to miss the
-    ///      mgcv/GP truth-recovery bar (`matern_nu_sweep_*`) — slower AND worse.
-    ///
-    /// So Matérn is deliberately "slow-but-right". Duchon/ThinPlate are the
-    /// #1033 acceptance lane. `matern_nfree_rekey_topology_tests` test (b) pins
-    /// this negative admission contract: a flip must first re-clear both gates.
-    fn supports_nfree_penalty_rekey(&self, spatial_terms: &[usize]) -> bool {
-        if spatial_terms.len() != 1 {
-            return false;
-        }
-        let term_idx = spatial_terms[0];
-        matches!(
-            self.design.smooth.terms.get(term_idx).map(|t| &t.metadata),
-            Some(BasisMetadata::Duchon { .. } | BasisMetadata::ThinPlate { .. })
-        )
-    }
-
-    /// True when the armed n-free Gaussian lane should suppress exact outer
-    /// Hessians and route κ search through gradient-only BFGS.
-    ///
-    /// This is deliberately narrower than [`Self::supports_nfree_penalty_rekey`]:
-    /// Matérn has an exact n-free operator-triplet `S(ψ)` re-key (#1274), but its
-    /// quality gate still depends on the exact second-order outer route. Duchon
-    /// and ThinPlate are the #1033 n-independent acceptance lane where the exact
-    /// Hessian slab is the remaining O(n) per-trial cost.
-    fn supports_nfree_gradient_only_routing(&self, spatial_terms: &[usize]) -> bool {
-        if spatial_terms.len() != 1 {
-            return false;
-        }
-        let term_idx = spatial_terms[0];
-        matches!(
-            self.design.smooth.terms.get(term_idx).map(|t| &t.metadata),
-            Some(BasisMetadata::Duchon { .. } | BasisMetadata::ThinPlate { .. })
-        )
-    }
-
-    /// Rebuild the EXACT canonical penalty surface `S(ψ)` at the length-scale
-    /// implied by `psi`, entirely n-free (#1033). Reuses the FROZEN basis
-    /// geometry from the single spatial term's `BasisMetadata` (centers,
-    /// identifiability transform, operator collocation points — all `k × d`, no
-    /// data rows) and the spec's `(power, nullspace_order, operator_penalties,
-    /// nu, …)`; only the length-scale moves. The reconstructed term-local
-    /// penalty matrices replace the `local` of the FROZEN
-    /// `design.penalties` templates (whose `col_range` /
-    /// `structure_hint` / `op` are ψ-invariant), so the resulting
-    /// `PenaltySpec`s are bit-identical in topology to the slow path's; running
-    /// them through the SAME `canonicalize_penalty_specs` pipeline yields the
-    /// canonical list the kept reference surface must be re-keyed with.
-    fn canonical_penalties_at_psi(
-        &mut self,
-        spatial_terms: &[usize],
-        psi: &[f64],
-        frozen_penalty_ranks: &[usize],
-    ) -> Result<(Vec<gam_terms::construction::CanonicalPenalty>, Vec<usize>), String> {
-        let rebuild_started = std::time::Instant::now();
-        if spatial_terms.len() != 1 {
-            return Err(format!(
-                "n-free penalty re-key requires exactly one spatial term, found {}",
-                spatial_terms.len()
-            ));
-        }
-        let term_idx = spatial_terms[0];
-        // Decode ψ with the same chart used by the slow rebuild path. For
-        // Matérn, per-axis ψ entries are REML hyper-coordinates, so the n-free
-        // penalty rebuild must consume the trial η contrasts as well as the
-        // scalar length scale. Duchon keeps η as fixed geometry and continues
-        // to use frozen metadata below.
-        let (ls_opt, aniso_from_psi) = spatial_term_psi_to_length_scale_and_aniso(psi);
-        // Pull the spec-level penalty configuration (which operator orders are
-        // active / double_penalty) — ψ-invariant, frozen at construction.
-        let termspec =
-            self.spec.smooth_terms.get(term_idx).ok_or_else(|| {
-                format!("spatial term {term_idx} out of range for n-free penalty")
-            })?;
-        let term = self
-            .design
-            .smooth
-            .terms
-            .get(term_idx)
-            .ok_or_else(|| format!("realized smooth term {term_idx} out of range"))?;
-        // The per-term penalties live contiguously in the collection penalty
-        // list at the term's `coeff_range` (single-spatial-term collection).
-        let p_total = self.design.design.ncols();
-        // The trial-ψ ENERGY FACTOR travels beside the trial-ψ Gram (gam#2959).
-        // A block's rank is a property of its factor: a direction whose factor
-        // singular value is `σ` appears in `S = AᵀA` as `σ²`, so the Gram
-        // resolves it only above `√(p·ε)` relative where the factor resolves it
-        // above `max(m,n)·ε`. Reading the rank off the Gram therefore loses half
-        // the digits, which is what makes a Matérn collocation rank move with κ
-        // and refuse a frozen rank one step from the build ψ.
-        let (locals, nullspace_dims, energy_factors): (
-            Vec<Array2<f64>>,
-            Vec<usize>,
-            Vec<Option<Array2<f64>>>,
-        ) = match &term.metadata {
-            BasisMetadata::Duchon {
-                centers,
-                identifiability_transform,
-                operator_collocation_points,
-                power,
-                nullspace_order,
-                aniso_log_scales,
-                input_scale,
-                radial_reparam,
-                ..
-            } => {
-                let operator_penalties = match &termspec.basis {
-                    SmoothBasisSpec::Duchon { spec, .. } => spec.operator_penalties.clone(),
-                    _ => gam_terms::basis::DuchonOperatorPenaltySpec::default(),
-                };
-                // Slow-path Duchon realization stores centers/collocation points
-                // in standardized coordinates and compensates the user-facing
-                // length_scale by the scalar input frame before building penalties. The n-free
-                // re-key must use the same effective length scale, or the fast
-                // path pairs G(ψ_new) with an S(ψ_new) from a different
-                // coordinate scale.
-                let effective_ls = ls_opt.map(|length| {
-                    input_scale
-                        .to_standardized_units(gam_terms::OriginalUnits::new(length))
-                        .standardized_value()
-                });
-                let (locals, nullspace_dims) = gam_terms::basis::duchon_penalties_at_length_scale(
-                    centers.view(),
-                    identifiability_transform.as_ref(),
-                    operator_collocation_points.as_ref().map(|p| p.view()),
-                    &operator_penalties,
-                    *power,
-                    *nullspace_order,
-                    aniso_log_scales.as_deref(),
-                    radial_reparam.as_ref(),
-                    effective_ls,
-                    &mut self.basisworkspace,
-                )
-                .map_err(|e| e.to_string())?;
-                // THIS ENTRY POINT returns dense Grams, so there is no factor to
-                // carry HERE and the rank reader falls back to the Gram for these
-                // blocks. Not a statement about Duchon penalties in general:
-                // `filter_penalty_candidates` is basis-agnostic and records a
-                // factor for every candidate that reaches it, so a Duchon block
-                // built through the candidate path does carry one. It is this
-                // re-key's shortcut past that path that loses it. If a Duchon
-                // re-key row ever refuses on a frozen rank, the change is to have
-                // `duchon_penalties_at_length_scale` return the factors it
-                // already forms.
-                let factors = vec![None; locals.len()];
-                (locals, nullspace_dims, factors)
-            }
-            BasisMetadata::Matern {
-                centers,
-                periodic,
-                nu,
-                include_intercept,
-                identifiability_transform,
-                aniso_log_scales,
-                input_scale,
-                ..
-            } => {
-                // `spatial_term_psi_to_length_scale_and_aniso` decodes ψ to a
-                // length scale in ORIGINAL data coordinates — exactly what the
-                // slow-path rebuild writes into `spec.length_scale` before
-                // `matern_operator_penalty_triplet_from_metadata` compensates it
-                // by the scalar input frame. Compensate identically here so the n-free re-key
-                // reproduces the slow-path penalty surface byte-for-byte (#706).
-                let ls = ls_opt.ok_or_else(|| {
-                    "Matérn n-free penalty re-key requires a finite length-scale".to_string()
-                })?;
-                let effective_ls = input_scale
-                    .to_standardized_units(gam_terms::OriginalUnits::new(ls))
-                    .standardized_value();
-                let aniso_for_penalty = aniso_from_psi.as_deref().or(aniso_log_scales.as_deref());
-                // Route through the SAME canonical operator-triplet builder the
-                // realized design uses (`matern_operator_penalty_triplet_from_
-                // metadata`). The Matérn design ALWAYS uses this {mass, tension,
-                // stiffness} triplet (see the Matérn penalty selection in
-                // term_specs.rs; #1074 confirmed by MSI measurement that the RKHS
-                // kernel penalty does not improve recovery and regresses the
-                // high-frequency guard), so re-keying via the kernel path would
-                // produce a 1-block surface against a 3-block frozen design — the
-                // topology desync #1270 hard-errored on. Sharing the builder
-                // makes the block count ψ-stable by construction.
-                let filtered = matern_operator_penalty_triplet_at_length_scale(
-                    centers.view(),
-                    periodic.as_deref(),
-                    identifiability_transform.as_ref(),
-                    *nu,
-                    *include_intercept,
-                    aniso_for_penalty,
-                    effective_ls,
-                )
-                .map_err(|e| e.to_string())?;
-                let locals = filtered
-                    .active
-                    .iter()
-                    .map(|penalty| penalty.matrix.clone())
-                    .collect();
-                let nullspace_dims = filtered
-                    .active
-                    .iter()
-                    .map(|penalty| penalty.nullity)
-                    .collect();
-                // The factor the triplet builder formed AT THIS ψ, from the same
-                // `ActivePenalty` the Gram came from — never the frozen
-                // template's, which describes the build ψ.
-                let factors = filtered
-                    .active
-                    .iter()
-                    .map(|penalty| penalty.info.energy_factor.clone())
-                    .collect();
-                (locals, nullspace_dims, factors)
-            }
-            BasisMetadata::ThinPlate {
-                centers,
-                identifiability_transform,
-                radial_reparam,
-                ..
-            } => {
-                let ls = ls_opt.ok_or_else(|| {
-                    "thin-plate n-free penalty re-key requires a finite length-scale".to_string()
-                })?;
-                let double_penalty = match &termspec.basis {
-                    SmoothBasisSpec::ThinPlate { spec, .. } => spec.double_penalty,
-                    _ => false,
-                };
-                let (locals, nullspace_dims) =
-                    gam_terms::basis::thin_plate_penalties_at_length_scale(
-                        centers.view(),
-                        identifiability_transform.as_ref(),
-                        radial_reparam.as_ref(),
-                        ls,
-                        double_penalty,
-                        &mut self.basisworkspace,
-                    )
-                    .map_err(|e| e.to_string())?;
-                // Dense Grams from this entry point, as for Duchon above, and
-                // with the same caveat: the candidate path would carry a factor.
-                let factors = vec![None; locals.len()];
-                (locals, nullspace_dims, factors)
-            }
-            other => {
-                return Err(format!(
-                    "n-free penalty re-key unsupported for basis metadata {:?}",
-                    std::mem::discriminant(other)
-                ));
-            }
-        };
-        // The frozen collection penalties for THIS term are the templates whose
-        // ψ-invariant structure (col_range / structure_hint / op)
-        // we keep, swapping only the numeric `local`. For a single-spatial-term
-        // collection the term owns the whole penalty list.
-        let templates = &self.design.penalties;
-        if templates.len() != locals.len() {
-            return Err(format!(
-                "n-free penalty re-key produced {} blocks but the frozen design carries {} \
-                 — penalty topology is not ψ-stable",
-                locals.len(),
-                templates.len()
-            ));
-        }
-        // WHICH BLOCK A FROZEN-RANK REFUSAL NAMES, read off its own numbers
-        // (gam#2959). A Matérn term ships the operator triplet {mass, tension,
-        // stiffness} and, for ν ≥ 5/2, a fourth third-order block. They fail for
-        // different reasons and the frozen rank says which one is talking:
-        //
-        //   rank == block width          a TRIPLET block, full rank with one
-        //                                marginal direction collapsing at the
-        //                                trial. Under `CenterSumToZero` the
-        //                                width is `k − 1` for `k` centres, so
-        //                                this reads as `rank == k − 1`. These
-        //                                blocks have an exact energy factor, so
-        //                                the factor carried below resolves the
-        //                                mode the Gram cannot: `σ` against the
-        //                                factor's band where the Gram offers
-        //                                `σ²` against its own.
-        //   rank == width − (d+1)(d+2)/2 the THIRD-ORDER block, whose null space
-        //                                is the degree-≤2 polynomials (six
-        //                                directions in d = 2). Its only
-        //                                representation is a Gram — there is no
-        //                                `d3` on `CollocationOperatorMatrices` —
-        //                                so its "factor" is the eigen-root of an
-        //                                already-truncated reconstruction and
-        //                                nothing below helps it.
-        //
-        // Measured: seven refusals across #2959 and #1561 — this path's row at
-        // rank 23 on 24 centres, and six reference-quality rows at 29/30, 24/25,
-        // 24/25, 19/20 and 19/20 — are all `rank == k − 1`, i.e. all triplet
-        // blocks. The discriminator settled all six in one query after a
-        // mechanism-first reading had attributed them to the third-order block.
-        // Keep it here rather than in an issue thread: it is read off the
-        // refusal, needs no rerun, and the mechanism-first mistake is the easy
-        // one to repeat.
-        //
-        // THE FACTOR MUST DESCRIBE THE GRAM IT SHIPS WITH (gam#2959). `AᵀA` is
-        // the Gram by construction at the point the factor was formed
-        // (`ConstructiveQuadratic::from_energy_factor` computes the matrix AS
-        // `fast_ata(&factor)`), so this cannot fail for a factor that travelled
-        // with its own block — which is exactly why it is worth asserting here,
-        // where the two have just been carried through a re-key that could pair
-        // them wrongly. A BAND and not an equality: what reaches
-        // `ActivePenalty.matrix` is the symmetrized form, and symmetrizing a
-        // matrix already symmetric to roundoff still moves its last bits.
-        for (idx, (local, factor)) in locals.iter().zip(energy_factors.iter()).enumerate() {
-            let Some(factor) = factor.as_ref() else {
-                continue;
-            };
-            if factor.ncols() != local.ncols() {
-                return Err(format!(
-                    "n-free penalty re-key block {idx}: energy factor has {} columns but its \
-                     Gram has {} — the factor does not describe this block",
-                    factor.ncols(),
-                    local.ncols()
-                ));
-            }
-            let reconstructed = gam_linalg::faer_ndarray::fast_ata(factor);
-            let defect = reconstructed
-                .iter()
-                .zip(local.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
-            let scale = local.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            let band = local.ncols() as f64 * f64::EPSILON * scale;
-            if defect > band {
-                return Err(format!(
-                    "n-free penalty re-key block {idx}: AᵀA differs from the Gram it ships with \
-                     by {defect:e}, past the symmetrization band dim·ε·max|S| = {band:e}; the \
-                     factor and the Gram are from different ψ"
-                ));
-            }
-        }
-        // `col_range` is the one genuinely ψ-invariant field and keeps coming
-        // from the template. The structure hint does NOT: it now carries the
-        // TRIAL ψ's energy factor, because a hint copied from the template would
-        // hand the rank reader a build-ψ factor beside a trial-ψ Gram and it
-        // would read a rank for a penalty nobody is pricing — a plausible wrong
-        // answer instead of a refusal, which is strictly worse than the refusal
-        // this exists to remove.
-        //
-        // `op` is left on the template deliberately and is NOT part of this
-        // change. It is the same class of staleness — the type documents it as
-        // "bit-equivalent to `local`", and the template's is equivalent to the
-        // template's `local`, not to this one — but it is inert here, because
-        // this path ships dense Grams and nothing on it consults the op instead
-        // of the matrix. Moving it needs its own measurement of what reads it,
-        // and pairing that with this change would make one gate answer two
-        // questions.
-        let specs: Vec<gam_solve::estimate::PenaltySpec> = templates
-            .iter()
-            .zip(locals.into_iter())
-            .zip(energy_factors.into_iter())
-            .map(
-                |((tmpl, local), factor)| gam_solve::estimate::PenaltySpec::Block {
-                    local,
-                    col_range: tmpl.col_range.clone(),
-                    structure_hint: factor
-                        .map(gam_terms::smooth::PenaltyStructureHint::EnergyFactor),
-                    op: tmpl.op.clone(),
-                },
-            )
-            .collect();
-        let canonical = gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
-            &specs,
-            &nullspace_dims,
-            frozen_penalty_ranks,
-            p_total,
-            "nfree-psi-penalty",
-        )
-        .map_err(|e| e.to_string())?;
-        log::debug!(
-            "[STAGE] n-free S(psi) rebuild: {} penalty block(s), p={p_total}, psi_dim={}, elapsed={:.3}s",
-            canonical.0.len(),
-            psi.len(),
-            rebuild_started.elapsed().as_secs_f64(),
-        );
-        Ok(canonical)
-    }
-
-    fn canonical_penalty_derivatives_at_psi(
-        &mut self,
-        spatial_terms: &[usize],
-        psi: &[f64],
-    ) -> Result<(Range<usize>, usize, Vec<Array2<f64>>), String> {
-        if spatial_terms.len() != 1 {
-            return Err(format!(
-                "n-free penalty derivative re-key requires exactly one spatial term, found {}",
-                spatial_terms.len()
-            ));
-        }
-        let term_idx = spatial_terms[0];
-        let (ls_opt, aniso_from_psi) = spatial_term_psi_to_length_scale_and_aniso(psi);
-        let termspec = self.spec.smooth_terms.get(term_idx).ok_or_else(|| {
-            format!("spatial term {term_idx} out of range for n-free penalty derivative")
-        })?;
-        let term = self
-            .design
-            .smooth
-            .terms
-            .get(term_idx)
-            .ok_or_else(|| format!("realized smooth term {term_idx} out of range"))?;
-        let p_total = self.design.design.ncols();
-        let smooth_start = p_total.saturating_sub(self.design.smooth.total_smooth_cols());
-        let global_range =
-            (smooth_start + term.coeff_range.start)..(smooth_start + term.coeff_range.end);
-
-        let locals = match &term.metadata {
-            BasisMetadata::Duchon {
-                centers,
-                identifiability_transform,
-                operator_collocation_points,
-                power,
-                nullspace_order,
-                aniso_log_scales,
-                input_scale,
-                radial_reparam,
-                ..
-            } => {
-                let mut spec = match &termspec.basis {
-                    SmoothBasisSpec::Duchon { spec, .. } => spec.clone(),
-                    _ => {
-                        return Err(
-                            "Duchon n-free penalty derivative requires a Duchon term spec"
-                                .to_string(),
-                        );
-                    }
-                };
-                let effective_ls = ls_opt.map(|length| {
-                    input_scale
-                        .to_standardized_units(gam_terms::OriginalUnits::new(length))
-                        .standardized_value()
-                });
-                // Keep the width's owner: a user-pinned ℓ stays Fixed, a planner
-                // width stays Auto with the standardized value realized into it.
-                let pinned = spec.length_scale_is_fixed();
-                spec.length_scale = effective_ls.map(|length| {
-                    if pinned {
-                        gam_terms::basis::MaternLengthScale::fixed(length)
-                    } else {
-                        gam_terms::basis::MaternLengthScale::auto_resolved(length)
-                    }
-                });
-                spec.power = *power;
-                spec.nullspace_order = *nullspace_order;
-                spec.aniso_log_scales = aniso_log_scales.clone();
-                // #1355: replay the frozen data-metric reparam so the n-free
-                // penalty ψ-derivative matches the rotated forward penalty.
-                spec.radial_reparam = radial_reparam.clone();
-                if spec.length_scale.is_none() {
-                    return Err(
-                        "Duchon n-free penalty derivative requires a hybrid length-scale"
-                            .to_string(),
-                    );
-                }
-                let collocation = operator_collocation_points
-                    .as_ref()
-                    .map(|points| points.view())
-                    .unwrap_or_else(|| centers.view());
-                let (_native_sources, mut first, _native_second) =
-                    gam_terms::basis::build_duchon_native_penalty_psi_derivatives(
-                        centers.view(),
-                        &spec,
-                        identifiability_transform.as_ref(),
-                        &mut self.basisworkspace,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let (_operator_sources, operator_first, _operator_second) =
-                    gam_terms::basis::build_duchon_operator_penalty_psi_derivatives(
-                        collocation,
-                        centers.view(),
-                        &spec,
-                        identifiability_transform.as_ref(),
-                        &mut self.basisworkspace,
-                    )
-                    .map_err(|e| e.to_string())?;
-                first.extend(operator_first);
-                first
-            }
-            BasisMetadata::Matern {
-                centers,
-                periodic,
-                nu,
-                include_intercept,
-                identifiability_transform,
-                aniso_log_scales,
-                input_scale,
-                ..
-            } => {
-                let ls = ls_opt.ok_or_else(|| {
-                    "Matérn n-free penalty derivative requires a finite length-scale".to_string()
-                })?;
-                let effective_ls = input_scale
-                    .to_standardized_units(gam_terms::OriginalUnits::new(ls))
-                    .standardized_value();
-                let penalty_centers = gam_terms::basis::expand_periodic_centers(
-                    &centers.to_owned(),
-                    periodic.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-                let aniso_for_penalty = aniso_from_psi.as_deref().or(aniso_log_scales.as_deref());
-                let (first, _second) =
-                    gam_terms::basis::build_matern_operator_penalty_psi_derivatives(
-                        penalty_centers.view(),
-                        effective_ls,
-                        *nu,
-                        *include_intercept,
-                        identifiability_transform.as_ref(),
-                        aniso_for_penalty,
-                    )
-                    .map_err(|e| e.to_string())?;
-                first
-            }
-            BasisMetadata::ThinPlate {
-                centers,
-                identifiability_transform,
-                radial_reparam,
-                ..
-            } => {
-                let ls = ls_opt.ok_or_else(|| {
-                    "thin-plate n-free penalty derivative requires a finite length-scale"
-                        .to_string()
-                })?;
-                let mut spec = match &termspec.basis {
-                    SmoothBasisSpec::ThinPlate { spec, .. } => spec.clone(),
-                    _ => {
-                        return Err(
-                            "thin-plate n-free penalty derivative requires a ThinPlate term spec"
-                                .to_string(),
-                        );
-                    }
-                };
-                spec.length_scale = ls;
-                if spec.radial_reparam.is_none() {
-                    spec.radial_reparam = radial_reparam.clone();
-                }
-                let (primary, _primary_second, nullspace, _nullspace_second) =
-                    gam_terms::basis::build_thin_plate_penalty_psi_derivativeswithworkspace(
-                        centers.view(),
-                        &spec,
-                        identifiability_transform.as_ref(),
-                        &mut self.basisworkspace,
-                    )
-                    .map_err(|e| e.to_string())?;
-                if self.design.penalties.len() > 1 {
-                    vec![primary, nullspace]
-                } else {
-                    vec![primary]
-                }
-            }
-            other => {
-                return Err(format!(
-                    "n-free penalty derivative re-key unsupported for basis metadata {:?}",
-                    std::mem::discriminant(other)
-                ));
-            }
-        };
-        if locals.len() != self.design.penalties.len() {
-            return Err(format!(
-                "n-free penalty derivative re-key produced {} blocks but the frozen design carries {} \
-                 — penalty topology is not ψ-stable",
-                locals.len(),
-                self.design.penalties.len()
-            ));
-        }
-        Ok((global_range, p_total, locals))
     }
 
     /// Realize a new ψ on every named term.
@@ -5578,31 +3822,9 @@ pub(crate) fn exact_joint_outer_problem(
         // terminal Hessian enters saddle recovery instead of surviving the
         // generic gradient-residue floor and failing later in fit assembly.
         //
-        // BUT ONLY WHERE A HESSIAN WAS DECLARED. This used to be an unconditional
-        // `true`, while the Hessian's availability arrives as a caller-supplied
-        // parameter — so a caller passing `DeclaredHessianForm::Unavailable` built
-        // a problem that both suppressed the analytic Hessian and required a
-        // measured one. `run.rs` detects exactly that and refuses the mint by its
-        // own words: "CONFIGURATION CONTRADICTION: the same outer problem both
-        // suppressed the analytic Hessian and required a measured one. No
-        // optimizer result can satisfy this — fix the construction ... rather than
-        // the search". This is that fix.
-        //
-        // The caller in question is the #1033 n-free Gaussian ψ-lane
-        // (`suppress_outer_hessian_for_nfree`), which declares `Unavailable`
-        // BECAUSE the planner routes on the pair `(Analytic, Unavailable) ->
-        // S::Bfgs` — that declaration is how the lane forces gradient-only search
-        // and keeps every in-window κ-trial on the n-free design-realization skip.
-        // So the suppression cannot simply be removed; the requirement is what has
-        // to become conditional. One flag was answering two different questions —
-        // "how should the SEARCH route?" and "must the MINT measure curvature?" —
-        // and they have different answers on this lane.
-        //
-        // This cannot weaken any fit that mints today: a problem that never
-        // declared a Hessian could never have had a measured one, so every fit
-        // currently reaching the PSD requirement declared `Either` or `Analytic`
-        // and is unaffected. What changes is only that a lane which today cannot
-        // produce a fit at all can produce one.
+        // Only where a Hessian was declared: the latent-coordinate driver passes
+        // `Unavailable`, and a problem that both withholds the analytic Hessian and
+        // requires a measured one can never be satisfied.
         .with_require_measured_psd(!matches!(
             hessian,
             gam_problem::DeclaredHessianForm::Unavailable
@@ -6347,21 +4569,7 @@ where
         eval_total_s: kphase_eval_total_s.get(),
         efs_calls: kphase_efs_calls.get(),
         efs_total_s: kphase_efs_total_s.get(),
-        slow_path_resets: 0,
         design_revision_delta: 0,
-        nfree_skip_row_touches: 0,
-        nfree_miss_shape: 0,
-        nfree_miss_value: 0,
-        nfree_miss_gradient: 0,
-        nfree_miss_penalty: 0,
-        nfree_miss_revision: 0,
-        nfree_miss_second_order: 0,
-        nfree_miss_other: 0,
-        // The N-block driver never arms the #1033b ψ-Gram surrogate, so it has
-        // no surrogate to retire.
-        exact_polish_ran: false,
-        polish_slow_path_resets: 0,
-        polish_nfree_skip_row_touches: 0,
         optim_total_s: kphase_total_s,
     };
 

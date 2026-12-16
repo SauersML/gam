@@ -15,7 +15,6 @@ pub mod gauge;
 pub mod gaussian_marginal;
 pub mod gaussian_reml;
 pub mod gaussian_reml_multi_penalty;
-pub mod glm_sufficient_lane;
 pub mod gpu;
 pub mod gpu_kernels;
 // Descended inference-tier numerics (#1521): ALO REML-evidence diagnostics whose
@@ -36,7 +35,6 @@ pub mod pirls;
 pub(crate) mod priority_selection;
 pub mod profiled_rank_selection;
 pub mod progress_log;
-pub mod psi_gram_tensor;
 // Pareto-smoothed importance sampling (descended #1521): leaf numerics with no
 // crate-internal dependencies, consumed by `gam-inference`'s `rho_posterior`
 // adequacy diagnostic and `model_comparison`, and by `gam-problem`.

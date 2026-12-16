@@ -134,6 +134,5 @@ pub(crate) use loop_driver::{fit_model_for_fixed_rho_configured, start_working_w
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,
-    nfree_skip_row_element_touches,
 };
 

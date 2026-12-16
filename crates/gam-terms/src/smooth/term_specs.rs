@@ -5574,16 +5574,11 @@ fn charted_operator(operator: &Array2<f64>) -> Array2<f64> {
 /// isotropic-scale-compensated, standardized-frame scale the design's kernel was built
 /// against (NOT the original-coordinate `length_scale` stored in metadata).
 ///
-/// This is the SINGLE source of truth for the Matérn penalty topology. Two
-/// callers route through it and must therefore stay byte-for-byte consistent:
-///   * the cold/slow design rebuild (`matern_operator_penalty_triplet_from_metadata`,
-///     compensating the frozen metadata `length_scale`), and
-///   * the n-free κ-optimizer re-key (`FrozenTermCollectionIncrementalRealizer::
-///     canonical_penalties_at_psi`, compensating the trial `ψ → exp(-ψ)` scale).
-///
-/// Sharing the body makes the penalty BLOCK COUNT and the per-block numerics
-/// one deterministic function of `(geometry, ν, η, ℓ_eff)`. The active-operator
-/// gate is `m = ν + d/2`, which is independent of ℓ.
+/// This is the single source of truth for the Matérn penalty topology; the design
+/// build reaches it through `matern_operator_penalty_triplet_from_metadata`, which
+/// compensates the frozen metadata `length_scale`. The penalty block count and the
+/// per-block numerics are one deterministic function of `(geometry, ν, η, ℓ_eff)`.
+/// The active-operator gate is `m = ν + d/2`, which is independent of ℓ.
 ///
 /// That gate being ℓ-free made the block count ψ-stable in exact arithmetic
 /// only, and the difference was not academic (#3430): an operator whose entries

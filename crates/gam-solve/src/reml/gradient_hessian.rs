@@ -4376,9 +4376,6 @@ impl<'a> RemlState<'a> {
             ift_cached_factor: RwLock::new(None),
             gaussian_fixed_cache: RwLock::new(None),
             gaussian_cost_only_frozen_rows: RwLock::new(None),
-            gaussian_psi_gram_deriv: RwLock::new(None),
-            glm_psi_gram_deriv: RwLock::new(None),
-            glm_first_step_gram: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
             persistent_warm_start_key: RwLock::new(None),
             persistent_latent_values_fingerprint: None,
@@ -4400,9 +4397,8 @@ impl<'a> RemlState<'a> {
     /// shared by every evaluation of that list.
     ///
     /// The spectra hold the list they were built from, so a list installed
-    /// later by [`Self::reset_surface`] or
-    /// [`Self::refresh_canonical_penalty_surface`] is a different allocation
-    /// and gets fresh spectra here; stale ones can never be read against it.
+    /// later by [`Self::reset_surface`] is a different allocation and gets
+    /// fresh spectra here; stale ones can never be read against it.
     pub(crate) fn penalty_unit_spectra(&self) -> Arc<super::penalty_logdet::PenaltyUnitSpectra> {
         if let Some(spectra) = self
             .penalty_unit_spectra
@@ -4469,25 +4465,6 @@ impl<'a> RemlState<'a> {
             .gaussian_fixed_cache
             .write()
             .expect("Gaussian fixed-design cache lock poisoned") = None;
-        // The conditioned-frame ψ-gram derivative is keyed to the same design;
-        // a new design invalidates it. The installing trial repopulates it.
-        *self
-            .gaussian_psi_gram_deriv
-            .write()
-            .expect("Gaussian psi-Gram derivative cache lock poisoned") = None;
-        // The GLM frozen-W conditioned-frame ψ-gram derivative is keyed to the
-        // same design + ψ; a new design invalidates it. The installing trial
-        // repopulates it.
-        *self
-            .glm_psi_gram_deriv
-            .write()
-            .expect("GLM psi-Gram derivative cache lock poisoned") = None;
-        // The frozen-W GLM first-step Gram is keyed to the same design + ψ; a
-        // new design invalidates it. The installing trial repopulates it.
-        *self
-            .glm_first_step_gram
-            .write()
-            .expect("GLM first-step Gram cache lock poisoned") = None;
         // The flat-warm-start GLM first-step Gram is keyed to the previous
         // surface's design and warm β; a surface reset invalidates both.
         *self
@@ -4527,72 +4504,6 @@ impl<'a> RemlState<'a> {
         // alternated between shapes 4.4642 and 4.2889 on adjacent κ trials at
         // ψ ≈ −0.5953, and the κ search spent 1133 evaluations with 23 failed
         // line searches.
-        Ok(())
-    }
-
-    /// #1033: refresh ONLY the canonical-penalty surface in k-space, keeping the
-    /// realized n×k design `self.x` (and the externally-installed Gaussian Gram
-    /// cache) untouched.
-    ///
-    /// On the certified κ-loop fast path the design coordinate ψ does NOT move
-    /// the rows we re-stream — the n-free `PsiGramTensor` serves `XᵀWX(ψ)/XᵀWz(ψ)`
-    /// — but for a spatial smooth ψ ALSO moves the penalty matrix `S(ψ)` (the
-    /// Duchon/Matérn Hilbert scale is built as a function of the length scale).
-    /// `reset_surface` is the only place the canonical penalty surface
-    /// (`reparam_invariant` / `sparse_penalty_block_count`)
-    /// is rebuilt, and the fast path skips it — so without this the inner solve
-    /// would pair `XᵀWX(ψ_new)` with the STALE `S(ψ_old)` and converge to the
-    /// wrong β̂ / κ-optimum. This re-keys `S(ψ_new)` from the supplied canonical
-    /// penalties (a k×k object built from the basis centers, not the data rows,
-    /// so the refresh stays n-free) and re-runs exactly the two k-space penalty
-    /// derivations `reset_surface` runs — nothing design- or n-shaped.
-    ///
-    /// It does NOT touch `self.x`, the Gaussian-fixed Gram cache, or the
-    /// conditioned-frame ψ-gram derivative: those are re-keyed to ψ_new by the
-    /// tensor lane independently. It DOES invalidate the eval/factor/PIRLS caches
-    /// (the penalized Hessian `H_λ = QsᵀXᵀWXQs + S(ψ)` changed), so the next inner
-    /// solve refactors against the correct penalty.
-    pub(crate) fn refresh_canonical_penalty_surface(
-        &mut self,
-        canonical_penalties: Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
-        nullspace_dims: Vec<usize>,
-    ) -> Result<(), EstimationError> {
-        if canonical_penalties.len() != self.canonical_penalties.len() {
-            crate::bail_invalid_estim!(
-                "refresh_canonical_penalty_surface: penalty count changed ({} → {}) — the \
-                 fast path requires a fixed penalty topology",
-                self.canonical_penalties.len(),
-                canonical_penalties.len()
-            );
-        }
-        if nullspace_dims.len() != canonical_penalties.len() {
-            crate::bail_invalid_estim!(
-                "refresh_canonical_penalty_surface: nullspace_dims length {} does not match \
-                 penalties {}",
-                nullspace_dims.len(),
-                canonical_penalties.len()
-            );
-        }
-        let p = self.p;
-        let reparam_invariant =
-            precompute_reparam_invariant_from_canonical(&canonical_penalties, p)?;
-        let sparse_penalty_block_count =
-            sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
-
-        self.canonical_penalties = canonical_penalties;
-        self.reparam_invariant = reparam_invariant;
-        self.sparse_penalty_block_count = sparse_penalty_block_count;
-        self.nullspace_dims = nullspace_dims;
-        // The penalized Hessian / logdet depend on S(ψ); a new penalty
-        // invalidates every memoized factorization and eval. The design-keyed
-        // Gaussian Gram cache and its ψ-derivative are NOT cleared here: those
-        // are re-keyed to ψ_new by the tensor lane (`install_psi_gram_statistics`).
-        self.cache_manager.clear_eval_and_factor_caches();
-        self.cache_manager
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .clear();
         Ok(())
     }
 
@@ -6382,7 +6293,6 @@ impl<'a> RemlState<'a> {
                 value_band,
             ),
             penalties: ArcIdentity(Arc::clone(&self.canonical_penalties)),
-            first_step_gram: self.glm_first_step_gram().map(ArcIdentity),
         }
     }
 
@@ -6520,215 +6430,12 @@ impl<'a> RemlState<'a> {
             && self.linear_constraints.is_none()
     }
 
-    /// Install an externally assembled Gaussian sufficient-statistic cache
-    /// (#1033b): the certified ψ-Gram tensor assembles `XᵀWX(ψ)/XᵀWy(ψ)/yᵀWy`
-    /// n-free per design-moving trial, and this hands it to the same slot the
-    /// streamed builder fills, so every consumer (dense PLS fast path, sparse
-    /// scatter, final accept-fit) picks it up via the read fast path.
-    /// Refuses (returns false) when the state is statically ineligible or the
-    /// shape disagrees with the current design — the caller then leaves the
-    /// streamed path to do its usual work.
-    pub(crate) fn install_gaussian_fixed_cache(
-        &self,
-        cache: Arc<crate::pirls::GaussianFixedCache>,
-    ) -> bool {
-        if !self.gaussian_fixed_cache_eligible()
-            || cache.xtwx_orig.nrows() != self.p
-            || cache.xtwx_orig.ncols() != self.p
-            || cache.xtwy_orig.len() != self.p
-        {
-            return false;
-        }
-        *self
-            .gaussian_fixed_cache
-            .write()
-            .expect("Gaussian fixed-design cache lock poisoned") = Some(cache);
-        true
-    }
-
-    /// Install the frozen-weight first-Fisher-step data-fit Gram `XᵀWX` for the
-    /// GLM design-moving ψ-sweep (#1111 / #1033 mechanism (c)). The Gram is in
-    /// the conditioned (original / `x_fit`) column frame and must match the
-    /// current `p`. Returns whether it was installed; a shape mismatch refuses
-    /// (the GLM inner then restreams the first-iteration Gram as usual).
-    ///
-    /// NOT family-gated: this is the GLM lane's own slot. The caller
-    /// ([`SpatialJointContext::eval_full`]) only installs it after certifying
-    /// that the trial's converged working weight has not drifted past tolerance
-    /// from the frozen snapshot, so the frozen-W Gram is a faithful stand-in for
-    /// the trial's first-iteration `XᵀWX`.
-    pub(crate) fn install_glm_first_step_gram(&self, gram: Arc<ndarray::Array2<f64>>) -> bool {
-        if gram.nrows() != self.p || gram.ncols() != self.p {
-            return false;
-        }
-        *self
-            .glm_first_step_gram
-            .write()
-            .expect("GLM first-step Gram cache lock poisoned") = Some(gram);
-        true
-    }
-
-    /// Clear any installed frozen-W GLM first-step Gram. Called per-trial before
-    /// (re)installing for the current ψ, so a stale previous-ψ Gram is never
-    /// consumed when the current trial is out-of-window or has drifted.
-    pub(crate) fn clear_glm_first_step_gram(&self) {
-        *self
-            .glm_first_step_gram
-            .write()
-            .expect("GLM first-step Gram cache lock poisoned") = None;
-    }
-
-    /// The frozen-W GLM first-step Gram for the current in-window drift-OK trial,
-    /// if installed. Consumed exactly once by the GLM inner P-IRLS first
-    /// iteration; `None` keeps the streamed first-iteration Gram.
-    pub(crate) fn glm_first_step_gram(&self) -> Option<Arc<ndarray::Array2<f64>>> {
-        self.glm_first_step_gram
-            .read()
-            .expect("GLM first-step Gram cache lock poisoned")
-            .as_ref()
-            .map(Arc::clone)
-    }
-
     pub(crate) fn flat_glm_first_step_gram(&self) -> Option<Arc<ndarray::Array2<f64>>> {
         self.flat_glm_first_step_gram
             .read()
             .expect("flat-GLM first-step Gram cache lock poisoned")
             .as_ref()
             .map(|governed| Arc::clone(governed.as_ref()))
-    }
-
-    /// Install the conditioned-frame exact ψ-derivative pair
-    /// `(∂XᵀWX/∂ψ, ∂XᵀW(y−offset)/∂ψ)` for the single design-moving spatial
-    /// hyperparameter (#1033b). Shapes must match the current `p` (k×k Gram
-    /// derivative, k-vector rhs derivative) and the Gaussian-fixed cache must
-    /// be eligible — the gradient lane that consumes this only fires for
-    /// Gaussian-identity. Returns whether the pair was installed.
-    pub(crate) fn install_gaussian_psi_gram_deriv(
-        &self,
-        deriv: Arc<(ndarray::Array2<f64>, ndarray::Array1<f64>)>,
-    ) -> bool {
-        if !self.gaussian_fixed_cache_eligible()
-            || deriv.0.nrows() != self.p
-            || deriv.0.ncols() != self.p
-            || deriv.1.len() != self.p
-        {
-            return false;
-        }
-        *self
-            .gaussian_psi_gram_deriv
-            .write()
-            .expect("Gaussian psi-Gram derivative cache lock poisoned") = Some(deriv);
-        true
-    }
-
-    /// Clear the ψ-keyed Gaussian sufficient-statistics cache (`XᵀWX(ψ)`,
-    /// `XᵀW(y−offset)(ψ)`) and its conditioned-frame ψ-derivative pair (#1033).
-    ///
-    /// Both slots are keyed to a SPECIFIC trial ψ from the certified ψ-Gram
-    /// tensor. The slow path nulls them inside [`Self::reset_surface`], but the
-    /// design-revision fast path skips `reset_surface`, so a trial that lands
-    /// OFF the certified ψ-window (or otherwise cannot re-install) must clear
-    /// the previous in-window ψ's Gram explicitly — otherwise the inner
-    /// Gaussian PLS would read a STALE Gram keyed to the wrong ψ. With the slot
-    /// cleared the inner solver restreams the exact Gram for this trial's
-    /// design, as it does whenever no tensor is installed.
-    pub(crate) fn clear_gaussian_fixed_cache(&self) {
-        *self
-            .gaussian_fixed_cache
-            .write()
-            .expect("Gaussian fixed-design cache lock poisoned") = None;
-        *self
-            .gaussian_psi_gram_deriv
-            .write()
-            .expect("Gaussian psi-Gram derivative cache lock poisoned") = None;
-    }
-
-    /// Clear ONLY the conditioned-frame Gaussian ψ-derivative pair (#1033),
-    /// keeping the value-lane `gaussian_fixed_cache` intact. Used when a trial's
-    /// ψ lies inside the certified VALUE window (so the n-free Gram is sound)
-    /// but OUTSIDE the narrower certified GRADIENT sub-window: the value cache
-    /// stays, but a derivative pair keyed to a prior in-sub-window ψ must be
-    /// dropped so the gradient lane falls back to the exact ∂X/∂ψ slab for this
-    /// trial instead of reading a stale derivative on the fast path.
-    pub(crate) fn clear_gaussian_psi_gram_deriv(&self) {
-        *self
-            .gaussian_psi_gram_deriv
-            .write()
-            .expect("Gaussian psi-Gram derivative cache lock poisoned") = None;
-    }
-
-    /// Conditioned-frame exact ψ-derivative pair, when installed for the
-    /// current in-window Gaussian trial (#1033b). `None` keeps the slab path.
-    pub(crate) fn gaussian_psi_gram_deriv(
-        &self,
-    ) -> Option<Arc<(ndarray::Array2<f64>, ndarray::Array1<f64>)>> {
-        self.gaussian_psi_gram_deriv
-            .read()
-            .expect("Gaussian psi-Gram derivative cache lock poisoned")
-            .as_ref()
-            .map(Arc::clone)
-    }
-
-    /// Install the conditioned-frame exact ψ-derivative pair
-    /// `(∂XᵀWX/∂ψ, ∂XᵀW(y−offset)/∂ψ)` for the single design-moving spatial
-    /// hyperparameter in the GLM frozen-W lane (#1033 / #1111). Shapes must
-    /// match the current `p` (k×k Gram derivative, k-vector rhs derivative).
-    /// NOT family-gated (the GLM lane's own slot, like `glm_first_step_gram`):
-    /// the caller only installs it after `gradient_pair_if_sound` certified the
-    /// trial's working weight is within `GRADIENT_WEIGHT_DRIFT_RTOL` of the
-    /// frozen snapshot. Returns whether the pair was installed; a shape
-    /// mismatch refuses (the gradient then keeps the exact ∂X/∂ψ slab path).
-    pub(crate) fn install_glm_psi_gram_deriv(
-        &self,
-        deriv: Arc<(ndarray::Array2<f64>, ndarray::Array1<f64>)>,
-    ) -> bool {
-        if deriv.0.nrows() != self.p || deriv.0.ncols() != self.p || deriv.1.len() != self.p {
-            return false;
-        }
-        *self
-            .glm_psi_gram_deriv
-            .write()
-            .expect("GLM psi-Gram derivative cache lock poisoned") = Some(deriv);
-        true
-    }
-
-    /// Clear any installed GLM frozen-W conditioned-frame ψ-gram derivative.
-    /// Called per-trial before (re)installing for the current ψ, so a stale
-    /// previous-ψ derivative is never consumed when the current trial is
-    /// out-of-window or has drifted.
-    pub(crate) fn clear_glm_psi_gram_deriv(&self) {
-        *self
-            .glm_psi_gram_deriv
-            .write()
-            .expect("GLM psi-Gram derivative cache lock poisoned") = None;
-    }
-
-    /// Conditioned-frame exact ψ-derivative pair for the current in-window
-    /// drift-OK GLM trial, when installed (#1033 / #1111). Consumed by the GLM
-    /// ψ-gradient HyperCoord to serve `a_j` / `g_j` n-free (`B_j` stays the
-    /// exact slab). `None` keeps the slab path.
-    pub(crate) fn glm_psi_gram_deriv(
-        &self,
-    ) -> Option<Arc<(ndarray::Array2<f64>, ndarray::Array1<f64>)>> {
-        self.glm_psi_gram_deriv
-            .read()
-            .expect("GLM psi-Gram derivative cache lock poisoned")
-            .as_ref()
-            .map(Arc::clone)
-    }
-
-    /// Return the currently installed Gaussian sufficient-statistic cache
-    /// without constructing one from `self.x`. The ψ fast path uses this to
-    /// capture the exact slow-reset anchor cache, if the slow Gaussian solve
-    /// already built it, while preserving the no-new-row-pass contract.
-    pub(crate) fn installed_gaussian_fixed_cache(
-        &self,
-    ) -> Option<Arc<crate::pirls::GaussianFixedCache>> {
-        self.gaussian_fixed_cache
-            .read()
-            .expect("Gaussian fixed-design cache lock poisoned")
-            .as_ref()
-            .map(Arc::clone)
     }
 
     pub(crate) fn gaussian_fixed_cache_if_eligible(
@@ -6820,11 +6527,7 @@ impl<'a> RemlState<'a> {
             xtwx_orig: xtwx,
             xtwy_orig: xtwy,
             centered_weighted_y_sq,
-            row_prediction_is_stale: false,
             xtwx_sparse_orig,
-            // Exact (non-stale) path: rows are freshly realised from the design,
-            // so there is no shared frozen-row bundle to attach (#1868).
-            frozen_rows: None,
         });
         log::debug!(
             "[gaussian-fixed-cache] built p={} n={} in {:.3} ms",
@@ -7289,13 +6992,9 @@ impl<'a> RemlState<'a> {
             // links this returns None and the inner solver falls back to the
             // streaming GEMM.
             let cache_handle = self.gaussian_fixed_cache_if_eligible();
-            // #1111 / #1033 mechanism (c): the frozen-W first-Fisher-step Gram
-            // (installed by the spatial GLM ψ-trial when it covers ψ and the
-            // working weight has not drifted) serves the GLM inner P-IRLS first
-            // iteration's XᵀWX n-free.
-            let staged_glm_first_step_handle = self.glm_first_step_gram();
-            let flat_glm_first_step_handle = if staged_glm_first_step_handle.is_none()
-                && !self.config.firth_bias_reduction
+            // At a flat warm start the first PIRLS curvature build evaluates at the
+            // previous solve's η, so its data-fit Gram is already known.
+            let glm_first_step_handle = if !self.config.firth_bias_reduction
                 && warm_start_ref.is_some()
                 && (predicted_warm_start.is_none()
                     || matches!(prediction_source, Some(WarmStartPredictionSource::Flat)))
@@ -7304,7 +7003,6 @@ impl<'a> RemlState<'a> {
             } else {
                 None
             };
-            let glm_first_step_handle = staged_glm_first_step_handle.or(flat_glm_first_step_handle);
             // A solve that starts from no warm start, no damping hint and no
             // first-step Gram reads nothing the search path left behind: it is
             // a function of ρ and the problem alone (#4595). The problem is
@@ -7930,14 +7628,13 @@ mod stateless_pirls_tests {
             // belongs to the surface, not to a particular outer iteration), so
             // it is safe to reuse here for parity with `execute_pirls_if_needed`.
             let cache_handle = self.gaussian_fixed_cache_if_eligible();
-            let glm_first_step_handle = self.glm_first_step_gram();
             let problem = pirls::PirlsProblem {
                 x: &self.x,
                 offset: self.offset.view(),
                 y: self.y,
                 priorweights: self.weights,
                 gaussian_fixed_cache: cache_handle.as_deref(),
-                glm_first_step_gram: glm_first_step_handle.as_deref(),
+                glm_first_step_gram: None,
             };
             let penalty = pirls::PenaltyConfig {
                 canonical_penalties: &self.canonical_penalties,

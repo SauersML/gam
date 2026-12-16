@@ -67,7 +67,6 @@ use gam_problem::{
 use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The stationarity band a converged-η scale refresh holds the reported pair
 /// `(β̂, scale)` to.
@@ -332,53 +331,14 @@ fn scale_estimator_resolution(n: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(n)
 }
 
-/// #1868 deterministic n-independence instrument.
-///
-/// Process-global accumulator of the number of length-`n` row-element touches
-/// (array allocations / row-wise scans) performed by the Gaussian
-/// zero-iteration inner synthesis on the **#1033 n-free κ-trial skip path**
-/// (`row_prediction_is_stale`). On that path the outer criterion, gradient and
-/// inner solve are all served from the k-space ψ-Gram sufficient statistics, so
-/// the architectural invariant (#1033: "each hyperparameter trial touches only
-/// k×k objects") requires this counter to stay FLAT — it must not grow with `n`.
-/// A value that scales with `n` is exactly the #1868 O(n)-per-callback
-/// regression (the stale-row lane re-materialising `offset`/`y`/`weights` and
-/// the constant working-weight derivative arrays per trial instead of sharing
-/// the once-built frozen row bundle).
-///
-/// This is the *deterministic* replacement for the old wall-clock
-/// per-callback-ratio gate (#1868 / #2055): the same invariant, read as an exact
-/// integer in milliseconds at small `n` instead of a noisy timing ratio that
-/// needed a multi-hour 320k sweep to surface. Monotonic; callers snapshot the
-/// value before and after the κ-trial phase and assert on the delta.
-pub(crate) static NFREE_SKIP_ROW_ELEMENT_TOUCHES: AtomicU64 = AtomicU64::new(0);
-
-/// Record `elems` length-`n` row-element touches on the n-free κ-trial skip
-/// path (see [`NFREE_SKIP_ROW_ELEMENT_TOUCHES`]). Called at each length-`n`
-/// materialisation the stale-row Gaussian synthesis performs; after the #1868
-/// frozen-row-bundle fix the skip path performs none, so the accumulator holds
-/// flat across `n`.
-#[inline]
-pub(crate) fn record_nfree_skip_row_touches(elems: usize) {
-    NFREE_SKIP_ROW_ELEMENT_TOUCHES.fetch_add(elems as u64, Ordering::Relaxed);
-}
-
-/// Read the process-global n-free κ-trial skip-path row-touch accumulator.
-/// Exposed so the spatial length-scale driver can snapshot deltas across the
-/// κ-optimisation phase and thread them into the reported timing.
-pub fn nfree_skip_row_element_touches() -> u64 {
-    NFREE_SKIP_ROW_ELEMENT_TOUCHES.load(Ordering::Relaxed)
-}
-
 /// Contract two vectors with a compensated accumulator and an exact product
 /// split, so the result carries ~1 ulp of its own magnitude rather than ~n ulp.
 ///
 /// This exists for one contraction: `qb^T (X^T W z)` in the Gaussian
-/// zero-iteration synthesis below, where the #1033 n-free kappa-trial path
-/// recovers the deviance as `z^T W z - 2 qb^T b + qb^T G qb`. The design is
-/// never realized at the trial psi on that path, so the row-wise
-/// `sum w (y - mu)^2` is unavailable and this cancellation is the only route to
-/// the deviance. It is a large one by construction: measured on the #2624
+/// zero-iteration synthesis below, where the criterion-only rho path recovers
+/// the deviance as `z^T W z - 2 qb^T b + qb^T G qb`. That path forms no fitted
+/// rows, so the row-wise `sum w (y - mu)^2` is unavailable and this cancellation
+/// is the only route to the deviance. It is a large one by construction: measured on the #2624
 /// fixture, `z^T W z = 3.13466938668704074e2` against a converged
 /// `D_p = 4.0e-5` -- 7.1 orders. The profiled-Gaussian REML criterion then
 /// multiplies the RELATIVE error of `D_p` by `(n - M_p)/2`, because its whole
@@ -811,8 +771,7 @@ pub(super) fn assemble_pirls_result(
     coordinate_frame: PirlsCoordinateFrame,
     linear_constraints_transformed: Option<LinearInequalityConstraints>,
 ) -> Result<PirlsResult, EstimationError> {
-    // #1868: the full-assembly path is legitimately O(n) (this is the one-off
-    // final fit, not a per-callback n-free skip); wrap its freshly-realised row
+    // #1868: the full-assembly path is the one-off O(n) final fit; wrap its freshly-realised row
     // arrays in the shared `ArcArray1` representation (`.into_shared()` moves the
     // owned buffer into an `Arc`, O(1)). `finalmu`/`solvemu` share one handle.
     let final_eta_arr = working_summary.state.eta.as_ref().clone();
@@ -1263,24 +1222,18 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         let penalized_hessian = pls_result.penalized_hessian;
         let edf = pls_result.edf;
 
-        // eta = offset + X Qs beta (composed, no materialization) unless a
-        // design-moving ψ tensor cache explicitly says the surface rows are a
-        // stale reference. In that lane the Gaussian objective and gradient are
-        // fully determined by (G, r, y'Wy), so applying `x_original` would both
-        // reintroduce per-trial row work and evaluate the wrong ψ.
+        // eta = offset + X Qs beta (composed, no materialization). A pure-rho
+        // criterion evaluation skips it: the Gaussian objective and gradient are
+        // fully determined by (G, r, y'Wy).
         let qbeta = transform_active
             .as_ref()
             .map(|transform| transform.apply(beta_transformed.as_ref()))
             .unwrap_or_else(|| beta_transformed.as_ref().clone());
-        let sufficient_only_row_cache = cache_for_solve.filter(|cache| {
-            cache.row_prediction_is_stale || cost_only_gaussian_rows.is_some()
-        });
+        let sufficient_statistics = cache_for_solve.zip(cost_only_gaussian_rows);
 
-        // #1868: all length-`n` row arrays of the zero-iteration synthesis,
-        // collected in one place so the skip path can SHARE them O(1) from the
-        // once-built frozen bundle (zero row touches) while the exact path builds
-        // them owned and moves them into the shared `ArcArray1` representation
-        // via `.into_shared()` (O(1), no element copy).
+        // The length-`n` row arrays of the zero-iteration synthesis, in one
+        // place so the criterion-only path can share them O(1) while the exact
+        // path builds them owned and moves them into the shared representation.
         struct ZeroIterRows {
             final_offset: ArcArray1<f64>,
             final_eta: ArcArray1<f64>,
@@ -1292,10 +1245,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             solve_d3mu_deta3: ArcArray1<f64>,
             solve_c_array: ArcArray1<f64>,
             solve_d_array: ArcArray1<f64>,
-            /// Working-state η. Empty on the skip path (the stale rows are never
-            /// read on the n-free κ criterion path, so it is not materialised —
-            /// keeping the callback O(1)); the freshly-realised η on the exact
-            /// path.
+            /// Working-state η. Empty on the criterion-only path, which never
+            /// reads it; the freshly realised η on the exact path.
             working_eta: LinearPredictor,
             gradient_data: Array1<f64>,
             /// The data score's operands `XᵀWη` and `XᵀWz` in the active basis,
@@ -1315,14 +1266,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 .map(|transform| transform.apply_transpose(&v))
                 .unwrap_or(v)
         };
-        let rows = if let Some(cache) = sufficient_only_row_cache {
-            // #1868 FAST PATH: the criterion, gradient and inner solve are served
-            // entirely from k-space Gram sufficient statistics; the length-`n`
-            // row arrays are trial-invariant placeholders (η≡μ≡offset, z≡y,
-            // w≡priorweights, constant Gaussian working-weight derivatives). When
-            // the producer attached the once-built frozen bundle we clone its
-            // `ArcArray1` handles (O(1), zero element touches) instead of
-            // re-materialising ~16·n elements per κ callback — the #1868 fix.
+        let rows = if let Some((cache, bundle)) = sufficient_statistics {
+            // The criterion, gradient and inner solve are served from the Gram
+            // sufficient statistics; the row arrays are trial-invariant
+            // placeholders shared from the once-built bundle.
             let gram_qbeta = cache.xtwx_orig.dot(&qbeta);
             let mut grad_orig = gram_qbeta.clone();
             grad_orig -= &cache.xtwy_orig;
@@ -1362,76 +1309,26 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // statistic.
             let deviance = weighted_rss;
 
-            if let Some(bundle) = cost_only_gaussian_rows.or(cache.frozen_rows.as_ref()) {
-                // Zero length-`n` touches: every row array is an O(1) Arc clone
-                // of the shared frozen bundle (η≡μ≡offset via `bundle.eta`).
-                ZeroIterRows {
-                    final_offset: bundle.eta.clone(),
-                    final_eta: bundle.eta.clone(),
-                    finalmu: bundle.eta.clone(),
-                    finalz: bundle.z.clone(),
-                    finalweights: bundle.weights.clone(),
-                    solve_dmu_deta: bundle.solve_dmu_deta.clone(),
-                    solve_d2mu_deta2: bundle.solve_d2mu_deta2.clone(),
-                    solve_d3mu_deta3: bundle.solve_d3mu_deta3.clone(),
-                    solve_c_array: bundle.solve_c_array.clone(),
-                    solve_d_array: bundle.solve_d_array.clone(),
-                    working_eta: LinearPredictor::new(Array1::zeros(0)),
-                    gradient_data,
-                    score_operands,
-                    deviance,
-                    log_likelihood: bundle.log_likelihood,
-                    max_abs_eta: bundle.max_abs_eta,
-                }
-            } else {
-                // No bundle attached (producer could not build it): fall back to
-                // the correct-but-O(n) re-materialisation so the fit is never
-                // wrong. Counted so the deterministic gate still sees this work.
-                let n_rows = offset.len();
-                record_nfree_skip_row_touches(11 * n_rows);
-                let final_eta = offset.to_owned();
-                let finalmu = final_eta.clone();
-                let priorweights_owned = priorweights.to_owned();
-                let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
-                    computeworkingweight_derivatives_from_eta(
-                        &config.likelihood,
-                        &config.link_kind,
-                        y,
-                        &final_eta,
-                        priorweights_owned.view(),
-                    )?;
-                let log_likelihood = pirls_data_log_kernel_from_eta(
-                    y,
-                    &final_eta,
-                    likelihood,
-                    &config.link_kind,
-                    priorweights,
-                    deviance,
-                )?;
-                let max_abs_eta = inf_norm(finalmu.iter().copied());
-                ZeroIterRows {
-                    final_offset: offset.to_owned().into_shared(),
-                    final_eta: final_eta.into_shared(),
-                    finalmu: finalmu.into_shared(),
-                    finalz: y.to_owned().into_shared(),
-                    finalweights: priorweights_owned.into_shared(),
-                    solve_dmu_deta: dmu_deta.into_shared(),
-                    solve_d2mu_deta2: d2mu_deta2.into_shared(),
-                    solve_d3mu_deta3: d3mu_deta3.into_shared(),
-                    solve_c_array: c.into_shared(),
-                    solve_d_array: d.into_shared(),
-                    working_eta: LinearPredictor::new(Array1::zeros(0)),
-                    gradient_data,
-                    score_operands,
-                    deviance,
-                    log_likelihood,
-                    max_abs_eta,
-                }
+            ZeroIterRows {
+                final_offset: bundle.eta.clone(),
+                final_eta: bundle.eta.clone(),
+                finalmu: bundle.eta.clone(),
+                finalz: bundle.z.clone(),
+                finalweights: bundle.weights.clone(),
+                solve_dmu_deta: bundle.solve_dmu_deta.clone(),
+                solve_d2mu_deta2: bundle.solve_d2mu_deta2.clone(),
+                solve_d3mu_deta3: bundle.solve_d3mu_deta3.clone(),
+                solve_c_array: bundle.solve_c_array.clone(),
+                solve_d_array: bundle.solve_d_array.clone(),
+                working_eta: LinearPredictor::new(Array1::zeros(0)),
+                gradient_data,
+                score_operands,
+                deviance,
+                log_likelihood: bundle.log_likelihood,
+                max_abs_eta: bundle.max_abs_eta,
             }
         } else {
-            // EXACT path: rows are freshly realised from the (non-stale) design.
-            // Legitimately O(n) — this is the one-off final assembly / a
-            // non-tensor trial, not a per-callback n-free skip.
+            // Exact path: rows are freshly realised from the design.
             let priorweights_owned = priorweights.to_owned();
             let mut eta = offset.to_owned();
             eta += &x_original.apply(&qbeta);

@@ -34,23 +34,17 @@ use std::sync::Arc;
 /// Once-built, hyperparameter-invariant length-`n` row carrier for a
 /// Gaussian-identity sufficient-statistic-only evaluation.
 ///
-/// On the n-free κ skip path and fixed-design value-only ρ path (#2435), the
-/// inner "solve" is a zero-iteration synthesis whose every
-/// length-`n` array is a trial-INVARIANT placeholder — the row predictions are
-/// not recomputed, so `η ≡ μ ≡ offset`, the working response `z ≡ y`, the
-/// score/Hessian weights `w ≡ priorweights`, and the working-weight
-/// derivatives are `computeworkingweight_derivatives_from_eta(offset)` — all
-/// functions of the frozen `(offset, y, weights)` and the fixed link, never of
-/// the trial ψ. Re-materialising them on every κ callback is the O(n)-per-call
-/// regression #1868 tracks (~16·n element touches per trial).
+/// On the fixed-design criterion-only ρ path (#2435) the inner "solve" is a
+/// zero-iteration synthesis whose length-`n` arrays are placeholders: the row
+/// predictions are not recomputed, so `η ≡ μ ≡ offset`, the working response
+/// `z ≡ y`, the score/Hessian weights `w ≡ priorweights`, and the
+/// working-weight derivatives are those at `η = offset`. All are functions of
+/// `(offset, y, weights)` and the fixed link, never of ρ.
 ///
-/// Building them **once per surface** and sharing them by `ArcArray1` (a reference-counted
-/// ndarray whose `.clone()` is O(1)) lets each trial's `PirlsResult` reuse the
-/// same rows with zero per-callback row work, so the κ outer loop touches only
-/// k×k objects per trial — the #1033 architectural invariant. The two cached
-/// scalars (the P-IRLS data log-kernel at `μ=offset`,
-/// `max_abs_eta = ‖offset‖∞`) are the only other length-`n` reductions the
-/// synthesis performed per trial.
+/// Building them once per surface and sharing them by `ArcArray1` (O(1) clone)
+/// lets each trial's `PirlsResult` carry them with no per-trial row work. The
+/// two scalars (the data log-kernel at `μ = offset` and `‖offset‖∞`) are the
+/// only other length-`n` reductions the synthesis needs.
 #[derive(Debug, Clone)]
 pub struct GaussianFrozenRows {
     /// `η ≡ μ ≡ offset` (identity link, stale rows) — shared by the
@@ -80,18 +74,8 @@ pub struct GaussianFrozenRows {
 }
 
 impl GaussianFrozenRows {
-    /// Build the hyperparameter-invariant row carrier ONCE from the fit's frozen
-    /// `(offset, y, weights)` and fixed link. This is the single O(n)
-    /// materialization the sufficient-statistic lane is allowed to pay, amortized
-    /// across every κ or value-only ρ trial; subsequent callbacks share these
-    /// rows O(1) and touch zero length-`n` objects (#1868/#2435).
-    ///
-    /// The values are bit-identical to what the loop_driver stale-row synthesis
-    /// used to re-materialise per trial: `η ≡ μ ≡ offset` (the tensor path is
-    /// Gaussian-identity, so the row predictions are stale placeholders), the
-    /// working-weight derivatives are `computeworkingweight_derivatives_from_eta`
-    /// at `η=offset` (constant `(1,0,0,0,0)` for Gaussian-identity), and the two
-    /// scalars are the zero-iteration P-IRLS data log-kernel and `‖offset‖∞`.
+    /// Build the row carrier once from the fit's `(offset, y, weights)` and fixed
+    /// link; every criterion-only ρ trial then shares it.
     pub(crate) fn build(
         offset: ArrayView1<'_, f64>,
         y: ArrayView1<'_, f64>,
@@ -163,11 +147,6 @@ pub struct GaussianFixedCache {
     /// sufficient statistic needed to evaluate the Gaussian penalized RSS
     /// exactly at any λ without re-streaming the rows.
     pub centered_weighted_y_sq: f64,
-    /// When true, the caller is deliberately serving a design-moving trial from
-    /// sufficient statistics and the `DesignMatrix` rows on the current REML
-    /// surface may be a stale reference surface. Consumers must not apply those
-    /// rows for fitted values, RSS, or likelihood summaries.
-    pub row_prediction_is_stale: bool,
     /// `XᵀWX` precomputed for the sparse path, aligned with the symbolic
     /// pattern of `SparseXtWxCache::new(x)` on the original sparse design.
     /// `None` when the design has no sparse form (e.g. dense-only fits).
@@ -178,15 +157,6 @@ pub struct GaussianFixedCache {
     /// scattered from this cached values vector instead of re-doing the
     /// O(nnz²/n) SpGEMM each call.
     pub xtwx_sparse_orig: Option<Arc<SparseXtwxPrecomputed>>,
-    /// #1868 / #1033: the once-built ψ-invariant frozen row bundle for the
-    /// n-free κ-trial skip path. Present exactly when `row_prediction_is_stale`
-    /// is `true` and the producer (`gaussian_fixed_cache_at` via
-    /// `install_psi_gram_statistics`) attached it. When present the Gaussian
-    /// zero-iteration inner synthesis shares these length-`n` placeholders O(1)
-    /// instead of re-materialising `offset`/`y`/`weights` and the working-weight
-    /// derivatives per trial. `None` on the exact (non-stale) path, where the
-    /// rows are freshly realised from the design.
-    pub frozen_rows: Option<Arc<GaussianFrozenRows>>,
 }
 
 /// Precomputed numerical values of `XᵀWX` aligned with the symbolic pattern
@@ -246,15 +216,7 @@ pub(super) fn solve_penalized_least_squares_implicit(
     // When design is sparse and we are in original coordinates (qs = None),
     // assemble the penalized Hessian in sparse format and solve with sparse
     // Cholesky.  This avoids O(p²) dense X'WX and O(p³) dense factorization.
-    //
-    // A cache whose rows are a stale reference (a design-moving ψ tensor) and
-    // that carries no sparse `XᵀWX` is served by the dense branch from its
-    // coefficient-space Gram: assembling from those rows would evaluate the
-    // wrong ψ.
-    let rows_stale_without_sparse_gram = gaussian_fixed_cache
-        .is_some_and(|c| c.row_prediction_is_stale && c.xtwx_sparse_orig.is_none());
     if transform.is_none()
-        && !rows_stale_without_sparse_gram
         && let Some(x_sparse) = x_original.as_sparse()
     {
         let PirlsPenalty::Dense { s_transformed, .. } = penalty;
