@@ -5,6 +5,10 @@
   compared. In a Gaussian fit with four penalties the search went from a criterion of -13001.93 to
   one of +12142.31 that way, on a stretch where the gradient is 7e-15. The values are compared first
   now, and such a step is rejected.
+- **Rows of weight zero no longer decide whether a smoothing parameter may sit at zero or infinity.**
+  The proof for such an end counted every row of the design, while the criterion counts only rows
+  with a positive weight. With rows of weight zero in a Gaussian fit, an end that the criterion
+  leaves could be certified, and a good one refused.
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
