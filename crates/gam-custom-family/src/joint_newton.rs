@@ -1547,65 +1547,12 @@ pub(crate) fn blockwise_logdet_terms_with_workspace<
     let compute_block_logdet_term = |b: usize| -> Result<(Array2<f64>, f64), CustomFamilyError> {
         let spec = &specs[b];
         let (start, end) = ranges[b];
-        let p = end - start;
         // The block curvature and components every other consumer reads, on the
         // roots (#2954).
         let (s_lambda, block_terms) =
             crate::blockwise_solve::block_penalty_roots(b, spec, &block_log_lambdas[b])?;
         let block_logdet = if include_logdet_s {
-            // Pseudo-logdet of S_λ on the positive eigenspace.
-            //
-            // CONSISTENCY REQUIREMENT (gam#752/#748/#808 class): this VALUE is
-            // the `log|S_λ|₊` term of the outer REML/LAML objective, and its
-            // ρ-gradient is supplied separately by
-            // `compute_block_penalty_logdet_derivs`, which differentiates the
-            // canonical `PenaltyPseudologdet`. If the value used a *different*
-            // positive/null eigenspace split (e.g. structural-count `skip(m0)`
-            // by COUNT, or a ridge-blind `positive_eigenvalue_threshold`) than
-            // the gradient's by-magnitude `> ridge + noise_band` rule, the
-            // outer optimizer would see an objective and a gradient that
-            // describe different functions near the ridge boundary (a barely-
-            // active mode `λ_k σ_k → 0` whose ridged eigenvalue dips below
-            // `ridge + noise_band` is kept by the count rule but dropped by the
-            // magnitude rule). To guarantee value↔gradient agree by
-            // construction, compute the value from the SAME canonical
-            // `PenaltyPseudologdet` the gradient differentiates, with the same
-            // penalty components (each `RᵀR` on its structural root, #2954) and the
-            // same λ.
-            let penalties_dense: Vec<Array2<f64>> = block_terms
-                .iter()
-                .map(|term| term.embedded_penalty(p))
-                .collect();
-            let lambdas_vec: Vec<f64> = block_terms.iter().map(|term| term.lambda).collect();
-            match gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet::from_components(
-                &penalties_dense,
-                &lambdas_vec,
-                0.0,
-            ) {
-                Ok(pld) => pld.value(),
-                Err(eigh_err_msg) => {
-                    // `from_components` only fails when its single internal
-                    // eigendecomposition fails, which for a PSD penalty is purely
-                    // numerical. Route the fallback through the SAME canonical
-                    // strict pseudo-logdet the joint-Hessian path uses
-                    // (`strict_exact_pseudo_logdet`): the exact sum `Σ log σ` over
-                    // `S_λ`'s own identified subspace, at its rounding band with no
-                    // penalty floor, and NO δ-ridge escalation. A ridge-escalated
-                    // Cholesky logdet would
-                    // instead carry a ρ-dependent, discontinuous `δ(ρ)` the
-                    // derivatives ignore — the "approximate determinant + exact
-                    // traces = a Hessian for a different objective" trap (gam#748).
-                    // A genuinely un-decomposable penalty now surfaces as a hard
-                    // error instead of a masked, biased number.
-                    strict_exact_pseudo_logdet(&s_lambda, 0, p).map_err(|strict_err| {
-                        format!(
-                            "penalty logdet: canonical PenaltyPseudologdet eigendecomposition \
-                             failed for block {b} ({eigh_err_msg}); strict pseudo-logdet fallback \
-                             (no δ-ridge masking, gam#748) also failed: {strict_err}"
-                        )
-                    })?
-                }
-            }
+            block_penalty_pseudologdet(&block_terms, end - start)?.value()
         } else {
             0.0
         };
