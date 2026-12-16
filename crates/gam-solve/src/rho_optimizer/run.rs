@@ -363,7 +363,7 @@ pub(crate) struct OuterConfig {
 ///   stuck-stall escapes, license another filled cost-stall window only after
 ///   resolved descent or a smaller incumbent residual
 ///   (`opt::StallMonitor::license_continuation`).
-/// - The fixed-point and per-atom walks carry `FixedPointProgress`, which
+/// - The fixed-point walk carries `FixedPointProgress`, which
 ///   stops at an evaluation that buys neither a resolved improvement nor a
 ///   contraction of its step (#3176).
 /// - The device BFGS walk carries opt's native cost stall.
@@ -1473,8 +1473,6 @@ pub enum OuterResultOrigin {
     /// The BFGS cost-stall guard halted the search and published its best
     /// iterate, which was rebuilt into this result.
     BfgsCostStallExit,
-    /// The per-atom Fellner–Schall frontier lane.
-    PerAtomFellnerSchall,
     /// The parameter space is empty; there was nothing to optimize.
     EmptyParameterSpace,
     /// A caller-supplied point audited without running any optimizer.
@@ -1535,13 +1533,12 @@ pub struct OuterResult {
     /// new probe.
     ///
     /// `None` here means no `opt` solver produced this result at all (a
-    /// cache short-circuit, a synthesized checkpoint, the per-atom
-    /// Fellner–Schall lane) — an honest absence, not a dropped verdict.
+    /// cache short-circuit, a synthesized checkpoint) — an honest absence, not a dropped verdict.
     pub solver_termination: Option<TerminationReason>,
     /// First-order optimality self-audit at the returned point (#934).
     ///
     /// `None` when no analytic gradient was measured at termination
-    /// (gradient-free solvers, cache-hit short-circuits, per-atom EFS) or
+    /// (gradient-free solvers, cache-hit short-circuits) or
     /// when an audit probe failed to evaluate. Populated once by
     /// `run_outer` after the solver ladder returns, outside all hot loops.
     pub criterion_certificate: Option<OuterCriterionCertificate>,
@@ -5641,8 +5638,7 @@ pub(crate) fn run_outer_uncertified(
     let cap = primary_capability_for_config(obj.capability(), config, context);
     cap.validate_layout(context)?;
     // #2370: reject a degenerate / inverted ρ-box up front, as a typed error.
-    // Every downstream stage — the per-atom EFS path below and
-    // `run_outer_with_plan` — projects seeds against these bounds with
+    // `run_outer_with_plan` projects seeds against these bounds with
     // `f64::clamp`, whose `min > max` (or NaN) precondition panics *inside the
     // Rust boundary* and surfaces as an opaque `GamfitError: ... panicked` across
     // the FFI, violating the fail-loudly contract. The configured box can invert
@@ -5732,23 +5728,6 @@ pub(crate) fn run_outer_uncertified(
     if config.resume_value.is_some() {
         return resume_prior_certificate(obj, config, &cap, context);
     }
-    // Frontier ρ-scaling auto-switch (#986): at per-atom-EFS-eligible frontier
-    // rho dimension the decoupled per-atom fixed point is the primary outer
-    // iteration; everything else falls through to the dense / standard path
-    // below. Routed here so every entry point inherits it (magic by default).
-    if let Some(result) = run_per_atom_efs_if_frontier(obj, config, context)? {
-        if result.solver_claimed_convergence() {
-            return Ok(result);
-        }
-        return Err(outer_nonconvergence_error(
-            context,
-            "per-atom EFS exhausted its iteration budget before the fixed-point step converged",
-            &result,
-            None,
-            StationarityStandard::NoComparison,
-        ));
-    }
-
     if cap.n_params == 0 {
         let cost = obj.eval_cost(&Array1::zeros(0))?;
         let the_plan = plan(&cap);
@@ -6109,88 +6088,6 @@ pub(crate) fn run_outer_uncertified(
     Err(last_error.unwrap_or_else(|| {
         EstimationError::RemlOptimizationFailed(format!("all plan attempts exhausted ({context})"))
     }))
-}
-
-// ─── Frontier ρ-scaling auto-switch (issue #986) ─────────────────────────
-//
-// ARD-per-atom assigns one smoothing coordinate per dictionary atom, so the
-// ρ-vector reaches 10^4–10^5 coordinates. A dense outer quasi-Newton over that
-// materializes an O(K²) Hessian and is impossible at scale. When the ρ-dimension
-// is frontier-scale AND every coordinate is penalty-like with a working
-// fixed-point hook, route the PRIMARY outer iteration to the per-atom decoupled
-// EFS path (`crate::estimate::reml::per_atom_efs`) instead of the dense
-// ARC/BFGS lane. The decision is auto-derived from the coordinate count alone —
-// there is no flag — and it is additive: the dense path is unchanged for small K
-// and for any objective that is not per-atom-EFS-eligible.
-
-/// Whether this capability is in the frontier ρ-scaling regime where the
-/// per-atom decoupled EFS primary should take over from the dense outer.
-///
-/// Delegates the eligibility decision to
-/// `crate::estimate::reml::per_atom_efs::per_atom_efs_eligible`, which
-/// requires all-penalty-like coordinates, a working `eval_efs` hook,
-/// fixed-point not disabled, and a frontier-scale ρ-dimension. This is the
-/// single auto-switch predicate; `plan` keeps selecting the
-/// dense or standard-EFS solver for everything below the frontier threshold.
-pub(crate) fn is_per_atom_efs_frontier(cap: &OuterCapability) -> bool {
-    crate::estimate::reml::per_atom_efs::per_atom_efs_eligible(cap)
-}
-
-/// Auto-switch entry point: when `cap` is frontier-scale per-atom-EFS-eligible,
-/// run the per-atom decoupled EFS primary and return its [`OuterResult`];
-/// otherwise return `Ok(None)` so the caller falls through to the existing dense
-/// / standard-EFS path via [`OuterProblem::run`] / [`run_outer`].
-///
-/// Builds the same bounded seed and tolerance/budget the standard plan path
-/// uses, takes the same single derived start (initial-ρ if supplied, else the
-/// commensurate-curvature start — the per-atom fixed point is a contraction
-/// near the optimum), then drives the per-atom EFS loop.
-///
-/// Additive: this function neither mutates nor bypasses the dense path; it is
-/// the pre-dispatch shortcut [`run_outer`] calls before the dense ladder.
-pub(crate) fn run_per_atom_efs_if_frontier(
-    obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    context: &str,
-) -> Result<Option<OuterResult>, EstimationError> {
-    let cap = primary_capability_for_config(obj.capability(), config, context);
-    cap.validate_layout(context)?;
-    if !is_per_atom_efs_frontier(&cap) {
-        return Ok(None);
-    }
-
-    let the_plan = plan(&cap);
-    let rho_dim = cap.theta_layout().rho_dim();
-
-    let model_domain_bounds = outer_model_domain_bounds_template(config, cap.n_params);
-    crate::estimate::reml::outer_eval::record_current_outer_rho_model_upper_bounds_for_ift(
-        &model_domain_bounds.1,
-    );
-    let (lower, upper) = outer_search_bounds_template(config, cap.n_params);
-
-    // The per-atom multiplicative fixed point is locally contractive, so it
-    // enters from the same single derived start as every other plan.
-    let seed = crate::rho_optimizer::run_plan::outer_start_point(
-        config,
-        cap.n_params,
-        &model_domain_bounds,
-    )?;
-
-    log::debug!(
-        "[OUTER] {context}: frontier ρ-scaling (rho_dim={rho_dim}) → per-atom decoupled EFS primary"
-    );
-
-    let pa_cfg = crate::estimate::reml::per_atom_efs::PerAtomEfsConfig::new(
-        config.tolerance,
-        config.max_iter,
-        lower,
-        upper,
-    );
-
-    obj.reset();
-    install_matching_initial_inner_seed(obj, config, &seed, context)?;
-    let result = crate::estimate::reml::per_atom_efs::run_per_atom_efs(obj, &seed, &pa_cfg)?;
-    Ok(Some(result.into_outer_result(the_plan)))
 }
 
 #[cfg(test)]
