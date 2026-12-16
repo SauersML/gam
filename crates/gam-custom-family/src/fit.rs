@@ -4215,8 +4215,11 @@ fn fit_custom_family_fixed_log_lambdas_from_owned_mode_with_provenance<
     {
         return Err(CustomFamilyError::InvalidInput {
             context: "fit_custom_family_fixed_log_lambdas_from_owned_mode canonical geometry",
-            reason: "the terminal outer evaluator returned a mode in a coefficient geometry that still requires identifiability reduction; exact outer evaluation must own the canonical geometry before certification"
-                .to_string(),
+            reason: format!(
+                "the search ran on columns that the data and the penalties do not tell apart, and \
+                 its mode cannot be reduced afterwards: {}",
+                canonical.audit.summary
+            ),
         });
     }
     audit_converged_identifiability(family, audit_specs, &canonical, &inner.block_states)?;
