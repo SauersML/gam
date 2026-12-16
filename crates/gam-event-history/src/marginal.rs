@@ -659,24 +659,43 @@ pub(crate) fn filter_start<S: JetField>(
     let zero: Vec<S> = (0..atoms).map(|_| like.constant_like(0.0)).collect();
     let unit: Vec<S> = (0..atoms).map(|_| like.constant_like(1.0)).collect();
     let prior_grid = Grid::new(gh, &zero, &unit, like);
-    let rough = node_terms(&prior_grid, false);
-    let rough_state = condition(
-        &prior_grid,
-        &log_standard_prior(&prior_grid, like),
-        &rough.ell,
-        rough.shift,
-        label,
-    )?;
-    let (means, _) = posterior_moments(&prior_grid, &rough_state.alpha, label)?;
+    let prior = log_standard_prior(&prior_grid, like);
+    let means = conditioned_means(&prior_grid, &prior, node_terms, label)?;
     let grid = Grid::new(gh, &means, &unit, like);
     let log_predicted = log_standard_prior(&grid, like);
+    filtered_node(grid, Vec::new(), log_predicted, node_terms, derivatives, label)
+}
+
+/// The posterior mean of every atom at a node, on the grid of the density
+/// `log_predicted` that reached it.
+fn conditioned_means<S: JetField>(
+    grid: &Grid<S>,
+    log_predicted: &[S],
+    node_terms: &dyn Fn(&Grid<S>, bool) -> NodeLikelihood<S>,
+    label: &str,
+) -> Result<Vec<S>, EventHistoryError> {
+    let node = node_terms(grid, false);
+    let state = condition(grid, log_predicted, &node.ell, node.shift, label)?;
+    Ok(posterior_moments(grid, &state.alpha, label)?.0)
+}
+
+/// The node conditioned on `grid`, which `transitions` reached with the
+/// density `log_predicted`.
+fn filtered_node<S: JetField>(
+    grid: Grid<S>,
+    transitions: Vec<AtomTransition<S>>,
+    log_predicted: Vec<S>,
+    node_terms: &dyn Fn(&Grid<S>, bool) -> NodeLikelihood<S>,
+    derivatives: bool,
+    label: &str,
+) -> Result<FilteredNode<S>, EventHistoryError> {
     let likelihood = node_terms(&grid, derivatives);
     let state = condition(&grid, &log_predicted, &likelihood.ell, likelihood.shift, label)?;
     let density =
         conditioned_density(log_predicted.clone(), None, &likelihood, &state.log_normaliser);
     Ok(FilteredNode {
         grid: Arc::new(grid),
-        transitions: Vec::new(),
+        transitions,
         log_predicted,
         log_alpha: state.log_alpha,
         alpha: state.alpha,
@@ -751,15 +770,7 @@ pub(crate) fn filter_step<S: JetField>(
     }
     let (predictive, rough_predicted) =
         predict(gh, like, previous_grid, previous_log_alpha, previous_density, &transitions, label)?;
-    let rough = node_terms(&predictive, false);
-    let rough_state = condition(
-        &predictive,
-        &rough_predicted,
-        &rough.ell,
-        rough.shift,
-        label,
-    )?;
-    let (means, _) = posterior_moments(&predictive, &rough_state.alpha, label)?;
+    let means = conditioned_means(&predictive, &rough_predicted, node_terms, label)?;
     let scales: Vec<S> = predictive
         .axes
         .iter()
@@ -768,20 +779,7 @@ pub(crate) fn filter_step<S: JetField>(
     let grid = Grid::new(gh, &means, &scales, like);
     let log_predicted = ForwardKernel::new(gh, previous_grid, previous_density, &grid, &transitions)
         .log_predicted(grid.size());
-    let likelihood = node_terms(&grid, derivatives);
-    let state = condition(&grid, &log_predicted, &likelihood.ell, likelihood.shift, label)?;
-    let density =
-        conditioned_density(log_predicted.clone(), None, &likelihood, &state.log_normaliser);
-    Ok(FilteredNode {
-        grid: Arc::new(grid),
-        transitions,
-        log_predicted,
-        log_alpha: state.log_alpha,
-        alpha: state.alpha,
-        log_normaliser: state.log_normaliser,
-        likelihood,
-        density,
-    })
+    filtered_node(grid, transitions, log_predicted, node_terms, derivatives, label)
 }
 
 /// Coefficient layout of one subject's local parameter vector.
