@@ -1,6 +1,8 @@
 //! A level of `group(g)` that training never saw is a new draw from the groups. It is predicted as
-//! the model extended by that level predicts it, and its band covers the means of new groups.
+//! the model extended by that level predicts it, and its band covers the means of new groups. A
+//! model whose predictor adds no variance per row still gives its band.
 
+use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
@@ -32,33 +34,42 @@ fn fitted(family: &str, groups: usize, rows: usize, spread: f64, seed: u64) -> F
             records.push(vec![y.to_string(), group.to_string()].into());
         }
     }
-    let headers = ["y", "g"].map(String::from).to_vec();
+    saved(family, "y ~ group(g)", &["y", "g"], records)
+}
+
+fn saved(family: &str, formula: &str, names: &[&str], records: Vec<StringRecord>) -> FittedModel {
+    let headers = names.iter().map(|name| name.to_string()).collect();
     let dataset = encode_recordswith_inferred_schema(headers, records).expect("encode a sample");
-    let formula = "y ~ group(g)".to_string();
+    let formula = formula.to_string();
     let config = FitConfig {
         family: Some(family.to_string()),
         ..FitConfig::default()
     };
     let payload = fit_formula_to_payload(formula, &dataset, &config);
-    FittedModel::from_payload(payload.expect("a random intercept fits"))
+    FittedModel::from_payload(payload.expect("the sample fits"))
 }
 
-/// One row for each of `levels`, with a band where `level` asks for one.
-fn predicted(model: &FittedModel, levels: &[f64], level: Option<f64>) -> Prediction {
-    let records = levels.iter().map(|group| vec![group.to_string()].into()).collect();
-    let rows = encode_recordswith_inferred_schema(vec!["g".to_string()], records)
+/// The covariates of `rows` in training order, with a band where `level` asks for one.
+fn predicted<const N: usize>(
+    model: &FittedModel,
+    rows: &[[f64; N]],
+    level: Option<f64>,
+) -> Prediction {
+    let headers = model.training_headers.as_ref().expect("the saved model names its columns");
+    let records = rows.iter().map(|row| row.map(|value| value.to_string()).to_vec().into());
+    let rows = encode_recordswith_inferred_schema(headers[1..].to_vec(), records.collect())
         .expect("encode the new rows");
     let options = PredictOptions {
         level,
         ..PredictOptions::default()
     };
-    predict_table(model, &rows, &options).expect("an unseen group is a valid row")
+    predict_table(model, &rows, &options).expect("valid rows")
 }
 
 #[test]
 fn an_unseen_group_is_predicted_as_the_model_extended_by_it() {
     // The first level is a training one, the last is unknown to both models.
-    let levels = [3.0, 500.0, 900.0];
+    let levels = [[3.0], [500.0], [900.0]];
     for family in ["gaussian", "binomial"] {
         let model = fitted(family, 40, 15, 1.0, 7);
         let mut extended = model.clone();
@@ -74,7 +85,7 @@ fn an_unseen_group_is_predicted_as_the_model_extended_by_it() {
             for (level, (ours, theirs)) in levels.iter().zip(ours.iter().zip(theirs)) {
                 assert!(
                     (ours - theirs).abs() <= 1e-9 * theirs.abs(),
-                    "{family}, {name}, level {level}: {ours} against {theirs}"
+                    "{family}, {name}, level {level:?}: {ours} against {theirs}"
                 );
             }
         }
@@ -97,7 +108,7 @@ fn the_band_of_an_unseen_group_covers_the_means_of_new_groups() {
     let mut covered = 0.0;
     for seed in 0..samples {
         let model = fitted("gaussian", 20, 10, spread, seed);
-        let row = predicted(&model, &[500.0], Some(0.95));
+        let row = predicted(&model, &[[500.0]], Some(0.95));
         let below = |edge: &str| {
             normal_cdf((row.column(edge).expect("a band has edges")[0] - POPULATION) / spread)
         };
@@ -106,4 +117,30 @@ fn the_band_of_an_unseen_group_covers_the_means_of_new_groups() {
     let covered = covered / samples as f64;
     eprintln!("[new groups] a 95 % band covers {covered:.3} of new groups, {samples} samples");
     assert!((0.88..0.98).contains(&covered), "{covered}");
+}
+
+/// The law of a fit under inequality constraints takes no further variance, wherever its rows lie.
+#[test]
+fn a_constrained_fit_with_a_measure_jet_term_gives_its_band() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut records = Vec::new();
+    for row in 0..160 {
+        let x = f64::from(row) / 159.0;
+        let z: f64 = rng.random();
+        let noise: f64 = StandardNormal.sample(&mut rng);
+        let y = (6.0 * x).sin() + 2.0 * z + 0.3 * noise;
+        records.push(vec![y.to_string(), x.to_string(), z.to_string()].into());
+    }
+    let formula = "y ~ mjs(x, centers=12) + s(z, shape=monotone_increasing)";
+    let model = saved("gaussian", formula, &["y", "x", "z"], records);
+    let geometry = model.fit_result.as_ref().and_then(|fit| fit.geometry.as_ref());
+    assert!(geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some()));
+    // The last row lies far outside the data.
+    let points = [[0.2, 0.5], [0.8, 0.1], [3.0, 0.5]];
+    let row = predicted(&model, &points, Some(0.95));
+    let edge = |name: &str| row.column(name).expect("a band has edges").to_vec();
+    let (lower, upper) = (edge("posterior_mean_lower"), edge("posterior_mean_upper"));
+    for (lower, upper) in lower.iter().zip(&upper) {
+        assert!(lower < upper && (upper - lower).is_finite(), "{lower} {upper}");
+    }
 }
