@@ -20,7 +20,7 @@ noiseless truth on a dense grid, and the worst violation of the requested
 shape on that grid (the most negative first/second difference in the
 constrained direction; 0 means the shape holds everywhere on the grid). The
 ``fits`` column counts the seeds each library returned a fit for: gamfit
-refuses a fit its optimizer did not certify (``RemlConvergenceError``) instead
+refuses a fit its optimizer did not certify (``ConvergenceError``) instead
 of returning one, and the averages are over the fitted seeds.
 
 Run: ``python bench/pygam_audit/shape_te_by_vs_pygam.py [--seeds N]``.
@@ -82,7 +82,7 @@ def _timed_gamfit(fit: Callable[[], T]) -> tuple[T | None, float]:
     t0 = time.perf_counter()
     try:
         values = fit()
-    except gamfit.errors.RemlConvergenceError as err:
+    except gamfit.errors.ConvergenceError as err:
         print(f"  gamfit refused: {str(err).splitlines()[0][:160]}")
         values = None
     return values, time.perf_counter() - t0

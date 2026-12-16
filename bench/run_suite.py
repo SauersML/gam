@@ -162,8 +162,8 @@ def _gamfit_rust() -> typing.Any:
     other location on the sys.path / installed-distribution search list.
     The bench-shared loader enumerates every plausible location so it
     finds the compiled extension even when the source tree shadows the
-    pip-installed wheel on the import path (which is exactly what
-    `bench/fuzz_vs_mgcv.py`'s `sys.path.insert(0, str(ROOT))` triggers).
+    pip-installed wheel on the import path (running a script from the repo
+    root does that).
     The package facade in `gamfit/__init__.py` is deliberately bypassed
     by loading the `.so` directly via spec_from_file_location, so the
     heavy import-time work the fuzz scripts avoid stays out of the path.

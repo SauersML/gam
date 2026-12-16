@@ -6,6 +6,125 @@
   without a word. The fit's advisories now name the block and the reason, in the program's output,
   in the saved model and in its summary.
 
+- **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
+  Python layer no longer has formulas, defaults or checks of its own, and what was there in two
+  versions is there once. This breaks code that used the parts below.
+  - **Smooths.** `smooths={"x": BSpline(knots=10)}` now writes the options of the formula's term, so
+    it means what the formula means. Settings left at `None` keep the term's defaults, and an
+    option in both places is refused. `by=`, `shape=` and `double_penalty=` are only in the
+    formula. `BSpline(period=, origin=)` replaces `periodic=`, `PeriodicSplineCurve` and the
+    knot grid of a closed spline; `Sphere(degree=)` replaces `kernel="harmonic"`; `centers=` takes
+    a number or an array, so `n_centers=` is gone; `Duchon(periods=, power=)` replaces
+    `periodic_per_axis=`. `Categorical`, `Matern(aniso_log_scales=)` and the lazy options of `Pca`
+    are gone; `factor(g)`, `scale_dimensions=True` and `pca(..., lazy_path=)` are the ways to
+    have them.
+  - **Bases.** Every smooth has `evaluate`, `jacobian`, `hessian` and `penalty()`, on NumPy, torch
+    and JAX arrays, and both libraries can differentiate them. They replace `gamfit.basis`.
+    Knots, centers and the origin of a circle must be given: only a fit places them on data.
+  - **Topology.** `select_topology(data, formula, candidates)` fills a term `s(..., bs=auto)`.
+    Candidates are `"euclidean"`, `"circle"`, `"sphere"`, `"torus"` and `"cylinder"`, or a mapping
+    from names to those or to smooths. The constructors in `gamfit.topology` and
+    `TopologyAutoSelector` are gone. The result holds `ranked` models, `winner` and `failures`.
+  - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
+    and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
+    `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.
+  - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
+    `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
+    use it, since it needs the derivatives of a decoder that a fit does not have.
+  - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
+    `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
+    differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and
+    `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
+  - **Latent coordinates.** `LatentCoord` has no `manifold=` and no `retraction=`. A coordinate is
+    a number on the line, which a periodic smooth repeats and which may walk over a pole of a
+    sphere. Before, the search ended half a period from its start and at the poles, the prior
+    jumped where a coordinate wrapped, and a latent of a sphere smooth was kept on the unit circle
+    instead of on latitudes and longitudes. The derivative that moves the points was wrong for a
+    closed axis of a Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power
+    and scales per axis; it now comes from the same basis as the design, and spherical harmonics
+    and `bs=cr` have one too.
+  - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
+    `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
+    `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as
+    `RemlConvergenceError` and `PredictInputError`: `error.variant` names the engine error, also
+    those that had no class of their own, and `error.category` the kind of a failed fit. The
+    attributes `error_category`, `causes` and `fields` are gone; what `fields` held is in plain
+    attributes. `explain_error` is gone, since the messages say more than it did. A check in the
+    Python layer raises the same classes.
+  - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
+    conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
+    error in the formula.
+  - Fixed: `smooth_significance`, `curvature`, `basis_check` and `debiased_functional` read the
+    columns of the training data by position, so a table with the columns in another order than in
+    the fit gave wrong results without a word. They go by name now. A point or an average of
+    `debiased_functional` left out the model's offset. An input that its target does not use, such
+    as `weights=` for a point, is refused.
+  - **Responses on a manifold.** The names are `sphere`, `simplex`, `spd`, `grassmann(k=)`,
+    `stiefel(k=)`, `poincare` and `constant_curvature(curvature=)`; `spherical`, `clr` and `alr` are gone, and
+    so are `response_coordinates=` and `response_reference=`, which let the answer depend on an
+    arbitrary choice of reference part. `fisher_rao_w=` takes matrices; a number per row is
+    `weights=`. The summary has `penalties` and `sigma2` in place of `shared_fit`, and
+    `gamfit.response_geometry` keeps `clr` and the two means, and has `estimate_curvature`.
+  - `gamfit.kernels`, the Sinkhorn barycenter, is gone: nothing in gam uses one.
+  - **One way for each thing.** `fit`, `predict` and every other method that takes rows take a
+    NumPy array, so `fit_array`, `predict_array` and `design_matrix_array` are gone. A method other
+    than `predict` used to name the columns of an array `x0, x1, ...` also for a model of a named
+    table. `gamfit.compare_models` has the evidence ratio of each model, so `evidence_ratio_vs` is
+    gone; `Model.plot` and `PosteriorSamples.plot_trace` are what `gamfit.plot` called. Class
+    probabilities get an interval with `interval=0.95`, as other predictions do, in place of
+    `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
+    `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `Summary` has its fields as attributes only: `summary["deviance"]`, `get`, `to_dict` and
+    `extras` are gone, and `dataclasses.asdict(summary)` gives a dict. `gam summary --json`
+    writes every field, `null` or an empty list where it left the field out before, and the
+    covariance as a list of rows in `covariance`, not in `covariance_n` and `covariance_flat`.
+  - `summary()` of posterior draws is a `pandas.DataFrame` with the mean, the standard deviation
+    and the interval of each coefficient. Everything else that it held is on the draws.
+  - A multinomial model draws new classes with `sample_replicates`, as other models draw new
+    responses; it was `posterior_predict`. Its `predict(..., interval=)` says in `declined` why
+    a row has no interval, which was only NaN before, and names its covariance in
+    `covariance_source`. `n_iter_` is gone; the summary has the number.
+  - `gamfit.inference` keeps `cross_fit_shared_precision_groups`, which takes its groups as
+    `SharedPrecisionGroup` objects only. `glm_full_conformal`,
+    `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a
+    penalty and a linear predictor by hand. A model has all of them:
+    `predict(..., interval="conformal", training_data=...)` and `smooth_significance(...)`.
+  - `gamfit.diagnostics` is gone. It examined fits of latent-factor decoders, which are not in this
+    package any more.
+  - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
+    `survival_interval_at`, and no `failure_at`: that is `1 - survival_at(...)`.
+  - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
+    counted the columns of the response instead of the directions it can move in, so `sigma2` was
+    too small by a third for directions in space; covariance matrices were compared entry by entry,
+    so a change of units changed the model; predictions of a `poincare` response stopped at a
+    distance of 12.2 from the base point without a word; and responses without noise could end in
+    "Cholesky factorization failed". `reml_score` counts the weights and `fisher_rao_w` as the
+    likelihood does.
+  - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
+    the Python class; the settings of a smooth with a factor `by=` reached only its first level;
+    `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was
+    refused with a `noise_formula` unless both formulas had the term; a race ignored `period` in
+    its term and took 2π for a torus or a cylinder; and `Duchon.evaluate` had another coefficient
+    order than its own penalty.
+
+- **The curvature of a response space is estimated by a function, and rightly.**
+  `response_geometry="constant_curvature"` estimated it inside the fit and read the curve that
+  the responses follow as noise: in 60 simulated fits each, true curvatures of -2, 0 and 2.5 all
+  gave a median estimate near -20, no 95% interval held the truth, and flatness was always
+  rejected. With `y ~ 1` too, a positive curvature came out far too low for responses that spread
+  over much of the sphere: 1.06 for 2.5, held by 1 interval of 20. A fit now asks for the
+  curvature, as in `constant_curvature(curvature=-1)`; before, a given one was silently replaced
+  by the estimate. `gamfit.response_geometry.estimate_curvature` estimates it from responses that
+  scatter around one point. It has no upper bound on the curvature, integrates the unknown center
+  out of the likelihood, counts `weights`, and refuses responses that reach around the sphere or
+  to the end of hyperbolic space.
+
+- **An array is read in the order of the training table also when the columns there are named
+  `x0`, `x1`, ….** `Model.predict` read an array without names as `x0`, `x1`, … whenever these
+  names covered the predictors. A model of a table with the columns `x1, x0, y` got the two
+  swapped, and one of `x1, y` took the second column of an array for `x1`, both without a word.
+  A list of rows is now bound in the same way as an array.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
