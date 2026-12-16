@@ -2024,13 +2024,12 @@ fn run_exact_joint_spatial_optimization(
     };
     let result = problem.run(&mut obj, run_label)?;
     if !result.converged() {
-        crate::bail_invalid_estim!(
-            "{} did not converge after {} iterations (final_objective={:.6e}, final_grad_norm={})",
-            run_label,
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "{run_label} stopped after {} iterations (final_objective={:.6e}, final_grad_norm={})",
             result.iterations,
             result.final_value,
             result.final_grad_norm_report(),
-        );
+        )));
     }
     drop(obj);
     let kphase_total_s = kphase_optim_start.elapsed().as_secs_f64();
