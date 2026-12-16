@@ -1343,14 +1343,15 @@ impl<'a> RemlState<'a> {
     }
 
     /// The magnitude the profiled Gaussian deviance is accumulated from
-    /// ([`crate::estimate::smooth_floor_dp`]): `(γ_n/u)·Σ wᵢ(zᵢ − z̄_w)²` with `z = y − offset`, so
-    /// that its unit roundoff is the forward error of a sum over the `n` rows.
+    /// ([`crate::estimate::smooth_floor_dp`]): `Σ wᵢ(zᵢ − z̄_w)²` with `z = y − offset`.
+    ///
+    /// It carries no factor for the number of rows. One unit roundoff of it keeps `log D_p` finite;
+    /// more would flatten a residual that both ways of forming `D_p` still resolve.
     ///
     /// It reads `z` because the variation an offset explains is not in the deviance. It is fixed
     /// by the data, so one pass serves the whole fit (#1033). A constant `z` has no magnitude of
     /// its own and takes 1.
     pub(crate) fn gaussian_dp_floor_scale(&self) -> f64 {
-        use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
         *self.gaussian_dp_floor_scale_cache.get_or_init(|| {
             let rows = || {
                 self.y
@@ -1364,10 +1365,7 @@ impl<'a> RemlState<'a> {
                 (weight + w, total + w * z)
             });
             let center: f64 = total / weight;
-            let spread: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
-            let scale = accumulation_growth(self.positive_weight_observation_count())
-                / UNIT_ROUNDOFF
-                * spread;
+            let scale: f64 = rows().map(|(w, z)| w * (z - center) * (z - center)).sum();
             if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
         })
     }
