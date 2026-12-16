@@ -101,9 +101,10 @@ impl QuadraticFit<'_> {
     /// `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its limit.
     ///
     /// The first-order correction `J·V_ρ·Jᵀ` holds how the strengths move together. Each strength's
-    /// own part of it ([`own_variances`]) is exchanged for the average over that strength. One at
-    /// its limit has no first-order part, and only its average is left. The coefficients are
-    /// reported at their mode, so the average's distance from it belongs to their variance.
+    /// own part of it ([`own_variances`]) is exchanged for the average over that strength, where it
+    /// has one. A strength at its limit has no first-order part, and only its average is left. The
+    /// coefficients are reported at their mode, so the average's distance from it belongs to their
+    /// variance.
     pub fn smoothing_correction(
         &self,
         inverse: &Array2<f64>,
@@ -112,19 +113,23 @@ impl QuadraticFit<'_> {
         let mut correction = Array2::<f64>::zeros(inverse.dim());
         let mut shift = Array1::<f64>::zeros(inverse.nrows());
         let mut slopes = Array2::<f64>::zeros((inverse.nrows(), self.strengths.len()));
-        for index in 0..self.strengths.len() {
-            // Without an average the data don't see the penalized coefficients, and their slope
-            // is zero.
+        let mode = inverse.dot(self.response);
+        let own = own_variances(rho_covariance)?;
+        let mut together = rho_covariance.clone();
+        for (index, penalty) in self.penalties.iter().enumerate() {
             let Some(average) = self.averaged_over(index)? else {
+                let columns = penalty.col_range.clone();
+                let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
+                let slope = inverse.slice(s![.., columns]).dot(&force) * -self.strengths[index];
+                slopes.column_mut(index).assign(&slope);
                 continue;
             };
             slopes.column_mut(index).assign(&average.slope);
+            together[[index, index]] -= own[index];
             correction.scaled_add(average.noise - self.noise.at_the_fit(), inverse);
             correction += &average.directions.dot(&average.spread).dot(&average.directions.t());
             shift += &average.shift;
         }
-        let mut together = rho_covariance.clone();
-        together.diag_mut().scaled_add(-1.0, &own_variances(rho_covariance)?);
         correction += &slopes.dot(&together).dot(&slopes.t());
         for (mut row, &entry) in correction.rows_mut().into_iter().zip(&shift) {
             row.scaled_add(entry, &shift);
@@ -133,8 +138,9 @@ impl QuadraticFit<'_> {
         Ok(correction)
     }
 
-    /// The average over the strength of penalty `index`, or `None` where the data say nothing
-    /// about the coefficients that it restrains.
+    /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
+    /// say nothing about the coefficients that it restrains, or the likelihood is curved the wrong
+    /// way along one of them, and without the penalty the quadratic has no mode.
     fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, String> {
         let penalty = &self.penalties[index];
         let block = penalty.col_range.clone();
@@ -152,9 +158,9 @@ impl QuadraticFit<'_> {
                 .slice_mut(s![columns.clone(), columns])
                 .scaled_add(strength, &penalty.local);
         }
-        let factor = hessian
-            .cholesky(Side::Lower)
-            .map_err(|error| format!("the Hessian at a moderate strength has no factor: {error:?}"))?;
+        let Ok(factor) = hessian.cholesky(Side::Lower) else {
+            return Ok(None);
+        };
         let mut solved = Array2::<f64>::zeros((p, penalty.root.nrows()));
         solved.slice_mut(s![block.clone(), ..]).assign(&penalty.root.t());
         factor.solve_mat_in_place(&mut solved);
@@ -164,7 +170,7 @@ impl QuadraticFit<'_> {
             .eigh(Side::Lower)
             .map_err(|error| format!("the penalized directions have no spectrum: {error}"))?;
         if held.iter().any(|&held| !(held > 0.0)) {
-            return Err(format!("a penalized direction has no variance under its penalty: {held}"));
+            return Ok(None);
         }
         let directions = solved.dot(&rotation);
         let pull = directions.t().dot(self.response);
@@ -174,11 +180,11 @@ impl QuadraticFit<'_> {
         let terms = (self.gram.mapv(f64::abs).dot(&sizes) * &sizes).sum_axis(Axis(0));
         let mut seen = (self.gram.dot(&directions) * &directions).sum_axis(Axis(0));
         seen.zip_mut_with(&terms, |seen, &terms| {
-            if *seen <= accumulation_growth(p) * terms {
+            if seen.abs() <= accumulation_growth(p) * terms {
                 *seen = 0.0;
             }
         });
-        if !(seen.sum() > 0.0) {
+        if seen.iter().any(|&seen| seen < 0.0) || !(seen.sum() > 0.0) {
             return Ok(None);
         }
         let mut free = seen.clone();

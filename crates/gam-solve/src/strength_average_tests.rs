@@ -202,6 +202,35 @@ fn a_penalty_without_data_has_no_average() {
     assert!(averaged.is_none());
 }
 
+/// The likelihood is curved the wrong way along the last coefficient, and only the penalty gives it
+/// a mode. The strength keeps the first-order part, which is `J·V·Jᵀ` with `J = ∂β̂/∂ln λ`.
+#[test]
+fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
+    let gram = Array2::from_diag(&array![3.0, 5.0, -0.2]);
+    let response = array![1.0, 2.0, 0.5];
+    let mode = |log_strength: f64| {
+        let strength = log_strength.exp();
+        array![1.0 / 3.0, 2.0 / (5.0 + strength), 0.5 / (strength - 0.2)]
+    };
+    let strength: f64 = 2.0;
+    let fit = QuadraticFit {
+        gram: &gram,
+        response: &response,
+        penalties: &[penalty(Array2::eye(2), 1, 3)],
+        strengths: &array![strength],
+        noise: NoiseVariance::Known(1.0),
+    };
+    assert!(fit.averaged_over(0).expect("no failure").is_none());
+    let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
+    let correction = fit.smoothing_correction(&inverse, &array![[0.7]]).expect("a correction");
+    let gap = 1e-5;
+    let slope = (mode(strength.ln() + gap) - mode(strength.ln() - gap)) / (2.0 * gap);
+    for ((row, column), actual) in correction.indexed_iter() {
+        let want = 0.7 * slope[row] * slope[column];
+        assert!((actual - want).abs() <= 1e-8, "{correction} against the slope {slope}");
+    }
+}
+
 /// Two parameters that move together and one at its limit. The covariance is the inverse of
 /// `[[2, 1], [1, 3]]`, so each of the two keeps `1/H_kk` when the other is held.
 #[test]
