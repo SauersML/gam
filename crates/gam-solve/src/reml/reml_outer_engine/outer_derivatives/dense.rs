@@ -158,29 +158,24 @@ pub(crate) fn compute_outer_hessian(
         .map(|idx| penalty_quad_atom.rho_frozen_d1(idx))
         .collect();
 
-    // Build pure Aₖ = λₖ Rₖᵀ Rₖ and Ḣₖ = Aₖ + correction for all k.
+    // Ḣₖ = Aₖ + Cₖ for all k, with Aₖ = λₖ Rₖᵀ Rₖ and Cₖ the moving-curvature
+    // correction. `Ḣₖ` drives the cross trace `Y_k = H⁻¹ Ḣₖ` and the second implicit
+    // derivative `β_{kl} = H⁻¹(Ḣₗ vₖ + Aₖ vₗ − δₖₗ Aₖ β̂)`; `Aₖ` alone drives the
+    // `Ḧ_{kl}` base.
     //
-    // Both quantities are consumed downstream:
-    //   - Ḣₖ (first derivative of H) drives the cross-trace Y_k = H⁻¹ Ḣₖ
-    //   - Aₖ (penalty derivative only) drives the Ḧ_{kl} base and the second
-    //     implicit derivative β_{kl} = H⁻¹(Ḣₗ vₖ + Aₖ vₗ − δₖₗ Aₖ β̂)
-    //
-    // But Aₖ ≡ Ḣₖ unless a correction was applied to that coordinate, so
-    // `a_k_matrices[idx]` stores the pure Aₖ only in that case; otherwise it is
-    // `None` and the diagonal base term reads `h_k_matrices[idx]` directly. This
-    // drops the per-coordinate Aₖ clone (issue #922) in the common no-correction
-    // (Gaussian) path.
-    //
-    // A block-local coordinate with no correction keeps `Ḣₖ = Aₖ` as its root
-    // (`h_k_matrices[idx] = None`) when every consumer below can take it that
-    // way: the backend contracts roots in the cross trace (the dense spectral
-    // batch takes them as roots too), there is no projected kernel to feed,
-    // and no ext coordinate pairs with it. A many-level random effect's `Aₖ`
-    // is `p × p` and diagonal; its root costs `O(levels)`.
+    // `h_k_matrices[idx]` is `None` where every consumer below takes `Aₖ` as its
+    // root: on the dense spectral path, which contracts `Aₖ` and `Cₖ` apart, and,
+    // for a block-local coordinate with no correction, on a backend that contracts
+    // roots in the cross trace when no projected kernel and no ext coordinate has to
+    // be fed. A many-level random effect's `Aₖ` is `p × p` and diagonal; its root
+    // costs `O(levels)`.
+    let spectral = hop
+        .as_exact_dense_spectral()
+        .filter(|_| solution.penalty_subspace_trace.is_none());
     let keep_block_roots = hop.contracts_block_root_drifts()
         && solution.penalty_subspace_trace.is_none()
         && ext_dim == 0;
-    let mut a_k_matrices: Vec<Option<Array2<f64>>> = Vec::with_capacity(k);
+    let mut corrections: Vec<Option<Array2<f64>>> = Vec::with_capacity(k);
     let mut h_k_matrices: Vec<Option<Array2<f64>>> = Vec::with_capacity(k);
     for idx in 0..k {
         let correction: Option<Array2<f64>> = match workspace {
@@ -203,25 +198,21 @@ pub(crate) fn compute_outer_hessian(
                 }
             }
         };
-        if correction.is_none()
-            && keep_block_roots
-            && solution.penalty_coords[idx].is_block_local()
-        {
-            a_k_matrices.push(None);
-            h_k_matrices.push(None);
-            continue;
-        }
-        let mut a_k = solution.penalty_coords[idx].scaled_dense_matrix(curvature_lambdas[idx]);
-        if let Some(corr) = correction {
-            a_k_matrices.push(Some(a_k.clone()));
-            a_k += &corr;
-        } else {
-            a_k_matrices.push(None);
-        }
-        h_k_matrices.push(Some(a_k));
+        let as_root = spectral.is_some()
+            || (keep_block_roots
+                && correction.is_none()
+                && solution.penalty_coords[idx].is_block_local());
+        h_k_matrices.push((!as_root).then(|| {
+            let mut h_k = solution.penalty_coords[idx].scaled_dense_matrix(curvature_lambdas[idx]);
+            if let Some(correction) = &correction {
+                h_k += correction;
+            }
+            h_k
+        }));
+        corrections.push(correction);
     }
     // `Ḣₖ` as its matrix, for consumers that are only reached when every
-    // coordinate kept one (`keep_block_roots` is false on their paths).
+    // coordinate kept one.
     let dense_h_k = |idx: usize| -> &Array2<f64> {
         h_k_matrices[idx]
             .as_ref()
@@ -426,16 +417,11 @@ pub(crate) fn compute_outer_hessian(
                 }
             }
             Some(out)
-        } else if let Some(dense_hop) = hop.as_exact_dense_spectral() {
-            let rho_drifts: Vec<EigenbasisDrift<'_>> = (0..k)
-                .map(|idx| match &h_k_matrices[idx] {
-                    Some(h_k) => EigenbasisDrift::Rotated(dense_hop.rotate_to_eigenbasis(h_k)),
-                    None => EigenbasisDrift::Root(root_drift(idx)),
-                })
-                .collect();
+        } else if let Some(dense_hop) = spectral {
             Some(trace_logdet_hessian_crosses_dense_spectral_drifts(
                 dense_hop,
-                rho_drifts,
+                (0..k).map(root_drift).collect(),
+                &corrections,
                 &ext_h_drifts,
             ))
         } else {
@@ -470,6 +456,13 @@ pub(crate) fn compute_outer_hessian(
         None
     };
 
+    // Zero, and read by nothing, where `log|H|` is not part of the criterion.
+    let logdet_cross = |ii: usize, jj: usize| -> f64 {
+        exact_logdet_cross_traces
+            .as_ref()
+            .map_or(0.0, |exact| exact[[ii, jj]])
+    };
+
     // ── ρ-ρ block ── (uses shared helpers for all trace computations)
     //
     // The K(K+1)/2 upper-triangular pairs are independent (each writes to a
@@ -501,7 +494,14 @@ pub(crate) fn compute_outer_hessian(
     let build_rho_pair_rhs = |kk: usize, ll: usize| -> Result<Array1<f64>, String> {
         let mut rhs = match &h_k_matrices[ll] {
             Some(h_l) => h_l.dot(&v_ks[kk]),
-            None => solution.penalty_coords[ll].scaled_matvec(&v_ks[kk], curvature_lambdas[ll]),
+            None => {
+                let a_l_v =
+                    solution.penalty_coords[ll].scaled_matvec(&v_ks[kk], curvature_lambdas[ll]);
+                match &corrections[ll] {
+                    Some(correction) => a_l_v + correction.dot(&v_ks[kk]),
+                    None => a_l_v,
+                }
+            }
         };
         rhs += &solution.penalty_coords[kk].scaled_matvec(&v_ks[ll], curvature_lambdas[kk]);
         if kk == ll {
@@ -649,51 +649,6 @@ pub(crate) fn compute_outer_hessian(
                 let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
                 let pair_a = if kk == ll { rho_a_vals[kk] } else { 0.0 };
 
-                // Cancellation-free FUSED diagonal for a pure block-local penalty
-                // coordinate on the exact-dense-spectral path: at the
-                // over-smoothing rail the diagonal `base = tr(G_ε A_k)` and
-                // `cross = Γ-cross(Ḣ_k, Ḣ_k)` each approach ±rank(S_k) and their
-                // sum's true O(1/λ_k) tail curvature drowns in summation-order
-                // noise — the second-order instance of the #2298 rail
-                // cancellation (#2348: deep-λ H_kk came back ≈ g with the
-                // gradient's sign). `fused_logdet_hessian_diagonal_block` is
-                // value-identical to `base + cross`, reassociated per eigenpair.
-                // Gating mirrors the fused gradient: full active rank (complete
-                // eigenbasis), no projected subspace, and no drift correction on
-                // the coordinate (`Ḣ_k = A_k`, so the pure-A fusion covers the
-                // whole logdet pair).
-                let fused_diag: Option<f64> = if kk == ll
-                    && incl_logdet_h
-                    && subspace.is_none()
-                    && !upper_active_rho[kk]
-                    && a_k_matrices[kk].is_none()
-                    && solution.penalty_coords[kk].is_block_local()
-                {
-                    hop.as_exact_dense_spectral().and_then(|ds| {
-                        (ds.active_rank() == ds.dim()).then(|| {
-                            let (block, start, end) =
-                                solution.penalty_coords[kk].scaled_block_local(1.0);
-                            ds.fused_logdet_hessian_diagonal_block(
-                                &block,
-                                start,
-                                end,
-                                curvature_lambdas[kk],
-                            )
-                        })
-                    })
-                } else {
-                    None
-                };
-
-                let cross_trace = if fused_diag.is_some() {
-                    // Folded into the fused diagonal below.
-                    0.0
-                } else if let Some(ref exact) = exact_logdet_cross_traces {
-                    exact[[kk, ll]]
-                } else {
-                    rho_logdet_cross(kk, ll)
-                };
-
                 // Second Hessian drift trace via shared helpers.
                 //
                 // RHS = Ḣ_l v_k + B_k v_l − δ_{kl} g_k
@@ -704,26 +659,27 @@ pub(crate) fn compute_outer_hessian(
                 // fix is active, in which case every trace routes through the
                 // projected kernel so the outer Hessian matches the projected
                 // `½ log|U_Sᵀ H U_S|_+` cost.
-                let base = if let Some(fused) = fused_diag {
-                    fused
-                } else if kk == ll {
-                    // Pure Aₖ for the diagonal base term: the stored override when
-                    // a correction made Aₖ ≠ Ḣₖ, else Ḣₖ itself (they coincide).
-                    let a_kk = || a_k_matrices[kk].as_ref().unwrap_or_else(|| dense_h_k(kk));
-                    if let Some(kernel) = subspace {
-                        kernel.trace_projected_logdet(a_kk())
-                    } else if h_k_matrices[kk].is_none() {
-                        let drift = root_drift(kk);
-                        drift.scale * hop.trace_logdet_block_root(drift.root, drift.start, drift.end)
-                    } else if solution.penalty_coords[kk].is_block_local() {
-                        let (block, start, end) =
-                            solution.penalty_coords[kk].scaled_block_local(1.0);
-                        hop.trace_logdet_block_local(&block, curvature_lambdas[kk], start, end)
-                    } else {
-                        hop.trace_logdet_gradient(a_kk())
-                    }
-                } else {
+                //
+                // At the over-smoothing rail `tr(K A_k)` and the cross of `A_k` with
+                // itself approach `±rank(S_k)` and leave an `O(1/λ_k)` curvature, so
+                // the dense spectral path takes the two as one number (#2348); its
+                // cross traces leave that term out.
+                let coord = &solution.penalty_coords[kk];
+                let base = if kk != ll || !incl_logdet_h {
                     0.0
+                } else if let Some(kernel) = subspace {
+                    kernel.trace_projected_logdet(&coord.scaled_dense_matrix(curvature_lambdas[kk]))
+                } else if let Some(dense_hop) = spectral {
+                    let (block, start, end) = coord.scaled_block_local(1.0);
+                    dense_hop.fused_logdet_hessian_diagonal_block(
+                        kk,
+                        &block,
+                        start,
+                        end,
+                        curvature_lambdas[kk],
+                    )
+                } else {
+                    penalty_logdet_trace_from_root(hop, kk, coord, curvature_lambdas[kk])
                 };
 
                 let correction = if let Some(corrections) = batched_rho_pair_corrections.as_ref() {
@@ -757,7 +713,7 @@ pub(crate) fn compute_outer_hessian(
                     rho_a_vals[ll],
                     penalty_a_k_betas[ll].dot(&v_ks[kk]),
                     pair_a,
-                    cross_trace,
+                    logdet_cross(kk, ll),
                     h_kl_trace,
                     det2[[kk, ll]],
                     profiled_phi,
@@ -795,15 +751,7 @@ pub(crate) fn compute_outer_hessian(
                 let a_ext = solution.ext_coords[ext_idx].a;
 
                 let (cross_trace, h2_trace) = if incl_logdet_h {
-                    let cross_trace = if let Some(ref exact) = exact_logdet_cross_traces {
-                        exact[[rho_idx, k + ext_idx]]
-                    } else {
-                        trace_logdet_hessian_cross_dense_drift(
-                            hop,
-                            dense_h_k(rho_idx),
-                            &ext_h_drifts[ext_idx],
-                        )
-                    };
+                    let cross_trace = logdet_cross(rho_idx, k + ext_idx);
 
                     // `coord.g` stores g_i = F_{βi} and v_i = H⁻¹g_i, so the
                     // actual mode derivative is β_i = -v_i for both ρ and ext.
@@ -920,11 +868,7 @@ pub(crate) fn compute_outer_hessian(
                 let coord_j = &solution.ext_coords[jj];
 
                 let (cross_trace, h2_trace) = if incl_logdet_h {
-                    let cross_trace = if let Some(ref exact) = exact_logdet_cross_traces {
-                        exact[[k + ii, k + jj]]
-                    } else {
-                        ext_h_drifts[ii].trace_logdet_hessian_cross(&ext_h_drifts[jj], hop)
-                    };
+                    let cross_trace = logdet_cross(k + ii, k + jj);
 
                     // `coord.g` is g_i = F_{βi} and v_i = H⁻¹g_i, hence
                     // β_i = -v_i. Differentiating stationarity gives:
