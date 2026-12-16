@@ -1,12 +1,21 @@
 //! Row partials in the parameters of a likelihood that are searched with ρ on
-//! the LAML: `(ln σ, ln ν)` of a Student-t response and `ln θ` of a negative
-//! binomial.
+//! the LAML: `(ln σ, ln ν)` of a Student-t response, `ln θ` of a negative
+//! binomial, and the shape of a learned link.
 
 use super::*;
+use crate::mixture_link::InverseLinkJet;
 
 /// Partials of one row in the parameters `θ` of its likelihood at fixed `η`: of
 /// `ℓ`, of its score `u = ∂ℓ/∂η`, and of its observed information
 /// `W = −∂²ℓ/∂η²`.
+pub(crate) trait RowPartials {
+    /// `∂/∂θ_i` of `ℓ`, `u` and `W`, then `∂²W/∂θ_i∂η`.
+    fn first(&self, i: usize) -> [f64; 4];
+    /// `∂²/∂θ_i∂θ_j` of `ℓ`, `u` and `W`.
+    fn second(&self, i: usize, j: usize) -> [f64; 3];
+}
+
+/// [`RowPartials`] in closed form.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParameterJet<const N: usize> {
     /// `∂ℓ/∂θ_i`.
@@ -25,17 +34,13 @@ pub(crate) struct ParameterJet<const N: usize> {
     pub(crate) weight_eta: [f64; N],
 }
 
-impl<const N: usize> Default for ParameterJet<N> {
-    fn default() -> Self {
-        Self {
-            log_likelihood: [0.0; N],
-            log_likelihood2: [[0.0; N]; N],
-            score: [0.0; N],
-            score2: [[0.0; N]; N],
-            weight: [0.0; N],
-            weight2: [[0.0; N]; N],
-            weight_eta: [0.0; N],
-        }
+impl<const N: usize> RowPartials for ParameterJet<N> {
+    fn first(&self, i: usize) -> [f64; 4] {
+        [self.log_likelihood[i], self.score[i], self.weight[i], self.weight_eta[i]]
+    }
+
+    fn second(&self, i: usize, j: usize) -> [f64; 3] {
+        [self.log_likelihood2[i][j], self.score2[i][j], self.weight2[i][j]]
     }
 }
 
@@ -54,7 +59,7 @@ impl<const N: usize> ParameterJet<N> {
     }
 }
 
-/// The [`ParameterJet`]s of all rows under their prior weights, by column: the
+/// The [`RowPartials`] of all rows under their prior weights, by column: the
 /// partials of `ℓ` summed, the others one vector for each parameter `i` or pair
 /// `i·N + j`.
 pub(crate) struct ParameterColumns {
@@ -68,34 +73,149 @@ pub(crate) struct ParameterColumns {
 }
 
 impl ParameterColumns {
-    pub(crate) fn of<const N: usize>(
+    /// The columns of `parameters` parameters. A `row` without partials is `None`.
+    pub(crate) fn of<R: RowPartials + Clone + Send>(
+        parameters: usize,
         prior_weights: ArrayView1<'_, f64>,
-        row: impl Fn(usize) -> Result<ParameterJet<N>, EstimationError> + Sync + Send,
+        row: impl Fn(usize) -> Result<Option<R>, EstimationError> + Sync + Send,
     ) -> Result<Self, EstimationError> {
-        let jets = par_certified_rows(prior_weights.len(), |i| {
-            if prior_weights[i] == 0.0 { Ok(ParameterJet::default()) } else { row(i) }
+        let rows = par_certified_rows(prior_weights.len(), |i| {
+            if prior_weights[i] == 0.0 { Ok(None) } else { row(i) }
         })?;
-        let column = |entry: &dyn Fn(&ParameterJet<N>) -> f64| {
-            Array1::from_iter(jets.iter().zip(&prior_weights).map(|(jet, w)| w * entry(jet)))
+        let zeros = |columns: usize| vec![Array1::<f64>::zeros(rows.len()); columns];
+        let mut out = Self {
+            log_likelihood: Array1::zeros(parameters),
+            log_likelihood2: Array2::zeros((parameters, parameters)),
+            score: zeros(parameters),
+            score2: zeros(parameters * parameters),
+            weight: zeros(parameters),
+            weight2: zeros(parameters * parameters),
+            weight_eta: zeros(parameters),
         };
-        let first = |of: fn(&ParameterJet<N>) -> &[f64; N]| -> Vec<Array1<f64>> {
-            (0..N).map(|i| column(&|jet| of(jet)[i])).collect()
+        for (n, (row, &prior)) in rows.iter().zip(&prior_weights).enumerate() {
+            let Some(row) = row else { continue };
+            for i in 0..parameters {
+                let [value, score, weight, weight_eta] = row.first(i).map(|partial| prior * partial);
+                out.log_likelihood[i] += value;
+                out.score[i][n] = score;
+                out.weight[i][n] = weight;
+                out.weight_eta[i][n] = weight_eta;
+                for j in 0..parameters {
+                    let [value, score, weight] = row.second(i, j).map(|partial| prior * partial);
+                    out.log_likelihood2[[i, j]] += value;
+                    out.score2[i * parameters + j][n] = score;
+                    out.weight2[i * parameters + j][n] = weight;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One binomial row in the shape parameters of its inverse link `μ(η; θ)`.
+///
+/// With `h_k = ∂ᵏμ/∂ηᵏ` the row has `u = ℓ'h₁` and `W = −(ℓ''h₁² + ℓ'h₂)`, primes in
+/// `μ`. Every derivative of `μ` is held over `V = μ(1 − μ)` and `ℓ⁽ᵏ⁾` times `Vᵏ`, which is
+/// a polynomial in `μ` and `1 − μ`. The partials are then products without a division, and
+/// those of a row that the link predicts with near certainty tend to zero. Written with
+/// powers of `1/V` they are `0/0` from `V ≈ 1e-81` on, which a SAS link reaches at a probit
+/// argument of 19.
+#[derive(Clone, Debug)]
+pub(crate) struct BinomialLinkRow {
+    /// `Vᵏ·ℓ⁽ᵏ⁾`, `k = 1..4`.
+    likelihood: [f64; 4],
+    /// `(h₁, h₂, h₃)/V`.
+    along_eta: [f64; 3],
+    /// `∂(μ, h₁, h₂, h₃)/∂θ_i / V`.
+    first: Vec<[f64; 4]>,
+    /// `∂²(μ, h₁, h₂)/∂θ_i∂θ_j / V` at `i·N + j`.
+    second: Vec<[f64; 3]>,
+}
+
+impl BinomialLinkRow {
+    /// The row at `jet`, with `complement` its `1 − μ`, `first` the partials of the jet and
+    /// `second` the second partials of `μ`, `h₁` and `h₂`. `None` where the link predicts
+    /// the response with certainty, and a refusal where it rules the response out.
+    pub(crate) fn at(
+        row: usize,
+        y: f64,
+        eta: f64,
+        complement: f64,
+        jet: InverseLinkJet,
+        first: &[InverseLinkJet],
+        second: [&Array2<f64>; 3],
+    ) -> Result<Option<Self>, EstimationError> {
+        let (mu, parameters) = (jet.mu, first.len());
+        let variance = mu * complement;
+        let (success, failure) = (y * complement, (1.0 - y) * mu);
+        if !(variance > 0.0) {
+            return if success == failure {
+                Ok(None)
+            } else {
+                Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    row,
+                    "outer binomial likelihood jet",
+                    eta,
+                    mu,
+                ))
+            };
+        }
+        let over = |value: f64| value / variance;
+        Ok(Some(Self {
+            likelihood: [
+                success - failure,
+                -(success * complement + failure * mu),
+                2.0 * (success * complement.powi(2) - failure * mu.powi(2)),
+                -6.0 * (success * complement.powi(3) + failure * mu.powi(3)),
+            ],
+            along_eta: [jet.d1, jet.d2, jet.d3].map(over),
+            first: first.iter().map(|p| [p.mu, p.d1, p.d2, p.d3].map(over)).collect(),
+            second: (0..parameters * parameters)
+                .map(|ij| second.map(|of| over(of[[ij / parameters, ij % parameters]])))
+                .collect(),
+        }))
+    }
+
+    /// The second partials of `ℓ`, `u` and `W` along two directions in which `(μ, h₁, h₂)`
+    /// moves at `p` and `q`, with the mixed partials `pq`, all over `V`.
+    fn second_along(&self, p: [f64; 3], q: [f64; 3], pq: [f64; 3]) -> [f64; 3] {
+        let ([l1, l2, l3, l4], [h1, h2, _]) = (self.likelihood, self.along_eta);
+        let both = p[0] * q[0];
+        let slope = l3 * both + l2 * pq[0];
+        let cross1 = p[0] * q[1] + q[0] * p[1];
+        let cross2 = p[0] * q[2] + q[0] * p[2];
+        [
+            l2 * both + l1 * pq[0],
+            slope * h1 + l2 * cross1 + l1 * pq[1],
+            -((l4 * both + l3 * pq[0]) * h1 * h1
+                + 2.0 * h1 * (l3 * cross1 + l2 * pq[1])
+                + 2.0 * l2 * p[1] * q[1]
+                + slope * h2
+                + l2 * cross2
+                + l1 * pq[2]),
+        ]
+    }
+}
+
+impl RowPartials for BinomialLinkRow {
+    fn first(&self, i: usize) -> [f64; 4] {
+        let ([l1, l2, l3, _], [h1, h2, _]) = (self.likelihood, self.along_eta);
+        let [mu, d1, d2, d3] = self.first[i];
+        let [_, _, weight_eta] = self.second_along([mu, d1, d2], self.along_eta, [d1, d2, d3]);
+        [
+            l1 * mu,
+            l2 * mu * h1 + l1 * d1,
+            -(l3 * mu * h1 * h1 + l2 * (2.0 * h1 * d1 + mu * h2) + l1 * d2),
+            weight_eta,
+        ]
+    }
+
+    fn second(&self, i: usize, j: usize) -> [f64; 3] {
+        let along = |k: usize| {
+            let [mu, d1, d2, _] = self.first[k];
+            [mu, d1, d2]
         };
-        let second = |of: fn(&ParameterJet<N>) -> &[[f64; N]; N]| -> Vec<Array1<f64>> {
-            (0..N * N).map(|ij| column(&|jet| of(jet)[ij / N][ij % N])).collect()
-        };
-        let totals = |columns: Vec<Array1<f64>>| Array1::from_iter(columns.iter().map(|column| column.sum()));
-        Ok(Self {
-            log_likelihood: totals(first(|jet| &jet.log_likelihood)),
-            log_likelihood2: totals(second(|jet| &jet.log_likelihood2))
-                .into_shape_with_order((N, N))
-                .expect("N² totals"),
-            score: first(|jet| &jet.score),
-            score2: second(|jet| &jet.score2),
-            weight: first(|jet| &jet.weight),
-            weight2: second(|jet| &jet.weight2),
-            weight_eta: first(|jet| &jet.weight_eta),
-        })
+        self.second_along(along(i), along(j), self.second[i * self.first.len() + j])
     }
 }
 
@@ -181,6 +301,86 @@ pub(crate) fn negbin_start_theta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mixture_link::{sas_inverse_link_jetwith_param_partials, sas_link_complement};
+
+    /// The row of a SAS link at `(ε, ln δ, η)`, and its log-likelihood.
+    fn sas_row(
+        y: f64,
+        [epsilon, log_delta, eta]: [f64; 3],
+    ) -> Result<(Option<BinomialLinkRow>, f64), EstimationError> {
+        let jets = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)?;
+        let complement = sas_link_complement(eta, epsilon, log_delta, jets.jet.mu);
+        let part = |share: f64, p: f64| if share > 0.0 { share * p.ln() } else { 0.0 };
+        let row = BinomialLinkRow::at(
+            0,
+            y,
+            eta,
+            complement,
+            jets.jet,
+            &[jets.djet_depsilon, jets.djet_dlog_delta],
+            [&jets.d2mu_dparams2, &jets.d2d1_dparams2, &jets.d2d2_dparams2],
+        )?;
+        Ok((row, part(y, jets.jet.mu) + part(1.0 - y, complement)))
+    }
+
+    /// Every partial against a difference of one order less, down to the log-likelihood.
+    /// The last two links predict a success, or a failure, with probability 1e-89.
+    #[test]
+    fn a_learned_link_row_matches_differences_up_to_certainty() {
+        const STEP: f64 = 1e-5;
+        for point in [[-0.23, 0.17, 0.41], [-3.7, 0.2, 0.1], [3.7, 0.2, 0.1]] {
+            for y in [0.0, 0.3, 1.0] {
+                let at = |axis: usize, step: f64| {
+                    let mut moved = point;
+                    moved[axis] += step;
+                    let (row, value) = sas_row(y, moved).expect("a possible response");
+                    (row.expect("a row with partials"), value)
+                };
+                let slope = |axis: usize, of: &dyn Fn(&(BinomialLinkRow, f64)) -> f64| {
+                    (of(&at(axis, STEP)) - of(&at(axis, -STEP))) / (2.0 * STEP)
+                };
+                let (row, _) = at(0, 0.0);
+                for i in 0..2 {
+                    let [value, score, weight, weight_eta] = row.first(i);
+                    let mut pairs = vec![
+                        ("ℓ", value, slope(i, &|at| at.1)),
+                        ("u", score, slope(2, &|at| at.0.first(i)[0])),
+                        ("W", weight, -slope(2, &|at| at.0.first(i)[1])),
+                        ("W by η", weight_eta, slope(2, &|at| at.0.first(i)[2])),
+                    ];
+                    for j in 0..2 {
+                        let second = row.second(i, j);
+                        assert_eq!(second, row.second(j, i));
+                        for (k, name) in ["ℓ''", "u''", "W''"].into_iter().enumerate() {
+                            pairs.push((name, second[k], slope(j, &|at| at.0.first(i)[k])));
+                        }
+                    }
+                    for (name, analytic, reference) in pairs {
+                        assert!(
+                            (analytic - reference).abs() <= 1e-5 * (1.0 + reference.abs()),
+                            "{name} in parameter {i} at {point:?}, y {y}: {analytic:e} against \
+                             {reference:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_certain_response_has_no_partials_and_an_impossible_one_is_refused() {
+        for (epsilon, certain) in [(6.0, 1.0), (-6.0, 0.0)] {
+            let (row, _) = sas_row(certain, [epsilon, 0.2, 0.1]).expect("the certain response");
+            assert!(row.is_none());
+            for y in [1.0 - certain, 0.5] {
+                let refused = sas_row(y, [epsilon, 0.2, 0.1]);
+                assert!(
+                    matches!(refused, Err(EstimationError::PirlsRowGeometryUnrepresentable { .. })),
+                    "response {y} at ε = {epsilon}: {refused:?}"
+                );
+            }
+        }
+    }
 
     /// Central differences of the published row kernels, from strong
     /// overdispersion to the edge of the Poisson limit.

@@ -385,10 +385,6 @@ impl HessianDerivativeProvider for GaussianDerivatives {
 /// out of PIRLS as the accepted Hessian-side curvature surface and passed
 /// through `RemlState::hessian_cd_arrays` at the construction sites in
 /// `runtime.rs`.
-///
-/// The link-parameter ext_coord path (build_sas_link_ext_coords /
-/// build_mixture_link_ext_coords) independently uses observed weight
-/// derivatives computed inline.
 pub(crate) struct SinglePredictorGlmDerivatives {
     /// c_array: dW_obs/dη, the first eta-derivative of the observed
     /// working curvature.  For canonical links this equals c_F.

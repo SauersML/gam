@@ -62,116 +62,6 @@ pub(crate) fn directional_curvature_weights(
     weights
 }
 
-// ─── Binomial auxiliary terms for link-parameter ext_coord construction ───
-//
-// Mirrors the `BinomialAuxTerms` in estimate.rs but is local to the REML
-// module so that hyper.rs can compute per-observation likelihood derivatives
-// without depending on the estimate module's private helpers.
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinkBinomialAux {
-    /// dℓ_i/dμ_i = w_i (y_i/μ_i − (1−y_i)/(1−μ_i))
-    pub(crate) a1: f64,
-    /// d²ℓ_i/dμ_i² = w_i (−y_i/μ_i² − (1−y_i)/(1−μ_i)²)
-    pub(crate) a2: f64,
-    /// d³ℓ_i/dμ_i³ = w_i (2y_i/μ_i³ − 2(1−y_i)/(1−μ_i)³).
-    ///
-    /// Only the SECOND-order link-parameter block needs this: the score
-    /// `u = (dℓ/dμ)(dμ/dη)` differentiated twice in the link parameters picks
-    /// up `a3·(dμ/dθ_i)(dμ/dθ_j)·(dμ/dη)`.
-    pub(crate) a3: f64,
-    /// μ(1−μ) — binomial variance function
-    pub(crate) variance: f64,
-    /// dVar/dμ = 1−2μ
-    pub(crate) variancemu_scale: f64,
-}
-
-#[inline]
-pub(crate) fn link_binomial_aux(
-    row: usize,
-    eta: f64,
-    yi: f64,
-    wi: f64,
-    mu: f64,
-    omm: f64,
-) -> Result<LinkBinomialAux, EstimationError> {
-    if !(wi.is_finite() && wi >= 0.0) {
-        return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-            row,
-            quantity: "prior weight",
-            eta,
-            value: wi,
-        });
-    }
-    // `mu` may sit on a saturated boundary (0 or 1); `omm` is the stable
-    // complement `1 - mu` evaluated directly from `eta`. Reject only genuinely
-    // malformed values here and decide saturation via the finiteness of the
-    // likelihood jet below.
-    if !(mu.is_finite()
-        && (0.0..=1.0).contains(&mu)
-        && omm.is_finite()
-        && (0.0..=1.0).contains(&omm))
-    {
-        return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-            row,
-            quantity: "outer binomial mean",
-            eta,
-            value: mu,
-        });
-    }
-    // dℓ/dμ = w (y/μ − (1−y)/(1−μ)) and d²ℓ/dμ² reconstructed from the stable
-    // complement. The guards drop the opposite-tail term when the response sits
-    // exactly on a boundary, so a *consistent* saturated observation keeps finite
-    // derivatives even as its denominator underflows (`(1−y)/omm` with `y == 1`,
-    // or `y/μ` with `y == 0`, is `0`, not `0/0`). An *inconsistent* saturated
-    // observation leaves the surviving tail as `±inf` — a `−inf` log-likelihood —
-    // and is refused by the finiteness check below.
-    let hi = if yi >= 1.0 { 0.0 } else { (1.0 - yi) / omm };
-    let lo = if yi <= 0.0 { 0.0 } else { yi / mu };
-    let hi2 = if yi >= 1.0 {
-        0.0
-    } else {
-        (1.0 - yi) / (omm * omm)
-    };
-    let lo2 = if yi <= 0.0 { 0.0 } else { yi / (mu * mu) };
-    let hi3 = if yi >= 1.0 {
-        0.0
-    } else {
-        (1.0 - yi) / (omm * omm * omm)
-    };
-    let lo3 = if yi <= 0.0 {
-        0.0
-    } else {
-        yi / (mu * mu * mu)
-    };
-    let a1 = wi * (lo - hi);
-    let a2 = wi * (-lo2 - hi2);
-    let a3 = wi * 2.0 * (lo3 - hi3);
-    let out = LinkBinomialAux {
-        a1,
-        a2,
-        a3,
-        variance: mu * omm,
-        variancemu_scale: 1.0 - 2.0 * mu,
-    };
-    // A consistent saturated row keeps finite a1/a2 with `variance -> 0` (the row
-    // is perfectly predicted); the caller contributes zero Fisher weight for it,
-    // the analytic `eta -> ±inf` limit. An inconsistent one is refused here.
-    if !(out.a1.is_finite()
-        && out.a2.is_finite()
-        && out.a3.is_finite()
-        && out.variance.is_finite())
-    {
-        return Err(EstimationError::PirlsRowGeometryUnrepresentable {
-            row,
-            quantity: "outer binomial likelihood jet",
-            eta,
-            value: out.a2,
-        });
-    }
-    Ok(out)
-}
-
 #[derive(Clone)]
 pub(crate) enum TauTauDesignTerm {
     Dense(Array2<f64>),
@@ -2938,383 +2828,69 @@ impl<'a> RemlState<'a> {
         Ok((tau_tau_pair_fn, rho_tau_pair_fn))
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  Unified HyperCoord builders for link parameters (SAS ε/log δ, mixture ρ)
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    /// Build [`HyperCoord`] objects for SAS link parameters (ε, log δ).
-    ///
-    /// For each SAS parameter θ_j (j=0: epsilon, j=1: log_delta), the
-    /// fixed-β derivative objects are:
-    ///
-    /// | Field   | Formula |
-    /// | `a`     | `−∂ℓ/∂θ_j\|_{η fixed}` (direct likelihood derivative) |
-    /// | `g`     | `−X^T (∂u/∂θ_j)\|_{η fixed}` (score sensitivity) |
-    /// | `B`     | `X^T diag(∂W_explicit/∂θ_j) X` (working-weight drift) |
-    /// | `ld_s`  | `0` (penalties don't depend on link parameters) |
-    ///
-    /// The working-weight derivative `∂W/∂θ_j` uses **observed information**
-    /// weights, not Fisher. For a non-canonical link:
-    ///   W_obs = W_F − (y−μ)·B,  B = (h''V − h'²V') / V²
-    /// so the θ-derivative includes the residual correction:
-    ///   ∂W_obs/∂θ = ∂W_F/∂θ + (dμ/dθ)·B − (y−μ)·∂B/∂θ
-    ///
-    /// This is exact for REML/LAML evaluation with learnable link
-    /// parameters. The IFT-mediated `c ⊙ X dβ/dθ` part is handled
-    /// separately by the unified evaluator's third-derivative correction.
-    pub(crate) fn build_sas_link_ext_coords(
-        &self,
-        bundle: &EvalShared,
-        sas_state: &gam_problem::SasLinkState,
-        is_beta_logistic: bool,
-    ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        use crate::mixture_link::{
-            beta_logistic_inverse_link_jetwith_param_partials,
-            sas_inverse_link_jetwith_param_partials,
-        };
-
-        let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
-
-        // Transformed design matrix (dense required for link-param B construction).
-        let x_dense_arc = pirls_result
-            .x_transformed
-            .try_to_dense_arc("build_sas_link_ext_coords requires dense transformed design")
-            .map_err(EstimationError::InvalidInput)?;
-        let x_dense_owned = free_basis_opt.as_ref().map(|z| {
-            DenseRightProductView::new(x_dense_arc.as_ref())
-                .with_factor(z)
-                .materialize()
-        });
-        let x_dense = x_dense_owned
-            .as_ref()
-            .unwrap_or_else(|| x_dense_arc.as_ref());
-
-        let p_dim = x_dense.ncols();
-        let nobs = pirls_result.final_eta.len();
-        let aux_dim = 2usize; // epsilon, log_delta
-
-        if p_dim == 0 {
-            return Ok(empty_hyper_coords(
-                EmptyHyperCoords::AuxiliaryAxes(aux_dim),
-                true,
-            ));
-        }
-
-        // Per-observation link jet with parameter partials.
-        let mut direct_ll = [0.0_f64; 2];
-        let mut du_by_j = [Array1::<f64>::zeros(nobs), Array1::<f64>::zeros(nobs)];
-        let mut dw_explicit_by_j = [Array1::<f64>::zeros(nobs), Array1::<f64>::zeros(nobs)];
-
-        for i in 0..nobs {
-            let eta_raw = pirls_result.final_eta[i];
-            let eta_i = eta_raw;
-            let jets = if is_beta_logistic {
-                beta_logistic_inverse_link_jetwith_param_partials(
-                    eta_i,
-                    sas_state.log_delta,
-                    sas_state.epsilon,
-                )
-            } else {
-                sas_inverse_link_jetwith_param_partials(
-                    eta_i,
-                    sas_state.epsilon,
-                    sas_state.log_delta,
-                )?
-            };
-            let mu = jets.jet.mu;
-            let d1 = jets.jet.d1;
-            let yi = self.y[i];
-            let wi = self.weights[i];
-            // Stable complement `1 - mu` carried directly from `eta` so a
-            // saturating row keeps the outer likelihood jet exact instead of
-            // being refused.
-            let omm = if is_beta_logistic {
-                crate::mixture_link::beta_logistic_link_complement(
-                    eta_i,
-                    sas_state.log_delta,
-                    sas_state.epsilon,
-                )
-            } else {
-                crate::mixture_link::sas_link_complement(
-                    eta_i,
-                    sas_state.epsilon,
-                    sas_state.log_delta,
-                    mu,
-                )
-            };
-            let aux = link_binomial_aux(i, eta_i, yi, wi, mu, omm)?;
-
-            // A fully saturated, consistent row (`variance -> 0`) is perfectly
-            // predicted and contributes zero Fisher weight to every link-parameter
-            // coordinate — the analytic `eta -> ±inf` limit, mirroring the
-            // zero-weight PIRLS row. Its `du`/`dw` entries stay at their zero
-            // initialization and it adds nothing to the direct likelihood term.
-            if !(aux.variance > 0.0) {
-                continue;
-            }
-
-            for j in 0..aux_dim {
-                let dj = if j == 0 {
-                    jets.djet_depsilon
-                } else {
-                    jets.djet_dlog_delta
-                };
-                let dmu = dj.mu;
-                let dd1 = dj.d1;
-                let dd2 = dj.d2;
-                direct_ll[j] += aux.a1 * dmu;
-                du_by_j[j][i] = aux.a2 * dmu * d1 + aux.a1 * dd1;
-                let variance = aux.variance;
-                let variance_param = aux.variancemu_scale * dmu;
-                let numerator = d1 * d1;
-                let numerator_param = 2.0 * d1 * dd1;
-                // Fisher weight derivative: ∂W_F/∂θ = ∂(h'²/V)/∂θ
-                let dw_fisher = wi * (numerator_param * variance - numerator * variance_param)
-                    / (variance * variance);
-
-                // Observed correction: W_obs = W_F − (y−μ)·B where
-                //   B = (h''·V − h'²·V') / V²
-                // so ∂W_obs/∂θ = ∂W_F/∂θ + (dμ/dθ)·B − (y−μ)·∂B/∂θ
-                //
-                // For binomial: V = μ(1−μ), V' = 1−2μ, V'' = −2.
-                let h2 = jets.jet.d2;
-                let resid = yi - mu;
-                let v_prime = aux.variancemu_scale; // 1 − 2μ
-                let v_dprime = -2.0_f64; // V''(μ) for binomial
-
-                let b_num = h2 * variance - numerator * v_prime;
-                let var_sq = variance * variance;
-                let b_val = b_num / var_sq;
-
-                // ∂B/∂θ via quotient rule on b_num / V²:
-                //   dV/dθ  = V'·dμ/dθ
-                //   dV'/dθ = V''·dμ/dθ
-                //   d(b_num)/dθ = dd2·V + h''·dV − 2·h'·dd1·V' − h'²·dV'
-                let d_var = v_prime * dmu; // dV/dθ
-                let d_vprime = v_dprime * dmu; // dV'/dθ
-                let db_num =
-                    dd2 * variance + h2 * d_var - 2.0 * d1 * dd1 * v_prime - numerator * d_vprime;
-                // Quotient rule: (db_num·V² − b_num·2V·dV) / V⁴
-                //              = (db_num − 2·B·dV) / V²
-                let db_val = (db_num - 2.0 * b_val * d_var * variance) / var_sq;
-
-                // OBSERVED weight derivative for the outer REML (see response.md Section 3):
-                //   dW_obs/dtheta = dW_Fisher/dtheta + (dmu/dtheta)*B - (y-mu)*dB/dtheta
-                // This is the exact Laplace derivative, not the PQL surrogate.
-                dw_explicit_by_j[j][i] = dw_fisher + wi * (dmu * b_val - resid * db_val);
-            }
-        }
-
-        // Build HyperCoord for each link parameter.
-        let mut coords = Vec::with_capacity(aux_dim);
-        for j in 0..aux_dim {
-            // a_j = dF/dθ_j|_{β fixed} = -dℓ/dθ_j|_{η fixed}.
-            let a_j = -direct_ll[j];
-
-            // g_j = -X^T (du/dθ_j) — the score sensitivity at fixed β.
-            let g_j = {
-                let xt_du = x_dense.t().dot(&du_by_j[j]);
-                -xt_du
-            };
-
-            // B_j = X^T diag(dw_obs_j) X — the fixed-β observed Hessian drift.
-            // Uses observed-information weight derivatives (not Fisher) for exact
-            // REML/LAML with non-canonical links (SAS, beta-logistic).
-            let b_j = Self::xt_diag_x_dense(x_dense, &dw_explicit_by_j[j]);
-
-            coords.push(super::reml_outer_engine::HyperCoord {
-                a: a_j,
-                g: g_j,
-                drift: super::reml_outer_engine::HyperCoordDrift::from_dense(b_j),
-                ld_s: 0.0,
-                // Link parameters affect working weights through the link,
-                // and the working weights depend on β through η = Xβ,
-                // so B_j depends on β.
-                b_depends_on_beta: true,
-                // Link parameters are design-moving (not penalty-like):
-                // they change W through the link function, not through
-                // penalty matrix derivatives. Not eligible for EFS.
-                is_penalty_like: false,
-                firth_g: None,
-                tk_eta_fixed: None,
-                tk_x_fixed: None,
-            });
-        }
-
-        Ok(coords)
-    }
-
-    /// Build [`HyperCoord`] objects for mixture (blended inverse-link) logit
-    /// parameters.
-    ///
-    /// Similar structure to SAS coords but with K−1 free logits instead of
-    /// (ε, log δ). Each logit ρ_j controls the softmax weight of the j-th
-    /// component link function.
-    ///
-    /// Uses **observed information** weight derivatives (not Fisher) for
-    /// exact REML/LAML with non-canonical links. See the doc comment on
-    /// `build_sas_link_ext_coords` for the mathematical derivation.
-    pub(crate) fn build_mixture_link_ext_coords(
-        &self,
-        bundle: &EvalShared,
-        mix_state: &gam_problem::MixtureLinkState,
-    ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        use crate::mixture_link::mixture_inverse_link_jetwith_rho_partials_into;
-
-        let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
-
-        let x_dense_arc = pirls_result
-            .x_transformed
-            .try_to_dense_arc("build_mixture_link_ext_coords requires dense transformed design")
-            .map_err(EstimationError::InvalidInput)?;
-        let x_dense_owned = free_basis_opt.as_ref().map(|z| {
-            DenseRightProductView::new(x_dense_arc.as_ref())
-                .with_factor(z)
-                .materialize()
-        });
-        let x_dense = x_dense_owned
-            .as_ref()
-            .unwrap_or_else(|| x_dense_arc.as_ref());
-
-        let p_dim = x_dense.ncols();
-        let nobs = pirls_result.final_eta.len();
-        let aux_dim = mix_state.rho.len(); // K-1 free logits
-
-        if aux_dim == 0 {
-            return Ok(Vec::new());
-        }
-
-        if p_dim == 0 {
-            return Ok(empty_hyper_coords(
-                EmptyHyperCoords::AuxiliaryAxes(aux_dim),
-                true,
-            ));
-        }
-
-        let mut direct_ll = vec![0.0_f64; aux_dim];
-        let mut du_by_j: Vec<Array1<f64>> =
-            (0..aux_dim).map(|_| Array1::<f64>::zeros(nobs)).collect();
-        let mut dw_explicit_by_j: Vec<Array1<f64>> =
-            (0..aux_dim).map(|_| Array1::<f64>::zeros(nobs)).collect();
-        let mut mix_partials = vec![
-            crate::mixture_link::InverseLinkJet {
-                mu: 0.0,
-                d1: 0.0,
-                d2: 0.0,
-                d3: 0.0,
-            };
-            aux_dim
-        ];
-
-        for i in 0..nobs {
-            let eta_raw = pirls_result.final_eta[i];
-            let eta_i = eta_raw;
-            let jet =
-                mixture_inverse_link_jetwith_rho_partials_into(mix_state, eta_i, &mut mix_partials);
-            let mu = jet.mu;
-            let d1 = jet.d1;
-            let yi = self.y[i];
-            let wi = self.weights[i];
-            // Mixture links have no closed-form tail complement wired; the naive
-            // complement stays interior except when every component saturates, and
-            // there the zero-weight guard below is the correct limit.
-            let omm = 1.0 - mu;
-            let aux = link_binomial_aux(i, eta_i, yi, wi, mu, omm)?;
-
-            // Fully saturated consistent row (`variance -> 0`): zero Fisher weight,
-            // no contribution (the analytic `eta -> ±inf` limit).
-            if !(aux.variance > 0.0) {
-                continue;
-            }
-
-            for j in 0..aux_dim {
-                let dj = mix_partials[j];
-                let dmu = dj.mu;
-                let dd1 = dj.d1;
-                let dd2 = dj.d2;
-                direct_ll[j] += aux.a1 * dmu;
-                du_by_j[j][i] = aux.a2 * dmu * d1 + aux.a1 * dd1;
-                let variance = aux.variance;
-                let variance_param = aux.variancemu_scale * dmu;
-                let numerator = d1 * d1;
-                let numerator_param = 2.0 * d1 * dd1;
-                // Fisher weight derivative: ∂W_F/∂θ = ∂(h'²/V)/∂θ
-                let dw_fisher = wi * (numerator_param * variance - numerator * variance_param)
-                    / (variance * variance);
-
-                // Observed correction: W_obs = W_F − (y−μ)·B where
-                //   B = (h''·V − h'²·V') / V²
-                // so ∂W_obs/∂θ = ∂W_F/∂θ + (dμ/dθ)·B − (y−μ)·∂B/∂θ
-                //
-                // For binomial: V = μ(1−μ), V' = 1−2μ, V'' = −2.
-                let h2 = jet.d2;
-                let resid = yi - mu;
-                let v_prime = aux.variancemu_scale; // 1 − 2μ
-                let v_dprime = -2.0_f64; // V''(μ) for binomial
-
-                let b_num = h2 * variance - numerator * v_prime;
-                let var_sq = variance * variance;
-                let b_val = b_num / var_sq;
-
-                // ∂B/∂θ via quotient rule on b_num / V²:
-                //   dV/dθ  = V'·dμ/dθ
-                //   dV'/dθ = V''·dμ/dθ
-                //   d(b_num)/dθ = dd2·V + h''·dV − 2·h'·dd1·V' − h'²·dV'
-                let d_var = v_prime * dmu; // dV/dθ
-                let d_vprime = v_dprime * dmu; // dV'/dθ
-                let db_num =
-                    dd2 * variance + h2 * d_var - 2.0 * d1 * dd1 * v_prime - numerator * d_vprime;
-                let db_val = (db_num - 2.0 * b_val * d_var * variance) / var_sq;
-
-                // OBSERVED weight derivative for the outer REML (see response.md Section 3):
-                //   dW_obs/dtheta = dW_Fisher/dtheta + (dmu/dtheta)*B - (y-mu)*dB/dtheta
-                // This is the exact Laplace derivative, not the PQL surrogate.
-                dw_explicit_by_j[j][i] = dw_fisher + wi * (dmu * b_val - resid * db_val);
-            }
-        }
-
-        let mut coords = Vec::with_capacity(aux_dim);
-        for j in 0..aux_dim {
-            let a_j = -direct_ll[j];
-            let g_j = {
-                let xt_du = x_dense.t().dot(&du_by_j[j]);
-                -xt_du
-            };
-            // B_j = X^T diag(dw_obs_j) X — the fixed-β observed Hessian drift.
-            // Uses observed-information weight derivatives (not Fisher) for exact
-            // REML/LAML with non-canonical links (mixture/blended).
-            let b_j = Self::xt_diag_x_dense(x_dense, &dw_explicit_by_j[j]);
-
-            coords.push(super::reml_outer_engine::HyperCoord {
-                a: a_j,
-                g: g_j,
-                drift: super::reml_outer_engine::HyperCoordDrift::from_dense(b_j),
-                ld_s: 0.0,
-                b_depends_on_beta: true,
-                is_penalty_like: false,
-                firth_g: None,
-                tk_eta_fixed: None,
-                tk_x_fixed: None,
-            });
-        }
-
-        Ok(coords)
-    }
-
     /// The row partials at the converged `η̂` in the likelihood parameters that are
-    /// searched with ρ: `(ln σ, ln ν)` of a Student-t response and `ln θ` of an
-    /// estimated negative binomial. `None` for every other likelihood.
+    /// searched with ρ: the shape of a learned link, `(ln σ, ln ν)` of a Student-t
+    /// response and `ln θ` of an estimated negative binomial. `None` for every other
+    /// likelihood.
     fn likelihood_parameter_columns(
         &self,
         bundle: &EvalShared,
     ) -> Result<Option<crate::pirls::ParameterColumns>, EstimationError> {
+        use crate::mixture_link as links;
+        use crate::pirls::{BinomialLinkRow, ParameterColumns};
+
         let (y, eta) = (&self.y, &bundle.pirls_result.final_eta);
         let likelihood = &self.config.likelihood;
-        let columns = if likelihood.student_t_parameters().is_some() {
+        let mixture = self.runtime_mixture_link_state.as_ref().filter(|mix| !mix.rho.is_empty());
+        let columns = if let Some(shape) = &self.runtime_sas_link_state {
+            let (epsilon, log_delta) = (shape.epsilon, shape.log_delta);
+            let beta_logistic = matches!(
+                self.config.link_function(),
+                gam_problem::LinkFunction::BetaLogistic
+            );
+            ParameterColumns::of(2, self.weights, |i| {
+                let (jets, complement) = if beta_logistic {
+                    (
+                        links::beta_logistic_inverse_link_jetwith_param_partials(
+                            eta[i], log_delta, epsilon,
+                        ),
+                        links::beta_logistic_link_complement(eta[i], log_delta, epsilon),
+                    )
+                } else {
+                    let jets =
+                        links::sas_inverse_link_jetwith_param_partials(eta[i], epsilon, log_delta)?;
+                    let complement =
+                        links::sas_link_complement(eta[i], epsilon, log_delta, jets.jet.mu);
+                    (jets, complement)
+                };
+                BinomialLinkRow::at(
+                    i,
+                    y[i],
+                    eta[i],
+                    complement,
+                    jets.jet,
+                    &[jets.djet_depsilon, jets.djet_dlog_delta],
+                    [&jets.d2mu_dparams2, &jets.d2d1_dparams2, &jets.d2d2_dparams2],
+                )
+            })
+        } else if let Some(mixture) = mixture {
+            ParameterColumns::of(mixture.rho.len(), self.weights, |i| {
+                let jets = links::mixture_inverse_link_jetwith_rho_partials(mixture, eta[i]);
+                BinomialLinkRow::at(
+                    i,
+                    y[i],
+                    eta[i],
+                    1.0 - jets.jet.mu,
+                    jets.jet,
+                    &jets.djet_drho,
+                    [&jets.d2mu_drho2, &jets.d2d1_drho2, &jets.d2d2_drho2],
+                )
+            })
+        } else if likelihood.student_t_parameters().is_some() {
             let scale = crate::pirls::StudentTScale::from_likelihood(likelihood)?;
-            crate::pirls::ParameterColumns::of(self.weights, |i| scale.theta_jet(i, y[i], eta[i]))
+            ParameterColumns::of(2, self.weights, |i| {
+                scale.theta_jet(i, y[i], eta[i]).map(Some)
+            })
         } else if let gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
             theta,
             estimated: true,
@@ -3323,8 +2899,8 @@ impl<'a> RemlState<'a> {
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
         {
             let theta = theta.value();
-            crate::pirls::ParameterColumns::of(self.weights, |i| {
-                crate::pirls::negbin_log_theta_jet(i, y[i], eta[i], theta)
+            ParameterColumns::of(1, self.weights, |i| {
+                crate::pirls::negbin_log_theta_jet(i, y[i], eta[i], theta).map(Some)
             })
         } else {
             return Ok(None);
@@ -3333,14 +2909,14 @@ impl<'a> RemlState<'a> {
     }
 
     /// Build [`HyperCoord`] objects for the parameters of
-    /// [`Self::likelihood_parameter_columns`].
+    /// [`Self::likelihood_parameter_columns`]; none where the likelihood has no such
+    /// parameter.
     ///
-    /// Same fixed-β objects as [`Self::build_sas_link_ext_coords`]:
-    /// `a = −Σ w ∂ℓ/∂θ`, `g = −Xᵀ(w ∂u/∂θ)`, `B = Xᵀ diag(w ∂W_obs/∂θ) X`, with
-    /// `W_obs` the observed information, the curvature the Laplace approximation
-    /// carries for these families. Built in the transformed basis; the caller
-    /// rotates them with the other link-ext coords.
-    pub(crate) fn build_likelihood_parameter_ext_coords(
+    /// At fixed β they are `a = −Σ w ∂ℓ/∂θ`, `g = −Xᵀ(w ∂u/∂θ)` and
+    /// `B = Xᵀ diag(w ∂W/∂θ) X`, with `W` the observed information, the curvature the
+    /// Laplace approximation carries for these families. Built in the transformed basis;
+    /// the caller rotates them.
+    pub(crate) fn build_link_ext_coords(
         &self,
         bundle: &EvalShared,
     ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
@@ -3447,8 +3023,7 @@ impl<'a> RemlState<'a> {
     ///
     /// with `u_n = ∂ℓ_n/∂η_n` the per-observation score and `W_obs` the
     /// observed-information working weight, matching the first-order
-    /// quantities `build_sas_link_ext_coords` /
-    /// `build_mixture_link_ext_coords` install on the coords themselves.
+    /// quantities `build_link_ext_coords` installs on the coords themselves.
     /// Only `ld_s` is zero, and it is zero for the reason the ρ-link block is
     /// zero: the penalty matrices do not depend on the link parameters.
     ///
@@ -3462,72 +3037,21 @@ impl<'a> RemlState<'a> {
     /// and the middle pair — the cross term between explicit θ-movement and β̂
     /// movement — is exactly what `compute_drift_deriv_traces` asks this hook
     /// for. `W_obs` depends on β only through `η = Xβ`, so
-    /// `D_β B_i[δ] = Xᵀ diag((∂²W_obs/∂θ_i∂η) ⊙ (Xδ)) X`. Leaving the hook at
-    /// `None` (as this path did) silently drops that term at every ρψ and ψψ
-    /// entry.
-    ///
-    /// Everything here is a likelihood quantity, and the chain to second order
-    /// runs through the exact parameter Hessians the link jets already carry
-    /// (`d2mu`, `d2d1`, `d2d2`) — no differencing.
+    /// `D_β B_i[δ] = Xᵀ diag((∂²W_obs/∂θ_i∂η) ⊙ (Xδ)) X`.
     pub(crate) fn build_link_ext_pair_objects(
         &self,
         bundle: &EvalShared,
     ) -> Result<Option<LinkExtPairObjects>, EstimationError> {
-        if let Some(columns) = self.likelihood_parameter_columns(bundle)? {
-            return Ok(Some(link_ext_pair_objects_from_rows(
-                columns.score.len(),
-                self.link_ext_effective_design(bundle)?,
-                -columns.log_likelihood2,
-                columns.score2,
-                columns.weight2,
-                columns.weight_eta,
-            )));
-        }
-        let Some(jets) = self.build_link_param_jets2(bundle)? else {
+        let Some(columns) = self.likelihood_parameter_columns(bundle)? else {
             return Ok(None);
         };
-        let aux_dim = jets.aux_dim;
-        let x_eff = self.link_ext_effective_design(bundle)?;
-        let nobs = jets.rows.len();
-
-        let mut a_pairs = Array2::<f64>::zeros((aux_dim, aux_dim));
-        let mut d2u: Vec<Array1<f64>> = (0..aux_dim * aux_dim)
-            .map(|_| Array1::<f64>::zeros(nobs))
-            .collect();
-        let mut d2w: Vec<Array1<f64>> = (0..aux_dim * aux_dim)
-            .map(|_| Array1::<f64>::zeros(nobs))
-            .collect();
-        let mut dw_deta: Vec<Array1<f64>> = (0..aux_dim)
-            .map(|_| Array1::<f64>::zeros(nobs))
-            .collect();
-
-        for (row_idx, row) in jets.rows.iter().enumerate() {
-            let Some(row) = row.as_ref() else {
-                // A saturated, perfectly-predicted row carries zero Fisher
-                // weight and contributes nothing at any order — the same
-                // `eta → ±inf` limit the first-order builders take.
-                continue;
-            };
-            for i in 0..aux_dim {
-                dw_deta[i][row_idx] = row.weight_eta_mixed(i);
-                for j in i..aux_dim {
-                    let terms = row.second_order(i, j);
-                    a_pairs[[i, j]] -= terms.log_likelihood;
-                    if i != j {
-                        a_pairs[[j, i]] -= terms.log_likelihood;
-                    }
-                    d2u[i * aux_dim + j][row_idx] = terms.score;
-                    d2w[i * aux_dim + j][row_idx] = terms.weight;
-                    if i != j {
-                        d2u[j * aux_dim + i][row_idx] = terms.score;
-                        d2w[j * aux_dim + i][row_idx] = terms.weight;
-                    }
-                }
-            }
-        }
-
         Ok(Some(link_ext_pair_objects_from_rows(
-            aux_dim, x_eff, a_pairs, d2u, d2w, dw_deta,
+            columns.score.len(),
+            self.link_ext_effective_design(bundle)?,
+            -columns.log_likelihood2,
+            columns.score2,
+            columns.weight2,
+            columns.weight_eta,
         )))
     }
 }
@@ -3618,110 +3142,6 @@ fn link_ext_pair_objects_from_rows(
     LinkExtPairObjects { pair_fn, drift_fn }
 }
 
-impl<'a> RemlState<'a> {
-    /// Per-observation link jets carried to second parameter order, for
-    /// whichever flexible-link family is active.
-    fn build_link_param_jets2(
-        &self,
-        bundle: &EvalShared,
-    ) -> Result<Option<LinkParamJets2>, EstimationError> {
-        use crate::mixture_link::{
-            beta_logistic_inverse_link_jetwith_param_partials,
-            mixture_inverse_link_jetwith_rho_partials, sas_inverse_link_jetwith_param_partials,
-        };
-
-        let pirls_result = bundle.pirls_result.as_ref();
-        let nobs = pirls_result.final_eta.len();
-
-        if let Some(sas_state) = &self.runtime_sas_link_state {
-            let is_beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
-            let mut rows = Vec::with_capacity(nobs);
-            for i in 0..nobs {
-                let eta_i = pirls_result.final_eta[i];
-                let jets = if is_beta_logistic {
-                    beta_logistic_inverse_link_jetwith_param_partials(
-                        eta_i,
-                        sas_state.log_delta,
-                        sas_state.epsilon,
-                    )
-                } else {
-                    sas_inverse_link_jetwith_param_partials(
-                        eta_i,
-                        sas_state.epsilon,
-                        sas_state.log_delta,
-                    )?
-                };
-                let mu = jets.jet.mu;
-                let omm = if is_beta_logistic {
-                    crate::mixture_link::beta_logistic_link_complement(
-                        eta_i,
-                        sas_state.log_delta,
-                        sas_state.epsilon,
-                    )
-                } else {
-                    crate::mixture_link::sas_link_complement(
-                        eta_i,
-                        sas_state.epsilon,
-                        sas_state.log_delta,
-                        mu,
-                    )
-                };
-                let aux = link_binomial_aux(i, eta_i, self.y[i], self.weights[i], mu, omm)?;
-                if !(aux.variance > 0.0) {
-                    rows.push(None);
-                    continue;
-                }
-                rows.push(Some(LinkParamJetRow::new(
-                    aux,
-                    self.y[i],
-                    self.weights[i],
-                    jets.jet,
-                    vec![jets.djet_depsilon, jets.djet_dlog_delta],
-                    jets.d2mu_dparams2,
-                    jets.d2d1_dparams2,
-                    jets.d2d2_dparams2,
-                )));
-            }
-            return Ok(Some(LinkParamJets2 { aux_dim: 2, rows }));
-        }
-
-        if let Some(mix_state) = &self.runtime_mixture_link_state {
-            let aux_dim = mix_state.rho.len();
-            if aux_dim == 0 {
-                return Ok(None);
-            }
-            let mut rows = Vec::with_capacity(nobs);
-            for i in 0..nobs {
-                let eta_i = pirls_result.final_eta[i];
-                let jets = mixture_inverse_link_jetwith_rho_partials(mix_state, eta_i);
-                let mu = jets.jet.mu;
-                let omm = 1.0 - mu;
-                let aux = link_binomial_aux(i, eta_i, self.y[i], self.weights[i], mu, omm)?;
-                if !(aux.variance > 0.0) {
-                    rows.push(None);
-                    continue;
-                }
-                rows.push(Some(LinkParamJetRow::new(
-                    aux,
-                    self.y[i],
-                    self.weights[i],
-                    jets.jet,
-                    jets.djet_drho,
-                    jets.d2mu_drho2,
-                    jets.d2d1_drho2,
-                    jets.d2d2_drho2,
-                )));
-            }
-            return Ok(Some(LinkParamJets2 { aux_dim, rows }));
-        }
-
-        Ok(None)
-    }
-}
-
 /// The ext-ext pair callback and its companion β-dependent drift derivative.
 ///
 /// They are returned together because they are two halves of one second-order
@@ -3733,209 +3153,6 @@ pub(crate) struct LinkExtPairObjects {
     pub(crate) pair_fn:
         Box<dyn Fn(usize, usize) -> super::reml_outer_engine::HyperCoordPairResult + Send + Sync>,
     pub(crate) drift_fn: super::reml_outer_engine::FixedDriftDerivFn,
-}
-
-/// The observed working weight as a function of the link jet.
-///
-/// `W_obs = w·G(μ, h₁, h₂)` with
-///
-/// ```text
-///   G = h₁²/V − (y−μ)·B,     B = (h₂V − h₁²V')/V²
-/// ```
-///
-/// and, for the binomial, `V = μ(1−μ)`, `V' = 1−2μ`, `V'' = −2`, `V''' = 0`.
-/// Every parameter derivative of the weight — first, second, and the mixed
-/// `∂²/∂θ∂η` the drift derivative needs — is a contraction of this gradient
-/// and Hessian with the link jet's own derivatives, so the three consumers
-/// cannot drift apart.
-struct ObservedWeightJet {
-    /// `∂G/∂(μ, h₁, h₂)`.
-    g: [f64; 3],
-    /// `∂²G/∂(μ, h₁, h₂)²`.
-    h: [[f64; 3]; 3],
-}
-
-impl ObservedWeightJet {
-    fn new(yi: f64, mu: f64, h1: f64, h2: f64, variance: f64, v_prime: f64) -> Self {
-        let v = variance;
-        let vp = v_prime;
-        let vpp = -2.0_f64;
-        let v2 = v * v;
-        let v3 = v2 * v;
-        let v4 = v2 * v2;
-        let resid = yi - mu;
-
-        // P = h₁²/V.
-        let p_m = -h1 * h1 * vp / v2;
-        let p_1 = 2.0 * h1 / v;
-        let p_mm = -h1 * h1 * (vpp / v2 - 2.0 * vp * vp / v3);
-        let p_m1 = -2.0 * h1 * vp / v2;
-        let p_11 = 2.0 / v;
-
-        // N = h₂V − h₁²V',  B = N/V².
-        let n = h2 * v - h1 * h1 * vp;
-        let n_m = h2 * vp - h1 * h1 * vpp;
-        let n_mm = h2 * vpp; // V''' = 0
-        let b = n / v2;
-        let b_m = n_m / v2 - 2.0 * n * vp / v3;
-        let b_1 = -2.0 * h1 * vp / v2;
-        let b_2 = 1.0 / v;
-        let b_mm = n_mm / v2 - 4.0 * n_m * vp / v3 - 2.0 * n * vpp / v3 + 6.0 * n * vp * vp / v4;
-        let b_m1 = -2.0 * h1 * (vpp / v2 - 2.0 * vp * vp / v3);
-        let b_m2 = -vp / v2;
-        let b_11 = -2.0 * vp / v2;
-
-        // G = P − (y−μ)B, so ∂G/∂x = P_x − r B_x + [x=μ] B and
-        // ∂²G/∂x∂z = P_xz − r B_xz + [x=μ] B_z + [z=μ] B_x.
-        let g = [p_m + b - resid * b_m, p_1 - resid * b_1, -resid * b_2];
-        let g_mm = p_mm + 2.0 * b_m - resid * b_mm;
-        let g_m1 = p_m1 + b_1 - resid * b_m1;
-        let g_m2 = b_2 - resid * b_m2;
-        let g_11 = p_11 - resid * b_11;
-        let h = [
-            [g_mm, g_m1, g_m2],
-            [g_m1, g_11, 0.0],
-            [g_m2, 0.0, 0.0],
-        ];
-        Self { g, h }
-    }
-}
-
-#[inline]
-fn dot3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn quad3(h: &[[f64; 3]; 3], a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    let mut out = 0.0;
-    for i in 0..3 {
-        for j in 0..3 {
-            out += h[i][j] * a[i] * b[j];
-        }
-    }
-    out
-}
-
-/// One observation's link-parameter jet, carried to second parameter order.
-struct LinkParamJetRow {
-    aux: LinkBinomialAux,
-    wi: f64,
-    jet: crate::mixture_link::InverseLinkJet,
-    djet: Vec<crate::mixture_link::InverseLinkJet>,
-    d2mu: Array2<f64>,
-    d2d1: Array2<f64>,
-    d2d2: Array2<f64>,
-    weight_jet: ObservedWeightJet,
-}
-
-/// The three per-observation second-order link-parameter quantities.
-struct LinkParamSecondOrder {
-    /// `∂²ℓ_n/∂θ_i∂θ_j` at fixed `η` (prior weight already folded in).
-    log_likelihood: f64,
-    /// `∂²u_n/∂θ_i∂θ_j`.
-    score: f64,
-    /// `∂²W_obs,n/∂θ_i∂θ_j`.
-    weight: f64,
-}
-
-impl LinkParamJetRow {
-    fn new(
-        aux: LinkBinomialAux,
-        yi: f64,
-        wi: f64,
-        jet: crate::mixture_link::InverseLinkJet,
-        djet: Vec<crate::mixture_link::InverseLinkJet>,
-        d2mu: Array2<f64>,
-        d2d1: Array2<f64>,
-        d2d2: Array2<f64>,
-    ) -> Self {
-        let weight_jet = ObservedWeightJet::new(
-            yi,
-            jet.mu,
-            jet.d1,
-            jet.d2,
-            aux.variance,
-            aux.variancemu_scale,
-        );
-        Self {
-            aux,
-            wi,
-            jet,
-            djet,
-            d2mu,
-            d2d1,
-            d2d2,
-            weight_jet,
-        }
-    }
-
-    /// `∂(μ, h₁, h₂)/∂θ_i`.
-    #[inline]
-    fn p(&self, i: usize) -> [f64; 3] {
-        [self.djet[i].mu, self.djet[i].d1, self.djet[i].d2]
-    }
-
-    /// `∂²(μ, h₁, h₂)/∂θ_i∂θ_j`.
-    #[inline]
-    fn p_pair(&self, i: usize, j: usize) -> [f64; 3] {
-        [self.d2mu[[i, j]], self.d2d1[[i, j]], self.d2d2[[i, j]]]
-    }
-
-    /// `∂²(μ, h₁, h₂)/∂θ_i∂η` — one more `η` derivative of `p(i)`.
-    #[inline]
-    fn p_eta(&self, i: usize) -> [f64; 3] {
-        [self.djet[i].d1, self.djet[i].d2, self.djet[i].d3]
-    }
-
-    /// `∂(μ, h₁, h₂)/∂η`.
-    #[inline]
-    fn q(&self) -> [f64; 3] {
-        [self.jet.d1, self.jet.d2, self.jet.d3]
-    }
-
-    /// Second parameter derivatives of the likelihood, the score and the
-    /// observed working weight.
-    fn second_order(&self, i: usize, j: usize) -> LinkParamSecondOrder {
-        let p_i = self.p(i);
-        let p_j = self.p(j);
-        let p_ij = self.p_pair(i, j);
-        let h1 = self.jet.d1;
-
-        // ℓ as a function of μ alone at fixed η.
-        let log_likelihood = self.aux.a2 * p_i[0] * p_j[0] + self.aux.a1 * p_ij[0];
-
-        // u = (dℓ/dμ)·h₁.
-        let score = self.aux.a3 * p_i[0] * p_j[0] * h1
-            + self.aux.a2 * p_ij[0] * h1
-            + self.aux.a2 * p_i[0] * p_j[1]
-            + self.aux.a2 * p_j[0] * p_i[1]
-            + self.aux.a1 * p_ij[1];
-
-        let weight = self.wi
-            * (quad3(&self.weight_jet.h, &p_i, &p_j) + dot3(&self.weight_jet.g, &p_ij));
-
-        LinkParamSecondOrder {
-            log_likelihood,
-            score,
-            weight,
-        }
-    }
-
-    /// `∂²W_obs/∂θ_i∂η` — the ingredient of `D_β B_i[δ]`, since `W_obs`
-    /// depends on `β` only through `η = Xβ`.
-    fn weight_eta_mixed(&self, i: usize) -> f64 {
-        let p_i = self.p(i);
-        let q = self.q();
-        let p_i_eta = self.p_eta(i);
-        self.wi * (quad3(&self.weight_jet.h, &q, &p_i) + dot3(&self.weight_jet.g, &p_i_eta))
-    }
-}
-
-struct LinkParamJets2 {
-    aux_dim: usize,
-    /// `None` for a saturated, perfectly-predicted row (zero Fisher weight).
-    rows: Vec<Option<LinkParamJetRow>>,
 }
 
 #[cfg(test)]
@@ -4212,186 +3429,6 @@ mod tests {
                     fd[i],
                 );
             }
-        }
-    }
-}
-
-/// #2665 — the per-observation second-order link-parameter chain rule.
-///
-/// These sit below the block-level finite-difference gate
-/// (`estimate::link_ext_hessian_2665_tests`) and localize a failure: if the
-/// block gate is red and these are green, the defect is in the assembly, not
-/// in the derivatives. Each second derivative is differenced against the
-/// analytic FIRST derivative rather than against the raw value, and the first
-/// derivative is itself pinned to the expressions the shipping coord builders
-/// compute inline.
-#[cfg(test)]
-mod link_param_second_order_tests {
-    use super::*;
-
-    /// The first-order per-observation quantities the coord builders install.
-    ///
-    /// Test-only, and it lives here rather than beside the second-order terms
-    /// because production reads the first-order quantities off the coords the
-    /// builders already install. Its purpose is to give the second-order terms
-    /// a first derivative to be differenced against — one pinned, by
-    /// `first_order_helper_matches_the_shipping_coord_builder_expressions`, to
-    /// the expressions that actually ship.
-    struct LinkParamFirstOrder {
-        /// `∂ℓ_n/∂θ_i` at fixed `η`.
-        log_likelihood: f64,
-        /// `∂u_n/∂θ_i` with `u_n = ∂ℓ_n/∂η_n`.
-        score: f64,
-        /// `∂W_obs,n/∂θ_i`.
-        weight: f64,
-    }
-
-    impl LinkParamJetRow {
-        /// The first-order quantities, written as contractions of the same
-        /// gradient `second_order` differentiates.
-        fn first_order(&self, i: usize) -> LinkParamFirstOrder {
-            let p_i = self.p(i);
-            LinkParamFirstOrder {
-                log_likelihood: self.aux.a1 * p_i[0],
-                score: self.aux.a2 * p_i[0] * self.jet.d1 + self.aux.a1 * p_i[1],
-                weight: self.wi * dot3(&self.weight_jet.g, &p_i),
-            }
-        }
-    }
-
-    const ETA: f64 = 0.41;
-    const YI: f64 = 1.0;
-    const WI: f64 = 1.0;
-    const EPSILON: f64 = -0.23;
-    const LOG_DELTA: f64 = 0.17;
-
-    fn sas_row(eta: f64, epsilon: f64, log_delta: f64) -> LinkParamJetRow {
-        let jets = crate::mixture_link::sas_inverse_link_jetwith_param_partials(
-            eta, epsilon, log_delta,
-        )
-        .expect("finite SAS eta");
-        let mu = jets.jet.mu;
-        let omm = crate::mixture_link::sas_link_complement(eta, epsilon, log_delta, mu);
-        let aux = link_binomial_aux(0, eta, YI, WI, mu, omm).expect("representable row");
-        LinkParamJetRow::new(
-            aux,
-            YI,
-            WI,
-            jets.jet,
-            vec![jets.djet_depsilon, jets.djet_dlog_delta],
-            jets.d2mu_dparams2,
-            jets.d2d1_dparams2,
-            jets.d2d2_dparams2,
-        )
-    }
-
-    /// `first_order` must reproduce, bit for bit in the sense of a 1e-12
-    /// relative tolerance, the inline expressions
-    /// `build_sas_link_ext_coords` installs on the coords. Without this the
-    /// second-order terms could be differencing a helper that agrees with
-    /// nothing that ships.
-    #[test]
-    fn first_order_helper_matches_the_shipping_coord_builder_expressions() {
-        let row = sas_row(ETA, EPSILON, LOG_DELTA);
-        for j in 0..2 {
-            let aux = &row.aux;
-            let d1 = row.jet.d1;
-            let h2 = row.jet.d2;
-            let dmu = row.djet[j].mu;
-            let dd1 = row.djet[j].d1;
-            let dd2 = row.djet[j].d2;
-
-            // Verbatim from `build_sas_link_ext_coords`.
-            let direct_ll = aux.a1 * dmu;
-            let du = aux.a2 * dmu * d1 + aux.a1 * dd1;
-            let variance = aux.variance;
-            let variance_param = aux.variancemu_scale * dmu;
-            let numerator = d1 * d1;
-            let numerator_param = 2.0 * d1 * dd1;
-            let dw_fisher =
-                WI * (numerator_param * variance - numerator * variance_param)
-                    / (variance * variance);
-            let resid = YI - row.jet.mu;
-            let v_prime = aux.variancemu_scale;
-            let v_dprime = -2.0_f64;
-            let b_num = h2 * variance - numerator * v_prime;
-            let var_sq = variance * variance;
-            let b_val = b_num / var_sq;
-            let d_var = v_prime * dmu;
-            let d_vprime = v_dprime * dmu;
-            let db_num =
-                dd2 * variance + h2 * d_var - 2.0 * d1 * dd1 * v_prime - numerator * d_vprime;
-            let db_val = (db_num - 2.0 * b_val * d_var * variance) / var_sq;
-            let dw = dw_fisher + WI * (dmu * b_val - resid * db_val);
-
-            let got = row.first_order(j);
-            for (label, want, have) in [
-                ("log_likelihood", direct_ll, got.log_likelihood),
-                ("score", du, got.score),
-                ("weight", dw, got.weight),
-            ] {
-                assert!(
-                    (want - have).abs() <= 1e-12 * (1.0 + want.abs()),
-                    "{label}[{j}]: helper {have:e} vs shipping expression {want:e}"
-                );
-            }
-        }
-    }
-
-    /// Every second parameter derivative against a central difference of the
-    /// corresponding first derivative.
-    #[test]
-    fn second_order_terms_match_finite_differences_of_the_first_order_terms() {
-        let row = sas_row(ETA, EPSILON, LOG_DELTA);
-        let h = 1e-6;
-        let shifted = |k: usize, delta: f64| {
-            if k == 0 {
-                sas_row(ETA, EPSILON + delta, LOG_DELTA)
-            } else {
-                sas_row(ETA, EPSILON, LOG_DELTA + delta)
-            }
-        };
-        for i in 0..2 {
-            for k in 0..2 {
-                let plus = shifted(k, h).first_order(i);
-                let minus = shifted(k, -h).first_order(i);
-                let got = row.second_order(i, k);
-                for (label, want, have) in [
-                    (
-                        "log_likelihood",
-                        (plus.log_likelihood - minus.log_likelihood) / (2.0 * h),
-                        got.log_likelihood,
-                    ),
-                    ("score", (plus.score - minus.score) / (2.0 * h), got.score),
-                    (
-                        "weight",
-                        (plus.weight - minus.weight) / (2.0 * h),
-                        got.weight,
-                    ),
-                ] {
-                    assert!(
-                        (want - have).abs() <= 1e-5 * (1.0 + want.abs()),
-                        "d2 {label}/d th{i} d th{k}: analytic {have:e} vs FD {want:e}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The mixed `∂²W_obs/∂θ_i∂η` that `D_β B_i[·]` is built from.
-    #[test]
-    fn weight_eta_mixed_matches_a_finite_difference_in_eta() {
-        let row = sas_row(ETA, EPSILON, LOG_DELTA);
-        let h = 1e-6;
-        for i in 0..2 {
-            let plus = sas_row(ETA + h, EPSILON, LOG_DELTA).first_order(i).weight;
-            let minus = sas_row(ETA - h, EPSILON, LOG_DELTA).first_order(i).weight;
-            let want = (plus - minus) / (2.0 * h);
-            let have = row.weight_eta_mixed(i);
-            assert!(
-                (want - have).abs() <= 1e-5 * (1.0 + want.abs()),
-                "d2 W/d th{i} d eta: analytic {have:e} vs FD {want:e}"
-            );
         }
     }
 }
