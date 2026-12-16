@@ -109,6 +109,17 @@ test = [
   "matplotlib>=3.8",
   "scikit-learn>=1.6",
 ]
+# The comparison suite (tests/quality); its R side is install_reference.R there.
+quality = [
+  "pytest>=8",
+  "pytest-timeout>=2",
+  "pytest-xdist>=3",
+  "pandas>=2.0",
+  "scipy>=1.13",
+  "scikit-learn>=1.6",
+  "pygam>=0.10",
+  "interpret-core[glassbox]>=0.6",
+]
 type = [
   "mypy>=2.3",
   "pandas>=2.0",
@@ -201,7 +212,7 @@ markers = [
 python_version = "3.10"
 strict = true
 files = ["gamfit", "tests", "scripts", "bench"]
-mypy_path = ["bench", "tests/bench_tools"]
+mypy_path = ["bench", "tests/bench_tools", "tests/quality"]
 explicit_package_bases = true
 exclude = [
   "^bench/\\.venv/",

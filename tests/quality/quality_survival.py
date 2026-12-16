@@ -1,0 +1,377 @@
+"""Survival models: recovery of true survival curves, and held-out accuracy.
+
+Every tool returns S(t | x) on the same time grid. gam's penalized baselines
+are compared with survreg, flexsurv, rstpm2 and coxph fits of the same model.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import gamfit
+import numpy as np
+import pandas as pd
+import pytest
+from quality_harness import Quality, Split, concordance, dataset, fit, folds, replicates, rmse, run_r
+from scipy import stats
+
+PI = np.pi
+
+
+def curves(model: Any, data: pd.DataFrame, times: np.ndarray) -> np.ndarray:
+    """S(t | x), one row per row of `data`: within [0, 1] and never increasing."""
+    surface = np.asarray(model.predict(data).survival_at(times), float)
+    assert surface.shape == (len(data), times.size) and np.isfinite(surface).all()
+    assert surface.min() >= 0 and surface.max() <= 1 and np.diff(surface, axis=1).max() <= 1e-9
+    return surface
+
+
+def censored(rng: np.random.Generator, x: pd.DataFrame, time: np.ndarray, censor: np.ndarray) -> pd.DataFrame:
+    return x.assign(t=np.minimum(time, censor), event=(time <= censor).astype(int))
+
+
+def r_times(times: np.ndarray) -> str:
+    return "times <- c(" + ", ".join(repr(float(t)) for t in times) + ")\n"
+
+
+def survreg(formula: str, dist: str) -> str:
+    return f"""
+  m <- survreg({formula}, data = train, dist = "{dist}")
+  lp <- predict(m, newdata = test, type = "lp")
+  out$s <- sapply(lp, function(e) 1 - psurvreg(times, mean = e, scale = m$scale, distribution = "{dist}"))"""
+
+
+def flexsurv(formula: str, knots: int) -> str:
+    return f"""
+  m <- flexsurvspline({formula}, data = train, k = {knots}, scale = "hazard")
+  s <- summary(m, newdata = test, type = "survival", t = times, ci = FALSE)
+  out$s <- sapply(s, function(one) one$est)"""
+
+
+def pstpm2(formula: str, smooth: str) -> str:
+    return f"""
+  m <- pstpm2({formula}, data = train, smooth.formula = {smooth})
+  out$s <- sapply(seq_len(nrow(test)), function(i)
+    predict(m, newdata = cbind(test[rep(i, length(times)), , drop = FALSE], t = times), type = "surv"))"""
+
+
+COXPH = """
+  m <- coxph(%s, data = train)
+  s <- summary(survfit(m, newdata = test), times = times, extend = TRUE)$surv
+  out$s <- s"""
+
+
+@dataclass(frozen=True)
+class Case:
+    """`quantile(u, x)` maps a uniform survival probability to an event time."""
+
+    name: str
+    covariates: Callable[[np.random.Generator, int], pd.DataFrame]
+    grid: pd.DataFrame
+    quantile: Callable[[np.ndarray, pd.DataFrame], np.ndarray]
+    survival: Callable[[np.ndarray, pd.DataFrame], np.ndarray]
+    times: np.ndarray
+    formula: str
+    options: dict[str, Any]
+    tool: str
+    reference: str
+    packages: tuple[str, ...]
+    bar: float
+    n: int = 300
+
+
+def location_scale(
+    location: Callable[[pd.DataFrame], np.ndarray], scale: Callable[[pd.DataFrame], np.ndarray], law: Any
+) -> dict[str, Any]:
+    """log T = location(x) + scale(x) * law."""
+    return {
+        "quantile": lambda u, x: np.exp(np.asarray(location(x)) + np.asarray(scale(x)) * law.isf(u)),
+        "survival": lambda t, x: law.sf(
+            (np.log(t)[None, :] - np.asarray(location(x))[:, None]) / np.broadcast_to(np.asarray(scale(x)), len(x))[:, None]
+        ),
+    }
+
+
+def two(rng: np.random.Generator, n: int) -> pd.DataFrame:
+    return pd.DataFrame({"x": rng.normal(size=n), "z": rng.uniform(-1, 1, n)})
+
+
+def arm(rng: np.random.Generator, n: int) -> pd.DataFrame:
+    return pd.DataFrame({"x": rng.uniform(-2, 2, n), "group": np.where(np.arange(n) % 2 == 0, "A", "B")})
+
+
+TWO = pd.DataFrame({"x": np.tile([-1.0, 0.0, 1.0], 9), "z": np.repeat(np.linspace(-0.9, 0.9, 9), 3)})
+ARMS = pd.DataFrame({"x": np.tile(np.linspace(-1.8, 1.8, 9), 2), "group": np.repeat(["A", "B"], 9)})
+TIMES = np.array([0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0])
+
+
+def bent(x: pd.DataFrame) -> np.ndarray:
+    return np.where(x["group"] == "A", 0.5 * np.tanh(1.5 * x["x"]), -0.4 * np.tanh(1.5 * x["x"]) + 0.3)
+
+
+CASES = [
+    Case(
+        "weibull_linear", two, TWO, **location_scale(lambda d: -(0.3 * d.x + 0.2 * d.z), lambda d: 0.6, stats.gumbel_l), times=TIMES,
+        formula="Surv(t, event) ~ x + z", options={"survival_likelihood": "weibull"},
+        tool="survreg", reference=survreg("Surv(t, event) ~ x + z", "weibull"), packages=("survival",), bar=0.06,
+    ),
+    Case(
+        "weibull_smooth_by_group", arm, ARMS, **location_scale(bent, lambda d: 0.7, stats.gumbel_l), times=TIMES,
+        formula="Surv(t, event) ~ s(x, by=group) + group", options={"survival_likelihood": "weibull"},
+        tool="survreg", reference=survreg("Surv(t, event) ~ group + pspline(x, df = 4):group", "weibull"), packages=("survival",), bar=0.10,
+    ),
+    Case(
+        "lognormal_smooth", two, TWO, **location_scale(lambda d: 0.5 * d.x + 0.7 * np.sin(PI * d.z), lambda d: 0.5, stats.norm), times=TIMES,
+        formula="Surv(t, event) ~ x + s(z)",
+        options={"survival_likelihood": "location-scale", "config": {"survival_distribution": "gaussian"}},
+        tool="survreg", reference=survreg("Surv(t, event) ~ x + pspline(z, df = 0)", "lognormal"), packages=("survival",), bar=0.07,
+    ),
+    Case(
+        "loglogistic_linear", two, TWO, **location_scale(lambda d: 0.4 * d.x - 0.3 * d.z, lambda d: 0.4, stats.logistic), times=TIMES,
+        formula="Surv(t, event) ~ x + z",
+        options={"survival_likelihood": "location-scale", "config": {"survival_distribution": "logistic"}},
+        tool="survreg", reference=survreg("Surv(t, event) ~ x + z", "loglogistic"), packages=("survival",), bar=0.06,
+    ),
+    Case(
+        "flexible_baseline", two, TWO, **location_scale(lambda d: -(0.4 * d.x + 0.3 * d.z), lambda d: 0.6, stats.gumbel_l), times=TIMES,
+        formula="Surv(t, event) ~ x + z", options={"survival_likelihood": "transformation"},
+        tool="flexsurv", reference=flexsurv("Surv(t, event) ~ x + z", 2), packages=("flexsurv",), bar=0.06,
+    ),
+    Case(
+        "flexible_baseline_smooth", two, TWO, **location_scale(lambda d: -0.7 * np.sin(PI * d.z) - 0.3 * d.x, lambda d: 0.6, stats.gumbel_l), times=TIMES,
+        formula="Surv(t, event) ~ x + s(z)", options={"survival_likelihood": "transformation"},
+        tool="rstpm2", reference=pstpm2("Surv(t, event) ~ x", "~ s(log(t)) + s(z)"), packages=("rstpm2",), bar=0.08,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
+def test_recovers_survival_curves(quality: Quality, case: Case) -> None:
+    truth = np.asarray(case.survival(case.times, case.grid))
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x = case.covariates(rng, case.n)
+        time = case.quantile(rng.uniform(size=case.n), x)
+        return Split(censored(rng, x, time, rng.exponential(3.0, case.n)), case.grid)
+
+    splits = replicates(simulate, 6, seed=8)
+    gam = [rmse(curves(fit(s, case.formula, **case.options), case.grid, case.times), truth) for s in splits]
+    # R returns one column per row of the test frame.
+    shape = (len(case.grid), case.times.size)
+    reference = [rmse(r["s"].reshape(shape), truth) for r in run_r(r_times(case.times) + case.reference, splits, case.packages)]
+    quality.bar("survival_rmse_to_truth", float(np.mean(gam)), most=case.bar)
+    quality.versus(case.tool, "survival_rmse_to_truth", gam, reference)
+
+
+def test_recovers_varying_scale(quality: Quality) -> None:
+    """Location and log-scale of log T both depend on x."""
+    grid = pd.DataFrame({"x": np.linspace(-1.8, 1.8, 40)})
+    model = location_scale(lambda d: 0.3 * np.sin(PI * d.x), lambda d: np.exp(-0.7 + 0.3 * d.x), stats.norm)
+    truth = np.asarray(model["survival"](TIMES, grid))
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x = pd.DataFrame({"x": rng.uniform(-2, 2, 400)})
+        return Split(censored(rng, x, model["quantile"](rng.uniform(size=400), x), rng.exponential(3.0, 400)), grid)
+
+    splits = replicates(simulate, 6, seed=9)
+    options = {"survival_likelihood": "location-scale", "noise_formula": "s(x)", "config": {"survival_distribution": "gaussian"}}
+    gam = [rmse(curves(fit(s, "Surv(t, event) ~ s(x)", **options), grid, TIMES), truth) for s in splits]
+    body = r_times(TIMES) + """
+  gen.cens(LOGNO, type = "right", envir = environment())
+  m <- gamlss(Surv(t, event) ~ pb(x), sigma.formula = ~ pb(x), family = LOGNOrc, data = train,
+              control = gamlss.control(trace = FALSE, n.cyc = 200))
+  mu <- predict(m, what = "mu", newdata = test, data = train, type = "response")
+  sigma <- predict(m, what = "sigma", newdata = test, data = train, type = "response")
+  out$s <- mapply(function(a, b) plnorm(times, a, b, lower.tail = FALSE), mu, sigma)"""
+    reference = [rmse(r["s"].reshape(truth.shape), truth) for r in run_r(body, splits, ["gamlss", "gamlss.cens", "survival"])]
+    quality.bar("survival_rmse_to_truth", float(np.mean(gam)), most=0.07)
+    quality.versus("gamlss", "survival_rmse_to_truth", gam, reference)
+
+
+def test_competing_risks(quality: Quality) -> None:
+    """Cumulative incidence against its closed form and Aalen-Johansen by stratum."""
+    grid = pd.DataFrame({"x": [0.0, 1.0]})
+    times = np.array([0.2, 0.4, 0.7, 1.0, 1.5])
+    fine = np.linspace(0, 1.5, 3001)
+    rates = np.stack([np.exp(0.2 + 0.7 * grid.x), np.exp(-0.2 - 0.7 * grid.x)], axis=1)
+    shapes = np.array([1.2, 1.4])
+    hazards = [shapes[k] * rates[:, k, None] * fine ** (shapes[k] - 1) for k in range(2)]
+    overall = np.exp(-sum(rates[:, k, None] * fine ** shapes[k] for k in range(2)))
+    step = fine[1] - fine[0]
+    truth = np.stack([np.cumsum(h * overall, axis=1)[:, np.searchsorted(fine, times)] * step for h in hazards])
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x = rng.integers(0, 2, 900).astype(float)
+        rate = np.stack([np.exp(0.2 + 0.7 * x), np.exp(-0.2 - 0.7 * x)])
+        causes = (rng.exponential(size=(2, 900)) / rate) ** (1 / shapes[:, None])
+        first, censor = causes.min(axis=0), rng.exponential(2.0, 900)
+        event = np.where(first <= censor, 1 + causes.argmin(axis=0), 0)
+        return Split(pd.DataFrame({"x": x, "t": np.minimum(first, censor), "event": event}), grid)
+
+    splits = replicates(simulate, 6, seed=11)
+    gam = []
+    for split in splits:
+        prediction = fit(split, "Surv(t, event) ~ x", survival_likelihood="transformation").predict(grid, time_grid=times)
+        cif, alive = np.asarray(prediction.cif, float), np.asarray(prediction.overall_survival, float)
+        cif = cif if cif.shape == truth.shape else np.moveaxis(cif, -1, 0) if cif.shape[-1] == 2 else np.moveaxis(cif, 1, 0)
+        quality.bar("probabilities_sum_to_one", float(np.abs(cif.sum(axis=0) + alive - 1).max()), most=1e-3)
+        gam.append(rmse(cif, truth))
+    body = r_times(times) + """
+  m <- survfit(Surv(t, factor(event)) ~ x, data = train)
+  s <- summary(m, times = times, extend = TRUE)
+  out$cif <- c(s$pstate[, 2], s$pstate[, 3])"""
+    reference = [rmse(r["cif"].reshape(truth.shape), truth) for r in run_r(body, splits, ["survival"])]
+    quality.bar("cif_rmse_to_truth", float(np.mean(gam)), most=0.06)
+    quality.versus("aalen_johansen", "cif_rmse_to_truth", gam, reference)
+
+
+def frailty_survival(times: np.ndarray, eta: np.ndarray, sd: float) -> np.ndarray:
+    """E exp(-H(t) e^(eta + sd Z)) with H(t) = 0.3 t, by Gauss-Hermite quadrature."""
+    nodes, weights = np.polynomial.hermite_e.hermegauss(60)
+    rate = 0.3 * times[None, :, None] * np.exp(eta[:, None, None] + sd * nodes[None, None, :])
+    return (np.exp(-rate) @ weights) / np.sqrt(2 * PI)
+
+
+def test_learned_frailty(quality: Quality) -> None:
+    """A log-normal hazard multiplier whose spread is estimated."""
+    grid = pd.DataFrame({"x": [-1.0, 0.0, 1.0]})
+    times = np.array([0.5, 1.0, 2.0, 4.0, 8.0])
+    truth = frailty_survival(times, 0.7 * grid.x.to_numpy(), 0.6)
+
+    def simulate(rng: np.random.Generator) -> Split:
+        x = pd.DataFrame({"x": rng.normal(size=300)})
+        time = rng.exponential(size=300) / (0.3 * np.exp(0.7 * x.x + rng.normal(0, 0.6, 300)))
+        return Split(censored(rng, x, time.to_numpy(), rng.uniform(4, 12, 300)), grid)
+
+    options = {"survival_likelihood": "latent", "baseline_target": "weibull", "frailty_kind": "hazard-multiplier", "hazard_loading": "full"}
+    gam = [rmse(curves(fit(s, "Surv(t, event) ~ x", **options), grid, times), truth) for s in replicates(simulate, 3, seed=12)]
+    quality.bar("survival_rmse_to_truth", float(np.mean(gam)), most=0.06)
+
+
+def test_interval_censoring(quality: Quality) -> None:
+    """Event times known only to lie between two visits."""
+    times = np.array([0.5, 1.0, 2.0, 3.0, 4.0, 6.0])
+    grid = pd.DataFrame({"unit": [0.0]})
+    truth = frailty_survival(times, np.array([0.0]), 0.6)
+
+    def simulate(rng: np.random.Generator) -> Split:
+        time = rng.exponential(size=300) / (0.3 * np.exp(rng.normal(0, 0.6, 300)))
+        visits = np.sort(rng.uniform(0.1, 7, (300, 5)), axis=1)
+        seen = np.concatenate([np.full((300, 1), 1e-6), visits], axis=1)
+        last = (seen < time[:, None]).sum(axis=1) - 1
+        event = (last < 5).astype(int)
+        left = seen[np.arange(300), last]
+        right = np.where(event == 1, seen[np.arange(300), np.minimum(last + 1, 5)], left)
+        return Split(pd.DataFrame({"left": left, "right": right, "event": event, "unit": 0.0}), grid)
+
+    splits = replicates(simulate, 3, seed=13)
+    options = {"survival_likelihood": "latent", "baseline_target": "weibull", "frailty_kind": "hazard-multiplier", "hazard_loading": "full"}
+    gam = [rmse(curves(fit(s, "SurvInterval(left, right, event) ~ 1", **options), grid, times), truth) for s in splits]
+    body = r_times(times) + """
+  high <- ifelse(train$event == 1, train$right, NA)
+  m <- survreg(Surv(train$left, high, type = "interval2") ~ 1, dist = "weibull")
+  out$s <- 1 - psurvreg(times, mean = coef(m), scale = m$scale, distribution = "weibull")"""
+    reference = [rmse(r["s"][None, :], truth) for r in run_r(body, splits, ["survival"])]
+    quality.bar("survival_rmse_to_truth", float(np.mean(gam)), most=0.05)
+    quality.versus("survreg", "survival_rmse_to_truth", gam, reference)
+
+
+@dataclass(frozen=True)
+class Real:
+    name: str
+    data: Callable[[], pd.DataFrame]
+    formula: str
+    options: dict[str, Any]
+    references: dict[str, tuple[str, tuple[str, ...]]]
+    least_concordance: float
+    folds: int = field(default=5)
+
+
+def veteran() -> pd.DataFrame:
+    data = dataset("veteran_lung.csv")
+    return data[["karno", "age", "celltype"]].assign(t=data["time"].astype(float), event=data["status"])
+
+
+def heart() -> pd.DataFrame:
+    data = dataset("heart_failure_clinical_records_dataset.csv")
+    return data[["age", "ejection_fraction", "serum_creatinine"]].assign(t=data["time"].astype(float), event=data["DEATH_EVENT"])
+
+
+REAL = [
+    Real(
+        "veteran_weibull", veteran, "Surv(t, event) ~ karno + age + celltype", {"survival_likelihood": "weibull"},
+        {"survreg": (survreg("Surv(t, event) ~ karno + age + celltype", "weibull"), ("survival",))}, 0.62,
+    ),
+    Real(
+        "veteran_lognormal", veteran, "Surv(t, event) ~ s(karno) + age",
+        {"survival_likelihood": "location-scale", "config": {"survival_distribution": "gaussian"}},
+        {"survreg": (survreg("Surv(t, event) ~ pspline(karno, df = 0) + age", "lognormal"), ("survival",))}, 0.62,
+    ),
+    Real(
+        "veteran_flexible", veteran, "Surv(t, event) ~ karno + celltype", {"survival_likelihood": "transformation"},
+        {
+            "flexsurv": (flexsurv("Surv(t, event) ~ karno + celltype", 2), ("flexsurv",)),
+            "coxph": (COXPH % "Surv(t, event) ~ karno + celltype", ("survival",)),
+        }, 0.62,
+    ),
+    Real(
+        "heart_flexible", heart, "Surv(t, event) ~ s(age) + s(ejection_fraction) + serum_creatinine", {"survival_likelihood": "transformation"},
+        {
+            "coxph": (COXPH % "Surv(t, event) ~ pspline(age, df = 0) + pspline(ejection_fraction, df = 0) + serum_creatinine", ("survival",)),
+            "rstpm2": (pstpm2("Surv(t, event) ~ serum_creatinine", "~ s(log(t)) + s(age) + s(ejection_fraction)"), ("rstpm2",)),
+        }, 0.62,
+    ),
+]
+
+
+def brier(train: pd.DataFrame, test: pd.DataFrame, surface: np.ndarray, times: np.ndarray) -> float:
+    """Brier score averaged over `times`, weighted for censoring (Graf et al.)."""
+    order = np.argsort(train["t"].to_numpy(), kind="stable")
+    t, censor = train["t"].to_numpy()[order], 1 - train["event"].to_numpy()[order]
+    at_risk = np.arange(len(t), 0, -1)
+    steps = np.cumprod(1 - censor / at_risk)
+
+    def uncensored(at: np.ndarray, before: bool) -> np.ndarray:
+        index = np.searchsorted(t, at, side="left" if before else "right")
+        return np.maximum(np.concatenate([[1.0], steps])[index], 0.05)
+
+    time, event = test["t"].to_numpy()[:, None], test["event"].to_numpy()[:, None]
+    died = (time <= times[None, :]) & (event == 1)
+    alive = time > times[None, :]
+    loss = died * surface**2 / uncensored(time, True) + alive * (1 - surface) ** 2 / uncensored(times, False)[None, :]
+    return float(loss.mean())
+
+
+@pytest.mark.parametrize("case", REAL, ids=lambda case: case.name)
+def test_predicts_held_out_patients(quality: Quality, case: Real) -> None:
+    data = case.data()
+    times = np.quantile(data.loc[data["event"] == 1, "t"], [0.2, 0.4, 0.6, 0.8])
+    splits = folds(data, case.folds, seed=14)
+    surfaces = {"gam": [curves(fit(s, case.formula, **case.options), s.test, times) for s in splits]}
+    for tool, (body, packages) in case.references.items():
+        surfaces[tool] = [r["s"].reshape(len(s.test), times.size) for r, s in zip(run_r(r_times(times) + body, splits, packages), splits)]
+    losses = {tool: [brier(s.train, s.test, one, times) for s, one in zip(splits, each)] for tool, each in surfaces.items()}
+    ranks = {tool: [concordance(s.test["t"], s.test["event"], 1 - one[:, 1]) for s, one in zip(splits, each)] for tool, each in surfaces.items()}
+    quality.bar("held_out_concordance", float(np.mean(ranks["gam"])), least=case.least_concordance)
+    for tool in case.references:
+        quality.versus(tool, "held_out_brier", losses["gam"], losses[tool])
+        quality.versus(tool, "held_out_concordance", ranks["gam"], ranks[tool], scale="score")
+
+
+def test_marginal_slope_ranks_patients(quality: Quality) -> None:
+    """The marginal-slope model against a Cox model with the same covariates."""
+    data = dataset("heart_failure_clinical_records_dataset.csv")
+    data = data[["age", "sex", "ejection_fraction"]].assign(t=data["time"].astype(float), event=data["DEATH_EVENT"])
+    splits = folds(data, 5, seed=15)
+    times = np.array([100.0])
+    options = {"survival_likelihood": "marginal-slope", "z_column": "ejection_fraction", "slope_formula": "s(age, k=4)", "baseline_target": "linear"}
+    gam = [
+        concordance(s.test["t"], s.test["event"], 1 - curves(gamfit.fit(s.train, "Surv(t, event) ~ sex + age", **options), s.test, times)[:, 0])
+        for s in splits
+    ]
+    results = run_r("m <- coxph(Surv(t, event) ~ sex + age + ejection_fraction, data = train); out$risk <- predict(m, test)", splits, ["survival"])
+    reference = [concordance(s.test["t"], s.test["event"], r["risk"]) for r, s in zip(results, splits)]
+    quality.bar("held_out_concordance", float(np.mean(gam)), least=0.62)
+    quality.versus("coxph", "held_out_concordance", gam, reference, scale="score")
