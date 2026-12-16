@@ -1,5 +1,5 @@
 use gam::terms::basis::{
-    PeriodicBSplineBasisSpec, build_periodic_bspline_basis_1d, periodic_bspline_first_derivative_nd,
+    PeriodicBSplineBasisSpec, build_periodic_bspline_basis_1d, periodic_bspline_derivative_nd,
 };
 use ndarray::{Axis, array};
 
@@ -26,11 +26,12 @@ fn bug_periodic_bspline_boundary_value_and_derivative_wrap_continuity() {
     }
 
     let t = u.clone().insert_axis(Axis(1));
-    let d = periodic_bspline_first_derivative_nd(
+    let d = periodic_bspline_derivative_nd(
         t.view(),
         (spec.origin, spec.origin + spec.period),
         spec.degree,
         spec.num_basis,
+        1,
     )
     .expect("periodic derivative")
     .index_axis(Axis(2), 0)
