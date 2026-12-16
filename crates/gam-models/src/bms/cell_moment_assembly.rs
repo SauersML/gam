@@ -4644,8 +4644,7 @@ mod empirical_flex_jet_oracle_tests {
                         .family
                         .row_primary_third_contracted(0, &states, &cache, row_ctx, &basis)
                         .expect("basis empirical FLEX third contraction");
-                    expected_trace[axis] =
-                        BernoulliMarginalSlopeFamily::row_primary_trace_contract(&third, &gram);
+                    expected_trace[axis] = third.iter().zip(&gram).map(|(t, g)| t * g).sum();
                 }
                 let actual_trace = fixture
                     .family

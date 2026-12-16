@@ -3448,24 +3448,139 @@ impl BernoulliMarginalSlopeFamily {
                 cache.primary.total,
             )));
         }
+        Ok(self
+            .flex_row_thirds(row, block_states, cache, row_ctx, std::slice::from_ref(dir))?
+            .remove(0))
+    }
+
+    pub(super) fn row_primary_third_contracted_many_with_moments(
+        &self,
+        row: usize,
+        block_states: &[ParameterBlockState],
+        cache: &BernoulliMarginalSlopeExactEvalCache,
+        row_ctx: &BernoulliMarginalSlopeRowExactContext,
+        row_dirs: &[Array1<f64>],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let primary = &cache.primary;
+        let r = primary.total;
+        if row_dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((idx, dir)) = row_dirs.iter().enumerate().find(|(_, dir)| dir.len() != r) {
+            return Err(format!(
+                "bernoulli marginal-slope row third direction {idx} length {} != {r}",
+                dir.len()
+            ));
+        }
+        if row_dirs.len() == 1 {
+            return Ok(vec![self.row_primary_third_contracted(
+                row,
+                block_states,
+                cache,
+                row_ctx,
+                &row_dirs[0],
+            )?]);
+        }
+        if row_dirs.iter().all(|dir| {
+            Self::primary_direction_is_zero(dir, primary)
+                || Self::single_primary_axis(dir, primary).is_some()
+        }) {
+            let zero = || Array2::<f64>::zeros((r, r));
+            if row_dirs
+                .iter()
+                .all(|dir| Self::primary_direction_is_zero(dir, primary))
+            {
+                return Ok(row_dirs.iter().map(|_| zero()).collect());
+            }
+            if let Some(tensors) = self.flex_axis_third_tensors_for_row(block_states, cache, row)? {
+                return Ok(row_dirs
+                    .iter()
+                    .map(|dir| {
+                        if Self::primary_direction_is_zero(dir, primary) {
+                            zero()
+                        } else {
+                            let (axis, scalar) = Self::single_primary_axis(dir, primary)
+                                .expect("all directions checked as zero or single-axis");
+                            let mut out = tensors.third[axis].clone();
+                            out.mapv_inplace(|value| value * scalar);
+                            out
+                        }
+                    })
+                    .collect());
+            }
+        }
+        if !self.effective_flex_active(block_states)? {
+            let t = self.rigid_third_full_cached(block_states, cache, row)?;
+            return row_dirs
+                .iter()
+                .map(|dir| {
+                    let m = contract_third_full(t, dir[0], dir[1]);
+                    let mut out = Array2::<f64>::zeros((2, 2));
+                    out[[0, 0]] = m[0][0];
+                    out[[0, 1]] = m[0][1];
+                    out[[1, 0]] = m[1][0];
+                    out[[1, 1]] = m[1][1];
+                    Ok(out)
+                })
+                .collect();
+        }
+        self.flex_row_thirds(row, block_states, cache, row_ctx, row_dirs)
+    }
+
+    /// The third contractions of an active FLEX row along `row_dirs`, one
+    /// lowering for every direction count.
+    fn flex_row_thirds(
+        &self,
+        row: usize,
+        block_states: &[ParameterBlockState],
+        cache: &BernoulliMarginalSlopeExactEvalCache,
+        row_ctx: &BernoulliMarginalSlopeRowExactContext,
+        row_dirs: &[Array1<f64>],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let primary = &cache.primary;
+        let r = primary.total;
+        if let Some(thirds) = self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+            lowered.third(&row_dirs.iter().collect::<Vec<_>>())
+        })? {
+            return Ok(thirds);
+        }
+        // The contraction is linear in its direction. Past the row's `r` axes,
+        // contract those once and read every direction off them, `T3[d] =
+        // Σ_a d_a·T3[e_a]`, the way the rigid path reads its directions off
+        // `rigid_third_full` (gam#2922).
+        if row_dirs.len() > r {
+            let axes = (0..r)
+                .map(|axis| {
+                    let mut unit = Array1::<f64>::zeros(r);
+                    unit[axis] = 1.0;
+                    unit
+                })
+                .collect::<Vec<_>>();
+            let axis_thirds = self.flex_row_thirds(row, block_states, cache, row_ctx, &axes)?;
+            return Ok(row_dirs
+                .iter()
+                .map(|dir| {
+                    let mut out = Array2::<f64>::zeros((r, r));
+                    for (&weight, third) in dir.iter().zip(&axis_thirds) {
+                        if weight != 0.0 {
+                            out.scaled_add(weight, third);
+                        }
+                    }
+                    out
+                })
+                .collect());
+        }
         if !row_ctx.intercept.is_finite() || !row_ctx.m_a.is_finite() || row_ctx.m_a <= 0.0 {
             return Err(
-                "non-finite flexible row context in third-order directional contraction"
-                    .to_string(),
+                "non-finite flexible row context in batched third-order contraction".to_string(),
             );
         }
-        if let Some(mut thirds) =
-            self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| lowered.third(&[dir]))?
-        {
-            return Ok(thirds.remove(0));
-        }
-        let primary = &cache.primary;
+
         let point = self.primary_point_from_block_states(row, block_states, primary)?;
         let (q, b, beta_h_owned, beta_w_owned) = self.primary_point_components(&point, primary);
         let beta_h = beta_h_owned.as_ref();
         let beta_w = beta_w_owned.as_ref();
         let a = row_ctx.intercept;
-        let r = primary.total;
         let marginal = self.marginal_link_map(q)?;
         let h_range = primary.h.as_ref();
         let w_range = primary.w.as_ref();
@@ -3473,26 +3588,27 @@ impl BernoulliMarginalSlopeFamily {
         let link_runtime = self.link_dev.as_ref();
         let scale = self.probit_frailty_scale();
         let zero_family = vec![[0.0; 4]; r];
+        let n_dirs = row_dirs.len();
 
         let mut f_a = 0.0;
         let mut f_aa = 0.0;
         let mut f_u = Array1::<f64>::zeros(r);
         let mut f_au = Array1::<f64>::zeros(r);
         let mut f_uv = Array2::<f64>::zeros((r, r));
-        let mut f_a_dirs = [0.0];
-        let mut f_aa_dirs = [0.0];
-        let mut f_au_dirs = vec![0.0; r];
-        let mut f_uv_dirs = vec![0.0; r * r];
-        // Intercept a-chain of the second-order calibration moments (see
-        // `accumulate_primary_third_cell_moments`): needed to make the
-        // directional third moments TOTAL derivatives through the moving
-        // intercept root (#2347).
+        let mut f_a_dir = vec![0.0; n_dirs];
+        let mut f_aa_dir = vec![0.0; n_dirs];
+        let mut f_au_dir = vec![0.0; n_dirs * r];
+        let mut f_uv_dir = vec![0.0; n_dirs * r * r];
+        // Intercept a-chain of the second-order calibration moments; these are
+        // direction-independent and promote the explicit directional moments to
+        // TOTAL derivatives through the moving intercept root (#2347).
         let mut f_aaa = 0.0;
         let mut f_aau = Array1::<f64>::zeros(r);
         let mut f_auv = Array2::<f64>::zeros((r, r));
 
         let cells =
             self.standard_normal_row_cells(cache, row, a, b, beta_h, beta_w, 15)?;
+
         Self::accumulate_primary_third_cell_moments(
             &cells,
             a,
@@ -3504,18 +3620,16 @@ impl BernoulliMarginalSlopeFamily {
             score_runtime,
             link_runtime,
             &zero_family,
-            std::slice::from_ref(dir),
-            "score-warp third-direction",
-            "link-wiggle third-direction",
+            row_dirs,
             &mut f_a,
             &mut f_aa,
             &mut f_u,
             &mut f_au,
             &mut f_uv,
-            &mut f_a_dirs,
-            &mut f_aa_dirs,
-            &mut f_au_dirs,
-            &mut f_uv_dirs,
+            &mut f_a_dir,
+            &mut f_aa_dir,
+            &mut f_au_dir,
+            &mut f_uv_dir,
             &mut f_aaa,
             &mut f_aau,
             &mut f_auv,
@@ -3525,28 +3639,37 @@ impl BernoulliMarginalSlopeFamily {
             a,
             b,
             &cells,
-            std::slice::from_ref(dir),
+            row_dirs,
             &mut f_aa,
             &mut f_au,
             &mut f_uv,
-            &mut f_a_dirs,
-            &mut f_aa_dirs,
-            &mut f_au_dirs,
-            &mut f_uv_dirs,
+            &mut f_a_dir,
+            &mut f_aa_dir,
+            &mut f_au_dir,
+            &mut f_uv_dir,
             &mut f_aaa,
             &mut f_aau,
             &mut f_auv,
         )?;
-        let f_a_dir = f_a_dirs[0];
-        let f_aa_dir = f_aa_dirs[0];
-        let f_au_dir = Array1::from_vec(f_au_dirs);
-        let mut f_uv_dir = Array2::from_shape_vec((r, r), f_uv_dirs)
-            .map_err(|error| format!("invalid BMS third-direction moment shape: {error}"))?;
 
         f_u[0] = -marginal.mu1;
         f_uv[[0, 0]] = -marginal.mu2;
 
         let inv_f_a = 1.0 / f_a;
+        let mut a_u = Array1::<f64>::zeros(r);
+        for u in 0..r {
+            a_u[u] = -f_u[u] * inv_f_a;
+        }
+        let mut a_uv = Array2::<f64>::zeros((r, r));
+        for u in 0..r {
+            for v in u..r {
+                let val =
+                    -(f_uv[[u, v]] + f_au[u] * a_u[v] + f_au[v] * a_u[u] + f_aa * a_u[u] * a_u[v])
+                        * inv_f_a;
+                a_uv[[u, v]] = val;
+                a_uv[[v, u]] = val;
+            }
+        }
 
         let z_obs = self.z[row];
         let u_obs = a + b * z_obs;
@@ -3566,14 +3689,13 @@ impl BernoulliMarginalSlopeFamily {
         g_aau_fixed[1] = obs.dc_daab;
         g_abu_fixed[1] = obs.dc_dabb;
         g_bbu_fixed[1] = obs.dc_dbbb;
-        let scale = self.probit_frailty_scale();
 
         if let (Some(h_range), Some(runtime)) = (h_range, score_runtime) {
             Self::for_each_deviation_basis_cubic_at(
                 runtime,
                 h_range,
                 z_obs,
-                "score-warp third-direction observed",
+                "score-warp batched third observed",
                 |_, idx, basis_span| {
                     fill_score_basis_cell_coeff_jet(
                         idx,
@@ -3593,7 +3715,7 @@ impl BernoulliMarginalSlopeFamily {
                 runtime,
                 w_range,
                 u_obs,
-                "link-wiggle third-direction observed",
+                "link-wiggle batched third observed",
                 |_, idx, basis_span| {
                     fill_link_basis_cell_coeff_jet(
                         idx,
@@ -3632,6 +3754,43 @@ impl BernoulliMarginalSlopeFamily {
         let g_a = eval_coeff4_at(&obs.dc_da, z_obs);
         let g_aa = eval_coeff4_at(&obs.dc_daa, z_obs);
         let g_aaa = eval_coeff4_at(&obs.dc_daaa, z_obs);
+        let mut g_u = Array1::<f64>::zeros(r);
+        let mut g_au = Array1::<f64>::zeros(r);
+        let mut g_aau = Array1::<f64>::zeros(r);
+        let mut g_uv = Array2::<f64>::zeros((r, r));
+        let mut g_auv = Array2::<f64>::zeros((r, r));
+        for u in 1..r {
+            g_u[u] = eval_coeff4_at(&g_jet.first[u], z_obs);
+            g_au[u] = eval_coeff4_at(&g_jet.a_first[u], z_obs);
+            g_aau[u] = eval_coeff4_at(&g_jet.aa_first[u], z_obs);
+        }
+        for u in 1..r {
+            for v in u..r {
+                let second_coeff = g_jet.pair_from_b_family(g_jet.b_first, u, v, COEFF_SUPPORT_BHW);
+                let val = eval_coeff4_at(&second_coeff, z_obs);
+                g_uv[[u, v]] = val;
+                g_uv[[v, u]] = val;
+
+                let third_coeff = g_jet.pair_from_b_family(g_jet.ab_first, u, v, COEFF_SUPPORT_BW);
+                let third_val = eval_coeff4_at(&third_coeff, z_obs);
+                g_auv[[u, v]] = third_val;
+                g_auv[[v, u]] = third_val;
+            }
+        }
+
+        let eta_u = g_a * &a_u + &g_u;
+        let mut eta_uv = Array2::<f64>::zeros((r, r));
+        for u in 0..r {
+            for v in u..r {
+                let val = g_a * a_uv[[u, v]]
+                    + g_aa * a_u[u] * a_u[v]
+                    + g_au[u] * a_u[v]
+                    + g_au[v] * a_u[u]
+                    + g_uv[[u, v]];
+                eta_uv[[u, v]] = val;
+                eta_uv[[v, u]] = val;
+            }
+        }
 
         let y_i = self.y[row];
         let w_i = self.weights[row];
@@ -3640,175 +3799,82 @@ impl BernoulliMarginalSlopeFamily {
         let (k1, k2, k3, _) = signed_probit_neglog_derivatives_up_to_fourth(m, w_i)?;
         let u1 = s_y * k1;
         let u3 = s_y * k3;
+        let mut out = (0..n_dirs)
+            .map(|_| Array2::<f64>::zeros((r, r)))
+            .collect::<Vec<_>>();
 
-        let mut a_u = Array1::<f64>::zeros(r);
-        let mut a_uv = Array2::<f64>::zeros((r, r));
-        let mut a_dir = 0.0;
-        let mut a_u_dir = Array1::<f64>::zeros(r);
-        let mut a_uv_dir = Array2::<f64>::zeros((r, r));
-        let mut g_u = Array1::<f64>::zeros(r);
-        let mut g_au = Array1::<f64>::zeros(r);
-        let mut g_aau = Array1::<f64>::zeros(r);
-        let mut g_uv = Array2::<f64>::zeros((r, r));
-        let mut g_auv = Array2::<f64>::zeros((r, r));
-        let mut eta_u = Array1::<f64>::zeros(r);
-        let mut eta_uv = Array2::<f64>::zeros((r, r));
-        let mut eta_dir = 0.0;
-        let mut eta_u_dir = Array1::<f64>::zeros(r);
-        let mut dg_a_dir = 0.0;
-        let mut dg_aa_dir = 0.0;
-        let mut dg_au_dir = Array1::<f64>::zeros(r);
-        let mut eta_uv_dir = Array2::<f64>::zeros((r, r));
-        let mut out = Array2::<f64>::zeros((r, r));
+        for (dir_idx, dir) in row_dirs.iter().enumerate() {
+            let dir_base = dir_idx * r * r;
+            f_uv_dir[dir_base] = -dir[0] * marginal.mu3;
 
-        BmsFlexRowProgram::try_for_each_order3_finalizer(r, 1, |node| -> Result<(), String> {
-            match node {
-                BmsFlexRowOrder3FinalizerNode::Order2(
-                    BmsFlexRowOrder2FinalizerNode::ImplicitFirst { primary },
-                ) => {
-                    a_u[primary] = -f_u[primary] * inv_f_a;
-                }
-                BmsFlexRowOrder3FinalizerNode::Order2(
-                    BmsFlexRowOrder2FinalizerNode::ImplicitSecond { left, right },
-                ) => {
-                    let value = -(f_uv[[left, right]]
-                        + f_au[left] * a_u[right]
-                        + f_au[right] * a_u[left]
-                        + f_aa * a_u[left] * a_u[right])
-                        * inv_f_a;
-                    a_uv[[left, right]] = value;
-                    a_uv[[right, left]] = value;
-                }
-                BmsFlexRowOrder3FinalizerNode::Order2(
-                    BmsFlexRowOrder2FinalizerNode::ObservedFirst { primary },
-                ) => {
-                    if primary > 0 {
-                        g_u[primary] = eval_coeff4_at(&g_jet.first[primary], z_obs);
-                        g_au[primary] = eval_coeff4_at(&g_jet.a_first[primary], z_obs);
-                        g_aau[primary] = eval_coeff4_at(&g_jet.aa_first[primary], z_obs);
-                    }
-                    eta_u[primary] = g_a * a_u[primary] + g_u[primary];
-                }
-                BmsFlexRowOrder3FinalizerNode::Order2(
-                    BmsFlexRowOrder2FinalizerNode::ObservedSecond { left, right },
-                ) => {
-                    if left > 0 {
-                        let second_coeff =
-                            g_jet.pair_from_b_family(g_jet.b_first, left, right, COEFF_SUPPORT_BHW);
-                        g_uv[[left, right]] = eval_coeff4_at(&second_coeff, z_obs);
-                        g_uv[[right, left]] = g_uv[[left, right]];
-                        let third_coeff =
-                            g_jet.pair_from_b_family(g_jet.ab_first, left, right, COEFF_SUPPORT_BW);
-                        g_auv[[left, right]] = eval_coeff4_at(&third_coeff, z_obs);
-                        g_auv[[right, left]] = g_auv[[left, right]];
-                    }
-                    let value = g_a * a_uv[[left, right]]
-                        + g_aa * a_u[left] * a_u[right]
-                        + g_au[left] * a_u[right]
-                        + g_au[right] * a_u[left]
-                        + g_uv[[left, right]];
-                    eta_uv[[left, right]] = value;
-                    eta_uv[[right, left]] = value;
-                }
-                BmsFlexRowOrder3FinalizerNode::Order2(
-                    BmsFlexRowOrder2FinalizerNode::ImplicitFirstComplete
-                    | BmsFlexRowOrder2FinalizerNode::ObservedScoreSensitivity { .. }
-                    | BmsFlexRowOrder2FinalizerNode::NegLogFirst { .. },
-                ) => {
-                    // The row context already owns the converged intercept;
-                    // score-z sensitivity and first-order output mutation
-                    // are not dependencies of a third contraction.
-                }
-                BmsFlexRowOrder3FinalizerNode::DirectionStart { .. } => {
-                    f_uv_dir[[0, 0]] = -dir[0] * marginal.mu3;
-                    a_dir = a_u.dot(dir);
-                    a_u_dir.assign(&a_uv.dot(dir));
-                    let g_dir_fixed = g_jet.directional_family(g_jet.first, dir, COEFF_SUPPORT_BHW);
-                    let g_a_dir_fixed =
-                        g_jet.directional_family(g_jet.a_first, dir, COEFF_SUPPORT_BW);
-                    let g_aa_dir_fixed =
-                        g_jet.directional_family(g_jet.aa_first, dir, COEFF_SUPPORT_BW);
-                    eta_dir = g_a * a_dir + eval_coeff4_at(&g_dir_fixed, z_obs);
-                    eta_u_dir.assign(&eta_uv.dot(dir));
-                    dg_a_dir = g_aa * a_dir + eval_coeff4_at(&g_a_dir_fixed, z_obs);
-                    dg_aa_dir = g_aaa * a_dir + eval_coeff4_at(&g_aa_dir_fixed, z_obs);
-                }
-                BmsFlexRowOrder3FinalizerNode::ImplicitDirectionalSecond {
-                    left, right, ..
-                } => {
-                    // The intercept `a(θ)` moves with the direction, so the
-                    // explicit (a-fixed) directional calibration moments must be
-                    // promoted to TOTAL directional derivatives before entering
-                    // the third-order IFT: `d/d_dir f = f_dir_explicit +
-                    // (∂f/∂a)·a_dir`. `∂f_a/∂a = f_aa`, `∂f_aa/∂a = f_aaa`,
-                    // `∂f_au[p]/∂a = f_aau[p]`, `∂f_uv[l,r]/∂a = f_auv[l,r]`.
-                    // Omitting this a-chain is the #2347 defect.
-                    let f_uv_dir_total = f_uv_dir[[left, right]] + f_auv[[left, right]] * a_dir;
-                    let f_au_dir_left = f_au_dir[left] + f_aau[left] * a_dir;
-                    let f_au_dir_right = f_au_dir[right] + f_aau[right] * a_dir;
-                    let f_aa_dir_total = f_aa_dir + f_aaa * a_dir;
-                    let f_a_dir_total = f_a_dir + f_aa * a_dir;
-                    let numerator = f_uv_dir_total
-                        + f_au_dir_left * a_u[right]
-                        + f_au[left] * a_u_dir[right]
-                        + f_au_dir_right * a_u[left]
-                        + f_au[right] * a_u_dir[left]
-                        + f_aa_dir_total * a_u[left] * a_u[right]
-                        + f_aa * (a_u_dir[left] * a_u[right] + a_u[left] * a_u_dir[right]);
-                    let value = -(numerator + f_a_dir_total * a_uv[[left, right]]) * inv_f_a;
-                    a_uv_dir[[left, right]] = value;
-                    a_uv_dir[[right, left]] = value;
-                }
-                BmsFlexRowOrder3FinalizerNode::ObservedDirectionalFirst { primary, .. } => {
-                    let coefficient = g_jet.param_directional_from_b_family(
-                        g_jet.ab_first,
-                        primary,
+            let a_dir = a_u.dot(dir);
+            let a_u_dir = a_uv.dot(dir);
+            let g_dir_fixed = g_jet.directional_family(g_jet.first, dir, COEFF_SUPPORT_BHW);
+            let g_a_dir_fixed = g_jet.directional_family(g_jet.a_first, dir, COEFF_SUPPORT_BW);
+            let g_aa_dir_fixed = g_jet.directional_family(g_jet.aa_first, dir, COEFF_SUPPORT_BW);
+            let g_dir = eval_coeff4_at(&g_dir_fixed, z_obs);
+            let g_a_dir = eval_coeff4_at(&g_a_dir_fixed, z_obs);
+            let g_aa_dir = eval_coeff4_at(&g_aa_dir_fixed, z_obs);
+            let eta_dir = g_a * a_dir + g_dir;
+            let eta_u_dir = eta_uv.dot(dir);
+            let dg_a_dir = g_aa * a_dir + g_a_dir;
+            let dg_aa_dir = g_aaa * a_dir + g_aa_dir;
+            let mut dg_au_dir = Array1::<f64>::zeros(r);
+            for u in 0..r {
+                let coeff =
+                    g_jet.param_directional_from_b_family(g_jet.ab_first, u, dir, COEFF_SUPPORT_BW);
+                dg_au_dir[u] = g_aau[u] * a_dir + eval_coeff4_at(&coeff, z_obs);
+            }
+
+            for u in 0..r {
+                for v in u..r {
+                    // Promote the explicit (a-fixed) directional calibration
+                    // moments to TOTAL directional derivatives through the
+                    // moving intercept root: `d/d_dir f = f_dir_explicit +
+                    // (∂f/∂a)·a_dir` with `∂f_a/∂a = f_aa`, `∂f_aa/∂a = f_aaa`,
+                    // `∂f_au[p]/∂a = f_aau[p]`, `∂f_uv[l,r]/∂a = f_auv[l,r]`
+                    // (#2347).
+                    let fuvd = f_uv_dir[dir_base + u * r + v] + f_auv[[u, v]] * a_dir;
+                    let f_au_dir_u = f_au_dir[dir_idx * r + u] + f_aau[u] * a_dir;
+                    let f_au_dir_v = f_au_dir[dir_idx * r + v] + f_aau[v] * a_dir;
+                    let f_aa_dir_total = f_aa_dir[dir_idx] + f_aaa * a_dir;
+                    let f_a_dir_total = f_a_dir[dir_idx] + f_aa * a_dir;
+                    let n_dir = fuvd
+                        + f_au_dir_u * a_u[v]
+                        + f_au[u] * a_u_dir[v]
+                        + f_au_dir_v * a_u[u]
+                        + f_au[v] * a_u_dir[u]
+                        + f_aa_dir_total * a_u[u] * a_u[v]
+                        + f_aa * (a_u_dir[u] * a_u[v] + a_u[u] * a_u_dir[v]);
+                    let a_uv_dir = -(n_dir + f_a_dir_total * a_uv[[u, v]]) * inv_f_a;
+                    let third_coeff = g_jet.pair_directional_from_bb_family(
+                        g_jet.bb_first,
+                        u,
+                        v,
                         dir,
                         COEFF_SUPPORT_BW,
                     );
-                    dg_au_dir[primary] =
-                        g_aau[primary] * a_dir + eval_coeff4_at(&coefficient, z_obs);
-                }
-                BmsFlexRowOrder3FinalizerNode::ObservedDirectionalSecond {
-                    left, right, ..
-                } => {
-                    let fixed = if left == 0 {
-                        0.0
-                    } else {
-                        let coefficient = g_jet.pair_directional_from_bb_family(
-                            g_jet.bb_first,
-                            left,
-                            right,
-                            dir,
-                            COEFF_SUPPORT_BW,
-                        );
-                        eval_coeff4_at(&coefficient, z_obs)
-                    };
-                    let dg_uv_dir = g_auv[[left, right]] * a_dir + fixed;
-                    let value = dg_a_dir * a_uv[[left, right]]
-                        + g_a * a_uv_dir[[left, right]]
-                        + dg_aa_dir * a_u[left] * a_u[right]
-                        + g_aa * (a_u_dir[left] * a_u[right] + a_u[left] * a_u_dir[right])
-                        + dg_au_dir[left] * a_u[right]
-                        + g_au[left] * a_u_dir[right]
-                        + dg_au_dir[right] * a_u[left]
-                        + g_au[right] * a_u_dir[left]
+                    let dg_uv_dir = g_auv[[u, v]] * a_dir + eval_coeff4_at(&third_coeff, z_obs);
+                    let eta_uv_dir = dg_a_dir * a_uv[[u, v]]
+                        + g_a * a_uv_dir
+                        + dg_aa_dir * a_u[u] * a_u[v]
+                        + g_aa * (a_u_dir[u] * a_u[v] + a_u[u] * a_u_dir[v])
+                        + dg_au_dir[u] * a_u[v]
+                        + g_au[u] * a_u_dir[v]
+                        + dg_au_dir[v] * a_u[u]
+                        + g_au[v] * a_u_dir[u]
                         + dg_uv_dir;
-                    eta_uv_dir[[left, right]] = value;
-                    eta_uv_dir[[right, left]] = value;
-                }
-                BmsFlexRowOrder3FinalizerNode::NegLogThird { left, right, .. } => {
-                    let value = u3 * eta_u[left] * eta_u[right] * eta_dir
-                        + k2 * (eta_uv[[left, right]] * eta_dir
-                            + eta_u[left] * eta_u_dir[right]
-                            + eta_u[right] * eta_u_dir[left])
-                        + u1 * eta_uv_dir[[left, right]];
-                    out[[left, right]] = value;
-                    out[[right, left]] = value;
+                    let val = u3 * eta_u[u] * eta_u[v] * eta_dir
+                        + k2 * (eta_uv[[u, v]] * eta_dir
+                            + eta_u[u] * eta_u_dir[v]
+                            + eta_u[v] * eta_u_dir[u])
+                        + u1 * eta_uv_dir;
+                    out[dir_idx][[u, v]] = val;
+                    out[dir_idx][[v, u]] = val;
                 }
             }
-            Ok(())
-        })?;
+        }
+
         Ok(out)
     }
 
@@ -4667,16 +4733,10 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Array1::from_vec(direction_adjoint))
     }
 
-    /// Accumulate the per-cell primary third-order Newton-assembly moments for
-    /// a batched directional contraction.
-    ///
-    /// Shared inner cell program of
-    /// [`Self::row_primary_third_contracted_with_moments`],
-    /// [`Self::row_primary_third_contracted_many_with_moments`], and
-    /// [`Self::row_primary_third_trace_many_with_moments`]. All consumers
-    /// interpret the same declarative Order2/Order3 node stream; only the
-    /// diagnostic labels threaded into the deviation-basis compiler differ.
-    pub(super) fn accumulate_primary_third_cell_moments(
+    /// The per-cell calibration moments of [`Self::flex_row_thirds`]: the
+    /// second-order ones, their intercept derivatives, and their derivatives
+    /// along each direction, from one Order2/Order3 node stream.
+    fn accumulate_primary_third_cell_moments(
         cells: &[CachedDenestedCellMoments],
         a: f64,
         b: f64,
@@ -4688,8 +4748,6 @@ impl BernoulliMarginalSlopeFamily {
         link_runtime: Option<&DeviationRuntime>,
         zero_family: &[[f64; 4]],
         row_dirs: &[Array1<f64>],
-        score_label: &str,
-        link_label: &str,
         f_a: &mut f64,
         f_aa: &mut f64,
         f_u: &mut Array1<f64>,
@@ -4758,7 +4816,7 @@ impl BernoulliMarginalSlopeFamily {
                     runtime,
                     h_range,
                     z_mid,
-                    score_label,
+                    "score-warp third direction",
                     |_, idx, basis_span| {
                         active.push(idx);
                         fill_score_basis_cell_coeff_jet(
@@ -4779,7 +4837,7 @@ impl BernoulliMarginalSlopeFamily {
                     runtime,
                     w_range,
                     u_mid,
-                    link_label,
+                    "link-wiggle third direction",
                     |_, idx, basis_span| {
                         active.push(idx);
                         fill_link_basis_cell_coeff_jet(
@@ -5039,56 +5097,6 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         Ok(())
-    }
-
-    pub(super) fn row_primary_third_trace_many_with_moments(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        row_dirs: &[Array1<f64>],
-        gram: &[f64],
-    ) -> Result<Vec<f64>, String> {
-        let r = cache.primary.total;
-        if row_dirs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if gram.len() != r * r {
-            return Err(format!(
-                "bernoulli marginal-slope row trace gram length {} != {}",
-                gram.len(),
-                r * r
-            ));
-        }
-        if let Some((idx, dir)) = row_dirs.iter().enumerate().find(|(_, dir)| dir.len() != r) {
-            return Err(format!(
-                "bernoulli marginal-slope row trace direction {idx} length {} != {r}",
-                dir.len()
-            ));
-        }
-        if row_dirs.len() > 1 {
-            let trace_gradient = self.row_primary_third_trace_gradient_with_moments(
-                row,
-                block_states,
-                cache,
-                row_ctx,
-                gram,
-            )?;
-            return Ok(row_dirs
-                .iter()
-                .map(|direction| trace_gradient.dot(direction))
-                .collect());
-        }
-
-        let third = self.row_primary_third_contracted_with_moments(
-            row,
-            block_states,
-            cache,
-            row_ctx,
-            &row_dirs[0],
-        )?;
-        Ok(vec![Self::row_primary_trace_contract(&third, gram)])
     }
 
     /// Fourth-derivative tensor contracted with two directions dir_u, dir_v:
