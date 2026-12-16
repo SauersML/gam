@@ -2183,6 +2183,13 @@ impl JeffreysArming for BoundedLinearFamily {
     }
 }
 
+fn expect_single_spec(specs: &[ParameterBlockSpec]) -> Result<(), String> {
+    match specs {
+        [_] => Ok(()),
+        _ => Err(format!("the bounded linear family has one block, not {}", specs.len())),
+    }
+}
+
 /// The dispersion `φ` of a Gaussian bounded fit, searched as `ln φ`.
 impl gam_problem::custom_family::OuterParameters<BoundedLinearFamily> for BoundedLinearFamily {
     fn domain(&self) -> gam_problem::custom_family::OuterParameterDomain {
@@ -2200,15 +2207,36 @@ impl gam_problem::custom_family::OuterParameters<BoundedLinearFamily> for Bounde
 }
 
 impl BoundedLinearFamily {
-    /// This family without the prior of its bounded coefficients. What is left scales with `1/φ`,
-    /// so in `ln φ` the first derivative of all its parts is minus the part and the second is the
-    /// part itself.
-    fn rows_alone(&self) -> Self {
+    /// This family without the prior of its bounded coefficients, if all of `axes` are the
+    /// dispersion. What is left scales with `1/φ`, so in `ln φ` the first derivative of all its
+    /// parts is minus the part and the second is the part itself.
+    fn rows_along_dispersion(
+        &self,
+        layout: &crate::custom_family::CustomFamilyHyperLayout,
+        axes: &[usize],
+    ) -> Option<Self> {
+        if axes.iter().any(|&psi| layout.family_axis(psi) != Some(0)) {
+            return None;
+        }
         let mut rows = self.clone();
         for term in &mut rows.bounded_terms {
             term.prior = BoundedCoefficientPriorSpec::Shrinkage;
         }
-        rows
+        Some(rows)
+    }
+
+    /// `f` along every latent coefficient axis.
+    fn along_latent_axes(
+        latent: &Array1<f64>,
+        f: impl Fn(&Array1<f64>) -> Result<Option<Array2<f64>>, String>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        (0..latent.len())
+            .map(|axis| {
+                let mut direction = Array1::<f64>::zeros(latent.len());
+                direction[axis] = 1.0;
+                f(&direction)
+            })
+            .collect()
     }
 
     /// The rows' misfit `RSS/2φ`, and how many rows carry weight.
@@ -2246,11 +2274,12 @@ impl CustomFamily for BoundedLinearFamily {
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if specs.len() != 1 || hyper_layout.family_axis(psi_index) != Some(0) {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
             return Ok(None);
-        }
+        };
         let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (observed, hessian, gradient, _) = self.rows_alone().evaluation_from_latent(latent)?;
+        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
         let (misfit, rows) = Self::gaussian_misfit(&observed);
         Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
             objective_psi: 0.5 * rows - misfit,
@@ -2268,12 +2297,13 @@ impl CustomFamily for BoundedLinearFamily {
         psi_index_i: usize,
         psi_index_j: usize,
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        let axes = [psi_index_i, psi_index_j].map(|psi| hyper_layout.family_axis(psi));
-        if specs.len() != 1 || axes != [Some(0), Some(0)] {
+        expect_single_spec(specs)?;
+        let axes = [psi_index_i, psi_index_j];
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &axes) else {
             return Ok(None);
-        }
+        };
         let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (observed, hessian, gradient, _) = self.rows_alone().evaluation_from_latent(latent)?;
+        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
         Ok(Some(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
             objective_psi_psi: Self::gaussian_misfit(&observed).0,
             score_psi_psi: -gradient,
@@ -2290,13 +2320,53 @@ impl CustomFamily for BoundedLinearFamily {
         psi_index: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        if specs.len() != 1 || hyper_layout.family_axis(psi_index) != Some(0) {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
             return Ok(None);
-        }
-        let drift = self
-            .rows_alone()
-            .exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)?;
+        };
+        let drift =
+            rows.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)?;
         Ok(drift.map(|drift| -drift))
+    }
+
+    fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_index: usize,
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
+            return Ok(None);
+        };
+        Self::along_latent_axes(d_beta_flat, |axis| {
+            let second = rows.exact_newton_joint_hessiansecond_directional_derivative(
+                block_states,
+                d_beta_flat,
+                axis,
+            )?;
+            Ok(second.map(|second| -second))
+        })
+    }
+
+    fn exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        expect_single_spec(specs)?;
+        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_i, psi_j]) else {
+            return Ok(None);
+        };
+        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
+        Self::along_latent_axes(latent, |axis| {
+            rows.exact_newton_joint_hessian_directional_derivative(block_states, axis)
+        })
     }
 
     // A bounded coefficient can run to its bound on separated data. The
