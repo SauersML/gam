@@ -5,7 +5,7 @@
 use super::*;
 use crate::bms::{
     DeviationPrepared, EmpiricalZGrid, LatentLawConsumed, LatentMeasureCalibration,
-    LatentMeasureKind,
+    LatentMeasureKind, empirical_measure_sensitivity::EmpiricalZGridBuild,
 };
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
@@ -20,6 +20,8 @@ use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identific
 pub(super) struct ChosenLatentLaw {
     pub(super) calibrations: Vec<LatentMeasureCalibration>,
     pub(super) measures: Vec<LatentMeasureKind>,
+    /// [`SurvivalLatentScoreCalibration::primary_build`] of the chosen law.
+    pub(super) primary_build: Option<EmpiricalZGridBuild>,
     pub(super) consumed: LatentLawConsumed,
 }
 
@@ -236,6 +238,7 @@ fn chosen_calibration(
         per_score_measure: chosen.measures,
         consumed: chosen.consumed,
         moving_law: None,
+        primary_build: chosen.primary_build,
         raw_scores,
         conditioning,
     })

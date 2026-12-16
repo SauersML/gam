@@ -1534,6 +1534,60 @@ pub(crate) fn anchor_first_derivatives(
     Ok((a_q, a_b))
 }
 
+/// The derivatives of the anchor, and of its partials a row's gradient reads, in one node `u_k`
+/// of its law at fixed weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AnchorNodeDerivatives {
+    pub(crate) a_u: f64,
+    pub(crate) a_qu: f64,
+    pub(crate) a_bu: f64,
+    pub(crate) a_qqu: f64,
+    pub(crate) a_qbu: f64,
+}
+
+/// [`AnchorNodeDerivatives`] at every node of the law, in node order (gam#2484).
+///
+/// Differentiating `Σ_k w_k Φ(∓η_k) = Φ(∓q)` in `u_k` gives `α_{u_k} = −b·ω_k` with the density
+/// weights `ω` of [`AnchorDensity`], so every further derivative is one of `ω_k`. With
+/// `v_k = u_k − ū`, `η̄ = α + b·ū` and the central moments `m_n = Σ_k ω_k v_k^n`,
+///
+/// ```text
+///   (log ω_k)_q  = −α_q·b·v_k,          (log ω_k)_qq = −α_qq·b·v_k − α_q²·b²·m_2,
+///   (log ω_k)_b  = b·m_2 − η_k·v_k,     (log ω_k)_qb = −α_qb·b·v_k − α_q·(v_k + b·(η̄·m_2 + b·m_3)).
+/// ```
+pub(crate) fn anchor_node_derivatives(
+    anchor: &AnchorDerivatives,
+    b: f64,
+    grid: AnchorGrid<'_>,
+) -> Result<Vec<AnchorNodeDerivatives>, String> {
+    let AnchorDerivatives { alpha, a_q, a_qq, a_qb, .. } = *anchor;
+    let density = AnchorDensity::at(alpha, b, grid)?;
+    let mean_node = density.mean_node(grid);
+    let mean_index = alpha + b * mean_node;
+    let nodes = || {
+        let weighted = density.weights().iter().zip(grid.nodes);
+        weighted.map(move |(&weight, &u)| (weight, u - mean_node))
+    };
+    let (second, third) = nodes().fold((0.0, 0.0), |(second, third), (weight, v)| {
+        (second + weight * v * v, third + weight * v * v * v)
+    });
+    Ok(nodes()
+        .map(|(weight, v)| {
+            let log_q = -a_q * b * v;
+            let log_b = b * second - (mean_index + b * v) * v;
+            let log_qq = -a_qq * b * v - a_q * a_q * b * b * second;
+            let log_qb = -a_qb * b * v - a_q * (v + b * (mean_index * second + b * third));
+            AnchorNodeDerivatives {
+                a_u: -b * weight,
+                a_qu: -b * weight * log_q,
+                a_bu: -weight * (1.0 + b * log_b),
+                a_qqu: -b * weight * (log_q * log_q + log_qq),
+                a_qbu: -weight * (log_q + b * (log_q * log_b + log_qb)),
+            }
+        })
+        .collect())
+}
+
 /// The order of the table a root slot keeps in full. The order-≤4 carriers read
 /// `α` through order four and the exit rate `α̇₁ = α_q·q̇₁` through order four,
 /// which is `α` through order five.
@@ -2969,6 +3023,39 @@ mod anchor_tests {
                 assert!((d.a_qqb - fd_qbq).abs() < 1e-5 * (1.0 + fd_qbq.abs()), "q={q} b={b}: α_qqb {} vs fd(qb,q) {fd_qbq}", d.a_qqb);
                 assert!((d.a_qbb - fd_qbb).abs() < 1e-5 * (1.0 + fd_qbb.abs()), "q={q} b={b}: α_qbb {} vs fd {fd_qbb}", d.a_qbb);
                 assert!((d.a_bbb - fd_bbb).abs() < 1e-5 * (1.0 + fd_bbb.abs()), "q={q} b={b}: α_bbb {} vs fd {fd_bbb}", d.a_bbb);
+            }
+        }
+    }
+
+    /// The derivatives in a node of the law match central differences of the anchor solved on
+    /// the moved law.
+    #[test]
+    fn node_derivatives_match_finite_differences_2484() {
+        let grid = skewed_grid();
+        let h = 1e-4;
+        for &(q, b) in &[(-1.4, -0.8), (-0.2, 0.7), (0.5, 0.0), (1.9, 1.5)] {
+            let anchor = solve_derivatives(q, b, grid.view()).expect("derivatives");
+            let nodes = anchor_node_derivatives(&anchor, b, grid.view()).expect("node derivatives");
+            for k in [3, 12, 20, 33] {
+                let at = |step: f64| {
+                    let mut moved = grid.clone();
+                    moved.nodes[k] += step;
+                    solve_derivatives(q, b, moved.view()).expect("moved law")
+                };
+                let (up, down) = (at(h), at(-h));
+                for (name, analytic, up, down) in [
+                    ("α", nodes[k].a_u, up.alpha, down.alpha),
+                    ("α_q", nodes[k].a_qu, up.a_q, down.a_q),
+                    ("α_b", nodes[k].a_bu, up.a_b, down.a_b),
+                    ("α_qq", nodes[k].a_qqu, up.a_qq, down.a_qq),
+                    ("α_qb", nodes[k].a_qbu, up.a_qb, down.a_qb),
+                ] {
+                    let difference = (up - down) / (2.0 * h);
+                    assert!(
+                        (analytic - difference).abs() < 1e-6,
+                        "q={q} b={b} node {k}: ∂{name}/∂u {analytic} vs {difference}"
+                    );
+                }
             }
         }
     }

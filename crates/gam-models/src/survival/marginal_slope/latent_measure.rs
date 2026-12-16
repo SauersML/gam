@@ -39,6 +39,7 @@ use super::*;
 use crate::bms::{
     EmpiricalLatentMeasureSupport, LatentLawConsumed, LatentMeasureCalibration, LatentMeasureKind,
     LatentMeasureSpec, LatentZConditionalCalibration, MovingLawArm, build_latent_measure_decision,
+    empirical_measure_sensitivity::EmpiricalZGridBuild,
     estimated_latent_law,
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
@@ -72,6 +73,9 @@ pub(crate) struct SurvivalLatentScoreCalibration {
     /// With one score whose law moves on the span, the moving-law certificate's
     /// candidates (gam#2926), taken at the converged fit; `None` otherwise.
     pub(crate) moving_law: Option<Box<crate::bms::moving_law_rule::MovingLawCandidates>>,
+    /// How the primary score's law was compressed from its calibrated residual; `None` for a law
+    /// no first stage moves.
+    pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     /// The (normalised, pre-calibration) latent scores the gate was handed.
     pub(crate) raw_scores: Array2<f64>,
     /// The conditioning span `a(C)` the conditional branch used, when it was
@@ -247,6 +251,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
             },
             certificate_laws: vec![None; k],
             moving_law: None,
+            primary_build: None,
             raw_scores: spec.z.clone(),
             conditioning: None,
         });
@@ -285,6 +290,7 @@ pub(crate) fn resolve_survival_latent_score_calibration(
         consumed,
         certificate_laws: resolved.per_score_certificate_law,
         moving_law: resolved.moving_law,
+        primary_build: resolved.primary_build,
         raw_scores: resolved.raw_scores,
         conditioning: resolved.conditioning,
     })
@@ -303,6 +309,7 @@ pub(crate) struct ResolvedLatentScoreCalibration {
     pub(crate) per_score_certificate_law: Vec<Option<crate::bms::EmpiricalZGrid>>,
     /// The moving-law certificate's candidates of a single moving score.
     pub(crate) moving_law: Option<Box<crate::bms::moving_law_rule::MovingLawCandidates>>,
+    pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     pub(crate) raw_scores: Array2<f64>,
     pub(crate) calibrated_scores: Array2<f64>,
     pub(crate) conditioning: Option<std::sync::Arc<Array2<f64>>>,
@@ -330,6 +337,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
     let mut consumed = Vec::with_capacity(k);
     let mut certificate_laws = Vec::with_capacity(k);
     let mut moving_law = None;
+    let mut primary_build = None;
     let mut calibrated_scores = scores.clone();
     for col in 0..k {
         let raw = scores.column(col).to_owned();
@@ -423,6 +431,9 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
             );
         }
         calibrated_scores.column_mut(col).assign(&calibrated);
+        if col == 0 {
+            primary_build = decision.empirical_build;
+        }
         calibrations.push(decision.calibration);
         measures.push(decision.kind);
         consumed.push(decision.consumed);
@@ -437,6 +448,7 @@ pub(crate) fn resolve_latent_score_calibration_from_parts(
         per_score_consumed: consumed,
         per_score_certificate_law: certificate_laws,
         moving_law,
+        primary_build,
         raw_scores,
         calibrated_scores,
         conditioning,

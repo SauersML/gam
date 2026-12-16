@@ -230,6 +230,7 @@ fn solve_once(
             &family,
             calibration,
             &mut solved.fit,
+            latent.calibration.primary_build.as_ref(),
             latent.calibration.raw_scores.column(0),
             conditioning.view(),
         )

@@ -255,6 +255,7 @@ pub(super) fn certify_closed_form(
                         .into_iter()
                         .map(|grid| LatentMeasureKind::GlobalEmpirical { grid })
                         .collect(),
+                    primary_build: None,
                     consumed: LatentLawConsumed::EstimatedGlobalByResidual {
                         evidence: evidence.clone(),
                         adequacy: adequacy.clone(),
@@ -359,6 +360,7 @@ pub(super) fn certify_moving_law(
         law: ChosenLatentLaw {
             calibrations: vec![decision.calibration],
             measures: vec![decision.kind],
+            primary_build: decision.empirical_build,
             consumed: decision.consumed,
         },
         hints,

@@ -261,7 +261,8 @@ pub(crate) fn mixed_in_z_from_feature_derivatives<const P: usize>(
     mixed
 }
 
-/// The frame's dependence on the latent score value itself.
+/// The frame's dependence on one scalar beside its primaries: the row's latent score, or a node
+/// of the law its anchors are solved on.
 pub(crate) struct ScoreSensitivity<const P: usize> {
     /// `∂feature/∂z_sum`, per feature.
     pub(crate) feature: [f64; RIGID_FEATURE_DIMENSION],
@@ -833,6 +834,55 @@ impl AnchoredStaticSlopeGeometry {
             add(PRIMARY_QD1, PRIMARY_SLOPE, gd * state.exit.a_qb * s);
             add(PRIMARY_SLOPE, PRIMARY_SLOPE, gd * state.exit.a_qbb * s2 * qd1);
         }
+    }
+
+    /// `∂/∂u_k` of the row NLL's primary gradient at every node `u_k` of the row's law, the row's
+    /// own score held fixed (gam#2484). The nodes reach the row through its two anchors alone.
+    pub(crate) fn row_primary_mixed_in_law(
+        primaries: &[f64; STATIC_SLOPE_PRIMARIES],
+        inputs: &RigidRowInputs,
+    ) -> Result<Vec<[f64; STATIC_SLOPE_PRIMARIES]>, String> {
+        const P: usize = STATIC_SLOPE_PRIMARIES;
+        let state = Self::solve_row(primaries, inputs)?;
+        let (_, gradient, hessian) = Self::program_order2(&state, primaries, inputs)?;
+        let jacobian = Self::jacobian_from(&state, primaries, inputs);
+        let nodes = |anchor: &AnchorDerivatives| {
+            anchor_node_derivatives(anchor, state.observed_slope, Self::context(inputs).grid)
+        };
+        let exit = nodes(&state.exit)?;
+        let entry = if inputs.wi_entry == 0.0 {
+            vec![AnchorNodeDerivatives::default(); exit.len()]
+        } else {
+            nodes(&state.entry)?
+        };
+        let s = inputs.probit_scale;
+        let qd1 = primaries[PRIMARY_QD1];
+        Ok(entry
+            .iter()
+            .zip(&exit)
+            .map(|(entry, exit)| {
+                let mut feature = [0.0; RIGID_FEATURE_DIMENSION];
+                feature[FEATURE_Q0] = entry.a_u;
+                feature[FEATURE_Q1] = exit.a_u;
+                feature[FEATURE_QD1] = exit.a_qu * qd1;
+                let mut moved = [[0.0; P]; RIGID_FEATURE_DIMENSION];
+                moved[FEATURE_Q0][PRIMARY_Q0] = entry.a_qu;
+                moved[FEATURE_Q0][PRIMARY_SLOPE] = entry.a_bu * s;
+                moved[FEATURE_Q1][PRIMARY_Q1] = exit.a_qu;
+                moved[FEATURE_Q1][PRIMARY_SLOPE] = exit.a_bu * s;
+                moved[FEATURE_QD1][PRIMARY_Q1] = exit.a_qqu * qd1;
+                moved[FEATURE_QD1][PRIMARY_QD1] = exit.a_qu;
+                moved[FEATURE_QD1][PRIMARY_SLOPE] = exit.a_qbu * s * qd1;
+                mixed_in_z_from_feature_derivatives(
+                    &gradient,
+                    &hessian,
+                    &jacobian,
+                    Self::active_feature_count,
+                    Self::active_feature,
+                    &ScoreSensitivity { feature, jacobian: moved },
+                )
+            })
+            .collect())
     }
 
     /// How many features primary `axis` reaches.

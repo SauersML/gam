@@ -6735,6 +6735,57 @@ fn current_scalars_use_the_vector_covariance_scale_at_k_two_2473() {
     }
 }
 
+/// On a law compressed from the scores, moving one score also moves the nodes every row is
+/// anchored on, and `rigid_score_zeta_sensitivity` is the whole derivative of the β-score
+/// (gam#2484). Without the law's compression record it refuses.
+#[test]
+fn score_sensitivity_follows_the_law_compressed_from_the_scores_2484() {
+    let n = 40;
+    let at = |scores: &Array1<f64>| {
+        let mut family = make_block_psi_test_family(n);
+        family.z = Arc::new(scores.clone().insert_axis(Axis(1)));
+        family.gaussian_frailty_sd = Some(0.6);
+        family.entry_at_origin = Arc::new(Array1::from_shape_fn(n, |row| row % 4 == 0));
+        let build = crate::bms::empirical_measure_sensitivity::build_empirical_z_grid_with_alpha(
+            scores.view(),
+            family.weights.view(),
+            9,
+            "law compressed from the test scores",
+        )
+        .expect("compress the scores");
+        let kind = crate::bms::LatentMeasureKind::GlobalEmpirical { grid: build.grid.clone() };
+        family.latent_law = SurvivalLatentLaw::from_kind(&kind, n).expect("law").map(Arc::new);
+        let states = block_psi_test_block_states(&family, 0.3, 1.4);
+        (family, states, build)
+    };
+    let score = |scores: &Array1<f64>| {
+        let (family, states, _) = at(scores);
+        let composition = family.row_composition(&states).expect("composition");
+        composition.joint_gradient().expect("gradient").1
+    };
+    let scores = make_block_psi_test_family(n).z.column(0).mapv(|z| (1.3 * z).exp() - 1.2);
+    let (family, states, build) = at(&scores);
+    let (sensitivity, influence) = family
+        .rigid_score_zeta_sensitivity(&states, 2, Some(&build))
+        .expect("the law's record makes it differentiable");
+    assert!(influence.is_some_and(|influence| influence.dim() == (n, 2)));
+    let h = 1e-4;
+    for row in 0..n {
+        let moved = |step: f64| {
+            let mut scores = scores.clone();
+            scores[row] += step;
+            score(&scores)
+        };
+        let difference = (moved(h) - moved(-h)) / (2.0 * h);
+        for a in 0..2 {
+            let label = format!("d(score_{a})/dζ_{row}");
+            let tolerance = 1e-5 * (1.0 + difference[a].abs());
+            assert_close(sensitivity[[row, a]], difference[a], tolerance, &label);
+        }
+    }
+    assert!(family.rigid_score_zeta_sensitivity(&states, 2, None).is_err());
+}
+
 /// `rigid_row_primary_mixed_in_z` must equal a central finite difference of the
 /// canonical row program's PRIMARY gradient in the latent score (gam#2768).
 ///
