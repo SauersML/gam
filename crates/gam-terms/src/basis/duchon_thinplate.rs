@@ -3871,6 +3871,17 @@ mod knot_selection_tie_break_cost_tests {
         );
     }
 
+    /// More knots than distinct points: each point once, and then the selection ends.
+    #[test]
+    fn more_knots_than_distinct_points_select_each_point_once() {
+        let points = [[0.0, 0.0], [3.0, 0.5], [1.0, 2.0], [-2.0, 1.0]];
+        let data = Array2::from_shape_fn((40, 2), |(row, col)| points[row % 4][col]);
+        let chosen = select_with_profile_count(&data, 10);
+        let mut selected: Vec<usize> = chosen.rows.iter().map(|row| row % 4).collect();
+        selected.sort_unstable();
+        assert_eq!(selected, [0, 1, 2, 3]);
+    }
+
     /// The public `Array2` surface must be exactly the rows the observer-carrying
     /// path selects, in the same order — the observer variant is the production
     /// code, not a parallel implementation.
