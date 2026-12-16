@@ -146,12 +146,14 @@ CASES = [
     Case("duchon_1d_default_n1500", two_waves, 0.07, 1500, "y ~ duchon(x)", mgcv("y ~ s(x, bs = 'ds', k = 30, m = c(2, 0))"), 0.12),
     Case("duchon_1d_eight_waves_k50", eight_waves, 0.1, 500, "y ~ duchon(x, centers=50)", mgcv("y ~ s(x, bs = 'ds', k = 50, m = c(2, 0))"), 0.08),
     Case("duchon_1d_eight_waves_k20", eight_waves, 0.1, 500, "y ~ duchon(x, centers=20)", mgcv("y ~ s(x, bs = 'ds', k = 20, m = c(2, 0))"), 0.75),
-    # power=0 is the thin-plate kernel, which is also mgcv's.
+    Case("duchon_1d_eight_waves_default", eight_waves, 0.1, 500, "y ~ duchon(x)", mgcv("y ~ s(x, bs = 'ds', m = c(2, 0))"), 0.75),
     Case("matern_nu1.5", damped_wave, 0.08, 160, "y ~ matern(x, nu=1.5, k=18)", mgcv("y ~ s(x, bs = 'gp', k = 18, m = 3)"), 0.045),
     Case("matern_nu2.5", damped_wave, 0.08, 160, "y ~ matern(x, nu=2.5, k=18)", mgcv("y ~ s(x, bs = 'gp', k = 18, m = 4)"), 0.045),
     Case("matern_nu3.5", damped_wave, 0.08, 160, "y ~ matern(x, nu=3.5, k=18)", mgcv("y ~ s(x, bs = 'gp', k = 18, m = 5)"), 0.045),
     Case("thin_plate_2d", product_wave, 0.05, 400, "y ~ s(x, z, bs='tps', k=30)", mgcv("y ~ s(x, z, bs = 'tp', k = 30)"), 0.05, (UNIT, UNIT)),
     Case("duchon_2d_k49", bumps, 0.1, 400, "y ~ duchon(x, z, k=49)", mgcv("y ~ s(x, z, bs = 'ds', k = 49, m = c(2, 0))"), 0.15, (UNIT, UNIT)),
+    # power=0 is the thin-plate kernel, which is also mgcv's; the default is cubic.
+    Case("duchon_2d_power0", bumps, 0.1, 400, "y ~ duchon(x, z, k=49, power=0)", mgcv("y ~ s(x, z, bs = 'ds', k = 49, m = c(2, 0))"), 0.15, (UNIT, UNIT)),
     Case("duchon_2d_default_n400", bumps, 0.1, 400, "y ~ duchon(x, z)", mgcv("y ~ s(x, z, bs = 'ds', k = 49, m = c(2, 0))"), 0.15, (UNIT, UNIT)),
     Case("duchon_2d_default_n1500", bumps, 0.1, 1500, "y ~ duchon(x, z)", mgcv("y ~ s(x, z, bs = 'ds', k = 49, m = c(2, 0))"), 0.15, (UNIT, UNIT), 4),
     Case("tensor_2d", product_wave, 0.1, 300, "y ~ te(x, z, k=7)", mgcv("y ~ te(x, z, k = 7)"), 0.1, (UNIT, UNIT)),
