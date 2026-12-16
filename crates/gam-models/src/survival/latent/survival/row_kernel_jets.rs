@@ -1651,17 +1651,6 @@ fn latent_certified_cumulants<const M: usize>(
     Ok(certificates)
 }
 
-/// A one-pass analytic lift of a latent kernel sum into an order-specific jet.
-///
-/// `suffixes` describes the nilpotent parts carried by the requested scalar:
-/// `[]` for the ordinary order-two base, `[u]` for the `OneSeed` epsilon part,
-/// and `[u]`, `[v]`, `[u,v]` for the three non-base `TwoSeed` parts.  For each
-/// part we differentiate the SAME kernel-term program in the canonical
-/// highest-slot-to-lowest-slot order used by the test reference's subset
-/// cache. Every requested raw derivative is therefore assembled by the
-/// same recurrence, accumulation order, and signed-log reduction as its oracle.
-/// The expensive quadrature bundle is then evaluated ONCE at the maximum `k`
-/// required by the complete output instead of once per Hessian cell.
 /// The kernel rung ceiling one lift needs.
 ///
 /// Every emitted part carries a full order-two base, so the largest requested
@@ -1735,6 +1724,13 @@ fn latent_kernel_sum_base<const K: usize>(
     Ok((bundle, base_log_sum))
 }
 
+/// A one-pass analytic lift of a latent kernel sum into an order-specific jet.
+///
+/// `suffixes` describes the nilpotent parts carried by the requested scalar:
+/// `[]` for the ordinary order-two base, `[u]` for the `OneSeed` epsilon part,
+/// and `[u]`, `[v]`, `[u,v]` for the three non-base `TwoSeed` parts. Each part
+/// differentiates the same kernel-term list, highest slot first. The kernels
+/// are integrated once, at the largest `k` any part needs.
 fn latent_kernel_sum_order2_parts<const K: usize>(
     quadctx: &QuadratureContext,
     base_terms: &[LatentKernelPrimaryTerm],
