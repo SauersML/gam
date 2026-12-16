@@ -6,7 +6,7 @@ from functools import lru_cache
 from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
-from ._cuda import assert_no_cuda_library_conflicts, cuda_diagnostics, prepare_cuda_libraries
+from .cuda import cuda_diagnostics, load_cuda_libraries
 
 if TYPE_CHECKING:
     from ._rust_module import RustModule
@@ -70,8 +70,7 @@ def rust_module() -> RustModule:
 
 @lru_cache(maxsize=1)
 def _load_rust_module() -> RustModule:
-    prepare_cuda_libraries()
-    assert_no_cuda_library_conflicts("importing gamfit._rust")
+    load_cuda_libraries()
     try:
         module = importlib.import_module("gamfit._rust")
     except ImportError as exc:  # pragma: no cover - import environment specific
@@ -79,7 +78,6 @@ def _load_rust_module() -> RustModule:
             "gamfit._rust is not available. Build or install the package with maturin first."
         ) from exc
     _normalize_rust_exception_modules(module)
-    assert_no_cuda_library_conflicts("using gamfit._rust")
     return cast("RustModule", module)
 
 

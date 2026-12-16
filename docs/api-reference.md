@@ -88,17 +88,7 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.cuda.format_cuda_diagnostics
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.cuda.cuda_subprocess_env
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.cuda.cuda_subprocess_library_dirs
     options:
       show_root_heading: true
       heading_level: 3

@@ -10,10 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, overload
 from ._binding import RustExtensionUnavailableError, extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from ._cuda import cuda_diagnostics as _cuda_diagnostics
-from ._cuda import cuda_subprocess_env as _cuda_subprocess_env
-from ._cuda import cuda_subprocess_library_dirs as _cuda_subprocess_library_dirs
-from ._cuda import format_cuda_diagnostics as _format_cuda_diagnostics
 from ._exceptions import map_exception
 from ._fit_request import fit_request, penalty_documents
 from ._model import Model
@@ -255,42 +251,6 @@ def build_info() -> dict[str, Any]:
     True
     """
     return extension_status()
-
-
-def cuda_diagnostics() -> dict[str, object]:
-    """Return CUDA loader diagnostics without forcing Rust GPU dispatch.
-
-    Returns
-    -------
-    dict
-        Loader paths, discovered CUDA libraries, and availability flags.
-    """
-
-    return _cuda_diagnostics()
-
-
-def cuda_subprocess_library_dirs() -> tuple[str, ...]:
-    """Return packaged CUDA wheel library directories for subprocess launchers."""
-
-    return _cuda_subprocess_library_dirs()
-
-
-def cuda_subprocess_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return ``env`` with packaged CUDA wheel dirs prepended to ``LD_LIBRARY_PATH``.
-
-    Parameters
-    ----------
-    env:
-        Base environment mapping. ``None`` starts from an empty mapping.
-    """
-
-    return _cuda_subprocess_env(env)
-
-
-def format_cuda_diagnostics() -> str:
-    """Return CUDA loader diagnostics as stable, grep-friendly text."""
-
-    return _format_cuda_diagnostics()
 
 
 def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
