@@ -1,11 +1,11 @@
 //! Workflow detection gate for the O(n log n) multiresolution residual-cascade
 //! fast path (#1032).
 //!
-//! The cascade is a DIFFERENT posterior from the Duchon/Matérn term it stands
+//! The cascade is a DIFFERENT posterior from the Matérn term it stands
 //! in for (a multilevel Wendland frame, not the reduced-rank radial kernel), so
 //! the cascade fast path must NEVER silently replace an eligible term. It is
 //! allowed to fire ONLY on its structural signature: a single scattered
-//! Gaussian-identity radial smooth (`duchon`/`matern`) over 2–3 coordinates,
+//! Gaussian-identity radial smooth (`matern`) over 2–3 coordinates,
 //! and ONLY once `n` is past the derived dense-kernel cliff (the dense radial
 //! basis saturated at its center cap). Below the cliff the dense path is both
 //! exact-posterior and cheap, so the cascade must fall through and preserve the
@@ -16,8 +16,8 @@
 //! it (`residual_cascade_fast_path`). Below the cliff the full fast path is
 //! `None` for every input, so the structural negatives are asserted against the
 //! structural predicate directly (#3550): each negative differs from the
-//! eligible positive control `y ~ duchon(x1, x2)` in exactly one guard, so
-//! deleting that guard turns the negative red. The below-cliff duchon is the
+//! eligible positive control `y ~ matern(x1, x2)` in exactly one guard, so
+//! deleting that guard turns the negative red. The below-cliff matern is the
 //! single witness for the size gate. The positive (cliff-scale) route is
 //! exercised by the in-test dense-kernel oracle in
 //! `tests/residual_cascade_certification.rs`, which certifies the cascade
@@ -83,35 +83,41 @@ fn structural_signature(
 }
 
 #[test]
-fn scattered_duchon_positive_control_passes_structural_predicate() {
+fn scattered_matern_positive_control_passes_structural_predicate() {
     // The eligible shape every negative below differs from in one guard.
     let data = sample_2d(800);
-    let signature = structural_signature("y ~ duchon(x1, x2)", &data, &gaussian_config())
-        .expect("a single Gaussian-identity scattered 2-D duchon is structurally eligible");
+    let signature = structural_signature("y ~ matern(x1, x2)", &data, &gaussian_config())
+        .expect("a single Gaussian-identity scattered 2-D matern is structurally eligible");
     assert_eq!(signature.feature_cols.len(), 2);
     assert!(signature.requested_sobolev_order.is_finite());
 }
 
 #[test]
-fn small_n_scattered_duchon_falls_through_to_dense() {
-    // A scattered 2-D duchon below the dense-kernel cliff: the dense radial
+fn a_duchon_smooth_stays_on_the_dense_route() {
+    let data = sample_2d(800);
+    assert!(structural_signature("y ~ duchon(x1, x2)", &data, &gaussian_config()).is_none());
+}
+
+#[test]
+fn small_n_scattered_matern_falls_through_to_dense() {
+    // A scattered 2-D matern below the dense-kernel cliff: the dense radial
     // posterior is both exact and cheap here, so the cascade — a DIFFERENT
     // posterior — must NOT swap it. Falling through preserves the user's model.
     // The request is structurally eligible, so the size gate alone refuses it.
     let data = sample_2d(800);
     let cfg = gaussian_config();
-    let mat = materialize("y ~ duchon(x1, x2)", &data, &cfg).expect("materialize");
+    let mat = materialize("y ~ matern(x1, x2)", &data, &cfg).expect("materialize");
     let FitRequest::Standard(request) = mat.request else {
-        panic!("duchon must materialize as a standard request");
+        panic!("matern must materialize as a standard request");
     };
     assert!(residual_cascade_structural_signature(&request).is_some());
     assert!(
         residual_cascade_fast_path(&request).is_none(),
-        "a below-cliff scattered duchon must fall through to the dense path \
+        "a below-cliff scattered matern must fall through to the dense path \
          (the cascade is a different posterior; it may not silently swap it)"
     );
     let routed =
-        fit_residual_cascade_from_formula("y ~ duchon(x1, x2)", &data, &cfg).expect("materialize");
+        fit_residual_cascade_from_formula("y ~ matern(x1, x2)", &data, &cfg).expect("materialize");
     assert!(routed.is_none());
 }
 
@@ -123,7 +129,7 @@ fn non_gaussian_family_fails_structural_predicate() {
     // difference.
     let data = sample_2d_with(800, true);
     assert!(
-        structural_signature("y ~ duchon(x1, x2)", &data, &gaussian_config()).is_some(),
+        structural_signature("y ~ matern(x1, x2)", &data, &gaussian_config()).is_some(),
         "the count design is structurally eligible under the Gaussian family"
     );
     let cfg = FitConfig {
@@ -131,7 +137,7 @@ fn non_gaussian_family_fails_structural_predicate() {
         ..FitConfig::default()
     };
     assert!(
-        structural_signature("y ~ duchon(x1, x2)", &data, &cfg).is_none(),
+        structural_signature("y ~ matern(x1, x2)", &data, &cfg).is_none(),
         "a non-Gaussian family must never route through the cascade"
     );
 }
@@ -140,7 +146,7 @@ fn non_gaussian_family_fails_structural_predicate() {
 fn one_dimensional_smooth_fails_structural_predicate() {
     let data = sample_2d(800);
     assert!(
-        structural_signature("y ~ duchon(x1)", &data, &gaussian_config()).is_none(),
+        structural_signature("y ~ matern(x1)", &data, &gaussian_config()).is_none(),
         "a 1-D smooth must fall through (cascade domain is d ∈ {{2,3}})"
     );
 }
@@ -162,13 +168,13 @@ fn extra_linear_term_fails_structural_predicate() {
     // term means the dense additive machinery must own the fit.
     let data = sample_2d(800);
     assert!(
-        structural_signature("y ~ x1 + duchon(x1, x2)", &data, &gaussian_config()).is_none(),
+        structural_signature("y ~ x1 + matern(x1, x2)", &data, &gaussian_config()).is_none(),
         "a smooth + linear term must fall through to the dense path"
     );
 }
 
 /// `fit_from_formula` auto-route NEGATIVE (#1032): a below-cliff scattered
-/// duchon must NOT come back as `FitResult::ResidualCascade` — the dense radial
+/// matern must NOT come back as `FitResult::ResidualCascade` — the dense radial
 /// posterior is exact and cheap here, so the auto-route in `fit_from_formula`
 /// falls through to the dense `fit_model` path and the user's chosen posterior
 /// is preserved (the cascade is a different posterior, never a silent swap).
@@ -180,9 +186,9 @@ fn extra_linear_term_fails_structural_predicate() {
 fn fit_from_formula_below_cliff_does_not_return_cascade_variant() {
     let data = sample_2d(800);
     let cfg = gaussian_config();
-    let result = fit_from_formula("y ~ duchon(x1, x2)", &data, &cfg).expect("dense fit ok");
+    let result = fit_from_formula("y ~ matern(x1, x2)", &data, &cfg).expect("dense fit ok");
     assert!(
         !matches!(result, FitResult::ResidualCascade(_)),
-        "below-cliff scattered duchon must NOT auto-route to the cascade variant"
+        "below-cliff scattered matern must NOT auto-route to the cascade variant"
     );
 }

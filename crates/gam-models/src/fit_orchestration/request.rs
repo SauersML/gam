@@ -283,7 +283,7 @@ pub enum FitResult {
     LatentBinary(LatentBinaryTermFitResult),
     TransformationNormal(TransformationNormalFitResult),
     /// O(n log n) multiresolution residual-cascade smooth (#1032).
-    /// The cascade is NOT the same posterior as the Duchon/Matérn term
+    /// The cascade is NOT the same posterior as the Matérn term
     /// it stands in for (a different finite basis — the multilevel Wendland
     /// frame), so it is never a silent swap: this variant is produced only when
     /// the structural detector [`residual_cascade_fast_path`] fires on an
