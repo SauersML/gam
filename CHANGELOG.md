@@ -219,6 +219,19 @@
   smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a
   larger basis was then skipped. One row with a covariate value far from all others could leave
   the whole curve nearly straight.
+- **A fit is no longer certified on a level stretch of its criterion.** Far from its optimum a
+  smoothing parameter's REML criterion levels off, and one e-fold then changes it by less than the
+  certificate resolves, whether it rises or falls further along. A search that landed or started
+  there was certified there. `y ~ s(x)` on 100,000 rows stopped 396 above the minimum, and
+  `duchon(x, k=30)` and `duchon(x, centers=50)` lost the linear trend in 13 of 16 simulated data
+  sets. The certificate now follows the criterion both ways along every smoothing parameter whose
+  slope and curvature show no minimum, all of them together, and a lower value starts the search
+  again from there. A smoothing parameter whose optimum is infinite stays certified.
+- **The smoothing criterion keeps every coefficient direction it can resolve.** At a very small or
+  very large smoothing parameter a direction could fall below the rounding of the largest
+  eigenvalue and was left out, which moved the criterion. On 300 rows with one outlier at
+  x = 1e6, `s(x)` with 12 coefficients was 14 too high at a log smoothing parameter of -21,
+  compared with a 90-digit value.
 
 - **A default smooth grows also when a smoothing parameter runs to its limit.** The basis of a
   default smooth grows while the criterion certifies that a larger one is better. A fit whose

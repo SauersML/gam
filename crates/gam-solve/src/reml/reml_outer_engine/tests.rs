@@ -9120,10 +9120,7 @@ fn fold_fixture_solution(
 pub(crate) fn a_fold_record_refuses_only_an_unresolved_curvature_2765() {
     let identity = Array2::<f64>::eye(2);
     let unresolved = grade_inner_mode_fold(
-        &InvertedSpan {
-            basis: identity.clone(),
-            eigenvalues: vec![0.0, 5.0],
-        },
+        &InvertedSpan::new(identity.clone(), vec![0.0, 5.0]),
         1.0,
         Some(&|_| panic!("an unresolved curvature is refused before t3 is priced")),
     )
@@ -9136,10 +9133,7 @@ pub(crate) fn a_fold_record_refuses_only_an_unresolved_curvature_2765() {
     );
 
     let soft = grade_inner_mode_fold(
-        &InvertedSpan {
-            basis: identity,
-            eigenvalues: vec![1.0e-7, 5.0],
-        },
+        &InvertedSpan::new(identity, vec![1.0e-7, 5.0]),
         1.0,
         Some(&|direction| Ok((direction[0].powi(3), CompletionShare::Priced))),
     )
