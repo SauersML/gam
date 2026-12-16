@@ -3042,7 +3042,6 @@ impl<'a> RemlState<'a> {
                     eta_i,
                     sas_state.log_delta,
                     sas_state.epsilon,
-                    mu,
                 )
             } else {
                 crate::mixture_link::sas_link_complement(
@@ -3685,7 +3684,6 @@ impl<'a> RemlState<'a> {
                         eta_i,
                         sas_state.log_delta,
                         sas_state.epsilon,
-                        mu,
                     )
                 } else {
                     crate::mixture_link::sas_link_complement(

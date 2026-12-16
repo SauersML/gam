@@ -1,6 +1,7 @@
 use crate::estimate::EstimationError;
 use crate::quadrature::{latent_cloglog_d6, latent_cloglog_jet5};
 use gam_math::{
+    jet_tower::Tower2,
     probability::{normal_cdf, normal_pdf},
     special::{digamma, trigamma},
 };
@@ -10,8 +11,7 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink,
 };
 use ndarray::{Array1, Array2};
-use statrs::function::beta::{beta_reg, ln_beta};
-use std::ops::Neg;
+use statrs::function::beta::ln_beta;
 use std::sync::OnceLock;
 
 /// The half-width of the sinh-arcsinh latent's own domain: the largest `|u|`
@@ -1443,7 +1443,7 @@ pub fn inverse_link_complement_for_inverse_link(
             .map_or(1.0 - mu, |component| component_complement(component, eta)),
         InverseLink::Sas(state) => sas_link_complement(eta, state.epsilon, state.log_delta, mu),
         InverseLink::BetaLogistic(state) => {
-            beta_logistic_link_complement(eta, state.log_delta, state.epsilon, mu)
+            beta_logistic_link_complement(eta, state.log_delta, state.epsilon)
         }
         // `Σπ_j(1 − μ_j)`: a mixture whose components all saturate keeps the sum of
         // their tails. The rounding of `Σπ_j = 1` is larger than such a tail.
@@ -1476,34 +1476,10 @@ pub fn inverse_link_complement_for_inverse_link(
 }
 
 /// Cancellation-free `1 - mu(eta)` for the beta-logistic inverse link.
-///
-/// `mu = I_u(a, b)` with `u = logistic(x)` at the standardized latent argument `x`
-/// (see [`beta_logistic_standardization`]). So the exact complement is the
-/// regularized incomplete beta's own reflection identity
-/// `1 - I_u(a, b) = I_{1-u}(b, a)`, and `1 - u = logistic(-x)` is already carried
-/// alongside `u` by [`logistic_uwith_derivatives`]. On the saturated side
-/// (`use_upper_tail`) the forward map computes `mu` AS `1 - beta_reg(b, a, 1-u)`,
-/// so the complement is that `beta_reg` call with no subtraction at all — the
-/// tail mass the forward `1 - ...` throws away. On the other side `mu` is small
-/// and `1.0 - mu` loses nothing.
-#[inline]
-pub(crate) fn beta_logistic_link_complement(eta: f64, log_delta: f64, epsilon: f64, mu: f64) -> f64 {
-    let (a, b) = beta_logistic_shapes(log_delta, epsilon);
-    let logistic = logistic_uwith_derivatives(beta_logistic_latent_argument(eta, a, b).0);
-    if logistic.ln_u.is_nan() || logistic.ln_one_minus_u.is_nan() {
-        return f64::NAN;
-    }
-    if logistic.ln_u == f64::NEG_INFINITY {
-        return 1.0;
-    }
-    if logistic.ln_one_minus_u == f64::NEG_INFINITY {
-        return 0.0;
-    }
-    if logistic.use_upper_tail {
-        beta_reg(b, a, logistic.one_minus_u)
-    } else {
-        1.0 - mu
-    }
+pub(crate) fn beta_logistic_link_complement(eta: f64, log_shape_center: f64, epsilon: f64) -> f64 {
+    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
+    let (x, _) = beta_logistic_latent_argument(eta, a, b);
+    beta_logistic_latent_probabilities(x, a, b)[1]
 }
 
 /// Cancellation-free `1 - mu` for the SAS inverse link. `mu = Phi(z)` with
@@ -1641,14 +1617,11 @@ pub fn inverse_link_pdfthird_derivative_param_partials(
             sas_inverse_link_pdfthird_derivative_param_partials(eta, state.epsilon, state.log_delta)?
                 .to_vec(),
         )),
-        InverseLink::BetaLogistic(state) => Ok(Some(
-            beta_logistic_inverse_link_pdfthird_derivative_param_partials(
-                eta,
-                state.log_delta,
-                state.epsilon,
-            )
-            .to_vec(),
-        )),
+        InverseLink::BetaLogistic(state) => {
+            let [.., fourth] =
+                beta_logistic_shape_towers(eta, state.log_delta, state.epsilon);
+            Ok(Some(fourth.g.to_vec()))
+        }
         InverseLink::Mixture(state) => {
             // `f‴ = Σ_j π_j f_j‴` with softmax weights, so a free logit moves it as
             // `∂f‴/∂ρ_j = π_j (f_j‴ − f‴)`, the rule the jet partials use.
@@ -1849,7 +1822,6 @@ struct LogisticU {
     ln_u: f64,
     ln_one_minus_u: f64,
     du: f64,
-    use_upper_tail: bool,
 }
 
 #[inline]
@@ -1865,49 +1837,85 @@ fn logistic_uwith_derivatives(eta: f64) -> LogisticU {
         ln_u,
         ln_one_minus_u,
         du,
-        use_upper_tail: eta >= 0.0,
     }
 }
 
-#[inline]
-fn beta_reg_logistic(a: f64, b: f64, logistic: LogisticU) -> f64 {
-    if logistic.ln_u.is_nan() || logistic.ln_one_minus_u.is_nan() {
-        return f64::NAN;
-    }
-    if logistic.ln_u == f64::NEG_INFINITY {
-        return 0.0;
-    }
-    if logistic.ln_one_minus_u == f64::NEG_INFINITY {
-        return 1.0;
-    }
-    if logistic.use_upper_tail {
-        1.0 - beta_reg(b, a, logistic.one_minus_u)
-    } else {
-        beta_reg(a, b, logistic.u)
-    }
-}
-
-/// `(ln K, ln(1 − K), ln K′)` of the latent kernel `K(x) = I_u(a, b)`,
-/// `u = logistic(x)`, without forming `K` (#2902 row 34).
+/// The tail of the latent kernel `K(x) = I_{logistic(x)}(a, b)` on the side of `x`
+/// away from the mode, relative to the density at `x`, with its shape partials.
 ///
-/// By reflection `1 − K = I_{1−u}(b,a)`. Both are evaluated in log space from
-/// `ln u` and `ln(1 − u)`, which [`logistic_uwith_derivatives`] carries exactly, so
-/// neither saturates when `u` rounds to `1.0` (x > 36.7) or when a tail probability
-/// leaves `f64`. The smaller of the two is the accurate one, and the larger is
-/// taken as its log-complement, so the pair always describes one probability.
-/// `ln K′` is [`beta_logistic_log_d1`].
-pub(crate) fn beta_logistic_latent_log_probabilities(x: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    let logistic = logistic_uwith_derivatives(x);
-    let direct_mu =
-        gam_math::probability::ln_regularized_beta_lower_from_log_x(logistic.ln_u, a, b);
-    let direct_complement =
-        gam_math::probability::ln_regularized_beta_lower_from_log_x(logistic.ln_one_minus_u, b, a);
-    let (log_mu, log_one_minus_mu) = if direct_mu <= direct_complement {
-        (direct_mu, gam_math::special::log_abs_one_minus_exp(direct_mu))
-    } else {
-        (gam_math::special::log_abs_one_minus_exp(direct_complement), direct_complement)
+/// Returns whether that is the upper tail `1 − K`, and `∫₀^∞ rʲ·qᵏ·e^{a·r + b·q} dy`
+/// for `(j, k)` in the order `(0,0), (1,0), (0,1), (2,0), (1,1), (0,2)`, where `r`
+/// and `q` are the changes of `ln u` and `ln(1 − u)` over a step `y` outward from
+/// `x`. The tail is `K′(x)` times the first of them, and the others are its partials
+/// in `a` and `b`. `r` and `q` each keep one sign, so no sum cancels, at any shapes
+/// and in any tail. The continued fraction for `I_u(a, b)` needs `O(√(a + b))` steps
+/// near the mode instead.
+///
+/// `y = w·e^{t − e^{−t}}`, with `w` the decay length at `x`, makes the integrand fall
+/// off doubly exponentially at zero and resolves every scale of a skewed tail.
+fn beta_logistic_latent_tail<const N: usize>(x: f64, a: f64, b: f64) -> (bool, [f64; N]) {
+    /// `e^{−40}` is below the rounding of the sum.
+    const NEGLIGIBLE_LOG_MASS: f64 = -40.0;
+    /// `e^{t − e^{−t}}·(1 + e^{−t})` is `3e-18` here.
+    const LOWEST_NODE: f64 = -3.7;
+    let upper = x > (a / b).ln();
+    if x.is_infinite() {
+        return (upper, [0.0; N]);
+    }
+    let outward = if upper { 1.0 } else { -1.0 };
+    let LogisticU { u, one_minus_u, du, .. } = logistic_uwith_derivatives(x);
+    // `softplus(c) − softplus(c + step)`, with `slope = logistic(c)`.
+    let softplus_drop = |c: f64, slope: f64, step: f64| {
+        if step.abs() < 1.0 {
+            -(slope * step.exp_m1()).ln_1p()
+        } else {
+            gam_math::special::softplus(c) - gam_math::special::softplus(c + step)
+        }
     };
-    (log_mu, log_one_minus_mu, beta_logistic_log_d1(a, b, logistic))
+    let changes = |y: f64| {
+        (
+            softplus_drop(-x, one_minus_u, -outward * y),
+            softplus_drop(x, u, outward * y),
+        )
+    };
+    let log_mass = |(r, q): (f64, f64)| a * r + b * q;
+    let width = (a * one_minus_u - b * u)
+        .abs()
+        .max(((a + b) * du).sqrt())
+        .recip();
+    let mut reach = width;
+    while log_mass(changes(reach)) > NEGLIGIBLE_LOG_MASS {
+        reach *= 2.0;
+    }
+    let moments =
+        crate::quadrature::settled_trapezoid(LOWEST_NODE, (reach / width).ln(), |t: f64| {
+            let shrink = (-t).exp();
+            let y = width * (t - shrink).exp();
+            let (r, q) = changes(y);
+            let mass = log_mass((r, q)).exp() * y * (1.0 + shrink);
+            let powers = [1.0, r, q, r * r, r * q, q * q];
+            std::array::from_fn(|k| mass * powers[k])
+        });
+    (upper, moments)
+}
+
+/// `[K, 1 − K]` of the latent kernel. The tail away from the mode is formed and the
+/// other is its complement, so neither loses its digits where it is small.
+fn beta_logistic_latent_probabilities(x: f64, a: f64, b: f64) -> [f64; 2] {
+    let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
+    let tail = beta_logistic_log_d1(a, b, logistic_uwith_derivatives(x)).exp() * mass;
+    if upper { [1.0 - tail, tail] } else { [tail, 1.0 - tail] }
+}
+
+/// `(ln K, ln(1 − K), ln K′)` of the latent kernel, without forming `K`, so none
+/// saturates when `u` rounds to `1.0` (x > 36.7) or when a tail probability leaves
+/// `f64` (#2902 row 34).
+pub(crate) fn beta_logistic_latent_log_probabilities(x: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let log_d1 = beta_logistic_log_d1(a, b, logistic_uwith_derivatives(x));
+    let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
+    let log_tail = log_d1 + mass.ln();
+    let log_rest = gam_math::special::log_abs_one_minus_exp(log_tail);
+    if upper { (log_rest, log_tail, log_d1) } else { (log_tail, log_rest, log_d1) }
 }
 
 /// `(ln μ, ln(1 − μ), ln μ′)` of the beta-logistic inverse link at a link state:
@@ -1924,353 +1932,11 @@ pub(crate) fn beta_logistic_binomial_log_probabilities(
     (log_mu, log_one_minus_mu, s.ln() + log_latent_d1)
 }
 
-#[derive(Clone, Copy)]
-struct BetaShapePartials {
-    value: f64,
-    da: f64,
-    db: f64,
-    daa: f64,
-    dab: f64,
-    dbb: f64,
-}
-
-impl BetaShapePartials {
-    #[inline]
-    fn constant(value: f64) -> Self {
-        Self {
-            value,
-            da: 0.0,
-            db: 0.0,
-            daa: 0.0,
-            dab: 0.0,
-            dbb: 0.0,
-        }
-    }
-}
-
-#[inline]
-fn beta_reg_with_shape_partials_logistic(
-    a: f64,
-    b: f64,
-    logistic: LogisticU,
-) -> BetaShapePartials {
-    if logistic.ln_u.is_nan() || logistic.ln_one_minus_u.is_nan() {
-        return BetaShapePartials {
-            value: f64::NAN,
-            da: f64::NAN,
-            db: f64::NAN,
-            daa: f64::NAN,
-            dab: f64::NAN,
-            dbb: f64::NAN,
-        };
-    }
-    if logistic.use_upper_tail {
-        let tail = beta_reg_with_shape_partials(b, a, logistic.one_minus_u);
-        BetaShapePartials {
-            value: 1.0 - tail.value,
-            da: -tail.db,
-            db: -tail.da,
-            daa: -tail.dbb,
-            dab: -tail.dab,
-            dbb: -tail.daa,
-        }
-    } else {
-        beta_reg_with_shape_partials(a, b, logistic.u)
-    }
-}
-
 #[inline]
 fn beta_logistic_log_d1(a: f64, b: f64, logistic: LogisticU) -> f64 {
     a * logistic.ln_u + b * logistic.ln_one_minus_u - ln_beta(a, b)
 }
 
-#[derive(Clone, Copy)]
-struct ShapeDual {
-    v: f64,
-    da: f64,
-    db: f64,
-    daa: f64,
-    dab: f64,
-    dbb: f64,
-}
-
-impl ShapeDual {
-    #[inline]
-    fn constant(v: f64) -> Self {
-        Self {
-            v,
-            da: 0.0,
-            db: 0.0,
-            daa: 0.0,
-            dab: 0.0,
-            dbb: 0.0,
-        }
-    }
-
-    #[inline]
-    fn from_value_partials(v: f64, da: f64, db: f64) -> Self {
-        Self {
-            v,
-            da,
-            db,
-            daa: 0.0,
-            dab: 0.0,
-            dbb: 0.0,
-        }
-    }
-
-    #[inline]
-    fn clamp_small(self, floor: f64) -> Self {
-        if self.v.abs() < floor {
-            Self::constant(floor)
-        } else {
-            self
-        }
-    }
-}
-
-impl std::ops::Add for ShapeDual {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self {
-            v: self.v + rhs.v,
-            da: self.da + rhs.da,
-            db: self.db + rhs.db,
-            daa: self.daa + rhs.daa,
-            dab: self.dab + rhs.dab,
-            dbb: self.dbb + rhs.dbb,
-        }
-    }
-}
-
-impl std::ops::Sub for ShapeDual {
-    type Output = Self;
-
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        Self {
-            v: self.v - rhs.v,
-            da: self.da - rhs.da,
-            db: self.db - rhs.db,
-            daa: self.daa - rhs.daa,
-            dab: self.dab - rhs.dab,
-            dbb: self.dbb - rhs.dbb,
-        }
-    }
-}
-
-impl std::ops::Mul for ShapeDual {
-    type Output = Self;
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        Self {
-            v: self.v * rhs.v,
-            da: self.da * rhs.v + self.v * rhs.da,
-            db: self.db * rhs.v + self.v * rhs.db,
-            daa: self.daa * rhs.v + 2.0 * self.da * rhs.da + self.v * rhs.daa,
-            dab: self.dab * rhs.v
-                + self.da * rhs.db
-                + self.db * rhs.da
-                + self.v * rhs.dab,
-            dbb: self.dbb * rhs.v + 2.0 * self.db * rhs.db + self.v * rhs.dbb,
-        }
-    }
-}
-
-impl std::ops::Div for ShapeDual {
-    type Output = Self;
-
-    #[inline]
-    fn div(self, rhs: Self) -> Self {
-        let inv = 1.0 / rhs.v;
-        let inv2 = inv * inv;
-        let inv3 = inv2 * inv;
-        let reciprocal = Self {
-            v: inv,
-            da: -rhs.da * inv2,
-            db: -rhs.db * inv2,
-            daa: 2.0 * rhs.da * rhs.da * inv3 - rhs.daa * inv2,
-            dab: 2.0 * rhs.da * rhs.db * inv3 - rhs.dab * inv2,
-            dbb: 2.0 * rhs.db * rhs.db * inv3 - rhs.dbb * inv2,
-        };
-        self * reciprocal
-    }
-}
-
-impl std::ops::Neg for ShapeDual {
-    type Output = Self;
-
-    #[inline]
-    fn neg(self) -> Self {
-        ShapeDual {
-            v: -self.v,
-            da: -self.da,
-            db: -self.db,
-            daa: -self.daa,
-            dab: -self.dab,
-            dbb: -self.dbb,
-        }
-    }
-}
-
-#[inline]
-fn shape_dual(v: f64) -> ShapeDual {
-    ShapeDual::constant(v)
-}
-
-// Analytic shape partials for I_x(a,b), obtained by differentiating the same
-// regularized-beta continued fraction used by statrs. The normalizing term uses
-// d log B(a,b) / da = psi(a) - psi(a+b) and likewise for b.
-fn beta_reg_with_shape_partials(a0: f64, b0: f64, x0: f64) -> BetaShapePartials {
-    if x0 <= 0.0 {
-        return BetaShapePartials::constant(0.0);
-    }
-    if x0 >= 1.0 {
-        return BetaShapePartials::constant(1.0);
-    }
-
-    let symm_transform = x0 >= (a0 + 1.0) / (a0 + b0 + 2.0);
-    let (a, b, x) = if symm_transform {
-        (
-            ShapeDual::from_value_partials(b0, 0.0, 1.0),
-            ShapeDual::from_value_partials(a0, 1.0, 0.0),
-            1.0 - x0,
-        )
-    } else {
-        (
-            ShapeDual::from_value_partials(a0, 1.0, 0.0),
-            ShapeDual::from_value_partials(b0, 0.0, 1.0),
-            x0,
-        )
-    };
-
-    let ln_x = x.ln();
-    let ln_1mx = (1.0 - x).ln();
-    let psi_ab = digamma(a.v + b.v);
-    let log_bt = statrs::function::gamma::ln_gamma(a.v + b.v)
-        - statrs::function::gamma::ln_gamma(a.v)
-        - statrs::function::gamma::ln_gamma(b.v)
-        + a.v * ln_x
-        + b.v * ln_1mx;
-    let bt_v = log_bt.exp();
-    let log_bt_a = psi_ab - digamma(a.v) + ln_x;
-    let log_bt_b = psi_ab - digamma(b.v) + ln_1mx;
-    let trigamma_ab = trigamma(a.v + b.v);
-    let log_bt_aa = trigamma_ab - trigamma(a.v);
-    let log_bt_ab = trigamma_ab;
-    let log_bt_bb = trigamma_ab - trigamma(b.v);
-    let log_bt_da = log_bt_a * a.da + log_bt_b * b.da;
-    let log_bt_db = log_bt_a * a.db + log_bt_b * b.db;
-    let log_bt_daa = log_bt_aa * a.da * a.da
-        + 2.0 * log_bt_ab * a.da * b.da
-        + log_bt_bb * b.da * b.da
-        + log_bt_a * a.daa
-        + log_bt_b * b.daa;
-    let log_bt_dab = log_bt_aa * a.da * a.db
-        + log_bt_ab * (a.da * b.db + b.da * a.db)
-        + log_bt_bb * b.da * b.db
-        + log_bt_a * a.dab
-        + log_bt_b * b.dab;
-    let log_bt_dbb = log_bt_aa * a.db * a.db
-        + 2.0 * log_bt_ab * a.db * b.db
-        + log_bt_bb * b.db * b.db
-        + log_bt_a * a.dbb
-        + log_bt_b * b.dbb;
-    let bt = ShapeDual {
-        v: bt_v,
-        da: bt_v * log_bt_da,
-        db: bt_v * log_bt_db,
-        daa: bt_v * (log_bt_da * log_bt_da + log_bt_daa),
-        dab: bt_v * (log_bt_da * log_bt_db + log_bt_dab),
-        dbb: bt_v * (log_bt_db * log_bt_db + log_bt_dbb),
-    };
-
-    let eps = 0.00000000000000011102230246251565;
-    let fpmin = f64::MIN_POSITIVE / eps;
-    let one = shape_dual(1.0);
-    let qab = a + b;
-    let qap = a + one;
-    let qam = a - one;
-    let mut c = one;
-    let mut d = (one - qab * shape_dual(x) / qap).clamp_small(fpmin);
-    d = one / d;
-    let mut h = d;
-
-    for m in 1..141 {
-        let mf = f64::from(m);
-        let m2 = mf * 2.0;
-        let md = shape_dual(mf);
-        let m2d = shape_dual(m2);
-        let mut aa = md * (b - md) * shape_dual(x) / ((qam + m2d) * (a + m2d));
-        d = (one + aa * d).clamp_small(fpmin);
-        c = (one + aa / c).clamp_small(fpmin);
-        d = one / d;
-        h = h * d * c;
-
-        aa = (a + md).neg() * (qab + md) * shape_dual(x) / ((a + m2d) * (qap + m2d));
-        d = (one + aa * d).clamp_small(fpmin);
-        c = (one + aa / c).clamp_small(fpmin);
-        d = one / d;
-        let del = d * c;
-        h = h * del;
-
-        if (del.v - 1.0).abs() <= eps {
-            let reg = bt * h / a;
-            return if symm_transform {
-                BetaShapePartials {
-                    value: 1.0 - reg.v,
-                    da: -reg.da,
-                    db: -reg.db,
-                    daa: -reg.daa,
-                    dab: -reg.dab,
-                    dbb: -reg.dbb,
-                }
-            } else {
-                BetaShapePartials {
-                    value: reg.v,
-                    da: reg.da,
-                    db: reg.db,
-                    daa: reg.daa,
-                    dab: reg.dab,
-                    dbb: reg.dbb,
-                }
-            };
-        }
-    }
-    let reg = bt * h / a;
-    if symm_transform {
-        BetaShapePartials {
-            value: 1.0 - reg.v,
-            da: -reg.da,
-            db: -reg.db,
-            daa: -reg.daa,
-            dab: -reg.dab,
-            dbb: -reg.dbb,
-        }
-    } else {
-        BetaShapePartials {
-            value: reg.v,
-            da: reg.da,
-            db: reg.db,
-            daa: reg.daa,
-            dab: reg.dab,
-            dbb: reg.dbb,
-        }
-    }
-}
-
-/// Beta-Logistic inverse-link jet for:
-///   u = logistic(eta)
-///   a = exp(log_shape_center - epsilon), b = exp(log_shape_center + epsilon)
-///   mu = I_u(a, b)
-///
-/// NOTE: `log_shape_center` is the *unconstrained* log of the geometric-mean
-/// beta shape (so a·b = exp(2·log_shape_center)). Callers must pass the raw
-/// optimization parameter `SasLinkState::log_delta`, NOT the derived positive
-/// `SasLinkState::delta = exp(log_shape_center)`.
 /// The beta shapes `a = exp(log_shape_center − epsilon)` and
 /// `b = exp(log_shape_center + epsilon)`, the exact exponential.
 ///
@@ -2298,94 +1964,15 @@ fn beta_logistic_shapes(log_shape_center: f64, epsilon: f64) -> (f64, f64) {
 /// Δ log|H| = −14.35 against 4·ln(438.4/12.8) = 14.13. Standardized, `(ε, log δ)`
 /// move only skew and tails.
 ///
-/// At `a = b = 1`, both polygamma stacks are evaluated at one argument, so `E Z`
+/// At `a = b = 1`, both polygamma pairs are evaluated at one argument, so `E Z`
 /// is exactly `0.0` and `s` exactly `1.0`. The standardization is inert there, and
 /// the link is the latent kernel itself.
 ///
-/// `latent_first[j]`, `latent_second[j][k]` are `∂x/∂θ_j`, `∂²x/∂θ_j∂θ_k` at this
-/// `η`, and `scale_first`, `scale_second` the same for `s`. The parameter order is
-/// `(epsilon, log_shape_center)`, as in
-/// [`beta_logistic_inverse_link_jetwith_param_partials`].
-struct BetaLogisticStandardization {
-    latent: f64,
-    scale: f64,
-    latent_first: [f64; 2],
-    scale_first: [f64; 2],
-    latent_second: [[f64; 2]; 2],
-    scale_second: [[f64; 2]; 2],
-}
-
-fn beta_logistic_standardization(eta: f64, a: f64, b: f64) -> BetaLogisticStandardization {
-    let pa = [
-        gam_math::special::digamma(a),
-        gam_math::special::trigamma(a),
-        gam_math::special::tetragamma(a),
-        gam_math::special::pentagamma(a),
-    ];
-    let pb = [
-        gam_math::special::digamma(b),
-        gam_math::special::trigamma(b),
-        gam_math::special::tetragamma(b),
-        gam_math::special::pentagamma(b),
-    ];
-    let logit_variance = 2.0 * gam_math::special::trigamma(1.0);
-    let scale = ((pa[1] + pb[1]) / logit_variance).sqrt();
-    let location = pa[0] - pb[0];
-    // `a = exp(l − e)`, `b = exp(l + e)`, in the order `(e, l)`.
-    let a_first = [-a, a];
-    let b_first = [b, b];
-    let a_second = [[a, -a], [-a, a]];
-    let b_second = [[b, b], [b, b]];
-    // In the shapes: `∂E Z/∂a = ψ₁(a)`, `∂E Z/∂b = −ψ₁(b)`, `∂s/∂a = ψ₂(a)/(2·v₀·s)`,
-    // `∂²s/∂a² = ψ₃(a)/(2·v₀·s) − ψ₂(a)²/(4·v₀²·s³)`, and
-    // `∂²s/∂a∂b = −ψ₂(a)·ψ₂(b)/(4·v₀²·s³)`, with `v₀ = 2ψ₁(1)`.
-    let half_over = 1.0 / (2.0 * logit_variance * scale);
-    let quarter_over = 1.0 / (4.0 * logit_variance * logit_variance * scale * scale * scale);
-    let s_a = pa[2] * half_over;
-    let s_b = pb[2] * half_over;
-    let s_aa = pa[3] * half_over - pa[2] * pa[2] * quarter_over;
-    let s_bb = pb[3] * half_over - pb[2] * pb[2] * quarter_over;
-    let s_ab = -pa[2] * pb[2] * quarter_over;
-    let mut latent_first = [0.0; 2];
-    let mut scale_first = [0.0; 2];
-    let mut latent_second = [[0.0; 2]; 2];
-    let mut scale_second = [[0.0; 2]; 2];
-    for j in 0..2 {
-        scale_first[j] = s_a * a_first[j] + s_b * b_first[j];
-        latent_first[j] = pa[1] * a_first[j] - pb[1] * b_first[j] + scale_first[j] * eta;
-        for k in 0..2 {
-            let location_jk = pa[2] * a_first[j] * a_first[k] - pb[2] * b_first[j] * b_first[k]
-                + pa[1] * a_second[j][k]
-                - pb[1] * b_second[j][k];
-            scale_second[j][k] = s_aa * a_first[j] * a_first[k]
-                + s_ab * (a_first[j] * b_first[k] + b_first[j] * a_first[k])
-                + s_bb * b_first[j] * b_first[k]
-                + s_a * a_second[j][k]
-                + s_b * b_second[j][k];
-            latent_second[j][k] = location_jk + scale_second[j][k] * eta;
-        }
-    }
-    BetaLogisticStandardization {
-        latent: location + scale * eta,
-        scale,
-        latent_first,
-        scale_first,
-        latent_second,
-        scale_second,
-    }
-}
-
-/// `(x, s)` of [`beta_logistic_standardization`] without its partials, for the per-row
-/// callers that need only the latent argument and the scale. It evaluates the same
-/// scalars in the same order, so `x` and `s` are the same bits the full
-/// standardization produces.
+/// Returns `(x, s)`.
 #[inline]
 fn beta_logistic_latent_argument(eta: f64, a: f64, b: f64) -> (f64, f64) {
-    let pa = [gam_math::special::digamma(a), gam_math::special::trigamma(a)];
-    let pb = [gam_math::special::digamma(b), gam_math::special::trigamma(b)];
-    let logit_variance = 2.0 * gam_math::special::trigamma(1.0);
-    let scale = ((pa[1] + pb[1]) / logit_variance).sqrt();
-    (pa[0] - pb[0] + scale * eta, scale)
+    let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
+    (digamma(a) - digamma(b) + scale * eta, scale)
 }
 
 /// `K⁽¹⁾..K⁽⁶⁾` of the latent kernel `K(x) = I_{logistic(x)}(a, b)`, the CDF of
@@ -2423,7 +2010,7 @@ fn beta_logistic_latent_derivatives(x: f64, a: f64, b: f64) -> [f64; 6] {
 }
 
 /// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, `k = 1..=6`, with `x = E Z + s·η` (see
-/// [`beta_logistic_standardization`]).
+/// [`beta_logistic_latent_argument`]).
 fn beta_logistic_inverse_link_derivatives(
     eta: f64,
     log_shape_center: f64,
@@ -2450,256 +2037,118 @@ pub fn beta_logistic_inverse_link_jet(
     let (x, _) = beta_logistic_latent_argument(eta, a, b);
     let [d1, d2, d3, ..] = beta_logistic_inverse_link_derivatives(eta, log_shape_center, epsilon);
     InverseLinkJet {
-        mu: beta_reg_logistic(a, b, logistic_uwith_derivatives(x)),
+        mu: beta_logistic_latent_probabilities(x, a, b)[0],
         d1,
         d2,
         d3,
     }
 }
 
-/// Parameter partials of the latent kernel `K(x; a, b)` at a fixed latent `x`, in
-/// the order `(epsilon, log_shape_center)` with `a = exp(l − e)`, `b = exp(l + e)`.
-fn beta_logistic_latent_jet_with_param_partials(x: f64, a: f64, b: f64) -> SasJetWithParamPartials {
-    let logistic = logistic_uwith_derivatives(x);
-    // `da`/`db` are `∂a/∂s`, `∂b/∂t` for `s = l − e`, `t = l + e`, and `daa`/`dbb`
-    // the second derivatives; the exact exponential makes each equal its shape.
-    let (da, db, daa, dbb) = (a, b, a, b);
-    let shape = beta_reg_with_shape_partials_logistic(a, b, logistic);
-    let mu = shape.value;
-    let dmu_dlog_shape_center = da * shape.da + db * shape.db;
-    let dmu_depsilon = -da * shape.da + db * shape.db;
-    let log_d1 = beta_logistic_log_d1(a, b, logistic);
-    let d1 = log_d1.exp();
-    let t = a * logistic.one_minus_u - b * logistic.u;
-    let d2 = d1 * t;
-    let k = t * t - (a + b) * logistic.du;
-    let d3 = d1 * k;
-    let jet = InverseLinkJet { mu, d1, d2, d3 };
-
-    let psi_a = digamma(a);
-    let psi_b = digamma(b);
-    let psi_ab = digamma(a + b);
-    let la = logistic.ln_u - psi_a + psi_ab;
-    let lb = logistic.ln_one_minus_u - psi_b + psi_ab;
-
-    let partials_for = |a_p: f64, b_p: f64, dmu: f64| -> InverseLinkJet {
-        let logd1_p = a_p * la + b_p * lb;
-        let d1_p = d1 * logd1_p;
-        let t_p = a_p * logistic.one_minus_u - b_p * logistic.u;
-        let d2_p = d1_p * t + d1 * t_p;
-        let k_p = 2.0 * t * t_p - (a_p + b_p) * logistic.du;
-        let d3_p = d1_p * k + d1 * k_p;
-        InverseLinkJet {
-            mu: dmu,
-            d1: d1_p,
-            d2: d2_p,
-            d3: d3_p,
-        }
+/// `μ` and its first four `η`-derivatives, each with its first and second partials in
+/// `(epsilon, log_shape_center)`.
+///
+/// `μ = K(x; a, b)` with `x = E Z + s·η` (see [`beta_logistic_latent_argument`]), so
+/// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, and `K⁽ᵏ⁾` is `K′` times a polynomial in
+/// `a(1 − u) − b·u` and the derivatives of `u` (see
+/// [`beta_logistic_latent_derivatives`]).
+fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Tower2<2>; 5] {
+    let negated = |tower: Tower2<2>| tower.scale(-1.0);
+    let epsilon = Tower2::variable(epsilon, 0);
+    let center = Tower2::variable(log_shape_center, 1);
+    let a = (center + negated(epsilon)).exp();
+    let b = (center + epsilon).exp();
+    let c = a + b;
+    // Entry `k` of `[lnΓ, ψ, ψ₁, ψ₂, ψ₃]` at a shape.
+    let gamma = |shape: Tower2<2>| {
+        let [psi, psi1, psi2, psi3, _] = gam_math::special::polygamma_stack(shape.v, 4);
+        let stack = [statrs::function::gamma::ln_gamma(shape.v), psi, psi1, psi2, psi3];
+        move |k: usize| shape.compose_unary([stack[k], stack[k + 1], stack[k + 2]])
     };
-    let djet_dlog_shape_center = partials_for(da, db, dmu_dlog_shape_center);
-    let djet_depsilon = partials_for(-da, db, dmu_depsilon);
-    // Parameter order is `(epsilon, log_shape_center)`. The beta shapes obey
-    // `a=exp(l-e)`, `b=exp(l+e)`, so their first and second parameter jets are
-    // closed form. Contract those jets with the exact `(a,b)` Hessian of the
-    // regularized beta CDF for `mu`, and with the exact log-density Hessian for
-    // `d1`. No numerical differencing or profile replay enters this path.
-    let a_first = [-da, da];
-    let b_first = [db, db];
-    let a_second = [[daa, -daa], [-daa, daa]];
-    let b_second = [[dbb, dbb], [dbb, dbb]];
-    let logd1_first = [
-        a_first[0] * la + b_first[0] * lb,
-        a_first[1] * la + b_first[1] * lb,
-    ];
-    let trigamma_ab = trigamma(a + b);
-    let la_a = trigamma_ab - trigamma(a);
-    let la_b = trigamma_ab;
-    let lb_a = trigamma_ab;
-    let lb_b = trigamma_ab - trigamma(b);
-    // `t = a(1−u) − b u` is linear in the shapes, so its parameter jets follow
-    // the same first/second shape derivatives with no new special functions.
-    let t_first = [
-        a_first[0] * logistic.one_minus_u - b_first[0] * logistic.u,
-        a_first[1] * logistic.one_minus_u - b_first[1] * logistic.u,
-    ];
-    let mut d2mu_dparams2 = Array2::<f64>::zeros((2, 2));
-    let mut d2d1_dparams2 = Array2::<f64>::zeros((2, 2));
-    let mut d2d2_dparams2 = Array2::<f64>::zeros((2, 2));
-    for j in 0..2 {
-        for k in j..2 {
-            let mu_jk = shape.daa * a_first[j] * a_first[k]
-                + shape.dab
-                    * (a_first[j] * b_first[k] + b_first[j] * a_first[k])
-                + shape.dbb * b_first[j] * b_first[k]
-                + shape.da * a_second[j][k]
-                + shape.db * b_second[j][k];
-            let logd1_jk = la_a * a_first[j] * a_first[k]
-                + la_b * a_first[j] * b_first[k]
-                + lb_a * b_first[j] * a_first[k]
-                + lb_b * b_first[j] * b_first[k]
-                + la * a_second[j][k]
-                + lb * b_second[j][k];
-            let d1_jk = d1 * (logd1_first[j] * logd1_first[k] + logd1_jk);
-            // d2 = d1·t  ⇒  d2_jk = d1_jk·t + d1_j·t_k + d1_k·t_j + d1·t_jk,
-            // with d1_j = d1·logd1_first[j] (#2665).
-            let t_jk = a_second[j][k] * logistic.one_minus_u - b_second[j][k] * logistic.u;
-            let d2_jk = d1_jk * t
-                + d1 * logd1_first[j] * t_first[k]
-                + d1 * logd1_first[k] * t_first[j]
-                + d1 * t_jk;
-            d2mu_dparams2[[j, k]] = mu_jk;
-            d2mu_dparams2[[k, j]] = mu_jk;
-            d2d1_dparams2[[j, k]] = d1_jk;
-            d2d1_dparams2[[k, j]] = d1_jk;
-            d2d2_dparams2[[j, k]] = d2_jk;
-            d2d2_dparams2[[k, j]] = d2_jk;
+    let (gamma_a, gamma_b) = (gamma(a), gamma(b));
+    let minus_log_beta = gamma(c)(0) + negated(gamma_a(0) + gamma_b(0));
+    let scale = ((gamma_a(2) + gamma_b(2)) * (0.5 / trigamma(1.0))).sqrt();
+    let latent = gamma_a(1) + negated(gamma_b(1)) + scale * eta;
+
+    let LogisticU { u, one_minus_u, ln_u, ln_one_minus_u, du: u1 } =
+        logistic_uwith_derivatives(latent.v);
+    let one_minus_2u = one_minus_u - u;
+    let u2 = u1 * one_minus_2u;
+    let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
+    let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
+    let of_latent = |stack: [f64; 3]| latent.compose_unary(stack);
+    let density = (a * of_latent([ln_u, one_minus_u, -u1])
+        + b * of_latent([ln_one_minus_u, -u, -u1])
+        + minus_log_beta)
+        .exp();
+    let slope = a * of_latent([one_minus_u, -u1, -u2]) + negated(b * of_latent([u, u1, u2]));
+    let slope_squared = slope * slope;
+    let curvature = c * of_latent([u1, u2, u3]);
+    let third = c * of_latent([u2, u3, u4]);
+
+    // `K` at a fixed `x`, then the motion of `x`.
+    let fixed_density = (a * ln_u + b * ln_one_minus_u + minus_log_beta).exp();
+    let (upper, [mass, by_a, by_b, by_aa, by_ab, by_bb]) =
+        beta_logistic_latent_tail(latent.v, a.v, b.v);
+    let mut tail = Tower2::constant(mass);
+    for i in 0..2 {
+        tail.g[i] = by_a * a.g[i] + by_b * b.g[i];
+        for j in 0..2 {
+            tail.h[i][j] = by_a * a.h[i][j]
+                + by_b * b.h[i][j]
+                + by_aa * a.g[i] * a.g[j]
+                + by_ab * (a.g[i] * b.g[j] + b.g[i] * a.g[j])
+                + by_bb * b.g[i] * b.g[j];
         }
     }
-    SasJetWithParamPartials {
-        jet,
-        djet_depsilon,
-        djet_dlog_delta: djet_dlog_shape_center,
-        d2mu_dparams2,
-        d2d1_dparams2,
-        d2d2_dparams2,
+    tail = fixed_density * tail;
+    let mut mean = if upper { negated(tail) + 1.0 } else { tail };
+    for i in 0..2 {
+        mean.g[i] += density.v * latent.g[i];
+        for j in i..2 {
+            mean.h[i][j] += fixed_density.g[i] * latent.g[j]
+                + density.g[j] * latent.g[i]
+                + density.v * latent.h[i][j];
+            mean.h[j][i] = mean.h[i][j];
+        }
     }
+    let scale_squared = scale * scale;
+    [
+        mean,
+        scale * density,
+        scale_squared * (density * slope),
+        scale_squared * scale * (density * (slope_squared + negated(curvature))),
+        scale_squared
+            * scale_squared
+            * (density * (slope * (slope_squared + curvature * -3.0) + negated(third))),
+    ]
 }
 
-/// Beta-logistic inverse-link jet with its exact parameter partials, through the
-/// standardization `x = E Z + s·η` (see `beta_logistic_standardization`).
-///
-/// Notation: `K` is the latent kernel, `K_j` a partial at fixed `x`, and `x_j`, `s_j`
-/// the standardization's partials. The link's `μ = K(x)`, `d1 = s·K′`, `d2 = s²·K″`
-/// and `d3 = s³·K‴` then differentiate by the chain rule:
-/// - `μ_j = K_j + K′·x_j`
-/// - `d1_j = s_j·K′ + s·(K′_j + K″·x_j)`
-/// - `d2_j = 2s·s_j·K″ + s²·(K″_j + K‴·x_j)`
-/// - `d3_j = 3s²·s_j·K‴ + s³·(K‴_j + K⁗·x_j)`
-///
-/// The second partials apply the same rule once more.
+/// Beta-logistic inverse-link jet with its exact parameter partials.
 pub fn beta_logistic_inverse_link_jetwith_param_partials(
     eta: f64,
     log_shape_center: f64,
     epsilon: f64,
 ) -> SasJetWithParamPartials {
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let standardization = beta_logistic_standardization(eta, a, b);
-    let latent = beta_logistic_latent_jet_with_param_partials(standardization.latent, a, b);
-    let k = latent.jet;
-    let k4 = beta_logistic_latent_derivatives(standardization.latent, a, b)[3];
-    let kj = [latent.djet_depsilon, latent.djet_dlog_delta];
-    let s = standardization.scale;
-    let x1 = standardization.latent_first;
-    let s1 = standardization.scale_first;
-    let x2 = standardization.latent_second;
-    let s2 = standardization.scale_second;
-    let first = |j: usize| InverseLinkJet {
-        mu: kj[j].mu + k.d1 * x1[j],
-        d1: s1[j] * k.d1 + s * (kj[j].d1 + k.d2 * x1[j]),
-        d2: 2.0 * s * s1[j] * k.d2 + s * s * (kj[j].d2 + k.d3 * x1[j]),
-        d3: 3.0 * s * s * s1[j] * k.d3 + s * s * s * (kj[j].d3 + k4 * x1[j]),
+    let [mu, d1, d2, d3, _] = beta_logistic_shape_towers(eta, log_shape_center, epsilon);
+    let partial = |axis: usize| InverseLinkJet {
+        mu: mu.g[axis],
+        d1: d1.g[axis],
+        d2: d2.g[axis],
+        d3: d3.g[axis],
     };
-    let mut d2mu_dparams2 = Array2::<f64>::zeros((2, 2));
-    let mut d2d1_dparams2 = Array2::<f64>::zeros((2, 2));
-    let mut d2d2_dparams2 = Array2::<f64>::zeros((2, 2));
-    for j in 0..2 {
-        for i in j..2 {
-            let mu_ji = latent.d2mu_dparams2[[j, i]]
-                + kj[j].d1 * x1[i]
-                + kj[i].d1 * x1[j]
-                + k.d2 * x1[j] * x1[i]
-                + k.d1 * x2[j][i];
-            let d1_ji = s2[j][i] * k.d1
-                + s1[j] * (kj[i].d1 + k.d2 * x1[i])
-                + s1[i] * (kj[j].d1 + k.d2 * x1[j])
-                + s * (latent.d2d1_dparams2[[j, i]]
-                    + kj[j].d2 * x1[i]
-                    + kj[i].d2 * x1[j]
-                    + k.d3 * x1[j] * x1[i]
-                    + k.d2 * x2[j][i]);
-            // `d2 = q·K″` with `q = s²`, `q_j = 2s·s_j`, `q_ji = 2(s_j·s_i + s·s_ji)`.
-            let q = s * s;
-            let q_j = 2.0 * s * s1[j];
-            let q_i = 2.0 * s * s1[i];
-            let q_ji = 2.0 * (s1[j] * s1[i] + s * s2[j][i]);
-            let d2_ji = q_ji * k.d2
-                + q_j * (kj[i].d2 + k.d3 * x1[i])
-                + q_i * (kj[j].d2 + k.d3 * x1[j])
-                + q * (latent.d2d2_dparams2[[j, i]]
-                    + kj[j].d3 * x1[i]
-                    + kj[i].d3 * x1[j]
-                    + k4 * x1[j] * x1[i]
-                    + k.d3 * x2[j][i]);
-            d2mu_dparams2[[j, i]] = mu_ji;
-            d2mu_dparams2[[i, j]] = mu_ji;
-            d2d1_dparams2[[j, i]] = d1_ji;
-            d2d1_dparams2[[i, j]] = d1_ji;
-            d2d2_dparams2[[j, i]] = d2_ji;
-            d2d2_dparams2[[i, j]] = d2_ji;
-        }
-    }
     SasJetWithParamPartials {
         jet: InverseLinkJet {
-            mu: k.mu,
-            d1: s * k.d1,
-            d2: s * s * k.d2,
-            d3: s * s * s * k.d3,
+            mu: mu.v,
+            d1: d1.v,
+            d2: d2.v,
+            d3: d3.v,
         },
-        djet_depsilon: first(0),
-        djet_dlog_delta: first(1),
-        d2mu_dparams2,
-        d2d1_dparams2,
-        d2d2_dparams2,
+        djet_depsilon: partial(0),
+        djet_dlog_delta: partial(1),
+        d2mu_dparams2: ndarray::arr2(&mu.h),
+        d2d1_dparams2: ndarray::arr2(&d1.h),
+        d2d2_dparams2: ndarray::arr2(&d2.h),
     }
-}
-
-/// `(∂f‴/∂ε, ∂f‴/∂log_shape_center)` of the Beta-Logistic density's third
-/// derivative `f‴ = d1·P₄`, `P₄ = t³ − 3c·t·u′ − c·u″` (see
-/// [`beta_logistic_latent_derivatives`]), in the parameter order of
-/// [`beta_logistic_inverse_link_jetwith_param_partials`] (#2904). `u′` and `u″`
-/// do not depend on the shapes; a shape motion `(a_θ, b_θ)` moves
-/// `log d1` by `a_θ·l_a + b_θ·l_b`, `t` by `a_θ(1−u) − b_θ·u` and `c` by `a_θ + b_θ`.
-pub(crate) fn beta_logistic_inverse_link_pdfthird_derivative_param_partials(
-    eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
-) -> [f64; 2] {
-    // `f‴ = s⁴·K⁗(x)`, so `∂f‴/∂θ_j = 4s³·s_j·K⁗ + s⁴·(K⁗_j + K⁽⁵⁾·x_j)`.
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let standardization = beta_logistic_standardization(eta, a, b);
-    let x = standardization.latent;
-    let s = standardization.scale;
-    let [_, _, _, k4, k5, _] = beta_logistic_latent_derivatives(x, a, b);
-    let k4_j = beta_logistic_latent_pdfthird_derivative_param_partials(x, a, b);
-    let s3 = s * s * s;
-    let partial = |j: usize| -> f64 {
-        4.0 * s3 * standardization.scale_first[j] * k4
-            + s3 * s * (k4_j[j] + k5 * standardization.latent_first[j])
-    };
-    [partial(0), partial(1)]
-}
-
-/// `(∂K⁗/∂ε, ∂K⁗/∂log_shape_center)` of the latent kernel at a fixed latent `x`,
-/// with the exact exponential shapes (`∂a/∂s = a`, `∂b/∂t = b`).
-fn beta_logistic_latent_pdfthird_derivative_param_partials(x: f64, a: f64, b: f64) -> [f64; 2] {
-    let logistic = logistic_uwith_derivatives(x);
-    let (da, db) = (a, b);
-    let d1 = beta_logistic_log_d1(a, b, logistic).exp();
-    let c = a + b;
-    let t = a * logistic.one_minus_u - b * logistic.u;
-    let u2 = logistic.du * (logistic.one_minus_u - logistic.u);
-    let p4 = t * t * t - 3.0 * c * t * logistic.du - c * u2;
-    let psi_ab = digamma(a + b);
-    let la = logistic.ln_u - digamma(a) + psi_ab;
-    let lb = logistic.ln_one_minus_u - digamma(b) + psi_ab;
-    let partial = |a_t: f64, b_t: f64| -> f64 {
-        let d1_t = d1 * (a_t * la + b_t * lb);
-        let t_t = a_t * logistic.one_minus_u - b_t * logistic.u;
-        let c_t = a_t + b_t;
-        let p4_t = 3.0 * t * t * t_t - 3.0 * (c_t * t + c * t_t) * logistic.du - c_t * u2;
-        d1_t * p4 + d1 * p4_t
-    };
-    [partial(-da, db), partial(da, db)]
 }
 
 /// Derivatives `1..=N ≤ 6` of a composition `f(h(η))` from the outer derivatives
@@ -4122,15 +3571,12 @@ mod tests {
     /// jet and higher derivatives are the latent kernel's, bit for bit.
     #[test]
     fn beta_logistic_standardization_is_inert_at_the_logit_shapes_2902() {
-        let standardization = beta_logistic_standardization(0.7, 1.0, 1.0);
-        assert_eq!(standardization.scale.to_bits(), 1.0_f64.to_bits());
-        assert_eq!(standardization.latent.to_bits(), 0.7_f64.to_bits());
         let (latent, scale) = beta_logistic_latent_argument(0.7, 1.0, 1.0);
-        assert_eq!(latent.to_bits(), standardization.latent.to_bits());
-        assert_eq!(scale.to_bits(), standardization.scale.to_bits());
+        assert_eq!(latent.to_bits(), 0.7_f64.to_bits());
+        assert_eq!(scale.to_bits(), 1.0_f64.to_bits());
         for eta in [-40.0_f64, -5.0, -0.3, 0.42, 5.0, 40.0] {
             let link = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
-            let kernel = beta_reg_logistic(1.0, 1.0, logistic_uwith_derivatives(eta));
+            let [kernel, _] = beta_logistic_latent_probabilities(eta, 1.0, 1.0);
             assert_eq!(link.mu.to_bits(), kernel.to_bits(), "eta={eta}");
             assert_eq!(
                 beta_logistic_inverse_link_derivatives(eta, 0.0, 0.0).map(f64::to_bits),
@@ -4192,11 +3638,8 @@ mod tests {
                     }
                 };
                 let first = [out.djet_depsilon, out.djet_dlog_delta];
-                let f4_partials = beta_logistic_inverse_link_pdfthird_derivative_param_partials(
-                    eta,
-                    log_shape_center,
-                    epsilon,
-                );
+                let [.., fourth] = beta_logistic_shape_towers(eta, log_shape_center, epsilon);
+                let f4_partials = fourth.g;
                 for axis in 0..2 {
                     let (lp, ep) = at(axis, h);
                     let (lm, em) = at(axis, -h);
@@ -4329,6 +3772,44 @@ mod tests {
         assert!(out.d2d1_dparams2[[0, 1]].abs() < 1.0e-12);
     }
 
+    /// At equal shapes the link is symmetric, and as they grow it tends to
+    /// `Φ(η·√3/π)` with an error of the order of the inverse shape. A continued
+    /// fraction stopped at 140 steps gave a mean of `0.4866` at `η = 0` and
+    /// `log_shape_center = 14`, and `-0.76` at `18`.
+    #[test]
+    fn beta_logistic_tends_to_probit_at_large_shapes() {
+        let slope = 3.0_f64.sqrt() / std::f64::consts::PI;
+        for log_shape_center in [0.0_f64, 8.0, 12.0, 14.0, 18.0] {
+            let at = |eta| {
+                beta_logistic_inverse_link_jetwith_param_partials(eta, log_shape_center, 0.0)
+            };
+            let centre = at(0.0);
+            assert!(
+                (centre.jet.mu - 0.5).abs() <= 1e-7,
+                "log shape {log_shape_center}: mean {} at eta 0",
+                centre.jet.mu
+            );
+            if log_shape_center < 12.0 {
+                continue;
+            }
+            for eta in [-2.5_f64, -0.4, 0.3, 1.9] {
+                let out = at(eta);
+                let probit = normal_cdf(slope * eta);
+                assert!(
+                    (out.jet.mu - probit).abs() <= 1e-5,
+                    "log shape {log_shape_center}, eta {eta}: mean {}, probit {probit}",
+                    out.jet.mu
+                );
+                assert!(
+                    out.djet_dlog_delta.mu.abs() <= 1e-5,
+                    "log shape {log_shape_center}, eta {eta}: the shape has no effect left, \
+                     got {}",
+                    out.djet_dlog_delta.mu
+                );
+            }
+        }
+    }
+
     #[test]
     fn beta_logistic_left_tail_uses_unclamped_log_space() {
         let eta = -40.0_f64;
@@ -4341,7 +3822,7 @@ mod tests {
         // `e^{−34.9}`.
         let (x, s) = beta_logistic_latent_argument(eta, a, b);
         assert!(x < -30.0 && s > 0.0, "the fixture must sit deep in the left tail: x={x}");
-        let expected_mu = beta_reg(a, b, x.exp());
+        let expected_mu = statrs::function::beta::beta_reg(a, b, x.exp());
         let out = beta_logistic_inverse_link_jet(eta, delta, epsilon);
 
         assert!(

@@ -2495,7 +2495,7 @@ impl GhqValue for (f64, f64) {
     }
 }
 
-/// First interval count of the trapezoid rule in [`integrate_normal`].
+/// First interval count of [`settled_trapezoid`].
 const TRAPEZOID_FIRST_INTERVALS: usize = 32;
 /// Interval count that ends the halving. Analytic integrands agree within a few
 /// hundred intervals; this bounds the work on one with a kink, whose error only
@@ -2506,15 +2506,54 @@ const TRAPEZOID_MAX_INTERVALS: usize = 1 << 13;
 /// two sums this close is exact to rounding.
 const TRAPEZOID_AGREEMENT: f64 = 1e-8;
 
+/// `∫ f` over `[low, high]`, componentwise, for an analytic `f` that is negligible at
+/// both ends. The trapezoid step is halved, reusing every node, until each component
+/// agrees with its previous value relative to `∫|f|`.
+pub(crate) fn settled_trapezoid<const N: usize>(
+    low: f64,
+    high: f64,
+    f: impl Fn(f64) -> [f64; N],
+) -> [f64; N] {
+    let mut magnitude = [0.0; N];
+    let mut nodes = |first: f64, step: f64, count: usize| {
+        let mut nodes_sum = [0.0; N];
+        for j in 0..count {
+            let value = f(first + j as f64 * step);
+            for k in 0..N {
+                nodes_sum[k] += value[k];
+                magnitude[k] += value[k].abs();
+            }
+        }
+        (nodes_sum, magnitude)
+    };
+    let mut intervals = TRAPEZOID_FIRST_INTERVALS;
+    let mut step = (high - low) / intervals as f64;
+    let (mut sum, _) = nodes(low, step, intervals + 1);
+    loop {
+        let (midpoints, magnitude) = nodes(low + 0.5 * step, step, intervals);
+        // `midpoints − sum` is the change of the doubled sum. A NaN compares
+        // false, which ends the halving too.
+        let unsettled = (0..N)
+            .any(|k| (midpoints[k] - sum[k]).abs() > TRAPEZOID_AGREEMENT * magnitude[k]);
+        for k in 0..N {
+            sum[k] += midpoints[k];
+        }
+        intervals *= 2;
+        step *= 0.5;
+        if !unsettled || intervals >= TRAPEZOID_MAX_INTERVALS {
+            return sum.map(|total| total * step);
+        }
+    }
+}
+
 /// `E[f(mu + sigma·Z)]`, `Z ~ N(0, 1)`, componentwise.
 ///
-/// The trapezoid rule in `z`, or in `t` with `x = sinh t` where the range covers the
+/// [`settled_trapezoid`] in `z`, or in `t` with `x = sinh t` where the range covers the
 /// origin: that map keeps unit steps where inverse links bend, near the origin, and
 /// stretches them geometrically where links are flat, so the node count barely
-/// depends on `sigma`. The step is halved, reusing every node, until each component
-/// agrees with its previous value relative to `E|f|`. No fixed rule serves every
-/// link: the sinh-arcsinh link grows doubly exponentially off the real axis, and 21
-/// Gauss–Hermite nodes left `1e-5` in its slope at `sigma = 0.35`.
+/// depends on `sigma`. No fixed rule serves every link: the sinh-arcsinh link grows
+/// doubly exponentially off the real axis, and 21 Gauss–Hermite nodes left `1e-5` in
+/// its slope at `sigma = 0.35`.
 fn integrate_normal<const N: usize>(
     mu: f64,
     sigma: f64,
@@ -2533,44 +2572,16 @@ fn integrate_normal<const N: usize>(
     } else {
         (-NORMAL_ADAPTIVE_HALF_WIDTH, NORMAL_ADAPTIVE_HALF_WIDTH)
     };
-    let mut magnitude = [0.0; N];
-    let mut trapezoid_nodes = |first: f64, step: f64, count: usize| {
-        let mut nodes_sum = [0.0; N];
-        for j in 0..count {
-            let t = first + j as f64 * step;
-            let (x, z, stretch) = if covers_origin {
-                let x = t.sinh();
-                (x, (x - mu) / sigma, t.cosh() / sigma)
-            } else {
-                (mu + sigma * t, t, 1.0)
-            };
-            let weight = gam_math::probability::normal_pdf(z) * stretch;
-            let value = f(x);
-            for k in 0..N {
-                nodes_sum[k] += weight * value[k];
-                magnitude[k] += (weight * value[k]).abs();
-            }
-        }
-        (nodes_sum, magnitude)
-    };
-    let mut intervals = TRAPEZOID_FIRST_INTERVALS;
-    let mut step = (high - low) / intervals as f64;
-    let (mut sum, _) = trapezoid_nodes(low, step, intervals + 1);
-    loop {
-        let (midpoints, magnitude) = trapezoid_nodes(low + 0.5 * step, step, intervals);
-        // `midpoints − sum` is the change of the doubled sum. A NaN compares
-        // false, which ends the halving too.
-        let unsettled = (0..N)
-            .any(|k| (midpoints[k] - sum[k]).abs() > TRAPEZOID_AGREEMENT * magnitude[k]);
-        for k in 0..N {
-            sum[k] += midpoints[k];
-        }
-        intervals *= 2;
-        step *= 0.5;
-        if !unsettled || intervals >= TRAPEZOID_MAX_INTERVALS {
-            return sum.map(|total| total * step);
-        }
-    }
+    settled_trapezoid(low, high, |t| {
+        let (x, z, stretch) = if covers_origin {
+            let x = t.sinh();
+            (x, (x - mu) / sigma, t.cosh() / sigma)
+        } else {
+            (mu + sigma * t, t, 1.0)
+        };
+        let weight = gam_math::probability::normal_pdf(z) * stretch;
+        f(x).map(|value| weight * value)
+    })
 }
 
 #[inline]
@@ -5154,23 +5165,20 @@ mod tests {
     /// for bit.
     #[test]
     fn projected_bivariate_expectation_reproduces_closed_form_moments_2931() {
-        type Moments = (f64, f64, f64, f64, f64, f64);
         let ctx = QuadratureContext::new();
         let mu = [0.3, -1.2];
-        let monomials =
-            |x0: f64, x1: f64| -> Result<Moments, String> { Ok((1.0, x0, x1, x0 * x0, x0 * x1, x1 * x1)) };
-        let magnitudes = |x0: f64, x1: f64| -> Result<Moments, String> {
-            Ok((1.0, x0.abs(), x1.abs(), x0 * x0, (x0 * x1).abs(), x1 * x1))
+        let monomials = |x0: f64, x1: f64| [1.0, x0, x1, x0 * x0, x0 * x1, x1 * x1];
+        let moments = |cov: [[f64; 2]; 2], read: fn(f64) -> f64| -> [f64; 6] {
+            std::array::from_fn(|k| {
+                normal_expectation_2d_projected_result(&ctx, mu, cov, |x0, x1| {
+                    Ok::<_, String>(read(monomials(x0, x1)[k]))
+                })
+                .expect("moments")
+            })
         };
-        let entries = |m: Moments| [m.0, m.1, m.2, m.3, m.4, m.5];
         let check = |label: &str, cov: [[f64; 2]; 2], law: [[f64; 2]; 2], dims: usize, max_sd: f64| {
-            let got = entries(
-                normal_expectation_2d_projected_result(&ctx, mu, cov, &monomials).expect("moments"),
-            );
-            let absolute = entries(
-                normal_expectation_2d_projected_result(&ctx, mu, cov, &magnitudes)
-                    .expect("magnitudes"),
-            );
+            let got = moments(cov, |value| value);
+            let absolute = moments(cov, f64::abs);
             let exact = [
                 1.0,
                 mu[0],
@@ -5217,10 +5225,8 @@ mod tests {
 
         let point = [[0.0, 0.0], [0.0, 0.0]];
         assert_eq!(BivariateNormalSupport::of(point), BivariateNormalSupport::Point);
-        let at_point = entries(
-            normal_expectation_2d_projected_result(&ctx, mu, point, &monomials).expect("point mass"),
-        );
-        let at_mean = entries(monomials(mu[0], mu[1]).expect("monomials at the mean"));
+        let at_point = moments(point, |value| value);
+        let at_mean = monomials(mu[0], mu[1]);
         assert_eq!(at_point.map(f64::to_bits), at_mean.map(f64::to_bits));
     }
 }
