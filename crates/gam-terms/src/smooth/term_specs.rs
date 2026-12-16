@@ -5247,8 +5247,11 @@ impl LinearFitConditioning {
                 }
             }
         }
+        // The intercept takes up the means of the centred columns. Without one no column may be
+        // centred: the fit would miss that part of the linear predictor.
+        let has_intercept = !design.intercept_range.is_empty();
         for (k, &col_idx) in selected_cols.iter().enumerate() {
-            let mean = means[k];
+            let mean = if has_intercept { means[k] } else { 0.0 };
             let var = sq_devs[k] * inv_n;
             // A spread inside the column mean's rounding band `γ_n·max|x|` is
             // arithmetic, not variation.
