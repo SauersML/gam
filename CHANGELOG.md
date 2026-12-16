@@ -18,6 +18,9 @@
   and the leave-one-out predictor was off. A single-index fit is now the one-coordinate case of the
   code the other models use. It no longer multiplies the design by a matrix with a column for every
   row, so its time grows with the number of rows and not with its square.
+  Under a link such as `sas` a row can hold the fit's minimum together alone. The approximation then
+  has no minimum without that row, and the diagnostics say so and name the row; they used to return
+  the position of a saddle.
 
 - **Predictions near the boundary of a link's domain are means again.** A binomial fit with the log
   link predicted probabilities above 1 (`eta = -0.1` with standard error 1 gave 1.49, now 0.34). With
