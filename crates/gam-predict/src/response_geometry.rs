@@ -142,22 +142,17 @@ pub struct ResponseGeometryModel {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResponseGeometryDocument {
     schema: String,
     response_geometry: String,
     response_columns: Vec<String>,
     base_point: Vec<f64>,
     coordinates: String,
-    #[serde(default = "default_reference")]
     reference: isize,
     training_table_kind: String,
-    #[serde(default)]
     curvature: Option<ResponseCurvatureSummary>,
     shared_tangent_fit: SharedTangentRecord,
-}
-
-fn default_reference() -> isize {
-    -1
 }
 
 fn column(dataset: &EncodedDataset, name: &str) -> Result<Array1<f64>, String> {

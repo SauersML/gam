@@ -126,13 +126,14 @@ fn shift_from_mode(
             pirls::working_rows(state.y, eta, state.weights, &pirls.likelihood, &link)?;
         Ok(weights * (response - eta))
     };
+    let mode = pirls.final_eta.to_owned();
     // The mode's own gradient is zero, so only the change of each score enters.
-    let at_mode = score(&pirls.final_eta).map_err(|error: EstimationError| error.to_string())?;
+    let at_mode = score(&mode).map_err(|error: EstimationError| error.to_string())?;
     let law = RowLaw::new(spread, pirls.likelihood.spec.eta_feasibility());
     let shift = shift_to_center(
         qs.ncols(),
         |shift| {
-            let center = &pirls.final_eta + &x.dot(&qs.dot(shift));
+            let center = &mode + &x.dot(&qs.dot(shift));
             let change = law.average(&center, &score)? - &at_mode;
             let gradient = qs.t().dot(&x.transpose_vector_multiply(&change));
             Ok((gradient - root.t().dot(&root.dot(shift))) / covariance_scale)
