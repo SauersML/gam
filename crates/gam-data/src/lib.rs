@@ -645,7 +645,7 @@ pub fn column_not_found_message(
 
 fn empty_field(row: usize, column: &str) -> DataError {
     DataError::EmptyInput {
-        reason: format!("row {row} has no value in column '{column}'; fill it in or drop the row"),
+        reason: format!("no value at row {row}, column '{column}'; fill it in or drop the row"),
     }
 }
 

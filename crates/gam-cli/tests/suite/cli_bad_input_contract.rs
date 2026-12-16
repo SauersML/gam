@@ -106,7 +106,7 @@ fn a_fit_refuses_common_mistakes_with_the_way_out() {
         ("y ~ x", good.as_str(), &model, "the data file comes first"),
         (good.as_str(), "y ~ x", &no_folder, "does not exist"),
         (semicolons.as_str(), "y ~ x", &model, "tabs or semicolons"),
-        (hole.as_str(), "y ~ x", &model, "row 2 has no value in column 'x'"),
+        (hole.as_str(), "y ~ x", &model, "no value at row 2, column 'x'"),
     ] {
         let output = gam(&["fit", data, formula, "--out", out]);
         let error = stderr(&output);
