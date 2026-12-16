@@ -746,9 +746,8 @@ pub struct EncodedDataset {
 /// A table has columns, and no two of one name.
 fn check_names(names: &[String]) -> Result<(), DataError> {
     if names.is_empty() {
-        return Err(DataError::DegenerateColumn {
-            column: "<table>".to_string(),
-            problem: "has no columns".to_string(),
+        return Err(DataError::EmptyInput {
+            reason: "the table has no columns".to_string(),
         });
     }
     let mut seen = HashSet::with_capacity(names.len());
@@ -799,9 +798,8 @@ impl EncodedDataset {
     fn check_shape(&self) -> Result<(), DataError> {
         check_names(&self.headers)?;
         if self.values.nrows() == 0 {
-            return Err(DataError::DegenerateColumn {
-                column: "<table>".to_string(),
-                problem: "has no observations".to_string(),
+            return Err(DataError::EmptyInput {
+                reason: "the table has no rows".to_string(),
             });
         }
         if self.values.ncols() != self.headers.len() {
@@ -4796,7 +4794,7 @@ mod tests {
             },
         ];
         let expected = [
-            "column '<table>' has no observations",
+            "the table has no rows",
             "column 'x' has a duplicate name",
             "column 'group' is a factor with fewer than two levels",
         ];

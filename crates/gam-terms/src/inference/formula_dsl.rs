@@ -133,7 +133,14 @@ pub(crate) fn parse_formula_dsl(formula: &str) -> Result<FormulaDslParse, String
     validate_balanced_delimiters(formula, "invalid formula syntax")?;
     let mut parsed =
         FormulaParser::parse(Rule::formula, formula).map_err(|e| FormulaDslError::ParseError {
-            reason: format!("invalid formula syntax: {e}"),
+            reason: if formula.contains('~') {
+                format!("invalid formula syntax: {e}")
+            } else {
+                format!(
+                    "invalid formula syntax: `{formula}` has no `~` between the response and the \
+                     terms, as in `y ~ s(x)`"
+                )
+            },
         })?;
     let formula_pair = parsed.next().ok_or_else(|| FormulaDslError::ParseError {
         reason: "invalid formula syntax: empty parse".to_string(),

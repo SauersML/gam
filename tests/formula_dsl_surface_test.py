@@ -227,10 +227,14 @@ def test_scalar_bs_on_te_applies_to_every_margin():
 
 
 @pytest.mark.parametrize(
-    "formula",
-    ["y ~ s(x, k=10", "y ~ s(x))", "y s(x)"],
+    ("formula", "message"),
+    [
+        ("y ~ s(x, k=10", "^invalid formula syntax"),
+        ("y ~ s(x))", "^invalid formula syntax"),
+        ("y s(x)", "^invalid formula syntax: `y s\\(x\\)` has no `~`"),
+    ],
 )
-def test_formula_syntax_error_raises_formula_error(formula):
+def test_formula_syntax_error_raises_formula_error(formula, message):
     x, y = _linear_data()
-    with pytest.raises(gamfit.errors.FormulaError, match="invalid formula syntax"):
+    with pytest.raises(gamfit.errors.FormulaError, match=message):
         gamfit.fit({"y": y, "x": x}, formula, family="gaussian")

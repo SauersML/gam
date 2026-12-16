@@ -50,7 +50,7 @@ def normalize_table(
     """
     views, kind = _table_column_views(data, positional_headers)
     if not views:
-        raise DataError("column '<table>' has no columns")
+        raise DataError("the table has no columns")
     if columns is not None:
         wanted = columns(list(views)) if callable(columns) else columns
         names = [name for name in views if name in wanted] or list(views)[:1]
@@ -59,7 +59,7 @@ def normalize_table(
             data = data.select(names)
     headers = list(views)
     if len(views[headers[0]]) == 0:
-        raise DataError("column '<table>' has no observations")
+        raise DataError("the table has no rows")
 
     from ._binding import rust_module
 

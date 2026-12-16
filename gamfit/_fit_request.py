@@ -100,7 +100,7 @@ def fit_request(options: Mapping[str, Any], *, caller: str) -> dict[str, Any]:
             else:
                 document["ctn_stage1"] = normalize_ctn_stage1(value).native_document()
             continue
-        document[_DOCUMENT_NAMES.get(name, name)] = _ENCODERS.get(name, _as_given)(value)
+        document[_DOCUMENT_NAMES.get(name, name)] = _ENCODERS.get(name, jsonable)(value)
     for name, value in (options.get("config") or {}).items():
         keyword = _KEYWORD_FOR.get(name)
         if keyword is not None:
@@ -119,8 +119,12 @@ def fit_table(data: Any, formula: str, payload: Mapping[str, Any]) -> tuple[Any,
     )
 
 
-def _as_given(value: Any) -> Any:
-    return value
+def _column(option: str, name: Any) -> str:
+    if isinstance(name, str):
+        return name
+    raise TypeError(
+        f"{option} takes the name of a column of the table, not a {type(name).__name__}"
+    )
 
 
 def jsonable(value: Any) -> Any:
@@ -222,6 +226,7 @@ def penalty_documents(penalties: Sequence[Any]) -> list[dict[str, Any]]:
 
 
 _ENCODERS: dict[str, Callable[[Any], Any]] = {
+    **{name: partial(_column, name) for name in ("offset", "weights", "noise_offset", "z_column")},
     "expectile_tau": _expectile_levels,
     "residual_columns": lambda names: [str(name) for name in names],
     "latents": _latent_documents,

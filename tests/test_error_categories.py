@@ -191,3 +191,15 @@ def test_a_malformed_table_is_a_data_error(data):
 def test_an_option_without_its_companion_is_a_formula_error():
     with pytest.raises(gamfit.errors.FormulaError, match="response_columns is required"):
         gamfit.fit({"y": [1.0]}, "y ~ 1", response_geometry="simplex")
+
+
+@pytest.mark.parametrize("option", ["weights", "offset", "noise_offset", "z_column"])
+def test_an_array_in_place_of_a_column_name_is_named(option):
+    frame = _categorical_frame()
+    with pytest.raises(TypeError, match=f"{option} takes the name of a column .* not a ndarray"):
+        gamfit.fit(frame, "y ~ s(x)", **{option: np.ones(len(frame))})
+
+
+def test_loads_says_what_takes_a_path():
+    with pytest.raises(TypeError, match="load takes the path"):
+        gamfit.loads("model.gam")

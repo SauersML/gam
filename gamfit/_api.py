@@ -517,6 +517,8 @@ def loads(model_bytes: bytes) -> LoadedModel:
     >>> with open("model.gam", "rb") as fh:
     ...     model = gamfit.loads(fh.read())
     """
+    if isinstance(model_bytes, str):
+        raise TypeError("loads takes the bytes of a saved model; load takes the path of its file")
     return _public(rust_module().open_saved_model(bytes(model_bytes)))
 
 
