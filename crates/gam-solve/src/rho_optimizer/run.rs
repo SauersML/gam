@@ -2359,8 +2359,8 @@ pub(crate) enum SaddleAdjudication {
 /// (un-railed) coordinates with the criterion's own invariant directions removed
 /// (`judged_subspace_basis`, #2676), so every rail is held fixed; the largest step
 /// is one e-fold in log-λ ([`NEGATIVE_CURVATURE_LADDER_LARGEST_STEP`]); and the
-/// profiled inner state is restored to `rho` afterwards, so the refusal path that
-/// follows measures the checkpoint rather than the last probe.
+/// profiled inner state is restored to `rho` after any trial, so the refusal path
+/// that follows measures the checkpoint rather than the last probe.
 pub(crate) fn adjudicate_negative_curvature(
     obj: &mut dyn OuterObjective,
     rho: &Array1<f64>,
@@ -2417,8 +2417,13 @@ pub(crate) fn adjudicate_negative_curvature(
         objective_resolution,
         largest_step: NEGATIVE_CURVATURE_LADDER_LARGEST_STEP,
     };
-    let verdict = opt::adjudicate_negative_curvature(&query, |trial| obj.eval_cost(trial));
-    if let Err(err) = obj.eval_cost(rho) {
+    let mut moved = false;
+    let verdict = opt::adjudicate_negative_curvature(&query, |trial| {
+        moved = true;
+        obj.eval_cost(trial)
+    });
+    // A verdict reached without a trial left the objective at the checkpoint (#3036).
+    if moved && let Err(err) = obj.eval_cost(rho) {
         log::debug!(
             "[CERTIFICATE] {context}: failed to restore the objective to the checkpoint after \
              adjudicating its negative curvature: {err}"
@@ -2924,54 +2929,10 @@ fn certify_fixed_point_optimality(
     // capture-immediately discipline already used for `terminal_inner_converged`.
     let value_lane_inner_converged =
         value_only.map(|_| inner_solve_converged(config.inner_progress.as_ref()));
-    // #2228: these two lanes run back-to-back on ONE `&mut obj` with no reset
-    // between them. Criteria that fit `(t, β)` in place therefore warm-start
-    // this certificate lane from wherever the value-only lane above stopped —
-    // the lanes are not two evaluations of one function, the second is a
-    // continuation of the first.
-    //
-    // That is the hazard `OuterObjective::owns_terminal_coefficient_mode`
-    // already documents and measures ("disagree by a whole basin (measured:
-    // 9.1931e2 vs 9.1671e2 on the cause-specific survival gate)"), but its
-    // `obj.reset()` remedy fires once BEFORE `finalize_outer_result`, not
-    // between the pair here.
-    //
-    // It matters because `outer_value_agreement_bound` — applied to exactly
-    // these two scalars below — is a sqrt(EPSILON) ROUNDOFF envelope, derived
-    // for "different kernels and reduction trees". A warm-start basin gap is
-    // not roundoff.
-    //
-    // MEASURED CORRECTION (2026-07-31). I originally wrote here that the
-    // audit's 1.5x..1.1e7x spread "has the shape of a divergence that usually
-    // lands in the same basin and occasionally does not". A direct test of the
-    // mild end refutes that for at least that end. On
-    // `pure_duchon_aniso_fit_optimizes_without_introducing_hybrid_scale`:
-    //
-    //   value-only=-3.6708914555093685e1  analytic-sample=-3.6708920839323071e1
-    //   disagreement=6.284e-6  bound=5.470e-7
-    //   inner solve: value-lane=converged, derivative-lane=converged
-    //
-    // BOTH lanes converged. If the certificate lane warm-starts from the value
-    // lane's converged point and itself converges, it should stay there and the
-    // scalars should agree — so chaining does not explain this one, and the
-    // spread is probably NOT a single mechanism. At |value| ~ 36.7 the bound is
-    // sqrt(EPSILON)*36.7 = 5.47e-7 and the gap is ~11.5x it, i.e. the two cost
-    // routes differ by ~1.7e-7 RELATIVE: an order above roundoff, many orders
-    // below a basin gap.
-    //
-    // The live question for this end is therefore not state chaining but
-    // whether sqrt(EPSILON) can cover two lanes that evaluate at different
-    // ORDERS (`Value` vs `ValueAndGradient`/`VGH`) and hence through different
-    // kernels — the same "machine constant standing in for a measured quantity"
-    // shape as #2614's requested resolution. To test the OTHER end, capture the
-    // same flags on a high-end (1.1e7x) firing; the instrumentation is on both
-    // audit sites now, so it costs one run.
-    //
-    // Adding a reset here is NOT a safe drive-by: the same trait doc states
-    // that a `false` (default) objective "retains the very state its evaluation
-    // at result.rho depends on and must not be reset". Any fix has to reset
-    // before BOTH lanes, under the `owns_terminal_coefficient_mode` guard, so
-    // the pair shares one baseline instead of chaining.
+    // No reset separates the two lanes, so a criterion that fits `(t, β)` in place
+    // warm-starts this one from where the value lane stopped (#2228). A reset may
+    // not be added between them: an objective that owns no terminal coefficient
+    // mode keeps the state its evaluation at `result.rho` depends on.
     let evaluation = obj
         .eval_fixed_point_certificate(&result.rho)
         .map_err(|err| {

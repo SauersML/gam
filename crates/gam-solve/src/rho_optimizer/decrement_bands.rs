@@ -46,11 +46,8 @@ use ndarray::{Array1, Array2};
 ///     taken;
 ///   * the quadrature term is the #784 block-local Gauss--Hermite correction's
 ///     own certified error in `Δ_b`, which `V` carries as `−Δ_b`
-///     ([`QuadratureCharge`]). It used to be left out, which was harmless only
-///     while the order search resolved `Δ_b` to `1/n_eff²` — five decades under
-///     `band_f`. Once the order target is `band_f` itself (#3004) the two are the
-///     same size, and a certificate that ignores an error of its own size is not
-///     a certificate. Zero exactly where no correction is spliced;
+///     ([`QuadratureCharge`]). Its order target is `band_f` itself (#3004), so it is
+///     the size of the other terms. Zero exactly where no correction is spliced;
 ///   * the inner-mode term `E_r = ½·rᵀH_β⁻¹r` is the error `V` carries because
 ///     its inner mode stops at a residual `r` rather than at the exact mode, in
 ///     `V`'s units ([`InnerResidualCharge`]): the iterative inner Newton's own
@@ -68,8 +65,8 @@ use ndarray::{Array1, Array2};
 ///
 /// The verdict's tolerance is [`DecrementTolerance::value`], `max(τ_stat −
 /// band_f, band_f)` over the statistical resolution `τ_stat = 1/(2·n_eff)` (C3,
-/// boundary-probability §3.6). It replaces `rel_cost_floor·(1 + |V|)`, which
-/// moved with the units of `y` and with any additive constant in `V`.
+/// boundary-probability §3.6), which moves neither with the units of `y` nor with
+/// an additive constant in `V`.
 ///
 /// [`CertificateCriterion`]: crate::estimate::outer_eval_capture::CertificateCriterion
 /// [`QuadratureCharge`]: crate::estimate::outer_eval_capture::QuadratureCharge
@@ -212,15 +209,10 @@ pub(crate) fn outer_objective_band(
 /// [`opt::newton_decrement_verdict`] certifies iff `λ̂² + band_λ² ≤
 /// max(τ_stat − band_f, band_f)` ([`DecrementTolerance::value`]).
 ///
-/// Every gradient standard the certificate used to apply grew with `n`: the
-/// arithmetic floor `n·√ε`, the declared-scale rung `τ·(1 + n)`, the
-/// point-anchored widening `τ·(1 + |V|)`, and the curvature rung's decrement
-/// tolerance `rel_cost_floor·(1 + |V|)`. At `n = 300,000` the declared band was
-/// `6.0` and a seed certified in zero iterations. The decrement bounds the decrease
-/// left to the minimum, in the criterion's own units, so it needs no
-/// scale anchor; judged against `τ_stat = 1/(2·n_eff)` less the arithmetic's
-/// resolution it is independent of `outer_tol`, of the units of `y` and of any
-/// additive constant in `V` too.
+/// The decrement bounds the decrease left to the minimum, in the criterion's own
+/// units, so it needs no scale anchor; judged against `τ_stat = 1/(2·n_eff)` less
+/// the arithmetic's resolution it is independent of `outer_tol`, of the units of
+/// `y` and of any additive constant in `V` too.
 ///
 /// Railed coordinates go in the active set, where the projected gradient's sign
 /// decides them: a railed coordinate stays on the face only while its projected
@@ -372,9 +364,7 @@ impl DecrementTolerance {
 /// stops, and the certificate's rungs.
 ///
 /// A route that declares no observation count has `τ_stat = 0`, no statistical
-/// slack, and decides at its arithmetic resolution `band`. Reading the bare
-/// `τ_stat` there resolved every difference and so switched both of ARC's stops
-/// off (#3286).
+/// slack, and decides at its arithmetic resolution `band` (#3286).
 ///
 /// [`outer_criterion_resolution`]: super::run::outer_criterion_resolution
 pub(crate) fn outer_resolution(tau_stat: f64, band: f64) -> f64 {
