@@ -1,7 +1,7 @@
 //! Multi-GPU device pool.
 //!
 //! The runtime probe (`super::device_runtime`) already discovers every usable CUDA
-//! device into `GpuRuntime::devices` (sorted by [`GpuDeviceInfo::score`] desc),
+//! device into `GpuRuntime::devices` (sorted by `GpuDeviceInfo::score` desc),
 //! but every dispatch path historically pinned its work to the single primary
 //! `GpuRuntime::device`. This module turns that pool into usable parallelism:
 //!
@@ -10,7 +10,7 @@
 //!   * [`GpuRuntime::memory_budget_for`] gives a per-device byte budget so each
 //!     tile can size its device buffers against the device it actually runs on.
 //!   * [`balanced_partition`] splits `n` independent work items across the pool
-//!     weighted by each device's [`GpuDeviceInfo::score`].
+//!     weighted by each device's `GpuDeviceInfo::score`.
 //!   * [`scatter_batched`] runs an independent-per-item closure across every
 //!     device concurrently, binding each ordinal's context on its own worker
 //!     thread.
@@ -25,7 +25,6 @@
 //! `ctx.bind_to_thread()` for its ordinal before issuing any CUDA work, so the
 //! thread-local current context is correct for every kernel launched on it.
 
-use super::device::GpuDeviceInfo;
 use super::device_runtime::GpuRuntime;
 
 impl GpuRuntime {
@@ -38,7 +37,7 @@ impl GpuRuntime {
 }
 
 /// Partition `n_units` independent work items across all usable devices,
-/// weighted by [`GpuDeviceInfo::score`].
+/// weighted by `GpuDeviceInfo::score`.
 ///
 /// Returns `(ordinal, Range)` tiles that exactly cover `0..n_units` with no gaps
 /// or overlaps, largest-score device first. A single device yields one full-span
