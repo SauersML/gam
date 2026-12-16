@@ -21,7 +21,6 @@ use super::run::{
     outer_value_agreement_bound, terminal_state_is_reset,
 };
 use super::{OuterEvalOrder, OuterObjective, OuterResult};
-use crate::estimate::EstimationError;
 use ndarray::Array1;
 
 /// What [`walk_tails`] found.
@@ -57,7 +56,8 @@ pub(super) enum FlatTail {
 ///
 /// A trial the criterion refuses says nothing about the point. Where several coordinates
 /// moved, each half of them then walks by itself, and so on, so one that leads to a refusal
-/// does not hide the others; a coordinate refused alone ends that way. Each group starts from
+/// does not hide the others; a coordinate refused alone ends that way. That holds for a trial
+/// that ends in an error too: the point is certified without it. Each group starts from
 /// the baseline the point itself was evaluated from: where the inner problem has two modes, the
 /// last trial can have left it in the worse one, which would hide a fall.
 ///
@@ -70,10 +70,10 @@ pub(super) fn walk_tails(
     context: &str,
     result: &OuterResult,
     among: Option<&[usize]>,
-) -> Result<FlatTail, EstimationError> {
+) -> FlatTail {
     let (rho, value) = (&result.rho, result.final_value);
     let Some(gradient) = result.final_gradient() else {
-        return Ok(FlatTail::Settled);
+        return FlatTail::Settled;
     };
     let (lower, upper) = outer_model_domain_bounds_template(config, rho.len());
     let level = outer_dominance_band(config, value, value);
@@ -114,7 +114,6 @@ pub(super) fn walk_tails(
                 });
                 let eval = match eval {
                     Ok(eval) if eval.cost.is_finite() => eval,
-                    Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
                     _ => {
                         if walking.len() > 1 {
                             let half = walking.len().div_ceil(2);
@@ -154,11 +153,11 @@ pub(super) fn walk_tails(
             }
         }
     }
-    Ok(match lowest {
+    match lowest {
         Some((rho, value, _)) => FlatTail::Falls { rho, value },
         None if walked => FlatTail::Minimum,
         None => FlatTail::Settled,
-    })
+    }
 }
 
 #[cfg(test)]

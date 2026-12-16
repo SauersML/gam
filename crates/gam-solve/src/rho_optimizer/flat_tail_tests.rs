@@ -108,9 +108,8 @@ fn one_look(
         point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
         point.record_measurement_at_rho(at_start.cost, at_start.gradient);
         match walk_tails(obj, &problem.config(), "tails", &point, None) {
-            Ok(FlatTail::Falls { rho, value }) => Some((rho, at_start.cost - value)),
-            Ok(_) => None,
-            Err(error) => panic!("no evaluation fails: {error}"),
+            FlatTail::Falls { rho, value } => Some((rho, at_start.cost - value)),
+            FlatTail::Settled | FlatTail::Minimum => None,
         }
     })
     .0
@@ -156,6 +155,29 @@ fn a_shelf_next_to_the_nearer_end_is_not_an_optimum() {
     assert!(
         value - lowest > 35.0 && found.final_value() - lowest < 1.0 / 600.0,
         "found rho={} value={}, start {value}, minimum {lowest}",
+        found.rho()[0],
+        found.final_value(),
+    );
+}
+
+/// The criterion falls by about 2000 from the start, but it refuses every point beyond `ρ = 2`,
+/// before its minimum at −1.4. The search from the lower state ends at that wall with a slope
+/// left, so it certifies nothing. The start passed every local test and has to stay published:
+/// a fit that can be certified must not be lost to a look elsewhere.
+#[test]
+fn a_certified_point_stands_when_nothing_lower_can_be_certified() {
+    let (value, ..) = contrast(28.0, 4.0, 1.0e-3);
+    let (outcome, _) = on_contrasts(
+        vec![(4.0, 1.0e-3)],
+        100_000,
+        array![28.0],
+        Some(|rho| rho[0] < 2.0),
+        |problem, obj| problem.run_certified(obj, "penalized contrast"),
+    );
+    let found = outcome.expect("the certified start stands");
+    assert!(
+        found.rho()[0] > 27.0 && (found.final_value() - value).abs() < 1.0e-3,
+        "found rho={} value={}, the start has {value}",
         found.rho()[0],
         found.final_value(),
     );

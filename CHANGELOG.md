@@ -249,9 +249,11 @@
   certificate resolves, whether it rises or falls further along. A search that landed or started
   there was certified there. `y ~ s(x)` on 100,000 rows stopped 396 above the minimum, and
   `duchon(x, k=30)` and `duchon(x, centers=50)` lost the linear trend in 13 of 16 simulated data
-  sets. The certificate now follows the criterion both ways along every smoothing parameter whose
+  sets, and `y ~ x` lost a real slope in 8 of 30 simulated Poisson data sets (gam#4572). The
+  certificate now follows the criterion both ways along every smoothing parameter whose
   slope and curvature show no minimum, all of them together, and a lower value starts the search
-  again from there. A smoothing parameter whose optimum is infinite stays certified.
+  again from there. A smoothing parameter whose optimum is infinite stays certified. Where the
+  second search certifies nothing lower, the first point stays published and a warning says so.
   **Some fits take longer.** Four fits with a flexible link took 1.2 to 2.8 times as long with an
   earlier version of this change, because each step of their outer loop follows the criterion
   again; it found nothing lower there. A default basis is enlarged only from a fit whose
