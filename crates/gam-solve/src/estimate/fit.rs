@@ -124,7 +124,7 @@ fn fit_penalized_design(
             edf: result.inference.as_ref().map_or(0.0, |inf| inf.edf_total),
             lambdas: result.lambdas.clone(),
         }],
-        training_sample_size: y.len(),
+        training_sample_size: crate::model_types::weighted_row_count(weights),
         training_response_fingerprint: Some(crate::model_types::training_response_fingerprint(&[
             y, weights,
         ])),

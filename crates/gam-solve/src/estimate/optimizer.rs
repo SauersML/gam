@@ -266,8 +266,7 @@ pub(crate) fn optimize_external_design_with_specs(
         .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
-    // A row of zero weight is an absent row, so it is not counted (#584).
-    let rows = w.iter().filter(|&&weight| weight > 0.0).count();
+    let rows = crate::model_types::weighted_row_count(w);
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.

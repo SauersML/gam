@@ -2695,12 +2695,6 @@ fn survival_unified_fit_result(
     // coefficients (gam#2921).
     evaluate_at: &dyn Fn(&Array1<f64>) -> Result<gam_solve::pirls::WorkingState, String>,
 ) -> Result<UnifiedFitResult, String> {
-    if state.eta.len() != training_sample_size {
-        return Err(format!(
-            "survival transformation state has {} rows but the training data has {training_sample_size}",
-            state.eta.len()
-        ));
-    }
     let log_lambdas = Array1::from_vec(
         lambdas
             .iter()
@@ -4274,7 +4268,7 @@ pub(crate) fn fit_survival_transformation_model(
         lambdas,
         &summary,
         &state,
-        spec.age_exit.len(),
+        gam_solve::model_types::weighted_row_count(spec.weights.view()),
         survival_identity,
         &penalty_blocks,
         survival_outer_iterations,

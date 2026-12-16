@@ -36,20 +36,27 @@ fn fit_family(
     x_unit: f64,
     response: impl Fn(f64) -> f64,
 ) -> UnifiedFitResult {
-    let headers = ["x", "z", "y"].map(str::to_string).to_vec();
-    let records = (0..ROWS)
-        .map(|i| {
-            let [x, t, y] = row(i);
-            StringRecord::from(
-                [x * x_unit, t, response(y)]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec(),
-            )
-        })
+    let rows = (0..ROWS).map(|i| {
+        let [x, t, y] = row(i);
+        [x * x_unit, t, response(y), 1.0]
+    });
+    fit_rows(family, formula, rows)
+}
+
+/// The fit to rows of `[x, z, y, weight]`.
+fn fit_rows(
+    family: &str,
+    formula: &str,
+    rows: impl Iterator<Item = [f64; 4]>,
+) -> UnifiedFitResult {
+    let headers = ["x", "z", "y", "w"].map(str::to_string).to_vec();
+    let records = rows
+        .map(|row| StringRecord::from(row.map(|value| format!("{value:.17e}")).to_vec()))
         .collect();
     let data = encode_recordswith_inferred_schema(headers, records).expect("encode the fixture");
     let config = FitConfig {
         family: Some(family.to_string()),
+        weight_column: Some("w".to_string()),
         ..FitConfig::default()
     };
     fit_formula_to_payload(formula.to_string(), &data, &config)
@@ -101,6 +108,29 @@ fn the_normalizer_of_an_unpenalized_intercept_has_its_closed_form() {
         assert!(
             (normalizer - expected).abs() <= 1e-5,
             "{name}: the normalizer is {normalizer}, its closed form {expected}"
+        );
+    }
+}
+
+/// A row of weight zero is an absent row, whatever its response.
+#[test]
+fn weightless_rows_change_no_statistic_of_the_fit() {
+    let weighted = || (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, y, 1.0]);
+    let weightless = (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, 9.0 - y, 0.0]);
+    let alone = fit_rows("gaussian", LARGE, weighted());
+    let padded = fit_rows("gaussian", LARGE, weighted().chain(weightless));
+    assert_eq!(padded.training_sample_size(), ROWS);
+    let statistics = |fit: &UnifiedFitResult| {
+        [
+            score(fit),
+            fit.wald_residual_degrees_of_freedom().expect("residual degrees of freedom"),
+            fit.standard_deviation,
+        ]
+    };
+    for (expected, found) in statistics(&alone).into_iter().zip(statistics(&padded)) {
+        assert!(
+            (found - expected).abs() <= 1e-6 * expected.abs(),
+            "{found} with the weightless rows, {expected} without"
         );
     }
 }

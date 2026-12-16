@@ -1118,7 +1118,8 @@ fn deterministic_gaussian_standard_fit(
         // phi = 0 with zero covariance would be wrong. The square case
         // `free_dim == n+` has a nonsingular `A` and would pass the
         // factorization below, so it is declined here.
-        let supported_rows = request.weights.iter().filter(|&&w| w > 0.0).count();
+        let supported_rows =
+            gam_solve::model_types::weighted_row_count(request.weights.view());
         if free_dim >= supported_rows {
             return Ok(GaussianStandardRoute::Iterative(Some(design)));
         }
@@ -1355,7 +1356,9 @@ fn deterministic_gaussian_standard_fit(
                 edf: edf_total,
                 lambdas: lambdas.clone(),
             }],
-            training_sample_size: request.y.len(),
+            training_sample_size: gam_solve::model_types::weighted_row_count(
+                request.weights.view(),
+            ),
             training_response_fingerprint: Some(
                 gam_solve::model_types::training_response_fingerprint(&[
                     request.y.view(),

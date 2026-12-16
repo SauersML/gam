@@ -3637,7 +3637,7 @@ fn fit_bounded_term_collection_with_design(
                     edf: edf_total,
                     lambdas: lambdas.clone(),
                 }],
-                training_sample_size: y.len(),
+                training_sample_size: gam_solve::model_types::weighted_row_count(weights),
                 training_response_fingerprint: Some(
                     gam_solve::model_types::training_response_fingerprint(&[y, weights]),
                 ),

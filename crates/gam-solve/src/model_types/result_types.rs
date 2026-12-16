@@ -3727,9 +3727,8 @@ pub struct FitGeometry {
 #[derive(Clone)]
 pub struct UnifiedFitResultParts {
     pub blocks: Vec<FittedBlock>,
-    /// Number of original training rows / experimental units. This is row
-    /// count, not positive-weight count and not row count multiplied by the
-    /// number of response coordinates.
+    /// Number of training rows that carry weight ([`weighted_row_count`]), not
+    /// multiplied by the number of response coordinates.
     pub training_sample_size: usize,
     /// [`fn@training_response_fingerprint`] of the rows this fit was trained on,
     /// when the construction site holds them (#4556 P3).
@@ -5269,6 +5268,12 @@ pub fn training_response_fingerprint(columns: &[ndarray::ArrayView1<'_, f64>]) -
     gam_linalg::matrix::array2_bits_fingerprint(&stacked)
 }
 
+/// The rows that carry weight. A row of weight zero is an absent row: it counts in no
+/// sample size and leaves no residual degree of freedom.
+pub fn weighted_row_count(weights: ndarray::ArrayView1<'_, f64>) -> usize {
+    weights.iter().filter(|&&weight| weight > 0.0).count()
+}
+
 /// Unified fit result for all model types (standard GAM, GAMLSS, survival).
 ///
 /// Standard models have a single block; GAMLSS and survival models have
@@ -5278,12 +5283,12 @@ pub struct UnifiedFitResult {
     // ── canonical fields ──────────────────────────────────────────────────
     /// Coefficient blocks (1 for standard GAM, N for GAMLSS/survival).
     pub blocks: Vec<FittedBlock>,
-    /// Number of original training rows / experimental units.
+    /// Number of training rows that carry weight.
     ///
     /// This required wire field is the sole authority for sample-size-based
     /// post-fit inference. It deliberately cannot be reconstructed from
-    /// optional IRLS evidence, a synthetic prediction grid, nonzero weights,
-    /// or the number of response coordinates.
+    /// optional IRLS evidence, a synthetic prediction grid, or the number of
+    /// response coordinates.
     training_sample_size: std::num::NonZeroUsize,
     /// Value identity of the training response and weights
     /// ([`fn@training_response_fingerprint`], #4556 P3), when the fit was built
@@ -5801,7 +5806,7 @@ impl UnifiedFitResult {
         )
     }
 
-    /// Number of original training rows / experimental units.
+    /// Number of training rows that carry weight.
     pub fn training_sample_size(&self) -> usize {
         self.training_sample_size.get()
     }
@@ -6161,10 +6166,10 @@ impl UnifiedFitResult {
         if let Some(geom) = geometry.as_ref() {
             geom.validate_numeric_finiteness()?;
             if let Some(working) = geom.working.as_ref()
-                && working.response.len() != training_sample_size.get()
+                && working.response.len() < training_sample_size.get()
             {
                 bail_fit_result_invariant!(
-                    "UnifiedFitResult working row count {} must match training_sample_size {}",
+                    "UnifiedFitResult has {} working rows for a training_sample_size of {}",
                     working.response.len(),
                     training_sample_size.get()
                 );

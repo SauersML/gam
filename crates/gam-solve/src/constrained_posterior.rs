@@ -140,7 +140,7 @@
 //! made it rather than inferable from this file.
 
 use gam_math::probability::{
-    normal_logsf, signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
+    normal_logsf, standard_normal_quantile,
     standard_normal_quantile_from_log_cdf,
 };
 use crate::estimate::ParametricColumnConditioning;
@@ -529,6 +529,7 @@ impl ConePropernessEvidence {
                     ));
                 }
                 if certificate.reduced.iter().any(|value| !value.is_finite())
+                    || !certificate.minimum_rounding.is_finite()
                     || certificate
                         .copositive_minimum
                         .is_some_and(|value| !value.is_finite())
@@ -2215,44 +2216,23 @@ fn certify_removed_variance(removed: &Array2<f64>, w: &Array2<f64>) -> Result<()
     Ok(())
 }
 
-/// Closed-form moments of `N(mean, variance)` restricted to `[0, upper]`.
+/// Mean and variance of `N(mean, variance)` restricted to `[0, upper]`, where
+/// `upper = f64::INFINITY` is the half-line.
 ///
-/// `upper = f64::INFINITY` is the half-line, and takes the inverse-Mills branch
-/// unchanged — a one-sided bound is not routed through the two-sided formula and
-/// then hoped to agree with itself.
+/// Three positive sums over the distance `d` from the truncated law's own mode, in
+/// standard deviations: a wall when the centre lies beyond it, else the centre. The
+/// closed form `1 + α·m − m²` with the inverse Mills ratio `m` loses `α⁴·ε` of the
+/// variance at a wall `α` deviations away, and all of it past `α ≈ 1e4`.
 fn scalar_truncated_moments(
     mean: f64,
     variance: f64,
     upper: f64,
 ) -> Result<(Array1<f64>, Array2<f64>), String> {
+    /// `e^{−40}` of the density at the mode is below the rounding of the sums.
+    const NEGLIGIBLE_LOG_DENSITY: f64 = 40.0;
     if !(variance.is_finite() && variance > 0.0) {
         return Err(format!(
             "scalar truncated moments need a positive finite variance, got {variance:?}"
-        ));
-    }
-    let sd = variance.sqrt();
-    // `alpha` is the truncation point in standardized units; the feasible half
-    // is `z ≥ alpha`, and `mills` is the inverse Mills ratio `φ(α)/Φ̄(α)`
-    // obtained on the numerically stable `Φ` branch by reflection.
-    let alpha = -mean / sd;
-    if !upper.is_finite() {
-        let mills = signed_probit_logcdf_and_mills_ratio(-alpha).1;
-        if !(mills.is_finite() && mills >= 0.0) {
-            return Err(format!(
-                "scalar truncated moments: inverse Mills ratio at {alpha} is {mills:?}"
-            ));
-        }
-        let truncated_mean = mean + sd * mills;
-        let truncated_variance = variance * (1.0 + alpha * mills - mills * mills);
-        if !(truncated_variance.is_finite() && truncated_variance >= 0.0) {
-            return Err(format!(
-                "scalar truncated moments produced variance {truncated_variance:?} at \
-                 standardized truncation point {alpha}"
-            ));
-        }
-        return Ok((
-            Array1::from_elem(1, truncated_mean),
-            Array2::from_elem((1, 1), truncated_variance),
         ));
     }
     if !(upper > 0.0) {
@@ -2260,43 +2240,37 @@ fn scalar_truncated_moments(
             "scalar truncated moments need the upper limit above the wall, got {upper:?}"
         ));
     }
-    let beta = (upper - mean) / sd;
-    // Reflect so the retained interval sits in the upper tail: every difference
-    // below is then between two directly-evaluated tail quantities instead of
-    // between two numbers within rounding of one.
-    let reflect = alpha + beta < 0.0;
-    let (low, high, centre) = if reflect {
-        (-beta, -alpha, -mean)
-    } else {
-        (alpha, beta, mean)
-    };
-    let log_tail_low = normal_logsf(low);
-    let log_tail_high = normal_logsf(high);
-    let log_mass = log_tail_low + log1mexp_of_log_removed_mass(log_tail_high - log_tail_low);
-    if !log_mass.is_finite() {
+    let sd = variance.sqrt();
+    let mode = mean.clamp(0.0, upper);
+    let slope = (mode - mean) / sd;
+    // `|slope|·d + ½d²` reaches the negligible level here.
+    let reach = 2.0 * NEGLIGIBLE_LOG_DENSITY
+        / (slope.abs() + (slope * slope + 2.0 * NEGLIGIBLE_LOG_DENSITY).sqrt());
+    let low = (-mode / sd).max(-reach);
+    let width = ((upper - mode) / sd).min(reach) - low;
+    // `d = low + width·logistic(π·sinh t)` makes the integrand vanish doubly
+    // exponentially at both walls.
+    let [mass, first, second] = crate::quadrature::settled_trapezoid(-3.0, 3.0, |t: f64| {
+        let s = std::f64::consts::PI * t.sinh();
+        let share = gam_math::special::logistic(s);
+        let d = low + width * share;
+        let weight = (-d * (slope + 0.5 * d)).exp()
+            * share
+            * gam_math::special::logistic(-s)
+            * t.cosh();
+        [weight, weight * d, weight * d * d]
+    });
+    let shift = first / mass;
+    let truncated_mean = mode + sd * shift;
+    let truncated_variance = variance * (second / mass - shift * shift);
+    if !(truncated_mean.is_finite() && truncated_variance.is_finite() && truncated_variance >= 0.0) {
         return Err(format!(
-            "scalar truncated moments: the interval [0, {upper:.6e}] around mean {mean:.6e} \
-             with standard deviation {sd:.6e} carries no representable mass"
-        ));
-    }
-    // `φ(high)/φ(low) = exp(½(low² − high²))`, factored as a difference of
-    // squares so the exponent is not the cancellation of two large numbers. The
-    // reflection above makes it non-positive.
-    let log_density_ratio = 0.5 * (low - high) * (low + high);
-    let density_ratio = log_density_ratio.exp();
-    let scale = (-0.5 * low * low - 0.5 * (2.0 * std::f64::consts::PI).ln() - log_mass).exp();
-    let first = scale * -log_density_ratio.exp_m1();
-    let second = scale * (low - high * density_ratio);
-    let truncated_mean = centre + sd * first;
-    let truncated_variance = variance * (1.0 + second - first * first);
-    if !(truncated_variance.is_finite() && truncated_variance >= 0.0) {
-        return Err(format!(
-            "scalar truncated moments produced variance {truncated_variance:?} on the \
-             standardized interval [{low}, {high}]"
+            "scalar truncated moments of N({mean:.6e}, {variance:.6e}) on [0, {upper:.6e}] are \
+             mean {truncated_mean:?} and variance {truncated_variance:?}"
         ));
     }
     Ok((
-        Array1::from_elem(1, if reflect { -truncated_mean } else { truncated_mean }),
+        Array1::from_elem(1, truncated_mean),
         Array2::from_elem((1, 1), truncated_variance),
     ))
 }
@@ -2396,14 +2370,22 @@ mod tests {
                 deep[[0, 0]]
             );
         }
-        // ...and it does head to zero like sigma^2/alpha^2, which is the ONLY
-        // limit in which the active-face answer becomes correct.
-        let (_, at_eight) = scalar_truncated_moments(-8.0, 1.0, f64::INFINITY).expect("deep tail");
-        assert!(
-            at_eight[[0, 0]] * 64.0 > 0.9 && at_eight[[0, 0]] * 64.0 < 1.0,
-            "variance times alpha^2 should approach one from below, got {}",
-            at_eight[[0, 0]] * 64.0
-        );
+        // Deeper, against the asymptotic series, whose next terms are below rounding. The
+        // closed form in the inverse Mills ratio has no correct digit left at 1e4.
+        for depth in [1e3, 1e4, 1e5, 1e6] {
+            for upper in [1.0, f64::INFINITY] {
+                let (mean, variance) =
+                    scalar_truncated_moments(-depth, 1.0, upper).expect("deep wall");
+                let square = depth.powi(-2);
+                let relative_mean = mean[0] * depth / (1.0 - 2.0 * square + 10.0 * square * square);
+                let relative_variance = variance[[0, 0]] * depth * depth
+                    / (1.0 - 6.0 * square + 50.0 * square * square);
+                assert!(
+                    (relative_mean - 1.0).abs() < 1e-11 && (relative_variance - 1.0).abs() < 1e-11,
+                    "depth {depth:e}, upper {upper}: {relative_mean} and {relative_variance}"
+                );
+            }
+        }
 
         // Constraint far away: the moments relax back to the untruncated ones,
         // but only to the order of the tail mass the constraint still removes —

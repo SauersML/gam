@@ -1,5 +1,6 @@
 use crate::estimate::EstimationError;
 use crate::exact_jet_objective::certified_newton_minimum;
+use crate::model_types::weighted_row_count;
 use faer::Side;
 use gam_linalg::faer_ndarray::{
     FaerArrayView, FaerCholesky, FaerEigh, FaerSvd, fast_ab, fast_atb, fast_xt_diag_x,
@@ -725,7 +726,7 @@ pub fn gaussian_reml_fit_blocks_exact(
     let unit_lambdas = Array1::<f64>::ones(f_blocks);
     domain.certify_joint_coefficient_map(design.view(), weight.view(), unit_lambdas.view())?;
 
-    let n_effective = effective_observation_count(weight.view());
+    let n_effective = weighted_row_count(weight.view());
     let nullity = domain.nullspace_dims.iter().sum::<usize>();
     let nu = residual_degrees_of_freedom(n_effective, nullity)?;
 
@@ -1034,7 +1035,7 @@ struct GaussianRemlPrepared {
     unpenalized_residual: Array1<f64>,
     /// Number of rows with a strictly positive prior weight — the effective
     /// sample size that enters the REML residual degrees of freedom `ν`. Rows
-    /// with weight `0` are excluded (see [`effective_observation_count`]).
+    /// with weight `0` are excluded (see [`weighted_row_count`]).
     n_effective: usize,
     n_outputs: usize,
     /// Observation-density measure, rebuilt from this fit's weights. It is not
@@ -1964,7 +1965,7 @@ pub fn gaussian_reml_blocks_orthogonal_shared_scale(
         .iter()
         .map(|cache| cache.nullity)
         .sum::<usize>();
-    let n_effective = effective_observation_count(weight.view());
+    let n_effective = weighted_row_count(weight.view());
     let nu = residual_degrees_of_freedom(n_effective, nullity_total)?;
     let seed = match init_rhos {
         Some(values) => Array1::from_vec(values.to_vec()),
@@ -2111,7 +2112,7 @@ pub fn gaussian_reml_free_b_score(
     }
 
     let weight = gaussian_reml_weights(n, weights)?;
-    let n_effective = effective_observation_count(weight.view());
+    let n_effective = weighted_row_count(weight.view());
     let cache =
         build_gaussian_reml_eigen_cache(x, penalty, Some(weight.view()))?;
     let nu = residual_degrees_of_freedom(n_effective, cache.nullity)?;
@@ -2291,9 +2292,9 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
     let beta = &fit.coefficients;
     let residual = y.to_owned() - &fit.fitted;
     // Match the forward's REML residual DoF: zero prior-weight rows are excluded
-    // from the effective sample size (see `effective_observation_count`), so the
+    // from the effective sample size (see `weighted_row_count`), so the
     // adjoint of `ν` uses the same count the forward used.
-    let nu = effective_observation_count(weight.view()) as f64 - fit.cache.nullity as f64;
+    let nu = weighted_row_count(weight.view()) as f64 - fit.cache.nullity as f64;
 
     let mut grad_x = Array2::<f64>::zeros((n, p));
     let mut grad_y = Array2::<f64>::zeros((n, d));
@@ -3464,23 +3465,6 @@ fn validate_gaussian_reml_design(
     Ok(())
 }
 
-/// Effective observation count for the REML residual degrees of freedom.
-///
-/// A prior weight of exactly `0` is the universal "excluded / infinite-variance"
-/// convention (mgcv, statsmodels): such a row must be equivalent to omitting it
-/// entirely. The weighted response energy already handles this (`weight[row] *
-/// y² = 0` for a zero-weight row), and a zero-weight row likewise contributes
-/// nothing to `XᵀWX` / `XᵀWy`, so it cannot move the coefficients at a fixed
-/// smoothing parameter. The one place a zero-weight row used to leak in was the
-/// residual degrees of freedom `ν = n − nullity`, which counted the raw row
-/// count `n`. That deflated `σ²`, under-smoothed `λ`, and (through `λ`) biased
-/// the coefficients — growing with the number of zero-weight rows. The residual
-/// DoF must instead be built from the number of rows that actually enter the
-/// likelihood, i.e. those with a strictly positive weight.
-fn effective_observation_count(weight: ArrayView1<'_, f64>) -> usize {
-    weight.iter().filter(|&&w| w > 0.0).count()
-}
-
 /// `ν = rows − dim null(S)`. Without a residual degree of freedom the unpenalized
 /// directions reproduce the response at every `λ`, and there is no scale to profile.
 fn residual_degrees_of_freedom(rows: usize, nullity: usize) -> Result<f64, EstimationError> {
@@ -3696,7 +3680,7 @@ fn prepare_gaussian_reml(
         crate::bail_invalid_estim!("Gaussian REML inputs must be finite");
     }
     let weight = gaussian_reml_weights(n, weights)?;
-    let n_effective = effective_observation_count(weight.view());
+    let n_effective = weighted_row_count(weight.view());
 
     let ywy = Array1::from_iter((0..d).map(|j| {
         let mut value = 0.0;
@@ -8099,7 +8083,7 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     let nullity = domain.nullspace_dims().iter().sum::<usize>();
     // Match the block-orthogonal forward's effective sample size: zero
     // prior-weight rows are excluded from the residual degrees of freedom.
-    let nu = effective_observation_count(weights) as f64 - nullity as f64;
+    let nu = weighted_row_count(weights) as f64 - nullity as f64;
     if !(nu.is_finite() && nu > 0.0) {
         return Err(EstimationError::InvalidInput(format!(
             "Gaussian REML residual degrees of freedom must be positive; got {nu}"

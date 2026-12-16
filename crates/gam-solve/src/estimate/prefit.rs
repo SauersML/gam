@@ -159,7 +159,7 @@ fn reject_rank_deficient_gram(
     column_indices: Vec<usize>,
 ) -> Result<(), EstimationError> {
     let q = column_indices.len();
-    let active_rows = w.iter().filter(|&&weight| weight > 0.0).count();
+    let active_rows = crate::model_types::weighted_row_count(w);
     if active_rows == 0 || gram.iter().any(|value| !value.is_finite()) {
         return Ok(());
     }
@@ -242,7 +242,7 @@ pub(crate) fn reject_prefit_unidentifiable_unpenalized_space(
     p: usize,
     penalties: &[CanonicalPenalty],
 ) -> Result<(), EstimationError> {
-    let n_observations = w.iter().filter(|&&weight| weight > 0.0).count();
+    let n_observations = crate::model_types::weighted_row_count(w);
     let penalty_rank = gam_terms::construction::balanced_penalty_structural_rank(
         penalties
             .iter()

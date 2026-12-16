@@ -273,7 +273,7 @@ fn vertex_problem(
         projected_rhs_squared: Array2::zeros((0, 1)),
         projected_rhs: Array2::zeros((0, 1)),
         unpenalized_residual: Array1::from_elem(1, residual),
-        n_effective: effective_observation_count(weights),
+        n_effective: weighted_row_count(weights),
         n_outputs: 1,
         observation_measure: gaussian_reml_observation_measure(weights, 1),
     }
