@@ -9,13 +9,31 @@ use gam_math::special::{
     xlogy,
 };
 
-#[inline]
-fn binomial_log_probabilities(mu: f64) -> Option<(f64, f64)> {
-    if mu.is_finite() && mu > 0.0 && mu < 1.0 {
-        Some((mu.ln(), (-mu).ln_1p()))
-    } else {
-        None
+/// Bernoulli log-probabilities and negative-log-likelihood score for a link with
+/// no log-space route, from its mean and complement.
+fn mean_binomial_geometry(
+    row: usize,
+    y: f64,
+    eta: f64,
+    inverse_link: &InverseLink,
+) -> Result<(f64, f64, f64), EstimationError> {
+    let refused = |value: f64| {
+        EstimationError::pirls_row_geometry_unrepresentable(
+            row,
+            "inverse-link value/derivative",
+            eta,
+            value,
+        )
+    };
+    let (mu, d1) = crate::mixture_link::inverse_link_mu_d1_for_inverse_link(inverse_link, eta)
+        .map_err(|_| refused(eta))?;
+    let complement =
+        crate::mixture_link::inverse_link_complement_for_inverse_link(inverse_link, eta, mu);
+    if !(mu > 0.0 && complement > 0.0 && d1.is_finite() && d1 > 0.0) {
+        return Err(refused(mu));
     }
+    let score = (1.0 - y) * (d1 / complement) - y * (d1 / mu);
+    Ok((mu.ln(), complement.ln(), score))
 }
 
 const HALF_LOG_2PI: f64 = 0.918_938_533_204_672_7;
@@ -203,21 +221,9 @@ fn finite_signed_from_log(
     }
 }
 
-/// A directly-computed half-deviance, or `None` when it is not representable.
-///
-/// The half-deviance branches assemble their value in log space and hand it to
-/// [`finite_signed_from_log`], which exponentiates. That is the right shape when
-/// an intermediate would overflow, and the wrong one when it would not:
-/// `exp(ln x)` does not round-trip, and at the top of the f64 range the two
-/// roundings cost up to ~1.4e-14 relative — six times the 2e-15 bound the
-/// extreme-value contracts hold these channels to. Families that can name their
-/// half-deviance as a plain product of finite factors compute it and pass it
-/// here first.
-///
-/// On every branch that uses this, the exact value is strictly positive, so a
-/// non-finite or zero product means an overflowing intermediate or an
-/// underflowing weight — precisely the case the log assembly exists for, and
-/// the caller falls back to it.
+/// A half-deviance formed as a plain product, or `None` where the product
+/// overflowed or its weight underflowed and the caller must assemble it in log
+/// space. The exact value is strictly positive on every branch that uses this.
 fn representable_half(direct: f64) -> Option<f64> {
     (direct.is_finite() && direct > 0.0).then_some(direct)
 }
@@ -635,6 +641,29 @@ impl DevianceRowMeasure {
         }
     }
 
+    /// `weight · unit`, by the plain product where it is representable and in log
+    /// space where it overflows or underflows to zero. `exp(ln x)` does not
+    /// round-trip: at the top of the f64 range its roundings cost up to ~1.4e-14
+    /// relative, past the 2e-15 the extreme-value contracts hold a row to.
+    #[inline]
+    fn scaled(
+        &self,
+        row: usize,
+        quantity: &'static str,
+        eta: f64,
+        unit: f64,
+    ) -> Result<f64, EstimationError> {
+        if unit == 0.0 {
+            return Ok(0.0);
+        }
+        let direct = self.weight * unit;
+        if direct.is_finite() && direct != 0.0 {
+            return Ok(direct);
+        }
+        let log_abs = self.log_weight + unit.abs().ln();
+        finite_signed_from_log(row, quantity, eta, unit.signum(), log_abs)
+    }
+
     /// One measure per row, all on the same log-measure scale.
     pub fn rows(prior_weights: ArrayView1<f64>, log_measure_scale: f64) -> Vec<Self> {
         prior_weights
@@ -774,12 +803,6 @@ pub fn deviance_eta_row_on_measure(
             log_measure_scale,
         ));
     }
-    // `exp(ln x)` does not round-trip at the top of the f64 range: the two
-    // roundings cost up to ~1.4e-14 relative, six times the 2e-15 bound the
-    // extreme-value channel contracts hold this function to. Where a family can
-    // name its half-deviance as a plain product of finite factors, take the
-    // product — one rounding instead of three. `weight` is `log_weight`'s
-    // exponentiated twin, the first of those factors.
     if let Some(cell) = EdmCell::classify(&likelihood.spec.response, inverse_link) {
         let (half_deviance, eta_score) = cell.deviance_row(row, y, eta, weight)?;
         return Ok(DevianceEtaRow {
@@ -1074,87 +1097,47 @@ pub fn deviance_eta_row_on_measure(
             if !(y.is_finite() && (0.0..=1.0).contains(&y)) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "binomial response", eta, y));
             }
-            let is_logit = matches!(inverse_link, InverseLink::Standard(StandardLink::Logit));
-            let log_space_geometry = match inverse_link {
-                InverseLink::Standard(StandardLink::Probit) => {
-                    Some(probit_binomial_geometry(y, eta))
-                }
-                InverseLink::Standard(StandardLink::CLogLog) => {
-                    Some(cloglog_binomial_geometry(y, eta))
-                }
-                InverseLink::Standard(StandardLink::LogLog) => {
-                    Some(loglog_binomial_geometry(y, eta))
-                }
-                InverseLink::Standard(StandardLink::Cauchit) => {
-                    Some(cauchit_binomial_geometry(y, eta))
-                }
-                InverseLink::Sas(state) => {
-                    let (z, dz) = crate::mixture_link::sas_latent_probit_argument(
-                        eta,
-                        state.epsilon,
-                        state.log_delta,
-                    )?;
-                    Some(sas_binomial_geometry(y, z, dz))
-                }
-                InverseLink::BetaLogistic(state) => Some(beta_logistic_binomial_geometry(
-                    y,
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                )),
-                _ => None,
-            };
-            let jet = if is_logit || log_space_geometry.is_some() {
-                None
-            } else {
-                let jet =
-                    crate::mixture_link::inverse_link_mu_d1_for_inverse_link(inverse_link, eta)
-                        .map_err(|_| {
-                            EstimationError::pirls_row_geometry_unrepresentable(row, "inverse-link value/derivative", eta, eta)
-                        })?;
-                if !(jet.0.is_finite()
-                    && jet.0 > 0.0
-                    && jet.0 < 1.0
-                    && jet.1.is_finite()
-                    && jet.1 > 0.0)
-                {
-                    return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                        row,
-                        "inverse-link value/derivative",
-                        eta,
-                        jet.0,
-                    ));
-                }
-                Some(jet)
-            };
-            // The logit probabilities, formed once for both channels.
-            let logit_pair = is_logit.then(|| logit_probability_pair(eta));
-            let half_unit = if let Some((mu, one_minus_mu)) = logit_pair {
-                logit_half_deviance_unit(y, eta, mu, one_minus_mu)
-            } else {
-                let (log_mu, log_one_minus_mu) =
-                    if let Some((log_mu, log_one_minus_mu, _)) = log_space_geometry {
-                        (log_mu, log_one_minus_mu)
-                    } else {
-                        let jet = jet.expect("non-logit binomial branch has an inverse-link jet");
-                        binomial_log_probabilities(jet.0).ok_or_else(|| {
-                            EstimationError::pirls_row_geometry_unrepresentable(
-                                row,
-                                "binomial log-probabilities",
-                                eta,
-                                jet.0,
-                            )
-                        })?
-                    };
-                let cross_entropy = if y == 1.0 {
-                    -log_mu
-                } else if y == 0.0 {
-                    -log_one_minus_mu
+            let (half_unit, score_unit) =
+                if matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)) {
+                    let (mu, one_minus_mu) = logit_probability_pair(eta);
+                    let score = if eta >= 0.0 { (1.0 - y) - one_minus_mu } else { mu - y };
+                    (logit_half_deviance_unit(y, eta, mu, one_minus_mu), score)
                 } else {
-                    -y * log_mu - (1.0 - y) * log_one_minus_mu
+                    let (log_mu, log_one_minus_mu, score) = match inverse_link {
+                        InverseLink::Standard(StandardLink::Probit) => {
+                            probit_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Standard(StandardLink::CLogLog) => {
+                            cloglog_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Standard(StandardLink::LogLog) => {
+                            loglog_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Standard(StandardLink::Cauchit) => {
+                            cauchit_binomial_geometry(y, eta)
+                        }
+                        InverseLink::Sas(state) => {
+                            let (z, dz) = crate::mixture_link::sas_latent_probit_argument(
+                                eta,
+                                state.epsilon,
+                                state.log_delta,
+                            )?;
+                            sas_binomial_geometry(y, z, dz)
+                        }
+                        InverseLink::BetaLogistic(state) => {
+                            beta_logistic_binomial_geometry(y, eta, state.log_delta, state.epsilon)
+                        }
+                        _ => mean_binomial_geometry(row, y, eta, inverse_link)?,
+                    };
+                    let cross_entropy = if y == 1.0 {
+                        -log_mu
+                    } else if y == 0.0 {
+                        -log_one_minus_mu
+                    } else {
+                        -y * log_mu - (1.0 - y) * log_one_minus_mu
+                    };
+                    (xlogy(y, y) + xlogy(1.0 - y, 1.0 - y) + cross_entropy, score)
                 };
-                xlogy(y, y) + xlogy(1.0 - y, 1.0 - y) + cross_entropy
-            };
             if !(half_unit.is_finite() && half_unit >= 0.0) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(
                     row,
@@ -1163,79 +1146,10 @@ pub fn deviance_eta_row_on_measure(
                     half_unit,
                 ));
             }
-            // Two finite factors, so `w · half_unit` is one rounding against
-            // the log route's three. At `y = 0.5, η = −1e308, w = 1` the unit
-            // half-deviance is exactly `5e307` and the weight is exactly one,
-            // yet the round trip through `ln`/`exp` still moves the answer.
-            let half = if half_unit == 0.0 {
-                0.0
-            } else {
-                match representable_half(weight * half_unit) {
-                    Some(value) => value,
-                    None => finite_signed_from_log(
-                        row,
-                        "binomial half-deviance",
-                        eta,
-                        1.0,
-                        log_weight + half_unit.ln(),
-                    )?,
-                }
-            };
-            // The canonical and log-space scores are a unit score times the
-            // finite weight: one rounding against the log route's three, and no
-            // transcendental. The log route stays for the product that overflows
-            // or underflows to zero.
-            let unit_score = |score_unit: f64| {
-                if score_unit == 0.0 {
-                    return Ok(0.0);
-                }
-                let direct = weight * score_unit;
-                if direct.is_finite() && direct != 0.0 {
-                    Ok(direct)
-                } else {
-                    finite_signed_from_log(
-                        row,
-                        "binomial eta score",
-                        eta,
-                        score_unit.signum(),
-                        log_weight + score_unit.abs().ln(),
-                    )
-                }
-            };
-            let score = if let Some((mu, one_minus_mu)) = logit_pair {
-                unit_score(if eta >= 0.0 {
-                    (1.0 - y) - one_minus_mu
-                } else {
-                    mu - y
-                })?
-            } else if let Some((_, _, score_unit)) = log_space_geometry {
-                if !score_unit.is_finite() {
-                    return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                        row,
-                        "binomial eta score",
-                        eta,
-                        score_unit,
-                    ));
-                }
-                unit_score(score_unit)?
-            } else {
-                let jet = jet.expect("non-logit binomial branch has an inverse-link jet");
-                let residual = jet.0 - y;
-                if residual == 0.0 {
-                    0.0
-                } else {
-                    finite_signed_from_log(
-                        row,
-                        "binomial eta score",
-                        eta,
-                        residual.signum(),
-                        log_weight + jet.1.ln() + residual.abs().ln()
-                            - jet.0.ln()
-                            - (1.0 - jet.0).ln(),
-                    )?
-                }
-            };
-            (half, score)
+            (
+                measure.scaled(row, "binomial half-deviance", eta, half_unit)?,
+                measure.scaled(row, "binomial eta score", eta, score_unit)?,
+            )
         }
         ResponseFamily::Beta { phi } => {
             if !valid_beta_phi(*phi) {
@@ -1333,17 +1247,7 @@ pub fn deviance_eta_row_on_measure(
                     half_unit,
                 ));
             }
-            let half = if half_unit == 0.0 {
-                0.0
-            } else {
-                finite_signed_from_log(
-                    row,
-                    "beta half-deviance",
-                    eta,
-                    half_unit.signum(),
-                    log_weight + half_unit.abs().ln(),
-                )?
-            };
+            let half = measure.scaled(row, "beta half-deviance", eta, half_unit)?;
             let c = *phi * dmu;
             if !c.is_finite() {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta score scale", eta, c));
@@ -1351,20 +1255,7 @@ pub fn deviance_eta_row_on_measure(
             let scaled_psi_a = beta_scaled_digamma(c, a, one_minus_mu);
             let scaled_psi_b = beta_scaled_digamma(c, b, mu);
             let score_unit = scaled_psi_a - scaled_psi_b - c * logit_y;
-            if !score_unit.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta eta score", eta, score_unit));
-            }
-            let score = if score_unit == 0.0 {
-                0.0
-            } else {
-                finite_signed_from_log(
-                    row,
-                    "beta eta score",
-                    eta,
-                    score_unit.signum(),
-                    log_weight + score_unit.abs().ln(),
-                )?
-            };
+            let score = measure.scaled(row, "beta eta score", eta, score_unit)?;
             (half, score)
         }
         ResponseFamily::StudentT { sigma, nu } => {
@@ -1791,13 +1682,7 @@ fn saturated_less_half_deviance(
     if !saturated.is_finite() {
         return Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, saturated));
     }
-    let direct = prior_weight * saturated;
-    let weighted = if direct.is_finite() && (direct != 0.0 || saturated == 0.0) {
-        direct
-    } else {
-        let log_abs = prior_weight.ln() + saturated.abs().ln();
-        finite_signed_from_log(row, quantity, eta, saturated.signum(), log_abs)?
-    };
+    let weighted = DevianceRowMeasure::new(prior_weight, 0.0).scaled(row, quantity, eta, saturated)?;
     stable_finite_signed_sum(&[weighted, -deviance.half_deviance], "log-likelihood row")
 }
 
