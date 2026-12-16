@@ -50,6 +50,7 @@ fn saved_terms_rebuild_the_design_of_the_fit() {
         ("gaussian", "y ~ duchon(x)"),
         ("gaussian", "y ~ te(x, z, k=5)"),
         ("gaussian", "y ~ ti(x, z, k=5)"),
+        ("gaussian", "y ~ s(x) + te(x, z)"),
         ("gaussian", "y ~ s(x, by=g)"),
         ("gaussian", "y ~ s(x, by=g, bs='matern', k=15)"),
         ("gaussian", "y ~ s(x, by=g, bs='duchon', k=15)"),

@@ -1,7 +1,7 @@
 //! Fits of a few rows, and of data that break one assumption each. A refusal is a good
 //! answer to most of them; a panic or a number that is not finite never is.
 
-use crate::common::{config, dataset, eta_at};
+use crate::common::{config, dataset, eta_at, fit_standard, numbers, table};
 use gam::families::fit_orchestration::WorkflowError;
 use gam::test_support::rng::TestRng;
 use gam::{FitResult, StandardFitResult, fit_from_formula};
@@ -130,6 +130,48 @@ fn small_fits_are_finite_and_repeatable() {
         }
     }
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+/// A cubic regression spline has one function per value, and was refused if it was asked for
+/// more functions than there are values (#1541, #1542).
+#[test]
+fn smooths_over_few_values_recover_the_mean_at_each() {
+    let mut rng = TestRng::new(1541);
+    let x: Vec<f64> = (0..900).map(|i| f64::from(i % 3)).collect();
+    let two: Vec<f64> = x.iter().map(|x| x.min(1.0)).collect();
+    let sign: Vec<f64> = (0..900).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let group = sign.iter().map(|&s| if s > 0.0 { "a" } else { "b" }.to_string()).collect();
+    let mean = |x: f64| [0.0, 2.0, -1.0][x as usize];
+    let mut draw = |mean: f64| mean + 0.3 * rng.normal();
+    let y: Vec<f64> = x.iter().map(|&x| draw(mean(x))).collect();
+    let mirrored: Vec<f64> = x.iter().zip(&sign).map(|(&x, sign)| draw(sign * mean(x))).collect();
+    let step: Vec<f64> = two.iter().map(|two| draw(0.8 * two)).collect();
+    let columns = [&x, &two, &y, &mirrored, &step].map(|values| numbers(values));
+    let [x_text, two_text, y, mirrored, step] = columns;
+    let data = table(&[
+        ("x", x_text),
+        ("two", two_text),
+        ("g", group),
+        ("y", y),
+        ("mirrored", mirrored),
+        ("step", step),
+    ]);
+    let cases: [(&str, &dyn Fn(usize) -> f64); 7] = [
+        ("y ~ s(x)", &|i| mean(x[i])),
+        ("y ~ s(x, bs='cr')", &|i| mean(x[i])),
+        ("y ~ s(x, bs='cr', k=10)", &|i| mean(x[i])),
+        ("mirrored ~ s(x, g, bs='sz')", &|i| sign[i] * mean(x[i])),
+        ("mirrored ~ s(x, g, bs='sz', k=10)", &|i| sign[i] * mean(x[i])),
+        ("mirrored ~ fs(x, g)", &|i| sign[i] * mean(x[i])),
+        ("step ~ s(two, bs='cr', k=10)", &|i| 0.8 * two[i]),
+    ];
+    for (formula, truth) in cases {
+        let fit = fit_standard(formula, &data, &config("gaussian"));
+        let fitted = fit.design.design.dot(&fit.fit.beta);
+        let miss = (0..900).fold(0.0, |worst: f64, i| worst.max((fitted[i] - truth(i)).abs()));
+        eprintln!("{formula}: {miss:.3}");
+        assert!(miss < 0.12, "{formula} misses a mean by {miss}");
+    }
 }
 
 #[test]

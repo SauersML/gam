@@ -1,7 +1,6 @@
 """#2782 regression, approached through the margin's realized function space.
 
-``tests/bug_hunt_tensor_degree_and_penalty_order_are_inert_on_default_margins_test.py``
-pins the symptom -- ``te(x, z, k=5, degree=1)`` came back bit-identical to
+The symptom was that ``te(x, z, k=5, degree=1)`` came back bit-identical to
 ``te(x, z, k=5)``.  "The fit changed" is necessary but not sufficient: an
 implementation could satisfy it by perturbing the margin in any way at all.
 

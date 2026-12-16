@@ -99,6 +99,27 @@ fn knots_are_even_unless_quantiles_are_asked_for() {
     }
 }
 
+/// The list was once dropped, and every margin had the same basis.
+#[test]
+fn each_margin_has_the_basis_that_was_asked_for() {
+    let kinds = |bases: &str| -> Vec<&str> {
+        let SmoothBasisSpec::TensorBSpline { spec, .. } =
+            basis(&format!("y ~ te(x, x2, k=6, bs=c({bases}))"))
+        else {
+            panic!("{bases}: not a tensor product");
+        };
+        let kind = |knots: &BSplineKnotSpec| match knots {
+            BSplineKnotSpec::PeriodicUniform { .. } => "cyclic",
+            BSplineKnotSpec::NaturalCubicRegression { .. } => "cr",
+            _ => "ps",
+        };
+        spec.marginalspecs.iter().map(|margin| kind(&margin.knotspec)).collect()
+    };
+    for pair in [["cyclic", "cyclic"], ["cyclic", "ps"], ["ps", "cr"], ["cr", "cyclic"]] {
+        assert_eq!(kinds(&format!("'{}','{}'", pair[0], pair[1])), pair);
+    }
+}
+
 /// `by=` a factor makes one smooth per level and one random effect for the levels;
 /// `by=` a number makes one smooth.
 #[test]
