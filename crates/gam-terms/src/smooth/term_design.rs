@@ -400,7 +400,19 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         // Offset the per-term block range from smooth-local to model-global.
         let offset_range =
             (bp_smooth.col_range.start + smooth_start)..(bp_smooth.col_range.end + smooth_start);
-        penalties.push(BlockwisePenalty { col_range: offset_range, ..bp_smooth.clone() });
+        let bp = if let Some(factors) = localinfo.penalty.kronecker_factors.as_ref() {
+            BlockwisePenalty::kronecker(offset_range, bp_smooth.local.clone(), factors.clone())
+                .with_op(bp_smooth.op.clone())
+        } else if matches!(
+            localinfo.penalty.source,
+            PenaltySource::Other(ref s) if s.starts_with("RandomEffectRidge")
+        ) {
+            BlockwisePenalty::ridge(offset_range, 1.0)
+        } else {
+            BlockwisePenalty::new(offset_range, bp_smooth.local.clone())
+                .with_op(bp_smooth.op.clone())
+        };
+        penalties.push(bp);
         nullspace_dims.push(ns);
         penaltyinfo.push(PenaltyBlockInfo {
             global_index,
@@ -1807,10 +1819,11 @@ pub fn bspline_null_ridge_request(
 /// `Residualize` chart with max|T0| = 5.4e6 and ‖T0ᵀT0 − I‖_F = 8.4e13 turned a
 /// rel 9.0e-10 difference in the tension block into rel 0.56 (MSI job 438255).
 /// The triplet applies the chart to the collocation operators before forming
-/// each Gram, and it is the builder the ψ-derivative already reads, so the criterion and its gradient see the same blocks.
+/// each Gram, and it is the builder the n-free κ re-key and the ψ-derivative
+/// already read, so the criterion and its gradient see the same blocks.
 ///
 /// A non-periodic, non-spectral Duchon term's penalty set is re-derived the same
-/// way, through the builder its ψ-derivative reads, with `duchon_operator_penalties`
+/// way, through the builder the n-free re-key reads, with `duchon_operator_penalties`
 /// saying which operator orders its build requested. Congruencing its local
 /// blocks left the primary penalty's structural null space carrying 4.2e-10
 /// beside a top eigenvalue of 0.86 on gam#2959's single-block cache fixture,
@@ -2642,8 +2655,10 @@ fn apply_global_smooth_identifiability(
 
         for active_penalty in &local_active_penalties[idx] {
             let global_index = penalties_global.len();
-            penalties_global
-                .push(BlockwisePenalty::from_active(col_start..col_end, active_penalty));
+            penalties_global.push(BlockwisePenalty::new(
+                col_start..col_end,
+                active_penalty.matrix.clone(),
+            ));
             nullspace_dims_global.push(active_penalty.nullity);
             penaltyinfo_global.push(PenaltyBlockInfo {
                 global_index,

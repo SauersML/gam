@@ -236,7 +236,7 @@ pub(crate) fn binomial_location_scale_log_likelihood(
 }
 
 /// Expected Fisher information of one binomial row in the latent coordinate
-/// `q`, `f = w·μ′²/(μ(1−μ))`, with its `q`-derivatives: `[f, f′, f″, f‴]`.
+/// `q`, `f = w·μ′²/(μ(1−μ))`, with its first two `q`-derivatives `(f, f′, f″)`.
 ///
 /// For the Bernoulli standard links, the weight jet comes from the single
 /// stable source `gam_solve::mixture_link::fisher_weight_jet5`. That source
@@ -249,10 +249,9 @@ pub(crate) fn binomial_location_scale_log_likelihood(
 /// broke it. Links without a closed-form complement (the mixture/SAS/
 /// beta-logistic families and the non-Bernoulli standard links) keep the
 /// `μ`-jet form, which is what `fisher_weight_jet5_for_inverse_link` does
-/// for them too. There `f‴` costs one more inverse-link derivative, so it is
-/// formed only for a `third` derivative and is zero otherwise.
+/// for them too.
 #[inline]
-pub(crate) fn binomial_expected_q_information(
+pub(crate) fn binomial_expected_q_information_derivatives(
     weight: f64,
     q: f64,
     link_kind: &InverseLink,
@@ -260,19 +259,18 @@ pub(crate) fn binomial_expected_q_information(
     d1: f64,
     d2: f64,
     d3: f64,
-    third: bool,
-) -> Result<[f64; 4], String> {
+) -> Result<(f64, f64, f64), String> {
     if weight == 0.0 {
-        return Ok([0.0; 4]);
+        return Ok((0.0, 0.0, 0.0));
     }
     if !weight.is_finite() || weight < 0.0 || !q.is_finite() {
         return Err(format!("binomial expected information requires finite q and nonnegative finite weight: q={q}, weight={weight}"));
     }
-    let certify = |information: [f64; 4]| {
-        if information[0] >= 0.0 && information.iter().all(|value| value.is_finite()) {
-            Ok(information)
+    let certify = |f: f64, f1: f64, f2: f64| {
+        if f.is_finite() && f >= 0.0 && f1.is_finite() && f2.is_finite() {
+            Ok((f, f1, f2))
         } else {
-            Err(format!("binomial expected information is not representable at q={q}: {information:?}"))
+            Err(format!("binomial expected information is not representable at q={q}: information={f}, first={f1}, second={f2}"))
         }
     };
     if let InverseLink::Standard(
@@ -283,8 +281,9 @@ pub(crate) fn binomial_expected_q_information(
         | StandardLink::Cauchit),
     ) = link_kind
     {
-        let (w0, w1, w2, w3, _) = gam_solve::mixture_link::fisher_weight_jet5(*link, q);
-        return certify([w0, w1, w2, w3].map(|w| weight * w));
+        let (w0, w1, w2, _, _) = gam_solve::mixture_link::fisher_weight_jet5(*link, q);
+        let (f, f1, f2) = (weight * w0, weight * w1, weight * w2);
+        return certify(f, f1, f2);
     }
     if !mu.is_finite()
         || !d1.is_finite()
@@ -307,22 +306,7 @@ pub(crate) fn binomial_expected_q_information(
     let f1 = weight * num1 / (var * var);
     let num1_prime = 2.0 * (d2 * d2 + d1 * d3) * var - d1 * d1 * var2;
     let f2 = weight * (num1_prime / (var * var) - 2.0 * num1 * var1 / (var * var * var));
-    let f3 = if third {
-        let d4 = gam_solve::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(link_kind, q)
-            .map_err(|error| format!("inverse-link fourth derivative at q={q}: {error}"))?;
-        let var3 = d3 * (1.0 - 2.0 * mu) - 6.0 * d1 * d2;
-        let num1_second = 2.0 * (3.0 * d2 * d3 + d1 * d4) * var + 2.0 * (d2 * d2 + d1 * d3) * var1
-            - 2.0 * d1 * d2 * var2
-            - d1 * d1 * var3;
-        let var_squared = var * var;
-        weight
-            * (num1_second / var_squared
-                - (4.0 * num1_prime * var1 + 2.0 * num1 * var2) / (var_squared * var)
-                + 6.0 * num1 * var1 * var1 / (var_squared * var_squared))
-    } else {
-        0.0
-    };
-    certify([f, f1, f2, f3])
+    certify(f, f1, f2)
 }
 
 pub(crate) fn binomial_expected_location_scale_second_coefficients(
@@ -359,6 +343,51 @@ pub(crate) fn binomial_expected_location_scale_second_coefficients(
         + 2.0 * f1 * v.delta_q * q.q_ls * u.delta_q_ls
         + 2.0 * f * (q.q_ls * q_ls_uv + u.delta_q_ls * v.delta_q_ls);
     (tt, tl, ll)
+}
+
+/// `(f, f′, f″, f‴)` of the per-row expected information in q, `f = w·μ′²/(μ(1−μ))`:
+/// [`binomial_expected_q_information_derivatives`] through one more order, from the inverse
+/// link's fourth derivative `d4 = μ⁗`, by the same quotient algebra so the four stay one
+/// numerical route (#2677).
+#[inline]
+pub(crate) fn binomial_expected_q_information_third_derivatives(
+    weight: f64,
+    q: f64,
+    link_kind: &InverseLink,
+    mu: f64,
+    d1: f64,
+    d2: f64,
+    d3: f64,
+    d4: f64,
+) -> Result<(f64, f64, f64, f64), String> {
+    let (f, f1, f2) =
+        binomial_expected_q_information_derivatives(weight, q, link_kind, mu, d1, d2, d3)?;
+    if f == 0.0 && f1 == 0.0 && f2 == 0.0 {
+        return Ok((0.0, 0.0, 0.0, 0.0));
+    }
+    let var = mu * (1.0 - mu);
+    let one_minus_two_mu = 1.0 - 2.0 * mu;
+    let var1 = d1 * one_minus_two_mu;
+    let var2 = d2 * one_minus_two_mu - 2.0 * d1 * d1;
+    let var3 = d3 * one_minus_two_mu - 6.0 * d1 * d2;
+    let g = d1 * d1;
+    let g1 = 2.0 * d1 * d2;
+    let g2 = 2.0 * (d2 * d2 + d1 * d3);
+    let g3 = 2.0 * (3.0 * d2 * d3 + d1 * d4);
+    let num1 = g1 * var - g * var1;
+    let num1_prime = g2 * var - g * var2;
+    let num1_second = g3 * var + g2 * var1 - g1 * var2 - g * var3;
+    let var_squared = var * var;
+    let f3 = weight
+        * (num1_second / var_squared
+            - (4.0 * num1_prime * var1 + 2.0 * num1 * var2) / (var_squared * var)
+            + 6.0 * num1 * var1 * var1 / (var_squared * var_squared));
+    if !f3.is_finite() {
+        return Err(format!(
+            "binomial expected information third derivative is not representable at q={q}: {f3}"
+        ));
+    }
+    Ok((f, f1, f2, f3))
 }
 
 /// Row coefficients `(tt, tl, ll)` of the expected information's third directional derivative
@@ -1347,10 +1376,10 @@ mod expected_information_tail_tests {
     use super::*;
     use gam_problem::{InverseLink, StandardLink};
 
-    fn expected_information(link: StandardLink, q: f64) -> [f64; 4] {
+    fn expected_information(link: StandardLink, q: f64) -> (f64, f64, f64) {
         let link = InverseLink::Standard(link);
         let jet = inverse_link_jet_for_inverse_link(&link, q).expect("inverse-link jet");
-        binomial_expected_q_information(1.0, q, &link, jet.mu, jet.d1, jet.d2, jet.d3, true).expect("finite expected information")
+        binomial_expected_q_information_derivatives(1.0, q, &link, jet.mu, jet.d1, jet.d2, jet.d3).expect("finite expected information")
     }
 
     fn close(a: f64, b: f64, rel: f64) -> bool {
@@ -1359,7 +1388,7 @@ mod expected_information_tail_tests {
 
     /// The Bernoulli model is invariant under `(y, q) → (1 − y, −q)` for a
     /// link with `μ(−q) = 1 − μ(q)`, so the expected information is even in
-    /// `q`, with odd first and third derivatives and an even second derivative.
+    /// `q`, with an odd first derivative and an even second derivative.
     /// Forming `μ(1 − μ)` from the reported `μ` broke this in the upper tail:
     /// at probit q = 8 it was 7% off, and from q ≈ 8.3 (logit q ≈ 36.7) it
     /// was exactly 0, while the mirror row stayed exact.
@@ -1372,8 +1401,8 @@ mod expected_information_tail_tests {
         ];
         for (link, qs) in cases {
             for &q in qs {
-                let [f_hi, f1_hi, f2_hi, f3_hi] = expected_information(link, q);
-                let [f_lo, f1_lo, f2_lo, f3_lo] = expected_information(link, -q);
+                let (f_hi, f1_hi, f2_hi) = expected_information(link, q);
+                let (f_lo, f1_lo, f2_lo) = expected_information(link, -q);
                 assert!(
                     f_hi > 0.0 && f_lo > 0.0,
                     "{link:?} q=±{q}: f=({f_hi}, {f_lo})"
@@ -1393,15 +1422,11 @@ mod expected_information_tail_tests {
                     close(f2_hi, f2_lo, 1e-12),
                     "{link:?} q=±{q}: f'' {f2_hi} vs {f2_lo}"
                 );
-                assert!(
-                    close(f3_hi, -f3_lo, 1e-12),
-                    "{link:?} q=±{q}: f''' {f3_hi} vs {f3_lo}"
-                );
             }
         }
     }
 
-    /// 60-digit references for `W = μ′²/(μ(1−μ))` and its first three
+    /// 60-digit references for `W = μ′²/(μ(1−μ))` and its first two
     /// q-derivatives, at upper-tail points where `μ` has rounded to 1.
     #[test]
     fn expected_information_matches_high_precision_references_past_mu_rounding_to_one() {
@@ -1413,7 +1438,6 @@ mod expected_information_tail_tests {
                     9.3633555091744174425e-18,
                     -8.3254059169468431652e-17,
                     7.3078037093236435736e-16,
-                    -6.3292689735804187608e-15,
                 ],
             ),
             (
@@ -1423,12 +1447,12 @@ mod expected_information_tail_tests {
                     8.533047625744064338e-17,
                     -8.5330476257440628818e-17,
                     8.5330476257440599692e-17,
-                    -8.5330476257440541442e-17,
                 ],
             ),
         ];
         for (link, q, expected) in references {
-            for (got, want) in expected_information(link, q).into_iter().zip(expected) {
+            let (f, f1, f2) = expected_information(link, q);
+            for (got, want) in [f, f1, f2].into_iter().zip(expected) {
                 assert!(
                     close(got, want, 1e-12),
                     "{link:?} q={q}: got {got}, want {want}"
@@ -1482,11 +1506,11 @@ mod expected_information_refusal_tests {
     fn invalid_or_unrepresentable_information_is_refused() {
         let logit = InverseLink::Standard(StandardLink::Logit);
         for (weight, q) in [(f64::INFINITY, 0.0), (-1.0, 0.0), (1.0, f64::NAN)] {
-            assert!(binomial_expected_q_information(weight, q, &logit, 0.5, 0.25, 0.0, -0.125, false).is_err());
+            assert!(binomial_expected_q_information_derivatives(weight, q, &logit, 0.5, 0.25, 0.0, -0.125).is_err());
         }
         let identity = InverseLink::Standard(StandardLink::Identity);
-        assert!(binomial_expected_q_information(1.0, 0.0, &identity, 0.0, 1.0, 0.0, 0.0, false).is_err());
-        assert!(binomial_expected_q_information(f64::MAX, 0.0, &identity, 0.5, 1.0, 0.0, 0.0, false).is_err());
-        assert_eq!(binomial_expected_q_information(0.0, 0.0, &logit, 0.5, 0.25, 0.0, -0.125, true).unwrap(), [0.0; 4]);
+        assert!(binomial_expected_q_information_derivatives(1.0, 0.0, &identity, 0.0, 1.0, 0.0, 0.0).is_err());
+        assert!(binomial_expected_q_information_derivatives(f64::MAX, 0.0, &identity, 0.5, 1.0, 0.0, 0.0).is_err());
+        assert_eq!(binomial_expected_q_information_derivatives(0.0, 0.0, &logit, 0.5, 0.25, 0.0, -0.125).unwrap(), (0.0, 0.0, 0.0));
     }
 }

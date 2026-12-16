@@ -685,7 +685,7 @@ pub fn build_termspec(
                 kind,
                 options,
             } => {
-                let mut smooth_vars = vars.clone();
+                let smooth_vars = vars.clone();
                 let by_name = options.get("by").cloned();
                 // `bs="sz"` (sum-to-zero), like `bs="fs"`/`bs="re"`, is a
                 // factor-smooth family handled natively by `build_smooth_basis`'s
@@ -696,28 +696,10 @@ pub fn build_termspec(
                 // than intercepting it into a legacy `FactorSumToZero` envelope
                 // here (which left `sz(fac, x)` mis-typed as `FactorSumToZero`
                 // instead of the expected `FactorSmooth { Sz }`).
-                let mut cols = smooth_vars
+                let cols = smooth_vars
                     .iter()
                     .map(|v| resolve_col(col_map, v))
                     .collect::<Result<Vec<_>, _>>()?;
-                // Of two columns of numbers either could be the group of `s(x, g, bs="re")`. Only
-                // `group(g)` in the formula says which. The builder takes the first one, so
-                // `s(time, subject, bs="re")` fitted a line in `subject` for every time.
-                if resolve_smooth_type_name(*kind, cols.len(), options) == "re"
-                    && let [first, second] = &smooth_vars[..]
-                    && ![first, second].into_iter().any(|name| is_categorical(name))
-                    && !genuine_random_effect(first)
-                {
-                    if !genuine_random_effect(second) {
-                        return Err(TermBuilderError::incompatible_config(format!(
-                            "in term {label}: `{first}` and `{second}` are both columns of numbers, \
-                             so it is not clear which one is the group; add group({second}) to the \
-                             formula if it is `{second}`, or write its levels as text"
-                        )));
-                    }
-                    smooth_vars.reverse();
-                    cols.reverse();
-                }
                 let mut inner_options = options.clone();
                 inner_options.remove("by");
                 // `ordered=` is consumed here (ByVarKind::Factor routing) and

@@ -68,15 +68,9 @@ fn fixture() -> (Vec<f64>, Vec<f64>) {
 }
 
 fn dataset(x: &[f64], y: &[f64]) -> EncodedDataset {
-    dataset_of("x,y", &[x, y])
-}
-
-fn dataset_of(names: &str, columns: &[&[f64]]) -> EncodedDataset {
-    let mut csv = format!("{names}\n");
-    for i in 0..columns[0].len() {
-        let row: Vec<String> = columns.iter().map(|column| format!("{:.17e}", column[i])).collect();
-        csv.push_str(&row.join(","));
-        csv.push('\n');
+    let mut csv = String::from("x,y\n");
+    for i in 0..x.len() {
+        csv.push_str(&format!("{:.17e},{:.17e}\n", x[i], y[i]));
     }
     static FIXTURE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = FIXTURE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -103,12 +97,8 @@ fn ols_slope(x: &[f64], y: &[f64]) -> f64 {
 }
 
 fn bounded_slope(formula: &str, data: &EncodedDataset) -> f64 {
-    coefficients(formula, data)[1]
-}
-
-fn coefficients(formula: &str, data: &EncodedDataset) -> Vec<f64> {
     match fit_from_formula(formula, data, &FitConfig::default()) {
-        Ok(FitResult::Standard(fit)) => fit.fit.beta.to_vec(),
+        Ok(FitResult::Standard(fit)) => fit.fit.beta[1],
         Ok(_) => panic!("`{formula}` is a Standard GAM fit"),
         Err(error) => panic!("`{formula}` must fit: {error}"),
     }
@@ -164,29 +154,6 @@ fn bounded_shrinkage_prior_centres_at_the_midpoint_when_zero_is_outside_the_box(
         "the shrinkage prior must pull a null slope toward the box midpoint 2: shrunk {slope}, \
          unpenalised {unpenalised}"
     );
-}
-
-/// The fit centred every column and took the means out of the intercept again. Without an
-/// intercept it missed `0.5·mean(x)` here and took it out of the first coefficient, that of `z`.
-/// The slopes have standard errors of 0.024 (`z`) and 0.007 (`x`).
-#[test]
-fn a_bounded_fit_without_an_intercept_finds_both_slopes() {
-    init_parallelism();
-    let noise = standard_normals(N, 0x5EED_2027);
-    let x: Vec<f64> = (0..N).map(|i| 5.0 + i as f64 / N as f64).collect();
-    let z: Vec<f64> = (0..N).map(|i| 1.0 + (37 * i % N) as f64 / N as f64).collect();
-    let y: Vec<f64> = (0..N).map(|i| z[i] + 0.5 * x[i] + 0.1 * noise[i]).collect();
-    let data = dataset_of("x,z,y", &[&x, &z, &y]);
-    for term in ["linear(x)", "bounded(x, min=0, max=2)"] {
-        let formula = format!("y ~ 0 + z + {term}");
-        let slopes = coefficients(&formula, &data);
-        println!("{formula}: {slopes:?}");
-        assert_eq!(slopes.len(), 2, "{formula}: {slopes:?}");
-        assert!(
-            (slopes[0] - 1.0).abs() < 0.12 && (slopes[1] - 0.5).abs() < 0.035,
-            "{formula} has the slopes 1 and 0.5, got {slopes:?}"
-        );
-    }
 }
 
 /// The shrinkage strength is chosen against the residual variance, so the

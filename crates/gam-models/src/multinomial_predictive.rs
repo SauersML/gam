@@ -89,7 +89,6 @@
 //! being wrong.
 
 use crate::model_types::EstimationError;
-use crate::multinomial_reml::multinomial_logit_probabilities_into;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2};
 use rayon::prelude::*;
@@ -266,6 +265,23 @@ impl<'a> MultinomialPredictiveModel<'a> {
         Ok(())
     }
 
+    /// Softmax probabilities of one row's active logits, with the reference
+    /// class pinned at `η = 0`. Written with the max subtracted so a saturated
+    /// logit cannot overflow.
+    fn row_probabilities(&self, eta: &[f64], out: &mut [f64]) {
+        let shift = eta.iter().copied().fold(0.0_f64, f64::max);
+        let mut total = (-shift).exp();
+        for (a, &value) in eta.iter().enumerate() {
+            let e = (value - shift).exp();
+            out[a] = e;
+            total += e;
+        }
+        out[self.n_classes - 1] = (-shift).exp();
+        for value in out.iter_mut() {
+            *value /= total;
+        }
+    }
+
     /// `log Σ_k exp(η_k)` over the active logits plus the pinned reference `0`.
     fn row_log_partition(eta: &[f64]) -> f64 {
         let shift = eta.iter().copied().fold(0.0_f64, f64::max);
@@ -366,7 +382,7 @@ impl<'a> MultinomialPredictiveModel<'a> {
             }
             let design_row = self.training_design.row(row);
             self.row_eta(design_row, theta, &mut eta);
-            multinomial_logit_probabilities_into(&eta, &mut probs);
+            self.row_probabilities(&eta, &mut probs);
             let label = label as usize;
             for a in 0..m {
                 let residual = weight * (probs[a] - if label == a { 1.0 } else { 0.0 });
@@ -463,7 +479,7 @@ impl<'a> MultinomialPredictiveModel<'a> {
         // so they are accumulated directly rather than through another GEMM.
         for row in extra {
             self.row_eta(row.design, theta, &mut eta);
-            multinomial_logit_probabilities_into(&eta, &mut probs);
+            self.row_probabilities(&eta, &mut probs);
             for a in 0..m {
                 let residual = probs[a] - if row.class == a { 1.0 } else { 0.0 };
                 for (i, &xi) in row.design.iter().enumerate() {

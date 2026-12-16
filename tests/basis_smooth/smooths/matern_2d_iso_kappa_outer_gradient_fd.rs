@@ -72,10 +72,21 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::inference::data::Encod
 /// Gaussian surface to convergence over the FULL (uncapped) κ-optimizer loop,
 /// exactly like the `duchon` control below.
 ///
-/// A fast path that kept the design and rebuilt only the penalty at a new length
-/// scale once reproduced the wrong block topology for Matérn and aborted the fit.
-/// The search now realizes the design at every trial. The outer loop is uncapped
-/// here, so every kind of trial the search makes is reached.
+/// Root cause: the single-spatial-term "n-free penalty re-key" fast path
+/// declared itself supported for Matérn, so the design-revision skip path was
+/// taken. But the realized Matérn design carries the collocation operator
+/// triplet (mass/tension/stiffness, #1259) while the n-free re-key rebuilds the
+/// projected-kernel double-penalty — a different block topology. The block-count
+/// guard rejected the rebuild, cleared the staged surface, and the next
+/// skip-path eval converted "no exact S(ψ) staged" into a HARD ERROR
+/// (IntegrationError), aborting the fit. `duchon`/`thinplate`/`te` were
+/// unaffected because their re-key reproduces the frozen topology exactly.
+///
+/// The fix drops `Matern` from `supports_nfree_penalty_rekey`, routing it
+/// through the slow path that re-realizes the design every trial (re-deriving
+/// the correct operator triplet). This test caps NOTHING on the outer loop, so
+/// it reaches the skip-window evals that armed the bug; pre-fix it aborts with
+/// IntegrationError, post-fix it converges.
 #[test]
 fn matern_2d_smooth_fits_ordinary_surface_full_outer_loop() {
     init();

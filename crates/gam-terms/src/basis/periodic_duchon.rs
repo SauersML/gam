@@ -1256,16 +1256,7 @@ pub(crate) fn build_periodic_duchon_basis_1d(
             length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
             periodic: Some(vec![Some(period)]),
             power: spec.power,
-            // The order the kernel was built with, because a frozen spec takes its
-            // order from here. The Bernoulli kernel reads the requested order, so
-            // recording the constraint's `Zero` for it made every replay evaluate
-            // `B_2` under coefficients fitted on `B_{2m}`. The hybrid kernel reads
-            // the constraint order.
-            nullspace_order: if hybrid_length_scale.is_some() {
-                effective_nullspace_order
-            } else {
-                spec.nullspace_order
-            },
+            nullspace_order: effective_nullspace_order,
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: None,
@@ -2118,7 +2109,8 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
     let shrink = if poly_cols > 1 {
         // Evaluate the active coefficient chart on its frozen center support.
         // This compact Gram is the function metric for the represented Duchon
-        // space; it is independent of training-row multiplicities.
+        // space; it is independent of training-row multiplicities and remains
+        // available on every n-free κ re-key.
         let center_kernel_design = fast_ab(&center_kernel, z).mapv(|value| value * kernel_amp);
         let mut center_design = Array2::<f64>::zeros((centers.nrows(), n_pre));
         center_design
@@ -3134,12 +3126,8 @@ mod hybrid_high_dim_psd_tests {
                 "(1) ψ̄={psi_bar}: λ_min(ZᵀKZ) = {min_ev:.3e} is below the cutoff −{cutoff:.3e}"
             );
             let magnitude = max_abs(&kernel);
-            // The amplitude is `1/|φ|` at the reference pair, where both kernels are
-            // largest. At ψ̄ = 0 this is therefore an equality of two products
-            // `φ·(1/φ)`, each within ε of one.
-            let rounding = 1.0 + 2.0 * f64::EPSILON;
             assert!(
-                magnitude <= (1.0 + psi_bar.abs()) * pure_magnitude * rounding,
+                magnitude <= (1.0 + psi_bar.abs()) * pure_magnitude,
                 "(2) ψ̄={psi_bar}: max|K_CC| = {magnitude:.3e} exceeds (1 + |ψ̄|) × the pure limit's \
                  {pure_magnitude:.3e}"
             );

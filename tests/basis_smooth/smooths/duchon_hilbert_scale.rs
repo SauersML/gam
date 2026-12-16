@@ -5,7 +5,7 @@
 //! full Hilbert scale of function penalties (`Primary` + `OperatorTension` +
 //! `OperatorMass` + `DoublePenaltyNullspace`).
 //!
-//! CORRECTED 2026-07-30: `null_recovery` now PASSES. Measured on a cluster node,
+//! CORRECTED 2026-07-30: `null_recovery` now PASSES. Measured on acn116,
 //! max|f_hat - mean(f_hat)| = 0.0004 against sigma = 1, i.e. flat to 3.4 orders
 //! below sigma. REML DOES collapse the all-on Hilbert scale when x is
 //! irrelevant. The text below is kept because it was load-bearing for #2348 and
