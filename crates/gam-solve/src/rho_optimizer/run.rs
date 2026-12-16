@@ -1,4 +1,6 @@
-use super::decrement_bands::{decrement_stationarity_bound, outer_decrement_verdict};
+use super::decrement_bands::{
+    decrement_at_own_resolution, decrement_stationarity_bound, outer_decrement_verdict,
+};
 use super::newton_polish::resolvable_decrease_evidence;
 use super::flat_tail::FlatTail;
 use super::*;
@@ -4527,15 +4529,33 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             )
         }),
         // #3331: the Newton decrement bounds the decrease left to the minimum;
-        // no other rung bounds the criterion value, so only it records one.
+        // no other rung bounds the criterion value, so only it records one. It does so
+        // at the criterion's own rounding too, where that exceeds the statistical
+        // resolution and the curvature rung certified the point. Without the bound a
+        // basis there cannot be compared with a larger one and never grows (#3993).
         criterion_error: decrement_decided
-            .as_ref()
+            .map(|(decision, _)| decision)
+            .or_else(|| {
+                decrement_at_own_resolution(
+                    config,
+                    analytic_hessian.as_ref()?,
+                    &projected_gradient,
+                    &certificate_railed,
+                    evaluation.cost,
+                    &terminal_evidence,
+                )
+                .ok()
+            })
             .filter(|_| !flatness_moved_face)
-            .and_then(|(decision, _)| match &decision.verdict {
-                opt::DecrementVerdict::Certified(evidence) => Some(CriterionErrorBound {
-                    decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
-                    value_band: decision.objective_band.total(),
-                }),
+            .and_then(|decision| match &decision.verdict {
+                // The curvature rung certifies `½λ̂²`, so there `λ̂²` may be above it.
+                opt::DecrementVerdict::Certified(evidence)
+                | opt::DecrementVerdict::DecrementAboveTolerance(evidence) => {
+                    Some(CriterionErrorBound {
+                        decrease_left: evidence.lambda_sq + evidence.band_lambda_sq,
+                        value_band: decision.objective_band.total(),
+                    })
+                }
                 _ => None,
             }),
         value_band: Some(point_band),

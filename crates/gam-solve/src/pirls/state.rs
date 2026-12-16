@@ -31,7 +31,8 @@ pub enum FirthDiagnostics {
     Inactive,
     Active {
         jeffreys_logdet: f64,
-        hat_diag: Array1<f64>,
+        /// `∂Φ/∂η`, row by row.
+        eta_score: Array1<f64>,
     },
 }
 
@@ -573,6 +574,16 @@ impl PirlsResult {
     #[inline]
     pub(crate) fn final_weights_signed(&self) -> SignedWeightsView<'_> {
         SignedWeightsView::new(self.finalweights.view())
+    }
+
+    /// `∂ℓ/∂η` at the accepted step. The working response of a Firth solve also carries the
+    /// Jeffreys score `∂Φ/∂η`, which is taken out here.
+    pub fn likelihood_score(&self) -> Array1<f64> {
+        let mut score = &self.solveweights * &(&self.solveworking_response - &self.final_eta);
+        if let FirthDiagnostics::Active { eta_score, .. } = &self.firth {
+            score -= eta_score;
+        }
+        score
     }
 
     /// Scale-invariant relative gradient residual at the accepted PIRLS state.
