@@ -1,0 +1,182 @@
+use super::*;
+use ndarray::array;
+
+fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalty {
+    let columns = root.ncols();
+    let local = root.t().dot(&root);
+    let (values, _) = local.eigh(Side::Lower).expect("a symmetric matrix");
+    CanonicalPenalty {
+        nullity: columns - root.nrows(),
+        positive_eigenvalues: values.iter().copied().filter(|&value| value > 1e-10).collect(),
+        root: root.into_shared(),
+        local: local.into_shared(),
+        col_range: first..first + columns,
+        total_dim,
+        op: None,
+    }
+}
+
+/// `ln det` of a symmetric positive definite matrix.
+fn log_determinant(matrix: &Array2<f64>) -> f64 {
+    let (values, _) = matrix.eigh(Side::Lower).expect("a symmetric matrix");
+    values.iter().map(|value| value.ln()).sum()
+}
+
+/// Eight rows on an unpenalized level and three coefficients under two penalties. The first
+/// restrains two directions, the second one of them and the third direction.
+struct Example {
+    gram: Array2<f64>,
+    response: Array1<f64>,
+    energy: f64,
+    penalties: Vec<CanonicalPenalty>,
+}
+
+const ROWS: usize = 8;
+/// All but the unpenalized level.
+const DEGREES: f64 = 7.0;
+
+impl Example {
+    fn new() -> Self {
+        let design = Array2::from_shape_fn((ROWS, 4), |(row, column)| {
+            let x = row as f64 / 3.5 - 1.0;
+            [1.0, x, x * x - 0.4, (3.0 * x).sin()][column]
+        });
+        let y = array![0.3, -0.9, 0.4, 0.1, 1.3, 0.2, 1.9, 0.8];
+        Self {
+            gram: design.t().dot(&design),
+            response: design.t().dot(&y),
+            energy: y.dot(&y),
+            penalties: vec![
+                penalty(array![[1.0, 0.0, 0.0], [0.0, 0.7, 0.2]], 1, 4),
+                penalty(array![[0.0, 0.5, 0.0], [0.0, 0.0, 0.9]], 1, 4),
+            ],
+        }
+    }
+
+    /// The coefficients, `H⁻¹`, the penalized deviance, `ln|H| − ln|S|₊` and the degrees of
+    /// freedom at two strengths, each from its definition.
+    fn at(&self, strengths: &Array1<f64>) -> (Array1<f64>, Array2<f64>, f64, f64, f64) {
+        let mut penalty = Array2::<f64>::zeros((4, 4));
+        for (part, &strength) in self.penalties.iter().zip(strengths) {
+            penalty
+                .slice_mut(s![part.col_range.clone(), part.col_range.clone()])
+                .scaled_add(strength, &part.local);
+        }
+        let hessian = &self.gram + &penalty;
+        let mut inverse = Array2::<f64>::eye(4);
+        hessian
+            .cholesky(Side::Lower)
+            .expect("a positive definite Hessian")
+            .solve_mat_in_place(&mut inverse);
+        let beta = inverse.dot(&self.response);
+        let deviance = self.energy - beta.dot(&self.response);
+        let volume = log_determinant(&hessian)
+            - log_determinant(&penalty.slice(s![1.., 1..]).to_owned());
+        let freedom = (&inverse * &self.gram).sum();
+        (beta, inverse, deviance, volume, freedom)
+    }
+
+    fn average(&self, strengths: &Array1<f64>, index: usize, noise: NoiseVariance) -> StrengthAverage {
+        QuadraticFit {
+            gram: &self.gram,
+            response: &self.response,
+            penalties: &self.penalties,
+            strengths,
+            noise,
+        }
+        .averaged_over(index)
+        .expect("the line has an average")
+        .expect("the data see the penalized directions")
+    }
+
+    fn law(&self, strengths: &Array1<f64>, average: &StrengthAverage) -> (Array1<f64>, Array2<f64>) {
+        let (beta, inverse, ..) = self.at(strengths);
+        let change = average.directions.dot(&average.spread).dot(&average.directions.t());
+        (beta + &average.shift, inverse * average.noise + change)
+    }
+}
+
+fn assert_close(actual: &Array2<f64>, expected: &Array2<f64>, tolerance: f64) {
+    let scale = expected.diag().mapv(f64::sqrt);
+    for ((row, column), &want) in expected.indexed_iter() {
+        let gap = (actual[[row, column]] - want).abs() / (scale[row] * scale[column]);
+        assert!(gap <= tolerance, "entry {row}, {column} is off by {gap:.1e}:\n{actual}\n{expected}");
+    }
+}
+
+/// The average is the ratio of integrals it stands for. Here they are sums over a fine grid of
+/// `ln λ`, with every fit solved anew and the prior read as the slope of its degrees of freedom.
+#[test]
+fn the_average_is_the_integral_over_refits() {
+    let example = Example::new();
+    let strengths = array![2.0, 0.6];
+    for index in [0, 1] {
+        let refit = |log_strength: f64| {
+            let mut strengths = strengths.clone();
+            strengths[index] = log_strength.exp();
+            example.at(&strengths)
+        };
+        let step = 0.02;
+        let (mut total, mut mean, mut second) = (0.0, Array1::<f64>::zeros(4), Array2::<f64>::zeros((4, 4)));
+        for node in -1000..=1000 {
+            let place = node as f64 * step;
+            let (beta, inverse, deviance, volume, _) = refit(place);
+            let slope = refit(place - 0.5 * step).4 - refit(place + 0.5 * step).4;
+            let weight = slope * (-0.5 * (DEGREES * deviance.ln() + volume)).exp();
+            total += weight;
+            mean.scaled_add(weight, &beta);
+            let outer = Array2::from_shape_fn((4, 4), |(row, column)| beta[row] * beta[column]);
+            second.scaled_add(weight, &(inverse * (deviance / DEGREES) + outer));
+        }
+        mean /= total;
+        let covariance = second / total - Array2::from_shape_fn((4, 4), |(row, column)| mean[row] * mean[column]);
+
+        let noise = NoiseVariance::Profiled { estimate: example.at(&strengths).2 / DEGREES, degrees: DEGREES };
+        let average = example.average(&strengths, index, noise);
+        let (averaged, law) = example.law(&strengths, &average);
+        assert_close(&law, &covariance, 1e-3);
+        for ((actual, want), variance) in averaged.iter().zip(&mean).zip(covariance.diag()) {
+            assert!((actual - want).abs() <= 1e-3 * variance.sqrt(), "{averaged} against {mean}");
+        }
+        let gap = 1e-5;
+        let change = (refit(strengths[index].ln() + gap).0 - refit(strengths[index].ln() - gap).0) / (2.0 * gap);
+        assert!(
+            (&average.slope - &change).iter().all(|gap| gap.abs() <= 1e-7),
+            "{} against {change}",
+            average.slope
+        );
+    }
+}
+
+/// The average leaves the strength, so the strength it starts from may not matter, not even one at
+/// its limit.
+#[test]
+fn the_average_does_not_depend_on_the_strength_it_starts_from() {
+    let example = Example::new();
+    let laws = [1.5, 1e10].map(|strength| {
+        let strengths = array![strength, 0.6];
+        let average = example.average(&strengths, 0, NoiseVariance::Known(0.4));
+        example.law(&strengths, &average)
+    });
+    assert_close(&laws[1].1, &laws[0].1, 1e-3);
+    let gaps = &laws[1].0 - &laws[0].0;
+    for (gap, variance) in gaps.iter().zip(laws[0].1.diag()) {
+        assert!(gap.abs() <= 1e-3 * variance.sqrt(), "{} against {}", laws[1].0, laws[0].0);
+    }
+}
+
+/// Coefficients that no row touches have no best strength and no average.
+#[test]
+fn a_penalty_without_data_has_no_average() {
+    let gram = array![[3.0, 0.0], [0.0, 0.0]];
+    let averaged = QuadraticFit {
+        gram: &gram,
+        response: &array![1.0, 0.0],
+        penalties: &[penalty(array![[1.0]], 1, 2)],
+        strengths: &array![1.0],
+        noise: NoiseVariance::Known(1.0),
+    }
+    .averaged_over(0)
+    .expect("no failure");
+    assert!(averaged.is_none());
+}
