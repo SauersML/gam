@@ -3,7 +3,10 @@
 - **A transformation-normal model predicts the posterior mean, and its observation interval works.**
   `predict` and `gam predict` returned the mean at the fitted coefficients, without the correction
   for their uncertainty. `predict(..., interval=0.95, observation_interval=True)`, which the
-  documentation describes, was refused for every such model.
+  documentation describes, was refused for every such model. Its limits exist at every level: they
+  came from a closed form that has none past a limit where the slope of the transformation is
+  uncertain. They now use the expansion the posterior mean uses, which agrees with it to the order
+  of the Laplace approximation.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
