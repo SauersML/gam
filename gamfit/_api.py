@@ -960,8 +960,9 @@ def fit(
         are also fittable: ``"spd"`` (symmetric positive-definite cone),
         ``"grassmann(k=..)"``, ``"stiefel(k=..)"``, ``"poincare"`` (fixed
         curvature ``< 0``), and ``"constant_curvature"`` — the unified M_κ family
-        whose curvature κ̂ is ESTIMATED from the responses (not user-supplied) by
-        the REML/evidence outer loop, reporting κ̂ with a profile-likelihood CI,
+        with the curvature you name, as in ``"constant_curvature(kappa=-1)"``.
+        Without a name, and in a formula without terms (``y ~ 1``), κ̂ is
+        estimated from the responses and reported with a profile-likelihood CI,
         the geometry verdict (spherical/flat/hyperbolic), and the Wilks flatness
         test of κ = 0. The base point is the intrinsic Fréchet mean of the
         training responses, not an extrinsic arithmetic mean.
