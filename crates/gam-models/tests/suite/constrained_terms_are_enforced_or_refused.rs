@@ -10,7 +10,7 @@ use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLo
 
 const N: usize = 120;
 
-/// `y` falls with slope one in `x`, so a nonnegative slope has to end at zero.
+/// `y` falls with slope one in `x`, so a nonnegative slope has to end near zero.
 fn table() -> EncodedDataset {
     let headers = ["x", "z", "y", "binary", "positive", "time", "event", "class"];
     let mut state = 0xF83_u64;
@@ -93,8 +93,10 @@ fn the_standard_fit_enforces_the_constraint() {
     else {
         panic!("expected a standard fit");
     };
+    // The coefficient is the mean of the posterior cut off at zero, so it lies just
+    // above the bound: about 0.09^2 for a standard error of 0.09 and a free slope of -1.
     let slope = fit.fit.beta[1];
-    assert!((0.0..1e-6).contains(&slope), "slope {slope:e} of a falling response");
+    assert!((0.0..0.05).contains(&slope), "slope {slope:e} of a falling response");
 }
 
 #[test]
