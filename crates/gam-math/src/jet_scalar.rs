@@ -439,6 +439,11 @@ pub trait RuntimeJetScalar<'arena>: Clone {
         )
     }
 
+    /// Add a primal constant without changing derivative channels.
+    fn add_constant(&self, constant: f64) -> Self {
+        self.with_value(self.value() + constant)
+    }
+
     /// Evaluate `self * right + addend` in one semantic primitive.
     fn multiply_add(&self, right: &Self, addend: &Self) -> Self {
         multiply_add_default(self, right, addend, Self::mul, Self::add)
@@ -779,6 +784,13 @@ impl<'arena, S: JetScalar<K>, const K: usize> RuntimeJetScalar<'arena> for Fixed
             unsafe { std::slice::from_raw_parts(inputs.as_ptr().cast::<S>(), inputs.len()) };
         Self {
             inner: S::linear_combination(inner, weights),
+        }
+    }
+
+    #[inline(always)]
+    fn add_constant(&self, constant: f64) -> Self {
+        Self {
+            inner: self.inner.add_constant(constant),
         }
     }
 
