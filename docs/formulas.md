@@ -84,9 +84,10 @@ expanded formula is in `model.formula`.
 midpoint if zero is outside the range), `prior=uniform`, `prior=center`, or
 `target=0.5, strength=3` for a Beta prior centred on the target.
 
-Ranges and [shapes](#shape-constrained-smooths) work in models with one formula and a
-fixed link. Location-scale, survival, marginal-slope, transformation and
-flexible-link models refuse them and name the term.
+A range on a slope, and `shape=` on a smooth, need a standard fit with a fixed
+link. Models with a noise formula, a flexible link, a survival or event-history
+response, a slope formula, several classes or a response on a manifold refuse
+them and name the term.
 
 ## Groups
 
@@ -224,6 +225,7 @@ size of the learned correction to the link.
 
 ## Survival terms
 
-`timewiggle(internal_knots=8)` lets the baseline hazard depart from a Weibull or
-Gompertz shape, and `survmodel(distribution=logistic)` sets the residual
-distribution of a location-scale model. See [Survival models](survival.md).
+`timewiggle(internal_knots=8)` lets the baseline hazard of a location-scale or
+marginal-slope model depart from a Weibull or Gompertz shape, and
+`survmodel(distribution=logistic)` sets the residual distribution of a
+location-scale model. See [Survival models](survival.md).

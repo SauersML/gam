@@ -102,6 +102,8 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
 }
 
 fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
+    // A request built by hand has not been through `materialize`.
+    refuse_unread_term_constraints(&request)?;
     // The solver's `FitFailure` keeps its category (#2937). One that ended holding an
     // uncertified inner solve is named here, where no outer search is left to step
     // away from it (#2943).
@@ -444,9 +446,11 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
             ("a survival fit", specs)
         }
         FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
-        FitRequest::LatentBinary(request) => ("a survival fit", vec![&request.spec.meanspec]),
+        FitRequest::LatentBinary(request) => {
+            ("a latent-binary fit", vec![&request.spec.meanspec])
+        }
     };
-    TermCollectionSpec::refuse_constrained_terms(specs, model)
+    TermCollectionSpec::refuse_constrained_terms(model, specs)
         .map_err(|reason| WorkflowError::InvalidConfig { reason })
 }
 

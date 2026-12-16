@@ -21,11 +21,6 @@
   through the cube of its inverse variance, which overflows. The beta-logistic and sinh-arcsinh
   links divided by a tail probability that was rounded to zero. Both now work far out in the tails.
 
-- **A constraint is no longer dropped without a word.** `nonnegative()`, `nonpositive()`, `bounded()`,
-  `linear(min=, max=)` and `shape=` are read by standard fits only. Location-scale, survival,
-  marginal-slope, transformation and link-wiggle models accepted them and fitted the term as if it
-  were free. They now refuse it and name the term.
-
 - **One routine now evaluates every spline of one covariate, which corrects two results.** A cyclic
   smooth fitted on data too large to hold its design in memory predicted a shifted curve. A knot
   repeated at the right end of the data gave zeros there. A covariate
@@ -583,6 +578,29 @@
   them and left them out of its criterion. `gamfit._rust.register_analytic_penalties` is removed, and
   `analytic_penalty_value_grad` returns `(value, grad, grad_rho)`. The other twelve kinds are
   unchanged.
+
+- **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
+  800 rows could end after 200 iterations without its certificate. When the signs of the residuals
+  cycle, a row's weight now always moves toward the side its residual asks for; it could step back
+  and forth between two weights for ever. Each search for the smoothing parameters then also starts
+  from the last one's result. Fits that do not cycle are unchanged.
+
+- **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
+  fitted on and the refit compared the whole table with them, so the same data counted as other
+  data and the search ran again.
+
+- **A constrained term is refused where the fit does not enforce it.** `shape=`,
+  `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
+  fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle,
+  multinomial, event-history and response-geometry fits accepted the term and fitted it as if it
+  were free. They now name it.
+
+- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
+  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
+  it out. A transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
+  A saved model of these kinds that carries one is refused when it is loaded.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had

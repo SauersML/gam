@@ -1095,17 +1095,22 @@ impl TermCollectionSpec {
         let linear = self.linear_terms.iter().filter(|term| {
             term.coefficient_min.is_some()
                 || term.coefficient_max.is_some()
-                || matches!(term.coefficient_geometry, LinearCoefficientGeometry::Bounded { .. })
+                || matches!(
+                    term.coefficient_geometry,
+                    LinearCoefficientGeometry::Bounded { .. }
+                )
         });
         let smooth = self.smooth_terms.iter().filter(|term| !term.shape.is_none());
-        linear.map(|term| term.name.as_str()).chain(smooth.map(|term| term.name.as_str()))
+        linear
+            .map(|term| term.name.as_str())
+            .chain(smooth.map(|term| term.name.as_str()))
     }
 
-    /// Refuses the constrained terms of `specs`, for a model whose solver reads no term
+    /// Refuses constrained terms in a model whose solver does not read their
     /// constraints and would fit the coefficients as if they were free.
     pub fn refuse_constrained_terms<'a>(
-        specs: impl IntoIterator<Item = &'a Self>,
         model: &str,
+        specs: impl IntoIterator<Item = &'a Self>,
     ) -> Result<(), String> {
         let terms: BTreeSet<&str> =
             specs.into_iter().flat_map(Self::constrained_terms).collect();

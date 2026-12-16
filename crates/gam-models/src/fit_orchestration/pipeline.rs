@@ -126,10 +126,13 @@ pub fn fit_provisioned_standard_formula(
     };
     gam_runtime::parallel::install(|| {
         let materialized = materialize(&formula, dataset, fit_config)?;
-        let request @ FitRequest::Standard(_) = materialized.request else {
+        let FitRequest::Standard(request) = materialized.request else {
             return Err(not_standard());
         };
-        let FitResult::Standard(result) = fit_model(request)? else {
+        // This fit would hold the constraint, the caller's own would not.
+        TermCollectionSpec::refuse_constrained_terms("a response-geometry fit", [&request.spec])
+            .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
+        let FitResult::Standard(result) = fit_model(FitRequest::Standard(request))? else {
             return Err(not_standard());
         };
         let design = result.design.clone();

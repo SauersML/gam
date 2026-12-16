@@ -239,10 +239,6 @@ pub fn fit_response_geometry(
         &gaussian_identity(&fit_config),
     )
     .map_err(ResponseGeometryError::Fit)?;
-    TermCollectionSpec::refuse_constrained_terms(
-        &payload.resolved_termspec,
-        "a response-geometry model",
-    )?;
     if design.affine_offset.iter().any(|value| *value != 0.0) {
         return Err(ResponseGeometryError::Invalid(
             "a smooth with a non-zero anchor is not supported with response_geometry: the anchor \
@@ -600,17 +596,18 @@ mod tests {
 
     /// The joint tangent fit solves without inequalities.
     #[test]
-    fn a_shape_the_joint_fit_would_not_hold_is_refused() {
-        let formula = "y0 ~ s(x, shape=monotone_increasing)";
-        let request = request("sphere", &SPHERE);
-        let refusal = fit_response_geometry(&directions(40, 0.05), formula, &request, "{}")
-            .err()
-            .expect("the shape would not be held")
-            .to_string();
-        assert!(
-            refusal.contains("a response-geometry model does not support constrained terms"),
-            "{refusal}"
-        );
+    fn a_constrained_term_is_refused() {
+        let (dataset, request) = (directions(20, 0.02), request("sphere", &SPHERE));
+        for term in ["s(x, shape=monotone_increasing)", "linear(x, min=0)"] {
+            let refusal = fit_response_geometry(&dataset, &format!("y0 ~ {term}"), &request, "{}")
+                .err()
+                .expect("the constraint would not be held")
+                .to_string();
+            assert!(
+                refusal.contains("a response-geometry fit does not support constrained terms"),
+                "{term}: {refusal}"
+            );
+        }
     }
 
     /// A request field the joint tangent fit cannot see is refused by its front-door name.
