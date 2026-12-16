@@ -20,18 +20,14 @@ use crate::active_set::{
 };
 use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
-    GaussianRemlBackwardResult, GaussianRemlEigenCache,
-    gaussian_reml_multi_closed_form_with_cache,
+    AffineFaceReml, GaussianRemlBackwardResult, GaussianRemlEigenCache,
+    finish_gaussian_reml_weight_vjp, gaussian_reml_multi_closed_form_with_cache,
 };
 use faer::Side;
-use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, rrqr_nullspace_basis, rrqr_with_permutation,
-};
+use gam_linalg::faer_ndarray::{FaerCholesky, rrqr_nullspace_basis, rrqr_with_permutation};
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
-use crate::exact_jet_objective::{certified_newton_minimum, exact_jet};
-use opt::{Bounds, GradientTolerance, ObjectiveEvalError};
 
 /// Inputs to the single-penalty constrained Gaussian REML fit.
 ///
@@ -82,45 +78,10 @@ pub struct ConstrainedGaussianRemlBackwardProblem<'a> {
     pub grad_edf: f64,
 }
 
-#[derive(Clone)]
 struct ActiveFace {
     a: Array2<f64>,
     b: Array1<f64>,
     z: Array2<f64>,
-}
-
-#[derive(Clone)]
-struct AffineFaceProfile {
-    x: Array2<f64>,
-    y: Array2<f64>,
-    penalty_root: Array2<f64>,
-    weights: Array1<f64>,
-    face: ActiveFace,
-    beta_particular: Array2<f64>,
-    tangent_cache: Option<GaussianRemlEigenCache>,
-    tangent_rhs_data: Array2<f64>,
-    tangent_penalty_particular: Array2<f64>,
-    penalty_rank: usize,
-    penalty_logdet: f64,
-    residual_df: f64,
-}
-
-struct AffineFaceEvaluation {
-    rho: f64,
-    lambda: f64,
-    score: f64,
-    rho_gradient: f64,
-    rho_curvature: f64,
-    edf: f64,
-    beta: Array2<f64>,
-    fitted: Array2<f64>,
-}
-
-struct TangentPenaltyGeometry {
-    rank: usize,
-    logdet: f64,
-    pseudoinverse: Array2<f64>,
-    root: Array2<f64>,
 }
 
 struct FaceState {
@@ -243,17 +204,13 @@ pub fn constrained_gaussian_reml_forward(
         }
         visited_faces.push(active_key);
 
-        let profile = AffineFaceProfile::new(
-            problem.x,
-            problem.y,
-            penalty.view(),
-            weights.view(),
-            constraints,
-            active.view(),
-        )?;
-        let accepted = optimize_affine_face(&profile, rho)?;
+        let face =
+            active_face_from_parts(constraints.a.view(), constraints.b.view(), active.view(), p)?;
+        let accepted =
+            affine_face_reml(problem.x, problem.y, penalty.view(), weights.view(), &face)?
+                .optimize(rho)?;
 
-        let accepted_beta = accepted.beta.column(0).to_owned();
+        let accepted_beta = accepted.coefficients.column(0).to_owned();
         let (qp_check, next_hint) = solve_spectral_constrained_quadratic(
             &unconstrained.cache,
             &gram,
@@ -285,8 +242,8 @@ pub fn constrained_gaussian_reml_forward(
             }
             return Ok(ConstrainedGaussianRemlForwardResult {
                 lambda: accepted.lambda,
-                coefficients: accepted.beta,
-                fitted: accepted.fitted,
+                fitted: problem.x.dot(&accepted.coefficients),
+                coefficients: accepted.coefficients,
                 reml_score: accepted.score,
                 edf: accepted.edf,
                 active_indices: active,
@@ -441,346 +398,24 @@ fn binding_rows(
     Array1::from_vec(active)
 }
 
-impl AffineFaceProfile {
-    fn new(
-        x: ArrayView2<'_, f64>,
-        y: ArrayView2<'_, f64>,
-        penalty: ArrayView2<'_, f64>,
-        weights: ArrayView1<'_, f64>,
-        constraints: &LinearInequalityConstraints,
-        active_indices: ArrayView1<'_, u64>,
-    ) -> Result<Self, EstimationError> {
-        let face = active_face_from_parts(
-            constraints.a.view(),
-            constraints.b.view(),
-            active_indices,
-            x.ncols(),
-        )?;
-        let normal_gram = face.a.dot(&face.a.t());
-        let normal_factor = normal_gram
-            .cholesky(Side::Lower)
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
-        let normal_coordinates = normal_factor.solvevec(&face.b);
-        let beta_particular_vec = face.a.t().dot(&normal_coordinates);
-        let beta_particular = beta_particular_vec.insert_axis(Axis(1));
-        let tangent_design = x.dot(&face.z);
-        let weighted_tangent_design = &tangent_design * &weights.view().insert_axis(Axis(1));
-        let tangent_gram = tangent_design.t().dot(&weighted_tangent_design);
-        let tangent_penalty = face.z.t().dot(&penalty).dot(&face.z);
-        let base_response = y.to_owned() - &x.dot(&beta_particular);
-        let weighted_base_response = &base_response * &weights.view().insert_axis(Axis(1));
-        let tangent_rhs_data = tangent_design.t().dot(&weighted_base_response);
-        let tangent_penalty_particular = face.z.t().dot(&penalty).dot(&beta_particular);
-        let penalty_geometry = tangent_penalty_geometry(
-            &tangent_penalty,
-            projected_penalty_assembly_band(&face.z, penalty.view()),
-        )?;
-        let tangent_cache = tangent_eigen_cache(tangent_gram, &tangent_penalty)?;
-        let penalty_root = tangent_penalty_geometry(&penalty.to_owned(), 0.0)?.root;
-        let penalty_rank = penalty_geometry.rank;
-        let penalty_logdet = penalty_geometry.logdet;
-        let n_effective = weights.iter().filter(|&&value| value > 0.0).count();
-        let penalty_nullity = face.z.ncols().saturating_sub(penalty_rank);
-        if n_effective <= penalty_nullity {
-            crate::bail_invalid_estim!(
-                "constrained Gaussian REML requires more positive-weight rows than tangent penalty nullity"
-            );
-        }
-        Ok(Self {
-            x: x.to_owned(),
-            y: y.to_owned(),
-            penalty_root,
-            weights: weights.to_owned(),
-            face,
-            beta_particular,
-            tangent_cache,
-            tangent_rhs_data,
-            tangent_penalty_particular,
-            penalty_rank,
-            penalty_logdet,
-            residual_df: (n_effective - penalty_nullity) as f64,
-        })
-    }
-
-    fn evaluate(&self, rho: f64) -> Result<AffineFaceEvaluation, EstimationError> {
-        let lambda = gam_problem::checked_exp_log_strength(rho)
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        let tangent_dim = self.face.z.ncols();
-        let (gamma, logdet_h, trace_penalty, trace_penalty_curvature) =
-            if let Some(cache) = &self.tangent_cache {
-                // Whiten the data Gram once, before scaling the rank-deficient
-                // penalty. Each solve then divides independent modes by 1 + λδ;
-                // no large penalty matrix is added to data-scale null curvature.
-                let mut modal_rhs = cache.coefficient_basis.t().dot(&self.tangent_rhs_data);
-                let modal_penalty_particular = cache
-                    .coefficient_basis
-                    .t()
-                    .dot(&self.tangent_penalty_particular);
-                let mut logdet_h = cache.logdet_xtwx;
-                let mut trace_penalty = 0.0;
-                let mut trace_penalty_curvature = 0.0;
-                for (index, &delta) in cache.penalty_eigenvalues.iter().enumerate() {
-                    let scaled = lambda * delta;
-                    let inverse_mode = 1.0 / (1.0 + scaled);
-                    // PSD geometry makes the affine penalty's linear term zero
-                    // on its null space. Enforce the same classified null space
-                    // here; scaling its roundoff leakage by λ changes the model.
-                    for output in 0..modal_rhs.ncols() {
-                        let penalty_rhs = if delta > 0.0 {
-                            modal_penalty_particular[[index, output]]
-                        } else {
-                            0.0
-                        };
-                        modal_rhs[[index, output]] = modal_rhs[[index, output]] * inverse_mode
-                            - (lambda * inverse_mode) * penalty_rhs;
-                    }
-                    logdet_h += scaled.ln_1p();
-                    let shrinkage = scaled * inverse_mode;
-                    trace_penalty += shrinkage;
-                    trace_penalty_curvature += shrinkage * inverse_mode;
-                }
-                (
-                    cache.coefficient_basis.dot(&modal_rhs),
-                    logdet_h,
-                    trace_penalty,
-                    trace_penalty_curvature,
-                )
-            } else {
-                (Array2::zeros((0, 1)), 0.0, 0.0, 0.0)
-            };
-        let beta = &self.beta_particular + &self.face.z.dot(&gamma);
-        let fitted = self.x.dot(&beta);
-        let residual = &self.y - &fitted;
-        let weighted_rss =
-            (&residual * &residual * &self.weights.view().insert_axis(Axis(1))).sum();
-        let root_beta = self.penalty_root.dot(&beta);
-        let energy = root_beta.iter().map(|value| value * value).sum::<f64>();
-        let penalty_beta = self.penalty_root.t().dot(&root_beta);
-        let penalized_deviance = weighted_rss + lambda * energy;
-        if !penalized_deviance.is_finite() || penalized_deviance <= 0.0 {
-            crate::bail_invalid_estim!(
-                "constrained Gaussian REML profiled deviance must be positive"
-            );
-        }
-
-        let tangent_penalty_beta = self.face.z.t().dot(&penalty_beta);
-        let curvature_energy = self.tangent_cache.as_ref().map_or(0.0, |cache| {
-            let modal_penalty_beta = cache.coefficient_basis.t().dot(&tangent_penalty_beta);
-            cache
-                .penalty_eigenvalues
-                .iter()
-                .enumerate()
-                .map(|(index, &delta)| {
-                    modal_penalty_beta
-                        .row(index)
-                        .iter()
-                        .map(|value| value * value)
-                        .sum::<f64>()
-                        / (1.0 + lambda * delta)
-                })
-                .sum::<f64>()
-        });
-        let logdet_penalty = self.penalty_logdet + self.penalty_rank as f64 * rho;
-        let score = 0.5 * (logdet_h - logdet_penalty)
-            + 0.5
-                * self.residual_df
-                * (1.0 + (2.0 * std::f64::consts::PI * penalized_deviance / self.residual_df).ln());
-        let lambda_energy = lambda * energy;
-        let rho_gradient = 0.5 * (trace_penalty - self.penalty_rank as f64)
-            + 0.5 * self.residual_df * lambda_energy / penalized_deviance;
-        let rho_curvature = 0.5 * trace_penalty_curvature
-            + 0.5
-                * self.residual_df
-                * ((lambda_energy - 2.0 * lambda * lambda * curvature_energy) / penalized_deviance
-                    - (lambda_energy / penalized_deviance).powi(2));
-        let edf = tangent_dim as f64 - trace_penalty;
-        Ok(AffineFaceEvaluation {
-            rho,
-            lambda,
-            score,
-            rho_gradient,
-            rho_curvature,
-            edf,
-            beta,
-            fitted,
-        })
-    }
-
-    fn rho_domain(&self) -> (f64, f64) {
-        self.tangent_cache.as_ref().map_or_else(
-            crate::estimate::rho_domain::precision_box,
-            GaussianRemlEigenCache::resolvability_rho_domain,
-        )
-    }
-}
-
-fn tangent_eigen_cache(
-    gram: Array2<f64>,
-    penalty: &Array2<f64>,
-) -> Result<Option<GaussianRemlEigenCache>, EstimationError> {
-    if gram.is_empty() {
-        return Ok(None);
-    }
-    let lower = gram
+/// The REML problem of `face`, for the forward fit and its adjoint alike, so both
+/// read one penalty rank and one ρ domain.
+fn affine_face_reml(
+    x: ArrayView2<'_, f64>,
+    y: ArrayView2<'_, f64>,
+    penalty: ArrayView2<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+    face: &ActiveFace,
+) -> Result<AffineFaceReml, EstimationError> {
+    // The minimum-norm point of `A_aβ = b_a`.
+    let normal_coordinates = face
+        .a
+        .dot(&face.a.t())
         .cholesky(Side::Lower)
         .map_err(EstimationError::LinearSystemSolveFailed)?
-        .lower_triangular();
-    let mut cache = crate::gaussian_reml::gaussian_reml_eigen_cache_from_lower(
-        lower, penalty.view(), None, 0,
-    )?;
-    cache.penalty_eigenvalues = Array1::from_iter(
-        (0..cache.penalty_eigenvalues.len())
-            .map(|index| cache.classified_penalty_eigenvalue(index)),
-    );
-    Ok(Some(cache))
-}
-
-/// Spectral-norm bound on the rounding in the tangent penalty `fl(Zᵀ(S Z))`.
-///
-/// Both products are `p`-term inner products (`p = S.nrows()`), so entrywise
-/// `|fl(ZᵀSZ) − ZᵀSZ| ≤ γ_{2p}·|Z|ᵀ|S||Z|` (Higham, *ASNA* 2nd ed., §3.1, with
-/// `γ_p + γ_p(1 + γ_p) ≤ γ_{2p}`). The Frobenius norm of that majorant bounds
-/// the error's spectral norm, which by Weyl moves each eigenvalue by at most as
-/// much (#4045).
-fn projected_penalty_assembly_band(z: &Array2<f64>, penalty: ArrayView2<'_, f64>) -> f64 {
-    let abs_z = z.mapv(f64::abs);
-    let majorant = abs_z.t().dot(&penalty.mapv(f64::abs)).dot(&abs_z);
-    gam_linalg::roundoff::accumulation_growth(2 * penalty.nrows())
-        * majorant
-            .iter()
-            .map(|value| value * value)
-            .sum::<f64>()
-            .sqrt()
-}
-
-/// Rank, log-determinant, pseudo-inverse and root of a PSD penalty.
-///
-/// `assembly_band` bounds, in eigenvalue units, the error the matrix's own
-/// formation left in it (zero for an exact input). An eigenvalue is resolved
-/// when it exceeds [`gam_linalg::roundoff::resolved_eigenvalue_band`]: the
-/// eigensolver's `p·ε·‖S‖₂` plus that assembly band. An eigenvalue below the
-/// negative of the same band is a genuinely indefinite penalty.
-fn tangent_penalty_geometry(
-    penalty: &Array2<f64>,
-    assembly_band: f64,
-) -> Result<TangentPenaltyGeometry, EstimationError> {
-    if penalty.is_empty() {
-        return Ok(TangentPenaltyGeometry {
-            rank: 0,
-            logdet: 0.0,
-            pseudoinverse: Array2::zeros(penalty.dim()),
-            root: Array2::zeros(penalty.dim()),
-        });
-    }
-    let (eigenvalues, eigenvectors) = penalty
-        .eigh(Side::Lower)
-        .map_err(EstimationError::EigendecompositionFailed)?;
-    let scale = eigenvalues
-        .iter()
-        .fold(0.0_f64, |maximum, &value| maximum.max(value.abs()));
-    let tolerance = gam_linalg::roundoff::resolved_eigenvalue_band(
-        eigenvalues
-            .as_slice()
-            .expect("penalty eigenvalues are contiguous"),
-        assembly_band,
-    );
-    let mut rank = 0usize;
-    let mut logdet = 0.0;
-    let mut scaled_eigenvectors = Array2::<f64>::zeros(eigenvectors.dim());
-    let mut root = Array2::<f64>::zeros(eigenvectors.dim());
-    for (index, &value) in eigenvalues.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(EstimationError::PenaltySpectrumNonFinite {
-                context: "constrained Gaussian REML tangent penalty".to_string(),
-                index,
-                value,
-            });
-        }
-        if value < -tolerance {
-            return Err(EstimationError::PenaltySpectrumIndefinite {
-                context: "constrained Gaussian REML tangent penalty".to_string(),
-                index,
-                value,
-                tolerance,
-                scale,
-            });
-        }
-        if value > tolerance {
-            rank += 1;
-            logdet += value.ln();
-            for row in 0..eigenvectors.nrows() {
-                scaled_eigenvectors[[row, index]] = eigenvectors[[row, index]] / value;
-                root[[index, row]] = eigenvectors[[row, index]] * value.sqrt();
-            }
-        }
-    }
-    Ok(TangentPenaltyGeometry {
-        rank,
-        logdet,
-        pseudoinverse: scaled_eigenvectors.dot(&eigenvectors.t()),
-        root,
-    })
-}
-
-/// Minimise the affine-face REML score over `ρ` on its resolvable domain
-/// with `opt`'s Newton trust region on the exact slope and curvature. Only
-/// a certified stationary point, interior or projected at an endpoint, is a
-/// result; an endpoint that is itself projected-stationary with a lower
-/// score is preferred to it.
-fn optimize_affine_face(
-    profile: &AffineFaceProfile,
-    initial_rho: f64,
-) -> Result<AffineFaceEvaluation, EstimationError> {
-    let (lower, upper) = profile.rho_domain();
-    let bounds = Bounds::new(
-        Array1::from_vec(vec![lower]),
-        Array1::from_vec(vec![upper]),
-        f64::EPSILON.sqrt(),
-    )
-    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let solution = certified_newton_minimum(
-        Array1::from_vec(vec![initial_rho.clamp(lower, upper)]),
-        Some(bounds),
-        Some(GradientTolerance::relative_to_cost(
-            rho_stationarity_resolution(),
-        )),
-        |point: &Array1<f64>| {
-            profile
-                .evaluate(point[0])
-                .map(|evaluation| {
-                    exact_jet(
-                        evaluation.score,
-                        Array1::from_vec(vec![evaluation.rho_gradient]),
-                        Array2::from_elem((1, 1), evaluation.rho_curvature),
-                    )
-                })
-                .map_err(|error| ObjectiveEvalError::fatal(error.to_string()))
-        },
-    )
-    .map_err(|error| {
-        EstimationError::RemlOptimizationFailed(format!(
-            "affine-face Gaussian REML optimization has no certified optimum: {error}"
-        ))
-    })?;
-    let mut accepted = profile.evaluate(solution.final_point[0])?;
-    for (endpoint, is_lower) in [(lower, true), (upper, false)] {
-        let candidate = profile.evaluate(endpoint)?;
-        let projected_stationary = (is_lower && candidate.rho_gradient >= 0.0)
-            || (!is_lower && candidate.rho_gradient <= 0.0);
-        if projected_stationary && candidate.score < accepted.score {
-            accepted = candidate;
-        }
-    }
-    Ok(accepted)
-}
-
-fn rho_stationarity_resolution() -> f64 {
-    // eps^(2/3): the resolution floor on a stationarity test, not a difference
-    // quotient — nothing is differenced here. The local used to be named
-    // `central_difference_scale`, which the #1440 production-FD ban read as a
-    // finite difference in production code.
-    let cube_root_epsilon = f64::EPSILON.cbrt();
-    cube_root_epsilon * cube_root_epsilon
+        .solvevec(&face.b);
+    let particular = face.a.t().dot(&normal_coordinates).insert_axis(Axis(1));
+    AffineFaceReml::new(x, y, penalty, weights, face.z.clone(), particular)
 }
 
 /// Exact VJP on a certified, locally constant affine active face.
@@ -848,6 +483,12 @@ pub fn constrained_gaussian_reml_backward(
         add_rho_score_vjp(&problem, &state, root_seed, &mut out);
     }
 
+    finish_gaussian_reml_weight_vjp(
+        state.weights.view(),
+        d,
+        problem.grad_reml_score,
+        &mut out.weights,
+    );
     symmetrize_in_place(&mut out.penalty);
     Ok(GaussianRemlBackwardResult {
         grad_x: out.x,
@@ -991,7 +632,6 @@ fn face_state(
     face: &ActiveFace,
 ) -> Result<FaceState, EstimationError> {
     let n = problem.x.nrows();
-    let p = problem.x.ncols();
     let penalty = symmetric_average(problem.penalty);
     let weights = problem
         .weights
@@ -1002,56 +642,18 @@ fn face_state(
     let weighted_x = &problem.x.to_owned() * &weights.view().insert_axis(Axis(1));
     let gram = problem.x.t().dot(&weighted_x);
 
-    let k = face.z.ncols();
-    let (p_response, q_penalty, penalty_rank, rho_domain) = if k == 0 {
-        (
-            Array2::zeros((p, p)),
-            Array2::zeros((p, p)),
-            0,
-            crate::estimate::rho_domain::precision_box(),
-        )
-    } else {
-        let tangent_penalty = face.z.t().dot(&penalty).dot(&face.z);
-        let cache = tangent_eigen_cache(face.z.t().dot(&gram).dot(&face.z), &tangent_penalty)?
-            .expect("nonempty tangent Gram has an eigen cache");
-        let mut response_basis = cache.coefficient_basis.clone();
-        for (index, &delta) in cache.penalty_eigenvalues.iter().enumerate() {
-            response_basis
-                .column_mut(index)
-                .mapv_inplace(|value| value / (1.0 + problem.lambda * delta));
-        }
-        let inverse = response_basis.dot(&cache.coefficient_basis.t());
-        let p_response = face.z.dot(&inverse).dot(&face.z.t());
-        let penalty_geometry = tangent_penalty_geometry(
-            &tangent_penalty,
-            projected_penalty_assembly_band(&face.z, penalty.view()),
-        )?;
-        let q_penalty = face.z.dot(&penalty_geometry.pseudoinverse).dot(&face.z.t());
-        (
-            p_response,
-            q_penalty,
-            penalty_geometry.rank,
-            cache.resolvability_rho_domain(),
-        )
-    };
-    let n_effective = weights.iter().filter(|&&value| value > 0.0).count();
-    let nullity = k.saturating_sub(penalty_rank);
-    if n_effective <= nullity {
-        crate::bail_invalid_estim!(
-            "constrained Gaussian REML requires more positive-weight rows than tangent penalty nullity"
-        );
-    }
+    let reml = affine_face_reml(problem.x, problem.y, penalty.view(), weights.view(), face)?;
     Ok(FaceState {
+        p_response: reml.response_kernel(problem.lambda)?,
+        q_penalty: reml.penalty_pseudoinverse()?,
+        penalty_rank: reml.penalty_rank(),
+        residual_df: reml.residual_df(),
+        rho_domain: reml.rho_domain(),
         penalty,
         weights,
         beta,
         residual,
         gram,
-        p_response,
-        q_penalty,
-        penalty_rank,
-        residual_df: (n_effective - nullity) as f64,
-        rho_domain,
     })
 }
 
@@ -1393,94 +995,27 @@ mod tests {
         .unwrap_or_else(|error| panic!("affine constrained REML fit failed: {error}"))
     }
 
+    /// `(W, S) → (cW, cS)` only rescales `σ²`, which the profile integrates out, so
+    /// the score of the observed responses does not move. That holds for a free fit
+    /// and on a binding face alike only if both carry the observation measure
+    /// `−½log|W|`; without it the face's score moves by `½n·ln c`.
     #[test]
-    fn rank_deficient_affine_face_remains_resolved_at_large_penalty() {
-        let mut fixture = affine_fixture();
-        // A rotated rank-one derivative penalty leaves a genuine data-scale
-        // null direction on the active face, unlike the old full-rank fixture.
-        let root = array![[1.0, -1.0, 0.5]];
-        fixture.penalty = root.t().dot(&root);
-        let profile = AffineFaceProfile::new(
-            fixture.x.view(),
-            fixture.y.view(),
-            fixture.penalty.view(),
-            fixture.weights.view(),
-            &fixture.constraints,
-            array![0_u64].view(),
-        )
-        .unwrap();
-        let high = profile.evaluate(30.0).unwrap();
-        assert!(high.score.is_finite());
-        assert!(high.rho_gradient.is_finite());
-        assert!((high.beta[[2, 0]] - 0.1).abs() < 1e-12);
-        assert!(root.dot(&high.beta)[[0, 0]].abs() < 1e-10);
-        let limiting = profile.evaluate(35.0).unwrap();
-        assert!(
-            (&high.fitted - &limiting.fitted)
-                .iter()
-                .all(|value| value.abs() < 1e-9)
-        );
-        let rho = 3.0;
-        let step = 1e-4;
-        let center = profile.evaluate(rho).unwrap();
-        let below = profile.evaluate(rho - step).unwrap();
-        let above = profile.evaluate(rho + step).unwrap();
-        assert!((center.rho_gradient - (above.score - below.score) / (2.0 * step)).abs() < 1e-7);
-        assert!(
-            (center.rho_curvature - (above.rho_gradient - below.rho_gradient) / (2.0 * step)).abs()
-                < 1e-7
-        );
-    }
-
-    /// The affine-face smoothing parameter is the certified minimiser of the
-    /// face's own REML score from every seed across the domain: stationary
-    /// with positive exact curvature, and the root of the exact slope that a
-    /// bisection on its sign brackets.
-    #[test]
-    fn affine_face_smoothing_is_the_certified_minimum_from_every_seed() {
-        let fixture = affine_fixture();
-        let profile = AffineFaceProfile::new(
-            fixture.x.view(),
-            fixture.y.view(),
-            fixture.penalty.view(),
-            fixture.weights.view(),
-            &fixture.constraints,
-            array![0_u64].view(),
-        )
-        .unwrap();
-        let (lower, upper) = profile.rho_domain();
-        let (mut below, mut above) = (lower, upper);
-        assert!(
-            profile.evaluate(below).unwrap().rho_gradient < 0.0
-                && profile.evaluate(above).unwrap().rho_gradient > 0.0,
-            "the fixture's score has an interior minimum on [{lower}, {upper}]"
-        );
-        while above - below > 4.0 * f64::EPSILON * (1.0 + above.abs()) {
-            let middle = 0.5 * (below + above);
-            if profile.evaluate(middle).unwrap().rho_gradient < 0.0 {
-                below = middle;
-            } else {
-                above = middle;
-            }
-        }
-        let root = 0.5 * (below + above);
-        for seed in [lower, -8.0, -1.0, 0.0, 1.0, 8.0, upper] {
-            let optimum = optimize_affine_face(&profile, seed)
-                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
-            let tolerance = rho_stationarity_resolution() * (1.0 + optimum.score.abs());
+    fn free_and_binding_scores_are_both_densities_of_the_observed_response() {
+        for (bound, binds) in [(-10.0, false), (0.1, true)] {
+            let mut fixture = affine_fixture();
+            fixture.constraints.b[0] = bound;
+            let fit = fit_fixture(&fixture);
+            assert_eq!(!fit.active_indices.is_empty(), binds);
+            fixture.weights *= 7.0;
+            fixture.penalty *= 7.0;
+            let scaled = fit_fixture(&fixture);
             assert!(
-                optimum.rho_gradient.abs() <= tolerance && optimum.rho_curvature > 0.0,
-                "seed {seed}: ρ {} slope {:e} curvature {:e}",
-                optimum.rho,
-                optimum.rho_gradient,
-                optimum.rho_curvature,
+                (scaled.reml_score - fit.reml_score).abs() <= 1e-9 * (1.0 + fit.reml_score.abs()),
+                "binding {binds}: {} against {}",
+                scaled.reml_score,
+                fit.reml_score
             );
-            // The slope's own resolution bounds the distance to the root.
-            assert!(
-                (optimum.rho - root).abs() <= 2.0 * tolerance / optimum.rho_curvature,
-                "seed {seed}: ρ {} against the bisected root {root}",
-                optimum.rho,
-            );
+            assert!((scaled.lambda.ln() - fit.lambda.ln()).abs() <= 1e-8);
         }
     }
 
@@ -1625,35 +1160,6 @@ mod tests {
             let numerical = (scalar_loss(&fit_fixture(&plus)) - scalar_loss(&fit_fixture(&minus)))
                 / (2.0 * step);
             assert_fd(backward.grad_weights[row], numerical, "grad_weights");
-        }
-    }
-
-    #[test]
-    fn rank_deficient_affine_profile_stays_finite_at_large_log_strength_2831() {
-        let mut fixture = affine_fixture();
-        let direction = array![1.0, -0.7, 0.35];
-        fixture.penalty = direction
-            .view()
-            .insert_axis(Axis(1))
-            .dot(&direction.view().insert_axis(Axis(0)));
-        let profile = AffineFaceProfile::new(
-            fixture.x.view(),
-            fixture.y.view(),
-            fixture.penalty.view(),
-            fixture.weights.view(),
-            &fixture.constraints,
-            array![0_u64].view(),
-        )
-        .expect("rank-deficient affine profile");
-
-        for rho in [30.0, 35.0] {
-            let evaluation = profile
-                .evaluate(rho)
-                .unwrap_or_else(|error| panic!("rho={rho} must remain evaluable: {error}"));
-            assert!(evaluation.score.is_finite());
-            assert!(evaluation.rho_gradient.is_finite());
-            assert!(evaluation.rho_curvature.is_finite());
-            assert!((evaluation.beta[[2, 0]] - 0.1).abs() <= 1.0e-10);
         }
     }
 

@@ -16,6 +16,9 @@ use ndarray::{
 use opt::{DecrementBands, ObjectiveEvalError, SecondOrderSample};
 use rayon::prelude::*;
 
+mod affine_face;
+pub(crate) use affine_face::AffineFaceReml;
+
 const EIGEN_REL_TOL: f64 = 1.0e-10;
 
 /// Canonical coefficient-domain contract for the raw multi-block Gaussian
@@ -1153,7 +1156,7 @@ fn gaussian_reml_observation_measure(weights: ArrayView1<'_, f64>, n_outputs: us
 /// forward score, restricted to its fixed active support. There is no finite
 /// derivative through activation of an excluded observation: its logarithmic
 /// measure and the residual degrees of freedom both change at that boundary.
-fn finish_gaussian_reml_weight_vjp(
+pub(crate) fn finish_gaussian_reml_weight_vjp(
     weights: ArrayView1<'_, f64>,
     n_outputs: usize,
     upstream_score: f64,
@@ -1400,20 +1403,30 @@ fn gaussian_reml_dispersion_term(
     nu: f64,
     rho: f64,
 ) -> TermDerivs {
-    let parts =
-        dispersion_residual_parts(cache, unpenalized_residual, projected_rhs_squared, output, rho);
+    dispersion_term_from_parts(
+        dispersion_residual_parts(cache, unpenalized_residual, projected_rhs_squared, output, rho),
+        ywy[output],
+        cache.penalty_eigenvalues.len(),
+        nu,
+    )
+}
+
+/// The dispersion term of a residual decomposition whose ρ-dependent sums ran over
+/// `summands` terms, for a response of weighted energy `ywy`.
+fn dispersion_term_from_parts(
+    parts: DispersionResidualParts,
+    ywy: f64,
+    summands: usize,
+    nu: f64,
+) -> TermDerivs {
     let dp = parts.unpenalized_residual + parts.penalized_residual;
     let value = 0.5 * nu * (1.0 + (2.0 * std::f64::consts::PI * dp / nu).ln());
     // #2729. `dp` is built from components of the rotated response, whose rounding is
     // relative to the whole response, so its ABSOLUTE error is set by `ywy + Σ c²`,
     // not by `dp` itself. Two multiplies and one accumulation per eigendirection, the
     // residual's accumulation and one addition.
-    let operation_count = cache
-        .penalty_eigenvalues
-        .len()
-        .saturating_mul(3)
-        .saturating_add(3);
-    let dp_magnitude = ywy[output].abs() + parts.total_c2.abs() + parts.penalized_residual.abs();
+    let operation_count = summands.saturating_mul(3).saturating_add(3);
+    let dp_magnitude = ywy.abs() + parts.total_c2.abs() + parts.penalized_residual.abs();
     let dp_roundoff = accumulation_growth(operation_count) * dp_magnitude;
     // `d/d(dp) of ½ν·log(dp) = ½ν/dp`: the logarithm converts `dp`'s RELATIVE
     // error into the value's absolute error, which is why a deviance sitting at
@@ -1433,13 +1446,7 @@ fn gaussian_reml_dispersion_term(
     // and the two divisions, the square, the difference and the two outer
     // multiplies add `γ₆` on the assembled magnitude.
     let hess_terms = |per_direction: usize| {
-        accumulation_growth(
-            cache
-                .penalty_eigenvalues
-                .len()
-                .saturating_mul(per_direction)
-                .saturating_add(1),
-        )
+        accumulation_growth(summands.saturating_mul(per_direction).saturating_add(1))
     };
     let dp_relative_roundoff = dp_roundoff / dp;
     let a = parts.dp_hess / dp;
@@ -3547,6 +3554,12 @@ impl<'a> PenaltyRangeSpectrum<'a> {
     }
 }
 
+/// The Moore–Penrose inverse `S⁺`, the matrix with `d log|S|₊ = tr(S⁺·dS)`.
+///
+/// The pencil's modes give `G = M·diag(δ⁺)·Mᵀ`, which satisfies `SGS = S` but is
+/// oblique: its range is not range(S). The two agree against a `dS` that leaves
+/// null(S) in place and differ, in sign as well as size, against one that rotates
+/// it. With `R` an orthonormal basis of range(S), `S⁺ = RRᵀ·G·RRᵀ`.
 fn gaussian_reml_penalty_pseudoinverse_from_cache(
     cache: &GaussianRemlEigenCache,
 ) -> Result<Array2<f64>, EstimationError> {
@@ -3579,7 +3592,22 @@ fn gaussian_reml_penalty_pseudoinverse_from_cache(
         let data_null = dense_ab(cache.data_null_basis.view(), cache.data_null_basis.t());
         inverse += &data_null;
     }
-    Ok(inverse)
+    let null_modes: Vec<usize> = (0..data_rank).filter(|eig| spectrum.get(*eig) == 0.0).collect();
+    if null_modes.is_empty() {
+        return Ok(inverse);
+    }
+    if null_modes.len() == p {
+        return Ok(Array2::zeros((p, p)));
+    }
+    let null_basis = cache.coefficient_basis.select(Axis(1), &null_modes);
+    let (range_basis, null_rank) = gam_linalg::faer_ndarray::rrqr_nullspace_basis(&null_basis)
+        .map_err(EstimationError::LinearSystemSolveFailed)?;
+    if null_rank != null_modes.len() {
+        return Err(EstimationError::ModelIsIllConditioned { condition_number: f64::INFINITY });
+    }
+    let projected = dense_ab(dense_atb(range_basis.view(), inverse.view()).view(), range_basis.view());
+    let half = dense_ab(range_basis.view(), projected.view());
+    Ok(canonicalize_penalty(dense_ab(half.view(), range_basis.t()).view()))
 }
 
 fn add_deviance_profile_vjp(
@@ -4873,6 +4901,31 @@ fn reml_deriv_enclosure_profile(
     a: f64,
     b: f64,
 ) -> (Interval, Interval) {
+    reml_deriv_enclosure_with_fixed_energy(
+        cache,
+        unpenalized_residual,
+        projected_rhs_squared,
+        logdet_output_count,
+        dispersion_dof,
+        0.0,
+        a,
+        b,
+    )
+}
+
+/// [`reml_deriv_enclosure_profile`] for a deviance that also carries the penalty
+/// energy `e^ρ·fixed_penalty_energy` of an affine coefficient face
+/// ([`AffineFaceReml`]).
+fn reml_deriv_enclosure_with_fixed_energy(
+    cache: &GaussianRemlEigenCache,
+    unpenalized_residual: ArrayView1<'_, f64>,
+    projected_rhs_squared: ArrayView2<'_, f64>,
+    logdet_output_count: usize,
+    dispersion_dof: f64,
+    fixed_penalty_energy: f64,
+    a: f64,
+    b: f64,
+) -> (Interval, Interval) {
     let d = logdet_output_count as f64;
     let spectrum = PenaltyRangeSpectrum::of(cache);
     let rank = cache.penalty_rank as f64;
@@ -4946,6 +4999,24 @@ fn reml_deriv_enclosure_profile(
             su_hi = add_up(su_hi, u_product.hi);
             dph_lo = add_down(dph_lo, round_down(c2 * kr.k_lo));
             dph_hi = add_up(dph_hi, round_up(c2 * kr.k_hi));
+        }
+        if fixed_penalty_energy > 0.0 {
+            // `e^ρκ` is its own first and second ρ-derivative, and increasing.
+            let Some(fixed) = nonnegative_product_interval(
+                fixed_penalty_energy,
+                Interval {
+                    lo: round_down(a.exp()).max(0.0),
+                    hi: round_up(b.exp()),
+                },
+            ) else {
+                return (Interval::entire(), Interval::entire());
+            };
+            num_lo = add_down(num_lo, fixed.lo);
+            num_hi = add_up(num_hi, fixed.hi);
+            su_lo = add_down(su_lo, fixed.lo);
+            su_hi = add_up(su_hi, fixed.hi);
+            dph_lo = add_down(dph_lo, fixed.lo);
+            dph_hi = add_up(dph_hi, fixed.hi);
         }
         // dp is monotone increasing, and it is enclosed through the SAME
         // `r0 + Σ c²·u` decomposition the evaluator uses (see
@@ -7524,6 +7595,45 @@ mod tests {
         })
     }
 
+    /// A rank-one penalty `vvᵀ` whose direction turns keeps its rank while its null
+    /// space rotates, so the score is differentiable along the turn and
+    /// `⟨grad_penalty, dS⟩` must match the refitted score's difference quotient.
+    #[test]
+    fn score_gradient_follows_a_rotating_penalty_null_space() {
+        let x = finite_difference_design();
+        let y = finite_difference_response(1);
+        let weights = finite_difference_weights();
+        let direction = array![0.3, 0.8, -0.5, 1.1, 0.4];
+        let turn = array![-0.7, 0.2, 0.9, 0.1, -0.6];
+        let penalty = |step: f64| {
+            let v = &direction + &(&turn * step);
+            Array2::from_shape_fn((5, 5), |(row, col)| v[row] * v[col])
+        };
+        let score = |step: f64| {
+            gaussian_reml_multi_closed_form(
+                x.view(), y.view(), penalty(step).view(), Some(weights.view()), None,
+            )
+            .expect("the rank-one penalized fit exists along the turn")
+            .reml_score
+        };
+        let backward = gaussian_reml_multi_closed_form_backward(
+            x.view(), y.view(), penalty(0.0).view(), Some(weights.view()), None,
+            0.0, None, None, 1.0, 0.0,
+        )
+        .expect("backward");
+        let change = Array2::from_shape_fn((5, 5), |(row, col)| {
+            turn[row] * direction[col] + direction[row] * turn[col]
+        });
+        let analytic = (&backward.grad_penalty * &change).sum();
+        let step = 1e-4;
+        let numerical = (score(step) - score(-step)) / (2.0 * step);
+        assert!(numerical.abs() > 1e-2, "the turn must move the score, moved {numerical}");
+        assert!(
+            (analytic - numerical).abs() <= 1e-5 * (1.0 + numerical.abs()),
+            "analytic {analytic} against the refitted score's {numerical}"
+        );
+    }
+
     /// Fallible forward-scalar probe. Returns `None` when the closed-form fit
     /// rejects the inputs — the relevant case being a penalty perturbation that
     /// pushes `S` out of the PSD cone (a single-entry central bump on a
@@ -7722,10 +7832,11 @@ mod tests {
             // slightly negative (leaves the cone → fit Err) and the +h side
             // turns the zero eigenvalue into a tiny positive one that joins
             // log|S|₊ as a −log(ε) term (a rank-change discontinuity in L).
-            // The null-direction component of the analytic S-gradient is a
-            // gauge convention for the null space (the L-metric pseudoinverse
-            // `penalty_pinv` = L⁻ᵀ T⁺ L⁻¹), validated by algebra/consumer, not
-            // FD. So restrict to the strictly-positive diagonal block (both
+            // The null×null block of the analytic S-gradient is therefore not a
+            // derivative of anything. A perturbation that ROTATES the null space at
+            // fixed rank does have one, which
+            // `score_gradient_follows_a_rotating_penalty_null_space` checks. Here,
+            // restrict to the strictly-positive diagonal block (both
             // indices in 1..p for the diag([0, 0.8, 1.2, 1.7, 2.3]) fixture,
             // where S_rr > 0 and ±h stays PSD at full rank). The forward
             // consumes only `S_canon = 0.5(S + Sᵀ)` and the backward returns
