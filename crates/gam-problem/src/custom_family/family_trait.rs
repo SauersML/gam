@@ -127,8 +127,7 @@ pub use gam_linalg::roundoff::GradientAccumulation;
 ///           - 0.5 * trace_s_pinv_sdot[j]
 /// ```
 ///
-/// matching the three-term convention in `outer_gradient_entry` (penalty +
-/// trace − det).
+/// in the three-term convention of the REML/LAML gradient (penalty + trace − det).
 pub struct BatchedOuterGradientTerms {
     /// Explicit ∂J/∂θ_j contributions evaluated at the converged β̂ holding
     /// β fixed (i.e. the part that does NOT flow through H or S):

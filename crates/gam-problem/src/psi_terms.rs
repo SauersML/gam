@@ -143,14 +143,12 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
     /// `(ψ_i, ψ_j)` second-order term against the combined ψ-direction
     /// `ψ(α) = Σ_j alpha_psi[j] · ψ_j`, as
     /// [`ExactNewtonJointPsiSecondOrderContracted`]. A family that can stream
-    /// its rows once over `ψ(α)` overrides this so the profiled outer-Hessian
-    /// operator applies one combined-direction n-pass per matvec instead of the
-    /// dense path's `K²` per-pair [`Self::second_order_terms`] passes.
+    /// its rows once over `ψ(α)` overrides this so the outer Hessian takes one
+    /// n-pass per ψ axis instead of `K²` per-pair [`Self::second_order_terms`]
+    /// passes.
     ///
-    /// Default returns `None`: the profiled θ-HVP operator is then not built and
-    /// the evaluator keeps the exact per-pair assembly (dense
-    /// `compute_outer_hessian` / `build_outer_hessian_operator`). Overriding
-    /// this method is purely a representation/cost choice — it must produce the
+    /// Default returns `None`, which keeps the per-pair passes. Overriding
+    /// this method is purely a cost choice — it must produce the
     /// exact same contraction the per-pair terms would, which the
     /// `profiled_theta_hvp_outer_hessian_fd` finite-difference cross-check
     /// guards.

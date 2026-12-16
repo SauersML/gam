@@ -43,9 +43,8 @@ use gam_terms::smooth::BlockwisePenalty;
 // Ndarray and faer linear algebra helpers
 use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 // faer: high-performance dense solvers
-use faer::{MatRef, Side};
-use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerEigh, fast_ab, fast_atb};
-use rayon::prelude::*;
+use faer::Side;
+use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 
 // Note: deflateweights_by_se was removed. We now use integrated (GHQ)
 // family-dispatched likelihood updates in PIRLS instead of weight deflation.
@@ -102,7 +101,7 @@ pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_respo
 pub use null_space_normalizer::null_space_normalizer_metadata;
 pub use optimizer::optimize_external_designwith_heuristic_log_lambdas;
 pub use penalty::ParametricColumnConditioning;
-pub(crate) use penalty::{faer_frob_inner, kahan_sum, map_hessian_to_original_basis};
+pub(crate) use penalty::map_hessian_to_original_basis;
 pub(crate) use prefit::{unpenalized_columns, validate_penalty_specs};
 pub(crate) use smoothing_correction::{RemlConfig, smooth_floor_dp};
 pub use parametric_term_summary::parametric_term_summary_rows;

@@ -1130,8 +1130,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// cost one `n × p` materialization per ψ pair on every evaluation,
     /// gradient-only ones included (#2735). A first derivative keeps its storage
     /// only when dense copies of the directions would not fit the resource
-    /// policy, the test `build_tau_hyper_coords` applies before it builds
-    /// implicit drift operators; below that, dense rows are the cheaper product.
+    /// policy; below that, dense rows are the cheaper product.
     fn condition_hyper_dirs(&self, hyper_dirs: &mut [DirectionalHyperParam]) {
         let keep_implicit_first = hyper_dirs.iter().find_map(|dir| {
             dir.implicit_axis_count_hint().map(|axes| {

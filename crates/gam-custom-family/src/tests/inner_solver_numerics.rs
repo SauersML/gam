@@ -7438,7 +7438,7 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
 
 /// gam#1854: the multinomial Firth/Jeffreys separation fallback assembles the outer
 /// joint Hessian `H_unpen + S_λ + scale·H_Φ` and realizes its `0.5·log|H|` Laplace
-/// term through `BlockCoupledOperator::from_joint_hessian_with_mode` →
+/// term through `factor_joint_hessian` →
 /// `DenseSpectralOperator::from_symmetric_with_mode` → `eigh(Side::Lower)`. That
 /// eigensolver reads ONLY the lower triangle and ASSUMES the input is symmetric.
 ///
@@ -7448,10 +7448,10 @@ fn the_domain_edges_are_where_the_term_is_unpenalized_or_switched_off_2812() {
 /// that is *large in absolute terms*. Reading the raw lower triangle then yields a
 /// materially different spectrum — and logdet — than the symmetrized matrix, which
 /// is why `joint_outer_evaluate` symmetrizes the assembled joint Hessian in place
-/// before constructing the `BlockCoupledOperator`.
+/// before factoring it.
 ///
 /// This test pins both halves at the operator boundary: on the symmetrized input the
-/// `BlockCoupledOperator` route IS the dense spectral operator (bit-identical logdet),
+/// `factor_joint_hessian` route IS the dense spectral operator (bit-identical logdet),
 /// while the raw asymmetric matrix shifts the logdet by the closed-form `ln 4` of the
 /// fixture below.
 #[test]
@@ -7478,9 +7478,9 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
         "reference logdet must be finite: {reference_logdet}"
     );
 
-    // Assembly route: `BlockCoupledOperator` on the SAME symmetrized matrix.
-    let assembled = BlockCoupledOperator::from_joint_hessian_with_mode(&symmetric, mode)
-        .expect("assembled BlockCoupledOperator on the symmetrized joint Hessian");
+    // Assembly route: `factor_joint_hessian` on the SAME symmetrized matrix.
+    let assembled = factor_joint_hessian(&symmetric, mode)
+        .expect("factorization of the symmetrized joint Hessian");
     assert_eq!(
         assembled.logdet().to_bits(),
         reference_logdet.to_bits(),
@@ -7493,8 +7493,8 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
     // 2×2 determinant is `5e10 − 1e10`; the lower triangle alone reads 2e5 and gives
     // `5e10 − 4e10`. Skipping the symmetrization therefore moves the logdet by
     // `ln 4`, an O(1) shift that factorization roundoff cannot produce.
-    let unsymmetrized = BlockCoupledOperator::from_joint_hessian_with_mode(&raw, mode)
-        .expect("BlockCoupledOperator on the raw asymmetric joint Hessian");
+    let unsymmetrized = factor_joint_hessian(&raw, mode)
+        .expect("factorization of the raw asymmetric joint Hessian");
     let unsymmetrized_logdet = unsymmetrized.logdet();
     let shift = reference_logdet - unsymmetrized_logdet;
     assert!(

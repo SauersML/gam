@@ -1481,9 +1481,6 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
             ld_s,
             b_depends_on_beta: !hessian_beta_independent,
             is_penalty_like: false,
-            firth_g: None,
-            tk_eta_fixed: None,
-            tk_x_fixed: None,
         });
     }
 
@@ -3356,11 +3353,10 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     )?;
                     // #740: build the direction-contracted ψψ hook from the same psi
                     // workspace + penalty data the per-pair `ext_ext_fn` uses, so the
-                    // matrix-free outer-Hessian operator collapses the `K²` per-pair
-                    // ψψ assembly to one combined-direction family row pass per
-                    // matvec. `None` (no contracted family kernel) keeps the exact
-                    // per-pair `ext_ext_fn` path. Built before the drift callback
-                    // moves `psi_workspace`.
+                    // outer Hessian takes its ψψ block in one family row pass per ψ
+                    // coordinate instead of one per pair. `None` (no contracted family
+                    // kernel) keeps the exact per-pair `ext_ext_fn` path. Built before
+                    // the drift callback moves `psi_workspace`.
                     // gam#2922: the contracted hook prices the Jeffreys ψψ value from the observed
                     // `hessian_psi`, so another information keeps the exact per-pair path, which
                     // reads the family's own information motion.
@@ -3562,7 +3558,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_compute_d2h_many,
             owned_second_correction_traces,
             ext_bundle,
-            None,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -3819,7 +3814,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_compute_d2h_many,
             owned_second_correction_traces,
             None, // no ext_coords when psi_dim == 0
-            None,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -4119,7 +4113,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         None,
         None,
         None, // no ext_coords for generic single-block fallback
-        None,
         robust_jeffreys_hphi,
         custom_family_outer_jeffreys_hphi_drift_batched(
             family,

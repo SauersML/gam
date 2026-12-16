@@ -1,12 +1,12 @@
-//! Outer REML runtime: runtime state + IFT caches, the analytic
+//! Outer REML runtime: runtime state and caches, the analytic
 //! gradient/Hessian engine, and the outer objective evaluation, organized into
 //! real concern modules.
 //!
 //! - `state_caches`: the `RemlState`/`EvalShared` runtime state, the
-//!   fit-owned IFT/hypergradient caches, and the fingerprinting and spec
+//!   fit-owned caches, and the fingerprinting and spec
 //!   helpers that feed them.
 //! - `gradient_hessian`: the analytic REML gradient + Hessian assembly,
-//!   Tierney–Kadane correction, mode-response, and IFT warm-start prediction.
+//!   the inner solve, and its warm start.
 //! - `objective`: the outer objective `compute_cost` / `evaluate` surface.
 //!
 //! The shared external imports used across all three concerns live here as
@@ -32,7 +32,7 @@ pub(crate) use gam_terms::construction::precompute_reparam_invariant_from_canoni
 // `Gam784BlockTarget`, consumed by the up-tier #784 sampler) lives in the neutral
 // `gam_problem` contract so gam-solve has no back-edge into the gam-inference SCC.
 pub(crate) use gam_problem::laplace_sampler_contract::BlockExcessTarget;
-pub(crate) use ndarray::{Array1, Array2, ArrayView1, s};
+pub(crate) use ndarray::{Array1, Array2, ArrayView1};
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use std::sync::Arc;
 
@@ -52,6 +52,5 @@ mod rail_face_limit;
 mod state_caches;
 
 pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue};
-pub(crate) use gradient_hessian::*;
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;

@@ -5398,8 +5398,8 @@ mod tests {
                 slope * x[[row, 0]] + noise
             });
             let ridge = Array2::<f64>::eye(1);
-            let fit = gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None);
-            let fit = fit.expect("a fit");
+            let fit = gaussian_reml_multi_closed_form(x.view(), y.view(), ridge.view(), None, None)
+                .expect("a fit");
             println!("slope {slope:e}: variance {}", fit.sigma2);
             if fit.sigma2.iter().any(|&variance: &f64| (variance - 0.0098).abs() > 0.002) {
                 wrong.push((slope, fit.sigma2));

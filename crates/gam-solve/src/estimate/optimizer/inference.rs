@@ -14,8 +14,8 @@ use crate::estimate::smoothing_correction::{
     smoothing_correction_gram,
 };
 use crate::model_types::{
-    FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
-    SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
+    FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
+    SmoothingCorrectionMethod,
 };
 use crate::rho_optimizer::OuterResult;
 use gam_linalg::curvature_resolution::MeasuredHessianError;
@@ -585,12 +585,6 @@ impl CoefficientCovariance {
                 "exact smoothing-corrected covariance unavailable: {reason}"
             ))
         })?;
-        let Some(correction) = correction else {
-            self.correction_absence = Some(SmoothingCorrectionAbsence::OuterHessianUndeclared {
-                reason: OuterHessianAbsence::NotPublished,
-            });
-            return Ok(None);
-        };
         self.rho_covariance = Some(correction.rho_covariance);
         self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
             active_rank: correction.factor.ncols(),

@@ -523,6 +523,11 @@
   fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
   3,000 rows, with no larger error against the truth.
 
+- **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
+  the model the solver decides which directions the data and the penalties determine. It did so on
+  the scale of the largest penalty, so with penalties of very different size it could drop
+  coefficients that the data determine well. It now decides on each column's own scale.
+
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
   test. Where the curvature at the fit does not allow a test, the row says so and has no p-value: 17
@@ -1268,6 +1273,8 @@
   default. With a trend about 10,000 times the noise or more, the search stopped before that penalty
   was weak enough, its remainder counted as noise, and `s(z)` in `y ~ x + s(z)` came out too smooth
   or flat, without a warning. The search now goes on until the penalty no longer counts.
+  The closed-form Gaussian solvers behind `gamfit.reml` had the same fault: beside a slope of 1e6
+  the noise variance came out 100,000 times too large.
 
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that

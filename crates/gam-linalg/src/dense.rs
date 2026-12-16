@@ -37,18 +37,6 @@ pub fn matvec_scaled_add_into<S: Data<Elem = f64>>(
 }
 
 #[inline]
-pub fn transpose_matvec_into<S: Data<Elem = f64>>(
-    matrix: &ArrayBase<S, Ix2>,
-    x: ArrayView1<'_, f64>,
-    mut out: ArrayViewMut1<'_, f64>,
-) {
-    assert_eq!(matrix.nrows(), x.len());
-    assert_eq!(matrix.ncols(), out.len());
-    out.fill(0.0);
-    transpose_matvec_scaled_add_into(matrix, x, 1.0, out);
-}
-
-#[inline]
 pub fn transpose_matvec_scaled_add_into<S: Data<Elem = f64>>(
     matrix: &ArrayBase<S, Ix2>,
     x: ArrayView1<'_, f64>,
@@ -123,11 +111,11 @@ mod tests {
     }
 
     #[test]
-    fn transpose_matvec_and_scaled_add_use_caller_storage() {
+    fn transpose_matvec_scaled_add_uses_caller_storage() {
         let matrix = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         let x = array![1.0, 0.0, 2.0];
-        let mut out = array![99.0, 99.0];
-        transpose_matvec_into(&matrix, x.view(), out.view_mut());
+        let mut out = Array1::zeros(2);
+        transpose_matvec_scaled_add_into(&matrix, x.view(), 1.0, out.view_mut());
         assert_eq!(out, array![11.0, 14.0]);
         transpose_matvec_scaled_add_into(&matrix, x.view(), -1.0, out.view_mut());
         assert_eq!(out, array![0.0, 0.0]);

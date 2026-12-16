@@ -687,12 +687,10 @@ where
     }
 
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         (self.cost_fn)(&mut self.state, rho)
     }
 
     fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         (self.eval_fn)(&mut self.state, rho)
     }
 
@@ -701,7 +699,6 @@ where
         rho: &Array1<f64>,
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         match self.eval_order_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, order),
             None => match order {
@@ -717,7 +714,6 @@ where
     }
 
     fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         match self.efs_fn.as_mut() {
             Some(f) => f(&mut self.state, rho),
             None => Err(EstimationError::RemlOptimizationFailed(
@@ -730,7 +726,6 @@ where
         &mut self,
         rho: &Array1<f64>,
     ) -> Result<FixedPointCertificateEval, EstimationError> {
-        crate::estimate::reml::outer_eval::record_current_outer_theta_for_ift(rho);
         match self.fixed_point_certificate_fn.as_mut() {
             Some(f) => f(&mut self.state, rho),
             None => Err(EstimationError::RemlOptimizationFailed(
@@ -1128,13 +1123,7 @@ pub(crate) fn validate_second_order_seed_hessian(
     // or an operator `operator_hessian_densifies` admits. An operator that would pay
     // Hessian-vector products per column stays matrix-free (#2469).
     let admitted = match &eval.hessian {
-        HessianValue::Dense(_) => {
-            crate::estimate::reml::reml_outer_engine::saturating_f64_matrix_bytes(
-                layout.n_params,
-                layout.n_params,
-            ) <= gam_runtime::resource::ResourcePolicy::default_library()
-                .max_single_materialization_bytes
-        }
+        HessianValue::Dense(_) => dense_hessian_fits(layout.n_params),
         HessianValue::Operator(op) => operator_hessian_densifies(op.as_ref()),
         HessianValue::Unavailable => false,
     };

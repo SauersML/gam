@@ -466,9 +466,6 @@ pub struct PirlsResult {
     /// This carries 4th-order likelihood information used in exact d²H/dρ²
     /// terms for the outer LAML Hessian.
     pub solve_d_array: ArcArray1<f64>,
-    /// True when `solve_c_array` / `solve_d_array` are placeholders rather
-    /// than supported likelihood derivatives.
-    pub derivatives_unsupported: bool,
 
     // Keep all other fields as they are
     pub status: PirlsStatus,
@@ -619,7 +616,6 @@ impl PirlsResult {
             solve_c_array: self.solve_c_array.clone(),
             solve_c_nontrivial: self.solve_c_nontrivial,
             solve_d_array: self.solve_d_array.clone(),
-            derivatives_unsupported: self.derivatives_unsupported,
             status: self.status,
             iteration: self.iteration,
             max_abs_eta: self.max_abs_eta,
@@ -716,7 +712,6 @@ impl PirlsResult {
             solve_c_array,
             solve_c_nontrivial: self.solve_c_nontrivial,
             solve_d_array,
-            derivatives_unsupported: self.derivatives_unsupported,
             status: self.status,
             iteration: self.iteration,
             max_abs_eta: self.max_abs_eta,

@@ -34,6 +34,8 @@ mod delayed_entry_smoothing_start_4589;
 #[cfg(test)]
 mod explicit_length_scale_pinned_every_family_3020;
 #[cfg(test)]
+mod firth_learned_length_scale;
+#[cfg(test)]
 mod fit_data_boundary;
 #[cfg(test)]
 mod frequency_weights_and_adaptive_tensors;

@@ -46,5 +46,5 @@ pub use evidence::{
     solve_stacking_weights,
 };
 
-/// Log-barrier settings for monotonicity-constrained coefficients.
+/// The simple coordinate bounds `rho_optimizer::OuterCapability` declares.
 pub use estimate::reml::reml_outer_engine::BarrierConfig;

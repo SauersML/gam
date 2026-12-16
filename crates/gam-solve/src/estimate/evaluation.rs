@@ -80,8 +80,7 @@ where
 
 /// Evaluate the exact analytic outer ρ-Hessian of the external REML/LAML
 /// criterion at `rho`, the Hessian the outer search and the smoothing-corrected
-/// covariance consume. A criterion that declares no analytic Hessian is a typed
-/// error naming why.
+/// covariance consume.
 pub fn evaluate_externalhessian<X>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -103,7 +102,7 @@ where
         opts,
         rho,
         "evaluate_externalhessian",
-        |state, _| state.compute_lamlhessian_consistent(rho),
+        |state, _| state.compute_lamlhessian(rho),
     )
 }
 

@@ -1,30 +1,6 @@
 use super::*;
 use crate::model_types::PosteriorCenter;
 
-const KAHAN_SWITCH_ELEMS: usize = 10_000;
-
-pub(crate) fn faer_frob_inner(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> f64 {
-    let (m, n) = (a.nrows(), a.ncols());
-    let elem_count = m.saturating_mul(n);
-    if elem_count < KAHAN_SWITCH_ELEMS {
-        let mut sum = 0.0_f64;
-        for j in 0..n {
-            for i in 0..m {
-                sum += a[(i, j)] * b[(i, j)];
-            }
-        }
-        sum
-    } else {
-        let mut sum = CompensatedSum::default();
-        for j in 0..n {
-            for i in 0..m {
-                sum.add(a[(i, j)] * b[(i, j)]);
-            }
-        }
-        sum.value()
-    }
-}
-
 pub(crate) fn kahan_sum<I>(iter: I) -> f64
 where
     I: IntoIterator<Item = f64>,
