@@ -3068,8 +3068,9 @@ fn test_orthogonality_transform_handles_heavily_collinear_design() {
         }
     }
     let c = Array2::<f64>::ones((n, 1));
-    let (constrained, z) = applyweighted_orthogonality_constraint(basis.view(), c.view(), None)
+    let z = orthogonality_transform_from_cross_and_gram(&basis.t().dot(&c), &fast_ata(&basis))
         .expect("constraint nullspace must exist when k > q, regardless of design conditioning");
+    let constrained = basis.dot(&z);
 
     let cross = constrained.t().dot(&c);
     let max_violation = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
