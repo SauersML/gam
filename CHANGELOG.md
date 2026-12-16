@@ -373,6 +373,7 @@
   criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and its
   fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
   3,000 rows, with no larger error against the truth.
+
 - **One strong penalty no longer takes other terms out of a Gaussian fit.** With two equal columns in
   the model the solver decides which directions the data and the penalties determine. It did so on
   the scale of the largest penalty, so with penalties of very different size it could drop
