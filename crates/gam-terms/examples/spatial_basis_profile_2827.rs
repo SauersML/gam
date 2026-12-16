@@ -92,7 +92,7 @@ fn run() -> Result<(), String> {
     for value in design.iter() {
         signature.write_u64(value.to_bits());
     }
-    println!(
+    eprintln!(
         "rows={rows} columns={} cold_seconds={cold_seconds:.9} local_seconds={local_seconds:.9} materialize_seconds={materialize_seconds:.9} log_kappa={log_kappa:.9} design_bits_signature={:016x}",
         design.ncols(),
         signature.finish()

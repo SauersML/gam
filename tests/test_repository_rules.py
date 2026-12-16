@@ -27,6 +27,17 @@ def _silenced_lints(root: Path) -> list[str]:
     return _git(root, "grep", "-lE", attribute, "--", "*.rs")
 
 
+def _sleeps(root: Path) -> list[str]:
+    # A test may wait for another thread or process; what ships may not.
+    files = _git(root, "grep", "-lF", "thread::sleep(", "--", "src/*.rs", "crates/*/src/*.rs")
+    shipped = (name for name in files if "test" not in name)
+    return [
+        name
+        for name in shipped
+        if "thread::sleep(" in (root / name).read_text(encoding="utf-8").split("#[cfg(test)]")[0]
+    ]
+
+
 def _thread_dependent_factorizations(root: Path) -> list[str]:
     # faer's shorthand reads the global thread count, and its factor's last digits
     # change with it. `gam_linalg` factorizes with an explicit count.
@@ -62,6 +73,11 @@ RULES: dict[str, tuple[Callable[[Path], list[str]], str, str]] = {
         _silenced_lints,
         "src/lib.rs",
         "#[expect(dead_code)]\nfn unused() {}\n",
+    ),
+    "wait on the event itself instead of sleeping": (
+        _sleeps,
+        "src/lib.rs",
+        "fn wait() {\n    std::thread::sleep(PAUSE);\n}\n#[cfg(test)]\nmod tests {}\n",
     ),
     "a sparse factorization names its thread count": (
         _thread_dependent_factorizations,

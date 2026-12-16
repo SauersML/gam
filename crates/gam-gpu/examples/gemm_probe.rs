@@ -71,7 +71,7 @@ mod probe {
         let handle = lt::create_handle().map_err(|e| format!("{e:?}"))?;
         let workspace_bytes: usize = 32 << 20;
         let mut workspace = stream.alloc_zeros::<u8>(workspace_bytes).map_err(|e| format!("{e:?}"))?;
-        println!("shape\tm\tn\tk\tdefault_us\tdefault_tflops\tbest_lt_us\tbest_lt_tflops\tfirst_lt_us\talgorithms");
+        eprintln!("shape\tm\tn\tk\tdefault_us\tdefault_tflops\tbest_lt_us\tbest_lt_tflops\tfirst_lt_us\talgorithms");
         for shape in SHAPES {
             let (rows_a, cols_a) = if shape.ta { (shape.k, shape.m) } else { (shape.m, shape.k) };
             let (rows_b, cols_b) = if shape.tb { (shape.n, shape.k) } else { (shape.k, shape.n) };
@@ -144,7 +144,7 @@ mod probe {
             let flops = 2.0 * (shape.m * shape.n * shape.k) as f64;
             let best = times.iter().copied().fold(f64::INFINITY, f64::min);
             let first = times.first().copied().unwrap_or(f64::NAN);
-            println!(
+            eprintln!(
                 "{}\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}",
                 shape.name, shape.m, shape.n, shape.k,
                 default * 1e6, flops / default / 1e12, best * 1e6, flops / best / 1e12, first * 1e6, times.len()

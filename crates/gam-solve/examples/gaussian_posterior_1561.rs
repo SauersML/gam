@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<_>>()
     );
     serde_json::to_writer_pretty(std::fs::File::create(&args[2])?, &problem)?;
-    println!(
+    eprintln!(
         "covariance_identity_relative_error={error:.12e} rho={:?}",
         fit.log_lambdas
     );

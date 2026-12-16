@@ -96,7 +96,6 @@ fn survival_ls_third_directional_all_axes_matches_difference_of_second_2677() {
 /// hook on the non-wiggle row kernel.
 #[test]
 fn survival_ls_contracted_trace_hessian_matches_pairwise_second_directional_2668() {
-    use crate::custom_family::CustomFamily;
     use crate::row_kernel::{RowSet, row_kernel_contracted_trace_hessian};
 
     let weight = array![[0.9, -0.3, 0.45], [0.2, -1.1, 0.35], [-0.6, 0.25, 0.7]];

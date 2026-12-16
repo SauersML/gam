@@ -272,12 +272,10 @@ impl Drop for PinnedF64 {
         }
         self.freed = true;
         // SAFETY: `ptr` was returned by `cuMemHostAlloc` in `alloc` and is
-        // freed exactly once (guarded by `freed`). A free failure during Drop
-        // is unrecoverable here; absorb it (the host process is tearing the
-        // allocation down regardless) without unwinding out of Drop.
-        if let Err(err) =
-            unsafe { cudarc::driver::result::free_host(self.ptr as *mut std::ffi::c_void) }
-        {
+        // freed exactly once (guarded by `freed`).
+        let released =
+            unsafe { cudarc::driver::result::free_host(self.ptr as *mut std::ffi::c_void) };
+        if let Err(err) = released {
             log::trace!(
                 "PinnedF64::drop: cuMemFreeHost failed ({err}); the pinned host allocation \
                  is leaked for the remaining process lifetime"

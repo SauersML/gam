@@ -133,7 +133,7 @@ fn main() {
         );
     }
     let count = (N * REPLICATES) as f64;
-    println!(
+    eprintln!(
         "rows={} conditional_coverage={:.6} marginal_coverage={:.6} narrower={narrower} wider={wider} ratio_min={min_ratio:.8} ratio_max={max_ratio:.8}",
         N * REPLICATES,
         conditional_covered as f64 / count,

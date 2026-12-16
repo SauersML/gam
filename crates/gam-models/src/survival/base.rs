@@ -5006,8 +5006,7 @@ mod tests {
                 message.contains("row 0"),
                 "the refusal must name the event row: {message}"
             ),
-            other => assert!(
-                false,
+            other => panic!(
                 "an event at a zero structural derivative must be a typed refusal, got {:?}",
                 other.map(|state| state.deviance)
             ),

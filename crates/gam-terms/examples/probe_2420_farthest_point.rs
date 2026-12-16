@@ -86,8 +86,8 @@ fn planar_cloud(n: usize, d: usize) -> Array2<f64> {
 
 fn report(label: &str, n: usize, m: usize, elapsed: f64, rows: Result<usize, String>) {
     match rows {
-        Ok(rows) => println!("  {label:<26} n={n:<8} m={m:<5} out={rows:<5} {elapsed:>8.3} s"),
-        Err(e) => println!("  {label:<26} n={n:<8} m={m:<5} ERROR after {elapsed:>8.3} s: {e}"),
+        Ok(rows) => eprintln!("  {label:<26} n={n:<8} m={m:<5} out={rows:<5} {elapsed:>8.3} s"),
+        Err(e) => eprintln!("  {label:<26} n={n:<8} m={m:<5} ERROR after {elapsed:>8.3} s: {e}"),
     }
 }
 
@@ -96,9 +96,9 @@ fn main() {
     let n: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(50_000);
     let m: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(200);
 
-    println!("rayon threads: {}", rayon::current_num_threads());
+    eprintln!("rayon threads: {}", rayon::current_num_threads());
 
-    println!("sphere: select_spherical_farthest_point_centers");
+    eprintln!("sphere: select_spherical_farthest_point_centers");
     let side = (n as f64).sqrt().round().max(2.0) as usize;
     for (label, data) in [
         ("regular lat/lon grid", latlon_grid(n)),
@@ -120,7 +120,7 @@ fn main() {
         );
     }
 
-    println!("plane: select_thin_plate_knots");
+    eprintln!("plane: select_thin_plate_knots");
     for (label, data) in [
         ("regular grid d=2", planar_grid(n)),
         ("irregular cloud d=2", planar_cloud(n, 2)),

@@ -209,10 +209,7 @@ impl SparseHessianAccumulator {
                     return;
                 }
             }
-            assert!(
-                false,
-                "SparseHessianAccumulator::add_upper: ({r}, {c}) not in pattern"
-            );
+            panic!("SparseHessianAccumulator::add_upper: ({r}, {c}) not in pattern");
         }
     }
 
