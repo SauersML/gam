@@ -1031,31 +1031,17 @@ pub(crate) fn bernoulli_log_jet6_for_inverse_link(
             log_mu: reflect_log_jet6([-(-eta).exp(); 6]),
             log_complement: reflect_log_jet6(cloglog_log_mean_jet6(-eta)),
         }),
-        // μ = Φ(z(η)): the probit jets at `z`, composed with `z`.
+        // μ(η) = Φ(z(η)): the probit's two sides, composed with z.
         InverseLink::Sas(state) => {
-            let (z, chain) = sas_latent_derivatives6(eta, state.epsilon, state.log_delta)?;
+            let (z, dz) = sas_latent_jet6(eta, state.epsilon, state.log_delta)?;
             let probit = symmetric_bernoulli_log_jet6(SymmetricBernoulliCdf::Normal, z);
             Ok(BernoulliLogJet {
-                log_mu: compose_derivatives6(probit.log_mu, chain),
-                log_complement: compose_derivatives6(probit.log_complement, chain),
+                log_mu: compose_derivatives6(probit.log_mu, dz).map(canonicalzero),
+                log_complement: compose_derivatives6(probit.log_complement, dz).map(canonicalzero),
             })
         }
         InverseLink::BetaLogistic(state) => {
-            let (a, b) = beta_logistic_shapes(state.log_delta, state.epsilon);
-            let (x, scale) = beta_logistic_latent_argument(eta, a, b);
-            let (log_mu, log_complement, log_d1) = beta_logistic_latent_log_probabilities(x, a, b);
-            let density_ratios = beta_logistic_density_ratios(a, b, logistic_uwith_derivatives(x));
-            let side = |ratio: f64| {
-                let mut power = 1.0;
-                log_of_normalized_series6(density_ratio_series6(ratio, density_ratios)).map(|latent| {
-                    power *= scale;
-                    latent * power
-                })
-            };
-            Ok(BernoulliLogJet {
-                log_mu: side((log_d1 - log_mu).exp()),
-                log_complement: side(-(log_d1 - log_complement).exp()),
-            })
+            Ok(beta_logistic_log_jet6(eta, state.log_delta, state.epsilon))
         }
         _ => bernoulli_log_jet6_from_inverse_link_jet(link, eta),
     }
@@ -3369,9 +3355,59 @@ fn beta_logistic_latent_argument(eta: f64, a: f64, b: f64) -> (f64, f64) {
 fn beta_logistic_latent_jet(x: f64, a: f64, b: f64) -> InverseLinkJet {
     let logistic = logistic_uwith_derivatives(x);
     let mu = beta_reg_logistic(a, b, logistic);
+    let [d1, d2, d3, ..] = beta_logistic_latent_derivatives6(a, b, logistic);
+    InverseLinkJet { mu, d1, d2, d3 }
+}
+
+/// The derivatives `K′..K⁽⁶⁾` of the latent kernel.
+fn beta_logistic_latent_derivatives6(a: f64, b: f64, logistic: LogisticU) -> [f64; 6] {
     let d1 = beta_logistic_log_d1(a, b, logistic).exp();
-    let [_, second, third, ..] = beta_logistic_density_ratios(a, b, logistic);
-    InverseLinkJet { mu, d1, d2: d1 * second, d3: d1 * third }
+    beta_logistic_density_ratios(a, b, logistic).map(|ratio| d1 * ratio)
+}
+
+/// `K⁽ᵐ⁾/K′` of the latent kernel for `m = 1..=6`.
+///
+/// `ln K′ = a·ln u + b·ln(1−u) + const` has the x-derivatives `L₁ = a(1−u) − b·u` and
+/// `L_{k+1} = −(a+b)·u⁽ᵏ⁾`, so `K⁽ⁿ⁺¹⁾/K′` is the complete Bell polynomial `Y_n(L₁..L_n)`.
+fn beta_logistic_density_ratios(a: f64, b: f64, logistic: LogisticU) -> [f64; 6] {
+    let c = a + b;
+    let slope = logistic.one_minus_u - logistic.u;
+    let u1 = logistic.du;
+    let u2 = u1 * slope;
+    let u3 = u2 * slope - 2.0 * u1 * u1;
+    let u4 = u3 * slope - 6.0 * u1 * u2;
+    let t = a * logistic.one_minus_u - b * logistic.u;
+    let t2 = t * t;
+    [
+        1.0,
+        t,
+        t2 - c * u1,
+        t2 * t - 3.0 * c * t * u1 - c * u2,
+        t2 * t2 - 6.0 * c * t2 * u1 - 4.0 * c * t * u2 + 3.0 * c * c * u1 * u1 - c * u3,
+        t2 * t2 * t - 10.0 * c * t2 * t * u1 + 15.0 * c * c * t * u1 * u1 - 10.0 * c * t2 * u2
+            + 10.0 * c * c * u1 * u2
+            - 5.0 * c * t * u3
+            - c * u4,
+    ]
+}
+
+/// Both log-probability jets of the beta-logistic link, each side normalized by its own
+/// probability in log scale, so neither needs a probability that is still representable.
+fn beta_logistic_log_jet6(eta: f64, log_shape_center: f64, epsilon: f64) -> BernoulliLogJet {
+    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
+    let (x, scale) = beta_logistic_latent_argument(eta, a, b);
+    let (log_mu, log_complement, log_d1) = beta_logistic_latent_log_probabilities(x, a, b);
+    let mut ratios = beta_logistic_density_ratios(a, b, logistic_uwith_derivatives(x));
+    let mut power = 1.0;
+    for ratio in &mut ratios {
+        power *= scale;
+        *ratio *= power;
+    }
+    let side = |ratio: f64| log_of_normalized_series6(density_ratio_series6(ratio, ratios));
+    BernoulliLogJet {
+        log_mu: side((log_d1 - log_mu).exp()),
+        log_complement: side(-(log_d1 - log_complement).exp()),
+    }
 }
 
 /// Beta-logistic inverse-link jet: `μ = K(x)` and `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)` (see
@@ -3402,8 +3438,8 @@ pub(crate) fn beta_logistic_inverse_link_pdfthird_derivative(
 ) -> f64 {
     let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
     let standardization = beta_logistic_standardization(eta, a, b);
-    standardization.scale.powi(4)
-        * beta_logistic_latent_derivative(4, standardization.latent, a, b)
+    let logistic = logistic_uwith_derivatives(standardization.latent);
+    standardization.scale.powi(4) * beta_logistic_latent_derivatives6(a, b, logistic)[3]
 }
 
 /// Fifth derivative of the beta-logistic link, `s⁵·K⁽⁵⁾(x)`.
@@ -3414,8 +3450,8 @@ pub(crate) fn beta_logistic_inverse_link_pdffourth_derivative(
 ) -> f64 {
     let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
     let standardization = beta_logistic_standardization(eta, a, b);
-    standardization.scale.powi(5)
-        * beta_logistic_latent_derivative(5, standardization.latent, a, b)
+    let logistic = logistic_uwith_derivatives(standardization.latent);
+    standardization.scale.powi(5) * beta_logistic_latent_derivatives6(a, b, logistic)[4]
 }
 
 /// Sixth derivative of the beta-logistic link, `s⁶·K⁽⁶⁾(x)`.
@@ -3426,43 +3462,8 @@ pub(crate) fn beta_logistic_inverse_link_pdffifth_derivative(
 ) -> f64 {
     let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
     let standardization = beta_logistic_standardization(eta, a, b);
-    standardization.scale.powi(6)
-        * beta_logistic_latent_derivative(6, standardization.latent, a, b)
-}
-
-/// `K⁽ᵐ⁺¹⁾/K′`, `m = 0..5`, of the latent kernel `K(x) = I_{logistic(x)}(a, b)`, the
-/// CDF of `Z = logit(U)`, `U ~ Beta(a, b)`.
-///
-/// `ln K′ = a·ln u + b·ln(1 − u) + const` has the derivatives `L₁ = a(1 − u) − b·u`
-/// and `L_{k+1} = −(a + b)·u⁽ᵏ⁾`, and the ratios are the complete Bell polynomials
-/// `R₀ = 1`, `R_{m+1} = Σ_j C(m, j)·L_{j+1}·R_{m−j}`.
-#[inline]
-fn beta_logistic_density_ratios(a: f64, b: f64, logistic: LogisticU) -> [f64; 6] {
-    let c = a + b;
-    let one_minus_2u = logistic.one_minus_u - logistic.u;
-    let u1 = logistic.du;
-    let u2 = u1 * one_minus_2u;
-    let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
-    let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
-    let log_density =
-        [a * logistic.one_minus_u - b * logistic.u, -c * u1, -c * u2, -c * u3, -c * u4];
-    let mut ratios = [1.0; 6];
-    for m in 0..5 {
-        let (mut sum, mut choose) = (0.0, 1.0);
-        for j in 0..=m {
-            sum += choose * log_density[j] * ratios[m - j];
-            choose = choose * (m - j) as f64 / (j + 1) as f64;
-        }
-        ratios[m + 1] = sum;
-    }
-    ratios
-}
-
-/// `K⁽ᵒʳᵈᵉʳ⁾(x)` of the latent kernel, for an order from one to six.
-fn beta_logistic_latent_derivative(order: usize, x: f64, a: f64, b: f64) -> f64 {
-    let logistic = logistic_uwith_derivatives(x);
-    beta_logistic_log_d1(a, b, logistic).exp()
-        * beta_logistic_density_ratios(a, b, logistic)[order - 1]
+    let logistic = logistic_uwith_derivatives(standardization.latent);
+    standardization.scale.powi(6) * beta_logistic_latent_derivatives6(a, b, logistic)[5]
 }
 
 /// Parameter partials of the latent kernel `K(x; a, b)` at a fixed latent `x`, in
@@ -3594,7 +3595,8 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
     let standardization = beta_logistic_standardization(eta, a, b);
     let latent = beta_logistic_latent_jet_with_param_partials(standardization.latent, a, b);
     let k = latent.jet;
-    let k4 = beta_logistic_latent_derivative(4, standardization.latent, a, b);
+    let logistic = logistic_uwith_derivatives(standardization.latent);
+    let k4 = beta_logistic_latent_derivatives6(a, b, logistic)[3];
     let kj = [latent.djet_depsilon, latent.djet_dlog_delta];
     let s = standardization.scale;
     let x1 = standardization.latent_first;
@@ -3677,8 +3679,7 @@ pub(crate) fn beta_logistic_inverse_link_pdfthird_derivative_param_partials(
     let standardization = beta_logistic_standardization(eta, a, b);
     let x = standardization.latent;
     let s = standardization.scale;
-    let k4 = beta_logistic_latent_derivative(4, x, a, b);
-    let k5 = beta_logistic_latent_derivative(5, x, a, b);
+    let [_, _, _, k4, k5, _] = beta_logistic_latent_derivatives6(a, b, logistic_uwith_derivatives(x));
     let k4_j = beta_logistic_latent_pdfthird_derivative_param_partials(x, a, b);
     let s3 = s * s * s;
     let partial = |j: usize| -> f64 {
@@ -3901,8 +3902,28 @@ pub(crate) fn sas_inverse_link_pdffifth_derivative(
     Ok(sas_inverse_link_derivatives6(eta, epsilon, log_delta)?[5])
 }
 
-/// The SAS latent probit argument `z(η)` and `z⁽¹⁾..z⁽⁶⁾`.
-fn sas_latent_derivatives6(
+/// `μ⁽¹⁾..μ⁽⁶⁾` of the SAS inverse link through the composed chain.
+fn sas_inverse_link_derivatives6(
+    eta: f64,
+    epsilon: f64,
+    log_delta: f64,
+) -> Result<[f64; 6], EstimationError> {
+    let (z, dz) = sas_latent_jet6(eta, epsilon, log_delta)?;
+    let base = probit_jet(z);
+    let phi = [
+        base.d1,
+        base.d2,
+        base.d3,
+        probit_pdfthird_derivative(z),
+        probit_pdffourth_derivative(z),
+        probit_pdffifth_derivative(z),
+    ];
+    Ok(compose_derivatives6(phi, dz).map(canonicalzero))
+}
+
+/// The latent probit argument `z(η)` of the SAS link ([`sas_latent_probit_argument`]) and its first
+/// six derivatives.
+fn sas_latent_jet6(
     eta: f64,
     epsilon: f64,
     log_delta: f64,
@@ -3915,25 +3936,6 @@ fn sas_latent_derivatives6(
     let u = compose_derivatives6([sb.d1, sb.d2, sb.d3, sb.d4, sb.d5, sb.d6], r);
     let (s, c) = (sb.g.sinh(), sb.g.cosh());
     Ok((s, compose_derivatives6([c, s, c, s, c, s], u)))
-}
-
-/// `μ⁽¹⁾..μ⁽⁶⁾` of the SAS inverse link through the composed chain.
-fn sas_inverse_link_derivatives6(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-) -> Result<[f64; 6], EstimationError> {
-    let (s, z) = sas_latent_derivatives6(eta, epsilon, log_delta)?;
-    let base = probit_jet(s);
-    let phi = [
-        base.d1,
-        base.d2,
-        base.d3,
-        probit_pdfthird_derivative(s),
-        probit_pdffourth_derivative(s),
-        probit_pdffifth_derivative(s),
-    ];
-    Ok(compose_derivatives6(phi, z).map(canonicalzero))
 }
 
 /// `(∂f‴/∂ε, ∂f‴/∂log δ)` of the SAS density's third derivative `f‴ = μ⁗`
@@ -5490,18 +5492,20 @@ mod tests {
         for eta in [-40.0_f64, -5.0, -0.3, 0.42, 5.0, 40.0] {
             let link = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
             let kernel = beta_logistic_latent_jet(eta, 1.0, 1.0);
+            let higher =
+                beta_logistic_latent_derivatives6(1.0, 1.0, logistic_uwith_derivatives(eta));
             assert_eq!(link.mu.to_bits(), kernel.mu.to_bits(), "eta={eta}");
             assert_eq!(link.d1.to_bits(), kernel.d1.to_bits(), "eta={eta}");
             assert_eq!(link.d2.to_bits(), kernel.d2.to_bits(), "eta={eta}");
             assert_eq!(link.d3.to_bits(), kernel.d3.to_bits(), "eta={eta}");
             assert_eq!(
                 beta_logistic_inverse_link_pdfthird_derivative(eta, 0.0, 0.0).to_bits(),
-                beta_logistic_latent_derivative(4, eta, 1.0, 1.0).to_bits(),
+                higher[3].to_bits(),
                 "eta={eta}"
             );
             assert_eq!(
                 beta_logistic_inverse_link_pdffourth_derivative(eta, 0.0, 0.0).to_bits(),
-                beta_logistic_latent_derivative(5, eta, 1.0, 1.0).to_bits(),
+                higher[4].to_bits(),
                 "eta={eta}"
             );
         }

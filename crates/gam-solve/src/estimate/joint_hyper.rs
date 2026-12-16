@@ -519,6 +519,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         })?;
         self.psi_gram_tensor = Some(std::sync::Arc::new(tensor));
         self.psi_gram_anchor_correction = None;
+        self.reml_state.residual_from_tabulated_products = true;
         Ok(())
     }
 
