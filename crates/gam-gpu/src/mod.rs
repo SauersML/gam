@@ -654,37 +654,13 @@ mod policy_tests {
     }
 
     #[test]
-    fn pirls_loop_admission_requires_runtime_size_and_known_family() {
-        use crate::policy::{PirlsLoopAdmission, PirlsLoopCurvatureKind, PirlsLoopFamilyKind};
-        let pol = GpuDispatchPolicy::default();
-        let base = PirlsLoopAdmission {
-            n: 80_000,
-            p: 44,
-            family: Some(PirlsLoopFamilyKind::BernoulliLogit),
-            curvature: PirlsLoopCurvatureKind::Fisher,
-            gpu_available: true,
-        };
-        assert!(pol.should_use_gpu_pirls_loop(base));
-        // No runtime → never dispatch.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            gpu_available: false,
-            ..base
-        }));
-        // Below dense-work floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { n: 1_000, ..base }));
-        // Small n with large p is admitted because 2*n*p^2 clears the work floor.
-        assert!(pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            n: 2_000,
-            p: 2_048,
-            ..base
-        }));
-        // Below column floor.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission { p: 8, ..base }));
-        // Custom family (not in 6 JIT-cached set) declines.
-        assert!(!pol.should_use_gpu_pirls_loop(PirlsLoopAdmission {
-            family: None,
-            ..base
-        }));
+    fn the_device_loop_needs_enough_dense_work_and_enough_columns() {
+        let policy = GpuDispatchPolicy::default();
+        assert!(policy.dense_hessian_work_target_is_gpu(80_000, 44));
+        assert!(!policy.dense_hessian_work_target_is_gpu(1_000, 44));
+        // The work is `2np²`, so few rows with many columns qualify.
+        assert!(policy.dense_hessian_work_target_is_gpu(2_000, 2_048));
+        assert!(!policy.dense_hessian_work_target_is_gpu(80_000, 8));
     }
 
     #[test]

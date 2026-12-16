@@ -11,7 +11,7 @@
 /// can refuse more, never certify more. A Jeffreys term is a `p`-term log-det
 /// on top and is covered by the `p²` count.
 #[inline]
-pub(super) fn objective_rounding_band(n: usize, p: usize, magnitude: f64) -> f64 {
+pub(crate) fn objective_rounding_band(n: usize, p: usize, magnitude: f64) -> f64 {
     // `accumulation_growth` IS `γ_k = k·u/(1 − k·u)`: the unit roundoff is
     // already inside it. Multiplying by `u` again made the band `k·u²·|F|`,
     // sixteen orders below the arithmetic, so the LM rejection floor was

@@ -1,50 +1,17 @@
-//! Generic GPU PIRLS row-reweight primitives.
+//! The CUDA row kernels of the device P-IRLS loop.
 //!
-//! Stage 1 of the device-resident PIRLS port: for every row `i` and a fixed
-//! exponential-family `(family, link)` pair, evaluate the working IRLS state
-//! on the GPU and write it back into device-resident output buffers. The
-//! Hessian/gradient assembly that consumes those buffers (Stage 2) and the
-//! full device-resident PIRLS iteration loop (Stage 3) plug in on top of this
-//! contract without touching the per-family math.
+//! For one `(response, link, curvature)` a kernel evaluates, at each row's `η`, the score `∂ℓ/∂η`, the curvature
+//! weight `w` of the Newton Hessian `XᵀWX`, and the deviance contribution, or a refusal code when any of them is
+//! not representable. Weights are never floored and `η` is never clamped: a refused row stops the device loop,
+//! and the CPU loop answers it. The score is emitted directly, not through a working response, whose product
+//! with a weight is unstable in the tails.
 //!
-//! ## Output contract (per row `i`)
-//!
-//! | Field        | Meaning                                                    |
-//! |--------------|------------------------------------------------------------|
-//! | `mu`         | Inverse-link mean μ_i = g⁻¹(η_i).                          |
-//! | `grad_eta`   | Score wrt η: ∂ℓ/∂η_i = wᵢ·(yᵢ − μᵢ)·dη/dV for canonical    |
-//! |              | links; equals priorweight·(yᵢ − μᵢ)·h'(ηᵢ)/V(μᵢ) for non-  |
-//! |              | canonical Bernoulli; equals priorweight·(yᵢ − μᵢ) for      |
-//! |              | Gaussian/Poisson and priorweight·shape·(yᵢ/μᵢ−1) for Gamma.|
-//! | `w_fisher`   | Fisher expected weight (priorweight · h'(η)² / V(μ)).      |
-//! |              | Used for inference (Var(β̂)).                              |
-//! | `w_hessian`  | Curvature weight for the Newton/Laplace Hessian.            |
-//! |              | == w_fisher on canonical links; observed correction on     |
-//! |              | non-canonical Bernoulli + Gamma-log (Stage 5 populates).   |
-//! | `w_solver`   | Exact `w_hessian` consumed by matrix assembly. Statistical  |
-//! |              | rows are never floored or sign-projected; conditioning is  |
-//! |              | exclusively an assembled-matrix ridge operation.           |
-//! | `deviance`   | Per-row deviance contribution dᵢ; sum aggregated host-side  |
-//! |              | for line search and convergence checks.                    |
-//! | `status`     | Zero on success; otherwise a refusal code. A failed thread  |
-//! |              | writes no numerical outputs.                               |
-//!
-//! Two-weight discipline is structural in the contract: the gradient is
-//! emitted **directly** and never reconstructed from an artificial working
-//! response, because that product is both unnecessary and unstable in tails.
-//!
-//! ## Per-family source layout
-//!
-//! Each `(family, link, curvature_mode)` triple has its own specialised CUDA
-//! source compiled to a dedicated module and cached. The kernel never branches
-//! on a runtime `family` enum — that pattern collapses ILP and forces the
-//! compiler to keep dead paths warm. The module cache is keyed by
-//! `(family, curvature_mode, kernel_mode)` so a single process compiles each
-//! kernel exactly once across all fits.
+//! Every triple compiles to its own module, cached for the process, so no kernel branches on a family.
 
-use gam_gpu::gpu_error::GpuError;
 #[cfg(target_os = "linux")]
-use gam_gpu::gpu_error::GpuResultExt;
+use crate::pirls::HessianCurvatureKind;
+#[cfg(target_os = "linux")]
+use gam_gpu::gpu_error::{GpuError, GpuResultExt};
 
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -56,28 +23,22 @@ use cudarc::driver::{CudaContext, CudaModule};
 // Public selectors
 // ────────────────────────────────────────────────────────────────────────
 
-/// Which built-in `(response, link)` PIRLS family the row kernel evaluates.
-///
-/// One enum value ↔ one specialised CUDA source ↔ one cached module. Custom
-/// families come in Stage 6 via NVRTC JIT (Level A / Level B) and reuse the
-/// same host harness.
+/// The `(response, link)` pairs with a device row kernel.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PirlsRowFamily {
     BernoulliLogit,
     BernoulliProbit,
     BernoulliCLogLog,
     PoissonLog,
-    GaussianIdentity,
     GammaLog,
 }
 
 impl PirlsRowFamily {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::BernoulliLogit,
         Self::BernoulliProbit,
         Self::BernoulliCLogLog,
         Self::PoissonLog,
-        Self::GaussianIdentity,
         Self::GammaLog,
     ];
 
@@ -87,20 +48,7 @@ impl PirlsRowFamily {
             Self::BernoulliProbit => "bernoulli-probit",
             Self::BernoulliCLogLog => "bernoulli-cloglog",
             Self::PoissonLog => "poisson-log",
-            Self::GaussianIdentity => "gaussian-identity",
             Self::GammaLog => "gamma-log",
-        }
-    }
-
-    /// CUDA `extern "C"` entry symbol for this family's full (final-row) kernel.
-    pub const fn kernel_name(self) -> &'static str {
-        match self {
-            Self::BernoulliLogit => "pirls_row_bernoulli_logit",
-            Self::BernoulliProbit => "pirls_row_bernoulli_probit",
-            Self::BernoulliCLogLog => "pirls_row_bernoulli_cloglog",
-            Self::PoissonLog => "pirls_row_poisson_log",
-            Self::GaussianIdentity => "pirls_row_gaussian_identity",
-            Self::GammaLog => "pirls_row_gamma_log",
         }
     }
 
@@ -112,7 +60,6 @@ impl PirlsRowFamily {
             Self::BernoulliProbit => "pirls_solve_bernoulli_probit",
             Self::BernoulliCLogLog => "pirls_solve_bernoulli_cloglog",
             Self::PoissonLog => "pirls_solve_poisson_log",
-            Self::GaussianIdentity => "pirls_solve_gaussian_identity",
             Self::GammaLog => "pirls_solve_gamma_log",
         }
     }
@@ -126,355 +73,137 @@ impl PirlsRowFamily {
             Self::BernoulliProbit => "pirls_ladder_bernoulli_probit",
             Self::BernoulliCLogLog => "pirls_ladder_bernoulli_cloglog",
             Self::PoissonLog => "pirls_ladder_poisson_log",
-            Self::GaussianIdentity => "pirls_ladder_gaussian_identity",
             Self::GammaLog => "pirls_ladder_gamma_log",
         }
     }
 }
 
-/// Where the PIRLS rows of a `(response, link)` pair are evaluated.
-///
-/// Only the six canonical fast-path pairs have specialised device sources.
-/// Every generic variance × link cell (identity-Poisson, log-Gaussian,
-/// inverse-Gamma's siblings, log-binomial, ...) is composed on the CPU by
-/// the exact exponential-dispersion row kernel (`gam_math::edm_row`), whose
-/// feasibility-set step rejection has no device counterpart. That routing is
-/// a named decision, never an unmatched fall-through.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PirlsRowRoute {
-    /// A specialised device row kernel.
-    Device(PirlsRowFamily),
-    /// A generic variance × link cell: CPU composed EDM row kernel.
-    CpuGenericEdm(gam_problem::GenericEdmCell),
-    /// Custom, blended, or non-EDM likelihoods with no device row kernel.
-    CpuNoDeviceKernel,
+/// The row model of one device solve.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PirlsRowModel {
+    pub family: PirlsRowFamily,
+    pub curvature: HessianCurvatureKind,
+    /// The Gamma kernel's extra argument, `None` for every other family.
+    pub gamma_shape: Option<f64>,
 }
 
-impl PirlsRowRoute {
-    pub fn for_spec(spec: &gam_problem::LikelihoodSpec) -> Self {
-        use gam_problem::{InverseLink, ResponseFamily, StandardLink};
-        if let Some(cell) = spec.generic_edm_cell() {
-            return Self::CpuGenericEdm(cell);
-        }
-        let InverseLink::Standard(link) = spec.link else {
-            return Self::CpuNoDeviceKernel;
+#[cfg(target_os = "linux")]
+impl PirlsRowModel {
+    /// The kernel that evaluates `likelihood`'s rows as the CPU loop does, or `None` when there is none.
+    ///
+    /// Gaussian identity needs no loop. A Gamma shape the fit estimates is seeded from the start and refreshed at
+    /// the converged predictor by the CPU loop, so only a shape the caller fixed can run here.
+    pub(crate) fn for_likelihood(
+        likelihood: &gam_problem::GlmLikelihoodSpec,
+        link: &gam_problem::InverseLink,
+    ) -> Result<Option<Self>, gam_problem::EstimationError> {
+        use gam_problem::{InverseLink, ResolvedLikelihoodScale, ResponseFamily, StandardLink};
+        let InverseLink::Standard(standard) = link else {
+            return Ok(None);
         };
-        match (&spec.response, link) {
-            (ResponseFamily::Binomial, StandardLink::Logit) => {
-                Self::Device(PirlsRowFamily::BernoulliLogit)
-            }
-            (ResponseFamily::Binomial, StandardLink::Probit) => {
-                Self::Device(PirlsRowFamily::BernoulliProbit)
-            }
-            (ResponseFamily::Binomial, StandardLink::CLogLog) => {
-                Self::Device(PirlsRowFamily::BernoulliCLogLog)
-            }
-            (ResponseFamily::Poisson, StandardLink::Log) => Self::Device(PirlsRowFamily::PoissonLog),
-            (ResponseFamily::Gaussian, StandardLink::Identity) => {
-                Self::Device(PirlsRowFamily::GaussianIdentity)
-            }
-            (ResponseFamily::Gamma, StandardLink::Log) => Self::Device(PirlsRowFamily::GammaLog),
-            _ => Self::CpuNoDeviceKernel,
-        }
-    }
-
-    pub const fn device_family(self) -> Option<PirlsRowFamily> {
-        match self {
-            Self::Device(family) => Some(family),
-            Self::CpuGenericEdm(_) | Self::CpuNoDeviceKernel => None,
-        }
-    }
-}
-
-/// Curvature surface used to populate `w_hessian` / `w_solver`.
-///
-/// `Fisher` is the default and matches the CPU Stage-1 path bit-for-bit. The
-/// `Observed` mode is populated by Stage 5 for non-canonical Bernoulli and
-/// Gamma-log fits where the negative-log-likelihood Hessian uses the observed
-/// information surface instead of the Fisher expected information.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum CurvatureMode {
-    Fisher,
-    Observed,
-}
-
-impl CurvatureMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Fisher => "fisher",
-            Self::Observed => "observed",
-        }
+        let family = match (&likelihood.spec.response, standard) {
+            (ResponseFamily::Binomial, StandardLink::Logit) => PirlsRowFamily::BernoulliLogit,
+            (ResponseFamily::Binomial, StandardLink::Probit) => PirlsRowFamily::BernoulliProbit,
+            (ResponseFamily::Binomial, StandardLink::CLogLog) => PirlsRowFamily::BernoulliCLogLog,
+            (ResponseFamily::Poisson, StandardLink::Log) => PirlsRowFamily::PoissonLog,
+            (ResponseFamily::Gamma, StandardLink::Log) => PirlsRowFamily::GammaLog,
+            _ => return Ok(None),
+        };
+        let scale = likelihood
+            .resolved_scale()
+            .map_err(|error| gam_problem::EstimationError::InvalidInput(error.to_string()))?;
+        let gamma_shape = match scale {
+            ResolvedLikelihoodScale::Gamma { estimated: true, .. } => return Ok(None),
+            ResolvedLikelihoodScale::Gamma { .. } => Some(
+                likelihood
+                    .resolved_gamma_shape()
+                    .map_err(|error| gam_problem::EstimationError::InvalidInput(error.to_string()))?,
+            ),
+            _ => None,
+        };
+        let curvature =
+            if crate::pirls::supports_observed_hessian_curvature_for_likelihood(likelihood, link) {
+                HessianCurvatureKind::Observed
+            } else {
+                HessianCurvatureKind::Fisher
+            };
+        Ok(Some(Self { family, curvature, gamma_shape }))
     }
 }
-
-/// Device refusal codes.  Zero is the only success value; a non-zero code
-/// means that the row kernel wrote no numerical outputs for that row.  The
-/// host deterministically selects the smallest failing row and replays the
-/// CPU oracle to recover the full typed `EstimationError` (including the
-/// exact offending value).
-pub mod status_codes {
-    pub const OK: u32 = 0;
-    pub(crate) const ETA_DOMAIN: u32 = 1;
-    pub(crate) const PRIOR_WEIGHT: u32 = 2;
-    pub(crate) const RESPONSE: u32 = 3;
-    pub(crate) const GAMMA_SHAPE: u32 = 4;
-    pub(crate) const INVERSE_LINK: u32 = 5;
-    pub(crate) const FISHER_WEIGHT: u32 = 6;
-    pub(crate) const OBSERVED_WEIGHT: u32 = 7;
-    pub(crate) const GRADIENT: u32 = 8;
-    pub(crate) const DEVIANCE: u32 = 9;
-    pub(crate) const FINAL_OUTPUT: u32 = 10;
-
-    pub const fn quantity(code: u32) -> &'static str {
-        match code {
-            ETA_DOMAIN => "inverse-link eta domain",
-            PRIOR_WEIGHT => "prior weight",
-            RESPONSE => "response",
-            GAMMA_SHAPE => "Gamma shape",
-            INVERSE_LINK => "inverse-link jet",
-            FISHER_WEIGHT => "Fisher weight",
-            OBSERVED_WEIGHT => "observed Hessian weight",
-            GRADIENT => "eta gradient",
-            DEVIANCE => "deviance contribution",
-            FINAL_OUTPUT => "final row output",
-            _ => "unknown GPU PIRLS refusal",
-        }
-    }
-}
-
-// ────────────────────────────────────────────────────────────────────────
-// Reference CPU evaluator (parity gate against the GPU kernel).
-//
-// The scalar evaluator the host replays to type a device refusal, and that the
-// Stage 1 parity tests compare the GPU buffers to, lives in
-// `pirls_row_cpu_reference.rs`. Every consumer is Linux-only.
-// ────────────────────────────────────────────────────────────────────────
-
-/// Per-row outputs matching the GPU kernel contract.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RowOutput {
-    pub mu: f64,
-    pub grad_eta: f64,
-    pub w_fisher: f64,
-    pub w_hessian: f64,
-    pub w_solver: f64,
-    pub deviance: f64,
-}
-
-#[cfg(target_os = "linux")]
-#[path = "pirls_row_cpu_reference.rs"]
-mod cpu_reference;
-#[cfg(target_os = "linux")]
-pub(crate) use cpu_reference::{RowInput, replay_first_refusal, row_reweight_cpu_at};
 
 // ────────────────────────────────────────────────────────────────────────
 // CUDA host harness
 // ────────────────────────────────────────────────────────────────────────
 
-/// Process-wide cache of compiled per-family modules.
-#[must_use]
-pub struct PirlsRowBackend {
-    #[cfg(target_os = "linux")]
-    inner: PirlsRowBackendLinux,
-}
-
+/// Process-wide cache of compiled row modules.
 #[cfg(target_os = "linux")]
-struct PirlsRowBackendLinux {
+pub(crate) struct PirlsRowBackend {
     ctx: Arc<CudaContext>,
     modules: gam_gpu::device_cache::KeyedPtxModuleCache<ModuleKey>,
 }
 
-/// Distinguishes the three kernel modes in the per-process module cache.
+/// The two kernels of a row model.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum KernelMode {
-    /// Full final-row kernel (mu, grad_eta, w_hessian, w_solver, deviance,
-    /// status).
-    FinalRow,
-    /// Solve-row kernel (4 outputs: grad_eta, w_solver, deviance, status).
+    /// Score, weight, deviance and status per row.
     SolveRow,
-    /// Alpha-ladder kernel (2 per-alpha outputs: objective[], status[]).
+    /// Summed deviance per step of the ladder, and a status per row and step.
     AlphaLadder,
-}
-
-#[cfg(target_os = "linux")]
-impl KernelMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::FinalRow => "final",
-            Self::SolveRow => "solve",
-            Self::AlphaLadder => "ladder",
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ModuleKey {
     family: PirlsRowFamily,
-    curvature: CurvatureMode,
+    curvature: HessianCurvatureKind,
     mode: KernelMode,
 }
 
 #[cfg(target_os = "linux")]
 impl std::fmt::Display for ModuleKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} {}/{}",
-            self.mode.as_str(),
-            self.family.as_str(),
-            self.curvature.as_str()
-        )
+        write!(f, "{:?} {}/{:?}", self.mode, self.family.as_str(), self.curvature)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl PirlsRowBackend {
-    pub fn probe() -> Result<&'static Self, GpuError> {
-        #[cfg(target_os = "linux")]
-        {
-            static BACKEND: gam_gpu::backend_probe::CachedBackend<PirlsRowBackend> =
-                gam_gpu::backend_probe::CachedBackend::new();
-            BACKEND.get_or_probe("pirls_row", |parts| {
-                Ok(Self {
-                    inner: PirlsRowBackendLinux {
-                        ctx: parts.ctx,
-                        modules: gam_gpu::device_cache::KeyedPtxModuleCache::new(),
-                    },
-                })
+    pub(crate) fn probe() -> Result<&'static Self, GpuError> {
+        static BACKEND: gam_gpu::backend_probe::CachedBackend<PirlsRowBackend> =
+            gam_gpu::backend_probe::CachedBackend::new();
+        BACKEND.get_or_probe("pirls_row", |parts| {
+            Ok(Self {
+                ctx: parts.ctx,
+                modules: gam_gpu::device_cache::KeyedPtxModuleCache::new(),
             })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(GpuError::DriverLibraryUnavailable {
-                reason: "pirls_row GPU backend is Linux-only".to_string(),
-            })
-        }
+        })
     }
 
-    /// Compile (or fetch from cache) the kernel module for `(family, curvature)`
-    /// in the given [`KernelMode`]. This is the single source of truth behind
-    /// [`module_for`], `module_for_solve`, and `module_for_ladder`; the only
-    /// per-mode variation is which CUDA source generator is used (selected by
-    /// `mode`), and the mode is part of the cache key and its diagnostics.
-    #[cfg(target_os = "linux")]
-    fn module_for_kind(
+    fn module_for(
         &self,
-        family: PirlsRowFamily,
-        curvature: CurvatureMode,
+        rows: &PirlsRowModel,
         mode: KernelMode,
     ) -> Result<Arc<CudaModule>, GpuError> {
-        let key = ModuleKey {
-            family,
-            curvature,
-            mode,
-        };
+        let key = ModuleKey { family: rows.family, curvature: rows.curvature, mode };
         // #1551: the keyed cache compiles through the device-arch-pinned
-        // options — this kernel uses `atomicAdd(double*, double)`
-        // (objective_out), which NVRTC rejects under its default sub-sm_60
-        // arch, silently disabling the device PIRLS path.
-        self.inner
-            .modules
-            .get_or_compile(&self.inner.ctx, key, "pirls_row", |key| match key.mode {
-                KernelMode::FinalRow => cuda_source_for(key.family, key.curvature),
+        // options — the ladder uses `atomicAdd(double*, double)`, which NVRTC
+        // rejects under its default sub-sm_60 arch.
+        self.modules
+            .get_or_compile(&self.ctx, key, "pirls_row", |key| match key.mode {
                 KernelMode::SolveRow => solve_row_source_for(key.family, key.curvature),
                 KernelMode::AlphaLadder => ladder_source_for(key.family, key.curvature),
             })
     }
-
-    /// Compile (or fetch from cache) the **final-row** kernel module for
-    /// `(family, curvature)`. Writes the full production row surface.
-    #[cfg(target_os = "linux")]
-    pub fn module_for(
-        &self,
-        family: PirlsRowFamily,
-        curvature: CurvatureMode,
-    ) -> Result<Arc<CudaModule>, GpuError> {
-        self.module_for_kind(family, curvature, KernelMode::FinalRow)
-    }
-
-    /// Compile (or fetch from cache) the **solve-row** kernel module for
-    /// `(family, curvature)`. Writes only `grad_eta`, `w_solver`, `deviance`,
-    /// `status` — used on every hot Newton iteration.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn module_for_solve(
-        &self,
-        family: PirlsRowFamily,
-        curvature: CurvatureMode,
-    ) -> Result<Arc<CudaModule>, GpuError> {
-        self.module_for_kind(family, curvature, KernelMode::SolveRow)
-    }
-
-    /// Compile (or fetch from cache) the **alpha-ladder** kernel module for
-    /// `(family, curvature)`. Evaluates all `ALPHA_LADDER_LEN` step sizes in
-    /// a single launch, accumulating `objective[]` and `status[]` per alpha slot.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn module_for_ladder(
-        &self,
-        family: PirlsRowFamily,
-        curvature: CurvatureMode,
-    ) -> Result<Arc<CudaModule>, GpuError> {
-        self.module_for_kind(family, curvature, KernelMode::AlphaLadder)
-    }
 }
 
-/// Device-resident per-row output buffers for the GPU row-reweight kernel.
-///
-/// **final-row mode**: the five production numerical fields plus status,
-/// length `n`. Written
-/// once at convergence by `launch_row_reweight_on_stream`. For the hot
-/// inner-loop use [`SolveRowBuffers`]; for line-search use
-/// [`AlphaLadderDevBuffers`].
-#[cfg(target_os = "linux")]
-pub struct RowOutputDevBuffers {
-    pub mu: cudarc::driver::CudaSlice<f64>,
-    pub grad_eta: cudarc::driver::CudaSlice<f64>,
-    pub w_hessian: cudarc::driver::CudaSlice<f64>,
-    pub w_solver: cudarc::driver::CudaSlice<f64>,
-    pub deviance: cudarc::driver::CudaSlice<f64>,
-    pub status: cudarc::driver::CudaSlice<u32>,
-    pub n: usize,
-}
-
-#[cfg(target_os = "linux")]
-impl RowOutputDevBuffers {
-    /// Allocate all production per-row output buffers (length `n`) on `stream`.
-    pub fn allocate(stream: &Arc<cudarc::driver::CudaStream>, n: usize) -> Result<Self, GpuError> {
-        let alloc_f64 = |label: &'static str| {
-            stream
-                .alloc_zeros::<f64>(n)
-                .gpu_ctx_with(|err| format!("pirls_row alloc {label}: {err}"))
-        };
-        let alloc_u32 = |label: &'static str| {
-            stream
-                .alloc_zeros::<u32>(n)
-                .gpu_ctx_with(|err| format!("pirls_row alloc {label}: {err}"))
-        };
-        Ok(Self {
-            mu: alloc_f64("mu")?,
-            grad_eta: alloc_f64("grad_eta")?,
-            w_hessian: alloc_f64("w_hessian")?,
-            w_solver: alloc_f64("w_solver")?,
-            deviance: alloc_f64("deviance")?,
-            status: alloc_u32("status")?,
-            n,
-        })
-    }
-}
-
-/// Device-resident per-row output buffers for the **solve-row** mode.
-///
-/// Allocates only the four fields the PIRLS solver reads on every Newton
-/// iteration: `grad_eta` (score for Xᵀg RHS), `w_solver` (working weight
-/// for XᵀWX assembly), `deviance` (per-row deviance for convergence check),
-/// and `status` (one exact refusal code per row). Written
-/// by `launch_solve_row_on_stream`; used instead of [`RowOutputDevBuffers`]
-/// during the hot inner loop to reduce device memory and kernel store traffic.
+/// What the solve-row kernel writes: one entry per row in each buffer.
 #[cfg(target_os = "linux")]
 pub struct SolveRowBuffers {
     /// ∂ℓ/∂η_i — score for Xᵀg RHS formation.
     pub grad_eta: cudarc::driver::CudaSlice<f64>,
-    /// Stabilised Hessian weight — fed to XᵀWX assembly.
+    /// Curvature weight of the row in XᵀWX.
     pub w_solver: cudarc::driver::CudaSlice<f64>,
     /// Per-row deviance contribution — summed for convergence check.
     pub deviance: cudarc::driver::CudaSlice<f64>,
@@ -511,20 +240,13 @@ impl SolveRowBuffers {
 #[cfg(target_os = "linux")]
 pub(crate) const ALPHA_LADDER_LEN: usize = 7;
 
-/// The fixed alpha step-size ladder: `[1, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625]`.
-#[cfg(target_os = "linux")]
-pub(crate) const ALPHA_LADDER: [f64; ALPHA_LADDER_LEN] =
-    [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625];
-
 /// Device buffers for the fused alpha-ladder candidate-objective kernel.
 ///
 /// **candidate-objective mode**: for each of the `ALPHA_LADDER_LEN` step
 /// sizes α_k the kernel evaluates `η_trial_i = η_i + α_k · xδ_i`, computes
 /// the per-row deviance, and atomically accumulates the sum into
 /// `objective_dev[k]`. Each row writes its refusal code to
-/// `status_dev[k * n + i]`, preserving deterministic row identity.
-/// After a single `memcpy_dtoh` the host picks the first α that achieves
-/// deviance descent — no per-α kernel launch, no full row-output write.
+/// `status_dev[k * n + i]`.
 #[cfg(target_os = "linux")]
 pub struct AlphaLadderDevBuffers {
     /// Device: summed deviance for each alpha step, length `ALPHA_LADDER_LEN`.
@@ -564,104 +286,11 @@ impl AlphaLadderDevBuffers {
     }
 }
 
-/// Device-side row reweight launcher.
-///
-/// Resolves the cached per-family kernel from [`PirlsRowBackend::module_for`],
-/// dispatches a 1D grid of `THREADS_PER_BLOCK = 256` threads across `n`
-/// rows, and returns once the launch is enqueued on `stream`. The kernel
-/// writes the per-row IRLS state into `out` in place; no host transfers.
-///
-/// The kernel's `extern "C"` signature is fixed at the top of `cuda_source_for`
-/// (see `extern "C" __global__ void {kernel_name}(int n, …)` in this file).
-/// `gamma_shape`: active Gamma dispersion shape (α > 0). Forwarded as a
-/// scalar kernel argument only for `PirlsRowFamily::GammaLog`; all other
-/// families compile a ten-argument kernel and ignore this value. Pass `1.0`
-/// for non-Gamma fits.
-#[cfg(target_os = "linux")]
-pub(crate) fn launch_row_reweight_on_stream(
-    backend: &PirlsRowBackend,
-    family: PirlsRowFamily,
-    curvature: CurvatureMode,
-    gamma_shape: f64,
-    stream: &Arc<cudarc::driver::CudaStream>,
-    n: usize,
-    eta_dev: &cudarc::driver::CudaSlice<f64>,
-    y_dev: &cudarc::driver::CudaSlice<f64>,
-    prior_w_dev: &cudarc::driver::CudaSlice<f64>,
-    out: &mut RowOutputDevBuffers,
-) -> Result<(), GpuError> {
-    use cudarc::driver::{LaunchConfig, PushKernelArg};
-    if out.n != n {
-        gam_gpu::gpu_bail!("row reweight buffers shape {} mismatches n={n}", out.n);
-    }
-    let module = backend.module_for(family, curvature)?;
-    let func = module
-        .load_function(family.kernel_name())
-        .gpu_ctx_with(|err| {
-            format!(
-                "row reweight load_function({}): {err}",
-                family.kernel_name()
-            )
-        })?;
-    const THREADS_PER_BLOCK: u32 = 256;
-    let n_u32 = u32::try_from(n)
-        .map_err(|_| gam_gpu::gpu_err!("n={n} exceeds u32 for row reweight grid sizing"))?;
-    let grid_x = n_u32.div_ceil(THREADS_PER_BLOCK).max(1);
-    let n_i32 = i32::try_from(n)
-        .map_err(|_| gam_gpu::gpu_err!("n={n} exceeds i32 for row reweight kernel argument"))?;
-    let cfg = LaunchConfig {
-        grid_dim: (grid_x, 1, 1),
-        block_dim: (THREADS_PER_BLOCK, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let mut builder = stream.launch_builder(&func);
-    builder.arg(&n_i32);
-    builder.arg(eta_dev);
-    builder.arg(y_dev);
-    builder.arg(prior_w_dev);
-    // GammaLog kernel has `double shape` before the output buffers.
-    if matches!(family, PirlsRowFamily::GammaLog) {
-        builder.arg(&gamma_shape);
-    }
-    builder.arg(&mut out.mu);
-    builder.arg(&mut out.grad_eta);
-    builder.arg(&mut out.w_hessian);
-    builder.arg(&mut out.w_solver);
-    builder.arg(&mut out.deviance);
-    builder.arg(&mut out.status);
-    // SAFETY: kernel signature for non-GammaLog is (n:i32, 3×const f64*,
-    // 5×mut f64*, 1×mut u32*). GammaLog extends this with `double shape`
-    // after `prior_w` and before the output buffers — see `cuda_source_for`.
-    // Arg order/types match one-for-one. Output buffers were allocated with
-    // `n` elements each (validated above); input buffers are caller-supplied
-    // with length n. Grid covers all n rows; threads guard `if (i >= n) return`.
-    unsafe { builder.launch(cfg) }
-        .gpu_ctx_with(|err| format!("row reweight launch({}): {err}", family.kernel_name()))?;
-    Ok(())
-}
-
-
-/// **solve-row** mode launcher.
-///
-/// Runs the per-family row math and writes only the four fields needed by the
-/// PIRLS solver on each Newton iteration: `grad_eta`, `w_solver`, `deviance`,
-/// `status`. The CUDA kernel is compiled from a specialised source
-/// (`solve_row_source_for`) that skips the `mu` and `w_hessian` stores,
-/// reducing both bandwidth and register
-/// pressure relative to `launch_row_reweight_on_stream`.
-///
-/// Call once per Newton step on the accepted η. At convergence, call
-/// `launch_row_reweight_on_stream` (final-row mode) to populate the full
-/// output surface before downloading.
-///
-/// `gamma_shape`: active Gamma dispersion shape (α > 0). Forwarded as a kernel
-/// argument only for `PirlsRowFamily::GammaLog`. Pass `1.0` for non-Gamma fits.
+/// Evaluate the rows at `eta_dev` into `out`.
 #[cfg(target_os = "linux")]
 pub(crate) fn launch_solve_row_on_stream(
     backend: &PirlsRowBackend,
-    family: PirlsRowFamily,
-    curvature: CurvatureMode,
-    gamma_shape: f64,
+    rows: &PirlsRowModel,
     stream: &Arc<cudarc::driver::CudaStream>,
     n: usize,
     eta_dev: &cudarc::driver::CudaSlice<f64>,
@@ -673,8 +302,8 @@ pub(crate) fn launch_solve_row_on_stream(
     if out.n != n {
         gam_gpu::gpu_bail!("solve-row buffers shape {} mismatches n={n}", out.n);
     }
-    let module = backend.module_for_solve(family, curvature)?;
-    let kernel_name = family.solve_kernel_name();
+    let module = backend.module_for(rows, KernelMode::SolveRow)?;
+    let kernel_name = rows.family.solve_kernel_name();
     let func = module
         .load_function(kernel_name)
         .gpu_ctx_with(|err| format!("solve-row load_function({kernel_name}): {err}"))?;
@@ -695,8 +324,8 @@ pub(crate) fn launch_solve_row_on_stream(
     builder.arg(y_dev);
     builder.arg(prior_w_dev);
     // GammaLog solve kernel has `double shape` before the output buffers.
-    if matches!(family, PirlsRowFamily::GammaLog) {
-        builder.arg(&gamma_shape);
+    if let Some(shape) = rows.gamma_shape.as_ref() {
+        builder.arg(shape);
     }
     builder.arg(&mut out.grad_eta);
     builder.arg(&mut out.w_solver);
@@ -729,9 +358,7 @@ pub(crate) fn launch_solve_row_on_stream(
 #[cfg(target_os = "linux")]
 pub(crate) fn launch_alpha_ladder_on_stream(
     backend: &PirlsRowBackend,
-    family: PirlsRowFamily,
-    curvature: CurvatureMode,
-    gamma_shape: f64,
+    rows: &PirlsRowModel,
     stream: &Arc<cudarc::driver::CudaStream>,
     n: usize,
     eta_dev: &cudarc::driver::CudaSlice<f64>,
@@ -744,8 +371,8 @@ pub(crate) fn launch_alpha_ladder_on_stream(
     if out.n != n {
         gam_gpu::gpu_bail!("alpha-ladder buffers shape {} mismatches n={n}", out.n);
     }
-    let module = backend.module_for_ladder(family, curvature)?;
-    let kernel_name = family.ladder_kernel_name();
+    let module = backend.module_for(rows, KernelMode::AlphaLadder)?;
+    let kernel_name = rows.family.ladder_kernel_name();
     let func = module
         .load_function(kernel_name)
         .gpu_ctx_with(|err| format!("alpha-ladder load_function({kernel_name}): {err}"))?;
@@ -768,8 +395,8 @@ pub(crate) fn launch_alpha_ladder_on_stream(
     builder.arg(y_dev);
     builder.arg(prior_w_dev);
     // GammaLog ladder kernel has `double shape` before the output buffers.
-    if matches!(family, PirlsRowFamily::GammaLog) {
-        builder.arg(&gamma_shape);
+    if let Some(shape) = rows.gamma_shape.as_ref() {
+        builder.arg(shape);
     }
     builder.arg(&mut out.objective_dev);
     builder.arg(&mut out.status_dev);
@@ -1015,121 +642,18 @@ __device__ __forceinline__ bool pirls_outputs_finite(
     )
 }
 
-/// Build the per-family CUDA source. Each source defines exactly one entry
-/// kernel (`family.kernel_name()`) reading the input arrays and writing the
-/// output arrays defined by the [`RowOutput`] contract above.
-///
-/// The GammaLog kernel has an extra `double shape` parameter after `prior_w`
-/// so the host can forward the active dispersion shape. All other families
-/// use the standard ten-argument signature.
-#[cfg(target_os = "linux")]
-fn cuda_source_for(family: PirlsRowFamily, curvature: CurvatureMode) -> String {
-    let body = match family {
-        PirlsRowFamily::GaussianIdentity => gaussian_identity_body(curvature),
-        PirlsRowFamily::PoissonLog => poisson_log_body(curvature),
-        PirlsRowFamily::GammaLog => gamma_log_body(curvature),
-        PirlsRowFamily::BernoulliLogit => bernoulli_logit_body(curvature),
-        PirlsRowFamily::BernoulliProbit => bernoulli_probit_body(curvature),
-        PirlsRowFamily::BernoulliCLogLog => bernoulli_cloglog_body(curvature),
-    };
-    let kernel_name = family.kernel_name();
-    // Inject a curvature marker into the source so each `(family, curvature)`
-    // pair compiles a distinct PTX module (cache key) and Stage 5 can branch
-    // on `PIRLS_CURVATURE_OBSERVED` from inside each per-family body without
-    // changing the host harness.
-    let curvature_define = match curvature {
-        CurvatureMode::Fisher => "#define PIRLS_CURVATURE_FISHER 1",
-        CurvatureMode::Observed => "#define PIRLS_CURVATURE_OBSERVED 1",
-    };
-    // GammaLog receives the active shape as a scalar kernel argument so the
-    // host can forward any positive shape without recompiling the PTX.
-    let shape_param = if matches!(family, PirlsRowFamily::GammaLog) {
-        "    double         shape,\n"
-    } else {
-        ""
-    };
-    format!(
-        r#"
-{curvature_define}
-{prolog}
-
-extern "C" __global__ void {kernel_name}(
-    int            n,
-    const double* __restrict__ eta,
-    const double* __restrict__ y,
-    const double* __restrict__ prior_w,
-{shape_param}    double* __restrict__ mu_out,
-    double* __restrict__ grad_eta_out,
-    double* __restrict__ w_hessian_out,
-    double* __restrict__ w_solver_out,
-    double* __restrict__ deviance_out,
-    unsigned int* __restrict__ status_out
-) {{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    unsigned int status = PIRLS_OK;
-    double eta_i = eta[i];
-    double y_i = y[i];
-    double wp = prior_w[i];
-{body}
-    if (status == PIRLS_OK) {{
-        mu_out[i] = mu;
-        grad_eta_out[i] = grad_eta;
-        w_hessian_out[i] = w_hessian;
-        w_solver_out[i] = w_solver;
-        deviance_out[i] = dev;
-    }}
-    status_out[i] = status;
-}}
-"#,
-        prolog = common_device_prolog(),
-    )
-}
-
-/// Emits a CUDA comment tag identifying the curvature mode the kernel was
-/// compiled for. Each body builder prepends this so the body source actually
-/// consumes the `curvature` argument and Stage 5 can keyed-extend the bodies
-/// behind `#ifdef PIRLS_CURVATURE_OBSERVED`.
+/// A source comment that names the curvature the kernel was compiled for.
 #[cfg(target_os = "linux")]
 #[inline]
-fn curvature_tag(curvature: CurvatureMode) -> &'static str {
+fn curvature_tag(curvature: HessianCurvatureKind) -> &'static str {
     match curvature {
-        CurvatureMode::Fisher => "    // curvature: fisher\n",
-        CurvatureMode::Observed => "    // curvature: observed\n",
+        HessianCurvatureKind::Fisher => "    // curvature: fisher\n",
+        HessianCurvatureKind::Observed => "    // curvature: observed\n",
     }
 }
 
 #[cfg(target_os = "linux")]
-fn gaussian_identity_body(curvature: CurvatureMode) -> String {
-    let tag = curvature_tag(curvature);
-    format!(
-        r#"{tag}    double mu = 0.0, grad_eta = 0.0, w_fisher = 0.0;
-    double w_hessian = 0.0, w_solver = 0.0, dev = 0.0;
-    if (!isfinite(eta_i)) pirls_refuse(&status, PIRLS_ETA_DOMAIN);
-    if (status == PIRLS_OK && !(isfinite(wp) && wp >= 0.0))
-        pirls_refuse(&status, PIRLS_PRIOR_WEIGHT);
-    if (status == PIRLS_OK && wp > 0.0 && !isfinite(y_i))
-        pirls_refuse(&status, PIRLS_RESPONSE);
-    if (status == PIRLS_OK) {{
-        mu = eta_i;
-        w_fisher = wp;
-        w_hessian = wp;
-        w_solver = w_hessian;
-        if (wp > 0.0) {{
-            double resid = y_i - mu;
-            grad_eta = wp * resid;
-            dev = wp * resid * resid;
-        }}
-    }}
-    if (status == PIRLS_OK && !pirls_outputs_finite(
-            mu, grad_eta, w_fisher, w_hessian, w_solver, dev))
-        pirls_refuse(&status, PIRLS_FINAL_OUTPUT);
-"#
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn poisson_log_body(curvature: CurvatureMode) -> String {
+fn poisson_log_body(curvature: HessianCurvatureKind) -> String {
     let tag = curvature_tag(curvature);
     format!(
         r#"{tag}    double mu = 0.0, grad_eta = 0.0, w_fisher = 0.0;
@@ -1177,7 +701,7 @@ fn poisson_log_body(curvature: CurvatureMode) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn gamma_log_body(curvature: CurvatureMode) -> String {
+fn gamma_log_body(curvature: HessianCurvatureKind) -> String {
     // `shape` is a kernel parameter (see `cuda_source_for`); the body reads it
     // directly. No local shadowing needed.
     let tag = curvature_tag(curvature);
@@ -1239,7 +763,7 @@ fn gamma_log_body(curvature: CurvatureMode) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn bernoulli_logit_body(curvature: CurvatureMode) -> String {
+fn bernoulli_logit_body(curvature: HessianCurvatureKind) -> String {
     let tag = curvature_tag(curvature);
     format!(
         r#"{tag}    double mu = 0.0, grad_eta = 0.0, w_fisher = 0.0;
@@ -1347,7 +871,7 @@ fn bernoulli_log_jet_rows(tag: &str, link_jet: &str) -> String {
 /// and `b' = −φ/Φ(−η)`, and, from `φ' = −ηφ`, `a'' = −a'(η + a')` and
 /// `b'' = −b'(η + b')`.
 #[cfg(target_os = "linux")]
-fn bernoulli_probit_body(curvature: CurvatureMode) -> String {
+fn bernoulli_probit_body(curvature: HessianCurvatureKind) -> String {
     bernoulli_log_jet_rows(
         curvature_tag(curvature),
         r#"        mu = std_norm_cdf(eta_i);
@@ -1369,7 +893,7 @@ fn bernoulli_probit_body(curvature: CurvatureMode) -> String {
 /// cancel as `t → 0`, and read as `μ − t μ̄` beyond it, where the two terms
 /// cancel by less than a factor of 8 (at `t = 1/2`) and by less further out.
 #[cfg(target_os = "linux")]
-fn bernoulli_cloglog_body(curvature: CurvatureMode) -> String {
+fn bernoulli_cloglog_body(curvature: HessianCurvatureKind) -> String {
     bernoulli_log_jet_rows(
         curvature_tag(curvature),
         r#"        double t = exp(eta_i);
@@ -1398,9 +922,8 @@ fn bernoulli_cloglog_body(curvature: CurvatureMode) -> String {
 /// `mu` and `w_hessian` stores, reducing
 /// both bandwidth and L1/register pressure in the hot Newton iteration.
 #[cfg(target_os = "linux")]
-fn solve_row_source_for(family: PirlsRowFamily, curvature: CurvatureMode) -> String {
+fn solve_row_source_for(family: PirlsRowFamily, curvature: HessianCurvatureKind) -> String {
     let body = match family {
-        PirlsRowFamily::GaussianIdentity => gaussian_identity_body(curvature),
         PirlsRowFamily::PoissonLog => poisson_log_body(curvature),
         PirlsRowFamily::GammaLog => gamma_log_body(curvature),
         PirlsRowFamily::BernoulliLogit => bernoulli_logit_body(curvature),
@@ -1409,8 +932,8 @@ fn solve_row_source_for(family: PirlsRowFamily, curvature: CurvatureMode) -> Str
     };
     let kernel_name = family.solve_kernel_name();
     let curvature_define = match curvature {
-        CurvatureMode::Fisher => "#define PIRLS_CURVATURE_FISHER 1",
-        CurvatureMode::Observed => "#define PIRLS_CURVATURE_OBSERVED 1",
+        HessianCurvatureKind::Fisher => "#define PIRLS_CURVATURE_FISHER 1",
+        HessianCurvatureKind::Observed => "#define PIRLS_CURVATURE_OBSERVED 1",
     };
     // GammaLog solve kernel also takes `double shape` after `prior_w`.
     let shape_param = if matches!(family, PirlsRowFamily::GammaLog) {
@@ -1456,8 +979,7 @@ extern "C" __global__ void {kernel_name}(
 // alpha-ladder CUDA source (fused all-alpha candidate-objective kernel)
 // ────────────────────────────────────────────────────────────────────────
 
-/// The alpha constants embedded into the ladder kernel source as a
-/// `__constant__` array. Must stay in sync with `ALPHA_LADDER`.
+/// The `ALPHA_LADDER_LEN` step sizes of the ladder, as the kernel source declares them.
 #[cfg(target_os = "linux")]
 const ALPHA_LADDER_CUDA_ARRAY: &str =
     "__constant__ double PIRLS_ALPHAS[7] = {1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625};";
@@ -1477,9 +999,8 @@ const ALPHA_LADDER_CUDA_ARRAY: &str =
 ///   `(int n, const f64* eta, const f64* xd, const f64* y, const f64* prior_w,
 ///     f64* objective_out, u32* status_out)`
 #[cfg(target_os = "linux")]
-fn ladder_source_for(family: PirlsRowFamily, curvature: CurvatureMode) -> String {
+fn ladder_source_for(family: PirlsRowFamily, curvature: HessianCurvatureKind) -> String {
     let body = match family {
-        PirlsRowFamily::GaussianIdentity => gaussian_identity_body(curvature),
         PirlsRowFamily::PoissonLog => poisson_log_body(curvature),
         PirlsRowFamily::GammaLog => gamma_log_body(curvature),
         PirlsRowFamily::BernoulliLogit => bernoulli_logit_body(curvature),
@@ -1488,14 +1009,12 @@ fn ladder_source_for(family: PirlsRowFamily, curvature: CurvatureMode) -> String
     };
     let kernel_name = family.ladder_kernel_name();
     let curvature_define = match curvature {
-        CurvatureMode::Fisher => "#define PIRLS_CURVATURE_FISHER 1",
-        CurvatureMode::Observed => "#define PIRLS_CURVATURE_OBSERVED 1",
+        HessianCurvatureKind::Fisher => "#define PIRLS_CURVATURE_FISHER 1",
+        HessianCurvatureKind::Observed => "#define PIRLS_CURVATURE_OBSERVED 1",
     };
     // The body uses the name `eta_i` for the exact trial linear predictor.
     // For the ladder we substitute `eta[i] + alpha * xd[i]` as the trial eta,
     // so we define `eta_i` before the body runs. The body's own local variable
-    // For GaussianIdentity the body reads `eta_i` directly as `mu`; log-link
-    // bodies certify the shared solver interval and never modify the value.
     // GammaLog ladder kernel also takes `double shape` after `prior_w`.
     let shape_param = if matches!(family, PirlsRowFamily::GammaLog) {
         "    double         shape,\n"
@@ -1540,5 +1059,95 @@ extern "C" __global__ void {kernel_name}(
 // ────────────────────────────────────────────────────────────────────────
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "pirls_row_tests.rs"]
-mod pirls_row_tests;
+mod tests {
+    use super::*;
+    use gam_problem::{
+        GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
+        StandardLink,
+    };
+
+    fn row_model(
+        response: ResponseFamily,
+        link: StandardLink,
+        scale: LikelihoodScaleMetadata,
+    ) -> Option<PirlsRowModel> {
+        let link = InverseLink::Standard(link);
+        let likelihood = GlmLikelihoodSpec { spec: LikelihoodSpec::new(response, link.clone()), scale };
+        PirlsRowModel::for_likelihood(&likelihood, &link).expect("a resolvable scale")
+    }
+
+    /// The Laplace criterion is exact only on the observed information, which differs from the Fisher
+    /// information on every non-canonical link, Gamma-log included.
+    #[test]
+    fn non_canonical_links_request_observed_curvature() {
+        use HessianCurvatureKind::{Fisher, Observed};
+        let unit = LikelihoodScaleMetadata::Unspecified;
+        let binomial = ResponseFamily::Binomial;
+        for (response, link, scale, family, curvature, gamma_shape) in [
+            (binomial.clone(), StandardLink::Logit, unit.clone(), PirlsRowFamily::BernoulliLogit, Fisher, None),
+            (binomial.clone(), StandardLink::Probit, unit.clone(), PirlsRowFamily::BernoulliProbit, Observed, None),
+            (binomial, StandardLink::CLogLog, unit.clone(), PirlsRowFamily::BernoulliCLogLog, Observed, None),
+            (ResponseFamily::Poisson, StandardLink::Log, unit, PirlsRowFamily::PoissonLog, Fisher, None),
+            (
+                ResponseFamily::Gamma,
+                StandardLink::Log,
+                LikelihoodScaleMetadata::FixedGammaShape { shape: 2.5 },
+                PirlsRowFamily::GammaLog,
+                Observed,
+                Some(2.5),
+            ),
+        ] {
+            assert_eq!(
+                row_model(response, link, scale),
+                Some(PirlsRowModel { family, curvature, gamma_shape })
+            );
+        }
+    }
+
+    /// The CPU loop re-estimates a Gamma shape at the converged predictor, which the device loop does not.
+    #[test]
+    fn an_estimated_gamma_shape_and_a_link_without_a_kernel_stay_on_the_cpu() {
+        for (response, link, scale) in [
+            (
+                ResponseFamily::Gamma,
+                StandardLink::Log,
+                LikelihoodScaleMetadata::EstimatedGammaShape { shape: 2.5 },
+            ),
+            (ResponseFamily::Gaussian, StandardLink::Identity, LikelihoodScaleMetadata::ProfiledGaussian),
+            (ResponseFamily::Poisson, StandardLink::Identity, LikelihoodScaleMetadata::Unspecified),
+        ] {
+            assert_eq!(row_model(response, link, scale), None);
+        }
+    }
+
+    #[test]
+    fn generated_sources_have_one_exact_unprojected_contract() {
+        let forbidden = [
+            "clamp_eta",
+            "ETA_CLAMP",
+            "MU_FLOOR",
+            "W_SOLVER_FLOOR",
+            "fmax(",
+            "fmin(",
+            "flags",
+            "1e-12",
+            "1e-10",
+        ];
+        for family in PirlsRowFamily::ALL {
+            for curvature in [HessianCurvatureKind::Fisher, HessianCurvatureKind::Observed] {
+                for source in [
+                    solve_row_source_for(family, curvature),
+                    ladder_source_for(family, curvature),
+                ] {
+                    for token in forbidden {
+                        assert!(!source.contains(token), "{family:?}/{curvature:?}: {token}");
+                    }
+                    assert!(source.contains("w_solver = w_hessian"));
+                    assert!(source.contains("status == PIRLS_OK"));
+                }
+            }
+        }
+        let ladder = ladder_source_for(PirlsRowFamily::PoissonLog, HessianCurvatureKind::Fisher);
+        assert!(ladder.contains("status_out[k * n + i] = status"));
+    }
+}

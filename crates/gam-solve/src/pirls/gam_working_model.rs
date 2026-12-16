@@ -108,6 +108,9 @@ pub(crate) struct GamWorkingModel<'a> {
     /// Set once the frozen-W first-step Gram has been consumed, so subsequent
     /// inner iterations restream `XᵀWX` from the (moving) working weights.
     pub(crate) glm_first_step_gram_consumed: bool,
+    /// The penalized Hessian of the next state, already assembled by the device loop at that state's
+    /// coefficients. Taken by the next `penalized_hessian`.
+    pub(crate) assembled_hessian: Option<Array2<f64>>,
     /// β-independent (design-only) factor of the Firth/Jeffreys operator,
     /// memoized for the lifetime of this inner P-IRLS solve (#1575). The design
     /// and prior weights are constant across the inner Newton iterations while
@@ -295,6 +298,7 @@ impl<'a> GamWorkingModel<'a> {
             negbin_theta_locked: false,
             glm_first_step_gram,
             glm_first_step_gram_consumed: false,
+            assembled_hessian: None,
             firth_design_factor: None,
             last_firth_hessian: None,
             working_array_beta_bits: Vec::new(),
@@ -769,6 +773,9 @@ impl<'a> GamWorkingModel<'a> {
         &mut self,
         weights: &Array1<f64>,
     ) -> Result<Array2<f64>, EstimationError> {
+        if let Some(hessian) = self.assembled_hessian.take() {
+            return Ok(hessian);
+        }
         // #1111 / #1033 mechanism (c): the frozen-weight first-Fisher-step Gram
         // `XᵀWX` (in the original / `x_fit` conditioned frame) serves the FIRST
         // Fisher-scoring iteration n-free, eliding the dominant O(N·p²) weighted

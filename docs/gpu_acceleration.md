@@ -54,7 +54,7 @@ import gamfit; CUDA probing happens lazily at runtime.
 
 ## Accelerated Paths
 
-`crates/gam-solve/src/gpu/pirls_gpu.rs` owns the dense PIRLS Newton step. It uploads the dense design and working weights through pinned host buffers, scales rows with cuBLAS `Ddgmm`, forms `X'WX` with cuBLAS `Dgemm`, adds the penalty Hessian with cuBLAS `Dgeam`, and factors the penalized Hessian with cuSOLVER `Dpotrf`. Newton directions use cuSOLVER `Dpotrs`; the log determinant is read from the Cholesky diagonal.
+`crates/gam-solve/src/gpu/pirls_gpu.rs` runs P-IRLS on the device for dense, unconstrained Bernoulli (logit, probit, cloglog), Poisson-log and fixed-shape Gamma-log fits: the rows, `X'WX`, the Cholesky factorization and the step search stay on the device. The CPU loop's own convergence test certifies the result. A fit the device cannot finish, such as one with an indefinite Hessian or a row outside the representable range, runs on the CPU from the same start. The CPU loop keeps the design on the device too and forms `X'WX` there.
 
 `crates/gam-solve/src/gpu_kernels/arrow_schur.rs` owns the arrow-Schur latent-coordinate CUDA helpers. Dense Direct/SqrtBA solves use CUDA row-block Cholesky, Schur accumulation into the shared beta block, cuSOLVER for the reduced beta step, and row-local GPU back-substitution. Large matrix-free systems use the GPU Schur matvec hook instead of forming a dense shared beta factor.
 
@@ -88,10 +88,7 @@ The runtime policy switch is:
 crate::gpu::configure_global_policy(crate::gpu::GpuPolicy::Auto);
 ```
 
-The dense PIRLS path checks `cuda_selected()` before CPU `X'WX`
-assembly and before the stable dense Newton solve. The dense HVP
-evidence logdet also checks the same runtime switch before CPU
-eigendecomposition. Arrow-Schur selects dense CUDA helpers for dense
+Arrow-Schur selects dense CUDA helpers for dense
 Direct/SqrtBA solves and the GPU Schur matvec hook for large matrix-free
 PCG systems. The BMS marginal-slope FLEX row-Hessian path consults
 `row_primary_hessian_decision(model, n)`, which selects the device kernel
@@ -129,17 +126,3 @@ weights, and REML traces in `f64` to preserve CPU parity. The GPU
 dispatch policy defaults mixed precision to refinement: lower-precision
 work is accepted only behind residual/refinement checks, and the solver
 boundary uses `f64` before Cholesky or evidence derivatives are exposed.
-
-## Benchmarks
-
-The CUDA comparison harnesses live under `bench/cargo_benches/`:
-
-```text
-pirls_gpu_bench.rs
-```
-
-Each benchmark builds deterministic large-scale-shaped synthetic inputs and reports CPU reference timings next to the CUDA path.
-
-## Numerical Stability
-
-`tests/arrow_gpu/gpu/gpu_numerical_stability.rs` compares CPU and CUDA outputs across more than 20 deterministic SPD/PIRLS/REML cases when CUDA is available. The asserted tolerance is `1e-8` relative-or-absolute for Hessians, directions, log determinants, and REML score components.

@@ -200,11 +200,6 @@ path = "bench/cargo_benches/bms_hv_row_skip.rs"
 harness = false
 
 [[bench]]
-name = "pirls_gpu_bench"
-path = "bench/cargo_benches/pirls_gpu_bench.rs"
-harness = false
-
-[[bench]]
 name = "sae_arrow_schur_bench"
 path = "bench/cargo_benches/sae_arrow_schur_bench.rs"
 harness = false

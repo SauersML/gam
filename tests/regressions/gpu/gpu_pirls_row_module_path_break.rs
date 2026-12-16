@@ -17,14 +17,14 @@
 
 use gam::solver::gpu_kernels::pirls_row::PirlsRowFamily;
 
-/// Exactly six built-in families are exposed, and `ALL` enumerates each once.
+/// Exactly five built-in families are exposed, and `ALL` enumerates each once.
 #[test]
-fn pirls_row_family_all_has_six_distinct_families() {
+fn pirls_row_family_all_has_five_distinct_families() {
     let all = PirlsRowFamily::ALL;
     assert_eq!(
         all.len(),
-        6,
-        "PirlsRowFamily::ALL must enumerate exactly the six built-in (response, link) families"
+        5,
+        "PirlsRowFamily::ALL must enumerate exactly the five built-in (response, link) families"
     );
 
     // No duplicate enum variants in ALL.
@@ -38,7 +38,7 @@ fn pirls_row_family_all_has_six_distinct_families() {
     }
 }
 
-/// `as_str()` is the hyphenated family label, distinct across the six families.
+/// `as_str()` is the hyphenated family label, distinct across the five families.
 #[test]
 fn pirls_row_family_as_str_is_hyphenated_and_distinct() {
     let mut labels = Vec::new();
@@ -65,27 +65,21 @@ fn pirls_row_family_as_str_is_hyphenated_and_distinct() {
     assert_eq!(
         deduped.len(),
         labels.len(),
-        "the six families must map to six distinct as_str() labels: {labels:?}"
+        "the five families must map to five distinct as_str() labels: {labels:?}"
     );
 }
 
-/// The three CUDA entry symbols per family share one family suffix, and that
-/// suffix is the underscored form of `as_str()`. The `row`/`solve`/`ladder`
-/// prefixes distinguish the three kernels.
+/// The two CUDA entry symbols per family share one family suffix, and that
+/// suffix is the underscored form of `as_str()`. The `solve`/`ladder`
+/// prefixes distinguish the two kernels.
 #[test]
 fn pirls_row_kernel_symbols_share_one_underscored_family_suffix() {
     for family in PirlsRowFamily::ALL {
         let suffix = family.as_str().replace('-', "_");
 
-        let row = family.kernel_name();
         let solve = family.solve_kernel_name();
         let ladder = family.ladder_kernel_name();
 
-        assert_eq!(
-            row,
-            format!("pirls_row_{suffix}"),
-            "row kernel symbol for {family:?} must be pirls_row_<family_suffix>"
-        );
         assert_eq!(
             solve,
             format!("pirls_solve_{suffix}"),
@@ -97,36 +91,33 @@ fn pirls_row_kernel_symbols_share_one_underscored_family_suffix() {
             "ladder kernel symbol for {family:?} must be pirls_ladder_<family_suffix>"
         );
 
-        // All three are distinct (different kernel-mode prefixes) yet share the
+        // Both are distinct (different kernel-mode prefixes) yet share the
         // one family suffix.
         assert!(
-            row.ends_with(&suffix) && solve.ends_with(&suffix) && ladder.ends_with(&suffix),
-            "the row/solve/ladder symbols for {family:?} must share the same family suffix {suffix:?}"
+            solve.ends_with(&suffix) && ladder.ends_with(&suffix),
+            "the solve/ladder symbols for {family:?} must share the same family suffix {suffix:?}"
         );
-        assert_ne!(row, solve);
-        assert_ne!(row, ladder);
         assert_ne!(solve, ladder);
     }
 }
 
-/// The six families map to six distinct symbols within each kernel mode — no two
+/// The five families map to five distinct symbols within each kernel mode — no two
 /// families collide on the same CUDA entry symbol.
 #[test]
-fn pirls_row_six_families_map_to_six_distinct_symbols() {
+fn pirls_row_five_families_map_to_five_distinct_symbols() {
     for project in [
-        PirlsRowFamily::kernel_name as fn(PirlsRowFamily) -> &'static str,
-        PirlsRowFamily::solve_kernel_name,
+        PirlsRowFamily::solve_kernel_name as fn(PirlsRowFamily) -> &'static str,
         PirlsRowFamily::ladder_kernel_name,
     ] {
         let mut symbols: Vec<&'static str> =
             PirlsRowFamily::ALL.iter().map(|f| project(*f)).collect();
-        assert_eq!(symbols.len(), 6);
+        assert_eq!(symbols.len(), 5);
         symbols.sort_unstable();
         symbols.dedup();
         assert_eq!(
             symbols.len(),
-            6,
-            "each kernel mode must map the six families to six distinct CUDA symbols"
+            5,
+            "each kernel mode must map the five families to five distinct CUDA symbols"
         );
     }
 }
