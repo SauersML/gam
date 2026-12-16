@@ -7,6 +7,14 @@ use std::f64::consts::PI;
 
 const RESOLUTIONS: [f64; 3] = [1e-2, 2.5e-3, 1e-4];
 
+fn whole(centre: f64, scale: f64) -> Line {
+    Line::Whole {
+        centre,
+        scale,
+        reach: [centre; 2],
+    }
+}
+
 /// The average of a cost and of one coefficient with the given mean and variance.
 fn average(
     line: Line,
@@ -42,7 +50,7 @@ fn a_normal_density_is_found_from_a_poor_centre_and_scale() {
     let exact = (-(2.0 * (2.0 * PI).sqrt()).ln(), 3.0, 4.3);
     for resolution in RESOLUTIONS {
         for (centre, scale) in [(3.0, 2.0), (13.0, 0.5), (2.0, 8.0), (2.0, 500.0)] {
-            let got = average(Line::Whole { centre, scale }, resolution, |x| {
+            let got = average(whole(centre, scale), resolution, |x| {
                 (0.5 * ((x - 3.0) / 2.0).powi(2), x, 0.3)
             })
             .expect("a normal density has an average");
@@ -88,7 +96,7 @@ fn a_jump_in_the_slope_stays_within_the_stated_error() {
                 let above = (0.5 * jump * jump + jump * bend).exp() * normal_cdf(-bend - jump);
                 let below = (0.5 * jump * jump - jump * bend).exp() * normal_cdf(bend - jump);
                 let exact = -((2.0 * PI).sqrt() * (above + below)).ln();
-                let got = average_over_line(Line::Whole { centre: 0.0, scale: 1.0 }, resolution, |x, _| {
+                let got = average_over_line(whole(0.0, 1.0), resolution, |x, _| {
                     Ok::<_, Infallible>(LinePoint {
                         cost: 0.5 * x * x + jump * (x - bend).abs(),
                         mean: array![],
@@ -104,10 +112,34 @@ fn a_jump_in_the_slope_stays_within_the_stated_error() {
     }
 }
 
+/// Two equal normal densities 12 widths apart.
+#[test]
+fn a_part_behind_a_ridge_counts_once_it_is_known() {
+    let pair = |x: f64| {
+        let (near, far) = (-0.5 * x * x, -0.5 * (x - 12.0) * (x - 12.0));
+        let top = near.max(far);
+        (-top - ((near - top).exp() + (far - top).exp()).ln(), x, 0.0)
+    };
+    let exact = (-(2.0 * (2.0 * PI).sqrt()).ln(), 6.0, 37.0);
+    for resolution in RESOLUTIONS {
+        let reach = [0.0, 12.0];
+        let named = Line::Whole { centre: 0.0, scale: 1.0, reach };
+        let got = average(named, resolution, pair).expect("the pair has an average");
+        assert_matches("a named second part", resolution, &got, exact);
+        // Steps of 12 and 6 meet both parts; the finer ones put several points on the ridge.
+        for scale in [6.0, 12.0] {
+            let got = average(whole(0.0, scale), resolution, pair).expect("the pair has an average");
+            assert_matches(&format!("found with scale {scale}"), resolution, &got, exact);
+        }
+    }
+    let unnamed = average(whole(0.0, 1.0), 1e-2, pair).expect("one part has an average");
+    assert!((unnamed.cost - exact.0 - 2.0_f64.ln()).abs() < 1e-2, "{}", unnamed.cost);
+}
+
 /// Every halving finds the new points one higher than the last ones, so no step settles it.
 #[test]
 fn a_cost_that_no_step_resolves_is_refused() {
-    let got = average(Line::Whole { centre: 0.0, scale: 1.0 }, 1e-2, |x| {
+    let got = average(whole(0.0, 1.0), 1e-2, |x| {
         let mut halvings = 0.0;
         let mut scaled = x;
         while scaled.fract() != 0.0 {
@@ -122,7 +154,7 @@ fn a_cost_that_no_step_resolves_is_refused() {
 #[test]
 fn every_place_is_fitted_once_next_to_a_fitted_one() {
     let mut places: Vec<f64> = Vec::new();
-    let got = average_over_line(Line::Whole { centre: 0.0, scale: 3.0 }, 1e-3, |x, next: Option<&LinePoint<f64>>| {
+    let got = average_over_line(whole(0.0, 3.0), 1e-3, |x, next: Option<&LinePoint<f64>>| {
         assert!(!places.contains(&x), "{x} was fitted twice");
         match next {
             None => assert!(places.is_empty(), "{x} came without a neighbour"),
@@ -158,7 +190,7 @@ fn a_failed_fit_and_an_unusable_one_are_refused() {
 
 #[test]
 fn the_covariance_is_the_spread_between_the_nodes_plus_their_own() {
-    let got = average_over_line(Line::Whole { centre: 0.0, scale: 1.0 }, 1e-4, |x, _| {
+    let got = average_over_line(whole(0.0, 1.0), 1e-4, |x, _| {
         let own = array![[1.0 + x * x, 0.5], [0.5, 2.0]];
         Ok::<_, Infallible>(LinePoint {
             cost: 0.5 * x * x,
