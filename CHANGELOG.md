@@ -34,6 +34,21 @@
   basis", and one had not ended after four minutes. A given size avoids both: `te(x, z, k=15)` was
   right in about 5 seconds on six of seven of these surfaces and refused the seventh.
 
+- **Known problem: competing risks can still be refused.** A marginal-slope survival fit of a rare
+  competing event can end with an error instead of a model. On eight generated tables with 2,000 to
+  20,000 people all eight fits of the competing event (221 cases among 20,000 people) were refused,
+  and so were three of the eight fits of the main event, the one with 20,000 people among them.
+  0.1.274 refuses the same fits. The five that both versions fit have the same error.
+
+- **Known problem: a Poisson fit can lose a real slope.** In `y ~ x` with an offset, the search for
+  the penalty of the slope can end where the slope is zero, without a warning. This happened to 8 of
+  30 generated tables with 240 rows, where the slope should have been 0.09 to 0.15. 0.1.274 loses the
+  same eight. None of 30 logistic fits did.
+
+- **Known problem: a very steep trend flattens the smooth beside it,** without a warning. In
+  `y ~ x + s(z)` with noise of 0.1 and a wave of height 1 in `z`, a slope of 1,000 did no harm, a
+  slope of 10,000 damped the wave, and a slope of 100,000 removed it. 0.1.274 does the same.
+
 - **There is no wheel for free-threaded Python any more.** Each free-threaded version needed a
   wheel of its own on every platform, which doubled what a release takes up on PyPI. `pip` builds
   gamfit from the source distribution there, which needs a Rust toolchain. Ordinary Python 3.10
