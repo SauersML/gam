@@ -19,6 +19,10 @@
   `penalized_objective` still holds that number. Scores saved by older versions are not comparable.
   The marginal likelihood needs a positive definite Hessian, so a fit without smoothing is now
   refused when two of its columns repeat each other.
+- **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
+  also refused smoothing parameters that the search only passed through, most often its first point,
+  so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
+  event types and 300 or 3,000 people, 2 were accepted before.
 
 - **A saved survival surface whose grid starts after time zero is interpolated from the origin**,
   where survival is one. It used to read survival one all the way up to its first knot.
