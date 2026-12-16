@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
 
 from ._binding import extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from .errors import DataError, FormulaError
+from .errors import FormulaError
+from ._event_history import EventHistoryPredictor
 from ._fit_request import fit_request, fit_table
 from ._model import Model
 from ._multinomial import MultinomialModel
@@ -20,20 +21,8 @@ from ._warnings import emit_inference_warnings
 if TYPE_CHECKING:
     from typing_extensions import Unpack
 
-    from ._event_history import EventHistoryPredictor
     from ._fit_request import FitOptions, ScalarFitOptions
 
-# ``family`` spellings that route ``fit`` to the multinomial-logit solver; the
-# runtime check also folds case and ``_``/``-``, which a Literal cannot express.
-MultinomialFamily: TypeAlias = Literal[
-    "multinomial",
-    "multinomial-logit",
-    "multinomial_logit",
-    "categorical",
-    "categorical-logit",
-    "categorical_logit",
-    "softmax",
-]
 # Every class ``load``/``loads`` can return; the payload header selects one.
 LoadedModel: TypeAlias = (
     "Model | MultinomialModel | ResponseGeometryModel"
@@ -49,8 +38,7 @@ def build_info() -> dict[str, Any]:
     ``model_payload_version`` tell two engines apart. The crate ``version``
     below is the static release line, which every commit between releases
     shares. ``gamfit.__version__`` also names the commit when the build was
-    stamped by ``scripts/gamfit_version.py``, as ``./build.sh maturin`` does
-    (gam#3157).
+    stamped by ``scripts/gamfit_version.py``, as ``./build.sh maturin`` does.
 
     Returns
     -------
@@ -68,8 +56,7 @@ def build_info() -> dict[str, Any]:
           commit's engine; None when ``commit`` is None.
         - ``model_payload_version`` (int): the saved-model format this engine
           writes. A model saved with a newer payload version is refused by name.
-        - ``supported_model_classes`` (list of str) and ``cuda_diagnostics``
-          (dict).
+        - ``cuda_diagnostics`` (dict).
 
         When the extension did not load, ``reason`` describes why.
 
@@ -82,39 +69,17 @@ def build_info() -> dict[str, Any]:
     return extension_status()
 
 
-def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
-    """The saved bytes of the fitted model a new fit resumes from, or ``None``."""
-    if warm_start_from is None:
-        return None
-    if not isinstance(warm_start_from, Model):
-        raise TypeError(
-            "warm_start_from takes a fitted gamfit.Model; got "
-            f"{type(warm_start_from).__name__}"
-        )
-    return bytes(warm_start_from._model_bytes)
+_PUBLIC_CLASSES: dict[str, Callable[[Any], LoadedModel]] = {
+    "_FittedModel": Model,
+    "_MultinomialModel": MultinomialModel,
+    "_ResponseGeometryModel": ResponseGeometryModel,
+    "_EventHistoryPredictor": EventHistoryPredictor,
+}
 
 
-def _opened(model_bytes: bytes) -> LoadedModel:
-    """The model of a fit that just ended.
-
-    What the fit had to change in the request, such as a ``k`` reduced to the
-    support of the data, comes out as a warning (#1543).
-    """
-    model = loads(model_bytes)
-    if isinstance(model, Model):
-        emit_inference_warnings(model._fit_notes()[0])
-    return model
-
-
-def is_multinomial_family(family: str | None) -> bool:
-    """Whether ``family`` names the softmax (multinomial-logit) likelihood.
-
-    The spelling list lives in the engine (the predicate ``fit`` and the CLI
-    route on); this only forwards to it.
-    """
-    if family is None:
-        return False
-    return bool(rust_module().is_multinomial_family_name(str(family)))
+def _public(native: Any) -> LoadedModel:
+    """The model of the public API around a compiled one."""
+    return _PUBLIC_CLASSES[type(native).__name__](native)
 
 
 @overload
@@ -122,7 +87,7 @@ def fit(
     data: Any,
     formula: str,
     *,
-    family: MultinomialFamily,
+    family: Literal["multinomial"],
     warm_start_from: None = ...,
     response_geometry: None = ...,
     **options: Unpack[ScalarFitOptions],
@@ -163,10 +128,8 @@ def fit(
     expectile_tau: float | Sequence[float] | None = None,
     offset: str | None = None,
     weights: str | None = None,
-    transformation_normal: bool | None = None,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = None,
+    transformation_normal_stage1: Model | CtnStage1 | None = None,
     survival_likelihood: str | None = None,
-    survival_time_anchor: float | None = None,
     baseline_target: str | None = None,
     baseline_scale: float | None = None,
     baseline_shape: float | None = None,
@@ -183,14 +146,11 @@ def fit(
     firth: bool | None = None,
     noise_formula: str | None = None,
     noise_offset: str | None = None,
-    flexible_link: bool | None = None,
     warm_start_from: Model | None = None,
     precision_hyperpriors: Any | None = None,
     response_geometry: str | None = None,
     response_columns: Sequence[str] | None = None,
     fisher_rao_w: Any | None = None,
-    latents: Mapping[str, Any] | None = None,
-    penalties: Sequence[Any] | None = None,
     smooths: Mapping[Any, Any] | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> Model | MultinomialModel | ResponseGeometryModel:
@@ -216,9 +176,9 @@ def fit(
         Binomial/Bernoulli link spellings accept
         ``"-logit"``, ``"-probit"``, ``"-cloglog"``, or a parenthesized link
         such as ``"bernoulli(probit)"``. Specialized values include
-        ``"gaussian-location-scale"`` when ``noise_formula`` is supplied,
         ``"bernoulli-marginal-slope"``, ``"royston-parmar"``, and
-        ``"transformation-normal"``. With ``family="auto"`` (the default) the
+        ``"transformation-normal"``, a conditional transformation model
+        ``h(Y | x) ~ N(0, 1)``. With ``family="auto"`` (the default) the
         response's values select the family on the bare ``y ~ s(x)`` path: a
         ``{0, 1}`` column is binomial/logit, a non-negative integer **count**
         column (finite, ``>= 0``, integer-valued, with at least one value
@@ -245,9 +205,6 @@ def fit(
         Name of the offset column. Corresponds to ``--offset-column``.
     weights:
         Name of the observation-weight column. Corresponds to ``--weights-column``.
-    transformation_normal:
-        Fit a conditional transformation-normal model (``h(Y|x) ~ N(0,1))``).
-        Corresponds to ``--transformation-normal``.
     transformation_normal_stage1:
         CTN recipe with explicit fold or group columns, or an already fitted
         standalone CTN :class:`Model` to freeze without refitting. Returns a
@@ -262,16 +219,6 @@ def fit(
         ``"latent"``, or ``"latent-binary"``. When omitted, every frontend
         resolves the same canonical default, ``"transformation"``.
         Corresponds to ``--survival-likelihood``.
-    survival_time_anchor:
-        Explicit centering anchor for the survival baseline time basis, in the
-        data's own time units. When omitted the fit picks it from the likelihood
-        mode and the truncation shape of the data: the robust interior median
-        exit for ``"marginal-slope"`` and for any genuinely left-truncated
-        dataset (any row entering above the time origin), the earliest entry age
-        otherwise. Re-centering is an exact affine reparameterization of the
-        baseline offset, so this selects the frame the smoothing selection sees
-        rather than the model being fitted. Corresponds to the fit-request
-        document key ``survival_time_anchor``.
     baseline_target:
         Parametric baseline target for survival models. One of ``"linear"``,
         ``"weibull"``, ``"gompertz"``, ``"gompertz-makeham"``. Corresponds to
@@ -300,7 +247,8 @@ def fit(
         every column is centred on the marginal-index span and refuses one
         that is not. Corresponds to repeated ``--residual-column``.
     link:
-        Override the default link function. Corresponds to ``--link``.
+        The link function, such as ``"probit"``. ``"flexible(probit)"`` starts from that
+        link and estimates its shape from the data.
     slope_formula:
         Secondary formula for the slope / score-warp submodel. Corresponds to
         ``--slope-formula``.
@@ -347,7 +295,7 @@ def fit(
         ``"gamma"``, ``"beta"``, ``"negative-binomial"`` or ``"tweedie"``
         the noise formula models that family's own overdispersion channel
         (Gamma shape, Beta φ, NB θ, Tweedie 1/φ), giving a full dispersion
-        GAMLSS (#913). Corresponds to the ``--predict-noise`` CLI path
+        GAMLSS. Corresponds to the ``--predict-noise`` CLI path
         (``FitConfig.noise_formula``).
     noise_offset:
         Name of a column supplying a fixed additive offset on the log-scale
@@ -358,11 +306,6 @@ def fit(
         predictor, which is how an externally known baseline is held fixed
         while ``slope_formula`` is estimated (see ``docs/marginal-slope.md``).
         Corresponds to ``FitConfig.noise_offset_column``.
-    flexible_link:
-        Estimate a flexible (wiggly) link function rather than holding the
-        link fixed at its canonical/parametric form, letting the data shape
-        the response transformation. Corresponds to the CLI flexible-link path
-        (``FitConfig.flexible_link``).
     warm_start_from:
         A fitted :class:`Model` of the same formula to resume from. The model
         records its certified outer point (smoothing parameters, any
@@ -377,18 +320,28 @@ def fit(
         not use it. The model notes say which. A model of another formula, or
         one recording no point (fitted before this version: refit it), is
         refused by name.
+    precision_hyperpriors:
+        Gamma priors on the smoothing parameters, as ``{label: (shape, rate)}``. A label is
+        the name of a term, such as ``"g"`` for ``group(g)``, or ``"g:0"`` for the first of its
+        penalties. An unknown label is refused with a list of the known ones. ``(1, 0)`` is
+        the flat prior that every other penalty has, and a large shape holds the smoothing
+        parameter near ``shape / rate``. Read by standard fits and by the survival
+        likelihoods ``"transformation"`` and ``"weibull"``; other fits refuse it.
     config:
-        Request fields that have no dedicated keyword, such as
-        ``group_metadata``. A key that
-        duplicates a dedicated keyword is refused.
-    latents:
-        Mapping from formula symbol to :class:`gamfit.smooth.LatentCoord`. This is
-        the standard fit API surface for per-row latent coordinates. The Rust
-        standard workflow maps the named formula smooth onto the latent
-        coordinate matrix and optimizes it jointly with the REML parameters.
-    penalties:
-        Penalties on the latent blocks declared in ``latents``, from
-        :mod:`gamfit.penalties`.
+        Request fields that have no keyword of their own; a key that has one is refused.
+
+        - Survival fits: ``time_num_internal_knots`` (default 8) and ``time_degree`` (3) of the
+          baseline's spline over log time. ``threshold_time_k`` and ``sigma_time_k`` let the
+          location and the scale of a ``"location-scale"`` fit change over follow-up, with that
+          many basis functions, and ``slope_time_k`` the slope of a ``"marginal-slope"`` fit.
+          ``survival_distribution`` is the residual law of a ``"location-scale"`` fit,
+          ``"gaussian"`` (the default), ``"logistic"`` or ``"gumbel"``.
+        - Marginal-slope fits: ``latent_measure``, ``declared_latent_law`` and
+          ``frozen_score``, see ``docs/marginal-slope.md``.
+        - ``family="transformation-normal"``: ``transformation_normal_config`` holds the options
+          of the response's basis, named as in :class:`CtnStage1`.
+        - ``gpu``, see ``docs/gpu_acceleration.md``.
+        - ``group_metadata``, a mapping that is saved with the model.
     smooths:
         Settings of the formula's smooth terms, by the term's column (``"x"``) or tuple of
         columns (``("lat", "lon")``), in the order of the formula: a smooth from
@@ -413,8 +366,7 @@ def fit(
     Raises
     ------
     TypeError
-        For malformed ``penalties`` / ``smooths`` containers or unexpected
-        keyword arguments.
+        For a malformed ``smooths`` mapping or an unexpected keyword argument.
     ValueError
         For missing response-geometry fields, invalid penalty targets, invalid
         Fisher-Rao blocks, or formula/data mismatches surfaced before the Rust
@@ -436,7 +388,11 @@ def fit(
     elif warm_start_from is not None:
         raise FormulaError("warm_start_from is not supported with response_geometry")
 
-    warm_start_bytes = _warm_start_model_bytes(warm_start_from)
+    if warm_start_from is not None and not isinstance(warm_start_from, Model):
+        raise TypeError(
+            "warm_start_from takes a fitted gamfit.Model; got "
+            f"{type(warm_start_from).__name__}"
+        )
     payload = fit_request(
         {
             "family": family,
@@ -444,10 +400,8 @@ def fit(
             "expectile_tau": expectile_tau,
             "offset": offset,
             "weights": weights,
-            "transformation_normal": transformation_normal,
             "transformation_normal_stage1": transformation_normal_stage1,
             "survival_likelihood": survival_likelihood,
-            "survival_time_anchor": survival_time_anchor,
             "baseline_target": baseline_target,
             "baseline_scale": baseline_scale,
             "baseline_shape": baseline_shape,
@@ -464,10 +418,7 @@ def fit(
             "firth": firth,
             "noise_formula": noise_formula,
             "noise_offset": noise_offset,
-            "flexible_link": flexible_link,
             "precision_hyperpriors": precision_hyperpriors,
-            "latents": latents,
-            "penalties": penalties,
             "smooths": smooths,
             "config": config,
         },
@@ -487,9 +438,17 @@ def fit(
             )
         )
     rows, payload["training_table_kind"] = fit_table(data, formula, payload)
-    return _opened(
-        rust_module().fit_table(rows, formula, json.dumps(payload), warm_start_bytes)
+    model = _public(
+        rust_module().fit_table(
+            rows,
+            formula,
+            json.dumps(payload),
+            None if warm_start_from is None else warm_start_from._prediction_model,
+        )
     )
+    if isinstance(model, Model):
+        emit_inference_warnings(model._prediction_model.inference_notes)
+    return model
 
 
 def load(path: str | Path) -> LoadedModel:
@@ -518,10 +477,7 @@ def load(path: str | Path) -> LoadedModel:
 def loads(model_bytes: bytes) -> LoadedModel:
     """Load a fitted model from an in-memory bytes payload.
 
-    The Rust ``saved_model_kind`` reads the saved model's header and selects
-    the loader: response geometry, multinomial, an event-history predictor (kind
-    ``"event-history"``), or a saved GAM (kind ``"gam"``) for
-    :class:`Model`. A saved model of any other kind is refused by name.
+    The header of a saved model names its kind, which decides the class of the result.
 
     Parameters
     ----------
@@ -543,21 +499,9 @@ def loads(model_bytes: bytes) -> LoadedModel:
     >>> with open("model.gam", "rb") as fh:
     ...     model = gamfit.loads(fh.read())
     """
-    kind = rust_module().saved_model_kind(model_bytes)
-    if kind == "response-geometry":
-        return ResponseGeometryModel(rust_module()._ResponseGeometryModel(model_bytes))
-    if kind == "multinomial":
-        return MultinomialModel(_model_bytes=model_bytes)
-    if kind == "event-history":
-        from ._event_history import EventHistoryPredictor  # local import avoids cycle
-
-        return EventHistoryPredictor(rust_module()._EventHistoryPredictor.loads(model_bytes))
-    if kind != "gam":
-        raise DataError(
-            f"this is a saved model of kind {kind!r}; gamfit.loads reads saved "
-            "GAM, multinomial, response-geometry and event-history models"
-        )
-    return Model(_model_bytes=model_bytes)
+    if isinstance(model_bytes, str):
+        raise TypeError("loads takes the bytes of a saved model; load takes the path of its file")
+    return _public(rust_module().open_saved_model(bytes(model_bytes)))
 
 
 def validate_formula(
@@ -566,17 +510,17 @@ def validate_formula(
     """Check a formula against a dataset without fitting.
 
     Takes the request options of :func:`fit` with the same meaning, and builds
-    the same request, so what validates here is what :func:`fit` is asked to
-    fit. The arguments of :func:`fit` that act outside its request are not
-    accepted: ``warm_start_from``, ``fisher_rao_w`` and the ``response_*``
-    group.
+    the same request and its designs. What it refuses, :func:`fit` refuses with
+    the same error. The arguments of :func:`fit` that act outside its request
+    are not accepted: ``warm_start_from``, ``fisher_rao_w`` and the
+    ``response_*`` group.
 
     Returns
     -------
     FormulaValidation
-        The model the formula describes and the shape of its data.
+        The model the formula describes and the data it would be fitted to.
     """
     payload = fit_request(options, caller="validate_formula")
     rows, _ = fit_table(data, formula, payload)
-    raw = rust_module().validate_formula_json(rows, formula, json.dumps(payload))
-    return FormulaValidation(**json.loads(raw))
+    found = rust_module().validate_formula(rows, formula, json.dumps(payload))
+    return FormulaValidation(**found)

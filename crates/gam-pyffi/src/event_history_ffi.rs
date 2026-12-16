@@ -3,7 +3,7 @@
 //! data (mark kinds, categorical levels, follow-up) lives in the Rust cohort
 //! validation; this layer only moves arrays.
 
-use crate::ffi::ffi_errors::{
+use crate::errors::{
     detach_py_result, detach_typed_py_result, py_value_error, saved_document_error_to_pyerr,
 };
 use gam::families::custom_family::BlockwiseFitOptions;
@@ -16,7 +16,7 @@ use gam::event_history::{
 use ndarray::{Array2, Array3};
 use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule};
+use pyo3::types::{PyBytes, PyDict, PyList, PyModule};
 use std::sync::Arc;
 
 /// A fitted event-history model held in memory.
@@ -397,23 +397,19 @@ pub(crate) struct PyEventHistoryPredictor {
     predictor: Arc<EventHistoryPredictor>,
 }
 
-#[pymethods]
 impl PyEventHistoryPredictor {
-    /// The predictor in a saved document's bytes, as `gamfit.loads` reads a
-    /// document whose header names the kind `event-history`.
-    #[staticmethod]
-    fn loads(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<Self> {
-        let predictor = detach_typed_py_result(
-            py,
-            "event-history load",
-            move || EventHistoryPredictor::from_saved_bytes(&model_bytes),
-            saved_document_error_to_pyerr,
-        )?;
+    /// The predictor in a saved document.
+    pub(crate) fn open(saved: Bound<'_, PyBytes>) -> PyResult<Self> {
+        let predictor = EventHistoryPredictor::from_saved_bytes(saved.as_bytes())
+            .map_err(saved_document_error_to_pyerr)?;
         Ok(Self {
             predictor: Arc::new(predictor),
         })
     }
+}
 
+#[pymethods]
+impl PyEventHistoryPredictor {
     /// Write the predictor to `path`.
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let predictor = Arc::clone(&self.predictor);

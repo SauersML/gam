@@ -28,8 +28,8 @@ _EXPORTED_CLASSES = sorted(
 def test_extension_exports_classes() -> None:
     # Guard against the parametrization below silently collapsing to nothing.
     assert "_FittedModel" in _EXPORTED_CLASSES
-    assert "SphereManifold" in _EXPORTED_CLASSES
-    assert "ARDPenalty" in _EXPORTED_CLASSES
+    assert "_EncodedTable" in _EXPORTED_CLASSES
+    assert "ConvergenceError" in _EXPORTED_CLASSES
 
 
 @pytest.mark.parametrize("name", _EXPORTED_CLASSES)

@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Kind of the saved event-history model in the shared saved-model envelope.
-const EVENT_HISTORY_MODEL_KIND: &str = "event-history";
+pub const EVENT_HISTORY_MODEL_KIND: &str = "event-history";
 
 /// Version of the saved event-history model. Version 3 holds the coefficient
 /// posterior and the measured marks' units, and reads the loadings, the rates and the

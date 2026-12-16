@@ -118,9 +118,8 @@ typed inference row or a typed `SmoothLrUnavailable` reason, never a skip:
 `null_log_likelihood_not_finite`, `empty_coefficient_block`,
 `degenerate_reference`, `tail_not_computable`.
 
-A shape-constrained term has no LR reference at all. It is not tested and
-goes through main's route instead: a row with `p_value_unavailable` and an
-`explanation`, from `smooth_term_lr_unavailable_forspec`.
+A shape-constrained term has no LR reference at all. It is not tested, and its
+`unavailable_reason` is `shape_constrained`.
 
 A reduced model that does not converge is `null_fit_not_converged`, not a NaN.
 The saved-model `summary()` is Wald-only and has no data to refit with, and

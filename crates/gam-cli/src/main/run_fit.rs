@@ -65,7 +65,6 @@ fn fit_request_document_from_fit_args(
         survival_likelihood: args.survival_likelihood.clone(),
         threshold_time_k: args.threshold_time_k,
         time_basis: Some(args.time_basis.clone()),
-        transformation_normal: args.transformation_normal.then_some(true),
         weights: args.weights_column.clone(),
         z_column: args.z_column.clone(),
         residual_columns: (!args.residual_columns.is_empty())
@@ -169,21 +168,11 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         return Ok(run_fit_multinomial(&args, &parsed, &formula_text, &fit_config)?);
     }
     // Transformation-normal fits go through the library materializer, which refuses
-    // link(...), linkwiggle(...), frailty, a noise formula and marginal-slope
-    // settings. It reads neither Firth nor another family, so those are refused here.
-    let family_names_transformation_normal = fit_config
-        .family
-        .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("transformation-normal"));
-    if fit_config.transformation_normal || family_names_transformation_normal {
-        if fit_config.firth {
-            return Err("--firth is not supported for the transformation-normal family".into());
-        }
-        if !family_names_transformation_normal {
-            if let Some(family) = fit_config.family.as_deref() {
-                return Err(format!("--transformation-normal conflicts with --family {family}").into());
-            }
-        }
+    // link(...), linkwiggle(...), frailty, Firth, a noise formula and marginal-slope
+    // settings.
+    if gam::families::fit_orchestration::family_requests_transformation_normal(
+        fit_config.family.as_deref(),
+    ) {
         return run_library_formula_fit(&args, &parsed, formula_text, &fit_config);
     }
     // Bernoulli marginal-slope fits go through the library materializer, which
@@ -462,7 +451,6 @@ fn refuse_survival_only_settings_without_surv(fit_config: &FitConfig) -> Result<
         || fit_config.threshold_time_k.is_some()
         || fit_config.sigma_time_k.is_some()
         || fit_config.slope_time_k.is_some()
-        || fit_config.survival_time_anchor.is_some()
         || !fit_config
             .resolved_survival_likelihood()
             .eq_ignore_ascii_case("transformation")

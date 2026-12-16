@@ -42,7 +42,7 @@ pub use forecast::{
     Forecast, ForecastRequest, FutureSegment, PopulationForecastRequest, SmoothedLatentState, SpellPit,
     pit_uniform_distance,
 };
-pub use predictor::EventHistoryPredictor;
+pub use predictor::{EVENT_HISTORY_MODEL_KIND, EventHistoryPredictor};
 pub use preserve::{ReferenceGrid, ReferenceStrata};
 
 #[cfg(test)]

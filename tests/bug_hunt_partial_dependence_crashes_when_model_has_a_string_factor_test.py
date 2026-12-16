@@ -11,34 +11,6 @@ same call succeeds, so nothing about the smooth is at fault -- the mgcv
 ``plot.gam()`` analogue is simply unavailable for the most ordinary GAM there is,
 a smooth plus a categorical main effect.
 
-Mechanism (``gamfit/_model.py``, ``Model.partial_dependence``):
-
-    data_headers, data_rows, _ = normalize_table(data)      # ~line 1276
-    if data_rows:
-        first = data_rows[0]
-        template.update({h: first[i] for i, h in enumerate(data_headers)})
-
-``normalize_table``'s second return value is the ENCODED ``_EncodedTable``, not
-the user's frame. Its categorical cells still carry
-``gam::data::CATEGORICAL_CELL_SENTINEL`` -- the marker
-``crates/gam-pyffi/src/model/model_ffi.rs:850-856`` prepends before level
-inference:
-
-    >>> normalize_table({"x": x, "b": b, "y": y})[1][0]
-    ['0.8647975870165865', '\\x00b0', '-1.2135545809440378']
-
-So ``template["b"]`` becomes ``"\\x00b0"``. Numeric cells survive the round trip
-because the grid builder re-parses them with ``float(row[h])`` (~line 1372),
-which is exactly why only categorical columns break. The categorical branch
-passes the string through untouched, ``normalize_table(columns)`` re-encodes it
-with a second sentinel, and the model's encoder reports the result as a level it
-has never seen. The persisted schema is not a workaround either: its levels come
-back quoted (``["'b0'", "'b1'", "'b2'"]``), so the ``levels[0]`` fallback a few
-lines below would inject ``"'b0'"``.
-
-Observed: ``GamfitError: unseen level '\\x00...'`` for every model with a
-categorical term.
-
 Expected: ``partial_dependence`` returns the term's partial effect. Because the
 ``s(x)`` design block does not depend on ``b`` at all, the answer is pinned
 exactly, independent of which level the reference template chooses:
