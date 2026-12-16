@@ -477,9 +477,10 @@ def fit(
         ``"simplex"`` for compositions, ``"spd"`` for covariance matrices,
         ``"grassmann(k=2)"`` for subspaces and ``"stiefel(k=2)"`` for orthonormal frames of
         ``k`` columns, ``"poincare"`` for the hyperbolic ball of curvature -1 or of the one
-        in ``"poincare(curvature=-0.5)"``, and ``"constant_curvature"`` for a chart whose
-        curvature is estimated. The model is a Gaussian one in the tangent space at the mean
-        of the responses. See ``docs/response-geometry.md``.
+        in ``"poincare(curvature=-0.5)"``, and ``"constant_curvature(curvature=1)"``, whose
+        curvature is estimated when it is left out and the formula is ``y ~ 1``. The model
+        is a Gaussian one in the tangent space at the mean of the responses. See
+        ``docs/response-geometry.md``.
     response_columns:
         The columns of that response. Matrices are given row by row. The left side of the
         formula is then only a label.

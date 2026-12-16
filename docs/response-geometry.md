@@ -12,7 +12,7 @@ of the response. The left side of the formula is then only a label.
 | `"grassmann(k=2)"` | a subspace, as an orthonormal frame with `k` columns, row by row |
 | `"stiefel(k=2)"` | an orthonormal frame with `k` columns, row by row |
 | `"poincare"`, `"poincare(curvature=-0.5)"` | a point of the hyperbolic ball; the curvature is -1 unless given |
-| `"constant_curvature"` | a point of a space of constant curvature, which is estimated |
+| `"constant_curvature"` | a point of a space of constant curvature, which is estimated; for a formula without terms |
 | `"constant_curvature(curvature=0.5)"` | the same with a curvature that you know |
 
 The fit takes each response to the tangent space at the base point, which is the intrinsic mean
@@ -60,8 +60,9 @@ A row with a weight in `weights=` has its residual variance divided by it.
 ## Estimated curvature
 
 `response_geometry="constant_curvature"` treats the columns as coordinates in a stereographic
-chart around their mean, and estimates the curvature from how the responses spread there,
-before the fit and without its predictors. `model.summary()["curvature"]` carries
+chart around their mean, and estimates the curvature from how the responses spread there. The
+formula has to be `y ~ 1`: beside predictors part of the spread is theirs, so such a fit asks
+for the curvature by name. `model.summary()["curvature"]` carries
 
 | Field | Meaning |
 | --- | --- |

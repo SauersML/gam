@@ -48,8 +48,7 @@
   - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
     counted the columns of the response instead of the directions it can move in, so `sigma2` was
     too small by a third for directions in space; covariance matrices were compared entry by entry,
-    so a change of units changed the model; a curvature given in
-    `constant_curvature(...)` was replaced by an estimate; and the estimate ignored `weights`.
+    so a change of units changed the model; and the estimate of a curvature ignored `weights`.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
     the Python class; the settings of a smooth with a factor `by=` reached only its first level;
     `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was
@@ -57,11 +56,23 @@
     its term and took 2π for a torus or a cylinder; and `Duchon.evaluate` had another coefficient
     order than its own penalty.
 
+- **The curvature of a response space is no longer estimated beside predictors.**
+  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
+  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
+  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
+  curvature, as in `constant_curvature(curvature=-1)`; a given curvature was silently replaced by the
+  estimate before. With the formula `y ~ 1` it is still estimated.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
+  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
+  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
+  Saved multinomial models have to be fitted again.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits

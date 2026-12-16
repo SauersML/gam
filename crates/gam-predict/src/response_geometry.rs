@@ -22,6 +22,7 @@ use gam_models::response_geometry::{
     SharedTangentPenalty, SharedTangentRemlRequest, fit_shared_tangent_reml,
 };
 use gam_solve::estimate::EstimationError;
+use gam_terms::inference::formula_dsl::parse_formula;
 use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
 
@@ -304,6 +305,17 @@ pub fn fit_response_geometry(
         values.assign(&column(&dataset, name)?);
     }
     let (geometry, curvature) = if request.geometry.trim().eq_ignore_ascii_case("constant_curvature") {
+        // The criterion scores the responses as noise around one point. A curve they follow
+        // counts as noise too, and moves the estimate far from the truth.
+        let parsed = parse_formula(formula).map_err(|error| error.to_string())?;
+        if !parsed.terms.is_empty() {
+            return Err(ResponseGeometryError::Invalid(
+                "the curvature of the response space cannot be estimated beside predictors; name \
+                 it, as in constant_curvature(curvature=-1), or estimate it with a formula \
+                 without terms (y ~ 1)"
+                    .to_string(),
+            ));
+        }
         let fit = fit_response_curvature(
             values.view(),
             weights.as_ref().map(|w| w.view()),
@@ -707,14 +719,14 @@ mod tests {
     fn a_named_curvature_is_held() {
         let columns = directions(60, 0.05).values;
         let dataset = table(&["x", "u", "v"], &columns.select(Axis(1), &[0, 2, 3]));
-        let fit = |geometry: &str| {
-            fit_response_geometry(&dataset, "u ~ s(x)", &request(geometry, &["u", "v"]), "{}")
+        let fit = |formula: &str, geometry: &str| {
+            fit_response_geometry(&dataset, formula, &request(geometry, &["u", "v"]), "{}")
                 .expect("fit")
         };
-        let held = fit("constant_curvature(curvature=0.25)");
+        let held = fit("u ~ s(x)", "constant_curvature(curvature=0.25)");
         assert!(held.curvature.is_none());
         assert_eq!(held.response_geometry, "constant_curvature(curvature=0.25)");
-        let estimated = fit("constant_curvature");
+        let estimated = fit("u ~ 1", "constant_curvature");
         let curvature = estimated.curvature.expect("an estimate").kappa_hat;
         assert_eq!(
             estimated.response_geometry,
