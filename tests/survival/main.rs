@@ -2,13 +2,12 @@
 //!
 //! Former top-level crates included as modules so they link as ONE binary.
 
-#![expect(
-    clippy::unwrap_used,
-    reason = "a failed unwrap in a helper fails its test"
-)]
-
+// `#[cfg(test)]` tells clippy that helpers in these modules are test code.
+#[cfg(test)]
 #[path = "../common/misc/fixtures.rs"]
 mod fixtures;
 
+#[cfg(test)]
 mod misc;
+#[cfg(test)]
 mod survival;
