@@ -75,7 +75,7 @@ mod penalty;
 mod prefit;
 pub mod rho_domain;
 mod search_start;
-mod smooth_term_summary;
+pub(crate) mod smooth_term_summary;
 pub(crate) mod smoothing_correction;
 mod summary;
 

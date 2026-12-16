@@ -133,13 +133,15 @@ use validation::{
     validateweights,
 };
 
-mod channel_rows;
+pub(crate) mod channel_rows;
 use channel_rows::ChannelRow;
 
-mod likelihood_rows;
-use likelihood_rows::{ChannelRowFamily, LikelihoodRows, WiggleHessianWorkspace};
+pub(crate) mod likelihood_rows;
+use likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, LikelihoodRows, WiggleHessianWorkspace,
+};
 
-mod design_motion;
+pub(crate) mod design_motion;
 use design_motion::design_motion_hooks;
 
 mod weighted_design_products;
