@@ -28,7 +28,7 @@
 //!
 //! Pre-existing leaf concerns keep their own modules: `dispersion_family`,
 //! `binomial_q_derivs`, `validation`,
-//! `weighted_design_products`, `row_linalg`, and `joint_packing`.
+//! `weighted_design_products`, and `joint_packing`.
 
 use gam_terms::basis::BasisOptions;
 
@@ -150,13 +150,9 @@ use weighted_design_products::{
     xt_diag_y_design,
 };
 
-mod row_linalg;
-use row_linalg::scale_matrix_rows;
-
 mod joint_packing;
 use joint_packing::{
     gaussian_pack_joint_score, gaussian_pack_joint_symmetrichessian,
-    gaussian_pack_wiggle_joint_score, gaussian_pack_wiggle_joint_symmetrichessian,
 };
 
 // ---------------------------------------------------------------------------

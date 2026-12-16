@@ -2991,21 +2991,22 @@ pub(crate) fn gaussian_wiggle_joint_hessian_and_directional_derivatives_match_ex
         .beta
         .len();
     let q0 = states[GaussianLocationScaleWiggleFamily::BLOCK_MU].eta.clone();
-    let geometry = family
-        .wiggle_geometry(
+    let basis = |order: usize| {
+        monotone_wiggle_basis_with_derivative_order(
             q0.view(),
-            states[GaussianLocationScaleWiggleFamily::BLOCK_WIGGLE]
-                .beta
-                .view(),
+            &family.wiggle_knots,
+            family.wiggle_degree,
+            order,
         )
-        .expect("wiggle geometry at the base index");
+        .expect("wiggle basis at the base index")
+    };
     let warp = WarpTables {
+        basis: basis(0),
+        d1: basis(1),
+        d2: basis(2),
+        d3: basis(3),
+        d4q: basis(4).dot(&states[GaussianLocationScaleWiggleFamily::BLOCK_WIGGLE].beta),
         q0,
-        basis: geometry.basis.clone(),
-        d1: geometry.basis_d1.clone(),
-        d2: geometry.basis_d2.clone(),
-        d3: geometry.basis_d3.clone(),
-        d4q: geometry.d4q_dq04.clone(),
     };
     let u = Array1::from_shape_fn(total, |k| 0.3 * ((k as f64) * 0.71 + 0.2).sin());
     let v = Array1::from_shape_fn(total, |k| -0.25 * ((k as f64) * 0.43 + 0.9).cos());
