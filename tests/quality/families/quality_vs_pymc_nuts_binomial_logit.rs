@@ -29,7 +29,7 @@
 //! reason to loosen the bounds or touch gam source.
 
 use gam::inference::model::{
-    FittedFamily, FittedModel, FittedModelPayload, ModelKind,
+    FittedFamily, FittedModel, FittedModelPayload,
 };
 use gam::smooth::{build_term_collection_design, freeze_term_collection_from_design};
 use gam::test_support::reference::{Column, QualityPair, rmse, run_python};
@@ -198,7 +198,6 @@ fn gam_nuts_binomial_logit_recovers_truth_and_is_calibrated() {
         .expect("freeze resolved term spec");
     let mut payload = FittedModelPayload::new(
         "y ~ s(x)".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::try_new(
                 ResponseFamily::Binomial,
@@ -603,7 +602,6 @@ fn gam_nuts_binomial_logit_recovers_truth_and_is_calibrated_on_real_data() {
         .expect("freeze resolved term spec");
     let mut payload = FittedModelPayload::new(
         "y ~ s(pc1) + s(pc2)".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::try_new(
                 ResponseFamily::Binomial,

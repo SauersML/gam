@@ -64,10 +64,6 @@ pub(crate) fn load_fit_dataset_with_roles(
     load_dataset_auto_projected_with_categorical_roles(path, requested_columns, &role_refs)
 }
 
-pub(crate) fn load_datasetwith_model_schema(path: &Path, model: &SavedModel) -> CliResult<Dataset> {
-    load_datasetwith_model_schema_extra(path, model, &[])
-}
-
 /// Load a dataset for a *post-fit diagnostic* command (diagnose / sample /
 /// report) against a fitted model's schema.
 ///
