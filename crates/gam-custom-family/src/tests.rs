@@ -4898,7 +4898,7 @@ pub(crate) fn joint_jeffreys_information_defaults_delegate_to_observed_hessian()
         "default contracted trace hook must be None"
     );
 
-    // Observed-default families keep the matvec skip pre-checks armed.
+    // Observed-default families keep the Jeffreys skip pre-check armed.
     assert!(family.joint_jeffreys_information_matches_observed_hessian());
 }
 

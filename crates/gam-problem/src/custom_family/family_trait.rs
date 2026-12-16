@@ -2066,19 +2066,18 @@ pub trait CustomFamily {
     /// (`exact_newton_joint_hessian_with_specs`).
     ///
     /// Default `true`: the trait defaults delegate the Jeffreys information
-    /// to the observed quantities, so conditioning certificates obtained from
-    /// observed-Hessian matvecs transfer to the Jeffreys gate exactly.
+    /// to the observed quantities, so a conditioning proof on the observed
+    /// Hessian holds for the Jeffreys gate.
     ///
     /// Families that override the Jeffreys information with the EXPECTED
-    /// Fisher information must override this to `false`. Every matrix-free
-    /// "Jeffreys provably skippable" pre-check
-    /// (`jeffreys_term_skippable_via_matvec`) certifies conditioning from
-    /// OBSERVED Hessian matvecs; that certificate does NOT transfer when the
+    /// Fisher information must override this to `false`. The pre-check
+    /// `jeffreys_term_skippable` proves conditioning of the OBSERVED Hessian;
+    /// that proof does NOT transfer when the
     /// two informations diverge. For probit-class likelihoods the observed
     /// information GROWS (~η²) on saturated misclassified rows while the
     /// expected information DECAYS, so an observed-conditioning skip would
     /// zero the Jeffreys term exactly in the saturation regime it must police
-    /// (gam#1020). When this returns `false` the pre-checks are bypassed and
+    /// (gam#1020). When this returns `false` the pre-check is bypassed and
     /// the exact expected-information gate always runs.
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         true
