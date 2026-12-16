@@ -3574,40 +3574,6 @@ pub enum RankConstancyNotEvaluated {
     NoPublishedRankDecision,
 }
 
-impl RankConstancyNotEvaluated {
-    /// The reason, in words.
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::NoSmoothingParameters => {
-                "the fit has no smoothing parameters, so there is no step to certify over"
-            }
-            Self::LinkCoordinates => {
-                "the outer search also moved link coordinates, whose Hessian drift this bound \
-                 does not model"
-            }
-            Self::ActiveConstraintFace => {
-                "the criterion priced the Hessian on an active linear-constraint face"
-            }
-            Self::NoRowCurvatureDerivative => {
-                "the fit carries no row curvature derivative to bound the weight motion by"
-            }
-            Self::NoOuterHessian => {
-                "the outer search tracked no Hessian over the certified coordinates, so its \
-                 certificate has no Newton step"
-            }
-            Self::RootScalePricedRank => {
-                "the criterion priced every mode from the Hessian's root, which resolves modes \
-                 below the assembled Hessian's rounding band that step bounds taken on the \
-                 assembled matrix cannot"
-            }
-            Self::NoPublishedRankDecision => {
-                "the criterion's builder published no rank decision at the fitted smoothing \
-                 parameters"
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FittedLinkState {
     Standard(Option<StandardLink>),

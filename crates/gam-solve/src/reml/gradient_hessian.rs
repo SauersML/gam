@@ -3274,39 +3274,18 @@ impl<'a> RemlState<'a> {
         self.invalidate_link_dependent_state();
     }
 
-    /// Install the Student-t `(σ, ν)` the next evaluation is taken at. They are
-    /// outer hyperparameters on the same footing as a flexible link's shape, so
-    /// a change invalidates exactly what [`Self::set_link_states`] does.
-    pub(crate) fn set_student_t_state(
-        &mut self,
-        sigma: f64,
-        nu: f64,
-    ) -> Result<(), EstimationError> {
-        if self.config.likelihood.student_t_parameters().is_none() {
-            crate::bail_invalid_estim!(
-                "Student-t (sigma, nu) installed on a {} fit",
-                self.config.likelihood.spec.response.name()
-            );
-        }
-        self.install_student_t_state(sigma, nu);
-        Ok(())
-    }
-
-    /// Restore the Student-t `(σ, ν)` carried by `likelihood` — the outer
-    /// seed-reset hook's counterpart of [`Self::set_student_t_state`]. A no-op
-    /// for every other family.
-    pub(crate) fn restore_student_t_state(&mut self, likelihood: &GlmLikelihoodSpec) {
-        if self.config.likelihood.student_t_parameters().is_some()
-            && let Some(Ok((sigma, nu))) = likelihood.student_t_parameters()
-        {
-            self.install_student_t_state(sigma, nu);
-        }
-    }
-
-    fn install_student_t_state(&mut self, sigma: f64, nu: f64) {
-        if let Some(Ok(current)) = self.config.likelihood.student_t_parameters()
-            && current == (sigma, nu)
-        {
+    /// Take the next evaluation at the Student-t `(σ, ν)` of `likelihood`; a no-op
+    /// for every other family. They are outer hyperparameters on the same footing
+    /// as a flexible link's shape, so a change invalidates exactly what
+    /// [`Self::set_link_states`] does.
+    pub(crate) fn set_student_t_state(&mut self, likelihood: &GlmLikelihoodSpec) {
+        let (Some(Ok(current)), Some(Ok((sigma, nu)))) = (
+            self.config.likelihood.student_t_parameters(),
+            likelihood.student_t_parameters(),
+        ) else {
+            return;
+        };
+        if current == (sigma, nu) {
             return;
         }
         let mut config = self.config.as_ref().clone();

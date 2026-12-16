@@ -136,27 +136,11 @@ pub fn gaussian_identity_outer_response_conditioning(
     let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
     let (cfg, _) = resolved_external_config(opts)?;
-    let has_linear_constraints = opts.linear_constraints.is_some();
-    let center = crate::estimate::optimizer::gaussian_identity_response_center(
-        &cfg,
-        &conditioning,
-        has_linear_constraints,
-        y,
-        w,
-        offset,
-    );
-    let scale = crate::estimate::optimizer::gaussian_identity_response_scale(
-        &cfg,
-        &conditioning,
-        has_linear_constraints,
-        center.unwrap_or(0.0),
-        y,
-        w,
-        offset,
-    );
-    Ok(crate::estimate::optimizer::conditioned_outer_response(
-        center, scale, y,
-    ))
+    let constrained = opts.linear_constraints.is_some();
+    Ok(
+        super::optimizer::ResponseUnits::of(&cfg, &conditioning, constrained, y, w, offset)
+            .map(|units| units.condition(y)),
+    )
 }
 
 pub struct ExternalJointHyperEvaluator<'a> {
@@ -441,7 +425,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         let k = self.reml_state.canonical_penalties.len();
 
         self.reml_state.without_persistent_warm_start_store(|| {
-            super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor_with_ext_count(
+            super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
                 &self.reml_state,
                 &resolved_likelihood_scale,
                 k,

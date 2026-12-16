@@ -2354,7 +2354,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
     );
 
     let pristine = beta_precision_anchor_state(&y, &w, &x, &cfg);
-    freeze_lambda_search_nuisance_at_canonical_anchor(&pristine, &resolved, 1, None)
+    freeze_lambda_search_nuisance_at_canonical_anchor(&pristine, &resolved, 1, None, 0)
         .expect("the anchor must succeed on a pristine state");
     let anchored_bits = pristine.frozen_beta_phi.load(Ordering::Relaxed);
     assert_ne!(
@@ -2382,6 +2382,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         &resolved,
         1,
         Some(&[3.0]),
+        0,
     )
     .expect("the anchor must succeed regardless of what a caller donated");
     assert_eq!(
@@ -2426,6 +2427,7 @@ fn lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363() {
         &resolved,
         1,
         None,
+        0,
     );
     assert!(
         matches!(refusal, Err(EstimationError::InvalidInput(_))),
