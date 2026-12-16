@@ -70,3 +70,4 @@ bench/scenarios.*.json
 bench/gam_bench_*/
 bench/tmp_*
 bench/pvalue_calibration/pv-*/results*
+speed.jsonl
