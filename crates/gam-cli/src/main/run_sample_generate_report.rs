@@ -107,7 +107,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     let model = SavedModel::load_from_path(&args.model)?;
 
     // A weighted fit draws each row at its own weight, so the weight column is an input here.
-    let weight_column = model.payload().weight_column.clone();
+    let weight_column = model.weight_column.clone();
     let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
     require_dataset_rows("generate", &args.data, ds.values.nrows())?;
     let spec = gam_predict::generative_spec_for_saved_model(&model, &ds)?;

@@ -2,7 +2,7 @@ use super::*;
 // Payload-construction names the lib no longer imports: the fit-dispatch and
 // payload assembly moved to `gam::inference::model_payload_builders` (#2470),
 // so only these tests still reach them.
-use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION, ModelKind};
+use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use ndarray::array;
 
 #[test]
@@ -410,7 +410,6 @@ fn response_geometry_parametric_only_rhs_fits_frechet_mean() {
 fn load_model_rejects_payload_version_mismatch() {
     let model = FittedModel::from_payload(FittedModelPayload::new(
         "y ~ x".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -1394,7 +1393,6 @@ fn gaussian_log_loss_value_rejects_invalid_sigma_length() {
 fn weighted_model_projection_retains_weight_column_2033() {
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,

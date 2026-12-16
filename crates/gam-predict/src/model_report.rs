@@ -538,7 +538,7 @@ fn add_smooths(
             status: status.to_string(),
         });
     }
-    let spectra = measure_jet_spectra(&spec, &design, fit)?;
+    let spectra = measure_jet_spectra(&design, fit)?;
     // The card carries the realized measure-jet band from the frozen spec. A
     // design rebuilt from the data also has the penalty layout the per-scale
     // λ̂_ℓ come from, and those rows replace the spec-only ones.
@@ -603,7 +603,6 @@ fn single_axis(basis: &SmoothBasisSpec) -> Option<usize> {
 /// λ_raw = λ̃ / ||S_raw,ℓ||_F, before the arbitrary Mellin
 /// ε_ℓ^(-2s0)·log_step gauge is folded into the fit-time forms.
 fn measure_jet_spectra(
-    spec: &TermCollectionSpec,
     design: &TermCollectionDesign,
     fit: &UnifiedFitResult,
 ) -> Result<Vec<MeasureJetSpectrumRow>, String> {
@@ -628,7 +627,6 @@ fn measure_jet_spectra(
         // λ̃ is read by the rebuilt layout's global index, so a rebuild
         // with another block count must refuse rather than misread it.
         saved_lambdas_index_rebuilt_layout(
-            spec,
             design.penalties.len(),
             fit,
             "report measure-jet spectrum",

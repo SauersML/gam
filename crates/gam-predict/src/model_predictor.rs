@@ -103,7 +103,7 @@ impl FittedModelPredictExt for FittedModel {
             "bernoulli marginal-slope predictor requires a unified fit".to_string()
         })?;
         let payload = self.payload();
-        let z_column = payload.z_column.clone().ok_or_else(|| {
+        let z_column = payload.z_column().cloned().ok_or_else(|| {
             "bernoulli marginal-slope predictor requires a saved z column".to_string()
         })?;
         BernoulliMarginalSlopePredictor::from_unified(
@@ -132,7 +132,6 @@ impl FittedModelPredictExt for FittedModel {
                 .clone(),
             runtime.score_warp,
             runtime.link_deviation,
-            runtime.latent_z_rank_int_calibration,
             runtime.latent_z_conditional_calibration,
             // The Bernoulli predictor's primary design IS the marginal design.
             LatentConditioningSpan::PrimaryDesign,
@@ -145,7 +144,7 @@ impl FittedModelPredictExt for FittedModel {
 mod tests {
     use super::*;
     use crate::test_support::{input_of, location_scale_fit, mean_fit};
-    use gam_models::inference::model::{FittedFamily, FittedModelPayload, ModelKind};
+    use gam_models::inference::model::{FittedFamily, FittedModelPayload};
     use gam_problem::StandardLink;
     use gam_solve::model_types::UnifiedFitResult;
     use ndarray::{Array2, array};
@@ -160,7 +159,6 @@ mod tests {
         };
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             family,
             "gaussian".to_string(),
         );
@@ -207,7 +205,6 @@ mod tests {
             };
             let mut payload = FittedModelPayload::new(
                 "y ~ 1".to_string(),
-                ModelKind::LocationScale,
                 family,
                 "gaussian-location-scale".to_string(),
             );

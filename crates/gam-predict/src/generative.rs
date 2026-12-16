@@ -313,7 +313,7 @@ fn window_code_probabilities(entry: &[f64], exit: &[f64]) -> Result<Vec<f64>, St
 mod tests {
     use super::*;
     use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
-    use gam_models::inference::model::{FittedFamily, FittedModelPayload, ModelKind};
+    use gam_models::inference::model::{FittedFamily, FittedModelPayload};
     use gam_models::inference::model_payload_builders::assemble_spline_scan_payload;
     use ndarray::array;
 
@@ -351,7 +351,6 @@ mod tests {
     fn expectile_surface_refuses_to_invent_a_gaussian_observation_law() {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
-            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: gam_problem::types::LikelihoodSpec::gaussian_identity(),
                 link: Some(gam_problem::types::StandardLink::Identity),

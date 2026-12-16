@@ -70,7 +70,7 @@ use gam::inference::formula_dsl::{
     ParsedTerm, effectivelinkwiggle_formulaspec, parse_link_choice, parse_linkwiggle_formulaspec,
 };
 use gam::inference::model::{
-    ColumnKindTag, FittedFamily, FittedModelPayload, ModelKind, SavedCompiledFlexBlock,
+    ColumnKindTag, FittedFamily, FittedModelPayload, SavedCompiledFlexBlock,
     SavedLatentZNormalization, SavedSurvivalLocationScaleStructure, SchemaColumn,
     load_survival_time_basis_config_from_model,
 };
@@ -1290,7 +1290,6 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
 
     let mut payload = test_payload(
         "y ~ bounded(x, min=-2, max=2)",
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::gaussian_identity(),
             link: Some(StandardLink::Identity),
@@ -2281,7 +2280,7 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted survival model", e));
     assert_eq!(saved.formula, "Surv(entry, exit, event) ~ 1");
     assert_eq!(saved.formula_noise.as_deref(), Some("1"));
-    assert_eq!(saved.survival_likelihood.as_deref(), Some("location-scale"));
+    assert_eq!(saved.survival_likelihood(), Some("location-scale"));
     assert!(saved.resolved_termspec_noise.is_some());
     let fit_result = saved
         .fit_result
@@ -2367,7 +2366,6 @@ fn saved_prediction_runtime_rejects_location_scale_survival_fit_missing_threshol
     ).expect("saved fit reconstruction");
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ 1",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -2380,7 +2378,6 @@ fn saved_prediction_runtime_rejects_location_scale_survival_fit_missing_threshol
         "survival",
     );
     payload.fit_result = Some(fit_result);
-    payload.survival_likelihood = Some("location-scale".to_string());
     // Every location-scale survival artifact must carry the exact replay
     // structure: the field deliberately has no serde default, so a v11 artifact
     // states `null` for non-location-scale families or carries the complete
@@ -2706,7 +2703,6 @@ fn saved_bernoulli_marginal_slope_replays_main_and_slope_deviation_runtimes() {
     let mut payload = FittedModelPayload::new(
         "y ~ x + link(type=probit) + linkwiggle(degree=3, internal_knots=4, penalty_order=\"1\")"
             .to_string(),
-        ModelKind::MarginalSlope,
         FittedFamily::MarginalSlope {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
@@ -2721,10 +2717,10 @@ fn saved_bernoulli_marginal_slope_replays_main_and_slope_deviation_runtimes() {
     payload.data_schema = Some(DataSchema { columns: vec![] });
     payload.set_training_feature_metadata(vec![], vec![]);
     payload.resolved_termspec = Some(empty_termspec());
-    payload.resolved_slopespec = Some(empty_termspec());
+    payload.resolved_slopespecs = vec![empty_termspec()];
     payload.slope_formula =
         Some("1 + linkwiggle(degree=3, internal_knots=4, penalty_order=\"2\")".to_string());
-    payload.z_column = Some("z".to_string());
+    payload.z_columns = vec!["z".to_string()];
     payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
     payload.marginal_baseline = Some(0.0);
     payload.baseline_slope = Some(0.0);
@@ -2807,7 +2803,6 @@ fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable()
 
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
@@ -2971,7 +2966,6 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
 
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
@@ -3468,13 +3462,11 @@ fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
 
 fn test_payload(
     formula: impl Into<String>,
-    model_kind: ModelKind,
     family_state: FittedFamily,
     family: impl Into<String>,
 ) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         formula.into(),
-        model_kind,
         family_state,
         family.into(),
     );
@@ -3516,7 +3508,6 @@ fn intercept_only_gaussian_location_scale_model(
     ).expect("saved fit reconstruction");
     let mut payload = test_payload(
         "y ~ 1",
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -3577,7 +3568,6 @@ fn intercept_only_binomial_location_scale_model(
     ).expect("saved fit reconstruction");
     let mut payload = test_payload(
         "y ~ 1",
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
@@ -4876,28 +4866,18 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "FFI-shaped payload", e));
 
-    // The semantic mirror fields the marginal-slope contract depends on must
-    // match exactly between the two routes — this is what used to drift.
+    // The two routes must save the same marginal-slope state.
     assert_eq!(cli_payload.slope_formula, ffi_payload.slope_formula);
-    assert_eq!(cli_payload.z_column, ffi_payload.z_column);
     assert_eq!(cli_payload.z_columns, ffi_payload.z_columns);
     assert_eq!(cli_payload.baseline_slope, ffi_payload.baseline_slope);
     assert_eq!(cli_payload.marginal_baseline, ffi_payload.marginal_baseline);
-    // `TermCollectionSpec` is not `PartialEq`; the resolved-termspec
-    // singular/vector mirrors are covered by the full serialized snapshot
-    // equality at the end of this test.
+    // `TermCollectionSpec` is not `PartialEq`; the serialized snapshot at the end
+    // of this test compares the resolved term specs.
     assert_eq!(
         cli_payload.latent_z_normalization,
         ffi_payload.latent_z_normalization
     );
     assert_eq!(cli_payload.latent_measure, ffi_payload.latent_measure);
-
-    // The vector mirror field must be the singleton of its scalar peer
-    // — the core assembler is the single place that guarantees this.
-    assert_eq!(
-        cli_payload.z_columns.as_deref(),
-        Some([cli_payload.z_column.clone().unwrap()].as_slice())
-    );
 
     // Full snapshot parity: serialize both, normalize away the
     // deliberately source-specific fields, and require byte equality.
@@ -5113,7 +5093,6 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
 
     let mut survival = test_payload(
         "Surv(entry, exit, event) ~ 1",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -5138,12 +5117,12 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
     survival.resolved_termspec = Some(empty_termspec());
     survival.resolved_termspec_noise = Some(empty_termspec());
     survival.slope_formula = Some("1".to_string());
-    survival.z_column = Some("z".to_string());
+    survival.z_columns = vec!["z".to_string()];
     survival.baseline_slope = Some(0.0);
+    survival.resolved_slopespecs = vec![empty_termspec()];
     survival.survival_entry = Some("entry".to_string());
     survival.survival_exit = Some("exit".to_string());
     survival.survival_event = Some("event".to_string());
-    survival.survival_likelihood = Some("marginal-slope".to_string());
     let err = SavedModel::from_payload(survival)
         .validate_for_persistence()
         .expect_err("survival marginal-slope payload without z normalization should fail");
@@ -5685,7 +5664,6 @@ fn normalize_survival_time_pair_rejects_invalid_raw_times() {
 fn saved_survival_model_requires_time_basis_metadata() {
     let mut payload = test_payload(
         "Surv(start, stop, event) ~ x",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -5702,8 +5680,6 @@ fn saved_survival_model_requires_time_basis_metadata() {
     payload.survival_event = Some("event".to_string());
     payload.survivalspec = Some("net".to_string());
     payload.survival_baseline_target = Some("linear".to_string());
-    payload.survival_likelihood = Some("transformation".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     let model = SavedModel::from_payload(payload);
 
     let err = load_survival_time_basis_config_from_model(&model)
@@ -5746,7 +5722,6 @@ fn saved_survival_flex_exit_helper_matches_rigid_when_deviations_absent() {
 fn saved_prediction_runtime_validates_survival_anchored_deviation_runtime() {
     let mut payload = test_payload(
         "Surv(start, stop, event) ~ x",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -5965,7 +5940,6 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
 
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ x1 + x2",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -5983,11 +5957,9 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
     payload.survival_event = Some("event".to_string());
     payload.survivalspec = Some("net".to_string());
     payload.survival_baseline_target = Some("linear".to_string());
-    payload.survival_likelihood = Some("marginal-slope".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.survival_time_basis = Some("ispline".to_string());
     payload.slope_formula = Some("ls ~ 1".to_string());
-    payload.z_column = Some("z".to_string());
+    payload.z_columns = vec!["z".to_string()];
     payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
     // Marginal-slope saved-model invariant requires `latent_measure` to be
     // populated; the standard-normal default matches the test's frozen
@@ -6129,7 +6101,6 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
 
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ 1",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -6177,18 +6148,16 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
     );
     payload.resolved_termspec = Some(empty_termspec());
     payload.resolved_termspec_noise = Some(empty_termspec());
-    payload.resolved_slopespec = Some(empty_termspec());
+    payload.resolved_slopespecs = vec![empty_termspec()];
     payload.survival_entry = Some("entry".to_string());
     payload.survival_exit = Some("exit".to_string());
     payload.survival_event = Some("event".to_string());
     payload.survivalspec = Some("net".to_string());
     payload.survival_baseline_target = Some("linear".to_string());
-    payload.survival_likelihood = Some("marginal-slope".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.survival_time_basis = Some("ispline".to_string());
     payload.survival_time_anchor = Some(0.0);
     payload.slope_formula = Some("1".to_string());
-    payload.z_column = Some("z".to_string());
+    payload.z_columns = vec!["z".to_string()];
     payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 1.0, sd: 2.0 });
     // Marginal-slope saved-model invariant requires `latent_measure`; this
     // test exercises latent-z normalization replay, so a standard-normal
@@ -6441,7 +6410,6 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     let deriv = array![0.3, 0.4];
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=5)",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -6461,8 +6429,6 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     payload.survival_baseline_scale = Some(10.0);
     payload.survival_baseline_shape = Some(1.2);
     payload.survival_time_basis = Some("none".to_string());
-    payload.survival_likelihood = Some("transformation".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.set_training_feature_metadata(vec![], vec![]);
     payload.resolved_termspec = Some(empty_termspec());
     let model = SavedModel::from_payload(payload);
@@ -6542,7 +6508,6 @@ fn predict_table_supports_a_saved_baseline_timewiggle_model() {
     ).expect("saved fit reconstruction");
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -6568,8 +6533,6 @@ fn predict_table_supports_a_saved_baseline_timewiggle_model() {
     payload.survival_baseline_scale = Some(15.0);
     payload.survival_baseline_shape = Some(1.3);
     payload.survival_time_basis = Some("none".to_string());
-    payload.survival_likelihood = Some("transformation".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.set_training_feature_metadata(
         vec!["entry".to_string(), "exit".to_string()],
         vec![(0.0, 0.0); 2],
@@ -6665,7 +6628,6 @@ fn predict_table_supports_saved_latent_window_models() {
     ).expect("saved fit reconstruction");
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ 1",
-        ModelKind::Survival,
         FittedFamily::LatentSurvival {
             frailty: gam::families::survival::lognormal_kernel::FrailtySpec::HazardMultiplier {
                 scale: FrailtyScale::Fixed { sigma: 0.3 },
@@ -6687,7 +6649,6 @@ fn predict_table_supports_saved_latent_window_models() {
     payload.survival_time_knots = time_build.knots.clone();
     payload.survival_time_keep_cols = time_build.keep_cols.clone();
     payload.survival_time_anchor = Some(time_anchor);
-    payload.survival_likelihood = Some("latent".to_string());
     payload.set_training_feature_metadata(
         vec!["entry".to_string(), "exit".to_string()],
         vec![(0.0, 0.0); 2],
@@ -6715,7 +6676,6 @@ fn predict_table_supports_saved_latent_window_models() {
         },
     };
     binary_payload.family = "latent-binary".to_string();
-    binary_payload.survival_likelihood = Some("latent-binary".to_string());
     let binary_model = SavedModel::from_payload(binary_payload);
     let binary_spec = generative_spec_for_saved_model(&binary_model, &table)
         .expect("saved latent-binary model should expose its exact event-window law");
@@ -6756,46 +6716,6 @@ fn predict_table_supports_saved_latent_window_models() {
 }
 
 #[test]
-fn explicit_latent_binary_family_requires_matching_saved_likelihood_metadata() {
-    let mut payload = test_payload(
-        "Surv(entry, exit, event) ~ 1",
-        ModelKind::Survival,
-        FittedFamily::LatentBinary {
-            frailty: gam::families::survival::lognormal_kernel::FrailtySpec::HazardMultiplier {
-                scale: FrailtyScale::Fixed { sigma: 0.3 },
-                loading: gam::families::survival::lognormal_kernel::HazardLoading::Full,
-            },
-        },
-        "latent-binary",
-    );
-    payload.survival_likelihood = Some("latent-binary".to_string());
-    let model = SavedModel::from_payload(payload);
-    let mode = require_saved_survival_likelihood_mode(&model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "latent-binary mode", e));
-    assert_eq!(mode, SurvivalLikelihoodMode::LatentBinary);
-}
-
-#[test]
-fn explicit_latent_survival_family_requires_matching_saved_likelihood_metadata() {
-    let mut payload = test_payload(
-        "Surv(entry, exit, event) ~ 1",
-        ModelKind::Survival,
-        FittedFamily::LatentSurvival {
-            frailty: gam::families::survival::lognormal_kernel::FrailtySpec::HazardMultiplier {
-                scale: FrailtyScale::Fixed { sigma: 0.3 },
-                loading: gam::families::survival::lognormal_kernel::HazardLoading::Full,
-            },
-        },
-        "latent-survival",
-    );
-    payload.survival_likelihood = Some("latent".to_string());
-    let model = SavedModel::from_payload(payload);
-    let mode = require_saved_survival_likelihood_mode(&model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "latent mode", e));
-    assert_eq!(mode, SurvivalLikelihoodMode::Latent);
-}
-
-#[test]
 fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() {
     let age_entry = array![10.0, 12.0];
     let age_exit = array![20.0, 24.0];
@@ -6826,7 +6746,6 @@ fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() 
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline-timewiggle build", e));
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
@@ -6859,8 +6778,6 @@ fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() 
     payload.survival_baseline_scale = Some(15.0);
     payload.survival_baseline_shape = Some(1.3);
     payload.survival_time_basis = Some("none".to_string());
-    payload.survival_likelihood = Some("transformation".to_string());
-    payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.set_training_feature_metadata(
         vec!["entry".to_string(), "exit".to_string()],
         vec![(0.0, 0.0); 2],
@@ -7945,7 +7862,6 @@ fn saved_linkwiggle_design_returnsnonewhen_metadata_missing() {
     let q0 = array![-0.3, 0.2];
     let mut payload = test_payload(
         "y ~ x",
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
@@ -7966,7 +7882,6 @@ fn saved_linkwiggle_design_returnsnonewhen_metadata_missing() {
 fn saved_linkwiggle_runtime_rejects_partial_metadata() {
     let mut payload = test_payload(
         "y ~ x",
-        ModelKind::LocationScale,
         FittedFamily::LocationScale {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,

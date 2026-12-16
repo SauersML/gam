@@ -87,7 +87,6 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
         // existing field-init order (link_deviation_runtime is the next).
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -218,7 +217,6 @@ fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
-        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -291,7 +289,6 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -338,7 +335,6 @@ fn bernoulli_marginal_slope_predictor_rejects_nonprobit_base_link_scale() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
-        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -409,26 +405,17 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_z_calibration: None,
         latent_conditioning_span: span,
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: Some(calibration.clone()),
     };
-    let input_from = |design: Array2<f64>| PredictInput {
-        design: DesignMatrix::from(design),
-        offset: Array1::<f64>::zeros(3),
-        design_noise: None,
-        offset_noise: None,
-        auxiliary_scalar: None,
-        auxiliary_matrix: None,
-    };
-
     // Bernoulli host: the primary design IS `a(C)`.
     let mut marginal_only = Array2::<f64>::zeros((3, 1));
     marginal_only.column_mut(0).assign(&x);
     let bernoulli = predictor_with(LatentConditioningSpan::PrimaryDesign)
-        .apply_latent_z_conditional_calibration(&z, &input_from(marginal_only.clone()))
+        .latent_score_map()
+        .apply(&z, &DesignMatrix::from(marginal_only.clone()), "conditioning span")
         .expect("bernoulli conditioning span");
 
     // Survival host: the same `a(C)`, behind two leading time columns whose
@@ -439,7 +426,8 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
     q_design.column_mut(1).assign(&array![-9.0, 6.0, 3.0]);
     q_design.column_mut(2).assign(&x);
     let survival = predictor_with(LatentConditioningSpan::PrimaryDesignTail { ncols: 1 })
-        .apply_latent_z_conditional_calibration(&z, &input_from(q_design.clone()))
+        .latent_score_map()
+        .apply(&z, &DesignMatrix::from(q_design.clone()), "conditioning span")
         .expect("survival conditioning span");
 
     for row in 0..3 {
@@ -461,7 +449,8 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
     // Naming the wrong block is refused, not silently mis-conditioned: the
     // calibration's own `basis_ncols` is the cross-check.
     let wrong = predictor_with(LatentConditioningSpan::PrimaryDesign)
-        .apply_latent_z_conditional_calibration(&z, &input_from(q_design))
+        .latent_score_map()
+        .apply(&z, &DesignMatrix::from(q_design.clone()), "conditioning span")
         .expect_err("a 3-column span against a 1-column calibration must be refused");
     assert!(
         wrong.to_string().contains("basis columns"),
@@ -519,7 +508,6 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
-        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,

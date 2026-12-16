@@ -160,7 +160,7 @@ fn marginal_slope_rows(
     )?;
     let (slope, slope_offset) = covariate_block(
         req,
-        &model.resolved_slopespec,
+        &model.resolved_slopespec().cloned(),
         "resolved_slopespec",
         req.noise_offset,
     )?;
@@ -173,7 +173,7 @@ fn marginal_slope_rows(
             (replay.exit, Some((replay.entry, replay.derivative_exit)))
         }
     };
-    let score = model.z_column.as_deref().ok_or_else(|| missing("score column"))?;
+    let score = model.z_column().ok_or_else(|| missing("score column"))?;
     Ok(MarginalSlopeRows {
         time,
         marginal,

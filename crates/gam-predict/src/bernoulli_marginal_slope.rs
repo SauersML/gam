@@ -96,7 +96,7 @@ impl Predictor for BernoulliMarginalSlopePredictor {
     }
 
     /// `E[Φ(η)]` and, from the same nodes, `E[φ(η)·∂η/∂z]`: the anchor never reads the row's own
-    /// score, so `∂η/∂z = s·b·∂ζ/∂z` for the fitted score map `ζ`, when that is differentiable. Where
+    /// score, so `∂η/∂z = s·b·∂ζ/∂z` for the fitted score map `ζ`. Where
     /// the anchor reads more than `(q, b)` the point is `E[Φ(η)]` over the Gaussian law of `η`, first
     /// order in the coefficients, and no derivative is reported.
     fn posterior_mean(
@@ -113,37 +113,32 @@ impl Predictor for BernoulliMarginalSlopePredictor {
                 .collect::<Result<Array1<f64>, _>>()?;
             return Ok((mean, None));
         }
-        let per_slope: Option<Vec<f64>> = self
+        let per_slope: Vec<f64> = self
             .anchored_row_kernels(posterior.input)?
             .iter()
             .map(|kernel| kernel.eta_raw_score_derivative_per_slope())
             .collect();
         let rows = anchored_expectations(self, posterior.input, posterior.covariance, |row, b, eta| {
-            let score_slope = per_slope.as_ref().map_or(0.0, |per_slope| per_slope[row] * b);
-            Ok((normal_cdf(eta), normal_pdf(eta) * score_slope))
+            Ok((normal_cdf(eta), normal_pdf(eta) * per_slope[row] * b))
         })?;
         let (mean, derivative): (Vec<f64>, Vec<f64>) = rows.into_iter().unzip();
-        let score_derivative = per_slope
-            .map(|_| {
-                let probit = mean
-                    .iter()
-                    .zip(&derivative)
-                    .map(|(&mean, &derivative)| {
-                        if mean > 0.0 && mean < 1.0 {
-                            standard_normal_quantile(mean)
-                                .map(|probit| derivative / normal_pdf(probit))
-                                .map_err(EstimationError::InvalidInput)
-                        } else {
-                            Ok(f64::NAN)
-                        }
-                    })
-                    .collect::<Result<Array1<f64>, _>>()?;
-                Ok::<_, EstimationError>(ScoreDerivative {
-                    mean: Array1::from(derivative),
-                    probit,
-                })
+        let probit = mean
+            .iter()
+            .zip(&derivative)
+            .map(|(&mean, &derivative)| {
+                if mean > 0.0 && mean < 1.0 {
+                    standard_normal_quantile(mean)
+                        .map(|probit| derivative / normal_pdf(probit))
+                        .map_err(EstimationError::InvalidInput)
+                } else {
+                    Ok(f64::NAN)
+                }
             })
-            .transpose()?;
+            .collect::<Result<Array1<f64>, _>>()?;
+        let score_derivative = Some(ScoreDerivative {
+            mean: Array1::from(derivative),
+            probit,
+        });
         Ok((Array1::from(mean), score_derivative))
     }
 
