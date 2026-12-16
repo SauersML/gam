@@ -104,9 +104,13 @@ fn poisson_integer_weights_fit_the_replicated_rows() {
 
 const TENSOR_NOISE_SD: f64 = 0.1;
 
+fn line_times_sine(x0: f64, x1: f64) -> f64 {
+    x0 * x1.sin()
+}
+
 /// The error and the number of coefficients of the default `te(x0, x1)` fitted to `n` rows of
-/// `x0·sin(x1)`, with a line that says what the fit ended on.
-fn line_times_sine_error(n: usize, seed: u64) -> (f64, usize, String) {
+/// `surface`, with a line that says what the fit ended on.
+fn tensor_error(n: usize, seed: u64, surface: fn(f64, f64) -> f64) -> (f64, usize, String) {
     let mut rng = StdRng::seed_from_u64(seed);
     let ux = Uniform::new(-5.0, 5.0).unwrap();
     let noise = Normal::new(0.0, TENSOR_NOISE_SD).unwrap();
@@ -115,7 +119,7 @@ fn line_times_sine_error(n: usize, seed: u64) -> (f64, usize, String) {
     for _ in 0..n {
         let x0: f64 = ux.sample(&mut rng);
         let x1: f64 = ux.sample(&mut rng);
-        let f = x0 * x1.sin();
+        let f = surface(x0, x1);
         truth.push(f);
         rows.push(vec![x0, x1, f + noise.sample(&mut rng)]);
     }
@@ -157,7 +161,7 @@ fn line_times_sine_error(n: usize, seed: u64) -> (f64, usize, String) {
 /// `x1` gets a finer basis: both margins at 16 intervals would take 289 coefficients.
 #[test]
 fn default_tensor_grows_until_it_resolves_the_interaction() {
-    let (rmse, width, ended_on) = line_times_sine_error(3000, 0);
+    let (rmse, width, ended_on) = tensor_error(3000, 0, line_times_sine);
     assert!(rmse < 0.5 * TENSOR_NOISE_SD, "{ended_on}");
     assert!(width < 150, "{ended_on}");
 }
@@ -168,9 +172,18 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
 #[test]
 fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
     let coarse: Vec<String> = (0..16)
-        .map(|seed| line_times_sine_error(800, seed))
+        .map(|seed| tensor_error(800, seed, line_times_sine))
         .filter(|(rmse, width, _)| *rmse >= 0.5 * TENSOR_NOISE_SD || *width >= 150)
         .map(|(.., ended_on)| ended_on)
         .collect();
     assert!(coarse.is_empty(), "{}", coarse.join("\n"));
+}
+
+/// A wave across both covariates is flat along neither, but a finer basis along one of them alone
+/// carries none of it. The refit of both together comes last, and only when the residuals show
+/// structure, so this is the surface it is there for.
+#[test]
+fn a_default_tensor_resolves_a_ridge_across_both_covariates() {
+    let (rmse, _, ended_on) = tensor_error(800, 0, |x0, x1| (1.5 * (x0 + x1)).sin());
+    assert!(rmse < 0.5 * TENSOR_NOISE_SD, "{ended_on}");
 }
