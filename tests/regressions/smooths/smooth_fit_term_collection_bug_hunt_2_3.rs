@@ -6,7 +6,7 @@ use gam::smooth::{
     fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
 };
 use gam::types::{
-    CoefficientGroupPrior, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink,
+    CoefficientGroupPrior, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink,
 };
 use ndarray::{Array1, Array2};
 
@@ -14,7 +14,6 @@ fn opts() -> FitOptions {
     FitOptions {
         compute_inference: false,
         tol: 1e-9,
-        rho_prior: RhoPrior::Flat,
         ..FitOptions::default()
     }
 }

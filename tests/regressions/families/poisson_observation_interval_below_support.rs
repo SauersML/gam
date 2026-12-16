@@ -1,12 +1,10 @@
 //! The observation band of a Poisson model stays inside the support `y ≥ 0` of its response. A
 //! symmetric `μ ± z·σ` band falls below zero wherever `μ < z·√μ`.
 
-use csv::StringRecord;
+use crate::common::{config, dataset, fit_standard};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::init_parallelism;
 use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
@@ -31,21 +29,11 @@ fn poisson_observation_interval_stays_within_nonnegative_support() {
         })
         .collect();
 
-    let headers: Vec<String> = ["y", "x"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| StringRecord::from(vec![y[i].to_string(), x[i].to_string()]))
-        .collect();
-    let ds = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+    let ds = dataset(&[("y", &y), ("x", &x)]);
     let col = ds.column_map();
     let x_idx = col["x"];
 
-    let cfg = FitConfig {
-        family: Some("poisson".to_string()),
-        ..FitConfig::default()
-    };
-    let FitResult::Standard(fit) = fit_from_formula("y ~ s(x)", &ds, &cfg).expect("fit") else {
-        panic!("expected a standard Poisson fit");
-    };
+    let fit = fit_standard("y ~ s(x)", &ds, &config("poisson"));
 
     // Evaluate where the mean is smallest (left end), to make the symmetric band
     // dip below zero.

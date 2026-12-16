@@ -70,8 +70,19 @@ pub enum CurvatureVerdict {
     Spherical,
     /// CI lies strictly in `(−∞, 0)` — hyperbolic at the chosen level.
     Hyperbolic,
-    /// CI straddles `0` — indistinguishable from flat.
-    Flat,
+    /// The CI contains `0`: the data do not tell the sign.
+    Undetermined,
+}
+
+impl CurvatureVerdict {
+    /// The name in reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spherical => "spherical",
+            Self::Hyperbolic => "hyperbolic",
+            Self::Undetermined => "undetermined",
+        }
+    }
 }
 
 /// Where the point estimate `κ̂` sits relative to the chart-feasible search box

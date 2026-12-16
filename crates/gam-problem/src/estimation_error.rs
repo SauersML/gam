@@ -2,7 +2,7 @@ use gam_linalg::LinalgError;
 use gam_linalg::faer_ndarray::FaerLinalgError;
 use serde::{Deserialize, Serialize};
 
-use crate::{BasisError, CustomFamilyError, FailureCategory, MonotoneRootError};
+use crate::{BasisError, CustomFamilyError, FailureCategory};
 
 /// Which rung of the stationarity ladder produced the bound a refusal was
 /// measured against (#2458).
@@ -854,9 +854,6 @@ pub enum EstimationError {
         upper: f64,
     },
 
-    #[error("monotone root solve: {0}")]
-    MonotoneRoot(#[from] MonotoneRootError),
-
     #[error("Calibrator training failed: {0}")]
     CalibratorTrainingFailed(String),
 
@@ -1065,7 +1062,6 @@ impl EstimationError {
             | Self::ExactTweedieSeriesWorkLimit { .. }
             | Self::DenseMaterializationRefused { .. }
             | Self::LogStrengthDomainViolation { .. }
-            | Self::MonotoneRoot { .. }
             | Self::CalibratorTrainingFailed { .. }
             | Self::InvalidSpecification { .. }
             | Self::PredictionError { .. } => false,
@@ -1246,8 +1242,7 @@ impl EstimationError {
             | Self::LaplacePrecisionIndefinite { .. }
             | Self::InverseLinkDomainViolation { .. }
             | Self::PirlsRowGeometryUnrepresentable { .. }
-            | Self::LogStrengthDomainViolation { .. }
-            | Self::MonotoneRoot(_) => FailureCategory::Numerical,
+            | Self::LogStrengthDomainViolation { .. } => FailureCategory::Numerical,
             // Prose from the calibrator's own trainer; no producer names a kind.
             Self::CalibratorTrainingFailed(_) => FailureCategory::Unclassified,
         }
@@ -1367,7 +1362,6 @@ impl EstimationError {
             Self::LogStrengthDomainViolation { .. } => {
                 "EstimationError::LogStrengthDomainViolation"
             }
-            Self::MonotoneRoot(_) => "EstimationError::MonotoneRoot",
             Self::CalibratorTrainingFailed(_) => "EstimationError::CalibratorTrainingFailed",
             Self::InvalidSpecification(_) => "EstimationError::InvalidSpecification",
             Self::PredictionError => "EstimationError::PredictionError",

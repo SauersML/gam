@@ -156,10 +156,16 @@ pub(crate) fn optimize_external_design_with_specs(
     } else {
         Some(state.start_curvature()?)
     };
-    let domain = crate::estimate::rho_domain::resolvability_domain_and_limit_faces(
+    let mut domain = crate::estimate::rho_domain::resolvability_domain_and_limit_faces(
         start_curvature.as_ref(),
         &canonical,
     );
+    // The criterion only rises below this edge, except along a penalty whose energy still
+    // counts, so a second minimum is looked for here, not at the edge of the search.
+    let least_penalized = domain.lower.clone();
+    if let Some((variance, energies)) = state.least_squares_energies() {
+        domain.lower_past_energies(variance, &energies);
+    }
     // The anchor's mode is not where the search starts.
     state.setwarm_start_original_beta(None);
     let search = SearchProblem {
@@ -172,6 +178,7 @@ pub(crate) fn optimize_external_design_with_specs(
             .map(ArrayView1::from),
         start_curvature,
         domain,
+        least_penalized,
     };
 
     let mut cfg = cfg;

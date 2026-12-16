@@ -1586,8 +1586,8 @@ where
                         //
                         // The handoff used to be refused whenever an inequality
                         // was active, and a constrained plateau then had no exit
-                        // at all: the convex-shape fixture
-                        // (`convex_shape_smooth_parks_in_linear_corner_1654`)
+                        // at all: the sample of
+                        // `convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k`
                         // sat at `lm_lambda = 1e-9` with `Δdev ∈ {0, −8.9e-16}`
                         // for every one of its 300 iterations, 4 of 18 rows
                         // active, and left with a stationarity residual of

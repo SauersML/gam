@@ -192,7 +192,10 @@ fn a_cli_forecast_refuses_a_bad_model_file_with_its_category() {
     scratch.gam(&of("model.json"));
     for (text, reason) in [
         ("not a saved model", "is not a model document"),
-        (r#"{"kind": "gam", "version": 1, "model": {}}"#, r#"of kind Some("gam")"#),
+        (
+            r#"{"kind": "gam", "version": 1, "model": {}}"#,
+            r#"of kind "gam""#,
+        ),
     ] {
         scratch.write("refused.json", text);
         let error = scratch.refusal(&of("refused.json"), Data);

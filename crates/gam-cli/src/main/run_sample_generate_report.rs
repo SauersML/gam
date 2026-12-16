@@ -1,4 +1,5 @@
 use super::*;
+use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::saved_model_summary;
 use gam::families::inference::summary_text::render_summary_text;
 use gam_predict::model_report::saved_model_report;
@@ -32,7 +33,7 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
         .out
         .unwrap_or_else(|| default_output_path_from_model(&args.model, ".posterior.csv"));
 
-    let names: Vec<String> = (0..nuts.samples.ncols()).map(|j| format!("beta_{j}")).collect();
+    let names = draw_names(&model, nuts.samples.ncols())?;
     let header: Vec<&str> = names.iter().map(String::as_str).collect();
     write_csv_table(&out, None, &header, nuts.samples.nrows(), |draw, record| {
         for &value in nuts.samples.row(draw) {
@@ -53,18 +54,19 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
             [nuts.posterior_mean_of(|row| row[j]), nuts.posterior_std[j], lower, upper]
         })
         .collect();
+    let width = names.iter().map(|name| name.chars().count()).fold(5, usize::max);
     cli_out!();
     cli_out!(
-        "  {:<10} {:>12} {:>12} {:>12} {:>12}",
+        "  {:<width$} {:>12} {:>12} {:>12} {:>12}",
         "coeff",
         "post_mean",
         "post_std",
         "ci_2.5%",
         "ci_97.5%"
     );
-    cli_out!("  {}", "-".repeat(62));
+    cli_out!("  {}", "-".repeat(width + 52));
     for (name, [mean, std, lower, upper]) in names.iter().zip(&summary) {
-        cli_out!("  {name:<10} {mean:>12.6} {std:>12.6} {lower:>12.6} {upper:>12.6}");
+        cli_out!("  {name:<width$} {mean:>12.6} {std:>12.6} {lower:>12.6} {upper:>12.6}");
     }
     cli_out!();
     cli_out!(

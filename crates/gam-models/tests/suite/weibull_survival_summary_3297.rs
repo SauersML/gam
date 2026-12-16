@@ -3,15 +3,11 @@
 //! of refusing the whole summary (and with it Python's `repr`).
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
-use gam_linalg::utils::splitmix64;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::saved_model_summary;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
+use gam_test_support::rng::TestRng;
 
 #[test]
 fn weibull_survival_summary_reports_no_scalar_dispersion_3297() {
@@ -19,14 +15,14 @@ fn weibull_survival_summary_reports_no_scalar_dispersion_3297() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let mut state = 0x3297u64;
+    let mut rng = TestRng::new(0x3297);
     let rows = (0..500)
         .map(|_| {
-            let age = 40.0 + 40.0 * next_unit(&mut state);
+            let age = 40.0 + 40.0 * rng.unit();
             let scale = (-(age - 60.0) / 20.0).exp() * 10.0;
-            let u = next_unit(&mut state).max(f64::MIN_POSITIVE);
+            let u = rng.unit();
             let latent = scale * (-u.ln()).powf(1.0 / 1.5);
-            let censor = 20.0 * next_unit(&mut state);
+            let censor = 20.0 * rng.unit();
             StringRecord::from(vec![
                 "0".to_string(),
                 format!("{:.17e}", latent.min(censor)),

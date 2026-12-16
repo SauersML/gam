@@ -27,6 +27,8 @@ pub(super) struct SearchProblem<'a> {
     /// The box ρ is searched in, which is also the box its certificate judges
     /// rails against (#2412, #2812).
     pub(super) domain: ResolvabilityDomain,
+    /// Where every term has lost its penalty: the domain's lower edge, or above it.
+    pub(super) least_penalized: Array1<f64>,
 }
 
 /// The certified Laplace optimum a search continues from under the #784
@@ -102,16 +104,25 @@ impl SearchProblem<'_> {
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
+        let face = self.least_penalized_face(certified.rho.view());
         probe_face_for_a_lower_basin(
             state,
             certified,
-            domain.lower.clone(),
+            face,
             |state, rho| state.compute_cost(rho),
             |state, start| {
                 let from_face = problem.clone().with_initial_rho(start);
                 run_over_rho(state, &from_face, analytic_hessian, corrected)
             },
         )
+    }
+
+    /// Where a lower basin than that of the optimum `rho` is looked for. The energy of a ridge
+    /// that ended below the least-penalized point would hide every gain of the others there.
+    fn least_penalized_face(&self, rho: ArrayView1<'_, f64>) -> Array1<f64> {
+        let mut face = self.least_penalized.clone();
+        face.zip_mut_with(&rho, |edge, &rho| *edge = edge.min(rho));
+        face
     }
 
     /// The one start of a ρ search: a restart's ρ, else the caller's, else the
@@ -156,7 +167,8 @@ impl SearchProblem<'_> {
         if k == 0 {
             return Ok((certified, None));
         }
-        let face = joint(&self.domain.lower, certified.rho.slice(s![k..]).to_vec());
+        let (rho, coordinates) = certified.rho.view().split_at(Axis(0), k);
+        let face = joint(&self.least_penalized_face(rho), coordinates.to_vec());
         probe_face_for_a_lower_basin(
             state,
             certified,

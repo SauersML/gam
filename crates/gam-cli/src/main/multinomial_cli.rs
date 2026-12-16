@@ -1,16 +1,20 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MultinomialFitRequest, MultinomialModelEnvelope, MultinomialPredictionIntervals,
-    MultinomialSavedModel, fit_penalized_multinomial_formula, is_saved_multinomial,
-    predict_multinomial_formula, predict_multinomial_formula_with_intervals,
+    MultinomialFitRequest, MultinomialPredictionIntervals, MultinomialSavedModel,
+    SAVED_MULTINOMIAL_KIND, fit_penalized_multinomial_formula, predict_multinomial_formula,
+    predict_multinomial_formula_with_intervals,
     predict_multinomial_formula_with_intervals_in_mode,
 };
+use gam_problem::saved_model::{saved_model_header, write_saved_model};
 
-/// Whether the file at `path` holds a multinomial model, read from its `model_class` alone. A file
-/// that cannot be read or parsed answers `false`: the caller's own load reports the real error.
+/// Whether the file at `path` holds a multinomial model, read from the header of the document. A
+/// file that cannot be read answers `false`: the caller's own load reports the error.
 pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| is_saved_multinomial(&bytes))
+    std::fs::read(path).is_ok_and(|bytes| {
+        saved_model_header(&bytes)
+            .is_ok_and(|header| header.kind.as_deref() == Some(SAVED_MULTINOMIAL_KIND))
+    })
 }
 
 /// Reject a multinomial model at the entry of a post-fit command that has no
@@ -31,26 +35,13 @@ pub(crate) fn reject_multinomial_model(path: &Path, command: &str) -> Result<(),
 fn load_multinomial_model(path: &Path) -> Result<MultinomialSavedModel, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed to read multinomial model '{}': {e}", path.display()))?;
-    let envelope = MultinomialModelEnvelope::from_json_bytes(&bytes).map_err(|e| {
-        format!(
-            "failed to parse multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
-    Ok(envelope.saved)
+    MultinomialSavedModel::from_saved_bytes(&bytes)
+        .map_err(|e| format!("failed to parse multinomial model '{}': {e}", path.display()))
 }
 
-fn write_multinomial_model(path: &Path, saved: MultinomialSavedModel) -> Result<(), String> {
-    let bytes = MultinomialModelEnvelope::new(saved)
-        .map_err(|e| e.to_string())?
-        .to_json_bytes()
-        .map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| {
-        format!(
-            "failed to write multinomial model '{}': {e}",
-            path.display()
-        )
-    })?;
+fn write_multinomial_model(path: &Path, saved: &MultinomialSavedModel) -> Result<(), String> {
+    let bytes = saved.to_saved_bytes().map_err(|e| e.to_string())?;
+    write_saved_model(path, &bytes).map_err(|e| e.to_string())?;
     cli_out!("saved model: {}", path.display());
     Ok(())
 }
@@ -137,7 +128,7 @@ pub(crate) fn run_fit_multinomial(
     );
 
     print_multinomial_fit_summary(&saved);
-    write_multinomial_model(out, saved)
+    write_multinomial_model(out, &saved)
 }
 
 /// `gam predict` on a multinomial model: one `prob_<class>` column per class, the posterior mean of

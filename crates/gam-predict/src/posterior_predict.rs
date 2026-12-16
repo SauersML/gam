@@ -398,7 +398,7 @@ mod tests {
                 ..FitConfig::default()
             }),
             (&noisy, FitConfig {
-                transformation_normal: true,
+                family: Some("transformation-normal".to_string()),
                 ..FitConfig::default()
             }),
         ];

@@ -67,7 +67,7 @@ fn frontend_request_metadata_parity_2470() {
         FittedModel::load_from_path(&scratch.path("cli_model.gam")).expect("load the model");
     let cli = cli_model.payload();
 
-    // Route B: the shared service the Python binding's `fit_dataset` calls, in
+    // Route B: the shared service the Python binding's `fit_table` calls, in
     // process, on the same document and the same table.
     let resolved = parse_fit_request_json(REQUEST_JSON).expect("resolve fit request document");
     let dataset =

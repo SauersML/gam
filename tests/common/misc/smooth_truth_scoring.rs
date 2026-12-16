@@ -15,8 +15,13 @@
 //! the fit is *exactly* the fit of the in-span truth `f_B`. The part of `f`
 //! the basis cannot express (a step, an endpoint pin the truth violates, a
 //! too-small basis) is the basis's own approximation floor `‖f_B − f‖`,
-//! which no estimator in this basis can undo, and it is reported but not
-//! charged to the fit. When the basis expresses `f`, `f_B = f`.
+//! which no estimator in this basis can undo. It is reported and not charged to
+//! the fit: a caller whose basis should express the truth has to bound it.
+//! When the basis expresses `f`, `f_B = f`.
+//!
+//! With more columns than independent rows many `β_B` give the same values at
+//! the rows and different ones at the probes. The equation above holds for each,
+//! so `f_B` is the one closest to `f` at the probes.
 //!
 //! **The gate.** The fit's Bayesian band must cover `f_B` across the
 //! function (Nychka 1988; Marra & Wood 2012). With the smoothing-corrected
@@ -31,11 +36,11 @@
 
 use gam::data::EncodedDataset;
 use gam::linalg::faer_ndarray::FaerSvd;
-use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
+use gam::test_support::calibration::audit_across_function_coverage;
+use gam::test_support::reference::rmse;
 use gam::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
-use gam_math::probability::chi_square_quantile;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Axis};
 
 /// Declared family-wise false-alarm rate of one truth-scoring test; a test
 /// that scores several cases splits it over them (Bonferroni).
@@ -66,44 +71,42 @@ pub fn probe_matrix(rows: &[Vec<f64>]) -> Array2<f64> {
     m
 }
 
-/// Densify a design operator by applying it to each unit coefficient vector.
-fn dense<D: LinearOperator + ?Sized>(design: &D, p: usize) -> Array2<f64> {
-    let mut x = Array2::<f64>::zeros((design.nrows(), p));
-    for j in 0..p {
-        let mut e_j = Array1::<f64>::zeros(p);
-        e_j[j] = 1.0;
-        x.column_mut(j).assign(&design.apply(&e_j));
-    }
-    x
-}
-
-/// Coefficients of the unpenalized least-squares projection of `y` (one
-/// value per training row) onto the fit's own training design: the
-/// minimum-norm solution through the SVD, so a rank-deficient design is
-/// projected, not regularized.
-fn least_squares_projection(fit: &StandardFitResult, y: &[f64]) -> Result<Array1<f64>, String> {
-    let p = fit.fit.beta.len();
-    let x = dense(&fit.design.design, p);
-    let (u, sv, vt) = x
-        .svd(true, true)
-        .map_err(|e| format!("training design SVD: {e:?}"))?;
+/// The least-squares solution of smallest norm of `x β = y`, and an
+/// orthonormal basis, by rows, of the directions of `β` that `x` sees: those
+/// with a singular value above the rounding error of a matrix of norm `size`.
+fn least_squares(
+    x: &Array2<f64>,
+    y: &Array1<f64>,
+    size: f64,
+) -> Result<(Array1<f64>, Array2<f64>), String> {
+    let (u, sv, vt) = x.svd(true, true).map_err(|e| format!("SVD of a design: {e:?}"))?;
     let (u, vt) = (u.ok_or("SVD returned no U")?, vt.ok_or("SVD returned no Vᵀ")?);
-    // Singular values below the design's own rounding floor are the
-    // numerical null space of X; the projection leaves them out.
-    let floor = sv[0] * f64::EPSILON * x.nrows().max(p) as f64;
-    let uty = u.t().dot(&Array1::from(y.to_vec()));
-    let mut coef = Array1::<f64>::zeros(p);
-    for (k, &s) in sv.iter().enumerate() {
-        if s > floor {
-            coef.scaled_add(uty[k] / s, &vt.row(k));
-        }
+    let floor = size * f64::EPSILON * x.nrows().max(x.ncols()) as f64;
+    let seen: Vec<usize> = (0..sv.len()).filter(|&k| sv[k] > floor).collect();
+    let mut solution = Array1::zeros(x.ncols());
+    for &k in &seen {
+        solution.scaled_add(u.column(k).dot(y) / sv[k], &vt.row(k));
     }
-    Ok(coef)
+    Ok((solution, vt.select(Axis(0), &seen)))
 }
 
-fn rms(v: impl Iterator<Item = f64>) -> f64 {
-    let (sum, n) = v.fold((0.0, 0usize), |(s, n), x| (s + x * x, n + 1));
-    (sum / n as f64).sqrt()
+/// The coefficients `β_B`: the projection of `train_truth` onto the training
+/// design, and among its solutions the one closest to `truth` at the rows of
+/// `probes`.
+fn best_coefficients(
+    train: &Array2<f64>,
+    train_truth: &[f64],
+    probes: &Array2<f64>,
+    truth: &[f64],
+) -> Result<Array1<f64>, String> {
+    let norm = |x: &Array2<f64>| x.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let (best, seen) = least_squares(train, &Array1::from(train_truth.to_vec()), norm(train))?;
+    if seen.nrows() == train.ncols() {
+        return Ok(best);
+    }
+    let unseen = probes - &probes.dot(&seen.t()).dot(&seen);
+    let left = Array1::from(truth.to_vec()) - probes.dot(&best);
+    Ok(best + least_squares(&unseen, &left, norm(probes))?.0)
 }
 
 /// The coverage verdict of one fit against its truth.
@@ -117,6 +120,8 @@ pub struct Coverage {
     pub rmse: f64,
     /// RMS of `f_B − f` over the probes (the basis's approximation floor).
     pub floor: f64,
+    /// RMS of the standard errors of `f̂` over the probes.
+    pub error: f64,
 }
 
 impl Coverage {
@@ -129,8 +134,8 @@ impl std::fmt::Display for Coverage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Q={:.3} (E=1, bound={:.3}) rmse(f̂−f)={:.4} floor rmse(f_B−f)={:.4}",
-            self.q, self.bound, self.rmse, self.floor
+            "Q={:.3} (E=1, bound={:.3}) rmse(f̂−f)={:.4} floor rmse(f_B−f)={:.4} se={:.4}",
+            self.q, self.bound, self.rmse, self.floor, self.error
         )
     }
 }
@@ -146,42 +151,24 @@ pub fn truth_coverage(
     alpha: f64,
 ) -> Result<Coverage, String> {
     let beta = &fit.fit.beta;
-    let p = beta.len();
     let cov = fit
         .fit
         .beta_covariance_corrected()
         .ok_or("fit carries no smoothing-corrected posterior covariance")?;
     let design = build_term_collection_design(probes.view(), &fit.resolvedspec)
         .map_err(|e| format!("design rebuild at probes: {e}"))?;
-    let x = dense(&design.design, p);
+    let x = design.design.to_dense();
     let eta = x.dot(beta);
-    let best = x.dot(&least_squares_projection(fit, train_truth)?);
-    let c = x.dot(cov).dot(&x.t());
-    let n_probe = truth.len();
-    let s: Vec<f64> = (0..n_probe).map(|i| c[[i, i]].sqrt()).collect();
-    if let Some(i) = (0..n_probe).find(|&i| !(eta[i].is_finite() && s[i].is_finite() && s[i] > 0.0))
-    {
-        return Err(format!(
-            "probe {i}: posterior mean {} with standard error {}",
-            eta[i], s[i]
-        ));
-    }
-    let q = (0..n_probe)
-        .map(|i| ((eta[i] - best[i]) / s[i]).powi(2))
-        .sum::<f64>()
-        / n_probe as f64;
-    let mut tr_r2 = 0.0;
-    for i in 0..n_probe {
-        for j in 0..n_probe {
-            tr_r2 += (c[[i, j]] / (s[i] * s[j])).powi(2);
-        }
-    }
-    let g = tr_r2 / (n_probe * n_probe) as f64;
+    let train = fit.design.design.to_dense();
+    let best = x.dot(&best_coefficients(&train, train_truth, &x, truth)?);
+    let missed = &eta - &best;
+    let band = audit_across_function_coverage(missed.view(), x.view(), cov.view(), alpha);
     Ok(Coverage {
-        q,
-        bound: g * chi_square_quantile(1.0 - alpha, 1.0 / g),
-        rmse: rms((0..n_probe).map(|i| eta[i] - truth[i])),
-        floor: rms((0..n_probe).map(|i| best[i] - truth[i])),
+        q: band.q,
+        bound: band.bound,
+        rmse: rmse(&eta.to_vec(), truth),
+        floor: rmse(&best.to_vec(), truth),
+        error: ((x.dot(cov) * &x).sum() / truth.len() as f64).sqrt(),
     })
 }
 

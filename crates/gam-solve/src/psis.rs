@@ -316,6 +316,22 @@ mod tests {
         );
     }
 
+    /// The shape is drawn towards 0.5 at the end. The scale once came from the shape after that,
+    /// which is positive here, and was negative. Such a tail, which ends, had no fit (#1655).
+    #[test]
+    fn a_tail_that_ends_is_fitted_1655() {
+        let tail: Vec<f64> =
+            (0..20).map(|i| gpd_sample((f64::from(i) + 0.5) / 20.0, -0.2, 0.5)).collect();
+        let (shape, scale) = fit_gpd_moments(&tail).expect("a fit");
+        assert!(shape.is_finite() && shape < 0.5, "the shape {shape}");
+        assert!(scale.is_finite() && scale > 0.0, "the scale {scale}");
+        // Of 400 weights 20 are the tail.
+        let mut weights = vec![1.0; 380];
+        weights.extend(tail.iter().map(|excess| 1.0 + excess));
+        let found = pareto_smooth_weights(&weights).expect("a fit").shape;
+        assert!(matches!(found, WeightTailShape::Pareto(shape) if shape < 0.5), "{found:?}");
+    }
+
     #[test]
     fn pareto_smoothing_preserves_nontail_and_reports_heavy_tail() {
         // A flat block of baseline weights plus a genuine GPD(k=0.7) tail. The
