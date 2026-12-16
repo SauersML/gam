@@ -392,14 +392,8 @@ pub(crate) fn smoothing_correction_gram(factor: &Array2<f64>) -> Array2<f64> {
 /// The eigensolver's own backward error, expressed as a **curvature
 /// resolution** under Weyl's law (#2690).
 ///
-/// `matrix` here is an ANALYTICALLY formed symmetric matrix, so the applicable
-/// law is [`gam_linalg::curvature_resolution::CurvatureLaw::AnalyticWeyl`]:
-/// there is no step and no `1/h²` amplification, and the resolution of an
-/// eigenvalue is `‖δH‖₂`, the perturbation the returned eigenpairs are exact
-/// for. The finite-difference law `(2/√3)·√(ε_f·M₄)` — the other half of #2690
-/// — governs a curvature differenced from criterion VALUES and must never be
-/// applied here; routing this through the shared constructor is what records
-/// that choice at every comparison site.
+/// `matrix` is an analytically formed symmetric matrix, so the resolution of an eigenvalue
+/// is `‖δH‖₂`, the perturbation the returned eigenpairs are exact for.
 ///
 /// The measured quantity is `max_i ‖H v_i − σ_i v_i‖₂`, a certified `‖δH‖₂` for
 /// the eigenpairs as returned — exactly Weyl's perturbation, computed rather
