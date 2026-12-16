@@ -183,7 +183,7 @@ def test_an_option_without_its_companion_is_a_formula_error():
 @pytest.mark.parametrize("option", ["weights", "offset", "noise_offset", "z_column"])
 def test_an_array_in_place_of_a_column_name_is_named(option):
     frame = _categorical_frame()
-    with pytest.raises(TypeError, match=f"{option} takes the name of a column .* not a ndarray"):
+    with pytest.raises(TypeError, match=f"{option} must be the name of a column .* not a ndarray"):
         gamfit.fit(frame, "y ~ s(x)", **{option: np.ones(len(frame))})
 
 

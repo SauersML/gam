@@ -8,7 +8,7 @@ prescribe for exactly this situation.
         ``Model.check(data)`` reports missing columns directly and returns
         schema encoder failures as issues **without raising**
 
-    docs/exceptions.md:178-186 and docs/cookbook.md:321-330 (identical recipe)
+    docs/exceptions.md
         def safe_predict(model, data):
             check = model.check(data)
             if not check.ok:

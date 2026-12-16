@@ -115,7 +115,8 @@ def _column(option: str, name: Any) -> str:
     if isinstance(name, str):
         return name
     raise TypeError(
-        f"{option} takes the name of a column of the table, not a {type(name).__name__}"
+        f"{option} must be the name of a column in the data, not a {type(name).__name__}; "
+        "add the values to the data as a column"
     )
 
 

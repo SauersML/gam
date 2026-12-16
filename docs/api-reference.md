@@ -33,389 +33,165 @@ Everything else lives in a public submodule, imported on first access
 ## Entry points
 
 ::: gamfit.fit
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.load
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.loads
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.competing_risks_cif
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.compare_models
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.inference.cross_fit_shared_precision_groups
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.validate_formula
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.build_info
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.cuda.cuda_diagnostics
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.cuda.cuda_subprocess_env
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Fitted model
 
 ::: gamfit.Model
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
-      filters:
-        - "!^_"
-        - "^__init__$"
-        - "^__repr__$"
 
 ::: gamfit.results.SurvivalPrediction
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.PredictionResult
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.CompetingRisksPrediction
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.CompetingRisksCIF
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.PartialEffect
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.AxisLevels
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.MultinomialModel
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.MultinomialPrediction
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ## Posterior sampling
 
 ::: gamfit.results.SamplingConfig
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.results.PosteriorSamples
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ::: gamfit.results.PosteriorPredictive
-    options:
-      show_root_heading: true
-      heading_level: 3
-      members_order: source
 
 ## Diagnostics and metadata
 
 ::: gamfit.results.Summary
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.results.Diagnostics
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.results.SchemaCheck
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.results.SchemaIssue
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.results.FormulaValidation
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.inference.SharedPrecisionGroup
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Ridge primitives
 
 ::: gamfit.reml.gaussian_weighted_ridge
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.reml.gaussian_weighted_ridge_batch
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Gaussian REML primitives
 
 ::: gamfit.reml.gaussian_reml_fit
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.reml.gaussian_reml_fit_batched
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.reml.gaussian_reml_fit_blocks
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.reml.gaussian_reml_fit_blocks_orthogonal
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.reml.gaussian_reml_fit_constrained
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Smooth term builders
 
 ::: gamfit.smooth.Smooth
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.BSpline
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.TensorBSpline
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.Duchon
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.Matern
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.Sphere
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.MeasureJet
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.smooth.Pca
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.results.TermBlock
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Manifolds
 
 ::: gamfit.manifolds
     options:
       show_root_heading: false
-      heading_level: 3
-      inherited_members: false
 
 ## scikit-learn integration
 
 ::: gamfit.sklearn.GAMRegressor
-    options:
-      show_root_heading: true
-      heading_level: 3
-      inherited_members: false
 
 ::: gamfit.sklearn.GAMClassifier
-    options:
-      show_root_heading: true
-      heading_level: 3
-      inherited_members: false
 
 ## Exceptions
 
 See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
 
 ::: gamfit.errors.GamfitError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.FormulaError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.DataError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.ConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.NotFittedError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.InternalError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.RustExtensionUnavailableError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.ColumnNotFoundError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.errors.SchemaMismatchError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Topology selection
 
 ::: gamfit.topology.TopologySelection
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.topology.RankedTopology
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.topology.TopologyCandidateFailure
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.topology.TopologySelectionError
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.topology.select_topology
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Staged coordinates
 
 ::: gamfit.CtnStage1
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ## Response geometry
 
 ::: gamfit.ResponseGeometryModel
-    options:
-      show_root_heading: true
-      heading_level: 3
-      inherited_members: false
 
 ::: gamfit.response_geometry.clr
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.response_geometry.estimate_curvature
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.response_geometry.CurvatureEstimate
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.response_geometry.simplex_frechet_mean
-    options:
-      show_root_heading: true
-      heading_level: 3
 
 ::: gamfit.response_geometry.sphere_frechet_mean
-    options:
-      show_root_heading: true
-      heading_level: 3
