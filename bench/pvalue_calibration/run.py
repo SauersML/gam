@@ -39,7 +39,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import os
 import platform
 import sys
 import tempfile
@@ -158,10 +157,6 @@ def run_chunk(
     return out
 
 
-def default_jobs() -> int:
-    return isolated.cores()
-
-
 def default_memcap_mb(jobs: int) -> float:
     return psutil.virtual_memory().total / 2**20 / 2 / jobs
 
@@ -266,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--jobs",
         type=int,
-        default=default_jobs(),
+        default=isolated.cores(),
         help="worker processes at a time (default: one per CPU)",
     )
     ap.add_argument(
