@@ -227,6 +227,11 @@
   sets. The certificate now follows the criterion both ways along every smoothing parameter whose
   slope and curvature show no minimum, all of them together, and a lower value starts the search
   again from there. A smoothing parameter whose optimum is infinite stays certified.
+  **Some fits take longer.** Four fits with a flexible link took 1.2 to 2.8 times as long with an
+  earlier version of this change, because each step of their outer loop follows the criterion
+  again; it found nothing lower there. A default basis is enlarged only from a fit whose
+  certificate bounds its error, and more fits have that bound now: `y ~ s(x)` on 100,000 rows took
+  4 and 45 s instead of 1 (one run each), with an RMSE of 0.013 and 0.009 instead of 0.073 and 0.071.
 - **The smoothing criterion keeps every coefficient direction it can resolve.** At a very small or
   very large smoothing parameter a direction could fall below the rounding of the largest
   eigenvalue and was left out, which moved the criterion. On 300 rows with one outlier at
