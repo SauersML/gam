@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from ._binding import rust_module
 from ._calibrated_slope import normalize_ctn_stage1
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._model import Model
 from ._tables import normalize_table
 

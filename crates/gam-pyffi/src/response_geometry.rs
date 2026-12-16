@@ -30,7 +30,7 @@ impl PyResponseGeometryModel {
             py,
             "loading a response-geometry model",
             move || ResponseGeometryModel::from_saved_bytes(&saved),
-            |_, error| saved_document_error_to_pyerr(error),
+            saved_document_error_to_pyerr,
         )?;
         Ok(Self {
             model: Arc::new(model),
@@ -67,14 +67,14 @@ impl PyResponseGeometryModel {
         headers: Vec<String>,
         rows: PyRef<'py, PyEncodedTable>,
     ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
-        rows.require_headers(&headers).map_err(py_value_error)?;
         let model = Arc::clone(&self.model);
-        let source = rows.dataset.clone();
-        let (response, tangent) =
-            detach_predict_result(py, "response-geometry prediction", move || {
-                let dataset = dataset_with_model_schema_from_encoded(model.template(), &source)?;
-                Ok(model.predict(dataset)?)
-            })?;
+        let dataset = rows.for_model(py, &headers, model.template())?;
+        let (response, tangent) = detach_typed_py_result(
+            py,
+            "response-geometry prediction",
+            move || model.predict(dataset),
+            DataError::new_err,
+        )?;
         Ok((response.into_pyarray(py), tangent.into_pyarray(py)))
     }
 }
@@ -109,9 +109,9 @@ fn fit_response_geometry_table<'py>(
         py,
         "fit_response_geometry_table",
         move || fit_response_geometry(&dataset, &formula, &request, &config_json),
-        |py, error| match error {
+        |error| match error {
             ResponseGeometryError::Invalid(message) => py_value_error(message),
-            ResponseGeometryError::Fit(error) => workflow_error_to_pyerr(py, error),
+            ResponseGeometryError::Fit(error) => workflow_error_to_pyerr(error),
             ResponseGeometryError::Engine(error) => estimation_error_to_pyerr(error),
             ResponseGeometryError::Saved(error) => saved_document_error_to_pyerr(error),
         },

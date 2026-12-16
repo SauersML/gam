@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from ._exceptions import FormulaError
+from .errors import FormulaError
 
 
 @dataclass(frozen=True)

@@ -46,7 +46,6 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from ._api import (
     CtnStage1,
     build_info,
-    explain_error,
     fit,
     fit_array,
     load,
@@ -70,7 +69,6 @@ __all__ = [
     "build_info",
     "compare_models",
     "competing_risks_cif",
-    "explain_error",
     "fit",
     "fit_array",
     "fit_event_history",

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ._binding import rust_module
-from ._exceptions import DataError, FormulaError
+from .errors import DataError, FormulaError
 from ._fit_request import fit_request, fit_table, jsonable
 from ._model import Model
 from ._tables import coerce_numeric_vector, normalize_table, table_columns

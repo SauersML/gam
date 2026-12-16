@@ -18,7 +18,7 @@ from numpy.typing import NDArray
 
 from ._binding import rust_module
 from ._diagnostics import Diagnostics
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._partial_effect import PartialEffect
 from ._sampling import PosteriorSamples
 from ._schema import SchemaCheck
@@ -217,7 +217,7 @@ class Model:
             broken by one independent uniform per prediction row. Numerical
             uncertainty is enclosed conservatively. Offsets are honoured. A model
             fitted with prior
-            weights raises ``InvalidConfigurationError``: the candidate point
+            weights raises ``FormulaError``: the candidate point
             has no weight, so use ``calibration=`` (split conformal) instead.
             The saved model carries only the ``p x p`` frozen penalty and its
             smoothing-parameter count, never per-row training data, so the
@@ -1082,7 +1082,7 @@ class Model:
             raise FormulaError(f"n_draws must be >= 1, got {n_draws}")
         headers, rows, _ = self._table(data)
         return rust_module().generative_replicates(
-            self._prediction_model, headers, rows, n_draws, int(seed)
+            self._prediction_model, headers, rows, 0, n_draws, int(seed)
         )
 
     def iter_replicates(
@@ -1138,7 +1138,7 @@ class Model:
         def chunks() -> Iterator[NDArray[np.float64]]:
             for draw_start in range(0, n_draws, chunk_size):
                 draw_count = min(chunk_size, n_draws - draw_start)
-                chunk = ffi.generative_replicate_chunk(
+                yield ffi.generative_replicates(
                     self._prediction_model,
                     headers,
                     rows,
@@ -1146,7 +1146,6 @@ class Model:
                     draw_count,
                     int(seed),
                 )
-                yield np.asarray(chunk, dtype=np.float64)
 
         return chunks()
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from ._diagnostics import Diagnostics
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._matplotlib import pyplot
 from ._tables import coerce_numeric_vector, table_columns
 

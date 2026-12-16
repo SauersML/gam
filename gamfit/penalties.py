@@ -26,7 +26,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from ._binding import rust_module
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._fit_request import jsonable
 from ._frame import call, library, to_numpy
 

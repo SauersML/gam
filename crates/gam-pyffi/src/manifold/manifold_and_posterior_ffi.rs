@@ -8,12 +8,11 @@ struct PosteriorPredictResult {
     family_kind: String,
 }
 
-fn posterior_predict_encoded_table_impl(
+fn posterior_predict_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    dataset: EncodedDataset,
     samples: Array2<f64>,
 ) -> Result<PosteriorPredictResult, String> {
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let col_map = dataset.column_map();
     let prediction = gam_predict::predict_posterior_draws(
         &model,
@@ -32,13 +31,12 @@ fn posterior_predict_encoded_table_impl(
     })
 }
 
-fn sample_encoded_table_impl(
+fn sample_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    dataset: EncodedDataset,
     samples: Option<usize>,
     seed: Option<u64>,
 ) -> Result<SamplePayload, String> {
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let cfg = resolve_nuts_config(&model, samples, seed);
     let col_map = dataset.column_map();
     let training_headers = model.training_headers.as_ref();

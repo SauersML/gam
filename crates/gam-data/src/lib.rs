@@ -327,7 +327,7 @@ pub enum DataError {
     /// non-finite numeric value, a missing categorical label, or a label the
     /// training data never had. Structured so every front end routes it by
     /// variant rather than by message: at predict time Python raises
-    /// `PredictInputError` and the CLI prints the same text and advice.
+    /// `DataError` and the CLI prints the same text and advice.
     InvalidCell {
         /// The column holding the cell.
         column: String,

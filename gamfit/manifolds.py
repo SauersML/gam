@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from ._binding import rust_module
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._frame import call
 
 __all__ = [

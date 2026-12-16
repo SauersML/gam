@@ -45,9 +45,7 @@ print(gamfit.build_info())
 ```
 
 `build_info()` returns a dict. `available: True` means the Rust
-extension loaded. On `available: False`, inspect the `reason` field;
-`gamfit.explain_error(exc)` gives hints for exceptions raised by
-Rust-backed calls.
+extension loaded. On `available: False`, inspect the `reason` field.
 
 ## First model
 

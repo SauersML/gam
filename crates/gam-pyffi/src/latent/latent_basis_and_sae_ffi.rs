@@ -36,13 +36,9 @@ fn fit_multinomial_dataset(
     dataset: &EncodedDataset,
     formula: &str,
     fit_config: &FitConfig,
-) -> PyResult<Vec<u8>> {
-    let automatic =
-        gam::families::fit_orchestration::expand_automatic_fit_formula(formula, dataset, fit_config)
-            .map_err(|err| py_value_error(err.to_string()))?;
-    // Typed engine path: `EstimationError` → matching `gamfit.*Error`
-    // subclass via `estimation_error_to_pyerr` (issue #343). The request
-    // carries the same defaults the CLI's `run_fit_multinomial` uses.
+) -> Result<Vec<u8>, WorkflowError> {
+    use gam::families::fit_orchestration::{FitFailure, expand_automatic_fit_formula};
+    let automatic = expand_automatic_fit_formula(formula, dataset, fit_config)?;
     let saved = gam::families::multinomial::fit_penalized_multinomial_formula(
         &gam::families::multinomial::MultinomialFitRequest::new(
             dataset,
@@ -50,11 +46,11 @@ fn fit_multinomial_dataset(
             fit_config,
         ),
     )
-    .map_err(estimation_error_to_pyerr)?;
-    MultinomialModelEnvelope::new(saved)
-        .map_err(estimation_error_to_pyerr)?
-        .to_json_bytes()
-        .map_err(estimation_error_to_pyerr)
+    .map_err(FitFailure::from)?;
+    let bytes = MultinomialModelEnvelope::new(saved)
+        .and_then(|envelope| envelope.to_json_bytes())
+        .map_err(FitFailure::from)?;
+    Ok(bytes)
 }
 
 /// Predict class probabilities for a saved multinomial model. The returned
@@ -68,13 +64,9 @@ fn predict_multinomial_formula_pyfunc<'py>(
 ) -> PyResult<Py<PyArray2<f64>>> {
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
-    let probs = detach_pyresult(py, "predict_multinomial_formula", move || {
-        let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)
-            .map_err(estimation_error_to_pyerr)?;
-        // Typed engine path: `EstimationError` → matching `gamfit.*Error`
-        // subclass via `estimation_error_to_pyerr` (issue #343).
+    let probs = detach_estimation_result(py, "predict_multinomial_formula", move || {
+        let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)?;
         gam::families::multinomial::predict_multinomial_formula(&envelope.saved, &dataset)
-            .map_err(estimation_error_to_pyerr)
     })?;
     Ok(probs.into_pyarray(py).unbind())
 }
@@ -100,15 +92,13 @@ fn predict_multinomial_intervals_pyfunc<'py>(
 ) -> PyResult<Py<PyDict>> {
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
-    let intervals = detach_pyresult(py, "predict_multinomial_intervals", move || {
-        let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)
-            .map_err(estimation_error_to_pyerr)?;
+    let intervals = detach_estimation_result(py, "predict_multinomial_intervals", move || {
+        let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)?;
         gam::families::multinomial::predict_multinomial_formula_with_intervals(
             &envelope.saved,
             &dataset,
             level,
         )
-        .map_err(estimation_error_to_pyerr)
     })?;
     let out = PyDict::new(py);
     out.set_item("level", intervals.level)?;
@@ -169,20 +159,18 @@ fn posterior_predict_multinomial_pyfunc<'py>(
 ) -> PyResult<Py<PyDict>> {
     rows.require_headers(&headers).map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
-    let (draws, class_levels) = detach_pyresult(py, "posterior_predict_multinomial", move || {
-        let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)
-            .map_err(estimation_error_to_pyerr)?;
-        let draws = gam::families::multinomial::posterior_predict_multinomial_formula(
-            &envelope.saved,
-            &dataset,
-            n_draws,
-            seed,
-        )
-        .map_err(estimation_error_to_pyerr)?;
-        // Map u32 class indices to i64 for a natural numpy integer dtype.
-        let draws_i64 = draws.mapv(|v| v as i64);
-        Ok((draws_i64, envelope.saved.class_levels.clone()))
-    })?;
+    let (draws, class_levels) =
+        detach_estimation_result(py, "posterior_predict_multinomial", move || {
+            let envelope = MultinomialModelEnvelope::from_json_bytes(&model_bytes)?;
+            let draws = gam::families::multinomial::posterior_predict_multinomial_formula(
+                &envelope.saved,
+                &dataset,
+                n_draws,
+                seed,
+            )?;
+            // Map u32 class indices to i64 for a natural numpy integer dtype.
+            Ok((draws.mapv(i64::from), envelope.saved.class_levels))
+        })?;
     let out = PyDict::new(py);
     out.set_item("draws", draws.into_pyarray(py))?;
     out.set_item("class_levels", class_levels)?;

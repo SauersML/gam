@@ -8,7 +8,7 @@ topical guides for narrative explanations.
 `import gamfit` exposes only the fit / load entry points and the fitted-model
 classes (`gamfit.__all__`):
 
-`fit`, `fit_array`, `load`, `loads`, `validate_formula`, `explain_error`,
+`fit`, `fit_array`, `load`, `loads`, `validate_formula`,
 `compare_models`, `build_info`, `competing_risks_cif`, `fit_event_history`,
 `fit_joint_event_model`, `load_joint_event_model`, `Model`,
 `MultinomialModel`, `ResponseGeometryModel`, `EventHistoryModel`,
@@ -86,11 +86,6 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
 
 ::: gamfit.cuda.cuda_subprocess_env
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.explain_error
     options:
       show_root_heading: true
       heading_level: 3
@@ -380,152 +375,7 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.errors.BasisError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.CalibratorError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.errors.ColumnNotFoundError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.DictionaryConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.EigendecompositionError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitInputError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitInvariantError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitNumericalError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.FitSeedError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.GeometryError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.GradientUnavailableError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.HessianNotPositiveDefiniteError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.IllConditionedError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InnerModeConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.IntegrationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InvalidConfigurationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InvalidInputError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.InvalidSpecificationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.LayoutError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.LinearSystemSolveError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.MissingDependencyError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.ModelOverparameterizedError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.MonotoneRootError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.ParameterConstraintError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PenaltySpectrumError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PerfectSeparationError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PirlsConvergenceError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.PredictionError
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.errors.RemlConvergenceError
     options:
       show_root_heading: true
       heading_level: 3

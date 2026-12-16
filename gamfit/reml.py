@@ -243,7 +243,7 @@ def gaussian_reml_optimize_latent(
 
     Raises
     ------
-    gamfit.errors.RemlConvergenceError
+    gamfit.errors.ConvergenceError
         If ``max_iter`` iterations do not reach ``grad_tol``. The error has the three gradient
         norms, the ``reml_score`` and the last coordinates ``checkpoint_t``. To go on, pass
         ``checkpoint_t`` as ``t`` and ``grad_t_norm_init`` as ``stationarity_reference``.

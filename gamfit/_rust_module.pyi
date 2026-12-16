@@ -19,43 +19,13 @@ from numpy.typing import ArrayLike, NDArray
 from . import _rust
 
 class RustModule(Protocol):
-    BasisError: type[_rust.BasisError]
-    CalibratorError: type[_rust.CalibratorError]
     ColumnNotFoundError: type[_rust.ColumnNotFoundError]
     ConvergenceError: type[_rust.ConvergenceError]
     DataError: type[_rust.DataError]
-    DictionaryConvergenceError: type[_rust.DictionaryConvergenceError]
-    EigendecompositionError: type[_rust.EigendecompositionError]
-    FitConvergenceError: type[_rust.FitConvergenceError]
-    FitInputError: type[_rust.FitInputError]
-    FitInvariantError: type[_rust.FitInvariantError]
-    FitNumericalError: type[_rust.FitNumericalError]
-    FitSeedError: type[_rust.FitSeedError]
     FormulaError: type[_rust.FormulaError]
     GamfitError: type[_rust.GamfitError]
-    GeometryError: type[_rust.GeometryError]
-    GradientUnavailableError: type[_rust.GradientUnavailableError]
-    HessianNotPositiveDefiniteError: type[_rust.HessianNotPositiveDefiniteError]
-    IllConditionedError: type[_rust.IllConditionedError]
-    InnerModeConvergenceError: type[_rust.InnerModeConvergenceError]
-    IntegrationError: type[_rust.IntegrationError]
     InternalError: type[_rust.InternalError]
-    InvalidConfigurationError: type[_rust.InvalidConfigurationError]
-    InvalidInputError: type[_rust.InvalidInputError]
-    InvalidSpecificationError: type[_rust.InvalidSpecificationError]
-    LayoutError: type[_rust.LayoutError]
-    LinearSystemSolveError: type[_rust.LinearSystemSolveError]
-    MissingDependencyError: type[_rust.MissingDependencyError]
-    ModelOverparameterizedError: type[_rust.ModelOverparameterizedError]
-    MonotoneRootError: type[_rust.MonotoneRootError]
     NotFittedError: type[_rust.NotFittedError]
-    ParameterConstraintError: type[_rust.ParameterConstraintError]
-    PenaltySpectrumError: type[_rust.PenaltySpectrumError]
-    PerfectSeparationError: type[_rust.PerfectSeparationError]
-    PirlsConvergenceError: type[_rust.PirlsConvergenceError]
-    PredictInputError: type[_rust.PredictInputError]
-    PredictionError: type[_rust.PredictionError]
-    RemlConvergenceError: type[_rust.RemlConvergenceError]
     SchemaMismatchError: type[_rust.SchemaMismatchError]
     _BatchedGaussianRemlState: type[_rust._BatchedGaussianRemlState]
     _BlockGaussianRemlState: type[_rust._BlockGaussianRemlState]
@@ -163,9 +133,7 @@ class RustModule(Protocol):
     @staticmethod
     def gaussian_weighted_ridge_batch(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, weights: ArrayLike, ridge_lambda: float, row_counts: ArrayLike | None = ...) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
     @staticmethod
-    def generative_replicate_chunk(model: _rust._FittedModel, headers: Sequence[str], rows: _rust._EncodedTable, draw_start: int, n_draws: int, seed: int) -> Any: ...
-    @staticmethod
-    def generative_replicates(model: _rust._FittedModel, headers: Sequence[str], rows: _rust._EncodedTable, n_draws: int, seed: int) -> Any: ...
+    def generative_replicates(model: _rust._FittedModel, headers: Sequence[str], rows: _rust._EncodedTable, first_draw: int, n_draws: int, seed: int) -> NDArray[np.float64]: ...
     @staticmethod
     def glm_full_conformal(design: NDArray[np.float64], response: NDArray[np.float64], s_lambda: NDArray[np.float64], x_star: NDArray[np.float64], family: str, alpha: float, theta: float | None = ..., offset: NDArray[np.float64] | None = ..., offset_star: float = ...) -> dict[Any, Any]: ...
     @staticmethod

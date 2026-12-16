@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from html import escape
 from typing import Any
 
-from ._exceptions import SchemaMismatchError
+from .errors import SchemaMismatchError
 
 
 @dataclass(frozen=True, slots=True)

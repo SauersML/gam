@@ -14,8 +14,6 @@ pub(crate) use gam::solver::estimate::{
 
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
-pub(crate) use gam::geometry::manifold::GeometryError as EngineGeometryError;
-
 pub(crate) use gam::sample::{NutsConfig, NutsResult};
 
 pub(crate) use gam::data::{
@@ -32,7 +30,9 @@ pub(crate) use gam::inference::model_extension::ExtendGroupRequest;
 pub(crate) use gam_predict::posterior_bands;
 
 pub(crate) use gam_predict::FittedModelPredictExt;
-pub(crate) use gam_predict::model_frame::prediction_consumable_columns;
+pub(crate) use gam_predict::model_frame::{
+    ModelFrameError, prediction_consumable_columns, project_to_model_schema,
+};
 pub(crate) use gam_predict::input::{
     build_predict_input_for_model, build_transformation_normal_observed_scores,
 };

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 
 from ._binding import rust_module
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._summary import Summary, _ColumnarCoefficientRecords
 
 

@@ -37,9 +37,17 @@
     closed axis of a Duchon or tensor smooth, a cubic regression margin, a fractional Duchon power
     and scales per axis; it now comes from the same basis as the design, and spherical harmonics
     and `bs=cr` have one too.
-  - **Errors.** A check in the Python layer raises the same classes as the engine: `DataError` for
-    the contents of a table, `FormulaError` for an argument, `SchemaMismatchError` for a table
-    that does not fit the model. All are still `ValueError`.
+  - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
+    `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
+    `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as
+    `RemlConvergenceError` and `PredictInputError`: `error.variant` names the engine error, also
+    those that had no class of their own, and `error.category` the kind of a failed fit. The
+    attributes `error_category`, `causes` and `fields` are gone; what `fields` held is in plain
+    attributes. `explain_error` is gone, since the messages say more than it did. A check in the
+    Python layer raises the same classes.
+  - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
+    conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
+    error in the formula.
   - **Responses on a manifold.** The names are `sphere`, `simplex`, `spd`, `grassmann(k=)`,
     `stiefel(k=)`, `poincare` and `constant_curvature(curvature=)`; `spherical`, `clr` and `alr` are gone, and
     so are `response_coordinates=` and `response_reference=`, which let the answer depend on an

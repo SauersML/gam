@@ -7,151 +7,18 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::ffi::python_log::install();
     module.add("__doc__", "PyO3 boundary for the gam Rust engine.")?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    // gamfit exception hierarchy (see `ffi/ffi_errors.rs`). Registering the
-    // classes here makes them addressable as `gamfit._rust.GamfitError`,
-    // `gamfit._rust.RemlConvergenceError`, etc.; `gamfit/_exceptions.py`
-    // re-exports each one under its public `gamfit.errors.*` name so the class
-    // identity caught by `pytest.raises(gamfit.errors.RemlConvergenceError)` and
-    // constructed by `RemlConvergenceError::new_err(...)` on the Rust side is
-    // exactly the same object.
     module.add("GamfitError", module.py().get_type::<GamfitError>())?;
     module.add("FormulaError", module.py().get_type::<FormulaError>())?;
     module.add("DataError", module.py().get_type::<DataError>())?;
-    module.add(
-        "ConvergenceError",
-        module.py().get_type::<ConvergenceError>(),
-    )?;
+    module.add("ConvergenceError", module.py().get_type::<ConvergenceError>())?;
     module.add("NotFittedError", module.py().get_type::<NotFittedError>())?;
     module.add("InternalError", module.py().get_type::<InternalError>())?;
-    module.add(
-        "ColumnNotFoundError",
-        module.py().get_type::<ColumnNotFoundError>(),
-    )?;
-    module.add(
-        "InvalidSpecificationError",
-        module.py().get_type::<InvalidSpecificationError>(),
-    )?;
-    module.add(
-        "InvalidConfigurationError",
-        module.py().get_type::<InvalidConfigurationError>(),
-    )?;
-    module.add("BasisError", module.py().get_type::<BasisError>())?;
-    module.add(
-        "MissingDependencyError",
-        module.py().get_type::<MissingDependencyError>(),
-    )?;
-    module.add(
-        "SchemaMismatchError",
-        module.py().get_type::<SchemaMismatchError>(),
-    )?;
-    module.add("PredictionError", module.py().get_type::<PredictionError>())?;
-    module.add(
-        "PredictInputError",
-        module.py().get_type::<PredictInputError>(),
-    )?;
-    module.add(
-        "PerfectSeparationError",
-        module.py().get_type::<PerfectSeparationError>(),
-    )?;
-    module.add(
-        "ModelOverparameterizedError",
-        module.py().get_type::<ModelOverparameterizedError>(),
-    )?;
-    module.add(
-        "IllConditionedError",
-        module.py().get_type::<IllConditionedError>(),
-    )?;
-    module.add(
-        "InvalidInputError",
-        module.py().get_type::<InvalidInputError>(),
-    )?;
-    module.add("GeometryError", module.py().get_type::<GeometryError>())?;
-    module.add("FitInputError", module.py().get_type::<FitInputError>())?;
-    module.add(
-        "FitConvergenceError",
-        module.py().get_type::<FitConvergenceError>(),
-    )?;
-    module.add(
-        "PirlsConvergenceError",
-        module.py().get_type::<PirlsConvergenceError>(),
-    )?;
-    module.add(
-        "RemlConvergenceError",
-        module.py().get_type::<RemlConvergenceError>(),
-    )?;
-    module.add(
-        "InnerModeConvergenceError",
-        module.py().get_type::<InnerModeConvergenceError>(),
-    )?;
-    module.add("FitSeedError", module.py().get_type::<FitSeedError>())?;
-    module.add(
-        "FitNumericalError",
-        module.py().get_type::<FitNumericalError>(),
-    )?;
-    module.add(
-        "LinearSystemSolveError",
-        module.py().get_type::<LinearSystemSolveError>(),
-    )?;
-    module.add(
-        "EigendecompositionError",
-        module.py().get_type::<EigendecompositionError>(),
-    )?;
-    module.add(
-        "PenaltySpectrumError",
-        module.py().get_type::<PenaltySpectrumError>(),
-    )?;
-    module.add(
-        "ParameterConstraintError",
-        module.py().get_type::<ParameterConstraintError>(),
-    )?;
-    module.add(
-        "HessianNotPositiveDefiniteError",
-        module.py().get_type::<HessianNotPositiveDefiniteError>(),
-    )?;
-    module.add(
-        "MonotoneRootError",
-        module.py().get_type::<MonotoneRootError>(),
-    )?;
-    module.add(
-        "IntegrationError",
-        module.py().get_type::<IntegrationError>(),
-    )?;
-    module.add("CalibratorError", module.py().get_type::<CalibratorError>())?;
-    module.add(
-        "DictionaryConvergenceError",
-        module.py().get_type::<DictionaryConvergenceError>(),
-    )?;
-    module.add(
-        "FitInvariantError",
-        module.py().get_type::<FitInvariantError>(),
-    )?;
-    module.add(
-        "GradientUnavailableError",
-        module.py().get_type::<GradientUnavailableError>(),
-    )?;
-    module.add("LayoutError", module.py().get_type::<LayoutError>())?;
-
-    // #773: `create_exception!` stamps every gamfit exception with
-    // `__module__ = "_rust"`, but the compiled extension is importable only as
-    // `gamfit._rust` (see `gamfit._binding.rust_module`). Pickle records a class
-    // by `(__module__, __qualname__)` and reconstructs it with `import _rust;
-    // getattr(...)`, which fails — so any `_rust.*` exception raised inside a
-    // `ProcessPoolExecutor` worker is masked by an opaque `PicklingError` that
-    // hides the real failure and takes down the whole pool. Repoint each
-    // exception class at its true importable module so the type round-trips
-    // through pickle. Walking the module dict for `GamfitError` subclasses keeps
-    // this correct as exceptions are added — no parallel name list to drift.
-    {
-        let gam_error = module.py().get_type::<GamfitError>();
-        for (_name, value) in module.dict().iter() {
-            let Ok(ty) = value.cast::<PyType>() else {
-                continue;
-            };
-            if ty.is_subclass(gam_error.as_any())? {
-                ty.as_any().setattr("__module__", "gamfit._rust")?;
-            }
-        }
-    }
+    module.add("ColumnNotFoundError", module.py().get_type::<ColumnNotFoundError>())?;
+    module.add("SchemaMismatchError", module.py().get_type::<SchemaMismatchError>())?;
+    // An error without a typed engine variant still answers `error.variant`.
+    let base = module.py().get_type::<GamfitError>();
+    base.setattr("variant", module.py().None())?;
+    base.setattr("category", module.py().None())?;
 
     module.add_class::<manifold::PyManifold>()?;
     module.add_class::<PyEncodedTable>()?;
@@ -209,7 +76,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(predict_table_full_conformal, module)?)?;
     // #1057: posterior-predictive replicate sampling from the fitted model.
     module.add_function(wrap_pyfunction!(generative_replicates, module)?)?;
-    module.add_function(wrap_pyfunction!(generative_replicate_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
     module.add_function(wrap_pyfunction!(sheaf_harmonic_modes, module)?)?;
@@ -463,8 +329,7 @@ fn fit_dataset_impl(
 }
 
 /// A saved model's bytes, parsed and validated, or the typed refusal that says
-/// why they are not a model this binary can read (gam#3008). Callers raise it
-/// through `saved_model_error_to_pyerr`, as the class of its category.
+/// why they are not a model this binary can read (gam#3008).
 fn load_model_impl(
     model_bytes: &[u8],
 ) -> Result<FittedModel, gam::inference::model::FittedModelError> {
@@ -532,31 +397,31 @@ fn predict_encoded_table_impl(
     model: &FittedModel,
     source: EncodedDataset,
     mut options: PyPredictOptions,
-) -> Result<TablePrediction, PredictError> {
+) -> Result<TablePrediction, ModelFrameError> {
     let model_class = model.predict_model_class();
     // A survival prediction evaluates every row at the caller's own times when it
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
     options.time_grid = match options.time_grid {
-        None => default_survival_time_grid_from_model(model, &source).map_err(PredictError::Other)?,
+        None => default_survival_time_grid_from_model(model, &source)
+            .map_err(ModelFrameError::Other)?,
         Some(times) => {
             if !matches!(model_class, PredictModelClass::Survival) {
-                return Err(PredictError::Other(
+                return Err(ModelFrameError::Other(
                     "time_grid applies to survival models only".to_string(),
                 ));
             }
             if times.is_empty() || times.iter().any(|t| !t.is_finite()) {
-                return Err(PredictError::Other(
+                return Err(ModelFrameError::Other(
                     "time_grid needs at least one finite time".to_string(),
                 ));
             }
             Some(times)
         }
     };
-    let dataset =
-        dataset_with_model_schema_from_encoded(model, &source)?;
+    let dataset = project_to_model_schema(model, &source)?;
     predict_dataset_with_options_impl(model, model_class, dataset, &options)
-        .map_err(PredictError::Other)
+        .map_err(ModelFrameError::Other)
 }
 
 fn predict_array_impl(
@@ -977,14 +842,12 @@ fn predict_columns(
 
 fn predict_encoded_table_conformal_impl(
     model: &FittedModel,
-    source: EncodedDataset,
-    calibration_source: EncodedDataset,
+    dataset: EncodedDataset,
+    calibration: EncodedDataset,
     conformal_level: f64,
     covariance_mode: Option<gam_predict::InferenceCovarianceMode>,
     observation_interval: bool,
 ) -> Result<PredictionPayload, String> {
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
-    let calibration = dataset_with_model_schema_from_encoded(&model, &calibration_source)?;
     let test_col_map = dataset.column_map();
     let test_offset =
         resolve_offset_column(&dataset, &test_col_map, model.offset_column.as_deref())?;
@@ -1037,41 +900,27 @@ fn predict_encoded_table_conformal_impl(
     })
 }
 
-/// A full-conformal predict failure: a schema or input rejection of either
-/// table, or a conformal-route refusal or numerical failure, each kept typed
-/// until it is mapped to its Python class.
-enum FullConformalPredictError {
-    Predict(PredictError),
-    Conformal(gam_predict::conformal_routes::FullConformalError),
-}
-
 /// #1098 full-conformal prediction set at the frozen penalty — no calibration
 /// fold.
 ///
 /// Evaluated by `gam_predict::conformal_routes::full_conformal_prediction_columns`
-/// on the prediction rows and the labeled rows, both projected onto the model
-/// schema, with the model's offset column resolved on each.
+/// on the prediction rows and the labeled rows, with the model's offset column
+/// resolved on each.
 fn predict_encoded_table_full_conformal_impl(
     model: &FittedModel,
-    source: EncodedDataset,
-    training_source: EncodedDataset,
+    dataset: EncodedDataset,
+    training: EncodedDataset,
     conformal_level: f64,
-) -> Result<PredictionPayload, FullConformalPredictError> {
-    let dataset = dataset_with_model_schema_from_encoded(model, &source)
-        .map_err(FullConformalPredictError::Predict)?;
-    let training = dataset_with_model_schema_from_encoded(model, &training_source)
-        .map_err(FullConformalPredictError::Predict)?;
+) -> Result<PredictionPayload, gam_predict::conformal_routes::FullConformalError> {
+    use gam_predict::conformal_routes::FullConformalError;
     let test_col_map = dataset.column_map();
     let training_col_map = training.column_map();
     let test_offset =
-        resolve_offset_column(&dataset, &test_col_map, model.offset_column.as_deref()).map_err(
-            |err| FullConformalPredictError::Predict(PredictError::Other(err.to_string())),
-        )?;
+        resolve_offset_column(&dataset, &test_col_map, model.offset_column.as_deref())
+            .map_err(|error| FullConformalError::Failed(error.to_string()))?;
     let training_offset =
         resolve_offset_column(&training, &training_col_map, model.offset_column.as_deref())
-            .map_err(|err| {
-                FullConformalPredictError::Predict(PredictError::Other(err.to_string()))
-            })?;
+            .map_err(|error| FullConformalError::Failed(error.to_string()))?;
     let columns = gam_predict::conformal_routes::full_conformal_prediction_columns(
         model,
         &gam_predict::conformal_routes::DesignRows {
@@ -1085,8 +934,7 @@ fn predict_encoded_table_full_conformal_impl(
             offset: &training_offset,
         },
         conformal_level,
-    )
-    .map_err(FullConformalPredictError::Conformal)?;
+    )?;
     let likelihood = model_likelihood_spec(&model);
     let interval_method = if likelihood.is_gaussian_identity() {
         format!(
@@ -1149,9 +997,9 @@ fn predict_encoded_table_full_conformal_impl(
 /// the same column payload as `predict_table` plus `conformal_set_components`
 /// and that column.
 ///
-/// Raises `InvalidConfigurationError` for ineligible models (prior weights —
-/// pointing to split conformal with `calibration=` — unsupported family,
-/// scan-routed, …) and `PredictionError` for a numerical failure.
+/// Raises `FormulaError` for ineligible models (prior weights — pointing to split
+/// conformal with `calibration=` — unsupported family, scan-routed, …) and
+/// `DataError` for a numerical failure.
 #[pyfunction(signature = (model, headers, rows, training_headers, training_rows, conformal_level=0.9))]
 fn predict_table_full_conformal(
     py: Python<'_>,
@@ -1164,109 +1012,52 @@ fn predict_table_full_conformal(
 ) -> PyResult<PyObject> {
     use gam_predict::conformal_routes::FullConformalError;
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    training_rows
-        .require_headers(&training_headers)
-        .map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let training = training_rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
+    let training = training_rows.for_model(py, &training_headers, &model)?;
     let payload = detach_typed_py_result(
         py,
         "predict_table_full_conformal",
         move || {
             predict_encoded_table_full_conformal_impl(&model, dataset, training, conformal_level)
         },
-        |_, err| match err {
-            FullConformalPredictError::Predict(err) => predict_error_to_pyerr(err),
-            FullConformalPredictError::Conformal(
-                err @ (FullConformalError::PriorWeights { .. } | FullConformalError::Unsupported(_)),
-            ) => InvalidConfigurationError::new_err(err.to_string()),
-            FullConformalPredictError::Conformal(FullConformalError::Failed(msg)) => {
-                PredictionError::new_err(msg)
-            }
+        |error| match error {
+            FullConformalError::Failed(message) => DataError::new_err(message),
+            refused @ (FullConformalError::PriorWeights { .. }
+            | FullConformalError::Unsupported(_)) => FormulaError::new_err(refused.to_string()),
         },
     )?;
     prediction_payload_into_py(py, payload)
 }
 
-/// #1057 Posterior-predictive replicate sampling — `model.sample_replicates`.
-///
-/// Draws `n_draws` synthetic response vectors from the fitted predictive
-/// distribution via `gam::inference::generative`:
-///   1. Run the plug-in predictor to get `mean` (response scale).
-///   2. Derive the `NoiseModel` from the saved `LikelihoodSpec` + fitted
-///      dispersion (`standard_deviation` / `likelihood_scale`).
-///   3. Draw the seekable, independently seeded global replicate range.
-///
-/// Returns a row-major flat `Vec<f64>` of shape `(n_draws, n_rows)` plus the
-/// two dimensions, so the Python side can reshape into a numpy array without
-/// a copy. Family/model-class capability dispatch lives in `gam-predict`; this
-/// FFI boundary never keeps its own allowlist or substitutes a different fit.
+/// Synthetic response vectors from the fitted predictive distribution, `(n_draws, n_rows)`
+/// (#1057). Draw `first_draw + i` has a random stream of its own, so the draws do not
+/// depend on how a caller splits them into calls.
 #[pyfunction]
-fn generative_replicates(
-    py: Python<'_>,
+fn generative_replicates<'py>(
+    py: Python<'py>,
     model: PyRef<'_, PyFittedModel>,
     headers: Vec<String>,
     rows: PyRef<'_, PyEncodedTable>,
+    first_draw: usize,
     n_draws: usize,
     seed: u64,
-) -> PyResult<PyObject> {
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let result =
-        py.detach_on_pool(|| generative_replicates_encoded_impl(&model, dataset, 0, n_draws, seed));
-    match result {
-        Ok((flat, n_rows)) => {
-            let arr = ndarray::Array2::<f64>::from_shape_vec((n_draws, n_rows), flat)
-                .map_err(|e| py_value_error(format!("generative_replicates reshape: {e}")))?;
-            Ok(arr.into_pyarray(py).into_any().unbind())
-        }
-        Err(e) => Err(py_value_error(e)),
-    }
+    let dataset = rows.for_model(py, &headers, &model)?;
+    let draws = detach_py_result(py, "generative_replicates", move || {
+        generative_replicates_impl(&model, dataset, first_draw, n_draws, seed)
+    })?;
+    Ok(draws.into_pyarray(py))
 }
 
-/// Seekable bounded-memory chunk of the saved-model replicate stream.
-///
-/// Each global draw index owns an independent deterministic RNG stream, so
-/// adjacent calls concatenate bit-for-bit to `generative_replicates` and the
-/// caller may change chunk size without changing any draw.
-#[pyfunction]
-fn generative_replicate_chunk(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
-    draw_start: usize,
-    n_draws: usize,
-    seed: u64,
-) -> PyResult<PyObject> {
-    let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let result = py.detach_on_pool(|| {
-        generative_replicates_encoded_impl(&model, dataset, draw_start, n_draws, seed)
-    });
-    match result {
-        Ok((flat, n_rows)) => {
-            let array = ndarray::Array2::<f64>::from_shape_vec((n_draws, n_rows), flat).map_err(
-                |error| py_value_error(format!("generative_replicate_chunk reshape: {error}")),
-            )?;
-            Ok(array.into_pyarray(py).into_any().unbind())
-        }
-        Err(error) => Err(py_value_error(error)),
-    }
-}
-
-fn generative_replicates_encoded_impl(
+fn generative_replicates_impl(
     model: &FittedModel,
-    source: EncodedDataset,
-    draw_start: usize,
+    dataset: EncodedDataset,
+    first_draw: usize,
     n_draws: usize,
     seed: u64,
-) -> Result<(Vec<f64>, usize), String> {
+) -> Result<Array2<f64>, String> {
     use gam::inference::generative::sampleobservation_seeded_replicates;
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let col_map = dataset.column_map();
     let offset = resolve_offset_column(&dataset, &col_map, model.offset_column.as_deref())?;
     let offset_noise =
@@ -1291,10 +1082,8 @@ fn generative_replicates_encoded_impl(
         },
     )
     .map_err(|error| format!("generative_replicates: {error}"))?;
-    let n_rows = spec.nobs();
-    let draws = sampleobservation_seeded_replicates(&spec, draw_start, n_draws, seed)
-        .map_err(|e| format!("generative_replicates: sampling failed: {e}"))?;
-    Ok((draws.into_raw_vec_and_offset().0, n_rows))
+    sampleobservation_seeded_replicates(&spec, first_draw, n_draws, seed)
+        .map_err(|error| format!("generative_replicates: sampling failed: {error}"))
 }
 
 fn columns_to_array(columns: BTreeMap<String, Vec<f64>>) -> Result<Array2<f64>, String> {
@@ -1460,14 +1249,6 @@ fn affine_design_for_dataset(
     })
 }
 
-fn affine_design_encoded_table_impl(
-    model: &FittedModel,
-    source: EncodedDataset,
-) -> Result<DenseAffineDesign, String> {
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
-    affine_design_for_dataset(&model, dataset)
-}
-
 fn affine_design_array_impl(
     model: &FittedModel,
     x: ArrayView2<'_, f64>,
@@ -1480,12 +1261,11 @@ fn affine_design_array_impl(
 /// `term` when supplied), evaluated by
 /// `gam_predict::term_diagnostics::term_variance_shares` on the model's
 /// mean-block design at the caller's grid rows.
-fn model_variance_share_encoded_impl(
+fn model_variance_share_impl(
     model: &FittedModel,
-    source: EncodedDataset,
+    dataset: EncodedDataset,
     term: Option<String>,
 ) -> Result<Vec<(String, f64)>, String> {
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let x = gam_predict::partial_effect::standard_mean_design(&model, dataset)?;
     let fit = gam::families::survival::predict::saved_fit_result(model)?;
     let selected: Vec<(String, std::ops::Range<usize>)> = term_blocks_for_model_impl(model)?
@@ -1584,10 +1364,9 @@ fn model_variance_share(
     term: Option<String>,
 ) -> PyResult<Vec<(String, f64)>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
     detach_py_result(py, "model_variance_share", move || {
-        model_variance_share_encoded_impl(&model, dataset, term)
+        model_variance_share_impl(&model, dataset, term)
     })
 }
 

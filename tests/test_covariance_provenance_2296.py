@@ -111,10 +111,10 @@ def test_default_uncertainty_publishes_conditional_when_no_correction_exists() -
     # label. The producing seam is
     # `crates/gam-pyffi/src/manifold/geometry_ffi.rs`,
     # `.map_err(|err| format!("prediction failed: {err}"))`, which the predict
-    # boundary raises as `PredictionError`, a `DataError`.
+    # boundary raises as `DataError`.
     with pytest.raises(gamfit.errors.DataError) as raised:
         model.predict(grid, interval=0.9, covariance_mode="smoothing", return_type="dict")
-    assert type(raised.value) is gamfit.errors.PredictionError
+    assert type(raised.value) is gamfit.errors.DataError
     assert str(raised.value) == (
         "prediction failed: Invalid input: fit result does not "
         "contain smoothing-corrected covariance"

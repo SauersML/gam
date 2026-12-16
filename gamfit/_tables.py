@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-from ._exceptions import DataError, FormulaError
+from .errors import DataError, FormulaError
 
 if TYPE_CHECKING:
     from ._rust import _EncodedTable
@@ -57,7 +57,7 @@ def normalize_table(
     """
     views, kind = _table_column_views(data, positional_headers)
     if not views:
-        from ._exceptions import DataError
+        from .errors import DataError
         raise DataError("column '<table>' has no columns")
     if columns is not None:
         wanted = columns(list(views)) if callable(columns) else columns
@@ -68,7 +68,7 @@ def normalize_table(
     headers = list(views)
     reject_duplicate_column_names(headers, kind)
     if len(views[headers[0]]) == 0:
-        from ._exceptions import DataError
+        from .errors import DataError
         raise DataError("column '<table>' has no observations")
 
     from ._binding import rust_module
@@ -131,7 +131,7 @@ def _column_payload(name: str, values: Any) -> Any:
 
 def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
     if dtype.kind not in _NUMERIC_DTYPE_KINDS + _CELL_DTYPE_KINDS:
-        from ._exceptions import DataError
+        from .errors import DataError
 
         raise DataError(
             f"unsupported column dtype {dtype} for column '{name}'; "
@@ -229,7 +229,7 @@ def _not_a_vector_error(name: str, values: Any) -> TypeError:
 
 
 def _column_ndim_error(name: str, values: Any) -> Exception:
-    from ._exceptions import SchemaMismatchError
+    from .errors import SchemaMismatchError
 
     shape = getattr(values, "shape", None)
     return SchemaMismatchError(
@@ -363,7 +363,7 @@ def reject_duplicate_column_names(names: Sequence[str], kind: str) -> None:
         if seen[name] == 2:
             duplicates.append(name)
     if duplicates:
-        from ._exceptions import DataError
+        from .errors import DataError
         raise DataError(f"column {duplicates[0]!r} has a duplicate name")
 
 
@@ -376,7 +376,7 @@ def validate_column_lengths(columns: Mapping[str, Sequence[Any]]) -> None:
     expected = len(first_values)
     for name, values in items:
         if len(values) != expected:
-            from ._exceptions import SchemaMismatchError
+            from .errors import SchemaMismatchError
 
             raise SchemaMismatchError(
                 f"column {name!r} has {len(values)} rows but column "

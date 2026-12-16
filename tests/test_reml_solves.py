@@ -270,5 +270,6 @@ def test_a_wrong_input_of_the_other_fits_is_named() -> None:
 
 def test_a_design_that_nothing_determines_is_refused() -> None:
     x = np.concatenate([_design(), np.zeros((ROWS, 1))], axis=1)
-    with pytest.raises(gamfit.errors.IllConditionedError):
+    with pytest.raises(gamfit.errors.DataError) as refused:
         reml.gaussian_reml_fit(x, _response(), np.pad(PENALTY, (0, 1)))
+    assert refused.value.variant == "EstimationError::ModelIsUnidentified"

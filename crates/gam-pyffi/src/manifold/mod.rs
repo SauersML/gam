@@ -32,7 +32,7 @@ impl PyManifold {
         }
         let row = |i| map(arrays.each_ref().map(|array| array.row(i)));
         py.detach_on_pool(|| (0..shape.0).map(row).collect::<GeometryResult<Vec<T>>>())
-            .map_err(geometry_error_to_pyerr)
+            .map_err(|error| DataError::new_err(error.to_string()))
     }
 
     /// The rows as one array.
@@ -51,7 +51,7 @@ impl PyManifold {
     fn new(manifold_json: &str) -> PyResult<Self> {
         let spec: ManifoldSpec = serde_json::from_str(manifold_json)
             .map_err(|error| py_value_error(format!("not a manifold: {error}")))?;
-        spec.build().map(Self).map_err(geometry_error_to_pyerr)
+        spec.build().map(Self).map_err(|error| DataError::new_err(error.to_string()))
     }
 
     #[getter]

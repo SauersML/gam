@@ -6,10 +6,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
 
-from ._binding import RustExtensionUnavailableError, extension_status
+from ._binding import extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._fit_request import fit_request, fit_table
 from ._model import Model
 from ._response_geometry import ResponseGeometryModel
@@ -757,7 +757,7 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
         return JointEventModel(rust_module().loads_joint_event_model(model_bytes))
     if kind != "gam":
-        from ._exceptions import SchemaMismatchError
+        from .errors import SchemaMismatchError
 
         raise SchemaMismatchError(
             f"this is a saved model of kind {kind!r}; gamfit.loads reads saved "
@@ -786,79 +786,3 @@ def validate_formula(
     headers, rows, _table_kind = fit_table(data, formula, payload)
     raw = rust_module().validate_formula_json(headers, rows, formula, json.dumps(payload))
     return FormulaValidation(**json.loads(raw))
-
-
-def explain_error(exc: BaseException) -> str:
-    """Return a short, actionable hint describing how to recover from ``exc``.
-
-    Inspects the exception type and returns a one-line suggestion tailored to
-    the gamfit error hierarchy (:class:`FormulaError`,
-    :class:`SchemaMismatchError`, :class:`PredictionError`, :class:`GamfitError`,
-    :class:`RustExtensionUnavailableError`). Unrecognized exceptions fall back
-    to a generic message.
-
-    Parameters
-    ----------
-    exc : BaseException
-        The exception caught from a gamfit call.
-
-    Returns
-    -------
-    str
-        Human-readable remediation hint.
-
-    Examples
-    --------
-    >>> try:
-    ...     gamfit.fit(df, "y ~ s(nope)")
-    ... except gamfit.errors.GamfitError as exc:
-    ...     print(gamfit.explain_error(exc))
-    Check the formula syntax and confirm every referenced column exists.
-    """
-    if isinstance(exc, RustExtensionUnavailableError):
-        return "Build the extension with maturin before calling Rust-backed APIs."
-    from ._exceptions import (
-        ColumnNotFoundError,
-        FormulaError,
-        GamfitError,
-        PredictionError,
-        SchemaMismatchError,
-    )
-
-    # Column-not-found is a *typed* error: the Rust FFI boundary raises
-    # `ColumnNotFoundError` (a `FormulaError` subclass) with structured
-    # attributes attached by `workflow_error_to_pyerr` — `column`, `role`,
-    # `available`, `similar`, `tsv_hint`. Read them directly instead of
-    # parsing the formatted message text (the prior `_column_not_found_hint`
-    # regex was the wrong shape; see issue #305 / #343).
-    if isinstance(exc, ColumnNotFoundError):
-        column = getattr(exc, "column", None)
-        available = getattr(exc, "available", None)
-        if column is not None and available is not None:
-            return (
-                f"Column {column!r} is referenced by the formula but is not "
-                f"in the input table. Available columns: "
-                f"[{', '.join(available)}]. Fix the formula or add the "
-                f"column to the data."
-            )
-        if column is not None:
-            return (
-                f"Column {column!r} referenced by the formula is not "
-                f"present in the input table. Fix the formula or add the "
-                f"column to the data."
-            )
-        # The exception class itself encodes the failure mode even when
-        # the per-instance enrichment is unavailable (e.g. a future PyO3
-        # tightening prevented attribute attachment — see the unraisable
-        # warning emitted from the boundary). Fall back to the typed
-        # FormulaError hint rather than the unhelpful generic message.
-
-    if isinstance(exc, FormulaError):
-        return "Check the formula syntax and confirm every referenced column exists."
-    if isinstance(exc, SchemaMismatchError):
-        return "Compare the serving data with the training schema using model.check(...)."
-    if isinstance(exc, PredictionError):
-        return "Prediction failed. Validate the new data and confirm the fitted model is supported by the Python binding."
-    if isinstance(exc, GamfitError):
-        return "The Rust engine returned an error. Inspect the exception message for the underlying failure detail."
-    return "Unexpected error. Inspect the full traceback and the original exception message."

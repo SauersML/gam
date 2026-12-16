@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import numpy as np
 
 from ._binding import rust_module
-from ._exceptions import DataError, FormulaError
+from .errors import DataError, FormulaError
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:

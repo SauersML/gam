@@ -29,7 +29,6 @@ TOP_LEVEL = {
     "build_info",
     "compare_models",
     "competing_risks_cif",
-    "explain_error",
     "fit",
     "fit_array",
     "fit_event_history",

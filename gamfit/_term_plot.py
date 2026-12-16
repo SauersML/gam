@@ -10,7 +10,7 @@ from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 
-from ._exceptions import FormulaError
+from .errors import FormulaError
 from ._partial_effect import PartialEffect
 
 if TYPE_CHECKING:

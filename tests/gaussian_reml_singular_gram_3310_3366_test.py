@@ -82,8 +82,9 @@ def test_a_penalty_blind_to_the_data_null_space_is_refused_3310():
     penalty = _second_difference_penalty(x.shape[1])
     penalty[3, :] = 0.0
     penalty[:, 3] = 0.0
-    with pytest.raises(gamfit.errors.IllConditionedError):
+    with pytest.raises(gamfit.errors.DataError) as refused:
         gaussian_reml_fit(x, y, penalty, weights=w)
+    assert refused.value.variant == "EstimationError::ModelIsUnidentified"
 
 
 def test_full_rank_design_still_fits_3310():

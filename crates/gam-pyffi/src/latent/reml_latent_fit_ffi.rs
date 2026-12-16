@@ -45,11 +45,10 @@ fn posterior_predict_table(
     samples: PyReadonlyArray2<'_, f64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
     let result = detach_py_result(py, "posterior_predict_table", move || {
-        posterior_predict_encoded_table_impl(&model, dataset, samples)
+        posterior_predict_impl(&model, dataset, samples)
     })?;
     posterior_predict_result_to_py(py, result)
 }
@@ -64,14 +63,13 @@ fn posterior_predict_bands_table(
     level: f64,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
     posterior_bands_to_py(
         py,
         "posterior_predict_bands_table",
         move || {
-            posterior_predict_encoded_table_impl(&model, dataset, samples)
+            posterior_predict_impl(&model, dataset, samples)
                 .map(|draws| (draws.eta, draws.mean))
         },
         level,

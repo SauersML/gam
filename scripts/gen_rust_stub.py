@@ -513,7 +513,7 @@ def parse_impl(tokens: Sequence[Token], index: int, crate: Crate) -> int:
 
 
 def scan_registrations(tokens: Sequence[Token], crate: Crate) -> None:
-    """Collect module registrations and ``create_exception!`` declarations."""
+    """Collect module registrations and ``exception_class!`` declarations."""
     reg = crate.registration
     for index, token in enumerate(tokens):
         if token.text == "wrap_pyfunction" and tokens[index + 1].text == "!":
@@ -536,14 +536,8 @@ def scan_registrations(tokens: Sequence[Token], crate: Crate) -> None:
             args = split_top_level(tokens[index + 2 : close])
             if len(args) == 2:
                 reg.values.append((args[0][0].text, args[1]))
-        elif token.text == "create_exception" and tokens[index + 1].text == "!":
-            close = matching(tokens, index + 2)
-            args = split_top_level(tokens[index + 3 : close])
-            base = [t for t in args[2] if t.kind == "ident"][-1].text
-            crate.exceptions[args[1][0].text] = Exception_(args[1][0].text, (base,))
-        elif token.text == "create_category_exception" and tokens[index + 1].text == "!":
-            # `create_category_exception!(Name, [Base, ...], doc)`: a class with
-            # several bases (`ffi/ffi_errors.rs`).
+        elif token.text == "exception_class" and tokens[index + 1].text == "!":
+            # `exception_class!(Name, [Base, ...], doc)` (`ffi/ffi_errors.rs`).
             close = matching(tokens, index + 2)
             args = split_top_level(tokens[index + 3 : close])
             listed = split_top_level(args[1][1:-1])

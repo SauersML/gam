@@ -16,11 +16,11 @@ from sklearn.utils.validation import (
 
 from ._binding import rust_module
 if TYPE_CHECKING:
-    # The stub declares the class; `_exceptions` binds it from the loaded
+    # The stub declares the class; `errors` binds it from the loaded
     # extension module, which mypy reads as a variable and so not as a base.
     from ._rust import NotFittedError
 else:
-    from ._exceptions import NotFittedError
+    from .errors import NotFittedError
 from ._api import fit as fit_model
 from ._api import is_multinomial_family
 from ._model import Model, MultinomialModel

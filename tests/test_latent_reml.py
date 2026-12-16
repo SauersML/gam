@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit.errors import GamfitError, RemlConvergenceError
+from gamfit.errors import ConvergenceError, GamfitError
 from gamfit.reml import gaussian_reml_optimize_latent
 
 CENTERS = np.linspace(0.0, 1.0, 14)[:, None]
@@ -28,7 +28,7 @@ def _fit(y: Any, centers: Any, **options: Any) -> dict[str, Any]:
     """The fit at the precision that ``max_iter`` iterations reach."""
     try:
         return gaussian_reml_optimize_latent(y, centers, **options)
-    except RemlConvergenceError as stopped:
+    except ConvergenceError as stopped:
         reached: Any = stopped
         options |= {
             "t": reached.checkpoint_t,
@@ -89,7 +89,7 @@ def test_the_strength_of_a_prior_on_covariates_is_estimated_or_given() -> None:
 def test_a_solve_cut_short_is_an_error_that_a_second_one_goes_on_from() -> None:
     """#879, #954: the second solve is judged on the scale of the first."""
     y, t = _curve(5, 30)
-    with pytest.raises(RemlConvergenceError, match="checkpoint_t") as caught:
+    with pytest.raises(ConvergenceError, match="checkpoint_t") as caught:
         gaussian_reml_optimize_latent(y, CENTERS, t=t[:, None], max_iter=0)
     error: Any = caught.value
     np.testing.assert_array_equal(error.checkpoint_t, t[:, None])

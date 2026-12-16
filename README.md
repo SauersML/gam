@@ -46,7 +46,7 @@ Smoothing parameters are selected by REML or LAML. The outer search is
 adaptive regularization with cubics (ARC) on the criterion's exact analytic
 Hessian; a model without an analytic Hessian uses EFS or BFGS instead, never
 a finite-difference Hessian. Every fit returns a convergence certificate; a
-search that ends without one raises `FitConvergenceError`. Posterior
+search that ends without one raises `ConvergenceError`. Posterior
 sampling uses NUTS over the coefficient posterior conditional on the fitted
 smoothing parameters where the family supports it, and a Gaussian Laplace
 approximation otherwise.

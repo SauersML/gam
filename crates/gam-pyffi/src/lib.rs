@@ -6,8 +6,7 @@
 //!
 //! * [`ffi_prelude`] — the single curated set of `gam`-engine / pyo3 / numpy /
 //!   ndarray re-exports the FFI boundary leans on.
-//! * [`ffi_errors`] — the canonical gamfit exception hierarchy and the typed
-//!   engine-error → Python-exception adaptors (issue #343).
+//! * [`ffi_errors`] — engine errors as Python exceptions.
 
 // Concern modules are grouped into a submodule tree on disk (issue #1521
 // navigability carve): `ffi/` (foundation prelude/errors), `inference/` (inference instruments),

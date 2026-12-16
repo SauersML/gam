@@ -612,16 +612,19 @@ fn encoded_table_from_arrow(
     Ok(PyEncodedTable { dataset })
 }
 
-/// `source` projected onto the model's input contract and re-encoded against the
-/// saved training schema ([`gam_predict::model_frame::project_to_model_schema`],
-/// the projection `gam predict` applies to a Parquet file). A refused cell is
-/// [`PredictError::Input`] and a missing column or a column of the wrong kind is
-/// [`PredictError::SchemaMismatch`], so each reaches Python as its own class.
-fn dataset_with_model_schema_from_encoded(
-    model: &FittedModel,
-    source: &EncodedDataset,
-) -> Result<EncodedDataset, PredictError> {
-    Ok(gam_predict::model_frame::project_to_model_schema(model, source)?)
+impl PyEncodedTable {
+    /// These rows in the model's training schema, by the projection that `gam predict`
+    /// applies to a Parquet file.
+    fn for_model(
+        &self,
+        py: Python<'_>,
+        headers: &[String],
+        model: &FittedModel,
+    ) -> PyResult<EncodedDataset> {
+        self.require_headers(headers).map_err(py_value_error)?;
+        py.detach_on_pool(|| project_to_model_schema(model, &self.dataset))
+            .map_err(frame_error_to_pyerr)
+    }
 }
 
 fn schema_check_encoded(
@@ -660,19 +663,17 @@ fn schema_check_encoded(
         }
     }
     if issues.is_empty()
-        && let Err(error) = dataset_with_model_schema_from_encoded(model, source)
+        && let Err(error) = project_to_model_schema(model, source)
     {
         let column = match &error {
-            PredictError::Input(gam::data::DataError::InvalidCell { column, .. }) => {
+            ModelFrameError::Input(gam::data::DataError::InvalidCell { column, .. }) => {
                 Some(column.clone())
             }
-            PredictError::Input(_) | PredictError::SchemaMismatch(_) | PredictError::Other(_) => {
-                None
-            }
+            _ => None,
         };
         issues.push(SchemaIssue {
             kind: "schema_error".to_string(),
-            message: String::from(error),
+            message: error.to_string(),
             column,
         });
     }
@@ -742,7 +743,7 @@ fn fit_dataset(
     warm_start_model: Option<Vec<u8>>,
 ) -> PyResult<Py<PyBytes>> {
     let fit_config = parse_fit_config(Some(config_json))
-        .map_err(|reason| workflow_error_to_pyerr(py, WorkflowError::InvalidConfig { reason }))?;
+        .map_err(|reason| workflow_error_to_pyerr(reason.into()))?;
     let model_bytes = if fit_config
         .family
         .as_deref()
@@ -753,13 +754,19 @@ fn fit_dataset(
                 "warm_start_from is not supported for multinomial fits".to_string(),
             ));
         }
-        detach_pyresult(py, "fit_multinomial", move || {
-            fit_multinomial_dataset(&dataset, &formula, &fit_config)
-        })?
+        detach_typed_py_result(
+            py,
+            "fit_multinomial",
+            move || fit_multinomial_dataset(&dataset, &formula, &fit_config),
+            workflow_error_to_pyerr,
+        )?
     } else {
-        detach_workflow_result(py, "fit", move || {
-            fit_dataset_impl(&dataset, formula, fit_config, warm_start_model.as_deref())
-        })?
+        detach_typed_py_result(
+            py,
+            "fit",
+            move || fit_dataset_impl(&dataset, formula, fit_config, warm_start_model.as_deref()),
+            workflow_error_to_pyerr,
+        )?
     };
     Ok(PyBytes::new(py, &model_bytes).unbind())
 }
@@ -788,7 +795,7 @@ fn fit_array(
 ) -> PyResult<Py<PyBytes>> {
     let (x, y) = (x.matrix("X")?, y.matrix("Y")?);
     let dataset = dataset_from_xy_arrays(x.view(), y.view(), &formula)
-        .map_err(|error| workflow_error_to_pyerr(py, error.into()))?;
+        .map_err(DataError::new_err)?;
     fit_dataset(py, dataset, formula, config_json, warm_start_model)
 }
 
@@ -871,7 +878,7 @@ fn write_saved_model_file(
     model_bytes: Vec<u8>,
 ) -> PyResult<()> {
     py.detach(move || gam_model_api::saved_model::write_saved_model(&path, &model_bytes))
-        .map_err(crate::ffi::ffi_errors::saved_document_error_to_pyerr)
+        .map_err(saved_document_error_to_pyerr)
 }
 
 #[pyfunction]
@@ -919,9 +926,12 @@ fn predict_table(
             .map_err(py_value_error)?;
     let dataset = rows.dataset.clone();
     let model = Arc::clone(&model.model);
-    detach_predict_result(py, "predict_table", move || {
-        predict_encoded_table_impl(&model, dataset, options)
-    })?
+    detach_typed_py_result(
+        py,
+        "predict_table",
+        move || predict_encoded_table_impl(&model, dataset, options),
+        frame_error_to_pyerr,
+    )?
     .into_py(py)
 }
 
@@ -936,7 +946,7 @@ fn fit_table_columns(
     parse_fit_config(Some(config_json))
         .map_err(|reason| WorkflowError::InvalidConfig { reason })
         .and_then(|config| fit_table_columns(formula, &config, headers))
-        .map_err(|error| workflow_error_to_pyerr(py, error))
+        .map_err(workflow_error_to_pyerr)
 }
 
 /// Column names a positional (NumPy) prediction array of `width` columns
@@ -1011,7 +1021,7 @@ fn transformation_score_encoded_table_impl(
             "transformation_score data must contain observed response column '{response_name}'"
         ));
     }
-    let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
+    let dataset = project_to_model_schema(&model, &source).map_err(|error| error.to_string())?;
     let col_map = dataset.column_map();
     let response_column = *col_map.get(&response_name).ok_or_else(|| {
         format!(
@@ -1065,17 +1075,22 @@ fn latent_conditional_residual_table<'py>(
     let model = Arc::clone(&model.model);
     rows.require_headers(&headers).map_err(py_value_error)?;
     let source = rows.dataset.clone();
-    let residual = detach_pyresult(py, "latent_conditional_residual_table", move || {
-        let columns = model
-            .latent_conditional_residual_columns()
-            .map_err(py_value_error)?;
-        let dataset =
-            gam_predict::model_frame::project_columns_to_model_schema(&model, &source, &columns)
-                .map_err(|error| predict_error_to_pyerr(error.into()))?;
-        model
-            .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
-            .map_err(|error| PredictInputError::new_err(error.to_string()))
-    })?;
+    let residual = detach_typed_py_result(
+        py,
+        "latent_conditional_residual_table",
+        move || {
+            let columns = model
+                .latent_conditional_residual_columns()
+                .map_err(ModelFrameError::Other)?;
+            let dataset = gam_predict::model_frame::project_columns_to_model_schema(
+                &model, &source, &columns,
+            )?;
+            model
+                .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
+                .map_err(|error| ModelFrameError::Other(error.to_string()))
+        },
+        frame_error_to_pyerr,
+    )?;
     Ok(residual.map(|values| values.into_pyarray(py).unbind()))
 }
 
@@ -1090,14 +1105,12 @@ fn residuals_table<'py>(
     rows: PyRef<'_, PyEncodedTable>,
     kind: String,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
     let kind = kind
         .parse::<gam::solver::pirls::ResidualKind>()
         .map_err(py_value_error)?;
-    let source = rows.dataset.clone();
     let model = Arc::clone(&model.model);
+    let dataset = rows.for_model(py, &headers, &model)?;
     let residuals = detach_py_result(py, "residuals_table", move || {
-        let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
         gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
     })?;
     Ok(residuals.into_pyarray(py).unbind())
@@ -1125,17 +1138,13 @@ fn predict_table_conformal(
 ) -> PyResult<PyObject> {
     let covariance_mode = parse_covariance_mode(covariance_mode).map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    calibration_rows
-        .require_headers(&calibration_headers)
-        .map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let calibration_dataset = calibration_rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
+    let calibration = calibration_rows.for_model(py, &calibration_headers, &model)?;
     let payload = detach_py_result(py, "predict_table_conformal", move || {
         predict_encoded_table_conformal_impl(
             &model,
             dataset,
-            calibration_dataset,
+            calibration,
             conformal_level,
             covariance_mode,
             observation_interval,
@@ -1195,17 +1204,24 @@ fn competing_risks_cif<'py>(
         .iter()
         .map(|hazard| hazard.as_array().to_owned())
         .collect::<Vec<_>>();
-    let (cif, overall_survival) = detach_pyresult(py, "competing_risks_cif", move || {
-        // `SurvivalError` is raised as the class of its fit category (issue #343).
-        let result = gam::families::survival::assemble_competing_risks_cif_from_endpoints(
-            times.view(),
-            &cumulative_hazards,
-        )
-        .map_err(survival_error_to_pyerr)?;
-        let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
-        let cif = ndarray::stack(Axis(0), &endpoints).map_err(shape_error_to_pyerr)?;
-        Ok((cif, result.overall_survival))
-    })?;
+    let (cif, overall_survival) = detach_typed_py_result(
+        py,
+        "competing_risks_cif",
+        move || {
+            let result = gam::families::survival::assemble_competing_risks_cif_from_endpoints(
+                times.view(),
+                &cumulative_hazards,
+            )
+            .map_err(|error| {
+                category_error(error.failure_category().error_category(), error.to_string())
+            })?;
+            let endpoints = result.cif.iter().map(|cif| cif.view()).collect::<Vec<_>>();
+            let cif = ndarray::stack(Axis(0), &endpoints)
+                .map_err(|error| DataError::new_err(error.to_string()))?;
+            Ok((cif, result.overall_survival))
+        },
+        std::convert::identity,
+    )?;
     Ok((
         cif.into_pyarray(py).unbind(),
         overall_survival.into_pyarray(py).unbind(),
@@ -1222,10 +1238,9 @@ fn sample_table(
     seed: Option<u64>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
     let payload = detach_py_result(py, "sample_table", move || {
-        sample_encoded_table_impl(&model, dataset, samples, seed)
+        sample_impl(&model, dataset, samples, seed)
     })?;
     let config = PyDict::new(py);
     config.set_item("n_samples", payload.config.n_samples)?;
@@ -1249,11 +1264,6 @@ fn sample_table(
     out.set_item("covariance_source", payload.covariance_source)?;
     Ok(out.unbind())
 }
-
-// paired_sample_table and paired_cumulative_incidence_table pyffi wrappers
-// removed: their payload types (PairedSamplePayload, PairedCifPayload,
-// PyPairedCifOptions) were never defined in the main crate; the orphaned
-// implementations and their helpers were deleted below.
 
 fn dense_affine_design_to_python(
     py: Python<'_>,
@@ -1300,10 +1310,9 @@ fn affine_design_table(
     rows: PyRef<'_, PyEncodedTable>,
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
+    let dataset = rows.for_model(py, &headers, &model)?;
     let affine = detach_py_result(py, "affine_design_table", move || {
-        affine_design_encoded_table_impl(&model, dataset)
+        affine_design_for_dataset(&model, dataset)
     })?;
     dense_affine_design_to_python(py, affine)
 }
@@ -1419,7 +1428,7 @@ fn select_topology_table(
         let entry = PyDict::new(py);
         let error = errors
             .remove(&failure.name)
-            .map(|error| workflow_error_to_pyerr(py, error).into_value(py));
+            .map(|error| workflow_error_to_pyerr(error).into_value(py));
         entry.set_item("error", error)?;
         entry.set_item("name", failure.name)?;
         entry.set_item("stage", failure.stage.as_str())?;

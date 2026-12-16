@@ -701,20 +701,22 @@ pub(crate) fn gaussian_reml_optimize_latent<'py>(
             reml_score,
             checkpoint,
         }) => {
-            let error = RemlConvergenceError::new_err(format!(
+            let error = ConvergenceError::new_err(format!(
                 "the latent is not stationary: its scaled gradient is {:.6e} after {} of {max_iter} \
                  iterations, above grad_tol {:.6e}. There is no fit away from a stationary point; \
                  go on from this exception's `checkpoint_t` and `grad_t_norm_init`, passed as `t` \
                  and `stationarity_reference`, or raise grad_tol",
                 stationarity.scaled, stationarity.iterations, stationarity.tolerance,
             ));
-            let value = error.value(py);
-            value.setattr("grad_t_norm", stationarity.gradient_norm)?;
-            value.setattr("grad_t_norm_init", stationarity.reference)?;
-            value.setattr("grad_t_norm_scaled", stationarity.scaled)?;
-            value.setattr("reml_score", reml_score)?;
-            value.setattr("checkpoint_t", checkpoint.into_pyarray(py))?;
-            return Err(error);
+            return Err(with_attributes(error, |value| {
+                value.setattr("variant", "LatentOptimizeError::NotStationary")?;
+                value.setattr("category", gam::FailureCategory::Convergence.label())?;
+                value.setattr("grad_t_norm", stationarity.gradient_norm)?;
+                value.setattr("grad_t_norm_init", stationarity.reference)?;
+                value.setattr("grad_t_norm_scaled", stationarity.scaled)?;
+                value.setattr("reml_score", reml_score)?;
+                value.setattr("checkpoint_t", checkpoint.into_pyarray(value.py()))
+            }));
         }
     };
     let out = PyDict::new(py);
