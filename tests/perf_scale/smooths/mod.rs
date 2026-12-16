@@ -1,2 +1,1 @@
 mod sparse_data_smooth_fit;
-mod sparse_tensor_design_correctness;

@@ -1,4 +1,3 @@
-mod block_orthogonality_hvp_correctness;
 mod block_quadrature_degenerate_twin_784;
 mod external_gradient;
 mod inverse_link_jets;

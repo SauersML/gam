@@ -1,17 +1,25 @@
 //! The columns and the penalties of `te`, `ti` and `t2`.
 
 use crate::common::{dataset, term_spec};
-use gam::basis::PenaltySource;
-use gam::smooth::{TermCollectionDesign, build_term_collection_design};
+use gam::basis::{BasisMetadata, PenaltySource, build_bspline_basis_1d};
+use gam::data::EncodedDataset;
+use gam::linalg::matrix::{DesignMatrix, LinearOperator};
+use gam::smooth::{SmoothBasisSpec, TermCollectionDesign, build_term_collection_design};
+use gam::test_support::rng::TestRng;
+use ndarray::{Array1, Array2};
 
 /// The rows form a lattice, `z` running fastest.
 const SIDE: usize = 18;
 
-fn build(term: &str) -> Result<TermCollectionDesign, String> {
+fn lattice() -> EncodedDataset {
     let at = |i: usize| i as f64 / (SIDE - 1) as f64;
     let x: Vec<f64> = (0..SIDE * SIDE).map(|i| at(i / SIDE)).collect();
     let z: Vec<f64> = (0..SIDE * SIDE).map(|i| at(i % SIDE)).collect();
-    let data = dataset(&[("x", &x), ("z", &z), ("y", &x)]);
+    dataset(&[("x", &x), ("z", &z), ("y", &x)])
+}
+
+fn build(term: &str) -> Result<TermCollectionDesign, String> {
+    let data = lattice();
     let spec = term_spec(&format!("y ~ {term}"), &data)?;
     build_term_collection_design(data.values.view(), &spec).map_err(|error| error.to_string())
 }
@@ -72,4 +80,58 @@ fn a_tensor_product_refuses_fixed_ends() {
         let error = build(&format!("te(x, z, bc=[{ends}], k=5)")).err().expect(ends);
         assert!(error.contains("bc"), "bc=[{ends}]: {error}");
     }
+}
+
+/// Each row of a tensor product has few entries. Without a constraint the design stays sparse,
+/// and a change of coordinates is applied after it.
+#[test]
+fn a_tensor_product_without_a_constraint_stays_sparse() {
+    let data = lattice();
+    let term = "y ~ te(x, z, k=[10, 9], identifiability=none, double_penalty=false)";
+    let spec = term_spec(term, &data).expect("a term");
+    let built = build_term_collection_design(data.values.view(), &spec).expect("the design");
+    let design = &built.smooth.term_designs[0];
+    let assert_sparse = || match design {
+        DesignMatrix::Sparse(_) => {}
+        DesignMatrix::Dense(dense) => {
+            assert!(!dense.is_materialized_dense() && dense.as_dense_ref().is_none(), "dense");
+        }
+    };
+    assert_sparse();
+
+    let SmoothBasisSpec::TensorBSpline { spec, .. } = &spec.smooth_terms[0].basis else {
+        panic!("no tensor product");
+    };
+    let [x, z] = [0, 1].map(|k| {
+        let margin = build_bspline_basis_1d(data.values.column(k), &spec.marginalspecs[k]);
+        margin.expect("a margin").design.to_dense()
+    });
+    let mut expected = Array2::from_shape_fn((SIDE * SIDE, x.ncols() * z.ncols()), |(i, j)| {
+        x[[i, j / z.ncols()]] * z[[i, j % z.ncols()]]
+    });
+    let BasisMetadata::TensorBSpline { identifiability_transform, .. } =
+        &built.smooth.terms[0].metadata
+    else {
+        panic!("no tensor product");
+    };
+    if let Some(transform) = identifiability_transform {
+        expected = expected.dot(transform);
+    }
+    let mut rng = TestRng::new(3);
+    let mut draw = |n: usize| -> Array1<f64> { (0..n).map(|_| 0.1 + rng.unit()).collect() };
+    let (coefficients, rows) = (draw(expected.ncols()), draw(expected.nrows()));
+    let near = |found: &[f64], expected: &[f64]| {
+        assert_eq!(found.len(), expected.len());
+        for (found, expected) in found.iter().zip(expected) {
+            assert!((found - expected).abs() < 1e-11, "{found}, not {expected}");
+        }
+    };
+    near(&design.apply(&coefficients).to_vec(), &expected.dot(&coefficients).to_vec());
+    near(&design.apply_transpose(&rows).to_vec(), &expected.t().dot(&rows).to_vec());
+    let weighted = &expected * &rows.view().insert_axis(ndarray::Axis(1));
+    let gram: Vec<f64> = design.diag_xtw_x(&rows).expect("XᵀWX").into_iter().collect();
+    near(&gram, &expected.t().dot(&weighted).into_iter().collect::<Vec<_>>());
+    assert_sparse();
+    let dense: Vec<f64> = design.to_dense().into_iter().collect();
+    near(&dense, &expected.into_iter().collect::<Vec<_>>());
 }
