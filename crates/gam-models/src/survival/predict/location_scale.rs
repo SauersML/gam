@@ -30,6 +30,7 @@ use crate::survival::location_scale::{
     inverse_link_survival_prob_checked, replay_survival_covariate_channels, survival_q0_from_eta,
     validate_predict_inverse_link,
 };
+use gam_solve::mixture_link::inverse_link_mu_d1_for_inverse_link;
 
 /// A monotone wiggle and its place in the joint coefficient vector.
 struct Wiggle {
@@ -631,9 +632,9 @@ impl LocationScaleModel {
         if rate == 0.0 || outside {
             return Ok((survival, 0.0));
         }
-        let slope = inverse_link_jet_for_inverse_link(&self.link, index)
+        let slope = inverse_link_mu_d1_for_inverse_link(&self.link, index)
             .map_err(|error| format!("location-scale density at index {index}: {error}"))?
-            .d1;
+            .1;
         Ok((survival, slope * rate))
     }
 }
