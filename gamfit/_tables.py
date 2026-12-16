@@ -130,7 +130,8 @@ def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
 
         raise DataError(
             f"unsupported column dtype {dtype} for column '{name}'; "
-            "columns must hold numbers, strings or categories"
+            "convert it to numbers (a date to days since a start date) or strings, "
+            "or drop it from the data"
         )
 
 

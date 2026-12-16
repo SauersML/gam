@@ -11,7 +11,7 @@ name = "gamfit"
 # Derived by the build backend from the commit being built, starting from the
 # release line [tool.gamfit] version.
 dynamic = ["version"]
-description = "Formula-first generalized additive models with a high-performance Rust core"
+description = "Formula-first generalized additive models with a Rust core"
 readme = { file = "README_PYPI.md", content-type = "text/markdown" }
 # The floor and every classifier version below are installed from the built
 # wheels by scripts/wheel_smoke.py (pypi-wheels.yml, wheel-nightly.yml), which

@@ -4,7 +4,7 @@ use gam::families::survival::lognormal_kernel::FrailtySpec;
 // which moved into `gam-predict` when the prediction engine was peeled out.
 use gam::inference::model::{
     FittedEstimator, FittedFamily, FittedModel, FittedModelPayload, MODEL_PAYLOAD_VERSION,
-    ModelKind, PredictModelClass, SAVED_MODEL_KIND,
+    PredictModelClass, SAVED_MODEL_KIND,
 };
 use gam::solver::estimate::{
     BlockRole, FitArtifacts, FittedBlock, FittedLinkState, UnifiedFitResult, UnifiedFitResultParts,
@@ -305,7 +305,6 @@ fn minimal_standard_model_with_group_metadata(
 ) -> FittedModel {
     let mut payload = FittedModelPayload::new(
         "y ~ group(g)".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Gaussian,
@@ -358,9 +357,7 @@ fn saved_model_group_metadata_is_optional_and_roundtrips() {
     );
 
     let loaded = FittedModel::load_from_path(&path).expect("load model");
-    let FittedModel::Standard { payload } = loaded else {
-        panic!("expected standard model");
-    };
+    let payload = loaded.payload();
     assert_eq!(payload.group_metadata, Some(group_metadata));
 }
 
@@ -373,7 +370,6 @@ fn save_and_load_syncs_standard_sas_state_from_fit_result() {
         Array2::from_shape_vec((2, 2), vec![0.1, 0.02, 0.02, 0.2]).expect("2x2 covariance");
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(sas_state)),
             link: None,
@@ -451,9 +447,7 @@ fn save_and_load_syncs_standard_sas_state_from_fit_result() {
     assert_eq!(loaded_state.epsilon, sas_state.epsilon);
     assert_eq!(loaded_state.log_delta, sas_state.log_delta);
     assert_eq!(loaded_state.delta, sas_state.delta);
-    let FittedModel::Standard { payload } = loaded else {
-        panic!("expected standard model");
-    };
+    let payload = loaded.payload();
     assert_loaded_sas_covariance(&payload, &covariance);
     assert_eq!(payload.training_headers, Some(vec!["x".to_string()]));
     assert_eq!(payload.training_feature_ranges, Some(vec![(-1.5, 2.25)]));
@@ -464,7 +458,6 @@ fn save_and_load_syncs_standard_latent_cloglog_state_from_fit_result() {
     let latent_state = LatentCLogLogState::new(0.65).expect("valid latent state");
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
-        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
@@ -553,9 +546,7 @@ fn save_and_load_syncs_standard_latent_cloglog_state_from_fit_result() {
             .expect("loaded resolved inverse link"),
         Some(InverseLink::LatentCLogLog(latent_state))
     );
-    let FittedModel::Standard { payload } = loaded else {
-        panic!("expected standard model");
-    };
+    let payload = loaded.payload();
     assert_eq!(
         payload.training_headers,
         Some(vec!["x".to_string(), "z".to_string()])
@@ -570,7 +561,6 @@ fn save_and_load_syncs_standard_latent_cloglog_state_from_fit_result() {
 fn survival_marginal_slope_saved_models_require_special_predict_handling() {
     let mut payload = FittedModelPayload::new(
         "Surv(t0, t1, event) ~ s(x)".to_string(),
-        ModelKind::Survival,
         FittedFamily::Survival {
             likelihood: LikelihoodSpec::new(
                 ResponseFamily::RoystonParmar,
