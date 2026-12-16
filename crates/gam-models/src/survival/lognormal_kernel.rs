@@ -14,7 +14,7 @@
 use crate::model_types::EstimationError;
 use crate::probability::{log1mexp_positive, signed_log_sum_exp};
 use crate::quadrature::{
-    IntegratedExpectationMode, QuadratureContext, log_survival_jet,
+    IntegratedExpectationMode, LogSurvivalSignedValue, QuadratureContext, log_survival_jet,
     lognormal_laplace_unit_log_term_shared,
 };
 use serde::{Deserialize, Serialize};
@@ -455,7 +455,8 @@ pub struct LogLognormalKernelBundle {
     pub log_laplace: Vec<f64>,
     /// `σ^j · ∂_a^j K_0` in signed-log coordinates for `j = 0..=max_k`, where
     /// `a = μ + ln m` is the SINGLE location the `k = 0` kernel depends on
-    /// (#2610), or `None` when the analytic branch does not apply.
+    /// (#2610), each with the size of what was summed for it. `None` at `m = 0`
+    /// and where `K_0` has no finite logarithm.
     ///
     /// `K_0(m,μ,σ) = S(μ + ln m, σ)` because `m` and `μ` enter only through the
     /// product `m·e^U`. That makes `∂_a` the one derivative the rung ladder is
@@ -475,18 +476,8 @@ pub struct LogLognormalKernelBundle {
     ///
     /// Entry `j = 0` is `log_values[0]` verbatim, so a term list that only
     /// reaches `k = 0` evaluates bit-identically on either basis.
-    pub log_scaled_a_derivatives: Option<Vec<KernelSignedLog>>,
+    pub log_scaled_a_derivatives: Option<Vec<LogSurvivalSignedValue>>,
     pub mode: IntegratedExpectationMode,
-}
-
-/// One signed magnitude in logarithmic coordinates.
-///
-/// `sign` is exactly `-1.0`, `0.0`, or `1.0`; `log_abs` is `-∞` when and only
-/// when `sign` is zero.
-#[derive(Clone, Copy, Debug)]
-pub struct KernelSignedLog {
-    pub log_abs: f64,
-    pub sign: f64,
 }
 
 impl LogLognormalKernelBundle {
@@ -630,76 +621,22 @@ pub fn log_kernel_bundle(
         prefix += mu + (k as f64 + 0.5) * sigma2;
         shifted_mu += sigma2;
     }
-    // `log K_0` read out before the vector moves into the bundle; the loop above
-    // always pushes at least the `k = 0` rung.
-    let log_values_first = log_values[0];
+    // The value and the tower come off the same log-space survival panel (#2714). Entry 0 is
+    // the kernel itself, taken verbatim from the value path, so a `k = 0` term list evaluates
+    // identically on either basis.
+    let log_k0 = log_values[0];
+    let log_scaled_a_derivatives = log_k0.is_finite().then(|| {
+        let jet = log_survival_jet(quadctx, mu + log_m, sigma, max_k);
+        let mut tower = jet.scaled_mu_derivatives[..=jet.order].to_vec();
+        tower[0] = LogSurvivalSignedValue { log_abs: log_k0, sign: 1.0, log_size: log_k0 };
+        tower
+    });
     Ok(LogLognormalKernelBundle {
         log_values,
         log_laplace: log_laplace_values,
-        log_scaled_a_derivatives: log_scaled_a_derivative_tower(
-            quadctx,
-            mu + log_m,
-            sigma,
-            max_k,
-            log_values_first,
-        ),
+        log_scaled_a_derivatives,
         mode,
     })
-}
-
-/// The `σ^j ∂_a^j K_0` tower for one bundle, truncated at the highest rung the
-/// quadrature certifies, or `None` when it certifies none.
-///
-/// The tower and the value `ln S(a,σ)` come off the same log-space survival
-/// panel by construction (#2714), so there is no longer any question of a
-/// derivative and a value living on two approximation surfaces — that used to
-/// be gated by "is the value routed through the Gumbel-mixing quadrature",
-/// i.e. by `σ ≥ 8`. What is left to decide is only whether the direct tower is
-/// better conditioned than the rung basis here, and the quadrature answers that
-/// itself: [`LogSurvivalJet::certified_prefix_order`] admits each entry exactly
-/// when its measured signed-sum cancellation says it is accurate.
-///
-/// **The length is the certified PREFIX, not `max_k`.** Refusing the whole
-/// tower because its last rung cancelled made the basis a function of how many
-/// rungs the CALLER asked for, and the callers differ: a value request, a
-/// gradient, a Hessian and a contracted third derive `max_k` as
-/// `base + 2·max_primary_increment + max_suffix_increment`, so they can reach
-/// `4`, `5`, `6` and `7` on one row. Two of them evaluating the same term list
-/// at the same point would then disagree about which basis to use, and their
-/// answers would differ — which is the same fault as the one #2714 is filed on,
-/// one level down.
-///
-/// This is not a partial mix: a term list that needs a rung past the truncation
-/// falls back to the rung basis WHOLE (see
-/// `latent_kernel_evaluate_terms_in_a_basis`, which refuses the list, not the
-/// term). `None` also covers a non-finite `log_k0`.
-fn log_scaled_a_derivative_tower(
-    quadctx: &QuadratureContext,
-    a: f64,
-    sigma: f64,
-    max_k: usize,
-    log_k0: f64,
-) -> Option<Vec<KernelSignedLog>> {
-    if !log_k0.is_finite() {
-        return None;
-    }
-    let jet = log_survival_jet(quadctx, a, sigma, max_k);
-    let certified_order = jet.certified_prefix_order(max_k)?;
-    let certified = jet.certified_scaled_mu_derivatives(certified_order)?;
-    let mut tower = Vec::with_capacity(certified_order + 1);
-    // Entry 0 is the kernel itself, taken verbatim from the value path so a
-    // `k = 0` term list evaluates identically on either basis.
-    tower.push(KernelSignedLog {
-        log_abs: log_k0,
-        sign: 1.0,
-    });
-    for entry in &certified[1..] {
-        tower.push(KernelSignedLog {
-            log_abs: entry.log_abs,
-            sign: entry.sign,
-        });
-    }
-    Some(tower)
 }
 
 /// Computes the value-space derivative ratios `∂ⁿ_μ K_{k,m} / K_{k,m}`
