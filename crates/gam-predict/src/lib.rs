@@ -69,7 +69,7 @@ use gam_models::inference::model::{
 use gam_problem::{BlockRole, EstimationError};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::constrained_posterior::{
-    ConstrainedMixtureProjectionLaw, ConstrainedPosteriorGeometry, ConstrainedProjectionLaw,
+    ConstrainedPosteriorGeometry, ConstrainedProjectionLaw,
 };
 use gam_solve::mixture_link::{
     InverseLinkJet, beta_logistic_inverse_link_jetwith_param_partials,
@@ -1980,18 +1980,16 @@ fn constrained_linear_predictor_intervals(
         )));
     }
     let laws = constrained_law(fit, geometry, covariance_mode)?;
-    // The projection law — including each component's certified orthant
-    // cubature — is a property of the fit, not of the row, so it is prepared
-    // once and every row reads it. Peak cubature storage is one node set per
-    // component, independent of the prediction batch, chunk size and worker
-    // count.
+    // The projection law, including each component's certified orthant
+    // cubature, is a property of the fit, not of the row, so it is prepared
+    // once and every row reads it.
     let components = laws
         .iter()
         .map(|law| ConstrainedProjectionLaw::new(&law.ambient, &law.geometry))
         .collect::<Result<Vec<_>, String>>()
         .map_err(EstimationError::InvalidInput)?;
     let projection_law =
-        ConstrainedMixtureProjectionLaw::new(components).map_err(EstimationError::InvalidInput)?;
+        ConstrainedProjectionLaw::mixture(components).map_err(EstimationError::InvalidInput)?;
     let n_rows = design.nrows();
     let mut lower = Array1::<f64>::zeros(n_rows);
     let mut upper = Array1::<f64>::zeros(n_rows);
