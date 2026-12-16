@@ -4870,6 +4870,80 @@ mod root_cause_tests {
         assert_deviance_monotone(&trace, "Logistic");
     }
 
+    /// The Gram handed over for the first step may be `H − S_λ`, which a stiff `S_λ` leaves with
+    /// no digits. The solve must not read it then: any Gram gives the same path, bit for bit.
+    #[test]
+    fn a_stiff_penalty_does_not_read_the_first_step_gram() {
+        let n = 40;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            _ => (0.7 * (i * j) as f64 + j as f64).sin(),
+        });
+        let y = Array1::from_shape_fn(n, |i| f64::from(u8::from((i * 31 + 7) % 17 < 8)));
+        let (w, offset) = (Array1::ones(n), Array1::zeros(n));
+        let canonical: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|column| {
+                let mut root = Array2::<f64>::zeros((1, 3));
+                root[[0, column]] = 1.0;
+                gam_terms::construction::CanonicalPenalty {
+                    local: root.t().dot(&root).into_shared(),
+                    root: root.into_shared(),
+                    col_range: 0..3,
+                    total_dim: 3,
+                    nullity: 2,
+                    positive_eigenvalues: Vec::new(),
+                    op: None,
+                }
+            })
+            .collect();
+        let link = InverseLink::Standard(StandardLink::Logit);
+        let config = PirlsConfig {
+            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+                ResponseFamily::Binomial,
+                link.clone(),
+            )),
+            link_kind: link,
+            max_iterations: 100,
+            convergence_tolerance: 1e-8,
+            firth_bias_reduction: false,
+            initial_lm_lambda: None,
+        };
+        let path = |log_stiffness: f64, first_gram: Option<&Array2<f64>>| {
+            let rho = array![0.0, log_stiffness];
+            let (result, trace) = capture_pirls_penalized_deviance(|| {
+                fit_model_for_fixed_rho(
+                    LogSmoothingParamsView::new(rho.view())
+                        .expect("test rho lies in exact strength domain"),
+                    PirlsProblem {
+                        x: x.view(),
+                        offset: offset.view(),
+                        y: y.view(),
+                        priorweights: w.view(),
+                        gaussian_fixed_cache: None,
+                        glm_first_step_gram: first_gram,
+                    },
+                    PenaltyConfig {
+                        canonical_penalties: &canonical,
+                        reparam_invariant: None,
+                        p: 3,
+                        coefficient_lower_bounds: None,
+                        linear_constraints_original: None,
+                    },
+                    &config,
+                    None,
+                )
+            });
+            result.expect("logistic fit");
+            assert!(!trace.is_empty());
+            trace
+        };
+        let wrong = Array2::<f64>::eye(3) * 50.0;
+        // An ordinary penalty does read it, so the wrong Gram changes the path.
+        assert_ne!(path(0.0, None), path(0.0, Some(&wrong)));
+        assert_eq!(path(25.0, None), path(25.0, Some(&wrong)));
+    }
+
     #[test]
     pub(crate) fn test_deviance_monotonicity_logistic_multiseed() {
         // Run logistic regression with multiple deterministic "seeds" to

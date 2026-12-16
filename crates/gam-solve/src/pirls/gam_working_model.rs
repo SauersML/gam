@@ -694,11 +694,15 @@ impl<'a> GamWorkingModel<'a> {
         // `x_original`, serves the first build without a pass over the rows. It was
         // made from the Fisher weights at the warm β, so it holds for that build and
         // that curvature alone; every later one forms the product at the weights of
-        // its own state.
+        // its own state. A stiff penalty has no use for it: it may be `H − S_λ`, whose
+        // rounding is what the root form keeps out of the solve, or belong to weights
+        // that have drifted a little since.
         let frozen = self
             .glm_first_step_gram
             .take()
-            .filter(|_| self.lasthessian_curvature == HessianCurvatureKind::Fisher);
+            .filter(|_| {
+                self.lasthessian_curvature == HessianCurvatureKind::Fisher && !self.stiff_penalty
+            });
         let xtwx = match frozen {
             Some(xtwx) => xtwx,
             None => Self::compute_xtwx_blas(&mut self.workspace, &self.x_original, weights)?,
