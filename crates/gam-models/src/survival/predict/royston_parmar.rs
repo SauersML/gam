@@ -130,12 +130,12 @@ impl RoystonParmarTimeRows {
     }
 
     /// The number of time coefficients `θ`, which lead the coefficient block.
-    fn width(&self) -> usize {
+    pub(super) fn width(&self) -> usize {
         self.value.ncols()
     }
 
     /// Refuse a coefficient block that is not `θ` followed by `covariates` coefficients.
-    fn require_coefficients(
+    pub(super) fn require_coefficients(
         &self,
         coefficients: usize,
         covariates: usize,
@@ -154,11 +154,16 @@ impl RoystonParmarTimeRows {
     }
 
     /// `(a(t), a'(t))` at every time.
-    fn evaluate(&self, theta: ArrayView1<'_, f64>) -> (Array1<f64>, Array1<f64>) {
+    pub(super) fn evaluate(&self, theta: ArrayView1<'_, f64>) -> (Array1<f64>, Array1<f64>) {
         (
             self.value.dot(&theta) + &self.value_offset,
             self.slope.dot(&theta) + &self.slope_offset,
         )
+    }
+
+    /// `Σ_j |B_j(t) θ_j| + |o(t)|` at every time: what the rounding of `a(t)` is relative to.
+    pub(super) fn magnitude(&self, theta: ArrayView1<'_, f64>) -> Array1<f64> {
+        self.value.mapv(f64::abs).dot(&theta.mapv(f64::abs)) + &self.value_offset.mapv(f64::abs)
     }
 }
 

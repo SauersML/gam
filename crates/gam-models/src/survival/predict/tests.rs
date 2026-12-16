@@ -2016,3 +2016,280 @@ fn location_scale_sigma_nodes_replay_the_whole_reprediction_rule() {
         );
     }
 }
+
+/// Subjects with exponential event times from two causes, one rising and one falling in `x`,
+/// delayed entry on request, and censoring at 6. `two_causes` codes the causes 1 and 2, otherwise
+/// any event is 1.
+fn royston_parmar_fixture(seed: u64, two_causes: bool, delayed_entry: bool) -> gam_data::EncodedDataset {
+    let mut rng = Lcg3038(seed);
+    let mut records = Vec::new();
+    while records.len() < 400 {
+        let x = rng.normal();
+        let first = -rng.unit().ln() / (0.2 * (0.6 * x).exp());
+        let second = -rng.unit().ln() / (0.15 * (-0.4 * x).exp());
+        let entry = if delayed_entry { 0.2 + 1.5 * rng.unit() } else { 0.0 };
+        let time = first.min(second).min(6.0);
+        if time <= entry {
+            continue;
+        }
+        let event = if time == 6.0 {
+            0
+        } else if two_causes && second < first {
+            2
+        } else {
+            1
+        };
+        records.push(csv::StringRecord::from(vec![
+            format!("{entry:.17e}"),
+            format!("{time:.17e}"),
+            event.to_string(),
+            format!("{x:.17e}"),
+        ]));
+    }
+    let headers = ["entry", "time", "event", "x"].iter().map(|s| s.to_string()).collect();
+    gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode the fixture")
+}
+
+fn royston_parmar_model(
+    data: &gam_data::EncodedDataset,
+    config: &crate::fit_orchestration::FitConfig,
+) -> SavedModel {
+    let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
+        "Surv(entry, time, event) ~ x".to_string(),
+        data,
+        config,
+    )
+    .expect("Royston-Parmar survival fit");
+    SavedModel::from_payload(payload)
+}
+
+/// `(log H, H, h)` of one cell from its own one-row time basis, the terms summed one by one: the
+/// reference the batched time rows are held to. The covariate design of `~ x` is `[1, x]`.
+fn single_cell_reference(
+    model: &SavedModel,
+    beta: &Array1<f64>,
+    time: f64,
+    x: f64,
+) -> (f64, f64, f64) {
+    let one = Array1::from_elem(1, time);
+    let config = load_survival_time_basis_config_from_model(model).expect("time basis");
+    let basis = build_survival_time_basis(&one, &one, config, None).expect("one-row basis");
+    let p_time = basis.x_exit_time.ncols();
+    let anchor = if p_time == 0 {
+        Array1::zeros(0)
+    } else {
+        let resolved = resolved_survival_time_basis_config_from_build(
+            &basis.basisname,
+            basis.degree,
+            basis.knots.as_ref(),
+            basis.keep_cols.as_ref(),
+        )
+        .expect("resolved basis");
+        evaluate_survival_time_basis_row(model.survival_time_anchor.expect("anchor"), &resolved)
+            .expect("anchor row")
+    };
+    let mode = require_saved_survival_likelihood_mode(model).expect("likelihood mode");
+    let (mut eta, mut slope) = if mode == SurvivalLikelihoodMode::Weibull {
+        (0.0, 0.0)
+    } else {
+        let baseline = saved_survival_runtime_baseline_config(model).expect("baseline");
+        let (_, value, derivative) =
+            build_survival_time_offsets_for_likelihood(&one, &one, &baseline, mode, None)
+                .expect("one-row offsets");
+        (value[0], derivative[0])
+    };
+    let (value_row, slope_row) = (basis.x_exit_time.to_dense(), basis.x_derivative_time.to_dense());
+    for j in 0..p_time {
+        eta += (value_row[[0, j]] - anchor[j]) * beta[j];
+        slope += slope_row[[0, j]] * beta[j];
+    }
+    assert_eq!(beta.len(), p_time + 2, "the covariate block of `~ x` is an intercept and a slope");
+    eta += beta[p_time] + beta[p_time + 1] * x;
+    (eta, eta.exp(), eta.exp() * slope)
+}
+
+fn assert_close(got: f64, want: f64, what: &str) {
+    assert!(
+        (got - want).abs() <= 1e-10 * want.abs().max(1.0),
+        "{what}: {got:e} vs {want:e}"
+    );
+}
+
+/// Every cell of a Royston-Parmar prediction, whose time rows are built for all times at once, is
+/// the cell its own one-row basis gives: on an unordered grid with the time origin and a repeat in
+/// it, at the rows' own exit times, under delayed entry, and with a parametric baseline offset.
+#[test]
+fn royston_parmar_cells_match_their_own_one_row_basis() {
+    use crate::fit_orchestration::FitConfig;
+    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    for (likelihood, baseline, delayed_entry) in [
+        ("transformation", None, false),
+        ("transformation", None, true),
+        ("transformation", Some("gompertz"), false),
+        ("weibull", None, true),
+    ] {
+        let data = royston_parmar_fixture(0x4613, false, delayed_entry);
+        let mut config = FitConfig {
+            survival_likelihood: Some(likelihood.to_string()),
+            ..FitConfig::default()
+        };
+        if let Some(target) = baseline {
+            config.baseline_target = target.to_string();
+        }
+        let model = royston_parmar_model(&data, &config);
+        let beta = fit_result_from_saved_model_for_prediction(&model)
+            .expect("saved fit")
+            .beta
+            .clone();
+        let frame = ndarray::array![[0.3, 2.5, 1.0, -1.0], [0.3, 0.9, 0.0, 0.4], [0.3, 5.0, 1.0, 1.3]];
+        let col_map = data.column_map();
+        let zeros = Array1::<f64>::zeros(frame.nrows());
+        let request = |time_grid| SurvivalPredictRequest {
+            model: &model,
+            data: frame.view(),
+            col_map: &col_map,
+            training_headers: Some(&data.headers),
+            primary_offset: &zeros,
+            noise_offset: &zeros,
+            time_grid,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+        };
+        let grid = [3.0, 0.0, 0.5, 1.7, 3.0];
+        let on_grid = predict_survival(request(Some(&grid)), mode).expect("grid prediction");
+        let at_exit = predict_survival(request(None), mode).expect("exit-time prediction");
+        for row in 0..frame.nrows() {
+            let (exit, x) = (frame[[row, 1]], frame[[row, 3]]);
+            let (eta, cumulative, hazard) = single_cell_reference(&model, &beta, exit, x);
+            let what = format!("{likelihood} {baseline:?} delayed={delayed_entry} row {row}");
+            assert_close(on_grid.linear_predictor[row], eta, &format!("{what} grid predictor"));
+            assert_close(at_exit.linear_predictor[row], eta, &format!("{what} exit predictor"));
+            assert_close(at_exit.cumulative_hazard[[row, 0]], cumulative, &format!("{what} exit H"));
+            assert_close(at_exit.hazard[[row, 0]], hazard, &format!("{what} exit h"));
+            for (column, &time) in grid.iter().enumerate() {
+                let (cumulative, hazard) = if time > 0.0 {
+                    let (_, cumulative, hazard) = single_cell_reference(&model, &beta, time, x);
+                    (cumulative, hazard)
+                } else {
+                    (0.0, 0.0)
+                };
+                let what = format!("{what} at t = {time}");
+                assert_close(on_grid.cumulative_hazard[[row, column]], cumulative, &format!("{what} H"));
+                assert_close(on_grid.hazard[[row, column]], hazard, &format!("{what} h"));
+                assert_close(on_grid.survival[[row, column]], (-cumulative).exp(), &format!("{what} S"));
+            }
+        }
+    }
+}
+
+/// A joint cause-specific prediction: each cause's cell is the one its own one-row basis gives,
+/// the incidences and the overall survival sum to one, a time's incidence does not depend on the
+/// grid it is asked for on, and the posterior mean is the weighted sum of whole predictions at the
+/// rule's nodes.
+#[test]
+fn competing_risks_surfaces_match_one_row_bases_and_whole_predictions() {
+    use crate::fit_orchestration::FitConfig;
+    let mode = SurvivalPredictionCovarianceMode::Conditional;
+    let data = royston_parmar_fixture(0x1385, true, false);
+    let config = FitConfig {
+        survival_likelihood: Some("transformation".to_string()),
+        ..FitConfig::default()
+    };
+    let model = royston_parmar_model(&data, &config);
+    let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+    assert_eq!(fit.blocks.len(), 2, "one coefficient block per cause");
+    // More rows than a chunk holds, so the stacking is exercised.
+    let rows = 70;
+    let frame = Array2::from_shape_fn((rows, 4), |(row, column)| match column {
+        0 => 0.0,
+        1 => 0.5 + 0.07 * row as f64,
+        2 => 0.0,
+        _ => -1.5 + 3.0 * row as f64 / rows as f64,
+    });
+    let col_map = data.column_map();
+    let zeros = Array1::<f64>::zeros(rows);
+    let predict = |model: &SavedModel, time_grid: Option<&[f64]>, estimand| {
+        predict_competing_risks_survival(
+            SurvivalPredictRequest {
+                model,
+                data: frame.view(),
+                col_map: &col_map,
+                training_headers: Some(&data.headers),
+                primary_offset: &zeros,
+                noise_offset: &zeros,
+                time_grid,
+                with_uncertainty: estimand == SurvivalPredictEstimand::PosteriorMean,
+                estimand,
+            },
+            mode,
+        )
+        .expect("competing-risks prediction")
+    };
+    let grid = [2.0, 0.0, 0.5, 4.0];
+    let plugin = predict(&model, Some(&grid), SurvivalPredictEstimand::Plugin);
+    let at_exit = predict(&model, None, SurvivalPredictEstimand::Plugin);
+    for row in 0..rows {
+        for (column, &time) in grid.iter().enumerate() {
+            for cause in 0..2 {
+                let (cumulative, hazard) = if time > 0.0 {
+                    let (_, cumulative, hazard) = single_cell_reference(
+                        &model,
+                        &fit.blocks[cause].beta,
+                        time,
+                        frame[[row, 3]],
+                    );
+                    (cumulative, hazard)
+                } else {
+                    (0.0, 0.0)
+                };
+                let what = format!("cause {cause} row {row} at t = {time}");
+                assert_close(plugin.cumulative_hazard[cause][[row, column]], cumulative, &what);
+                assert_close(plugin.hazard[cause][[row, column]], hazard, &what);
+            }
+            let total = plugin.cif[0][[row, column]]
+                + plugin.cif[1][[row, column]]
+                + plugin.overall_survival[[row, column]];
+            assert_close(total, 1.0, &format!("total probability, row {row} at t = {time}"));
+        }
+        // The row's own follow-up is refined as a one-time grid at its exit is.
+        if row % 23 == 0 {
+            let exit = [frame[[row, 1]]];
+            let alone = predict(&model, Some(&exit), SurvivalPredictEstimand::Plugin);
+            for cause in 0..2 {
+                let what = format!("cause {cause} incidence at row {row}'s exit time");
+                assert_close(at_exit.cif[cause][[row, 0]], alone.cif[cause][[row, 0]], &what);
+                let what = format!("cause {cause} predictor at row {row}'s exit time");
+                assert_close(at_exit.linear_predictor[cause][row], alone.linear_predictor[cause][row], &what);
+            }
+        }
+    }
+
+    let posterior = predict(&model, Some(&grid), SurvivalPredictEstimand::PosteriorMean);
+    let (posterior_mean, covariance, cone_coords) =
+        survival_prediction_posterior_factor(&model, mode).expect("posterior factor");
+    let mut incidence = Array2::from_elem((rows, grid.len()), PosteriorMoment::EMPTY);
+    let mut hazard = incidence.clone();
+    for_each_survival_posterior_node(&posterior_mean, &covariance, &cone_coords, |node, weight| {
+        let node_model = saved_model_with_survival_coefficients(&model, node)?;
+        let whole = predict(&node_model, Some(&grid), SurvivalPredictEstimand::Plugin);
+        for (moments, values) in [(&mut incidence, &whole.cif[1]), (&mut hazard, &whole.hazard[0])] {
+            ndarray::Zip::from(moments)
+                .and(values)
+                .for_each(|moment, &value| moment.merge(weight, PosteriorMoment::point(value)));
+        }
+        Ok(())
+    })
+    .expect("whole predictions at the rule's nodes");
+    let (cif_se, hazard_se) = (
+        posterior.cif_se.as_ref().expect("incidence SE"),
+        posterior.hazard_se.as_ref().expect("hazard SE"),
+    );
+    for ((row, column), moment) in incidence.indexed_iter() {
+        let what = format!("posterior row {row} column {column}");
+        assert_close(posterior.cif[1][[row, column]], moment.mean(), &what);
+        assert_close(cif_se[1][[row, column]], moment.variance().sqrt(), &what);
+        let moment = hazard[[row, column]];
+        assert_close(posterior.hazard[0][[row, column]], moment.mean(), &what);
+        assert_close(hazard_se[0][[row, column]], moment.variance().sqrt(), &what);
+    }
+}
