@@ -4464,8 +4464,8 @@ impl FittedModel {
     /// covering scale.
     const MEASURE_JET_COVERAGE_FLOOR: f64 = 0.05;
 
-    /// V∞ §5 producer: per-row measure-jet extrapolation variance on the η
-    /// scale for a prediction batch (`docs/measure_jet_v_infinity.md`).
+    /// Per-row measure-jet extrapolation variance on the η scale for a
+    /// prediction batch.
     ///
     /// For every frozen measure-jet term in `resolved_termspec` this prices
     /// the off-support ignorance of the fitted multiscale spectrum at each

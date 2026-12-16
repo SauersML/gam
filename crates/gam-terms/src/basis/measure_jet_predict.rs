@@ -1,5 +1,4 @@
-//! Predict-side measure-jet honesty: the closed-form extrapolation variance
-//! from the frame notes (`docs/measure_jet_frame.md` §5).
+//! Predict-side measure-jet honesty: the closed-form extrapolation variance.
 //!
 //! The current Gaussian representers decay off-support toward the parametric
 //! backbone with small posterior variance — confident reversion, which the
