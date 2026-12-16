@@ -6240,7 +6240,7 @@ fn a_moved_smooth_takes_along_the_smooths_that_gave_up_columns_to_it() {
     let mut coarse = train.clone();
     coarse.values.column_mut(1).mapv_inplace(|x| (5.0 * x).round() / 5.0);
     for (train, formula, expected) in [
-        (&train, "y ~ matern(x, centers=8) + te(x, z, k=5) + s(x, g, bs=fs, k=5)", 2),
+        (&train, "y ~ matern(x, centers=8) + te(x, z, k=5) + s(x, g, bs=fs, k=5, double_penalty=false)", 2),
         (&coarse, "y ~ matern(x, centers=4) + te(x, z, k=6)", 1),
     ] {
         let data = train.values.view();
