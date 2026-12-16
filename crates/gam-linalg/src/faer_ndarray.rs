@@ -4635,7 +4635,8 @@ mod tests {
         let factor = Mat::<f64>::from_fn(n, n, |i, j| {
             10.0_f64.powf(-4.5 * j as f64 / (n - 1) as f64) * ((i * j + i + 2 * j) as f64).cos() / (n as f64).sqrt()
         });
-        let unit = factor.transpose() * factor.as_ref();
+        let gram = factor.transpose() * factor.as_ref();
+        let unit = Mat::from_fn(n, n, |i, j| gram[(i.max(j), i.min(j))]);
         let small = Mat::from_fn(n, n, |i, j| unit[(i, j)] * f64::EPSILON);
         let spectrum = |values: &Diag<f64>, scale: f64| -> Vec<f64> {
             sorted_spectrum(values).into_iter().map(|value| value / scale).collect()
@@ -4643,6 +4644,13 @@ mod tests {
         let reference = spectrum(&self_adjoint_evd(unit.as_ref(), Side::Lower).expect("unit").0, 1.0);
         let scaled = spectrum(&self_adjoint_evd(small.as_ref(), Side::Lower).expect("small").0, f64::EPSILON);
         assert_eq!(scaled, reference);
+        // Nor does the triangle that is not read set the scale.
+        for (side, unread) in [(Side::Lower, (0, n - 1)), (Side::Upper, (n - 1, 0))] {
+            let mut stray = small.clone();
+            stray[unread] = 1.0e10;
+            let values = self_adjoint_evd(stray.as_ref(), side).expect("stray entry").0;
+            assert_eq!(spectrum(&values, f64::EPSILON), reference);
+        }
         let given = lower_triangle_evd(small.as_ref()).expect("as given").0;
         let band = crate::roundoff::symmetric_spectrum_rounding_band(&reference);
         let error = spectrum(&given, f64::EPSILON)
