@@ -23,7 +23,8 @@ use crate::bms::moving_law_rule::{
 use crate::bms::{
     ConditionalLawEvidence, EmpiricalZGrid, LatentLawConsumed, LatentLawRefusal,
     LatentMeasureCalibration, LatentMeasureKind, LatentNormalAdequacy,
-    LatentZConditionalCalibration, LatentZPolicy, fit_conditional_latent_calibration,
+    LatentZConditionalCalibration, LatentZPolicy,
+    empirical_measure_sensitivity::EmpiricalZGridBuild, fit_conditional_latent_calibration,
     latent_z_normal_adequacy,
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
@@ -33,6 +34,8 @@ use crate::inference::predict_io::FittedLatentScoreMap;
 pub(crate) struct LatentLawChoice {
     pub(crate) calibrations: Vec<LatentMeasureCalibration>,
     pub(crate) measures: Vec<LatentMeasureKind>,
+    /// [`SurvivalLatentScoreCalibration::primary_build`] of this law.
+    pub(crate) primary_build: Option<EmpiricalZGridBuild>,
     pub(crate) consumed: LatentLawConsumed,
 }
 
@@ -120,6 +123,7 @@ impl MovingLawArms {
                 .map(|decision| LatentLawChoice {
                     calibrations: vec![decision.calibration],
                     measures: vec![decision.kind],
+                    primary_build: decision.empirical_build,
                     consumed: decision.consumed,
                 }),
             Self::Joint(candidates) => {
@@ -357,6 +361,7 @@ impl JointMovingLawCandidates {
         LatentLawChoice {
             calibrations,
             measures,
+            primary_build: None,
             consumed: LatentLawConsumed::EstimatedMovingLaw {
                 evidence: self.evidence.clone(),
                 arm,

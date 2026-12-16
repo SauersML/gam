@@ -227,21 +227,14 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// `true` whenever no conditional calibration fired — there is then nothing
     /// to reproduce.
     pub latent_conditioning_reproducible: bool,
-    /// The POOLED weighted empirical score covariance. Still the fit's summary
-    /// statistic and still what the on-disk contract carries; when
-    /// [`Self::conditional_score_covariance`] is `Some` it is no longer what the
-    /// row program consumed.
+    /// The pooled weighted empirical score covariance. The row program reads
+    /// [`Self::conditional_score_covariance`] instead where that is `Some`.
     pub score_covariance: Array2<f64>,
     /// The fitted conditional score covariance `Σ(a) = Var(z | a)`, when the
-    /// pair-wise Rao gate escalated to one (gam#2766).
-    ///
-    /// This is fit state prediction would have to replay: the coefficients were
-    /// estimated against a per-row `c(a) = √(1 + r(a)ᵀΣ(a)r(a))`, so a predictor
-    /// that used the pooled `Σ̄` would evaluate a different model. It only exists
-    /// at `K ≥ 2`, which the saved-model contract already refuses (that contract
-    /// carries one `z_column` and validates a 1×1 score covariance), so today it
-    /// is a fit-time object with a refusal rather than a serialization — see
-    /// [`Self::persisted_latent_z_calibrations`].
+    /// pair-wise Rao gate escalated to one (gam#2766). The coefficients belong to
+    /// a per-row `c(a) = √(1 + r(a)ᵀΣ(a)r(a))`, so prediction would have to replay
+    /// it. It exists only at `K ≥ 2`, which the saved model refuses
+    /// ([`Self::persisted_latent_z_calibrations`]).
     pub conditional_score_covariance: Option<crate::bms::ConditionalScoreCovariance>,
     /// The joint latent law of the score vector a `K ≥ 2` per-score fit anchored
     /// its index on (gam#2929): the pooled whitened residual law and its
