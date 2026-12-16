@@ -124,11 +124,11 @@ table["posterior_mean_lower"]
 model.predict(test_df, return_type="pandas")
 ```
 
-A positional NumPy array passed to `predict` for a model fitted on a named
-table binds to the model's predictor columns in training-table order when its
-width equals their count; any other width raises
+A NumPy array or a list of rows passed to `predict` has no column names. A model
+fitted on a named table binds it to its predictor columns in training-table order
+when its width equals their count; any other width raises
 `gamfit.errors.SchemaMismatchError` naming the expected columns. A model fitted
-on an array keeps reading its columns as `x0`, `x1`, ….
+on an array or a list of rows reads the columns as `x0`, `x1`, ….
 
 ## Array-returning model classes
 

@@ -2357,6 +2357,57 @@ mod tests {
         );
     }
 
+    /// The gradient of a Firth criterion along a moving design is the slope of its cost.
+    ///
+    /// The solver's working response carries the Jeffreys score `∂Φ/∂η`. Read as the likelihood
+    /// score, it priced `∂Φ/∂η·X_τβ̂` twice, once there and once in `Φ`'s own partials.
+    #[test]
+    fn a_moving_design_counts_the_jeffreys_score_once() {
+        let y = array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
+        let w = array![1.0, 2.0, 1.0, 0.5, 1.0, 1.5, 1.0, 1.0];
+        let x = array![
+            [1.0, -1.0, 0.3],
+            [1.0, -0.7, -0.2],
+            [1.0, -0.3, 0.4],
+            [1.0, 0.0, -0.5],
+            [1.0, 0.2, 0.6],
+            [1.0, 0.6, -0.4],
+            [1.0, 0.9, 0.2],
+            [1.0, 1.3, -0.1],
+        ];
+        let x_tau = array![
+            [0.0, 0.5, -0.2],
+            [0.0, -0.3, 0.1],
+            [0.0, 0.2, 0.4],
+            [0.0, -0.6, -0.3],
+            [0.0, 0.4, 0.1],
+            [0.0, -0.1, 0.6],
+            [0.0, 0.3, -0.5],
+            [0.0, 0.7, 0.2],
+        ];
+        let s = array![[0.0, 0.0, 0.0], [0.0, 1.2, 0.1], [0.0, 0.1, 0.7]];
+        let s_tau = array![[0.0, 0.0, 0.0], [0.0, 0.3, -0.1], [0.0, -0.1, 0.2]];
+        let rho = array![0.15];
+        for link in [StandardLink::Logit, StandardLink::Probit] {
+            let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+                ResponseFamily::Binomial,
+                InverseLink::Standard(link),
+            ));
+            let cfg = RemlConfig::external(likelihood, 1e-12, true).with_max_iterations(500);
+            let state = build_logit_state(&y, &w, &x, &s, &cfg);
+            let hyper =
+                DirectionalHyperParam::single_penalty(0, x_tau.clone(), s_tau.clone(), None, None)
+                    .expect("design-moving direction");
+            let gradient = single_directional_tau_gradient(&state, &rho, hyper)
+                .expect("the gradient along the design");
+            let slope = fd_directional_tau_cost_gradient(&y, &w, &x, &s, &cfg, &rho, &x_tau, &s_tau);
+            assert!(
+                (gradient - slope).abs() <= 1e-6 * (1.0 + slope.abs()),
+                "{link:?}: gradient {gradient:.10e}, slope of the cost {slope:.10e}"
+            );
+        }
+    }
+
     #[test]
     pub(crate) fn firth_logit_directional_hypergradient_accepts_design_moving_with_full_tk_gradient()
      {
@@ -5877,7 +5928,7 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 /// * the `ReparamResult` payload, the dominant term beyond n: besides
 ///   `s_transformed`, `qs` and `e_transformed` it carries one rotated penalty
 ///   per smoothing coordinate, each with a dense p×p Gram, so it grows as K·p²;
-/// * the p-length penalized gradient, the Firth hat diagonal and any
+/// * the p-length penalized gradient, the Jeffreys row score and any
 ///   transformed inequality constraints.
 /// A small constant overhead absorbs scalar fields, enum discriminants, and
 /// the HashMap entry. Every array the entry owns is counted: an entry that
@@ -5897,7 +5948,7 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
-        crate::pirls::FirthDiagnostics::Active { hat_diag, .. } => hat_diag.len(),
+        crate::pirls::FirthDiagnostics::Active { eta_score, .. } => eta_score.len(),
     };
     let constraints = result
         .linear_constraints_transformed
