@@ -7427,31 +7427,26 @@ fn ordered_prediction_column_entries(
     out
 }
 
-/// A table prediction as the engine produced it. Point payloads cross to
-/// Python as a dict of numpy columns; survival and competing-risks payloads
-/// keep their structured serializers and are decoded here, in Rust, so every
-/// `predict_table` result reaches Python as the same kind of object.
+/// A table prediction as the engine produced it. Every class crosses to Python
+/// as a dict of numpy arrays.
 enum TablePrediction {
     Point(PredictionPayload),
-    Survival(String),
-    CompetingRisks(String),
+    Survival {
+        model_class: String,
+        result: Box<gam::families::survival::predict::SurvivalPredictResult>,
+    },
+    CompetingRisks(Box<CompetingRisksTable>),
 }
 
 impl TablePrediction {
     fn into_py(self, py: Python<'_>) -> PyResult<PyObject> {
-        let (decoded, class) = match self {
-            Self::Point(payload) => return prediction_payload_into_py(py, payload),
-            Self::Survival(raw) => (
-                survival_prediction_payload_from_json(py, &raw)?,
-                "survival_prediction",
-            ),
-            Self::CompetingRisks(raw) => (
-                competing_risks_prediction_payload_from_json(py, &raw)?,
-                "competing_risks_prediction",
-            ),
-        };
-        decoded.bind(py).cast::<PyDict>()?.set_item("class", class)?;
-        Ok(decoded)
+        match self {
+            Self::Point(payload) => prediction_payload_into_py(py, payload),
+            Self::Survival { model_class, result } => {
+                survival_prediction_into_py(py, &model_class, *result)
+            }
+            Self::CompetingRisks(table) => table.into_py(py),
+        }
     }
 }
 

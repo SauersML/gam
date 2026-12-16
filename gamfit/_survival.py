@@ -72,7 +72,11 @@ class CompetingRisksPrediction:
     eta_se: Any | None
     eta_lower: Any | None
     eta_upper: Any | None
-    columns: dict[str, list[float]]
+    #: One array per named per-row quantity, such as ``failure_prob_<cause>``.
+    columns: dict[str, Any]
+    #: The time up to which ``columns["rmst_overall"]`` is accumulated. ``None``
+    #: when the time grid supports no horizon and that column is absent.
+    rmst_tau: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +160,10 @@ class SurvivalPrediction:
     #: owned by the engine result — never an echo of the request. ``None``
     #: when the prediction carries no uncertainty surfaces.
     covariance_source: str | None = None
+    #: The time up to which the ``rmst`` parameter (restricted mean survival) is
+    #: accumulated. ``None`` when the time grid supports no horizon and that
+    #: parameter is absent.
+    rmst_tau: float | None = None
 
     def _coerce_times(self, times: Any) -> Any:
         return rust_module().survival_coerce_times(times)
@@ -635,55 +643,22 @@ def survival_prediction_from_ffi_payload(
     id_column: str | None = None,
     row_ids: Sequence[str] | None = None,
 ) -> SurvivalPrediction:
-    """Build a :class:`SurvivalPrediction` from the decoded Rust FFI payload.
-
-    ``predict_table`` already decoded the payload into arrays; its ``class``
-    discriminator routed it here and is not a prediction field.
-    """
-    fields = {key: value for key, value in payload.items() if key != "class"}
+    """Build a :class:`SurvivalPrediction` from the dict ``predict_table`` returns."""
     return SurvivalPrediction(
-        **fields,
-        id_column=id_column,
-        row_ids=row_ids,
+        **_prediction_fields(payload), id_column=id_column, row_ids=row_ids
     )
 
 
 def competing_risks_prediction_from_ffi_payload(
-    parsed: dict[str, Any],
+    payload: dict[str, Any],
 ) -> CompetingRisksPrediction:
-    """Build a :class:`CompetingRisksPrediction` from the decoded Rust FFI payload."""
-    return CompetingRisksPrediction(
-        model_class=parsed["model_class"],
-        likelihood_mode=parsed["likelihood_mode"],
-        interval_level=parsed["interval_level"],
-        covariance_source=parsed["covariance_source"],
-        endpoint_names=tuple(parsed["endpoint_names"]),
-        times=parsed["times"],
-        hazard=parsed["hazard"],
-        hazard_se=parsed["hazard_se"],
-        hazard_lower=parsed["hazard_lower"],
-        hazard_upper=parsed["hazard_upper"],
-        survival=parsed["survival"],
-        survival_se=parsed["survival_se"],
-        survival_lower=parsed["survival_lower"],
-        survival_upper=parsed["survival_upper"],
-        cumulative_hazard=parsed["cumulative_hazard"],
-        cumulative_hazard_se=parsed["cumulative_hazard_se"],
-        cumulative_hazard_lower=parsed["cumulative_hazard_lower"],
-        cumulative_hazard_upper=parsed["cumulative_hazard_upper"],
-        cif=parsed["cif"],
-        cif_se=parsed["cif_se"],
-        cif_band_refusal=parsed["cif_band_refusal"],
-        overall_survival=parsed["overall_survival"],
-        overall_survival_se=parsed["overall_survival_se"],
-        overall_survival_lower=parsed["overall_survival_lower"],
-        overall_survival_upper=parsed["overall_survival_upper"],
-        linear_predictor=parsed["linear_predictor"],
-        eta_se=parsed["eta_se"],
-        eta_lower=parsed["eta_lower"],
-        eta_upper=parsed["eta_upper"],
-        columns=parsed["columns"],
-    )
+    """Build a :class:`CompetingRisksPrediction` from the dict ``predict_table`` returns."""
+    return CompetingRisksPrediction(**_prediction_fields(payload))
+
+
+def _prediction_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    # ``class`` routed the payload here and is not a field of the prediction.
+    return {key: value for key, value in payload.items() if key != "class"}
 
 
 def term_blocks_for_model(model: Any) -> tuple[TermBlock, ...]:

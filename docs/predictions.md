@@ -309,6 +309,7 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 | `linear_predictor` | `numpy.ndarray \| None` | Linear predictor at each row's exit time. |
 | `survival_se` | `numpy.ndarray \| None` | Delta-method standard error on `S(t)`. Populated only when `interval=...` is set and the model uses the location-scale survival likelihood. |
 | `eta_se` | `numpy.ndarray \| None` | Delta-method standard error on the linear predictor under the same conditions as `survival_se`. |
+| `rmst_tau` | `float \| None` | The time up to which the `rmst` parameter (restricted mean survival time) is accumulated. `None` when the time grid supports no horizon; `parameters` then has no `rmst` column. |
 | `id_column`, `row_ids` | `str \| None`, `Sequence[str] \| None` | Set when `id_column=` was passed to `predict`. |
 
 ### Methods
