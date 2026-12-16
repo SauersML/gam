@@ -2684,10 +2684,6 @@ impl CustomFamily for BinomialLocationScaleFamily {
         self.expected_joint_contracted_trace_hessian_for_specs(block_states, Some(specs), weight)
     }
 
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     /// The expected information's third directional derivative is formed exactly on the dense
     /// designs the block specs always supply (#2677).
     fn jeffreys_third_information_derivative(

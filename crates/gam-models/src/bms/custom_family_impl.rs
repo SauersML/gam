@@ -1852,12 +1852,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             .map(Some)
     }
 
-    /// See [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]:
-    /// available on the rigid and flexible paths alike.
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_psi_terms(
         &self,
         block_states: &[ParameterBlockState],

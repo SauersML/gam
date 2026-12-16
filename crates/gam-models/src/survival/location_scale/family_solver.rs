@@ -1284,12 +1284,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         .map(Some)
     }
 
-    /// The fused contraction exists exactly where the fixed-width row kernel
-    /// supplies the second directional derivative it contracts.
-    fn joint_jeffreys_information_contracted_trace_hessian_available(&self) -> bool {
-        self.row_kernel_directional_supported()
-    }
-
     /// The fifth likelihood derivative lowers through `sls_row_program`'s
     /// three-seed directional surface wherever every residual-distribution
     /// stack has a closed-form fifth derivative. The link-wiggle runtime

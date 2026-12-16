@@ -8,47 +8,6 @@
 
 use super::*;
 
-impl gam_problem::HessianOperator for OwnedDenseHessianOperator {
-    fn dim(&self) -> usize {
-        self.matrix.nrows()
-    }
-
-    /// Zero-alloc override: write `matrix · v` directly into `out` using a
-    /// row-dot loop, avoiding the `matrix.dot(v)` allocation.
-    fn apply_into(
-        &self,
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), opt::ObjectiveEvalError> {
-        if v.len() != self.matrix.ncols() {
-            return Err(opt::ObjectiveEvalError::fatal(format!(
-                "batched dense outer Hessian apply_into input length mismatch: got {}, expected {}",
-                v.len(),
-                self.matrix.ncols()
-            )));
-        }
-        if out.len() != self.matrix.nrows() {
-            return Err(opt::ObjectiveEvalError::fatal(format!(
-                "batched dense outer Hessian apply_into output length mismatch: got {}, expected {}",
-                out.len(),
-                self.matrix.nrows()
-            )));
-        }
-        for (row, cell) in self.matrix.rows().into_iter().zip(out.iter_mut()) {
-            *cell = row.dot(v);
-        }
-        Ok(())
-    }
-
-    fn materialization(&self) -> opt::HessianMaterialization {
-        opt::HessianMaterialization::Explicit
-    }
-
-    fn materialize_dense(&self) -> Result<Array2<f64>, opt::ObjectiveEvalError> {
-        Ok(self.matrix.clone())
-    }
-}
-
 pub(crate) struct LabeledHessianOperator {
     pub(crate) base: Arc<dyn gam_problem::HessianOperator>,
     pub(crate) physical_to_outer: Vec<Option<usize>>,
@@ -176,32 +135,6 @@ impl gam_problem::HessianOperator for LabeledHessianOperator {
 
     fn materialization(&self) -> gam_problem::HessianMaterialization {
         self.base.materialization()
-    }
-}
-
-pub(crate) fn custom_family_batched_outer_hessian_operator<F: CustomFamily>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    hyper_layout: &CustomFamilyHyperLayout,
-    rho: &Array1<f64>,
-    workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    eval_mode: EvalMode,
-) -> Result<Option<Arc<dyn gam_problem::HessianOperator>>, CustomFamilyError> {
-    if eval_mode != EvalMode::ValueGradientHessian {
-        return Ok(None);
-    }
-    let Some(terms) =
-        family.batched_outer_hessian_terms(states, specs, hyper_layout, rho, workspace)?
-    else {
-        return Ok(None);
-    };
-    match terms.outer_hessian {
-        gam_problem::HessianValue::Operator(operator) => Ok(Some(operator)),
-        gam_problem::HessianValue::Dense(matrix) => {
-            Ok(Some(Arc::new(OwnedDenseHessianOperator { matrix })))
-        }
-        gam_problem::HessianValue::Unavailable => Ok(None),
     }
 }
 

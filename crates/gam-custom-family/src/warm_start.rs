@@ -2014,10 +2014,6 @@ pub(crate) fn outer_eval_result_into_joint_hyper_owned_result(
     }
 }
 
-pub(crate) struct OwnedDenseHessianOperator {
-    pub(crate) matrix: Array2<f64>,
-}
-
 #[cfg(test)]
 mod test_support {
     use std::sync::Arc;

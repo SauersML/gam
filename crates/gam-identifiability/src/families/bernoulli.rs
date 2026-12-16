@@ -122,15 +122,6 @@ impl RowJacobianOperator for BernoulliDenseDesignOperator {
     fn nrows(&self) -> usize {
         self.design.nrows()
     }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 1);
-        assert_eq!(delta_beta.len(), self.design.ncols());
-        let mut acc = 0.0;
-        for (j, &b) in delta_beta.iter().enumerate() {
-            acc += self.design[[row, j]] * b;
-        }
-        out[0] = acc;
-    }
     fn evaluate_full(&self) -> Array3<f64> {
         let n = self.design.nrows();
         let p = self.design.ncols();

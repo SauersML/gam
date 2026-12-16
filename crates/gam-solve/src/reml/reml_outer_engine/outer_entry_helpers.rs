@@ -1733,9 +1733,6 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
         self.0.outer_hessian_derivative_kernel()
     }
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.0.family_outer_hessian_operator()
-    }
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
         self.0.scalar_glm_ingredients()
     }

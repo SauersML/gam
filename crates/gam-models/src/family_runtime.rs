@@ -1,4 +1,3 @@
-use crate::inference::generative::NoiseModel;
 use crate::model_types::{EstimationError, FittedLinkState, UnifiedFitResult};
 use crate::quadrature::{
     QuadratureContext, cloglog_posterior_meanvariance,
@@ -61,12 +60,6 @@ pub trait FamilyStrategy: std::fmt::Debug + Send + Sync {
         se_eta: f64,
     ) -> Result<f64, EstimationError>;
 
-    fn simulate_noise(
-        &self,
-        mean: &Array1<f64>,
-        gaussian_scale: Option<f64>,
-    ) -> Result<NoiseModel, EstimationError>;
-
 }
 
 /// Default `FamilyStrategy` implementation: stores a `LikelihoodSpec`
@@ -74,9 +67,7 @@ pub trait FamilyStrategy: std::fmt::Debug + Send + Sync {
 /// methods dispatch on `spec.response` / `spec.link`: `inverse_link_*`
 /// routes through the parameterized link; `posterior_*` integrates
 /// `p(η) | η ~ N(eta, se_eta²)` via the appropriate exact / quadrature
-/// path; `simulate_noise` extracts the dispersion parameter from
-/// `gaussian_scale` (or rejects when the family needs one and it is
-/// missing).
+/// path.
 #[derive(Clone, Debug)]
 pub struct ResolvedFamilyStrategy {
     spec: LikelihoodSpec,
@@ -543,19 +534,6 @@ impl FamilyStrategy for ResolvedFamilyStrategy {
             ))),
         }
     }
-
-    fn simulate_noise(
-        &self,
-        mean: &Array1<f64>,
-        gaussian_scale: Option<f64>,
-    ) -> Result<NoiseModel, EstimationError> {
-        // Thin adapter over the single canonical likelihood -> noise-model
-        // mapping shared with generative inference, so simulation and
-        // inference can never disagree on supported likelihoods or how
-        // dispersion parameters are interpreted.
-        NoiseModel::from_likelihood(&self.spec, mean.len(), gaussian_scale)
-    }
-
 }
 
 #[cfg(test)]

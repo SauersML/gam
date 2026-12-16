@@ -313,18 +313,6 @@ pub trait HyperOperator: Send + Sync {
             .sum()
     }
 
-    /// Optional stable identity for this operator's action `B`. When `Some`,
-    /// the default cached trace / projected-matrix paths memoize the `B · F`
-    /// product in the shared [`ProjectedFactorCache`] under a
-    /// `(design_id, factor)` key, so repeated projections of the same factor
-    /// against the same operator within one outer iteration build `B · F`
-    /// once. `None` (the default) disables that reuse: an operator with no
-    /// design factor stable across calls cannot key the cache without risking
-    /// a stale `B · F`, so it recomputes every time.
-    fn projection_design_id(&self) -> Option<usize> {
-        None
-    }
-
     fn trace_projected_factor_cached(
         &self,
         factor: &Array2<f64>,
@@ -334,18 +322,7 @@ pub trait HyperOperator: Send + Sync {
         // verify the cache object carries a positive-size allocation before
         // delegating to the exact path.
         assert!(std::mem::size_of_val(factor_cache) > 0);
-        match self.projection_design_id() {
-            Some(design_id) => {
-                let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-                let projected = factor_cache.get_or_insert_with(key, || self.mul_mat(factor));
-                factor
-                    .iter()
-                    .zip(projected.iter())
-                    .map(|(&f, &bf)| f * bf)
-                    .sum()
-            }
-            None => self.trace_projected_factor(factor),
-        }
+        self.trace_projected_factor(factor)
     }
 
     /// Compute the exact projected matrix `F^T B F`.
@@ -362,14 +339,7 @@ pub trait HyperOperator: Send + Sync {
         factor_cache: &ProjectedFactorCache,
     ) -> Array2<f64> {
         assert!(std::mem::size_of_val(factor_cache) > 0);
-        match self.projection_design_id() {
-            Some(design_id) => {
-                let key = ProjectedFactorKey::from_factor_view(design_id, factor.view());
-                let projected = factor_cache.get_or_insert_with(key, || self.mul_mat(factor));
-                gam_linalg::faer_ndarray::fast_atb(factor, projected.as_ref())
-            }
-            None => self.projected_matrix(factor),
-        }
+        self.projected_matrix(factor)
     }
 
     /// Fill columns `[start, start + out.ncols())` of `B` into `out`.
@@ -413,11 +383,6 @@ pub trait HyperOperator: Send + Sync {
         let mut bv = Array1::<f64>::zeros(v.len());
         self.mul_vec_into(v, bv.view_mut());
         u.dot(&bv)
-    }
-
-    /// Whether `bilinear_view` is implemented as a direct scalar contraction.
-    fn has_fast_bilinear_view(&self) -> bool {
-        false
     }
 
     /// Full dense materialization.

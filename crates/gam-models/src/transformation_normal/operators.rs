@@ -1101,10 +1101,6 @@ impl HyperOperator for TransformationNormalPsiPsiHessianOperator {
             .expect("validated CTN psi-psi bilinear inputs should not fail")
     }
 
-    fn has_fast_bilinear_view(&self) -> bool {
-        true
-    }
-
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
         assert_eq!(factor.nrows(), self.p_total());
         let n = self.family.response_val_basis.nrows();

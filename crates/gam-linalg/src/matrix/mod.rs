@@ -671,8 +671,7 @@ fn sparse_csr_weighted_xtwx_rows(
     weights: ArrayView1<'_, f64>,
     rows: Range<usize>,
 ) -> Array2<f64> {
-    // PSD precondition is discharged at the typed boundary
-    // (`PsdWeightsView::try_new` inside callers of `xt_diag_x_psd_op`). The CSC
+    // The caller guarantees nonnegative weights. The CSC
     // counterpart (`streaming_sparse_csc_xt_diag_x`) accepts signed weights and
     // is the right path for observed-Hessian assembly; this CSR-row kernel is
     // reserved for Fisher-scoring Gram builds where the working weights are
@@ -809,8 +808,7 @@ fn sparse_csr_diag_gram_rows(
     weights: ArrayView1<'_, f64>,
     rows: Range<usize>,
 ) -> Array1<f64> {
-    // PSD precondition discharged at the typed boundary
-    // (`PsdWeightsView::try_new` inside callers of `xt_diag_x_psd_op`).
+    // The caller guarantees nonnegative weights.
     // Signed observed-Hessian assembly uses the signed Gram path
     // (xt_diag_x_signed → streaming kernels) and never reaches this routine.
     let mut diag = Array1::<f64>::zeros(p);
@@ -4062,17 +4060,6 @@ pub trait LinearOperator {
         weights: FiniteSignedWeightsView<'_>,
     ) -> Result<Array2<f64>, String> {
         self.diag_xtw_x(&weights.view().to_owned())
-    }
-
-    /// PSD-precondition Gram: `XᵀWX` with `w ≥ 0` discharged at the
-    /// `PsdWeightsView` constructor. Returns a typed `SymmetricMatrix` so
-    /// downstream consumers can route through PSD-only solvers (Cholesky).
-    /// Default impl wraps the signed path's `Array2` in `SymmetricMatrix::Dense`.
-    fn xt_diag_x_psd_op(&self, weights: PsdWeightsView<'_>) -> Result<SymmetricMatrix, String> {
-        FiniteSignedWeightsView::try_new(weights.view())
-            .map_err(|reason| format!("LinearOperator::xt_diag_x_psd_op: {reason}"))?;
-        let xtwx = self.diag_xtw_x(&weights.view().to_owned())?;
-        Ok(SymmetricMatrix::Dense(xtwx))
     }
 
     fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {

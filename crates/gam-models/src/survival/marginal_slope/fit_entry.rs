@@ -2099,8 +2099,7 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
         // the gradient everywhere. Its ψψ and ρψ curvature is served where the rigid frame contracts
         // every ψ-moved trace Hessian in one pass, which covers baseline-chart and design axes on a
         // time-constant slope; any other such θ declares no curvature.
-        let completion_moves_with_psi = initial_family.jeffreys_completion_outer_derivatives().is_some()
-            && initial_family.joint_jeffreys_information_depends_on_psi();
+        let completion_moves_with_psi = initial_family.jeffreys_completion_outer_derivatives().is_some();
         let psi_moves_priced_completion =
             initial_family.joint_jeffreys_term_required() && completion_moves_with_psi;
         // gam#2945: a learned log σ moves the priced completion too, and the completion's explicit σ

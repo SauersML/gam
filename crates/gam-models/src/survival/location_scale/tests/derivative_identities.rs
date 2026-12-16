@@ -109,10 +109,6 @@ fn survival_ls_contracted_trace_hessian_matches_pairwise_second_directional_2668
         let family = survival_exact_newton_test_familywith_inverse_link(
             residual_distribution_inverse_link(distribution),
         );
-        assert!(
-            family.joint_jeffreys_information_contracted_trace_hessian_available(),
-            "{distribution:?}: the non-wiggle row kernel must advertise the fused contraction"
-        );
         let states = survival_exact_newton_test_states(&family, 0.3, -0.4, 0.2);
         let dynamic = family
             .build_dynamic_geometry(&states)

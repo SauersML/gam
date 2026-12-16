@@ -1893,7 +1893,6 @@ pub(crate) fn transformation_normal_joint_psi_second_order_terms_are_operator_ba
     assert!(op.is_implicit());
     let p = state.beta.len();
     assert_eq!(op.dim(), p);
-    assert!(op.has_fast_bilinear_view());
 
     let dense = op.to_dense();
     assert_eq!(dense.nrows(), p);

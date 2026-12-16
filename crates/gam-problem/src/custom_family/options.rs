@@ -18,7 +18,7 @@ pub use crate::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
 pub use crate::validate_blockspec_consistency;
 
 /// Precondition check for the family capability / operator hooks (e.g.
-/// `batched_outer_hessian_terms`, `outer_hyper_hessian_operator`).
+/// `batched_outer_gradient_terms`, `outer_hyper_hessian_hvp_available`).
 ///
 /// These hooks operate on whatever block geometry the caller has assembled and
 /// must validate the *consistency* of the specs they are handed — never the
@@ -84,7 +84,7 @@ pub(crate) fn assert_states_match_specs(
 
 /// Precondition check for the hooks that receive block states *without* the
 /// matching specs (`exact_newton_outer_curvature`,
-/// `exact_newton_joint_loglik_gradient`, ...).
+/// `exact_newton_joint_hessian`, ...).
 ///
 /// Those hooks are asked for curvature/score *at the supplied point*, so the
 /// point has to be one: a NaN beta or eta is not an iterate, and a family that
