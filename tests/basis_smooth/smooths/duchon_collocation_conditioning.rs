@@ -239,7 +239,7 @@ fn wiggly_target(data: &Array2<f64>) -> Array1<f64> {
 fn collocation_sample_well_conditioned() {
     // d = 2, not 1: the default spec is PURE Duchon (`length_scale: None`), and
     // pure mode requires `2s < d` for CPD-adequacy against the polynomial
-    // null space (`resolve_duchon_orders`, Wendland Thm 8.17). The default
+    // null space (Wendland Thm 8.17). The default
     // `power = 0.5` gives `2s = 1`, which is admissible in d = 2 and exactly
     // INADMISSIBLE in d = 1. The conditioning contract under test is
     // dimension-agnostic — a constant has zero gradient energy and the wiggly
