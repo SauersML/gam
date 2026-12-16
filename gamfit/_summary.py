@@ -80,16 +80,6 @@ class Summary:
         Dimension of the penalty null space.
     edf_total : float or None
         Total effective degrees of freedom across all blocks.
-    edf_rank_bound : list of mapping
-        Each penalty block's rank-bound status: ``{"Certified": ...}`` when
-        the block's trace is certified to lie in ``[0, rank]``;
-        ``{"Uncertified": {"smallest_pivot": ..., "band": ...}}`` (rank bound not
-        certified) when the factorization of the data curvature against the
-        penalty has a negative pivot; or ``{"NotAssessed": {"reason": ...}}``
-        (rank bound not assessed) when the memory governor refused the
-        certificate's workspace. A block that is not certified publishes its
-        trace, its EDF and ``edf_total`` unclamped. Empty when the fit recorded
-        none.
     aic_conditional : float or None
         Conditional AIC ``-2*log_likelihood + 2*(edf_total + scale_dof)``. It
         treats the smoothing parameters as known and so favours over-flexible
@@ -138,6 +128,9 @@ class Summary:
         ``lambdas`` (the term's smoothing parameters) and — for penalized
         smooths — ``chi_sq`` and ``p_value`` from the
         variance-component score test of ``f = 0`` (Lin 1997; Zhang & Lin 2003).
+        A row has ``edf_rank_bound``, the reason in words, when the fit could not
+        certify that ``edf`` lies between 0 and the rank of its penalty; ``edf`` and
+        :attr:`edf_total` are then the computed values, whatever they are.
         The score fits the other terms only and weights the term's directions by
         its fixed structural penalties, one variance component per penalty on
         its own null scale, so it never reads the term's own fitted
@@ -273,7 +266,6 @@ class Summary:
     null_space_logdet: float | None
     null_dim: float | None
     edf_total: float | None
-    edf_rank_bound: list[Any]
     aic_conditional: float | None
     edf_corrected: float | None
     aic_corrected: float | None

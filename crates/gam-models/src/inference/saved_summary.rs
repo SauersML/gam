@@ -771,7 +771,6 @@ fn scan_summary_payload(
         null_space_logdet: None,
         null_dim: None,
         edf_total: Some(scan.edf),
-        edf_rank_bound: Vec::new(),
         information_criteria: scan_information_criteria(scan)?,
         lambdas: vec![scan.lambda],
         coefficients: Vec::new(),
@@ -1078,7 +1077,6 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         null_space_logdet: fit.artifacts.null_space_logdet,
         null_dim: fit.artifacts.null_space_dim.map(|dim| dim as f64),
         edf_total: fit.edf_total(),
-        edf_rank_bound: fit.edf_rank_bound().to_vec(),
         information_criteria,
         lambdas: fit.lambdas.to_vec(),
         coefficients,
@@ -1446,11 +1444,6 @@ pub struct SummaryPayload {
     pub null_space_logdet: Option<f64>,
     pub null_dim: Option<f64>,
     pub edf_total: Option<f64>,
-    /// Each penalty block's rank-bound status beside the EDF fields (#2901). An
-    /// `Uncertified` or `NotAssessed` block's trace and EDF are published unclamped,
-    /// and so is `edf_total` when any block is not certified. Empty when the fit
-    /// recorded none.
-    pub edf_rank_bound: Vec<gam_solve::estimate::EdfRankBound>,
     /// Conditional and smoothing-corrected AIC, flattened into the summary.
     #[serde(flatten)]
     pub information_criteria: SummaryInformationCriteria,

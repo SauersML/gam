@@ -76,6 +76,8 @@
     attributes `error_category`, `causes` and `fields` are gone; what `fields` held is in plain
     attributes. `explain_error` is gone, since the messages say more than it did. A check in the
     Python layer raises the same classes.
+  - **Summaries.** `Summary.edf_rank_bound` is gone: it listed the engine's internal states. A smooth
+    whose effective degrees of freedom could not be bounded says so in its row of `smooth_terms`.
   - Fixed: `validate_formula` refused the `.` term and `family="multinomial"` or described
     another model than the fit's for them and for `family="expectile"`, counted rows of weight
     zero, and called every refusal an error in the formula. It builds the request of the fit
