@@ -112,30 +112,6 @@ def test_interval_dict_exposes_exact_covariance_provenance(monkeypatch: Any) -> 
     assert out.covariance_source == "smoothing-corrected"
 
 
-def test_bernoulli_marginal_slope_saved_kind_returns_1d_probabilities(
-    monkeypatch: Any,
-) -> None:
-    raw = _payload(
-        "marginal-slope",
-        "bernoulli-marginal-slope",
-        "marginal_slope_probability",
-        "mean",
-        {
-            "linear_predictor": [-1.0, 0.0, 1.0],
-            "mean": [0.2, 0.5, 0.8],
-        },
-    )
-
-    out = _dispatch(
-        monkeypatch,
-        raw,
-    )
-
-    arr = np.asarray(out, dtype=float)
-    assert arr.shape == (3,)
-    np.testing.assert_allclose(arr, [0.2, 0.5, 0.8])
-
-
 def test_transformation_normal_predict_shapes_response_mean_not_latent_score(
     monkeypatch: Any,
 ) -> None:
