@@ -96,8 +96,7 @@ impl UnifiedFitResult {
             return Ok((conditional, posterior.clone()));
         };
         posterior
-            .slope_at_mode(geometry.penalized_hessian.as_array(), scale)
-            .and_then(|slope| posterior.smoothing_corrected(&conditional, &correction, &slope))
+            .smoothing_corrected(&conditional, &correction)
             .map_err(EstimationError::InvalidInput)
     }
 }

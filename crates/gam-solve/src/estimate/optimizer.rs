@@ -12,8 +12,7 @@
 //!
 //! Inequality constraints on the coefficients enter at the third stage. The search and
 //! the dispersion are those of the fit without them, and the reported posterior is a
-//! Gaussian moved to its nearest feasible point
-//! ([`ConstraintLaw::Projected`](crate::constrained_posterior::ConstraintLaw)). For a
+//! Gaussian moved to its nearest feasible point ([`crate::constrained_posterior`]). For a
 //! Gaussian response it is the one of that fit. The curvature of any other likelihood
 //! moves with the coefficients, so there it is the one the score and the Hessian give at
 //! the constrained mode. The coefficients are the mean, and the likelihood is read there.

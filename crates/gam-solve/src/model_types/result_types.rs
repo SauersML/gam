@@ -4897,7 +4897,7 @@ impl UnifiedFitResult {
 
     /// The log-likelihood at the fitted coefficient mode (gam#2921).
     ///
-    /// A constrained custom-family fit publishes its truncated posterior mean as
+    /// A constrained custom-family fit publishes its posterior mean as
     /// the coefficients, and [`Self::log_likelihood`] is evaluated there, so the
     /// returned model reproduces it. The mode's value is kept on the
     /// constrained-posterior geometry for statistics that belong to the mode.

@@ -1884,31 +1884,19 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             )?;
             let penalized_gradient = &penalty_score - &likelihood_score - &jeffreys_gradient;
             let unconstrained_center = &mode - &ambient.dot(&penalized_gradient);
-            let correction =
-                gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
-                    &ambient,
-                    &unconstrained_center,
-                    &constraints,
-                )?;
-            let constrained =
-                gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
-                    constraints,
-                    mode,
-                    unconstrained_center,
-                    correction,
-                );
+            let normals = ambient.dot(&constraints.a.t());
+            let constrained = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::new(
+                constraints,
+                mode,
+                unconstrained_center,
+                normals,
+            )?;
             constrained.validate_for_dimension(p)?;
             let reported = constrained.posterior_mean()?;
-            let covariance = if options.compute_covariance {
-                Some(
-                    constrained
-                        .correction()?
-                        .map(|value| value.apply_to_covariance(&ambient))
-                        .unwrap_or(ambient),
-                )
-            } else {
-                None
-            };
+            let covariance = options
+                .compute_covariance
+                .then(|| constrained.covariance(&ambient))
+                .transpose()?;
             (covariance, Some(constrained), Some(reported))
         }
     };
@@ -1929,7 +1917,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
 /// Publish the constrained posterior mean as the returned coefficients, and
 /// re-evaluate the log-likelihood at them (gam#2921).
 ///
-/// The truncated posterior's mean is not the mode the inner solve returned, so
+/// The posterior mean is not the mode the inner solve returned, so
 /// the log-likelihood the inner solve recorded belongs to different
 /// coefficients than the ones installed here. The fit's deviance is already
 /// read at the installed states; leaving the log-likelihood at the mode made a
@@ -2399,8 +2387,8 @@ pub struct SmoothingCorrected {
 ///
 /// `mint` forms the correction `C` and its identified rank from the covariance `Σ` it is given.
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
-/// covariance is not: that one is already truncated, and both the coefficients' response
-/// `−Σ·U` and the corrected law are those of the Gaussian before the truncation.
+/// covariance is not: both the coefficients' response `−Σ·U` and the corrected law are those
+/// of the Gaussian before its draws move to the feasible set.
 pub(crate) fn smoothing_corrected(
     geometry: &FitGeometry,
     covariance_conditional: &Array2<f64>,
@@ -2434,14 +2422,13 @@ pub(crate) fn smoothing_corrected(
         Ok(minted) => minted,
         Err(absence) => return Ok(Err(absence)),
     };
-    let truncated = match posterior {
+    let corrected = match posterior {
         Some(posterior) => posterior
-            .slope_at_mode(geometry.penalized_hessian.as_array(), 1.0)
-            .and_then(|slope| posterior.smoothing_corrected(&ambient, &correction, &slope))
+            .smoothing_corrected(&ambient, &correction)
             .and_then(|(ambient, law)| law.covariance(&ambient)),
         None => Ok(ambient + &correction),
     };
-    Ok(truncated
+    Ok(corrected
         .map(|covariance| SmoothingCorrected {
             correction,
             covariance,
@@ -3715,9 +3702,7 @@ mod required_covariance_tests {
 #[cfg(test)]
 mod smoothing_corrected_tests {
     use super::*;
-    use gam_solve::constrained_posterior::{
-        ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
-    };
+    use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
     use ndarray::array;
 
     /// Precision 2 and centre `center` on `β ≥ 0`, corrected by `C = (Σ·u)²·V_ρ` with `u = 1`
@@ -3726,18 +3711,13 @@ mod smoothing_corrected_tests {
         let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
             .expect("one nonnegativity row");
         let ambient = array![[0.5]];
-        let truncation = constrained_posterior_correction_from_covariance(
-            &ambient,
-            &array![center],
-            &constraints,
-        )
-        .expect("the truncation at the mode");
-        let posterior = ConstrainedPosteriorGeometry::with_moments(
+        let posterior = ConstrainedPosteriorGeometry::new(
             constraints,
             array![center.max(0.0)],
             array![center],
-            truncation,
-        );
+            ambient.clone(),
+        )
+        .expect("the moments");
         let reported = posterior
             .covariance(&ambient)
             .expect("the reported covariance");
@@ -3762,38 +3742,30 @@ mod smoothing_corrected_tests {
         (reported, corrected)
     }
 
-    /// The correction reads the covariance before the truncation, `C = ½²·½`, on both sides of
-    /// the bound, and the corrected law is truncated once, at `Σ + C` and with the slope the
-    /// density had at the mode. A bound forty standard deviations away changes nothing.
+    /// The correction reads the covariance of the free Gaussian, `C = ½²·½`, on both sides of
+    /// the bound, and the corrected law moves the draws of `N(center, Σ + C)`. A bound forty
+    /// standard deviations away changes nothing.
     #[test]
-    fn a_constrained_fit_is_corrected_before_it_is_truncated() {
+    fn a_constrained_fit_is_corrected_before_its_draws_move() {
         let (reported, slack) = corrected(40.0);
         assert_eq!(reported, array![[0.5]]);
-        assert_eq!(slack.correction, array![[0.125]]);
-        assert_eq!(slack.covariance, array![[0.625]]);
+        assert!((slack.correction[[0, 0]] - 0.125).abs() <= 1e-15);
+        assert!((slack.covariance[[0, 0]] - 0.625).abs() <= 1e-15);
 
-        // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.
+        // `max(β, 0)` of a normal about the bound has variance `(1 − 1/π)/2` of it.
+        let share = 0.5 * (1.0 - std::f64::consts::FRAC_1_PI);
         let (reported, active) = corrected(0.0);
-        let half_normal = 1.0 - 2.0 / std::f64::consts::PI;
-        assert!((reported[[0, 0]] - half_normal * 0.5).abs() <= 1e-15);
-        assert_eq!(active.correction, array![[0.125]]);
-        assert!((active.covariance[[0, 0]] - half_normal * 0.625).abs() <= 1e-15);
+        assert!((reported[[0, 0]] - share * 0.5).abs() <= 1e-3 * 0.5);
+        assert!((active.correction[[0, 0]] - 0.125).abs() <= 1e-15);
+        assert!((active.covariance[[0, 0]] - share * 0.625).abs() <= 1e-3 * 0.625);
 
-        // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
+        // Past the bound the wider Gaussian keeps the centre and reaches further across it.
         let (_, past) = corrected(-1.0);
-        let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
-            .expect("one nonnegativity row");
-        let ambient = array![[0.625]];
-        let law = constrained_posterior_correction_from_covariance(
-            &ambient,
-            &array![-1.25],
-            &constraints,
-        )
-        .expect("the truncation of the corrected law")
-        .expect("a bound two standard deviations past the centre is visible");
-        let expected = law
-            .truncated_covariance_psd(&ambient, &constraints)
-            .expect("a truncated variance");
-        assert!((past.covariance[[0, 0]] - expected[[0, 0]]).abs() <= 1e-15);
+        let sd = 0.625_f64.sqrt();
+        let (above, density) =
+            (gam_math::probability::normal_cdf(-1.0 / sd), gam_math::probability::normal_pdf(1.0 / sd));
+        let mean = sd * density - above;
+        let expected = 1.625 * above - sd * density - mean * mean;
+        assert!((past.covariance[[0, 0]] - expected).abs() <= 1e-3 * 0.625);
     }
 }

@@ -2610,9 +2610,8 @@ fn survival_conditional_covariance_from_penalized_hessian(
 /// publish. Each finite bound is one row `e_jᵀβ ≥ lb_j`.
 ///
 /// `None` when nothing is bounded or when no bound is within reach of the
-/// ambient law at f64 resolution, where the truncation is invisible and the
-/// Gaussian IS the posterior.
-fn survival_bound_truncated_posterior(
+/// ambient law, where the Gaussian is the posterior.
+fn survival_bounded_posterior(
     ambient: &Array2<f64>,
     mode: &Array1<f64>,
     penalized_gradient: &Array1<f64>,
@@ -2622,7 +2621,7 @@ fn survival_bound_truncated_posterior(
     let p = mode.len();
     if ambient.dim() != (p, p) || penalized_gradient.len() != p || lower_bounds.len() != p {
         return Err(format!(
-            "survival truncated posterior: a length-{p} mode against a {:?} covariance, a \
+            "survival posterior under bounds: a length-{p} mode against a {:?} covariance, a \
              length-{} gradient and {} lower bounds",
             ambient.dim(),
             penalized_gradient.len(),
@@ -2641,21 +2640,16 @@ fn survival_bound_truncated_posterior(
     }
     let constraints = gam_problem::LinearInequalityConstraints::new(a, b)?;
     let center = mode - &ambient.dot(penalized_gradient);
-    let Some(correction) =
-        gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
-            ambient,
-            &center,
-            &constraints,
-        )?
-    else {
-        return Ok(None);
-    };
-    let mut geometry = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
+    let normals = ambient.dot(&constraints.a.t());
+    let mut geometry = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::new(
         constraints,
         mode.clone(),
         center,
-        Some(correction),
-    );
+        normals,
+    )?;
+    if geometry.correction()?.is_none() {
+        return Ok(None);
+    }
     geometry.mode_log_likelihood = Some(mode_log_likelihood);
     geometry.validate_for_dimension(p)?;
     Ok(Some(geometry))
@@ -2786,12 +2780,10 @@ fn survival_unified_fit_result(
     let ambient_conditional =
         survival_conditional_covariance_from_penalized_hessian(&penalized_hessian);
     // gam#3575: the inner solve enforced the baseline cone `β_j ≥ lb_j`, so the
-    // posterior is `N(β_unc, H⁻¹)` restricted to the cone, not the Gaussian
-    // itself. Its mean — not the mode — is what the fit publishes, and its
-    // covariance is the truncated one. With no cone row within reach of the
-    // ambient law the truncation is invisible and nothing changes.
+    // posterior is that of the nearest point of the cone to a draw of `N(β_unc, H⁻¹)`.
+    // Its mean, not the mode, is what the fit publishes, with its covariance.
     let constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
-        (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
+        (Some(ambient), Some(lower_bounds)) => survival_bounded_posterior(
             ambient,
             &beta,
             &state.gradient,
@@ -2918,20 +2910,19 @@ fn survival_unified_fit_result(
             _ => (None, None),
         }
     };
-    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
-    // same slope at the mode, truncated once.
+    // A constrained posterior's corrected law moves the draws of the Gaussian of covariance
+    // `Vb + C`.
     let covariance_corrected = if lambda_is_fixed {
         covariance_conditional.clone()
     } else {
         let terms = smoothing_corrected.as_ref().zip(ambient_conditional.as_ref());
         match (terms, constrained_posterior.as_ref()) {
             (Some(((correction, _), conditional)), Some(geometry)) => {
-                let truncated = geometry
-                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
-                    .and_then(|slope| geometry.smoothing_corrected(conditional, correction, &slope))
+                let corrected = geometry
+                    .smoothing_corrected(conditional, correction)
                     .and_then(|(ambient, law)| law.covariance(&ambient));
-                match truncated {
-                    Ok(truncated) => Some(truncated),
+                match corrected {
+                    Ok(covariance) => Some(covariance),
                     Err(detail) => {
                         smoothing_correction_absence = Some(
                             gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {

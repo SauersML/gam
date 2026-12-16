@@ -3,36 +3,33 @@
 //!
 //! # The law of one projection
 //!
-//! `Σ` is the pre-truncation covariance in the active coefficient frame. The
-//! decomposition in the parent module makes the projection
+//! With the lift `L` and the moved coordinates `x` of the parent module
 //!
 //! ```text
-//! cᵀβ = cᵀβ_unc + cᵀt + (Gᵀc)ᵀ(u − E_untrunc[u]),
+//! cᵀβ = cᵀc₀ + (Lᵀc)ᵀx + cᵀr,
 //! ```
 //!
-//! where `cᵀt` is an independent scalar Gaussian and `u` are the retained
-//! constraint normals under the posterior's [`ConstraintLaw`]. An interval comes from
-//! the quantiles of that convolution, not from `posterior_mean ± z·posterior_sd`.
+//! `c₀` being the centre of the Gaussian and `cᵀr` an independent scalar normal. An
+//! interval comes from the quantiles of that convolution, not from
+//! `posterior_mean ± z·posterior_sd`.
 //!
-//! # How many contrasts share one cubature
+//! # How many contrasts share one pass
 //!
-//! Only `c` varies between the rows of a prediction. The certified node set over
-//! `u` is a property of the fit, but holding it takes `nodes × q` numbers, which
-//! is gigabytes on a hundred-row face. So nothing is held: the rule regenerates
-//! its nodes, every contrast of a group projects each block as it is made, and
-//! what is kept per contrast is the [`NodeHistogram`] of `(Gᵀc)ᵀ(u − E_untrunc[u])`.
-//! Peak storage is [`ROWS_PER_GROUP`]`·`[`BINS`] numbers, independent of the node
-//! count and of the number of prediction rows.
+//! Only `c` varies between the rows of a prediction. The nodes of `x` are a property of the
+//! fit, but holding them takes `nodes × q` numbers, which is gigabytes under a hundred
+//! constraints. So nothing is held: the rule makes its nodes again, every contrast of a
+//! group projects each block as it is made, and what is kept per contrast is the
+//! [`NodeHistogram`] of `(Lᵀc)ᵀx`. Peak storage is [`ROWS_PER_GROUP`]`·`[`BINS`] numbers,
+//! independent of the node count and of the number of prediction rows.
 
-use super::orthant_rule::{OrthantRule, certified_orthant_moments};
+use super::node_rule::NodeRule;
 use super::{
-    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, ConstraintLaw,
-    scalar_truncated_quantile,
+    ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, MOMENT_RELATIVE_TOLERANCE,
 };
+use gam_linalg::roundoff::accumulation_growth;
 use gam_math::probability::{normal_cdf_and_pdf, standard_normal_quantile};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView2, Axis};
 use rayon::prelude::*;
-use std::sync::OnceLock;
 
 /// Contrasts that share one pass over the nodes.
 const ROWS_PER_GROUP: usize = 256;
@@ -40,9 +37,9 @@ const ROWS_PER_GROUP: usize = 256;
 /// Bins of a [`NodeHistogram`]. Over its `2·HISTOGRAM_REACH` standard deviations
 /// a bin is `0.016 sd` wide. The histogram's CDF is the nodes' own at every bin
 /// edge and linear between edges, so inside the law's support it is off by at most
-/// `h²/8·max|f′|`, under `1e-5` for a log-concave law, a hundredth of what the
-/// cubature certifies. The density jumps at a wall, so the two outermost occupied
-/// bins end at the outermost nodes.
+/// `h²/8·max|f′|`, under `1e-5` for a normal density, a hundredth of what the moments are
+/// certified to. A bound holds mass, so the two outermost occupied bins end at the
+/// outermost nodes.
 const BINS: usize = 2048;
 
 /// Below this fraction of the residual standard deviation a bin convolves as a
@@ -50,71 +47,35 @@ const BINS: usize = 2048;
 /// two edge integrals loses `ε·sd/w`.
 const POINT_BIN: f64 = 1e-3;
 
-/// Half-width of a [`NodeHistogram`] in standard deviations. A log-concave law, which
-/// every projection of a truncated Gaussian is, keeps at most `e^{1−16} < 4e-7` of its
-/// mass outside that many of its own; it is counted in the end bins. A law with most of
-/// its mass on a bound is no such law, and is binned in those of
-/// [`ProjectedFace::deviation`](super::projected_face::ProjectedFace::deviation).
+/// Half-width of a [`NodeHistogram`] in the standard deviations of
+/// [`ProjectedFace::deviation`](super::projected_face::ProjectedFace::deviation), which bound
+/// the tails of the law. No node lies outside; one that did would be counted in an end bin.
 const HISTOGRAM_REACH: f64 = 16.0;
 
 /// Every scalar projection of one constrained posterior (see the module doc).
 pub struct ConstrainedProjectionLaw<'a> {
     ambient_covariance: &'a Array2<f64>,
     unconstrained_center: &'a Array1<f64>,
-    /// `max_i |Σ_ii|`, the scale the ambient-variance floor is stated in.
-    covariance_scale: f64,
-    truncation: Option<ProjectionTruncation<'a>>,
+    moves: Option<Moves<'a>>,
 }
 
-/// The retained constraint-normal coordinates `u` of a constrained law.
-struct ProjectionTruncation<'a> {
-    geometry: &'a ConstrainedPosteriorGeometry,
-    ambient_covariance: &'a Array2<f64>,
+/// What the constraints near the law do to its draws.
+struct Moves<'a> {
     correction: &'a ConstrainedPosteriorCorrection,
-    normal_center: Array1<f64>,
-    normal_covariance: Array2<f64>,
-    upper_limits: Vec<f64>,
-    /// Built on the first contrast that needs it.
-    cubature: OnceLock<Result<ProjectionCubature, String>>,
-}
-
-/// The rule over `u`, with the node count it certifies at.
-struct ProjectionCubature {
-    rule: OrthantRule,
-    nodes_per_replicate: usize,
-    /// Certified covariance of `u`.
-    covariance: Array2<f64>,
+    /// `D`, as the parent module writes it.
+    drawn: Array2<f64>,
+    rule: NodeRule,
+    /// The wider Gaussian's largest step in the metric.
+    width: f64,
 }
 
 /// The law of one projection.
 enum ProjectedLaw {
     /// `N(mean, sd²)`; `sd = 0` is a point mass.
     Normal { mean: f64, sd: f64 },
-    /// `ambient_mean + lift·(u − center)`, `u ~ TN(center, variance)` on
-    /// `[0, upper]`: a projection carried entirely by the one retained normal.
-    Scalar { ambient_mean: f64, lift: f64, center: f64, variance: f64, upper: f64 },
-    /// The orthant nodes' conditional means convolved with an independent
-    /// `N(0, residual_sd²)`. A value within `end_resolution` of an end of the nodes'
-    /// range is that end, where the law puts mass on its bounds.
-    Nodes {
-        histogram: NodeHistogram,
-        residual_sd: f64,
-        mean: f64,
-        variance: f64,
-        end_resolution: f64,
-    },
-}
-
-/// A projection that still has to be read off the nodes.
-struct PendingProjection {
-    row: usize,
-    lift: Array1<f64>,
-    residual_sd: f64,
-    mean: f64,
-    /// `Var((Gᵀc)ᵀu)`.
-    node_variance: f64,
-    /// The standard deviation that bounds the tails of `(Gᵀc)ᵀu`.
-    deviation: f64,
+    /// The nodes' values convolved with an independent `N(0, residual_sd²)`. A value within
+    /// a bin of an end of their range is that end, where the law puts mass on its bounds.
+    Nodes { histogram: NodeHistogram, residual_sd: f64, mean: f64, variance: f64 },
 }
 
 impl<'a> ConstrainedProjectionLaw<'a> {
@@ -138,37 +99,20 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 "constrained projection received a non-finite covariance".to_string(),
             );
         }
-        let unconstrained_center = geometry.unconstrained_center()?;
-        let covariance_scale =
-            ambient_covariance.diag().iter().map(|value| value.abs()).fold(0.0, f64::max);
-        let truncation = match geometry.correction()? {
+        let moves = match geometry.correction()? {
             None => None,
             Some(correction) => {
-                let q = correction.rows.len();
-                let rows = geometry.constraints.a.select(Axis(0), &correction.rows);
-                let bounds = geometry.constraints.b.select(Axis(0), &correction.rows);
-                let normal_center = rows.dot(unconstrained_center) - bounds;
-                let mut normal_covariance = rows.dot(&ambient_covariance.dot(&rows.t()));
-                gam_linalg::matrix::symmetrize_in_place(&mut normal_covariance);
-                let upper_limits = correction.upper_limits();
-                if upper_limits.len() != q {
-                    return Err(format!(
-                        "constrained projection: {q} retained rows carry {} upper limits",
-                        upper_limits.len()
-                    ));
-                }
-                Some(ProjectionTruncation {
-                    geometry,
-                    ambient_covariance,
+                let face = geometry.face(correction)?;
+                Some(Moves {
                     correction,
-                    normal_center,
-                    normal_covariance,
-                    upper_limits,
-                    cubature: OnceLock::new(),
+                    drawn: correction.drawn(),
+                    width: face.widening()?,
+                    rule: NodeRule::of_moments(face),
                 })
             }
         };
-        Ok(Self { ambient_covariance, unconstrained_center, covariance_scale, truncation })
+        let unconstrained_center = geometry.unconstrained_center()?;
+        Ok(Self { ambient_covariance, unconstrained_center, moves })
     }
 
     /// Equal-tailed intervals for the projections `contrasts.row(r)ᵀβ`, one per
@@ -211,282 +155,127 @@ impl<'a> ConstrainedProjectionLaw<'a> {
             return Err("constrained projection received a non-finite contrast".to_string());
         }
         let means = contrasts.dot(self.unconstrained_center);
-        let variances = row_quadratic_forms(contrasts, self.ambient_covariance);
-        let lifts = self.truncation.as_ref().map(|truncation| {
-            let lifts = contrasts.dot(&truncation.correction.lift);
-            let removable = row_quadratic_forms(lifts.view(), &truncation.normal_covariance);
-            (lifts, removable)
-        });
-        let mut laws = Vec::with_capacity(contrasts.nrows());
-        let mut pending = Vec::new();
-        for (row, contrast) in contrasts.outer_iter().enumerate() {
-            let ambient_mean = means[row];
-            let floor = (p.max(1) as f64)
-                * f64::EPSILON
-                * self.covariance_scale
-                * contrast.dot(&contrast);
-            if variances[row] < -floor || !variances[row].is_finite() {
-                return Err(format!(
-                    "constrained projection has invalid ambient variance {:.6e}",
-                    variances[row]
-                ));
-            }
-            let ambient_variance = variances[row].max(0.0);
-            let (Some(truncation), Some((lifts, removable))) = (&self.truncation, &lifts) else {
-                // No truncation is visible at f64 resolution: the ambient normal.
-                laws.push(ProjectedLaw::Normal {
-                    mean: ambient_mean,
-                    sd: ambient_variance.sqrt(),
-                });
-                continue;
-            };
-            let lift = lifts.row(row);
-            let residual_variance = self.residual_variance(
-                truncation,
-                contrast,
-                lift,
-                ambient_variance,
-                removable[row],
-            )?;
-            if matches!(truncation.geometry.law, ConstraintLaw::Truncated)
-                && lift.len() == 1
-                && residual_variance == 0.0
-                && lift[0] != 0.0
-            {
-                laws.push(ProjectedLaw::Scalar {
-                    ambient_mean,
-                    lift: lift[0],
-                    center: truncation.normal_center[0],
-                    variance: truncation.normal_covariance[[0, 0]],
-                    upper: truncation.upper_limits[0],
-                });
-                continue;
-            }
-            // Replaced below, once the group's nodes have been read.
-            laws.push(ProjectedLaw::Normal { mean: f64::NAN, sd: f64::NAN });
-            pending.push(PendingProjection {
-                row,
-                mean: ambient_mean + lift.dot(&truncation.correction.normal_mean_shift),
-                lift: lift.to_owned(),
-                residual_sd: residual_variance.sqrt(),
-                node_variance: f64::NAN,
-                deviation: f64::NAN,
-            });
-        }
-        if let (Some(truncation), false) = (&self.truncation, pending.is_empty()) {
-            let cubature = truncation.cubature()?;
-            let moved = match cubature.rule.projected_face() {
-                Some(face) => Some((face, face.widening()?)),
-                None => None,
-            };
-            for projection in &mut pending {
-                projection.node_variance =
-                    projection.lift.dot(&cubature.covariance.dot(&projection.lift));
-                projection.deviation = match moved {
-                    Some((face, width)) => face.deviation(projection.lift.view(), width),
-                    None => projection.node_variance.max(0.0).sqrt(),
-                };
-            }
-            let normal_mean =
-                &truncation.normal_center + &truncation.correction.normal_mean_shift;
-            let histograms = cubature.histograms(&normal_mean, &pending)?;
-            for (projection, histogram) in pending.into_iter().zip(histograms) {
-                laws[projection.row] = ProjectedLaw::Nodes {
-                    end_resolution: match truncation.geometry.law {
-                        ConstraintLaw::Truncated => 0.0,
-                        ConstraintLaw::Projected { .. } => histogram.width,
-                    },
-                    histogram,
-                    residual_sd: projection.residual_sd,
-                    mean: projection.mean,
-                    variance: projection.node_variance
-                        + projection.residual_sd * projection.residual_sd,
-                };
-            }
-        }
+        let removable = match &self.moves {
+            None => Array1::zeros(contrasts.nrows()),
+            Some(moves) => row_squares(&contrasts.dot(&moves.drawn)),
+        };
+        let untouched = self.untouched_variances(contrasts, &removable)?;
+        let Some(moves) = &self.moves else {
+            return Ok(means
+                .iter()
+                .zip(untouched)
+                .map(|(&mean, variance)| ProjectedLaw::Normal { mean, sd: variance.sqrt() })
+                .collect());
+        };
+        let loads = contrasts.dot(&moves.correction.lift);
+        let shifts = contrasts.dot(&moves.correction.shift);
+        let variances = row_squares(&contrasts.dot(&moves.correction.moved));
+        let laws = moves
+            .histograms(&loads, &shifts)?
+            .into_iter()
+            .enumerate()
+            .map(|(row, histogram)| ProjectedLaw::Nodes {
+                histogram,
+                residual_sd: untouched[row].sqrt(),
+                mean: means[row] + shifts[row],
+                variance: variances[row] + untouched[row],
+            })
+            .collect();
         Ok(laws)
     }
 
-    /// The variance of `cᵀt`, the part of a projection the retained normals do
-    /// not carry, zero where it is below what the subtraction resolves.
+    /// `Var(cᵀr)` of each contrast, `removable` being the variance of the rest: zero where it
+    /// is below what the subtraction resolves.
     ///
-    /// Both variances are rounded quadratic forms of one quantity. `cᵀ(Σc)` is two
-    /// `p`-term inner products, within `γ_{2p}·|c|ᵀ|Σ||c|`; `lᵀ(Wl)` is two `q`-term
-    /// ones on a lift `l = Gᵀc` that is itself a `p`-term inner product per entry,
-    /// whose rounding enters the square twice, within `γ_{2q + 2p}·|l|ᵀ|W||l|`. Each
-    /// absolute form is at most `(Σ_i |c_i|·sd_i)²`, since a covariance obeys
-    /// `|Σ_ij| ≤ sd_i·sd_j`. The residual is therefore known only to that floor on
-    /// EITHER side of zero, and a contrast carried entirely by the retained normals
-    /// has none (#3229).
-    fn residual_variance(
+    /// Both variances are sums of rounded products, within `γ` of the same sums of absolute
+    /// values. Those are at most `(Σ_i |c_i|·sd_i)²`, since `|Σ_ij| ≤ sd_i·sd_j` and
+    /// `DDᵀ ≤ Σ`. So a contrast that the moves carry entirely has a difference within that
+    /// floor on either side of zero (#3229). The lift itself is known to
+    /// [`MOMENT_RELATIVE_TOLERANCE`] where constraints nearly depend on each other.
+    fn untouched_variances(
         &self,
-        truncation: &ProjectionTruncation<'_>,
-        contrast: ArrayView1<'_, f64>,
-        lift: ArrayView1<'_, f64>,
-        ambient_variance: f64,
-        removable_variance: f64,
-    ) -> Result<f64, String> {
-        let absolute = |vector: ArrayView1<'_, f64>, matrix: &Array2<f64>| {
-            let reach: f64 = vector
-                .iter()
-                .zip(matrix.diag())
-                .map(|(value, variance)| value.abs() * variance.max(0.0).sqrt())
-                .sum();
-            reach * reach
-        };
-        let (p, q) = (contrast.len(), lift.len());
-        let residual = ambient_variance - removable_variance;
-        let floor = gam_linalg::roundoff::accumulation_growth(2 * p)
-            * absolute(contrast, self.ambient_covariance)
-            + gam_linalg::roundoff::accumulation_growth(2 * q + 2 * p)
-                * absolute(lift, &truncation.normal_covariance);
-        if residual < -floor || !residual.is_finite() {
-            return Err(format!(
-                "constrained projection decomposition produced residual variance {residual:.6e} \
-                 from ambient {ambient_variance:.6e}"
-            ));
-        }
-        Ok(if residual <= floor { 0.0 } else { residual })
+        contrasts: ArrayView2<'_, f64>,
+        removable: &Array1<f64>,
+    ) -> Result<Vec<f64>, String> {
+        let sds = self.ambient_covariance.diag().mapv(|variance| variance.max(0.0).sqrt());
+        let reach = contrasts.mapv(f64::abs).dot(&sds).mapv(|reach| reach * reach);
+        let rounding = 2.0 * accumulation_growth(2 * contrasts.ncols());
+        (&contrasts.dot(self.ambient_covariance) * &contrasts)
+            .sum_axis(Axis(1))
+            .iter()
+            .zip(removable)
+            .zip(reach)
+            .map(|((ambient, removable), reach)| {
+                let residual = ambient - removable;
+                if residual >= -MOMENT_RELATIVE_TOLERANCE * reach && residual.is_finite() {
+                    Ok(if residual <= rounding * reach { 0.0 } else { residual })
+                } else {
+                    Err(format!(
+                        "constrained projection has a residual variance {residual:.6e} from the \
+                         ambient {ambient:.6e}"
+                    ))
+                }
+            })
+            .collect()
     }
 }
 
-/// `c_rᵀ M c_r` for every row `c_r`.
-fn row_quadratic_forms(rows: ArrayView2<'_, f64>, matrix: &Array2<f64>) -> Array1<f64> {
-    (&rows.dot(matrix) * &rows).sum_axis(Axis(1))
+fn row_squares(rows: &Array2<f64>) -> Array1<f64> {
+    (rows * rows).sum_axis(Axis(1))
 }
 
-impl ProjectionTruncation<'_> {
-    fn cubature(&self) -> Result<&ProjectionCubature, String> {
-        self.cubature
-            .get_or_init(|| {
-                let rule = match self.geometry.law {
-                    ConstraintLaw::Truncated => OrthantRule::new(
-                        &self.normal_center,
-                        &self.upper_limits,
-                        &self.normal_covariance,
-                    )?,
-                    ConstraintLaw::Projected { .. } => {
-                        let face = self.geometry.projected_face(self.correction)?;
-                        let retained = self.correction.face();
-                        OrthantRule::projected(if retained.len() == self.correction.rows.len() {
-                            face
-                        } else {
-                            let constraints = &self.geometry.constraints;
-                            let own = self.ambient_covariance.dot(&constraints.a.t());
-                            let own = GaussianOnFace::new(own.view(), retained, constraints)?;
-                            face.spread_by(&own.factor)
-                        })
-                    }
-                };
-                let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;
-                Ok(ProjectionCubature {
-                    rule,
-                    nodes_per_replicate: certified.nodes_per_replicate,
-                    covariance: certified.covariance,
-                })
-            })
-            .as_ref()
-            .map_err(|error| {
-                format!(
-                    "orthant projection for a {}-dimensional constraint face: {error}",
-                    self.normal_center.len()
-                )
-            })
-    }
-}
-
-impl ProjectionCubature {
-    /// The histogram of `ambient_mean + lᵀ(u − E_untrunc[u])` over the nodes, for
-    /// every projection `l`, centred on its mean.
+impl Moves<'_> {
+    /// The histogram of `lᵀx` over the nodes for every row `l` of `loads`, centred on its
+    /// mean, which is in `shifts`.
     ///
     /// The replicates run in parallel, each into histograms of its own, and are
     /// absorbed in replicate order, so the result does not depend on the thread
     /// count. As many are alive at once as there are threads.
     fn histograms(
         &self,
-        normal_mean: &Array1<f64>,
-        projections: &[PendingProjection],
+        loads: &Array2<f64>,
+        shifts: &Array1<f64>,
     ) -> Result<Vec<NodeHistogram>, String> {
-        let mut lifts = Array2::<f64>::zeros((projections.len(), normal_mean.len()));
-        for (mut row, projection) in lifts.outer_iter_mut().zip(projections) {
-            row.assign(&projection.lift);
-        }
-        let offsets = lifts.dot(normal_mean);
-        let empty: Vec<NodeHistogram> = projections
-            .iter()
-            .map(|projection| NodeHistogram::empty(projection.mean, projection.deviation))
+        let nodes = self.correction.nodes_per_replicate;
+        let empty: Vec<NodeHistogram> = loads
+            .outer_iter()
+            .map(|load| NodeHistogram::empty(self.rule.face().deviation(load, self.width)))
             .collect();
         let mut total = empty.clone();
-        let mut total_log_scale = f64::NEG_INFINITY;
         let replicates: Vec<usize> = (0..self.rule.replicates()).collect();
         for wave in replicates.chunks(rayon::current_num_threads()) {
             let parts = wave
                 .par_iter()
                 .map(|&replicate| {
                     let mut part = empty.clone();
-                    let mut log_scale = f64::NEG_INFINITY;
-                    self.rule.for_each_block(replicate, 0, self.nodes_per_replicate, |block| {
-                        let heaviest =
-                            block.log_weight().iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                        if heaviest > log_scale {
-                            let rescale = (log_scale - heaviest).exp();
-                            part.iter_mut().for_each(|histogram| histogram.rescale(rescale));
-                            log_scale = heaviest;
-                        }
-                        let weights: Vec<f64> = block
-                            .log_weight()
-                            .iter()
-                            .map(|log_weight| (log_weight - log_scale).exp())
-                            .collect();
-                        let values = lifts.dot(block.point());
-                        for ((histogram, row), &offset) in
-                            part.iter_mut().zip(values.outer_iter()).zip(&offsets)
+                    self.rule.for_each_block(replicate, 0, nodes, |block| {
+                        let values = loads.dot(&block.point);
+                        for ((histogram, row), shift) in
+                            part.iter_mut().zip(values.outer_iter()).zip(shifts)
                         {
-                            for (&value, &weight) in row.iter().zip(&weights) {
-                                if weight > 0.0 {
-                                    histogram.push(value - offset, weight);
-                                }
-                            }
+                            row.iter().for_each(|value| histogram.push(value - shift));
                         }
                         Ok(())
                     })?;
-                    Ok((log_scale, part))
+                    Ok(part)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            for (log_scale, part) in parts {
-                if log_scale == f64::NEG_INFINITY {
-                    continue;
-                }
-                if log_scale > total_log_scale {
-                    let rescale = (total_log_scale - log_scale).exp();
-                    total.iter_mut().for_each(|histogram| histogram.rescale(rescale));
-                    total_log_scale = log_scale;
-                }
-                let factor = (log_scale - total_log_scale).exp();
-                for (total, part) in total.iter_mut().zip(&part) {
-                    total.absorb(part, factor);
-                }
+            for part in parts {
+                total.iter_mut().zip(&part).for_each(|(total, part)| total.absorb(part));
             }
         }
+        let count = (nodes * self.rule.replicates()) as f64;
         for histogram in &mut total {
-            let sum: f64 = histogram.mass.iter().sum();
-            if !(sum.is_finite() && sum > 0.0) {
-                return Err(format!(
-                    "orthant projection cubature has invalid node weight sum {sum:?}"
-                ));
-            }
-            histogram.rescale(1.0 / sum);
+            histogram.mass.iter_mut().for_each(|mass| *mass /= count);
         }
         Ok(total)
     }
 }
 
-/// A weighted node set on the line, binned. Everything but `center` is relative to
-/// it, so a projection the constraint hardly moves keeps its resolution however
-/// large its mean is.
+/// The nodes' values of one projection, binned. They are relative to its mean, so a
+/// projection the constraints hardly move keeps its resolution however large its mean is.
 #[derive(Clone)]
 struct NodeHistogram {
-    center: f64,
     /// Bin width; zero when the nodes share one value.
     width: f64,
     mass: Vec<f64>,
@@ -495,9 +284,8 @@ struct NodeHistogram {
 }
 
 impl NodeHistogram {
-    fn empty(center: f64, sd: f64) -> Self {
+    fn empty(sd: f64) -> Self {
         Self {
-            center,
             width: 2.0 * HISTOGRAM_REACH * sd / BINS as f64,
             mass: vec![0.0; BINS],
             support: (f64::INFINITY, f64::NEG_INFINITY),
@@ -509,36 +297,31 @@ impl NodeHistogram {
         (index as f64 - (BINS / 2) as f64) * self.width
     }
 
-    /// Count a node `value` away from the centre.
+    /// Count a node `value` away from the mean.
     #[inline]
-    fn push(&mut self, value: f64, weight: f64) {
+    fn push(&mut self, value: f64) {
         // A float-to-integer cast saturates, so a node past either end is counted
         // in the end bin.
         let bin = (value / self.width + (BINS / 2) as f64) as usize;
-        self.mass[bin.min(BINS - 1)] += weight;
+        self.mass[bin.min(BINS - 1)] += 1.0;
         self.support = (self.support.0.min(value), self.support.1.max(value));
     }
 
-    fn rescale(&mut self, factor: f64) {
-        self.mass.iter_mut().for_each(|mass| *mass *= factor);
-    }
-
-    fn absorb(&mut self, part: &Self, factor: f64) {
-        for (mass, &added) in self.mass.iter_mut().zip(&part.mass) {
-            *mass += factor * added;
+    fn absorb(&mut self, part: &Self) {
+        for (mass, added) in self.mass.iter_mut().zip(&part.mass) {
+            *mass += added;
         }
         self.support = (self.support.0.min(part.support.0), self.support.1.max(part.support.1));
     }
 
     /// `(F(t), f(t))` of the histogram, uniform within each bin, convolved with
-    /// `N(0, sd²)`.
+    /// `N(0, sd²)`, `point` being `t` away from the mean.
     ///
     /// The convolved CDF of a unit step is `Φ(d/sd)`, so a bin `[a, b]` contributes
     /// `(J(t − a) − J(t − b))/(b − a)` with
     /// `J(d) = ∫_{−∞}^d Φ(x/sd)dx = d·Φ(d/sd) + sd·φ(d/sd)`, which is `max(d, 0)`
     /// at `sd = 0`.
     fn convolved(&self, point: f64, sd: f64) -> (f64, f64) {
-        let point = point - self.center;
         let (mut cdf, mut density) = (0.0, 0.0);
         for (index, &mass) in self.mass.iter().enumerate() {
             if mass == 0.0 {
@@ -579,23 +362,14 @@ impl ProjectedLaw {
     fn equal_tailed_interval(&self, alpha: f64, z: f64) -> Result<(f64, f64), String> {
         match self {
             Self::Normal { mean, sd } => Ok((mean - z * sd, mean + z * sd)),
-            Self::Scalar { ambient_mean, lift, center, variance, upper } => {
-                let quantile = |probability: f64| -> Result<f64, String> {
-                    let probability = if *lift > 0.0 { probability } else { 1.0 - probability };
-                    let value = scalar_truncated_quantile(*center, *variance, *upper, probability)?;
-                    Ok(ambient_mean + lift * (value - center))
-                };
-                Ok((quantile(alpha)?, quantile(1.0 - alpha)?))
-            }
-            Self::Nodes { histogram, residual_sd, mean, variance, end_resolution } => {
+            Self::Nodes { histogram, residual_sd, mean, variance } => {
                 let sd = variance.max(0.0).sqrt();
                 if sd == 0.0 {
                     return Ok((*mean, *mean));
                 }
                 // Without a residual the law lies between its outermost nodes.
                 let (low, high) = if *residual_sd == 0.0 {
-                    let (low, high) = histogram.support;
-                    (histogram.center + low, histogram.center + high)
+                    histogram.support
                 } else {
                     (f64::NEG_INFINITY, f64::INFINITY)
                 };
@@ -608,15 +382,16 @@ impl ProjectedLaw {
                         let (cdf, density) = histogram.convolved(quantile.point, *residual_sd);
                         quantile.advance(cdf, density)?;
                     };
-                    Ok(if value < low + end_resolution {
-                        low
-                    } else if value > high - end_resolution {
-                        high
-                    } else {
-                        value
-                    })
+                    Ok(mean
+                        + if value < low + histogram.width {
+                            low
+                        } else if value > high - histogram.width {
+                            high
+                        } else {
+                            value
+                        })
                 };
-                Ok((quantile(alpha, mean - z * sd)?, quantile(1.0 - alpha, mean + z * sd)?))
+                Ok((quantile(alpha, -z * sd)?, quantile(1.0 - alpha, z * sd)?))
             }
         }
     }
@@ -626,10 +401,10 @@ impl ProjectedLaw {
 ///
 /// The CDF is increasing, and one pass over the histogram returns it with its
 /// derivative, so Newton from the moment-matched normal quantile converges
-/// quadratically where the law has a density. Every pass also tightens a bracket `[lower, upper]` around the root; a Newton step that leaves
-/// it, or that fails to halve the step before it, is replaced by bisection, and
-/// an unbracketed side is approached by doubling steps. The iteration stops at
-/// the resolution `√ε·sd`.
+/// quadratically where the law has a density. Every pass also tightens a bracket
+/// `[lower, upper]` around the root. A Newton step that leaves it, or that fails to halve
+/// the step before it, is replaced by bisection, and an unbracketed side is approached by
+/// doubling steps. The iteration stops at the resolution `√ε·sd`.
 struct NodeQuantile {
     probability: f64,
     point: f64,
@@ -708,7 +483,7 @@ impl NodeQuantile {
         };
         if !next.is_finite() {
             return Err(format!(
-                "orthant projection quantile could not bracket probability {}",
+                "a constrained projection could not bracket the probability {}",
                 self.probability
             ));
         }
@@ -725,7 +500,6 @@ impl NodeQuantile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::constrained_posterior_correction_from_covariance;
     use super::*;
     use gam_problem::LinearInequalityConstraints;
     use ndarray::array;
@@ -739,17 +513,10 @@ mod tests {
             array![0.0, 0.0],
         )
         .expect("two non-negativity rows");
-        let correction =
-            constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
-                .expect("correction")
-                .expect("both walls bind");
-        assert_eq!(correction.rows.len(), 2, "one retained row has a closed form of its own");
-        let geometry = ConstrainedPosteriorGeometry::with_moments(
-            constraints,
-            center.mapv(|value| value.max(0.0)),
-            center,
-            Some(correction),
-        );
+        let normals = constraints.a.t().to_owned();
+        let mode = array![center[0].max(0.0), center[1].max(0.0), center[2]];
+        let geometry = ConstrainedPosteriorGeometry::new(constraints, mode, center, normals)
+            .expect("the moments");
         ConstrainedProjectionLaw::new(&covariance, &geometry)
             .expect("projection law")
             .equal_tailed_intervals(contrasts.view(), level)
@@ -771,9 +538,8 @@ mod tests {
         }
     }
 
-    /// The density jumps at a wall. With independent normals the constrained
-    /// coordinate's law is a scalar truncated normal, so its CDF at the reported
-    /// ends has a closed form.
+    /// Where a bound holds more of the draws than a tail does, it is that end of the
+    /// interval. The other ends are the unconstrained normal's.
     #[test]
     fn the_interval_of_a_coordinate_on_its_wall_leaves_the_stated_tails() {
         for center in [0.0, -3.0] {
@@ -782,11 +548,11 @@ mod tests {
                     intervals(array![center, -0.2, 0.0], array![[1.0, 0.0, 0.0]], level)[0];
                 let tail = 0.5 * (1.0 - level);
                 for (end, wanted) in [(lower, tail), (upper, 1.0 - tail)] {
-                    let above = |x: f64| normal_cdf_and_pdf(center - x).0;
-                    let cdf = 1.0 - above(end) / above(0.0);
+                    let below = normal_cdf_and_pdf(end - center).0;
+                    let held = normal_cdf_and_pdf(-center).0;
                     assert!(
-                        (cdf - wanted).abs() < 2e-4,
-                        "centre {center}, level {level}: the CDF at {end} is {cdf}, not {wanted}"
+                        if held >= wanted { end.abs() < 1e-12 } else { (below - wanted).abs() < 2e-4 },
+                        "centre {center}, level {level}: {end} leaves {below}, not {wanted}, below"
                     );
                 }
             }

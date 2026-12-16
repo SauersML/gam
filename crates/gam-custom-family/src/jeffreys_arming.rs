@@ -144,7 +144,7 @@ fn certified_fit_evidence(fit: &UnifiedFitResult) -> Option<JeffreysArmingEviden
 fn improper_cone_posterior_evidence(fit: &UnifiedFitResult) -> Option<JeffreysArmingEvidence> {
     let geometry = fit.geometry.as_ref()?.constrained_posterior.as_ref()?;
     let decline = match &geometry.moment_status {
-        ConstrainedPosteriorMomentStatus::Available => return None,
+        ConstrainedPosteriorMomentStatus::Available(_) => return None,
         ConstrainedPosteriorMomentStatus::Declined(decline)
         | ConstrainedPosteriorMomentStatus::BoundaryApproximation { decline, .. } => decline,
     };

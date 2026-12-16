@@ -14,15 +14,13 @@
 //! `β` away from a truth that satisfies the constraints: a projection onto a
 //! convex set shortens every distance to a point of that set.
 //!
-//! # In the coordinates of the constraint normals
+//! # Coordinates
 //!
-//! With `u = Aβ − b`, `W = AΣAᵀ` and multipliers `λ ≥ 0`, the nearest point is
-//! `β + ΣAᵀλ`. So only the part of `β` that `u` carries moves, and in the
-//! coordinates `s` of `u = d + Rs`, `RRᵀ = W`, `s ~ N(0, I)`, the metric is the
-//! identity: `s` moves to the nearest point of `{Rs + d ≥ 0}`. The rows retained
-//! by the parent module are a basis of the normals, and the others are linear
-//! combinations of them, so every constraint is kept, also where more of them
-//! meet than there are coefficients.
+//! With multipliers `λ ≥ 0` the nearest point is `β + ΣAᵀλ`. [`MetricBasis`] is an
+//! orthonormal basis `B` of these directions in the metric, so `β = c + Bx + r` with `r`
+//! out of reach of every move, `x ~ N(0, I)`, and `x` moves to the nearest point of
+//! `{Rx + d ≥ 0}`, `R = AB`, `d = Ac − b`. Every constraint near the law keeps its row of
+//! `R`, also where more of them meet than there are directions.
 //!
 //! # A wider Gaussian in the same metric
 //!
@@ -30,33 +28,93 @@
 //! fit, so what the uncertainty of the smoothing parameters adds to `Σ` widens the
 //! Gaussian and leaves the metric. Measured in its own `Σ_c⁻¹`, a draw would drag
 //! along every coefficient whose uncertainty merely comes from the same smoothing
-//! parameter. With `G = ΣAᵀW⁻¹`, `W_c = AΣ_cAᵀ` and `G_c = Σ_cAᵀW_c⁻¹`, a draw is
-//! `c + G_c(u − d) + r` with `r` independent of `u`, and it moves to
+//! parameter. The coordinates of a draw are then `x = Fw` with `w ~ N(0, I)` and `FFᵀ`
+//! their covariance, and the draw itself is `c + Dw + r`, `D` its regression on `w`. It
+//! moves to
 //!
 //! ```text
-//! c + r + (G_c − G)(u − d) + G(Π(u) − d),
+//! c + r + (D − BF)w + BΠ(Fw),
 //! ```
 //!
-//! so the law is read from the normals before and after their move.
+//! so the law is read from `w` and the moved coordinates together.
 
-use super::RowNearFace;
+use super::{MOMENT_RELATIVE_TOLERANCE, RowNearFace};
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::roundoff::accumulation_growth;
-use gam_linalg::triangular::{
-    CholeskyGuard, cholesky_factor_in_place, forward_substitution_lower_matrix,
-    forward_substitution_lower_vector,
-};
 use gam_problem::LinearInequalityConstraints;
-use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis, s};
 
-/// The constraints near a posterior, in the standardized coordinates of their
-/// retained normals.
+/// An orthonormal basis, in the metric `Σ⁻¹`, of the directions `ΣAᵀ` in which the
+/// constraints near a law move its draws.
+pub(super) struct MetricBasis {
+    /// `B = ΣAᵀC`, one column per direction.
+    pub(super) lift: Array2<f64>,
+    /// `C`, one row per constraint. `CᵀA(β − c)` are the coordinates of `β`.
+    pub(super) combination: Array2<f64>,
+}
+
+impl MetricBasis {
+    /// Gram–Schmidt on `near`, the row farthest from the span of the earlier ones next.
+    ///
+    /// The rounding of a direction grows with the reciprocal of what its row has left
+    /// outside that span. A row with too little left to resolve the moments adds no
+    /// direction: it is a combination of the others.
+    pub(super) fn new(near: &[RowNearFace], constraints: &LinearInequalityConstraints) -> Self {
+        let p = constraints.a.ncols();
+        let indices: Vec<usize> = near.iter().map(|(row, _, _)| *row).collect();
+        let rows = constraints.a.select(Axis(0), &indices);
+        let variances: Vec<f64> =
+            near.iter().zip(rows.rows()).map(|((_, _, column), row)| row.dot(column)).collect();
+        let resolved = accumulation_growth(p) / MOMENT_RELATIVE_TOLERANCE;
+        let mut free = variances.clone();
+        let most = near.len().min(p);
+        let mut lift = Array2::<f64>::zeros((p, most));
+        let mut combination = Array2::<f64>::zeros((near.len(), most));
+        let mut q = 0;
+        while q < most {
+            let shares = free.iter().zip(&variances).map(|(free, variance)| free / variance);
+            let (next, share) = shares.enumerate().fold((0, 0.0), |most, one| {
+                if one.1 > most.1 { one } else { most }
+            });
+            if share <= resolved {
+                break;
+            }
+            let mut functional = rows.row(next).to_owned();
+            let mut direction = near[next].2.clone();
+            let mut weights = Array1::<f64>::zeros(near.len());
+            weights[next] = 1.0;
+            // The second pass removes what rounding left of the first.
+            for _ in 0..2 {
+                let along = lift.slice(s![.., ..q]).t().dot(&functional);
+                direction -= &lift.slice(s![.., ..q]).dot(&along);
+                weights -= &combination.slice(s![.., ..q]).dot(&along);
+                functional = rows.t().dot(&weights);
+            }
+            let length = functional.dot(&direction).sqrt();
+            direction /= length;
+            weights /= length;
+            for (free, part) in free.iter_mut().zip(rows.dot(&direction)) {
+                *free -= part * part;
+            }
+            free[next] = 0.0;
+            lift.column_mut(q).assign(&direction);
+            combination.column_mut(q).assign(&weights);
+            q += 1;
+        }
+        Self {
+            lift: lift.slice_move(s![.., ..q]),
+            combination: combination.slice_move(s![.., ..q]),
+        }
+    }
+}
+
+/// The constraints near a posterior, in the coordinates of a [`MetricBasis`].
 pub(super) struct ProjectedFace {
-    /// `d = Ac − b`, the retained rows first.
+    /// `d = Ac − b`.
     slack: Vec<f64>,
-    /// `R`, one row per constraint. The retained rows are its lower-triangular top.
+    /// `R = AB`, one row per constraint.
     normals: Array2<f64>,
-    /// `R⁻¹R_c`, `R_cR_cᵀ = W_c`, where the Gaussian is wider than the metric.
+    /// `F`, where the Gaussian is wider than the metric.
     spread: Option<Array2<f64>>,
 }
 
@@ -64,8 +122,7 @@ pub(super) struct ProjectedFace {
 /// their normals.
 #[derive(Default)]
 pub(super) struct HeldRows {
-    /// Positions among the retained rows and the others after them.
-    pub(super) rows: Vec<usize>,
+    rows: Vec<usize>,
     multipliers: Vec<f64>,
     /// Orthonormal directions, one after the other.
     basis: Vec<f64>,
@@ -155,51 +212,17 @@ impl HeldRows {
 }
 
 impl ProjectedFace {
-    /// `near` are the constraints that can bind and `retained` the ones whose
-    /// normals are the coordinates; `center` is `c`.
+    /// `rows` are the constraints that can bind, `center` is `c` and `lift` is `B`.
     pub(super) fn new(
-        near: &[RowNearFace],
-        retained: &[usize],
-        center: &Array1<f64>,
         constraints: &LinearInequalityConstraints,
-    ) -> Result<Self, String> {
-        let slack_at = |row: usize| constraints.a.row(row).dot(center) - constraints.b[row];
-        let basis = constraints.a.select(Axis(0), retained);
-        let column_of = |row: usize| {
-            near.iter().find(|candidate| candidate.0 == row).map(|(_, _, sigma_normal)| sigma_normal)
-        };
-        let q = retained.len();
-        let mut covariance = Array2::<f64>::zeros((q, q));
-        for (position, &row) in retained.iter().enumerate() {
-            let column = column_of(row).ok_or_else(|| {
-                format!("retained constraint row {row} is not among the rows that can bind")
-            })?;
-            covariance.column_mut(position).assign(&basis.dot(column));
-        }
-        gam_linalg::matrix::symmetrize_in_place(&mut covariance);
-        let factor = cholesky_factor_in_place(covariance.view(), CholeskyGuard::FiniteStrict)
-            .ok_or("the retained constraint normals are not independent")?;
-        let others: Vec<&RowNearFace> =
-            near.iter().filter(|candidate| !retained.contains(&candidate.0)).collect();
-        let mut normals = Array2::<f64>::zeros((q + others.len(), q));
-        normals.slice_mut(s![..q, ..]).assign(&factor);
-        let mut slack: Vec<f64> = retained.iter().map(|&row| slack_at(row)).collect();
-        for (position, (row, _, sigma_normal)) in others.into_iter().enumerate() {
-            let against = basis.dot(sigma_normal);
-            normals
-                .row_mut(q + position)
-                .assign(&forward_substitution_lower_vector(&factor, &against));
-            slack.push(slack_at(*row));
-        }
-        Ok(Self { slack, normals, spread: None })
-    }
-
-    /// The same face under a Gaussian whose retained rows have the Cholesky factor
-    /// `factor`.
-    pub(super) fn spread_by(mut self, factor: &Array2<f64>) -> Self {
-        let own = self.normals.slice(s![..self.dimension(), ..]);
-        self.spread = Some(forward_substitution_lower_matrix(own, factor));
-        self
+        rows: &[usize],
+        center: &Array1<f64>,
+        lift: ArrayView2<'_, f64>,
+        spread: Option<Array2<f64>>,
+    ) -> Self {
+        let rows_of_a = constraints.a.select(Axis(0), rows);
+        let slack = rows_of_a.dot(center) - constraints.b.select(Axis(0), rows);
+        Self { slack: slack.to_vec(), normals: rows_of_a.dot(&lift), spread }
     }
 
     /// The most by which a step of one standard deviation of the Gaussian exceeds one in
@@ -220,27 +243,22 @@ impl ProjectedFace {
     /// `lift·values` over the nodes. A move to the nearest point lengthens no distance of
     /// the metric. `width` is what [`Self::widening`] gives.
     pub(super) fn deviation(&self, lift: ArrayView1<'_, f64>, width: f64) -> f64 {
-        let q = self.dimension();
-        let factor = self.normals.slice(s![..q, ..]);
-        let length = |vector: &Array1<f64>| vector.dot(vector).sqrt();
+        let length = |vector: ArrayView1<'_, f64>| vector.dot(&vector).sqrt();
         let Some(spread) = &self.spread else {
-            return length(&factor.t().dot(&lift));
+            return length(lift);
         };
-        let after = factor.t().dot(&lift.slice(s![q..]));
-        let drawn = spread.t().dot(&(factor.t().dot(&lift.slice(s![..q])) + &after));
-        length(&drawn) + width * length(&after)
+        let (drawn, moved) = lift.split_at(Axis(0), self.dimension());
+        length((spread.t().dot(&moved) + drawn).view()) + width * length(moved)
     }
 
-    /// The number of retained rows, the coordinates of a point.
+    /// The number of coordinates of a point.
     pub(super) fn dimension(&self) -> usize {
         self.normals.ncols()
     }
 
-    /// The standardized coordinates of a point whose retained rows read `values`.
-    pub(super) fn standardized(&self, values: ArrayView1<'_, f64>) -> Array1<f64> {
-        let q = self.dimension();
-        let centered = &values - &ArrayView1::from(&self.slack[..q]);
-        forward_substitution_lower_vector(self.normals.slice(s![..q, ..]), &centered)
+    /// The number of constraints that can bind.
+    pub(super) fn constraints(&self) -> usize {
+        self.normals.nrows()
     }
 
     /// How many values a node holds.
@@ -248,28 +266,48 @@ impl ProjectedFace {
         self.dimension() * if self.spread.is_some() { 2 } else { 1 }
     }
 
-    /// Write what the retained rows read at the nearest feasible point to the draw made
-    /// from the standard normals `drawn`, after what they read at the draw itself where
-    /// the Gaussian is wider than the metric.
+    /// The covariance a node's values have before the move.
+    pub(super) fn before(&self) -> Array2<f64> {
+        let q = self.dimension();
+        let Some(spread) = &self.spread else {
+            return Array2::eye(q);
+        };
+        let mut covariance = Array2::eye(2 * q);
+        covariance.slice_mut(s![q.., ..q]).assign(spread);
+        covariance.slice_mut(s![..q, q..]).assign(&spread.t());
+        covariance.slice_mut(s![q.., q..]).assign(&spread.dot(&spread.t()));
+        covariance
+    }
+
+    /// The standard deviations a node's values have before the move.
+    pub(super) fn scales(&self) -> Vec<f64> {
+        self.before().diag().iter().map(|variance| variance.sqrt()).collect()
+    }
+
+    /// Write the nearest feasible point to the draw made from the standard normals `drawn`,
+    /// after these normals themselves where the Gaussian is wider than the metric.
     pub(super) fn node(
         &self,
         mut drawn: Vec<f64>,
         held: &mut HeldRows,
         values: ArrayViewMut1<'_, f64>,
     ) -> Result<(), String> {
-        let Some(spread) = &self.spread else {
-            return self.nearest(&mut drawn, held, values);
+        let moved = match &self.spread {
+            None => values,
+            Some(spread) => {
+                let (mut before, moved) = values.split_at(Axis(0), self.dimension());
+                let normals = Array1::from(drawn);
+                before.assign(&normals);
+                drawn = spread.dot(&normals).to_vec();
+                moved
+            }
         };
-        let mut point = spread.dot(&ArrayView1::from(&drawn)).to_vec();
-        let (mut before, after) = values.split_at(Axis(0), self.dimension());
-        for (row, value) in before.iter_mut().enumerate() {
-            *value = self.read(row, &point).0;
-        }
-        self.nearest(&mut point, held, after)
+        self.nearest(&mut drawn, held)?;
+        moved.into_iter().zip(drawn).for_each(|(value, moved)| *value = moved);
+        Ok(())
     }
 
-    /// Move `point` to the nearest feasible point and write what its retained rows
-    /// read there, exactly zero on a row that is held.
+    /// Move `point` to the nearest feasible point.
     ///
     /// The dual active-set method of Goldfarb and Idnani in the identity metric:
     /// take up the most violated row, move along the part of its normal that the
@@ -279,7 +317,6 @@ impl ProjectedFace {
         &self,
         point: &mut [f64],
         held: &mut HeldRows,
-        mut values: ArrayViewMut1<'_, f64>,
     ) -> Result<(), String> {
         held.clear();
         held.start.clear();
@@ -324,9 +361,6 @@ impl ProjectedFace {
             }
             distance = moved;
         }
-        for (row, value) in values.iter_mut().enumerate() {
-            *value = if held.rows.contains(&row) { 0.0 } else { self.read(row, point).0.max(0.0) };
-        }
         Ok(())
     }
 
@@ -363,7 +397,7 @@ impl ProjectedFace {
 mod tests {
     use super::super::{ConstrainedPosteriorGeometry, ConstrainedProjectionLaw};
     use super::*;
-    use gam_linalg::triangular::cholesky_solve_matrix;
+    use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place, cholesky_solve_matrix};
     use gam_linalg::utils::splitmix64_hash;
     use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
     use ndarray::array;
@@ -372,19 +406,18 @@ mod tests {
         ProjectedFace { slack, normals, spread: None }
     }
 
-    fn nearest(face: &ProjectedFace, point: &[f64]) -> (Vec<f64>, HeldRows, Array1<f64>) {
+    fn nearest(face: &ProjectedFace, point: &[f64]) -> (Vec<f64>, HeldRows) {
         let mut moved = point.to_vec();
         let mut held = HeldRows::default();
-        let mut values = Array1::zeros(face.dimension());
-        face.nearest(&mut moved, &mut held, values.view_mut()).expect("a feasible point");
-        (moved, held, values)
+        face.nearest(&mut moved, &mut held).expect("a feasible point");
+        (moved, held)
     }
 
     #[test]
     fn opposite_bounds_clamp() {
         let interval = face(vec![1.0, 2.0], array![[1.0], [-1.0]]);
-        for (at, expected) in [(-5.0, 0.0), (-1.0, 0.0), (0.5, 1.5), (2.0, 3.0), (9.0, 3.0)] {
-            assert_eq!(nearest(&interval, &[at]).2[0], expected);
+        for (at, expected) in [(-5.0, -1.0), (-1.0, -1.0), (0.5, 0.5), (2.0, 2.0), (9.0, 2.0)] {
+            assert_eq!(nearest(&interval, &[at]).0[0], expected);
         }
     }
 
@@ -402,7 +435,7 @@ mod tests {
             ([-4.0, 0.5], [0.0, 1.0]),
             ([2.0, 2.0], [2.0, 2.0]),
         ] {
-            let (moved, _, _) = nearest(&region, &from);
+            let (moved, _) = nearest(&region, &from);
             for (moved, to) in moved.iter().zip(to) {
                 assert!((moved - to).abs() < 1e-14, "{from:?} went to {moved:?}, not {to}");
             }
@@ -412,8 +445,7 @@ mod tests {
     #[test]
     fn an_empty_region_is_refused() {
         let empty = face(vec![-1.0, -1.0], array![[1.0], [-1.0]]);
-        let outcome =
-            empty.nearest(&mut [0.0], &mut HeldRows::default(), Array1::zeros(1).view_mut());
+        let outcome = empty.nearest(&mut [0.0], &mut HeldRows::default());
         assert!(outcome.expect_err("no point is feasible").contains("no interior"));
     }
 
@@ -438,7 +470,7 @@ mod tests {
                 normals.dot(&inside).iter().map(|read| uniform().abs() - read).collect();
             let region = face(slack, normals);
             let start: Vec<f64> = (0..q).map(|_| 4.0 * uniform()).collect();
-            let (moved, held, _) = nearest(&region, &start);
+            let (moved, held) = nearest(&region, &start);
             for row in 0..rows {
                 let (value, _) = region.read(row, &moved);
                 assert!(value > -1e-11, "case {case}: row {row} reads {value:e}");
@@ -466,7 +498,7 @@ mod tests {
         mode: &Array1<f64>,
         constraints: &LinearInequalityConstraints,
     ) -> ConstrainedPosteriorGeometry {
-        ConstrainedPosteriorGeometry::projected(
+        ConstrainedPosteriorGeometry::new(
             constraints.clone(),
             mode.clone(),
             center.clone(),
@@ -479,6 +511,41 @@ mod tests {
         let factor = cholesky_factor_in_place(covariance.view(), CholeskyGuard::FiniteStrict)
             .expect("a definite covariance");
         cholesky_solve_matrix(&factor, &Array2::eye(covariance.nrows()))
+    }
+
+    /// The basis spans every row, also those that depend on others, and reads its own
+    /// coordinates. The last row is a combination of the first two up to `1e-9`.
+    #[test]
+    fn the_basis_is_orthonormal_in_the_metric() {
+        let covariance = array![[4.0, 1.0, 0.0], [1.0, 2.0, -0.5], [0.0, -0.5, 3.0]];
+        let constraints = LinearInequalityConstraints::new(
+            array![
+                [1.0, 0.0, 0.0],
+                [1.0, 1e-3, 0.0],
+                [0.0, -1.0, 0.0],
+                [2.0, 1.0, 1e-9]
+            ],
+            Array1::zeros(4),
+        )
+        .expect("four rows");
+        let near: Vec<RowNearFace> = (0..4)
+            .map(|row| (row, 0.0, covariance.dot(&constraints.a.row(row))))
+            .collect();
+        let basis = MetricBasis::new(&near, &constraints);
+        assert_eq!(basis.lift.ncols(), 2);
+        let reading = constraints.a.t().dot(&basis.combination);
+        for (found, wanted) in reading.t().dot(&basis.lift).iter().zip(&Array2::<f64>::eye(2)) {
+            assert!((found - wanted).abs() < 1e-13, "{found} against {wanted}");
+        }
+        for (found, wanted) in covariance.dot(&reading).iter().zip(&basis.lift) {
+            assert!((found - wanted).abs() < 1e-9, "{found} against {wanted}");
+        }
+        for (row, _, column) in &near {
+            let along = basis.lift.dot(&basis.lift.t().dot(&constraints.a.row(*row)));
+            for (found, wanted) in along.iter().zip(column) {
+                assert!((found - wanted).abs() < 1e-8, "row {row}: {found} against {wanted}");
+            }
+        }
     }
 
     /// `β₀ ≥ 0` alone leaves `max(β₀, 0)`, and `β₁` follows it by the regression of
@@ -498,10 +565,7 @@ mod tests {
             let mean = geometry.posterior_mean().expect("a mean");
             assert!((mean[0] - expected).abs() < 5e-3, "{center}: {mean} against {expected}");
             assert!((mean[1] + 0.3 - 0.25 * (expected - center)).abs() < 5e-3, "{center}: {mean}");
-            let correction = geometry.correction().expect("moments").expect("a near bound");
-            let moved = correction
-                .truncated_covariance_psd(&covariance, &constraints)
-                .expect("a covariance");
+            let moved = geometry.covariance(&covariance).expect("a covariance");
             assert!(
                 (moved[[0, 0]] - (second - expected * expected)).abs() < 1e-2,
                 "{center}: variance {} against {}",
@@ -515,7 +579,7 @@ mod tests {
             for (end, at) in [(intervals[0].0, center - 2.0 * z), (intervals[0].1, center + 2.0 * z)]
             {
                 if at < 0.0 {
-                    assert_eq!(end, 0.0, "{center}: the bound carries this end");
+                    assert!(end.abs() < 1e-12, "{center}: the bound carries this end, not {end}");
                 } else {
                     assert!((end - at).abs() < 0.04, "{center}: {end} against {at}");
                 }
@@ -536,7 +600,7 @@ mod tests {
         let geometry = law(&covariance, &array![center, -0.3], &array![0.0, -0.175], &constraints);
         let ambient = &covariance + &widening;
         let wider = geometry
-            .under(ambient.dot(&constraints.a.t()).view(), &Array1::zeros(2))
+            .under(ambient.dot(&constraints.a.t()).view())
             .expect("the law of the wider Gaussian");
         let (below, density) = (normal_cdf(center / sd), normal_pdf(center / sd));
         let expected = center * below + sd * density;
@@ -576,7 +640,7 @@ mod tests {
         assert!(geometry.correction().expect("moments").is_none(), "out of the fit's reach");
         let ambient = array![[9.0, 0.0], [0.0, 1.0]];
         let wider = geometry
-            .under(ambient.dot(&constraints.a.t()).view(), &Array1::zeros(2))
+            .under(ambient.dot(&constraints.a.t()).view())
             .expect("the law of the wider Gaussian");
         let mean = wider.posterior_mean().expect("a mean");
         let expected = 6.0 * normal_cdf(2.0) + 3.0 * normal_pdf(2.0);
@@ -592,13 +656,13 @@ mod tests {
         let constraints = LinearInequalityConstraints::new(Array2::eye(2), array![0.0, -10.0])
             .expect("two bounds");
         let geometry = law(&covariance, &array![0.0, 0.0], &array![0.0, 0.0], &constraints);
-        assert_eq!(geometry.correction().expect("moments").expect("a near bound").face(), [0]);
+        assert_eq!(geometry.correction().expect("moments").expect("a near bound").rows, [0]);
         let ambient = array![[26.0, -0.9], [-0.9, 1.0]];
         let wider = geometry
-            .under(ambient.view(), &Array1::zeros(2))
+            .under(ambient.view())
             .expect("the law of the wider Gaussian");
         let correction = wider.correction().expect("moments").expect("near bounds");
-        assert_eq!(correction.face().len(), 2, "both bounds hold draws");
+        assert_eq!(correction.rows.len(), 2, "both bounds hold draws");
     }
 
     /// The upper end lies `z − 2.5` standard deviations above a bound that holds 99.4 % of
@@ -614,7 +678,7 @@ mod tests {
             .equal_tailed_intervals(array![[1.0, 0.0]].view(), 0.999)
             .expect("an interval")[0];
         let expected = standard_normal_quantile(0.9995).expect("a normal quantile") - 2.5;
-        assert_eq!(lower, 0.0);
+        assert!(lower.abs() < 1e-12, "{lower}");
         assert!((upper - expected).abs() < 0.04, "{upper} against {expected}");
     }
 
@@ -673,7 +737,7 @@ mod tests {
         let widening = Array2::from_shape_fn((5, 2), |_| 0.5 * normal());
         let wide = &covariance + &widening.dot(&widening.t());
         let of_wide = of_fit
-            .under(wide.dot(&constraints.a.t()).view(), &Array1::zeros(5))
+            .under(wide.dot(&constraints.a.t()).view())
             .expect("a wider law");
         let standard = Array2::from_shape_fn((DRAWS, 5), |_| normal());
         let draws_of_fit = standard.dot(&root.t()) + &center;

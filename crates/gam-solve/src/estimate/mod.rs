@@ -134,7 +134,7 @@ pub use summary::{
 #[cfg(test)]
 mod binomial_reml_outer_cost_1575_tests;
 #[cfg(test)]
-mod constrained_marginal_truncation_2705_tests;
+mod constrained_corrected_law_tests;
 #[cfg(test)]
 mod continuous_order_tests;
 #[cfg(test)]

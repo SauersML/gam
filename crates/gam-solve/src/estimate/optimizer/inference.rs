@@ -359,7 +359,7 @@ pub(super) fn constrained_posterior(
         )?;
         qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
     };
-    ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, normals)
+    ConstrainedPosteriorGeometry::new(constraints.clone(), mode, center, normals)
         .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))
 }
 
@@ -384,7 +384,7 @@ fn constraint_normals(
 pub(super) struct CoefficientCovariance {
     /// `Vb = s·H⁻¹`, or that of the law the constraints leave of it.
     pub(super) conditional: Option<Array2<f64>>,
-    /// `Vp = Vb + J·V_ρ·Jᵀ`, truncated to the feasible set under constraints.
+    /// `Vp = Vb + J·V_ρ·Jᵀ`, or that of the law the constraints leave of it.
     pub(super) corrected: Option<Array2<f64>>,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
@@ -411,11 +411,7 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            let slope = posterior
-                .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
-                .transpose()
-                .map_err(failed)?;
-            covariance.form_corrected(posterior.zip(untruncated.as_ref()).zip(slope))?;
+            covariance.form_corrected(posterior.zip(untruncated.as_ref()))?;
             return Ok(covariance);
         }
         let workspace = MemoryGovernor::global().try_reserve_dense_f64_copies(
@@ -575,20 +571,19 @@ impl CoefficientCovariance {
     /// `J` and `V_ρ` already carry the response's units, so `J·V_ρ·Jᵀ` is on the
     /// variance scale as `Vb` is and takes no `φ` (#582).
     ///
-    /// `constrained` is the conditional posterior with its `s·H⁻¹` and the slope at the
-    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + J·V_ρ·Jᵀ` and
-    /// that slope, truncated once: adding the correction to the truncated `Vb` can
-    /// leave a variance negative (#2705).
+    /// `constrained` is the conditional posterior with its `s·H⁻¹`. Its corrected law moves
+    /// the draws of the Gaussian with covariance `s·H⁻¹ + J·V_ρ·Jᵀ`: the correction does not
+    /// add to what the constraints leave of `Vb`.
     fn form_corrected(
         &mut self,
-        constrained: Option<((&ConstrainedPosteriorGeometry, &Array2<f64>), Array1<f64>)>,
+        constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<(), EstimationError> {
         let (Some(conditional), Some(correction)) = (&self.conditional, &self.correction) else {
             return Ok(());
         };
-        let corrected = if let Some(((posterior, untruncated), slope)) = constrained {
+        let corrected = if let Some((posterior, untruncated)) = constrained {
             let law = posterior
-                .smoothing_corrected(untruncated, correction, &slope)
+                .smoothing_corrected(untruncated, correction)
                 .and_then(|(ambient, law)| law.covariance(&ambient));
             match law {
                 Ok(covariance) => covariance,
@@ -670,8 +665,7 @@ impl CoefficientCovariance {
                     "smoothing-corrected constrained posterior normal geometry",
                 )?;
                 let widened = qs.dot(&solved) * scale + factor.dot(&factor.t().dot(&normals));
-                let slope = posterior.slope_at_mode(fit.hessian, scale).map_err(failed)?;
-                Ok(posterior.under(widened.view(), &factor.dot(&factor.t().dot(&slope))))
+                Ok(posterior.under(widened.view()))
             })
             .transpose()?
             .transpose();
