@@ -169,8 +169,9 @@ fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sy
             specs[b].name
         );
         states[b].beta.assign(&seated);
-        // A later block's constraints may read this block's predictor.
-        refresh_single_block_eta(family, specs, states, b)?;
+        // A later block's constraints may read this block's predictor, and a block whose
+        // design moves with this one has a new predictor too.
+        refresh_all_block_etas(family, specs, states)?;
     }
     Ok(())
 }

@@ -379,7 +379,7 @@ pub(crate) fn refresh_all_block_etas<F: CustomFamily + Clone + Send + Sync + 'st
     Ok(())
 }
 
-pub(crate) fn refresh_single_block_eta<F: CustomFamily + Clone + Send + Sync + 'static>(
+fn refresh_single_block_eta<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     states: &mut [ParameterBlockState],
@@ -391,19 +391,6 @@ pub(crate) fn refresh_single_block_eta<F: CustomFamily + Clone + Send + Sync + '
         Ok(x.matrixvectormultiply(&beta) + off)
     })?;
     Ok(())
-}
-
-/// `XᵀWX` for a finite signed `W`.
-pub(crate) fn weighted_normal_equations(
-    x: &DesignMatrix,
-    w: &Array1<f64>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    if w.len() != x.nrows() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: "weighted normal-equation dimension mismatch".to_string(),
-        });
-    }
-    Ok(x.xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(w)?)?)
 }
 
 pub(crate) fn shift_linear_constraints_to_delta(

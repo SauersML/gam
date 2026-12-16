@@ -165,31 +165,12 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         reason: format!("{stage}: {reason}; rho_checkpoint={log_lambdas:?}; no fit was assembled"),
     };
     audit_converged_identifiability(family, raw_specs, canonical, &inner.block_states)?;
-    let hessian = materialize_owned_terminal_unpenalized_hessian(
-        family,
-        specs,
-        &inner.block_states,
-        inner.joint_workspace.as_ref(),
-        inner.terminal_working_sets.as_deref(),
-        "custom-family terminal Hessian",
-    )
-    .map_err(|error| refused("terminal curvature", error.to_string()))?;
     let JointPosteriorAssembly {
         covariance_conditional,
         mut geometry,
         reported_beta,
         improper_penalty_null_posterior,
-    } = compute_joint_posterior(
-        family,
-        specs,
-        &inner.block_states,
-        per_block,
-        options,
-        Some(&hessian),
-        inner.terminal_working_sets.as_deref(),
-        inner.joint_workspace.as_ref(),
-        inner.terminal_likelihood_score.as_ref(),
-    )
+    } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
     // The trace is invariant under the gauge, so it is taken in the reduced frame, where
     // the Hessian has full rank.

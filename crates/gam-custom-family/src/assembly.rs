@@ -107,7 +107,7 @@ fn penalized_curvature(
     ranges: &[(usize, usize)],
     total: usize,
     options: &BlockwiseFitOptions,
-) -> Result<(Array2<f64>, Array2<f64>), CustomFamilyError> {
+) -> (Array2<f64>, Array2<f64>) {
     let mut penalty = Array2::<f64>::zeros((total, total));
     add_joint_penalty_to_matrix(
         &mut penalty,
@@ -116,11 +116,9 @@ fn penalized_curvature(
         options.joint_penalties.as_deref(),
     );
     penalty *= likelihood.rho_curvature_scale;
-    let mut precision =
-        materialize_joint_hessian_source(&likelihood.hessian, total, "outer criterion curvature")?;
-    precision += &penalty;
+    let mut precision = &likelihood.hessian + &penalty;
     symmetrize_dense_in_place(&mut precision);
-    Ok((penalty, precision))
+    (penalty, precision)
 }
 
 /// The projected log-determinant of `precision`, as the kernel that differentiates it.
@@ -361,7 +359,7 @@ pub(crate) fn joint_outer_evaluate(
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
-    let (penalty, precision) = penalized_curvature(inner, &likelihood, ranges, total, options)?;
+    let (penalty, precision) = penalized_curvature(inner, &likelihood, ranges, total, options);
     let with_jeffreys = |curvature: Option<&Array2<f64>>| {
         let mut matrix = precision.clone();
         if let Some(curvature) = curvature {
@@ -545,7 +543,7 @@ pub(crate) fn joint_outer_evaluate_efs(
 ) -> Result<gam_problem::EfsEval, CustomFamilyError> {
     let scale = likelihood.rho_curvature_scale;
     let (penalty, precision) =
-        penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options)?;
+        penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
     let hessian_op = assembled_joint_operator(precision.clone(), pseudo_logdet_mode)?;
     let kernel = if criterion_is_projected(
         inner,
@@ -667,7 +665,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
         return Ok((eval, warm, converged, inner));
     }
 
-    refresh_all_block_etas(family, specs, &mut inner.block_states)?;
     refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
     let ranges = block_param_ranges(specs);
     let mode = ModeCurvature::at(family, &inner, specs, options)?;
@@ -1017,7 +1014,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
 pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
     hyper_layout: &CustomFamilyHyperLayout,
     inner: &BlockwiseInnerResult,
 ) -> Result<Option<Arc<gam_solve::estimate::reml::reml_outer_engine::ConeNormalizerInput>>, CustomFamilyError>
@@ -1049,37 +1045,6 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
             bounds.push(dense.b[row]);
         }
     }
-    let score = match inner
-        .terminal_likelihood_score
-        .as_ref()
-        .filter(|terminal| terminal.evaluated_at(states))
-    {
-        Some(terminal) => terminal.score.clone(),
-        // The inner solve's own gradient loader, at the returned states.
-        None => load_joint_gradient_evaluation(
-            family,
-            specs,
-            options,
-            states,
-            family.inner_joint_workspace_gradient_available(specs),
-            None,
-        )?
-        .1,
-    };
-    let mut certified_score = score;
-    if family.joint_jeffreys_term_required()
-        && let Some(z_joint) = build_joint_jeffreys_subspace(family, specs, &ranges)?
-        && let Some((_phi, grad_phi, _hphi)) =
-            custom_family_joint_jeffreys_term(family, states, specs, &ranges, &z_joint)?
-    {
-        certified_score += &grad_phi;
-    }
-    let gradient = apply_joint_block_penalty(
-        &ranges,
-        &inner.s_lambdas,
-        &flatten_state_betas(states, specs),
-        options.joint_penalties.as_deref(),
-    ) - &certified_score;
     let q = rows.len();
     let mut row_matrix = Array2::<f64>::zeros((q, total));
     for (index, row) in rows.into_iter().enumerate() {
@@ -1089,7 +1054,7 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
         gam_solve::estimate::reml::reml_outer_engine::ConeNormalizerInput {
             rows: row_matrix,
             bounds: Array1::from(bounds),
-            gradient,
+            gradient: inner.gradient.clone(),
             gradient_motion: gam_solve::estimate::reml::reml_outer_engine::ConeGradientMotion::Stationary,
             // gam#3171: the rows of a cone built on a DESIGN move with that design's ψ
             // coordinates. The source answers per coordinate and per pair; a family whose rows
@@ -1114,43 +1079,13 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
     )))
 }
 
-/// A joint likelihood score together with the operating point it was
-/// evaluated at.
-///
-/// The inner solve reloads `∇ℓ` immediately after every accepted step and
-/// never moves β afterwards without reloading, so at a convergence exit the
-/// score belongs to the returned `block_states`. Carrying `beta` alongside it
-/// makes that an assertion the consumer checks rather than a property of how
-/// the loop happens to be ordered.
+/// The curvature the certificate of a mode was read from.
 #[derive(Clone)]
-pub(crate) struct TerminalLikelihoodScore {
-    /// Concatenated block coefficients, block-major.
-    pub(crate) beta: Array1<f64>,
-    /// `∇ℓ(beta)` in the same layout.
-    pub(crate) score: Array1<f64>,
-}
-
-impl TerminalLikelihoodScore {
-    /// Concatenate block coefficients in the layout the joint score uses.
-    pub(crate) fn joint_beta(states: &[ParameterBlockState]) -> Array1<f64> {
-        let total = states.iter().map(|state| state.beta.len()).sum::<usize>();
-        let mut beta = Array1::<f64>::zeros(total);
-        let mut offset = 0usize;
-        for state in states {
-            let end = offset + state.beta.len();
-            beta.slice_mut(s![offset..end]).assign(&state.beta);
-            offset = end;
-        }
-        beta
-    }
-
-    /// Whether this score was evaluated at exactly `states`.
-    ///
-    /// Bitwise: the states are carried out of the solve unmodified after the
-    /// reload, so any difference at all means the score is stale.
-    pub(crate) fn evaluated_at(&self, states: &[ParameterBlockState]) -> bool {
-        self.beta == Self::joint_beta(states)
-    }
+pub(crate) struct CertifiedCurvature {
+    /// `−∇²ℓ`.
+    pub(crate) likelihood: Array2<f64>,
+    /// `−∇²Φ`, its second-order part included.
+    pub(crate) jeffreys: Option<Array2<f64>>,
 }
 
 #[derive(Clone)]
@@ -1160,21 +1095,14 @@ pub struct BlockwiseInnerResult {
     /// looser request; changing accuracy requires correcting the stored mode.
     pub(crate) solved_inner_tol: f64,
     pub block_states: Vec<ParameterBlockState>,
-    /// Exact working-set evidence evaluated at `block_states` by the inner
-    /// solve. `None` only when an owned exact-Hessian workspace was the sole
-    /// family evaluation source.
-    pub(crate) terminal_working_sets: Option<Vec<BlockWorkingSet>>,
-    /// Joint likelihood score the inner solve last loaded, carried with the
-    /// coefficient vector it was evaluated at.
-    ///
-    /// This is the same vector the projected KKT residual is computed from, so
-    /// wherever `kkt_residual` certifies the iterate this score is the gradient
-    /// that certified it. It exists because a family with an analytic joint
-    /// gradient never produces working sets — `load_joint_gradient_evaluation`
-    /// returns the gradient and no `FamilyEvaluation` — so reconstructing the
-    /// score downstream from `terminal_working_sets` is impossible for exactly
-    /// the families that compute it most directly.
-    pub(crate) terminal_likelihood_score: Option<TerminalLikelihoodScore>,
+    /// The rows' weights and responses at `block_states`, where the model is one block of
+    /// diagonal curvature. Several blocks have several row measures, and an exact Newton
+    /// block has none.
+    pub(crate) working: Option<WorkingGeometry>,
+    /// `∇F = S_λβ − ∇ℓ − ∇Φ` at `block_states`, before any projection.
+    pub(crate) gradient: Array1<f64>,
+    /// `Some` for a certified mode.
+    pub(crate) curvature: Option<CertifiedCurvature>,
     pub log_likelihood: f64,
     pub penalty_value: f64,
     /// The objective the solve minimized, at `block_states`.
@@ -1208,14 +1136,18 @@ pub struct BlockwiseInnerResult {
     pub(crate) cone_normalizer: Option<Arc<gam_solve::estimate::reml::reml_outer_engine::ConeNormalizerInput>>,
 }
 
+impl BlockwiseInnerResult {
+    pub(crate) fn certified_curvature(&self) -> Result<&CertifiedCurvature, CustomFamilyError> {
+        self.curvature.as_ref().ok_or_else(|| {
+            CustomFamilyError::trial_point("the coefficient solve certified no mode here")
+        })
+    }
+}
+
 impl std::fmt::Debug for BlockwiseInnerResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockwiseInnerResult")
             .field("block_states", &self.block_states)
-            .field(
-                "terminal_working_sets",
-                &self.terminal_working_sets.as_ref().map(Vec::len),
-            )
             .field("log_likelihood", &self.log_likelihood)
             .field("penalty_value", &self.penalty_value)
             .field("cycles", &self.cycles)

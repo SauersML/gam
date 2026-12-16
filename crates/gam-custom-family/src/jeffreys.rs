@@ -239,8 +239,7 @@ pub(crate) struct JointJeffreysValue {
 /// term (no directional derivatives), used to keep the trust-region
 /// accept/reject objective consistent with the Jeffreys-modified Newton step.
 /// Returns a zero value when there is no coefficient system or the family
-/// exposes no exact joint Hessian (the term is inapplicable, exactly as
-/// [`custom_family_joint_jeffreys_term`] reports `None`).
+/// exposes no exact joint Hessian (the term is inapplicable).
 ///
 /// A point where the family CANNOT form its information (an infeasible trial
 /// point — on the survival marginal-slope families a row whose transformed
@@ -292,25 +291,9 @@ pub(crate) fn custom_family_joint_jeffreys_value<
     })
 }
 
-/// Evaluate the family-general Jeffreys term `(Phi, grad, H_Phi)` at the current
-/// working point from the coupled joint Hessian (Tier-B path). Returns `None`
-/// when there is no coefficient system or the family does not expose an
-/// exact joint Hessian (in which case the term is inapplicable and the caller
-/// proceeds unchanged).
-pub(crate) fn custom_family_joint_jeffreys_term<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    ranges: &[(usize, usize)],
-    z_joint: &Array2<f64>,
-) -> Result<Option<(f64, Array1<f64>, Array2<f64>)>, CustomFamilyError> {
-    custom_family_joint_jeffreys_term_with_score_band(family, states, specs, ranges, z_joint)
-        .map(|term| term.map(JointJeffreysTerm::into_triple))
-}
-
-/// [`custom_family_joint_jeffreys_term`] with the score's rounding band
-/// ([`JointJeffreysTerm::score_rounding_band`]) from the same spectrum, for a
-/// certificate that settles the Jeffreys-augmented score against its rounding (#3345).
+/// The Jeffreys term with its score's rounding band ([`JointJeffreysTerm::score_rounding_band`]),
+/// both from one spectrum, so a certificate settles the score against its own rounding (#3345).
+/// `None` where the family states no exact joint Hessian.
 pub(crate) fn custom_family_joint_jeffreys_term_with_score_band<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -417,53 +400,6 @@ pub(crate) fn custom_family_joint_jeffreys_term_from_workspace(
     )
     .map_err(CustomFamilyError::trial_point)
     .map(|term| Some(term.scaled(strength)))
-}
-
-/// Evaluate the Jeffreys term and the exact remainder of its coefficient
-/// Hessian from one information-matrix snapshot.
-///
-/// The divided-difference matrix returned by
-/// [`custom_family_joint_jeffreys_term`] is only the first-derivative part of
-/// `-∇²Φ`. The true inner-objective precision also contains
-/// `-½ tr(K H''[e_a,e_b])`. Consumers that invert the coefficient objective
-/// (terminal covariance and returned-mode certification) must use both pieces;
-/// omitting the completion silently widens the posterior. Keeping this
-/// operation here ensures the term and completion share the same information
-/// matrix even for a stateful family.
-pub(crate) fn custom_family_joint_jeffreys_term_with_exact_completion<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    ranges: &[(usize, usize)],
-    z_joint: &Array2<f64>,
-) -> Result<Option<(f64, Array1<f64>, Array2<f64>, Array2<f64>)>, CustomFamilyError> {
-    let total_p = ranges.last().map(|(_, end)| *end).unwrap_or(0);
-    if total_p == 0 || z_joint.ncols() == 0 {
-        return Ok(None);
-    }
-    let Some(h_joint) = family.joint_jeffreys_information_with_specs(states, specs)? else {
-        return Ok(None);
-    };
-    if h_joint.dim() != (total_p, total_p) {
-        return Ok(None);
-    }
-    let (phi, gradient, hphi) = custom_family_joint_jeffreys_term_from_information(
-        family, states, specs, &h_joint, z_joint,
-    )?
-    .into_triple();
-    // An inactive plan has a vanishing completion.
-    let completion =
-        custom_family_joint_jeffreys_second_order_completion(family, states, specs, &h_joint, z_joint)?
-            .unwrap_or_else(|| Array2::zeros((total_p, total_p)));
-    if completion.dim() != (total_p, total_p) || completion.iter().any(|value| !value.is_finite()) {
-        return Err(CustomFamilyError::trial_point(format!(
-            "exact Jeffreys completion is non-finite or has shape {:?}, expected ({total_p}, {total_p})",
-            completion.dim(),
-        )));
-    }
-    Ok(Some((phi, gradient, hphi, completion)))
 }
 
 /// The exact second-order Jeffreys completion `−½·G·⟨Z_J K Z_Jᵀ, H''⟩` plus the gate and floor

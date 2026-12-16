@@ -2692,11 +2692,7 @@ pub(crate) fn a_non_finite_hessian_drift_is_refused() {
         beta: array![0.0],
         eta: Array1::zeros(2),
     }];
-    let synced_states = Arc::new(
-        synchronized_states_from_flat_beta(&family, &specs, &states, &array![0.0])
-            .expect("synchronized states"),
-    );
-    let drifts = joint_curvature_drifts(&family, &synced_states, &specs, 1, None);
+    let drifts = joint_curvature_drifts(&family, &Arc::new(states), &specs, 1, None);
     let err = (drifts.compute_dh)(&array![1.0]).expect_err("non-finite dH should fail loudly");
     assert!(err.to_string().contains("non-finite"), "unexpected error: {err}");
 }

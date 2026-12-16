@@ -188,7 +188,6 @@ pub(crate) fn certify_inner_mode<F: CustomFamily + Clone + Send + Sync + 'static
         });
     }
 
-    refresh_all_block_etas(family, specs, &mut inner.block_states)?;
     // gam#3003: a converged mode the family proves is not a mode of this trial
     // point's posterior refuses the trial point, as an unconverged one does.
     if let Some(refusal) = family
@@ -295,7 +294,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     inner.cone_normalizer = custom_family_cone_normalizer_input(
         family,
         specs,
-        options,
         hyper_layout.as_ref(),
         &inner,
     )?;
@@ -748,22 +746,13 @@ mod mode_selection_value_tests {
             incumbent_mode_excess: None,
             inner_mode_fold: None,
             inner: BlockwiseInnerResult {
-                solved_inner_tol: 1e-6,
-                block_states: Vec::new(),
-                terminal_working_sets: None,
-                terminal_likelihood_score: None,
-                log_likelihood: 0.0,
-                penalty_value: 0.0,
-                objective: PenalizedObjective::default(),
-                cycles: 1,
                 converged: inner_converged,
-                terminal_convergence_state: None,
-                terminal_carrying_block: None,
-                s_lambdas: Vec::new(),
-                joint_workspace: None,
-                kkt_residual: None,
-                active_constraints: None,
-                cone_normalizer: None,
+                ..crate::test_support::certified_mode(
+                    Vec::new(),
+                    Vec::new(),
+                    Array2::zeros((0, 0)),
+                    Array1::zeros(0),
+                )
             },
         }
     }
@@ -1065,7 +1054,6 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
         return Ok((eval, warm, converged, inner, None));
     }
 
-    refresh_all_block_etas(family, specs, &mut inner.block_states)?;
     refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
     let ranges = block_param_ranges(specs);
     let mode = ModeCurvature::at(family, &inner, specs, options)?;

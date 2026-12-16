@@ -3,8 +3,8 @@
 //! as `#[cfg(test)] mod tests;`; reaches the FD helper via `super::test_support`.
 
 use super::*;
-use crate::test_support::outerobjectivegradienthessian_labeled;
-use gam_linalg::matrix::SymmetricMatrix;
+use crate::test_support::{certified_mode, outerobjectivegradienthessian_labeled};
+use gam_linalg::matrix::{FiniteSignedWeightsView, SymmetricMatrix};
 
 /// The ψ coordinates of `family` on the row measures given, with its Jeffreys term where it has
 /// one, and their callbacks with `second_order`.
@@ -571,27 +571,12 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         stacked_offset: None,
     };
     let specs = vec![spec];
-    let inner = BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: 1e-6,
-        block_states: vec![ParameterBlockState {
-            beta: beta.clone(),
-            eta: Array1::zeros(1),
-        }],
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        objective: PenalizedObjective::default(),
-        log_likelihood: 0.0,
-        penalty_value: 0.5 * beta.dot(&fast_av(&s_lambda, &beta)),
-        cycles: 1,
-        converged: true,
-        terminal_convergence_state: None,
-        terminal_carrying_block: None,
-        s_lambdas: vec![s_lambda.clone()],
-        joint_workspace: None,
-        kkt_residual: None,
-        active_constraints: None,
-    };
+    let inner = certified_mode(
+        vec![ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) }],
+        vec![s_lambda.clone()],
+        h.clone(),
+        Array1::zeros(h.nrows()),
+    );
     let per_block = vec![rho.clone()];
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -605,7 +590,7 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &per_block,
         &rho,
         &beta,
-        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
         true,
@@ -626,7 +611,7 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         &per_block,
         &rho,
         &beta,
-        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
         true,
@@ -704,27 +689,12 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         stacked_offset: None,
     };
     let specs = vec![spec];
-    let inner = BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: 1e-6,
-        block_states: vec![ParameterBlockState {
-            beta: beta.clone(),
-            eta: Array1::zeros(1),
-        }],
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        objective: PenalizedObjective::default(),
-        log_likelihood: 0.0,
-        penalty_value: 0.5 * beta.dot(&fast_av(&s_lambda, &beta)),
-        cycles: 1,
-        converged: true,
-        terminal_convergence_state: None,
-        terminal_carrying_block: None,
-        s_lambdas: vec![s_lambda.clone()],
-        joint_workspace: None,
-        kkt_residual: None,
-        active_constraints: None,
-    };
+    let inner = certified_mode(
+        vec![ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) }],
+        vec![s_lambda.clone()],
+        h.clone(),
+        Array1::zeros(h.nrows()),
+    );
     let per_block = vec![rho.clone()];
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -738,7 +708,7 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         &per_block,
         &rho,
         &beta,
-        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
         true,
@@ -821,27 +791,12 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             stacked_offset: None,
         };
         let specs = vec![spec];
-        let inner = BlockwiseInnerResult {
-            cone_normalizer: None,
-            solved_inner_tol: 1e-6,
-            block_states: vec![ParameterBlockState {
-                beta: beta.clone(),
-                eta: Array1::zeros(1),
-            }],
-            terminal_working_sets: None,
-            terminal_likelihood_score: None,
-            objective: PenalizedObjective::default(),
-            log_likelihood: 0.0,
-            penalty_value: 0.5 * lam * beta.dot(&fast_av(&s_unit, &beta)),
-            cycles: 1,
-            converged: true,
-            terminal_convergence_state: None,
-            terminal_carrying_block: None,
-            s_lambdas: vec![s_lambda.clone()],
-            joint_workspace: None,
-            kkt_residual: None,
-            active_constraints: None,
-        };
+        let inner = certified_mode(
+            vec![ParameterBlockState { beta: beta.clone(), eta: Array1::zeros(1) }],
+            vec![s_lambda.clone()],
+            h.clone(),
+            Array1::zeros(h.nrows()),
+        );
         let per_block = vec![rho.clone()];
         let options = BlockwiseFitOptions {
             use_remlobjective: true,
@@ -856,7 +811,7 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &per_block,
             &rho,
             &beta,
-            LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+            LikelihoodCurvature::unscaled(h.clone()),
             curvature_without_drift(),
             &ranges,
             true,
@@ -878,7 +833,7 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             &per_block,
             &rho,
             &beta,
-            LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+            LikelihoodCurvature::unscaled(h.clone()),
             curvature_without_drift(),
             &ranges,
             true,
@@ -1132,57 +1087,18 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
 
     let per_block = vec![array![rho[0]], array![rho[1], rho[2]], array![rho[3]]];
 
-    let inner = BlockwiseInnerResult {
-        cone_normalizer: None,
-        solved_inner_tol: 1e-6,
-        block_states: vec![
-            ParameterBlockState {
-                beta: beta_flat.slice(s![0..p_time]).to_owned(),
+    let inner = certified_mode(
+        [0..p_time, p_time..p_time + p_marg, p_time + p_marg..p_total]
+            .into_iter()
+            .map(|block| ParameterBlockState {
+                beta: beta_flat.slice(s![block]).to_owned(),
                 eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-                eta: Array1::zeros(1),
-            },
-            ParameterBlockState {
-                beta: beta_flat.slice(s![p_time + p_marg..p_total]).to_owned(),
-                eta: Array1::zeros(1),
-            },
-        ],
-        terminal_working_sets: None,
-        terminal_likelihood_score: None,
-        objective: PenalizedObjective::default(),
-        log_likelihood: 0.0,
-        penalty_value: 0.5
-            * (lams[0]
-                * beta_flat.slice(s![0..p_time]).dot(&fast_av(
-                    &s_time,
-                    &beta_flat.slice(s![0..p_time]).to_owned(),
-                ))
-                + lams[1]
-                    * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                        &s_marg_0,
-                        &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-                    ))
-                + lams[2]
-                    * beta_flat.slice(s![p_time..p_time + p_marg]).dot(&fast_av(
-                        &s_marg_1,
-                        &beta_flat.slice(s![p_time..p_time + p_marg]).to_owned(),
-                    ))
-                + lams[3]
-                    * beta_flat.slice(s![p_time + p_marg..p_total]).dot(&fast_av(
-                        &s_logs,
-                        &beta_flat.slice(s![p_time + p_marg..p_total]).to_owned(),
-                    ))),
-        cycles: 1,
-        converged: true,
-        terminal_convergence_state: None,
-        terminal_carrying_block: None,
-        s_lambdas: s_lambdas_local,
-        joint_workspace: None,
-        kkt_residual: None,
-        active_constraints: None,
-    };
+            })
+            .collect(),
+        s_lambdas_local,
+        h.clone(),
+        Array1::zeros(h.nrows()),
+    );
 
     let options = BlockwiseFitOptions {
         use_remlobjective: true,
@@ -1196,7 +1112,7 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         &per_block,
         &rho,
         &beta_flat,
-        LikelihoodCurvature::unscaled(JointHessianSource::Dense(h.clone())),
+        LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &ranges,
         true,
@@ -3976,98 +3892,6 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_assemble_diagonal_workin
         )
         .unwrap();
     assert_eq!(d2h, expected_d2h);
-}
-
-#[derive(Clone)]
-struct OwnedTerminalWorkingSetFamily {
-    uncoupled: bool,
-}
-
-impl CustomFamily for OwnedTerminalWorkingSetFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        Err(format!(
-            "terminal Hessian materialization must not re-evaluate the family, but evaluate() \
-             was called with {} block states",
-            block_states.len()
-        ))
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        self.uncoupled
-    }
-}
-
-#[test]
-fn owned_uncoupled_terminal_working_sets_materialize_exact_joint_hessian() {
-    let dense_spec = default_diagonal_exact_hook_spec();
-    let exact_spec = ParameterBlockSpec {
-        name: "owned_exact".to_string(),
-        design: DesignMatrix::from(array![[1.0], [1.0], [1.0]]),
-        offset: Array1::zeros(3),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: Array1::zeros(0),
-        initial_beta: Some(array![0.0]),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    };
-    let specs = vec![dense_spec.clone(), exact_spec];
-    let states = vec![
-        ParameterBlockState {
-            beta: array![0.2, -0.1],
-            eta: Array1::zeros(3),
-        },
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: Array1::zeros(3),
-        },
-    ];
-    let weights = array![2.0, 0.5, 3.0];
-    let working_sets = vec![
-        BlockWorkingSet::Diagonal {
-            working_response: Array1::zeros(3),
-            working_weights: weights.clone(),
-        },
-        BlockWorkingSet::ExactNewton {
-            gradient: array![0.0],
-            hessian: SymmetricMatrix::Dense(array![[7.0]]),
-        },
-    ];
-    let family = OwnedTerminalWorkingSetFamily { uncoupled: true };
-    let hessian = materialize_owned_terminal_unpenalized_hessian(
-        &family,
-        &specs,
-        &states,
-        None,
-        Some(&working_sets),
-        "owned terminal test",
-    )
-    .expect("uncoupled terminal working sets are an exact curvature authority");
-    let dense_expected = dense_spec
-        .design
-        .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&weights).unwrap())
-        .unwrap();
-    let mut expected = Array2::<f64>::zeros((3, 3));
-    expected.slice_mut(s![0..2, 0..2]).assign(&dense_expected);
-    expected[[2, 2]] = 7.0;
-    assert_eq!(hessian, expected);
-
-    let coupled = OwnedTerminalWorkingSetFamily { uncoupled: false };
-    let error = materialize_owned_terminal_unpenalized_hessian(
-        &coupled,
-        &specs,
-        &states,
-        None,
-        Some(&working_sets),
-        "owned terminal test",
-    )
-    .expect_err("coupled likelihoods must retain their joint workspace");
-    assert!(
-        error.to_string().contains("coupled 2-block likelihood"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -7403,26 +7227,7 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         EvalMode::ValueAndGradient,
     )
     .expect("joint-penalty terminal evaluation");
-    let workspace = evaluated
-        .inner
-        .joint_workspace
-        .as_ref()
-        .expect("terminal mode must retain returned-beta Hessian workspace");
     let evaluations_before_assembly = family.evaluations.load(Ordering::Relaxed);
-    let source = exact_newton_joint_hessian_source_from_workspace(
-        workspace,
-        2,
-        MaterializationIntent::LogdetFactorization,
-        "joint-penalty terminal test Hessian",
-    )
-    .expect("terminal Hessian source")
-    .expect("terminal Hessian source must be present");
-    let hessian = materialize_joint_hessian_source(
-        &source,
-        2,
-        "joint-penalty terminal test Hessian materialization",
-    )
-    .expect("terminal Hessian materialization");
     let bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
         Arc::clone(&layout.joint_specs),
         Arc::clone(&layout.joint_roots),
@@ -7434,18 +7239,8 @@ pub(crate) fn owned_joint_penalty_geometry_uses_terminal_workspace_without_famil
         joint_penalties: Some(Arc::new(bundle)),
         ..options.clone()
     };
-    let per_block = split_labeled_log_lambdas(&theta, &layout).expect("empty block rho layout");
-    let posterior = compute_joint_posterior(
-        &family,
-        &specs,
-        &evaluated.inner.block_states,
-        &per_block,
-        &assembly_options,
-        Some(&hessian),
-        evaluated.inner.terminal_working_sets.as_deref(),
-        evaluated.inner.joint_workspace.as_ref(),
-        evaluated.inner.terminal_likelihood_score.as_ref(),
-    )
+    let posterior =
+        compute_joint_posterior(&family, &specs, &evaluated.inner, &assembly_options)
     .expect("joint terminal posterior");
     let covariance = posterior
         .covariance_conditional

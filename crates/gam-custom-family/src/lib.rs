@@ -77,7 +77,6 @@ pub(crate) use faer::Side;
 pub(crate) use gam_linalg::faer_ndarray::{FaerEigh, fast_atb};
 pub(crate) use gam_linalg::matrix::{
     DesignMatrix,
-    FiniteSignedWeightsView,
     LinearOperator,
 };
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};

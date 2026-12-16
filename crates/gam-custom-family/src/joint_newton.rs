@@ -237,31 +237,9 @@ pub(crate) fn symmetrized_square_matrix(
     Ok(matrix)
 }
 
-/// The likelihood's joint Hessian at `states`: the workspace's where it serves one, else the
-/// family's own dense matrix.
-pub(crate) fn joint_likelihood_hessian<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    total: usize,
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    intent: MaterializationIntent,
-    context: &str,
-) -> Result<JointHessianSource, CustomFamilyError> {
-    if let Some(workspace) = workspace
-        && let Some(source) =
-            exact_newton_joint_hessian_source_from_workspace(workspace, total, intent, context)?
-    {
-        return Ok(source);
-    }
-    ensure_exact_joint_hessian_dense_budget(total, context)?;
-    exact_newton_joint_hessian_symmetrized(family, states, specs, total, context)
-        .map(JointHessianSource::Dense)
-}
-
 /// The likelihood curvature at one mode, in the scale the family states it in.
 pub(crate) struct LikelihoodCurvature {
-    pub(crate) hessian: JointHessianSource,
+    pub(crate) hessian: Array2<f64>,
     /// The factor every ρ-driven curvature takes in that scale.
     pub(crate) rho_curvature_scale: f64,
     /// `log|H|` less the log-determinant of the scaled Hessian.
@@ -272,32 +250,28 @@ pub(crate) struct LikelihoodCurvature {
 }
 
 impl LikelihoodCurvature {
-    pub(crate) fn at<F: CustomFamily + Clone + Send + Sync + 'static>(
+    /// The certificate's own matrix, unless the family states one in its own scale.
+    fn at<F: CustomFamily + Clone + Send + Sync + 'static>(
         family: &F,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        total: usize,
-        workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-        intent: MaterializationIntent,
-        context: &str,
+        inner: &BlockwiseInnerResult,
     ) -> Result<Self, CustomFamilyError> {
-        if let Some(curvature) = family.exact_newton_outer_curvature(states)? {
-            return Ok(Self {
-                hessian: JointHessianSource::Dense(symmetrized_square_matrix(
-                    curvature.hessian,
-                    total,
-                    context,
-                )?),
-                rho_curvature_scale: curvature.rho_curvature_scale,
-                hessian_logdet_correction: curvature.hessian_logdet_correction,
-                rescaled: true,
-            });
-        }
-        joint_likelihood_hessian(family, states, specs, total, workspace, intent, context)
-            .map(Self::unscaled)
+        let certified = &inner.certified_curvature()?.likelihood;
+        let Some(curvature) = family.exact_newton_outer_curvature(&inner.block_states)? else {
+            return Ok(Self::unscaled(certified.clone()));
+        };
+        Ok(Self {
+            hessian: symmetrized_square_matrix(
+                curvature.hessian,
+                certified.nrows(),
+                "joint exact-newton Hessian of the outer evaluation",
+            )?,
+            rho_curvature_scale: curvature.rho_curvature_scale,
+            hessian_logdet_correction: curvature.hessian_logdet_correction,
+            rescaled: true,
+        })
     }
 
-    pub(crate) fn unscaled(hessian: JointHessianSource) -> Self {
+    pub(crate) fn unscaled(hessian: Array2<f64>) -> Self {
         Self {
             hessian,
             rho_curvature_scale: 1.0,
@@ -324,28 +298,19 @@ impl ModeCurvature {
         options: &BlockwiseFitOptions,
     ) -> Result<Self, CustomFamilyError> {
         let beta = flatten_state_betas(&inner.block_states, specs);
-        let states =
-            synchronized_states_from_flat_beta(family, specs, &inner.block_states, &beta)?;
         let workspace = match inner.joint_workspace.clone() {
             Some(workspace) => Some(workspace),
-            None => {
-                family.exact_newton_joint_hessian_workspace_with_options(&states, specs, options)?
-            }
+            None => family.exact_newton_joint_hessian_workspace_with_options(
+                &inner.block_states,
+                specs,
+                options,
+            )?,
         };
-        let likelihood = LikelihoodCurvature::at(
-            family,
-            &states,
-            specs,
-            beta.len(),
-            workspace.as_ref(),
-            MaterializationIntent::OuterEvaluation,
-            "joint exact-newton Hessian of the outer evaluation",
-        )?;
         Ok(Self {
             beta,
-            states: Arc::new(states),
+            states: Arc::new(inner.block_states.clone()),
             workspace,
-            likelihood,
+            likelihood: LikelihoodCurvature::at(family, inner)?,
         })
     }
 

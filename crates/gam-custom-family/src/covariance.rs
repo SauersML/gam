@@ -180,20 +180,6 @@ pub(crate) fn set_states_from_flat_beta(
     Ok(())
 }
 
-pub(crate) fn synchronized_states_from_flat_beta<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    beta_flat: &Array1<f64>,
-) -> Result<Vec<ParameterBlockState>, CustomFamilyError> {
-    let mut synced = states.to_vec();
-    set_states_from_flat_beta(&mut synced, specs, beta_flat)?;
-    refresh_all_block_etas(family, specs, &mut synced)?;
-    Ok(synced)
-}
-
 /// `residual` without the nonnegative multipliers of the rows of `constraints` tight at
 /// `beta`. A slack row carries no multiplier, so a residual along it stays (#3513).
 /// `None` when the projection cannot be certified.
@@ -344,235 +330,6 @@ pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
     Ok(ProjectedKktResidual::from_active_projected(residual))
 }
 
-/// Add the exact per-block and joint penalties to an owned returned-beta
-/// likelihood Hessian. This coefficient-space precision is shared by
-/// covariance, EDF, and `FitGeometry`; optional row evidence remains a
-/// separate field and is never inferred from this matrix.
-pub(crate) fn penalized_hessian_from_owned_mode(
-    specs: &[ParameterBlockSpec],
-    per_block_log_lambdas: &[Array1<f64>],
-    options: &BlockwiseFitOptions,
-    unpenalized_hessian: &Array2<f64>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    if unpenalized_hessian.dim() != (total, total)
-        || unpenalized_hessian.iter().any(|value| !value.is_finite())
-    {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "owned returned-beta Hessian must be finite with shape {total}x{total}, got {}x{}",
-                unpenalized_hessian.nrows(),
-                unpenalized_hessian.ncols(),
-            ),
-        });
-    }
-    if per_block_log_lambdas.len() != specs.len() {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "owned returned-beta penalty layout has {} blocks, expected {}",
-                per_block_log_lambdas.len(),
-                specs.len(),
-            ),
-        });
-    }
-    let mut h = unpenalized_hessian.clone();
-    for (b, spec) in specs.iter().enumerate() {
-        let (start, end) = ranges[b];
-        // The block curvature every other consumer reads, on the roots (#2954).
-        let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block_log_lambdas[b])?;
-        h.slice_mut(ndarray::s![start..end, start..end])
-            .scaled_add(1.0, &s_lambda);
-    }
-    if let Some(bundle) = options.joint_penalties.as_deref()
-        && !bundle.is_empty()
-    {
-        bundle.add_to_matrix(&mut h);
-    }
-    symmetrize_dense_in_place(&mut h);
-    Ok(h)
-}
-
-/// Materialize the unpenalized coefficient Hessian owned by a certified
-/// terminal mode without re-evaluating the likelihood.
-///
-/// A coupled likelihood has exactly one admissible KIND of authority: an exact
-/// JOINT Hessian, with its cross-block curvature intact.  Two things can supply
-/// one — the retained joint workspace, and a deterministic re-evaluation of the
-/// exact joint likelihood Hessian at the frozen converged mode — and they are
-/// tried in that order.  For a likelihood that explicitly declares its blocks
-/// uncoupled, the terminal per-block working sets are an equally exact
-/// authority and assemble a block-diagonal joint Hessian.  Keeping those cases
-/// explicit prevents final result assembly from either calling a stateful
-/// family a second time or silently dropping cross-block curvature.
-///
-/// What is NOT admissible, and stays inadmissible here, is substituting the
-/// block-diagonal working-set assembly for a COUPLED family: that trades a loud
-/// refusal for a quietly understated precision in every covariance, EDF and
-/// `FitGeometry` consumer downstream.
-pub(crate) fn materialize_owned_terminal_unpenalized_hessian<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    working_sets: Option<&[BlockWorkingSet]>,
-    context: &str,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    let ranges = block_param_ranges(specs);
-    let total = ranges.last().map(|(_, end)| *end).unwrap_or(0);
-    // #2580.  `Ok(None)` from the workspace means "this workspace exposes no
-    // curvature by ANY route" — its preferred one, `hessian_dense`, and the
-    // operator fallback all came back empty.  That is a statement about the
-    // WORKSPACE, not about whether an exact authority exists for this mode, and
-    // converting it straight into an error here vetoed the route two branches
-    // below: the exact joint likelihood Hessian recomputed at the FROZEN
-    // converged mode from the block states alone.
-    //
-    // That route is not the block-diagonal working-set substitute the
-    // single-authority contract forbids for a coupled likelihood — it is a full
-    // joint Hessian with its cross-block curvature intact, and its own comment
-    // names the location-scale survival AFT path as the shape it exists for.
-    // The forbidden substitution is still forbidden: a coupled family that
-    // cannot recompute still refuses rather than assembling block-diagonal
-    // working sets.
-    //
-    // What the workspace could not supply is carried forward instead of
-    // discarded, so a refusal further down names every route that was consulted
-    // rather than only the last one (#2465).
-    let mut workspace_refusal: Option<String> = None;
-    if let Some(workspace) = workspace {
-        match exact_newton_joint_hessian_source_from_workspace(
-            workspace,
-            total,
-            MaterializationIntent::LogdetFactorization,
-            context,
-        )? {
-            Some(source) => return materialize_joint_hessian_source(&source, total, context),
-            None => {
-                workspace_refusal = Some(format!(
-                    "the certified terminal workspace exposed its exact returned-beta Hessian by                      no route (LogdetFactorization preference = {:?}; dense, diagonal and                      operator all absent)",
-                    workspace.hessian_source_preference_for_intent(
-                        MaterializationIntent::LogdetFactorization,
-                    )
-                ));
-            }
-        }
-    }
-
-    if states.len() != specs.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "{context}: the certified terminal mode retained {} block states for {} parameter blocks",
-            states.len(),
-            specs.len(),
-        )));
-    }
-    if specs.len() > 1 && !family.likelihood_blocks_uncoupled() {
-        // The working sets omit the curvature between blocks, so without a workspace a
-        // coupled likelihood's Hessian is evaluated again at the frozen mode. That needs
-        // only the block states: a solve that takes its gradient from the family retains
-        // no working sets (#2373).
-        return exact_newton_joint_hessian_symmetrized(family, states, specs, total, context);
-    }
-
-    let working_sets = working_sets.ok_or_else(|| {
-        format!(
-            "{context}: the certified terminal mode retained neither a usable joint Hessian workspace nor per-block working sets{}",
-            workspace_refusal
-                .as_deref()
-                .map(|refusal| format!(" ({refusal})"))
-                .unwrap_or_default(),
-        )
-    })?;
-    if working_sets.len() != specs.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "{context}: the certified terminal mode retained {} working sets for {} parameter blocks",
-            working_sets.len(),
-            specs.len(),
-        )));
-    }
-
-    let mut hessian = Array2::<f64>::zeros((total, total));
-    for (block_idx, ((spec, state), work)) in specs
-        .iter()
-        .zip(states.iter())
-        .zip(working_sets.iter())
-        .enumerate()
-    {
-        let (start, end) = ranges[block_idx];
-        let width = end - start;
-        if state.beta.len() != width {
-            return Err(CustomFamilyError::trial_point(format!(
-                "{context}: block {block_idx} terminal beta has length {}, expected {width}",
-                state.beta.len(),
-            )));
-        }
-        let block_hessian = match work {
-            BlockWorkingSet::Diagonal {
-                working_response,
-                working_weights,
-            } => {
-                let expected_rows = spec.solver_design().nrows();
-                if working_response.len() != expected_rows
-                    || working_weights.len() != expected_rows
-                    || state.eta.len() != expected_rows
-                {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "{context}: block {block_idx} diagonal terminal evidence has response/weight/eta lengths {}/{}/{}, expected {expected_rows}",
-                        working_response.len(),
-                        working_weights.len(),
-                        state.eta.len(),
-                    )));
-                }
-                with_block_geometry(family, states, spec, block_idx, |design, _| {
-                    weighted_normal_equations(design, working_weights)
-                })?
-            }
-            BlockWorkingSet::NaturalDiagonal {
-                score,
-                observed_curvature,
-            } => {
-                let expected_rows = spec.solver_design().nrows();
-                if score.len() != expected_rows
-                    || observed_curvature.len() != expected_rows
-                    || state.eta.len() != expected_rows
-                {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "{context}: block {block_idx} natural-diagonal terminal evidence has score/curvature/eta lengths {}/{}/{}, expected {expected_rows}",
-                        score.len(),
-                        observed_curvature.len(),
-                        state.eta.len(),
-                    )));
-                }
-                with_block_geometry(family, states, spec, block_idx, |design, _| {
-                    weighted_normal_equations(design, observed_curvature)
-                })?
-            }
-            BlockWorkingSet::ExactNewton { hessian, .. } => {
-                if hessian.nrows() != width || hessian.ncols() != width {
-                    return Err(CustomFamilyError::trial_point(format!(
-                        "{context}: block {block_idx} exact terminal Hessian has shape {}x{}, expected {width}x{width}",
-                        hessian.nrows(),
-                        hessian.ncols(),
-                    )));
-                }
-                hessian.to_dense()
-            }
-        };
-        if block_hessian.iter().any(|value| !value.is_finite()) {
-            return Err(CustomFamilyError::trial_point(format!(
-                "{context}: block {block_idx} terminal Hessian contains non-finite values"
-            )));
-        }
-        hessian
-            .slice_mut(ndarray::s![start..end, start..end])
-            .assign(&block_hessian);
-    }
-    symmetrize_dense_in_place(&mut hessian);
-    Ok(hessian)
-}
-
 /// Positive-definite gate + exact inverse of a converged posterior precision.
 ///
 /// Inequality constraints restrict support; they do not remove coefficient
@@ -588,11 +345,7 @@ fn spd_covariance_from_precision(
     // Small positive curvature is not a structural null: its units depend on
     // the coefficient chart. Use the existing strict, unjittered Cholesky
     // and inverse backward-error certificate, not a spectral rank cutoff.
-    //
-    // Every precision reaching this gate leaves `penalized_hessian_from_owned_mode`
-    // (or the Jeffreys completion added onto it) through
-    // `symmetrize_dense_in_place`, so it is exactly mirrored and no rounding
-    // band is owed to its triangles.
+    // The precision is exactly mirrored, so its triangles owe no rounding band.
     gam_linalg::utils::certified_spd_inverse(
         precision,
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
@@ -671,206 +424,148 @@ fn improper_penalty_null_posterior(
     ))
 }
 
-/// Check a candidate joint score against the block layout it must index.
-fn validated_joint_score(
-    score: Array1<f64>,
-    specs: &[ParameterBlockSpec],
-    source: &str,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    if score.len() != total || score.iter().any(|value| !value.is_finite()) {
-        return Err(CustomFamilyError::trial_point(format!(
-            "terminal {source} has length {} with finite={}, expected {total}",
-            score.len(),
-            score.iter().all(|value| value.is_finite()),
-        )));
-    }
-    Ok(score)
+/// The Gaussian of precision `ambient⁻¹` truncated to `constraints`: its covariance, geometry
+/// and mean. `gradient` is `∇F` at `mode`, so the ambient centre is the Newton point from there.
+fn truncated_posterior(
+    ambient: Array2<f64>,
+    mode: Array1<f64>,
+    gradient: &Array1<f64>,
+    constraints: LinearInequalityConstraints,
+) -> Result<
+    (Array2<f64>, gam_solve::constrained_posterior::ConstrainedPosteriorGeometry, Array1<f64>),
+    CustomFamilyError,
+> {
+    use gam_solve::constrained_posterior::{
+        ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
+    };
+    let center = &mode - &ambient.dot(gradient);
+    let correction =
+        constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)?;
+    let geometry =
+        ConstrainedPosteriorGeometry::with_moments(constraints, mode, center, correction);
+    let mean = geometry.posterior_mean()?;
+    let covariance = match geometry.correction()? {
+        Some(correction) => correction.apply_to_covariance(&ambient),
+        None => ambient,
+    };
+    Ok((covariance, geometry, mean))
 }
 
-/// The exact `∇ℓ(β̂)` at the certified mode, from whichever evidence the inner
-/// solve retained.
+/// What a constrained mode still publishes when its precision is not positive definite, for
+/// `reason`, so that no ambient Gaussian exists to truncate.
 ///
-/// The three sources are the same quantity in the same layout — block-major,
-/// `spec.design.ncols()` wide, each block's log-likelihood score. They are
-/// tried in the order that leaves every previously-succeeding assembly on the
-/// source it already used: working sets, then the joint workspace, then the
-/// score the inner solve carried out. The carried score therefore runs only
-/// where this function used to return an error.
-///
-/// The carried score makes the lookup total: a family with an analytic joint gradient
-/// retains no working sets, and one without a workspace retains no workspace (gam#2474).
-fn terminal_likelihood_score(
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    working_sets: Option<&[BlockWorkingSet]>,
-    retained_score: Option<&TerminalLikelihoodScore>,
-    specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-) -> Result<Array1<f64>, CustomFamilyError> {
-    if let Some(working_sets) = working_sets {
-        return exact_newton_joint_gradient_from_eval(working_sets, specs, states);
-    }
-    if let Some(evaluation) = workspace
-        .map(|workspace| workspace.joint_gradient_evaluation())
-        .transpose()?
-        .flatten()
-    {
-        return validated_joint_score(evaluation.gradient, specs, "workspace gradient");
-    }
-    let retained = retained_score.ok_or_else(|| {
-        CustomFamilyError::trial_point(
-            "constrained posterior requires the exact terminal likelihood score, but the certified \
-             mode retained no working sets, no carried joint score, and no joint workspace exposing \
-             a gradient evaluation",
-        )
-    })?;
-    if !retained.evaluated_at(states) {
-        return Err(CustomFamilyError::trial_point(
-            "constrained posterior requires the exact terminal likelihood score, but the \
-             retained joint score was evaluated at a different coefficient vector than the \
-             mode being assembled",
-        ));
-    }
-    validated_joint_score(
-        retained.score.clone(),
-        specs,
-        "retained joint likelihood score",
+/// Optimality under constraints asks for positive curvature only on the feasible cone, so such
+/// a mode is honest and is kept. Where the quadratic is proved improper on the cone but the KKT
+/// multipliers hold the bound coordinates, the certified boundary-mode law supplies the moments
+/// (#979). Otherwise the posterior carries the typed decline and no covariance. The active face
+/// is no substitute: it reports zero variance along every constraint normal (#748).
+fn posterior_without_ambient_moments(
+    precision: &Array2<f64>,
+    mode: Array1<f64>,
+    gradient: &Array1<f64>,
+    constraints: LinearInequalityConstraints,
+    reason: String,
+) -> Result<
+    (
+        Option<Array2<f64>>,
+        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
+        Option<Array1<f64>>,
+    ),
+    CustomFamilyError,
+> {
+    use gam_solve::constrained_posterior::{
+        BoundaryModeApproximation, BoundaryModeRefusal, ConePosteriorMomentDecline,
+        ConstrainedPosteriorGeometry,
+    };
+    let mut decline = ConePosteriorMomentDecline::at_converged_mode(
+        precision.view(),
+        &constraints,
+        &mode,
+        reason,
     )
+    .map_err(CustomFamilyError::trial_point)?;
+    // A cone posterior that is proper, or not proved improper, is a truncated Gaussian with
+    // moments of its own (#2635), which the boundary law would misstate.
+    let approximation = if decline.properness.is_proper() == Some(false) {
+        BoundaryModeApproximation::at_converged_mode(
+            precision.view(),
+            &constraints,
+            &mode,
+            gradient,
+        )
+    } else {
+        Err(BoundaryModeRefusal::from(
+            "the cone-truncated posterior is not proved improper, so its truncated Gaussian is \
+             the estimand"
+                .to_string(),
+        ))
+    };
+    match approximation {
+        Ok(approximation) => {
+            log::debug!(
+                "[custom-family covariance] the quadratic posterior is improper on its cone \
+                 ({}); publishing the certified {} (#979)",
+                decline.summary(),
+                approximation.summary()
+            );
+            let covariance = approximation.covariance();
+            let mean = approximation.mean.clone();
+            let geometry = ConstrainedPosteriorGeometry::with_boundary_approximation(
+                constraints,
+                mode,
+                decline,
+                approximation,
+            );
+            Ok((Some(covariance), geometry, Some(mean)))
+        }
+        Err(refusal) => {
+            log::debug!(
+                "[custom-family covariance] the constrained mode has no ambient posterior and \
+                 keeps a typed decline (#2635, #979): {}; no boundary-mode approximation: \
+                 {refusal}",
+                decline.summary()
+            );
+            decline.boundary_approximation_refusal = Some(refusal);
+            Ok((None, ConstrainedPosteriorGeometry::with_decline(constraints, mode, decline), None))
+        }
+    }
 }
 
-/// Assemble the one terminal posterior identity consumed by reporting,
-/// prediction, sampling, EDF, and saved-model replay.
-///
-/// The accepted Hessian, Jeffreys augmentation, likelihood score, penalty
-/// score, inequality system, ambient centre, truncated moments, and optional
-/// dense covariance are computed once in the same active coefficient frame.
-/// This prevents the former split path from certifying one operator for
-/// geometry while inverting a different active-face operator for covariance.
+/// The posterior of a certified mode, which reporting, prediction, sampling, EDF and saved
+/// models all read: its precision `H + S_λ − ∇²Φ`, its covariance, and under inequality
+/// constraints the law truncated to them. A posterior mean that is not the mode is
+/// `reported_beta`.
 pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
-    states: &[ParameterBlockState],
-    per_block_log_lambdas: &[Array1<f64>],
+    inner: &BlockwiseInnerResult,
     options: &BlockwiseFitOptions,
-    preferred_unpenalized_hessian: Option<&Array2<f64>>,
-    preferred_working_sets: Option<&[BlockWorkingSet]>,
-    preferred_workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    preferred_likelihood_score: Option<&TerminalLikelihoodScore>,
 ) -> Result<JointPosteriorAssembly, CustomFamilyError> {
-    if specs.len() != per_block_log_lambdas.len() {
-        return Err(CustomFamilyError::trial_point(format!(
-            "terminal posterior has {} parameter blocks but {} per-block smoothing vectors",
-            specs.len(),
-            per_block_log_lambdas.len(),
-        )));
-    }
-    if let Some(working_sets) = preferred_working_sets
-        && working_sets.len() != specs.len()
-    {
-        return Err(CustomFamilyError::trial_point(format!(
-            "terminal posterior has {} parameter blocks but {} owned working sets",
-            specs.len(),
-            working_sets.len(),
-        )));
-    }
-
-    let total = specs.iter().map(|spec| spec.design.ncols()).sum();
-    let unpenalized_hessian = preferred_unpenalized_hessian
-        .ok_or_else(|| {
-            "terminal posterior requires the exact Hessian owned by the certified mode; \
-             re-evaluating a possibly stateful family at assembly is forbidden"
-                .to_string()
-        })?
-        .clone();
-    let mut precision = penalized_hessian_from_owned_mode(
-        specs,
-        per_block_log_lambdas,
-        options,
-        &unpenalized_hessian,
-    )?;
-    let mode = flatten_state_betas(states, specs);
-    // Not `precision − H`: that carries `ε·‖H‖`, which can hide the null space of `S_λ`.
-    let penalty = penalized_hessian_from_owned_mode(
-        specs,
-        per_block_log_lambdas,
-        options,
-        &Array2::zeros(precision.dim()),
-    )?;
-    let penalty_score = penalty.dot(&mode);
-    let mut jeffreys_gradient = Array1::<f64>::zeros(total);
-    if family.joint_jeffreys_term_required() {
-        let jeffreys_ranges = block_param_ranges(specs);
-        if let Some(z_joint) =
-            crate::jeffreys::build_joint_jeffreys_subspace(family, specs, &jeffreys_ranges)?
-            && let Some((_, gradient, hphi, completion)) =
-                crate::jeffreys::custom_family_joint_jeffreys_term_with_exact_completion(
-                    family,
-                    states,
-                    specs,
-                    &jeffreys_ranges,
-                    &z_joint,
-                )?
-        {
-            if gradient.len() != total
-                || hphi.dim() != (total, total)
-                || completion.dim() != (total, total)
-            {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "terminal Jeffreys geometry has gradient/divided-difference/completion shapes {}/{:?}/{:?}, expected {total}/({total}, {total})/({total}, {total})",
-                    gradient.len(),
-                    hphi.dim(),
-                    completion.dim(),
-                )));
-            }
-            jeffreys_gradient = gradient;
-            precision += &hphi;
-            precision += &completion;
-            symmetrize_dense_in_place(&mut precision);
-        }
-    }
-
-    // A single diagonal working set is the only live row-wise contract. A
-    // multi-block fit has several distinct row measures, and Exact-Newton
-    // curvature lives in coefficient space.
-    let working = if specs.len() == 1 {
-        match preferred_working_sets {
-            None => None,
-            Some(
-                [
-                    BlockWorkingSet::Diagonal {
-                        working_response,
-                        working_weights,
-                    },
-                ],
-            ) => Some(WorkingGeometry {
-                weights: working_weights.clone(),
-                response: working_response.clone(),
-            }),
-            Some([BlockWorkingSet::ExactNewton { .. }]) => None,
-            Some([BlockWorkingSet::NaturalDiagonal { .. }]) => None,
-            Some(working_sets) => {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "single-block terminal geometry requires exactly one owned working set, got {}",
-                    working_sets.len(),
-                )));
-            }
-        }
-    } else {
-        None
-    };
-
-    let p = precision.nrows();
-    let block_constraints = collect_block_linear_constraints(family, states, specs)?;
+    let states = &inner.block_states;
     let ranges = block_param_ranges(specs);
-    let joint_constraints =
-        crate::blockwise_solve::assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
+    let mode = flatten_state_betas(states, specs);
+    let p = mode.len();
+    let certified = inner.certified_curvature()?;
+    // Not `precision − H`: that carries `ε·‖H‖`, which can hide the null space of `S_λ`.
+    let mut penalty = Array2::<f64>::zeros((p, p));
+    add_joint_penalty_to_matrix(
+        &mut penalty,
+        &ranges,
+        &inner.s_lambdas,
+        options.joint_penalties.as_deref(),
+    );
+    symmetrize_dense_in_place(&mut penalty);
+    let mut precision = &certified.likelihood + &penalty;
+    if let Some(jeffreys) = certified.jeffreys.as_ref() {
+        precision += jeffreys;
+    }
+    symmetrize_dense_in_place(&mut precision);
 
-    let block_widths = specs
-        .iter()
-        .map(|spec| spec.design.ncols())
-        .collect::<Vec<_>>();
+    let block_constraints = collect_block_linear_constraints(family, states, specs)?;
+    let constraints =
+        crate::blockwise_solve::assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
     let mut improper_posterior = None;
-    let (covariance_conditional, constrained_posterior, reported_beta) = match joint_constraints {
+    let (covariance, constrained_posterior, reported_beta) = match constraints {
         None => {
             if !family.joint_jeffreys_term_required() {
                 improper_posterior = improper_penalty_null_posterior(&penalty, &precision)?;
@@ -888,219 +583,36 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         }
         Some(constraints) => {
             let constraints = constraints.to_dense()?;
-            // #2442: this route reaches the truncated posterior only through
-            // `Σ = (H + S_λ + H_Φ + H_completion)⁻¹`, so it needs a PROPER
-            // ambient Gaussian.
-            // A constrained mode is not obliged to supply one. Constrained
-            // optimality requires `dᵀHd > 0` only along the FEASIBLE cone —
-            // copositivity — and the Gaussian location-scale observed
-            // information is structurally indefinite off it (its per-row
-            // block `[[κ, 2rκ],[2rκ, 2r²κ]]` has determinant `−2r²κ² < 0`,
-            // the case #2387 documents). There the cone-truncated posterior
-            // still EXISTS and is proper; this decomposition simply cannot
-            // reach its moments.
-            //
-            // So decline the COVARIANCE CHANNEL, not the fit. The
-            // optimization converged and its coefficients are honest; a
-            // derived quantity being unreachable by one particular route is
-            // not a fit-quality failure, and promoting it to one deletes a
-            // converged model.
-            //
-            // Do NOT substitute the active-face reduction here. It is the
-            // `λ → ∞` endpoint of the very formula below and reports exactly
-            // zero variance in every constraint-normal direction — the #748
-            // fabrication this path exists to remove. A visible decline
-            // beats a silent wrong number.
-            let ambient = match spd_covariance_from_precision(
+            let (covariance, geometry, mean) = match spd_covariance_from_precision(
                 &precision,
                 "ambient constrained-posterior precision H + S_λ + H_Φ + H_completion",
             ) {
-                Ok(ambient) => ambient,
-                Err(reason) => {
-                    // #2442/#2529: the decline above is decided on the AMBIENT
-                    // precision, but the quantity that decides whether there is
-                    // anything to compute is a different one — whether `H` is
-                    // strictly copositive on the recession cone `{Ad ≥ 0}`. Ask
-                    // it here, exactly, so the decline names what it was decided
-                    // against instead of only reporting the absence of a
-                    // covariance. Two outcomes are genuinely different:
-                    // an UNREACHABLE proper posterior (this route's limitation,
-                    // #2529's quadrature) and an IMPROPER one.
-                    //
-                    // #979: a proved-improper certificate is a statement about the
-                    // QUADRATIC approximation on the cone. It says nothing against
-                    // the true posterior or against the converged mode, so refusing
-                    // the fit threw away a certified stationary point (600×10:
-                    // In(H) = (32, 0, 1), copositive minimum -5.33). Both outcomes
-                    // keep the mode under one typed decline that carries the
-                    // certificate and the rows the mode binds; every covariance
-                    // consumer refuses by that decline's summary.
-                    let mut decline =
-                        gam_solve::constrained_posterior::ConePosteriorMomentDecline::at_converged_mode(
-                            precision.view(),
-                            &constraints,
-                            &mode,
-                            // Display boundary (gam#2689): gam-solve's decline
-                            // carries the reason as text.
-                            reason.to_string(),
-                        )
-                        .map_err(CustomFamilyError::trial_point)?;
-                    // #979 ruling (c): at a boundary mode the constraint-normal
-                    // coordinates are held by the KKT multipliers, not by the
-                    // curvature the improper certificate reads, so a local law can
-                    // exist where the quadratic one does not. It is published only
-                    // under its own certificate, with the multipliers read off the
-                    // same terminal score the proper route centres on.
-                    //
-                    // Only a PROVED-improper quadratic is approximated. A proper
-                    // cone posterior (#2635: indefinite ambient, copositive cone)
-                    // is a truncated Gaussian whose moments exist and are this
-                    // route's to reach, and an undecided certificate is no proof
-                    // that they do not exist.
-                    let approximation = if decline.properness.is_proper() == Some(false) {
-                        terminal_likelihood_score(
-                            preferred_workspace,
-                            preferred_working_sets,
-                            preferred_likelihood_score,
-                            specs,
-                            states,
-                        )
-                        .map_err(|error| {
-                            gam_solve::constrained_posterior::BoundaryModeRefusal::from(
-                                error.to_string(),
-                            )
-                        })
-                        .and_then(|likelihood_score| {
-                            let penalized_gradient =
-                                &penalty_score - &likelihood_score - &jeffreys_gradient;
-                            gam_solve::constrained_posterior::BoundaryModeApproximation::at_converged_mode(
-                                precision.view(),
-                                &constraints,
-                                &mode,
-                                &penalized_gradient,
-                            )
-                        })
-                    } else {
-                        Err(gam_solve::constrained_posterior::BoundaryModeRefusal::from(
-                            "the cone-truncated posterior is not proved improper, so its \
-                             truncated Gaussian is the estimand"
-                                .to_string(),
-                        ))
-                    };
-                    match approximation {
-                        Ok(approximation) => {
-                            log::debug!(
-                                "[custom-family covariance] constrained fit converged with an \
-                                 improper quadratic posterior on its cone ({}); publishing the \
-                                 certified {} (#979)",
-                                decline.summary(),
-                                approximation.summary()
-                            );
-                            let covariance = options
-                                .compute_covariance
-                                .then(|| approximation.covariance());
-                            let reported = approximation.mean.clone();
-                            let constrained = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_boundary_approximation(
-                                constraints,
-                                mode,
-                                decline,
-                                approximation,
-                            );
-                            constrained.validate_for_dimension(p)?;
-                            return Ok(JointPosteriorAssembly {
-                                covariance_conditional: covariance,
-                                geometry: FitGeometry {
-                                    coefficient_gauge: gam_problem::gauge::Gauge::identity(
-                                        &block_widths,
-                                    ),
-                                    penalized_hessian: precision.into(),
-                                    constrained_posterior: Some(constrained),
-                                    working,
-                                },
-                                reported_beta: Some(reported),
-                                improper_penalty_null_posterior: None,
-                            });
-                        }
-                        Err(refusal) => {
-                            log::debug!(
-                                "[custom-family covariance] constrained fit converged, but its \
-                                 ambient posterior precision is not positive definite ({reason}); \
-                                 retaining the converged constrained MODE under a typed \
-                                 posterior-moment decline (#2635, #979): {}; no boundary-mode \
-                                 approximation: {refusal}",
-                                decline.summary()
-                            );
-                            decline.boundary_approximation_refusal = Some(refusal);
-                        }
-                    }
-                    let constrained =
-                        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_decline(
-                            constraints,
-                            mode,
-                            decline,
-                        );
-                    constrained.validate_for_dimension(p)?;
-                    return Ok(JointPosteriorAssembly {
-                        covariance_conditional: None,
-                        geometry: FitGeometry {
-                            coefficient_gauge: gam_problem::gauge::Gauge::identity(&block_widths),
-                            penalized_hessian: precision.into(),
-                            constrained_posterior: Some(constrained),
-                            working,
-                        },
-                        // The only available coefficient location is the mode.
-                        // Its typed decline prevents every posterior-mean model
-                        // assembler and predictor from consuming it as a mean.
-                        reported_beta: None,
-                        improper_penalty_null_posterior: None,
-                    });
+                Ok(ambient) => {
+                    truncated_posterior(ambient, mode, &inner.gradient, constraints).map(
+                        |(covariance, geometry, mean)| (Some(covariance), geometry, Some(mean)),
+                    )?
                 }
-            };
-            let likelihood_score = terminal_likelihood_score(
-                preferred_workspace,
-                preferred_working_sets,
-                preferred_likelihood_score,
-                specs,
-                states,
-            )?;
-            let penalized_gradient = &penalty_score - &likelihood_score - &jeffreys_gradient;
-            let unconstrained_center = &mode - &ambient.dot(&penalized_gradient);
-            let correction =
-                gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
-                    &ambient,
-                    &unconstrained_center,
-                    &constraints,
-                )?;
-            let constrained =
-                gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
-                    constraints,
+                Err(reason) => posterior_without_ambient_moments(
+                    &precision,
                     mode,
-                    unconstrained_center,
-                    correction,
-                );
-            constrained.validate_for_dimension(p)?;
-            let reported = constrained.posterior_mean()?;
-            let covariance = if options.compute_covariance {
-                Some(
-                    constrained
-                        .correction()?
-                        .map(|value| value.apply_to_covariance(&ambient))
-                        .unwrap_or(ambient),
-                )
-            } else {
-                None
+                    &inner.gradient,
+                    constraints,
+                    reason.to_string(),
+                )?,
             };
-            (covariance, Some(constrained), Some(reported))
+            geometry.validate_for_dimension(p)?;
+            (covariance.filter(|_| options.compute_covariance), Some(geometry), mean)
         }
     };
-
     Ok(JointPosteriorAssembly {
-        covariance_conditional,
+        covariance_conditional: covariance,
         geometry: FitGeometry {
-            coefficient_gauge: gam_problem::gauge::Gauge::identity(&block_widths),
+            coefficient_gauge: gam_problem::gauge::Gauge::identity(
+                &ranges.iter().map(|(start, end)| end - start).collect::<Vec<_>>(),
+            ),
             penalized_hessian: precision.into(),
             constrained_posterior,
-            working,
+            working: inner.working.clone(),
         },
         reported_beta,
         improper_penalty_null_posterior: improper_posterior,
@@ -1894,6 +1406,10 @@ mod required_covariance_tests {
             true
         }
 
+        fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
+            false
+        }
+
         fn joint_jeffreys_information_with_specs(
             &self,
             states: &[ParameterBlockState],
@@ -1943,24 +1459,13 @@ mod required_covariance_tests {
             stacked_design: None,
             stacked_offset: None,
         };
-        let states = vec![ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        }];
-        let posterior = compute_joint_posterior(
-            &CompletionOnlyJeffreysFamily,
-            &[spec],
-            &states,
-            &[Array1::zeros(0)],
-            &BlockwiseFitOptions {
-                compute_covariance: true,
-                ..BlockwiseFitOptions::default()
-            },
-            Some(&array![[1.0]]),
-            None,
-            None,
-            None,
-        )
+        let options =
+            BlockwiseFitOptions { compute_covariance: true, ..BlockwiseFitOptions::default() };
+        let family = CompletionOnlyJeffreysFamily;
+        let mode =
+            inner_blockwise_fit(&family, &[spec.clone()], &[Array1::zeros(0)], &options, None)
+                .expect("the coefficient solve");
+        let posterior = compute_joint_posterior(&family, &[spec], &mode, &options)
         .expect("completion-augmented posterior");
         assert_eq!(
             posterior.geometry.penalized_hessian.as_array(),
@@ -2010,6 +1515,35 @@ mod required_covariance_tests {
                 b: array![0.0],
             })))
         }
+    }
+
+    /// The posterior of a certified mode whose likelihood Hessian and `∇F` are given.
+    fn posterior_at<F: CustomFamily + Clone + Send + Sync + 'static>(
+        family: &F,
+        specs: &[ParameterBlockSpec],
+        states: &[ParameterBlockState],
+        log_lambdas: &[Array1<f64>],
+        likelihood: &Array2<f64>,
+        gradient: Array1<f64>,
+        compute_covariance: bool,
+    ) -> Result<JointPosteriorAssembly, CustomFamilyError> {
+        let penalties = specs
+            .iter()
+            .zip(log_lambdas)
+            .enumerate()
+            .map(|(block, (spec, rho))| crate::blockwise_solve::block_s_lambda(block, spec, rho))
+            .collect::<Result<Vec<_>, _>>()?;
+        compute_joint_posterior(
+            family,
+            specs,
+            &crate::test_support::certified_mode(
+                states.to_vec(),
+                penalties,
+                likelihood.clone(),
+                gradient,
+            ),
+            &BlockwiseFitOptions { compute_covariance, ..BlockwiseFitOptions::default() },
+        )
     }
 
     /// One 3-coefficient block whose unpenalized Hessian and penalty share the
@@ -2166,20 +1700,14 @@ mod required_covariance_tests {
     #[test]
     fn indefinite_ambient_precision_declines_the_covariance_and_keeps_the_fit() {
         let (specs, states, per_block, unpenalized) = indefinite_ambient_constrained_fixture();
-        let options = BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        };
-        let assembly = compute_joint_posterior(
+        let assembly = posterior_at(
             &TwoCoefficientLowerBounded,
             &specs,
             &states,
             &per_block,
-            &options,
-            Some(&unpenalized),
-            None,
-            None,
-            None,
+            &unpenalized,
+            Array1::zeros(2),
+            true,
         )
         .expect(
             "a converged constrained fit whose ambient precision is indefinite must still \
@@ -2244,20 +1772,14 @@ mod required_covariance_tests {
     #[test]
     fn a_cone_improper_posterior_keeps_the_mode_under_a_named_decline() {
         let (specs, states, per_block, unpenalized) = cone_improper_constrained_fixture();
-        let options = BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        };
-        let assembly = compute_joint_posterior(
+        let assembly = posterior_at(
             &OneCoefficientLowerBoundedIndefinite,
             &specs,
             &states,
             &per_block,
-            &options,
-            Some(&unpenalized),
-            None,
-            None,
-            None,
+            &unpenalized,
+            Array1::zeros(2),
+            true,
         )
         .expect("a proved-improper cone keeps its converged mode under a typed decline");
         assert!(
@@ -2328,24 +1850,14 @@ mod required_covariance_tests {
             "the shared fixture is the face-indefinite one; this test swaps in its own curvature"
         );
         let unpenalized = array![[-1.0, 0.0], [0.0, 2.0]];
-        let retained = TerminalLikelihoodScore {
-            beta: array![0.0, 0.5],
-            score: array![-100.0, 0.0],
-        };
-        let options = BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        };
-        let assembly = compute_joint_posterior(
+        let assembly = posterior_at(
             &OneCoefficientLowerBoundedIndefinite,
             &specs,
             &states,
             &per_block,
-            &options,
-            Some(&unpenalized),
-            None,
-            None,
-            Some(&retained),
+            &unpenalized,
+            array![100.0, 0.0],
+            true,
         )
         .expect("a multiplier of 100 against a normal curvature of -1 certifies the boundary-mode law");
         let constrained = assembly
@@ -2453,20 +1965,14 @@ mod required_covariance_tests {
     #[test]
     fn required_covariance_errors_on_singular_posterior_precision() {
         let (specs, states, per_block, unpenalized) = singular_joint_fixture();
-        let options = BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = compute_joint_posterior(
+        let result = posterior_at(
             &TrivialFamily,
             &specs,
             &states,
             &per_block,
-            &options,
-            Some(&unpenalized),
-            None,
-            None,
-            None,
+            &unpenalized,
+            Array1::zeros(3),
+            true,
         );
         assert!(
             result.is_err(),
@@ -2502,20 +2008,14 @@ mod required_covariance_tests {
             beta,
             eta: Array1::zeros(1),
         }];
-        let options = BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = compute_joint_posterior(
+        let result = posterior_at(
             &TrivialFamily,
-            &vec![spec],
+            &[spec],
             &states,
-            &vec![array![0.0]],
-            &options,
-            Some(&unpenalized),
-            None,
-            None,
-            None,
+            &[array![0.0]],
+            &unpenalized,
+            Array1::zeros(3),
+            true,
         );
         match result {
             Ok(JointPosteriorAssembly {
@@ -2600,16 +2100,14 @@ mod required_covariance_tests {
             stacked_design: None,
             stacked_offset: None,
         };
-        let posterior = compute_joint_posterior(
+        let posterior = posterior_at(
             &TrivialFamily,
             &[spec],
             &[ParameterBlockState { beta: Array1::zeros(p), eta: Array1::zeros(1) }],
             &[array![0.01_f64.ln()]],
-            &BlockwiseFitOptions { compute_covariance: false, ..BlockwiseFitOptions::default() },
-            Some(&unpenalized),
-            None,
-            None,
-            None,
+            &unpenalized,
+            Array1::zeros(p),
+            false,
         )
         .expect("posterior assembly");
         assert!(
@@ -2628,20 +2126,14 @@ mod required_covariance_tests {
     #[test]
     fn covariance_disabled_returns_none_before_any_factorization() {
         let (specs, states, per_block, unpenalized) = singular_joint_fixture();
-        let options = BlockwiseFitOptions {
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = compute_joint_posterior(
+        let result = posterior_at(
             &TrivialFamily,
             &specs,
             &states,
             &per_block,
-            &options,
-            Some(&unpenalized),
-            None,
-            None,
-            None,
+            &unpenalized,
+            Array1::zeros(3),
+            false,
         );
         assert!(matches!(
             result,
@@ -2673,23 +2165,14 @@ mod required_covariance_tests {
             beta: array![0.0],
             eta: array![0.0],
         }];
-        let working_sets = vec![BlockWorkingSet::ExactNewton {
-            gradient: array![-1.0],
-            hessian: SymmetricMatrix::Dense(array![[1.0]]),
-        }];
-        let posterior = compute_joint_posterior(
+        let posterior = posterior_at(
             &LowerBoundedQuadratic,
             &[spec],
             &states,
             &[Array1::<f64>::zeros(0)],
-            &BlockwiseFitOptions {
-                compute_covariance: true,
-                ..BlockwiseFitOptions::default()
-            },
-            Some(&array![[1.0]]),
-            Some(working_sets.as_slice()),
-            None,
-            None,
+            &array![[1.0]],
+            array![1.0],
+            true,
         )
         .expect("proper lower-truncated Gaussian posterior");
         let constrained = posterior
@@ -2717,122 +2200,6 @@ mod required_covariance_tests {
             variance > 0.0 && variance < 1.0,
             "finite inequality multiplier must leave variance strictly between the active-face \
              zero and the ambient variance one, got {variance}",
-        );
-    }
-
-    /// The fixture of the two preceding assertions, differing only in which
-    /// piece of retained evidence carries the score.
-    fn lower_bounded_unit_fixture() -> (ParameterBlockSpec, Vec<ParameterBlockState>) {
-        let spec = ParameterBlockSpec {
-            name: "lower-bounded".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                Array2::zeros((1, 1)),
-            )),
-            offset: Array1::zeros(1),
-            penalties: vec![],
-            nullspace_dims: vec![],
-            initial_log_lambdas: array![],
-            initial_beta: Some(array![0.0]),
-            gauge_priority: 100,
-            jacobian_callback: None,
-            stacked_design: None,
-            stacked_offset: None,
-        };
-        let states = vec![ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        }];
-        (spec, states)
-    }
-
-    fn lower_bounded_posterior(
-        spec: ParameterBlockSpec,
-        states: &[ParameterBlockState],
-        working_sets: Option<&[BlockWorkingSet]>,
-        score: Option<&TerminalLikelihoodScore>,
-    ) -> Result<JointPosteriorAssembly, CustomFamilyError> {
-        compute_joint_posterior(
-            &LowerBoundedQuadratic,
-            &[spec],
-            states,
-            &[Array1::<f64>::zeros(0)],
-            &BlockwiseFitOptions {
-                compute_covariance: true,
-                ..BlockwiseFitOptions::default()
-            },
-            Some(&array![[1.0]]),
-            working_sets,
-            None,
-            score,
-        )
-    }
-
-    /// gam#2474: a family with an analytic joint gradient produces no
-    /// `FamilyEvaluation`, so it retains no working sets; and a
-    /// Jeffreys-augmented family skips the returned-mode curvature
-    /// certificate, so it retains no joint workspace either. The score the
-    /// inner solve already loaded is the only evidence left, and the
-    /// constrained posterior must assemble from it — identically to the
-    /// working-set route, which is the same numbers by construction.
-    #[test]
-    fn retained_joint_score_alone_assembles_the_constrained_posterior() {
-        let (spec, states) = lower_bounded_unit_fixture();
-        let working_sets = vec![BlockWorkingSet::ExactNewton {
-            gradient: array![-1.0],
-            hessian: SymmetricMatrix::Dense(array![[1.0]]),
-        }];
-        let from_working_sets =
-            lower_bounded_posterior(spec.clone(), &states, Some(working_sets.as_slice()), None)
-                .expect("working-set route");
-
-        let retained = TerminalLikelihoodScore {
-            beta: array![0.0],
-            score: array![-1.0],
-        };
-        let from_score = lower_bounded_posterior(spec, &states, None, Some(&retained))
-            .expect("the retained joint score is sufficient evidence for the truncated posterior");
-
-        let center_ws = from_working_sets
-            .geometry
-            .constrained_posterior
-            .as_ref()
-            .expect("exact inequality geometry")
-            .unconstrained_center()
-            .expect("available constrained posterior centre")
-            .clone();
-        let center_score = from_score
-            .geometry
-            .constrained_posterior
-            .as_ref()
-            .expect("exact inequality geometry")
-            .unconstrained_center()
-            .expect("available constrained posterior centre")
-            .clone();
-        assert_eq!(
-            center_ws, center_score,
-            "the two routes read the same score, so the truncation center must be identical",
-        );
-        assert_eq!(
-            from_working_sets.reported_beta, from_score.reported_beta,
-            "posterior mean must not depend on which retained evidence carried the score",
-        );
-    }
-
-    /// The carried score is only the terminal score at the coefficient vector
-    /// it was evaluated at. A mismatch is a solver-ordering defect, so it is
-    /// refused by name rather than silently used at the wrong operating point.
-    #[test]
-    fn retained_joint_score_from_a_different_operating_point_is_refused() {
-        let (spec, states) = lower_bounded_unit_fixture();
-        let stale = TerminalLikelihoodScore {
-            beta: array![0.25],
-            score: array![-1.0],
-        };
-        let error = lower_bounded_posterior(spec, &states, None, Some(&stale))
-            .expect_err("a score from another beta cannot certify this mode");
-        assert!(
-            error.to_string().contains("evaluated at a different coefficient vector"),
-            "the refusal must name the operating-point mismatch, got: {error}",
         );
     }
 }

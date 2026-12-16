@@ -948,8 +948,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
     let mut kkt_gradient = gradient.clone();
-    // The residual target the certified mode met.
-    let mut certified: Option<f64> = None;
+    // The residual target the certified mode met, and its curvature.
+    let mut certified: Option<(f64, CertifiedCurvature)> = None;
     let mut cycles = 0usize;
 
     for cycle in 0..=inner_max_cycles {
@@ -1094,21 +1094,22 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             )?;
             Ok(out)
         };
-        let model = match iterative {
+        let (model, likelihood) = match iterative {
             Some(newton) => {
                 let floor = crate::covariance::joint_metric_resolution_floor(metric.view());
                 let descent = Array1::from_shape_fn(total_p, |i| {
                     rhs[i] / positive_joint_diagonal_entry(metric[i], floor)
                 });
                 let cauchy = joint_cauchy_step(&rhs, &descent, &curvature_along(&descent)?);
-                StepModel::Iterative { newton, cauchy }
+                (StepModel::Iterative { newton, cauchy }, None)
             }
             None => {
-                let mut hessian = materialize_joint_hessian_source(
+                let likelihood = materialize_joint_hessian_source(
                     &source,
                     total_p,
                     "joint Newton inner dense Hessian materialization",
                 )?;
+                let mut hessian = likelihood.clone();
                 add_joint_penalty_to_matrix(&mut hessian, &ranges, &s_lambdas, joint_bundle);
                 if let Some(jeffreys) = jeffreys.as_ref() {
                     hessian += &jeffreys.term.curvature;
@@ -1121,7 +1122,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 } else {
                     None
                 };
-                StepModel::Dense(Box::new(model))
+                (StepModel::Dense(Box::new(model)), Some(likelihood))
             }
         };
 
@@ -1130,7 +1131,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let mut targets = [residual_tol, 0.0, 0.0];
         let mut nullity = 0;
         saddle = false;
-        if let StepModel::Dense(model) = &model {
+        if let (StepModel::Dense(model), Some(likelihood)) = (&model, likelihood) {
             let spectrum = &model.spectrum;
             let bands = spectrum_decrement_resolution(
                 spectrum,
@@ -1186,7 +1187,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 bands.weakly_identified,
             );
             if distance <= 1.0 && !saddle {
-                certified = Some(residual_tol);
+                let jeffreys = jeffreys.map(|value| value.term.curvature + value.completion);
+                certified = Some((residual_tol, CertifiedCurvature { likelihood, jeffreys }));
                 break;
             }
         }
@@ -1454,7 +1456,19 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     );
     let mut kkt_residual = None;
     let mut terminal_carrying_block = None;
-    if let Some(residual_tol) = certified {
+    let mut curvature = None;
+    let working = match eval.map(|eval| eval.blockworking_sets).as_deref() {
+        Some([BlockWorkingSet::Diagonal { working_response, working_weights }]) => {
+            Some(WorkingGeometry {
+                weights: working_weights.clone(),
+                response: working_response.clone(),
+            })
+        }
+        _ => None,
+    };
+    let gradient = stationarity.clone();
+    if let Some((residual_tol, certified)) = certified {
+        curvature = Some(certified);
         let active_rows = active_constraints.as_ref().map_or(0, |face| face.a.nrows());
         kkt_residual = Some(
             exact_newton_joint_kkt_residual_for_ift(stationarity, &states, &block_constraints)?
@@ -1472,12 +1486,10 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     Ok(BlockwiseInnerResult {
         cone_normalizer: None,
         solved_inner_tol: inner_tol,
-        terminal_likelihood_score: Some(TerminalLikelihoodScore {
-            beta: TerminalLikelihoodScore::joint_beta(&states),
-            score: gradient,
-        }),
         block_states: states,
-        terminal_working_sets: eval.map(|eval| eval.blockworking_sets),
+        working,
+        gradient,
+        curvature,
         log_likelihood,
         penalty_value: penalty.value,
         objective: PenalizedObjective::new(
