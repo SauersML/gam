@@ -5,7 +5,9 @@
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
   the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
   residuals follow the columns this would add. Whether a larger basis is kept is decided by the
-  refit's criterion, as before.
+  refit's criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and
+  its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
+  3,000 rows, with no larger error against the truth.
 
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
@@ -39,6 +41,8 @@
   exist; the missing folder used to show only after the fit. Code that compares message texts has to
   change. In Rust, `WorkflowError::FormulaDsl` has no `context` field any more.
 
+- **Two parts of the Rust crates that no fit called are gone**: the mixed-precision device solve
+  `gam_gpu::solver::cholesky_solve_only_gpu`, and `gam_linalg::gaussian_weighted_ridge_backward`.
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
   time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
