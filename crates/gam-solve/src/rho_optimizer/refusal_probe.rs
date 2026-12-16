@@ -19,7 +19,11 @@ pub(crate) fn probe_refused_checkpoint(
         if reset {
             obj.reset();
         }
-        obj.eval_cost(at).unwrap_or(f64::NAN)
+        obj.eval_cost(at).unwrap_or_else(|error| {
+            let text: String = error.to_string().chars().take(330).collect();
+            eprintln!("[PROBE]     refused: {text}");
+            f64::NAN
+        })
     };
     let v0 = value_at(obj, &x);
     let rank_of = |obj: &dyn OuterObjective| -> String {
@@ -52,7 +56,7 @@ pub(crate) fn probe_refused_checkpoint(
             g[k],
             hessian.as_ref().map_or(f64::NAN, |h| h[[k, k]])
         );
-        for h in [1.0, 1.0e-1, 1.0e-2, 1.0e-3, 1.0e-4, 1.0e-5] {
+        for h in [1.0, 1.0e-2, 1.0e-4] {
             if start.elapsed().as_secs() > 240 {
                 eprintln!("[PROBE] stopped: over its time allowance");
                 return;
@@ -88,9 +92,30 @@ pub(crate) fn probe_refused_checkpoint(
             );
         }
     }
+    // The step the search would take next: Newton on |eigenvalues|, in the box.
+    if let Some(h) = hessian.as_ref()
+        && let Ok((values, vectors)) =
+            gam_linalg::faer_ndarray::FaerEigh::eigh(h, faer::Side::Lower)
+    {
+        eprintln!("[PROBE] Hessian eigenvalues {}", values.iter().map(|v| format!("{v:.3e}")).collect::<Vec<_>>().join(" "));
+        let scaled = Array1::from_shape_fn(n, |j| -vectors.column(j).dot(&g) / values[j].abs().max(1.0e-300));
+        let step = vectors.dot(&scaled);
+        eprintln!("[PROBE] Newton step {}", step.iter().map(|v| format!("{v:.3e}")).collect::<Vec<_>>().join(" "));
+        for exponent in 0..8 {
+            let t = 4.0_f64.powi(-exponent);
+            let mut at = &x + &(&step * t);
+            for k in 0..n {
+                at[k] = at[k].clamp(lower[k], upper[k]);
+            }
+            let d = &at - &x;
+            let predicted = g.dot(&d) + 0.5 * d.dot(&h.dot(&d));
+            let measured = value_at(obj, &at) - v0;
+            eprintln!("[PROBE] Newton t={t:.1e} predicted={predicted:.6e} measured={measured:.6e}");
+        }
+    }
     let norm = g.dot(&g).sqrt();
     if norm > 0.0 {
-        for exponent in 0..14 {
+        for exponent in 0..8 {
             let t = 10.0_f64.powi(-exponent);
             let mut at = &x - &(&g * (t / norm));
             for k in 0..n {
