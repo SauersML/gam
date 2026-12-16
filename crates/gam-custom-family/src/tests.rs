@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::test_support::outerobjectivegradienthessian_labeled;
+use gam_linalg::matrix::SymmetricMatrix;
 
 /// The ψ coordinates of `family` on the row measures given, with its Jeffreys term where it has
 /// one, and their callbacks with `second_order`.

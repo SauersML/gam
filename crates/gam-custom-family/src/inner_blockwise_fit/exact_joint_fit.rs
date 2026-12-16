@@ -957,6 +957,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut step_inf = f64::INFINITY;
     let mut last_step: Option<AcceptedStep> = None;
     let mut window = std::collections::VecDeque::<([f64; 3], f64)>::with_capacity(RATE_WINDOW + 1);
+    let mut window_reads_decrements = false;
     let mut terminal: Option<gam_problem::InnerConvergenceTerminalState> = None;
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
@@ -1214,6 +1215,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         };
 
         // ---- the rate
+        // An iterative step reads no decrements, so its readings are not comparable.
+        let reads_decrements = matches!(model, StepModel::Dense(_));
+        if reads_decrements != window_reads_decrements {
+            window.clear();
+            window_reads_decrements = reads_decrements;
+        }
         if window.len() > RATE_WINDOW {
             window.pop_front();
         }

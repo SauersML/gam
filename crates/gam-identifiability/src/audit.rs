@@ -26,7 +26,7 @@ use gam_linalg::roundoff::{
 use gam_problem::{
     CustomFamilyError, FamilyLinearizationState, JointPenaltySpec, ParameterBlockSpec,
 };
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
+use ndarray::{Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 pub use gam_problem::{BlockIdentity, DroppedColumn, IdentifiabilityAudit};
@@ -488,7 +488,7 @@ mod tests {
     use super::*;
     use gam_problem::test_support::{spec_from_dense, spec_from_dense_with_priority};
     use gam_problem::{AdditiveBlockJacobian, PenaltyMatrix};
-    use ndarray::array;
+    use ndarray::{Array1, array};
     use std::sync::Arc;
 
     /// Legendre polynomials on a uniform grid: mutually near-orthogonal, so the

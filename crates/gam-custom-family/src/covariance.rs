@@ -1852,6 +1852,7 @@ mod required_covariance_tests {
     //! mode-only artifact. The fixture is genuinely singular (not a marginal
     //! knife-edge), so the assertion is deterministic and load-independent.
     use super::*;
+    use gam_linalg::matrix::SymmetricMatrix;
     use ndarray::array;
 
     /// A saturated λ direction whose curvature sits under the certificate's

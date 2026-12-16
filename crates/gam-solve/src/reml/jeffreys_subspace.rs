@@ -49,6 +49,7 @@
 use faer::Side;
 mod mixed;
 mod scalar_third;
+pub use mixed::JeffreysDirectionFrame;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use gam_linalg::lanczos::{SymmetricLanczosOptions, symmetric_lanczos_eigenpairs};
 use ndarray::{Array1, Array2, ArrayView2};

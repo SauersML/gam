@@ -157,7 +157,8 @@ pub(crate) struct OuterCriterion<'a> {
     /// Where a cold evaluation starts: the mode the fit's rule chose, so that dropping the
     /// history does not change the branch (#2349).
     pub(crate) canonical_start: Option<&'a ConstrainedWarmStart>,
-    pub(crate) store: Option<&'a PersistentCustomFamilyCache>,
+    pub(crate) store:
+        Option<&'a crate::custom_family_persistent_warm_start::PersistentCustomFamilyCache>,
     pub(crate) hessian_declared: bool,
 }
 

@@ -7,7 +7,6 @@ use super::*;
 
 mod exact_joint_fit;
 
-use crate::face_model::FaceModel;
 use exact_joint_fit::fit_exact_joint;
 
 /// The certified product requested from one coefficient solve.

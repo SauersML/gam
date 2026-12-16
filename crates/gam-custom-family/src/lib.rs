@@ -80,8 +80,6 @@ pub(crate) use gam_linalg::matrix::{
     FiniteSignedWeightsView,
     LinearOperator,
 };
-#[cfg(test)]
-pub(crate) use gam_linalg::matrix::SymmetricMatrix;
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
 pub(crate) use std::cell::RefCell;

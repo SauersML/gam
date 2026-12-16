@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::test_support::outerobjectivegradienthessian_labeled;
+use gam_linalg::matrix::SymmetricMatrix;
 use gam_solve::model_types::UnifiedFitResult;
 use ndarray::array;
 
