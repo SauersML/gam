@@ -2221,7 +2221,8 @@ pub(crate) struct OuterOptimum<'a> {
     pub(crate) specs: &'a [ParameterBlockSpec],
     pub(crate) per_block_log_lambdas: &'a [Array1<f64>],
     pub(crate) joint_penalties: Option<&'a gam_problem::JointPenaltyBundle>,
-    /// The strength of each penalty, in the order of [`BlockPenaltyRoots::terms`].
+    /// The strength of each penalty, in the order of [`BlockPenaltyRoots::terms`]. `None`, or no
+    /// entry, for one that is fixed.
     pub(crate) outer_of: &'a [Option<usize>],
     pub(crate) rho: &'a Array1<f64>,
     /// `∂_ψ∇_βF` at fixed `β̂`, one column for every hyperparameter (#2677).
@@ -2234,25 +2235,25 @@ pub(crate) struct OuterOptimum<'a> {
 }
 
 impl OuterOptimum<'_> {
-    /// The penalty of every strength. Penalties tied to one strength are one penalty, with their
-    /// roots below each other. A penalty of fixed strength says as much as data do and goes into
-    /// `gram`.
-    fn penalties(
-        &self,
-        gram: &mut Array2<f64>,
-    ) -> Result<Vec<CanonicalPenalty>, CustomFamilyError> {
+    /// Every strength with its penalty, and the fixed strengths with theirs after them. Penalties
+    /// tied to one strength are one penalty.
+    fn penalties(&self) -> Result<(Array1<f64>, Vec<CanonicalPenalty>), CustomFamilyError> {
         let roots =
             BlockPenaltyRoots::new(self.specs, self.per_block_log_lambdas, self.joint_penalties)?;
         let ranges = block_param_ranges(self.specs);
+        let total = ranges.last().map_or(0, |range| range.1);
+        let mut strengths =
+            exact_lambdas_from_log_strengths(self.rho, "smoothing correction")?.to_vec();
         let mut tied = vec![Vec::new(); self.rho.len()];
         for (slot, term) in roots.terms().iter().enumerate() {
             let start = term.block.map_or(0, |block| ranges[block].0);
             let columns = start + term.columns.start..start + term.columns.end;
             match self.outer_of.get(slot).copied().flatten() {
                 Some(outer) => tied[outer].push((columns, &term.root)),
-                None => gram
-                    .slice_mut(s![columns.clone(), columns])
-                    .scaled_add(term.lambda, &term.root.t().dot(term.root.as_ref())),
+                None => {
+                    strengths.push(term.lambda);
+                    tied.push(vec![(columns, &term.root)]);
+                }
             }
         }
         let penalty = |terms: &Vec<(std::ops::Range<usize>, &Arc<Array2<f64>>)>| {
@@ -2268,17 +2269,26 @@ impl OuterOptimum<'_> {
                     .assign(root.as_ref());
                 first = last;
             }
-            CanonicalPenalty {
-                local: stacked.t().dot(&stacked).into_shared(),
-                root: stacked.into_shared(),
+            // Roots on the same columns share directions, and an average needs a row for each once.
+            let root = if terms.len() > 1 {
+                let sum = stacked.t().dot(&stacked);
+                gam_problem::structural_penalty_root(&sum, None, 0.0)
+                    .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?
+            } else {
+                stacked
+            };
+            Ok::<_, CustomFamilyError>(CanonicalPenalty {
+                local: root.t().dot(&root).into_shared(),
                 col_range: start..end,
-                total_dim: gram.nrows(),
-                nullity: (end - start).saturating_sub(rows),
+                total_dim: total,
+                nullity: end - start - root.nrows(),
+                root: root.into_shared(),
                 positive_eigenvalues: Vec::new(),
                 op: None,
-            }
+            })
         };
-        Ok(tied.iter().map(penalty).collect())
+        let penalties = tied.iter().map(penalty).collect::<Result<_, _>>()?;
+        Ok((strengths.into(), penalties))
     }
 }
 
@@ -2316,12 +2326,11 @@ pub(crate) fn smoothing_corrected(
             ));
         }
     };
-    let LikelihoodQuadratic { mode, mut gram, response } = likelihood.ok_or_else(|| {
+    let LikelihoodQuadratic { mode, gram, response } = likelihood.ok_or_else(|| {
         CustomFamilyError::trial_point("a covariance came without the likelihood at its mode")
     })?;
-    let strengths = exact_lambdas_from_log_strengths(outer.rho, "smoothing correction")?;
-    let penalties = outer.penalties(&mut gram)?;
-    let (p, count) = (mode.len(), strengths.len());
+    let (strengths, penalties) = outer.penalties()?;
+    let (p, count) = (mode.len(), outer.rho.len());
     let no_scores = Array2::<f64>::zeros((p, 0));
     let psi_scores = outer.psi_scores.unwrap_or(&no_scores);
     let dimension = count + psi_scores.ncols();
@@ -2340,7 +2349,7 @@ pub(crate) fn smoothing_corrected(
         };
 
     let mut scores = Array2::<f64>::zeros((p, dimension));
-    for (index, penalty) in penalties.iter().enumerate() {
+    for (index, penalty) in penalties.iter().enumerate().take(count) {
         let columns = penalty.col_range.clone();
         let force = penalty.local.dot(&mode.slice(s![columns.clone()]));
         scores.slice_mut(s![columns, index]).scaled_add(strengths[index], &force);
@@ -2641,6 +2650,8 @@ mod required_covariance_tests {
             &array![[5.0]],
             "terminal geometry must expose H + H_Phi + H_completion"
         );
+        let likelihood = posterior.likelihood.as_ref().expect("beside the covariance");
+        assert_eq!(likelihood.gram, array![[5.0]], "the Jeffreys term is part of the likelihood");
         let covariance = posterior
             .covariance_conditional
             .expect("requested covariance");
@@ -3324,6 +3335,9 @@ mod required_covariance_tests {
                 .expect("available constrained posterior centre"),
             array![-1.0]
         );
+        let likelihood = posterior.likelihood.as_ref().expect("beside the covariance");
+        assert_eq!(likelihood.gram, array![[1.0]]);
+        assert_eq!(likelihood.response, array![-1.0]);
         let reported = posterior.reported_beta.expect("posterior mean");
         assert!(
             reported[0] > 0.0,

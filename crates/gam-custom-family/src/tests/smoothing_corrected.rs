@@ -26,7 +26,7 @@ fn block(penalties: Vec<Array2<f64>>) -> ParameterBlockSpec {
             1, width,
         )))),
         offset: Array1::zeros(1),
-        nullspace_dims: vec![0; penalties.len()],
+        nullspace_dims: Vec::new(),
         initial_log_lambdas: Array1::zeros(penalties.len()),
         penalties: penalties.into_iter().map(PenaltyMatrix::Dense).collect(),
         initial_beta: None,
@@ -137,9 +137,27 @@ fn without_an_average_the_correction_is_first_order_in_every_coordinate_2677() {
     close(&railed.correction, &array![[27.5625, 0.0], [0.0, 0.0]], 1e-13);
 }
 
-/// One coefficient with data `G = 4`, `r = 3` and a ridge whose strength ran to its limit. The
-/// first-order correction is zero there. With `u = G/(G + λ)` uniform on `(0, 1)`, the
+/// The variance about `mode` of one coefficient with data `G` and `r`, a ridge of fixed strength
+/// `f` and one whose strength `λ` is averaged over. With `u = G/(G + f + λ)` uniform, the
 /// coefficient has mean `ur/G` and variance `u/G` under the weight `√(1 − u)·exp(ur²/2G)`.
+fn variance_by_integral(gram: f64, response: f64, fixed: f64, mode: f64) -> f64 {
+    // Simpson's rule in `t` with `u = 1 − t²`, where the weight is smooth.
+    let start = (fixed / (gram + fixed)).sqrt();
+    let steps = 2000;
+    let (mut mass, mut square) = (0.0, 0.0);
+    for step in 0..=steps {
+        let t = start + (1.0 - start) * f64::from(step) / f64::from(steps);
+        let u = 1.0 - t * t;
+        let simpson = if step == 0 || step == steps { 1.0 } else { 2.0 + 2.0 * f64::from(step % 2) };
+        let weight = simpson * t * t * (u * response * response / (2.0 * gram)).exp();
+        mass += weight;
+        square += weight * (u / gram + (u * response / gram - mode).powi(2));
+    }
+    square / mass
+}
+
+/// A ridge whose strength ran to its limit has no first-order correction. The average is that of
+/// the integral.
 #[test]
 fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
     let (gram, response) = (4.0, 3.0);
@@ -161,19 +179,8 @@ fn a_strength_at_its_limit_leaves_what_the_data_still_allow() {
         SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: 1 }
     );
 
-    // Simpson's rule in `t` with `u = 1 − t²`, where the weight is smooth.
-    let mode = response / precision[[0, 0]];
-    let steps = 2000;
-    let (mut mass, mut square) = (0.0, 0.0);
-    for step in 0..=steps {
-        let t = f64::from(step) / f64::from(steps);
-        let u = 1.0 - t * t;
-        let simpson = if step == 0 || step == steps { 1.0 } else { 2.0 + 2.0 * f64::from(step % 2) };
-        let weight = simpson * t * t * (u * response * response / (2.0 * gram)).exp();
-        mass += weight;
-        square += weight * (u / gram + (u * response / gram - mode).powi(2));
-    }
-    close(&corrected.covariance, &array![[square / mass]], 1e-3);
+    let expected = variance_by_integral(gram, response, 0.0, response / precision[[0, 0]]);
+    close(&corrected.covariance, &array![[expected]], 1e-3);
 }
 
 /// Two blocks tied to one strength are one penalty: the correction is that of a single block
@@ -209,31 +216,95 @@ fn penalties_tied_to_one_strength_are_averaged_as_one() {
     assert!((apart.correction[[0, 1]] - one.correction[[0, 1]]).abs() > 1e-6);
 }
 
-/// A penalty of fixed strength counts as data.
+/// A penalty of fixed strength on the same coefficient bounds the average from one side and is
+/// not averaged over itself. Its place before the searched one in the block doesn't matter.
 #[test]
-fn a_fixed_strength_is_part_of_the_likelihood() {
-    let (rho, fixed) = (0.3_f64, 1.5_f64);
-    let precision = array![[4.0 + fixed.exp() + rho.exp()]];
-    let beside = Fixture {
+fn a_fixed_strength_is_held_while_the_other_is_averaged() {
+    let (gram, response) = (4.0, 3.0);
+    let (rho, fixed) = (0.3_f64, 0.5_f64);
+    let fixture = Fixture {
         specs: vec![block(vec![array![[1.0]], array![[1.0]]])],
         per_block: vec![array![fixed, rho]],
         outer_of: vec![None, Some(0)],
         rho: array![rho],
-        gram: array![[4.0]],
-        response: array![3.0],
+        gram: array![[gram]],
+        response: array![response],
         excluded: Vec::new(),
     };
-    let inside = Fixture {
-        specs: vec![block(vec![array![[1.0]]])],
+    let precision = array![[gram + fixed.exp() + rho.exp()]];
+    let corrected = fixture.averaged(&precision, &array![[2.0]]);
+    let mode = response / precision[[0, 0]];
+    let expected = variance_by_integral(gram, response, fixed.exp(), mode);
+    close(&corrected.covariance, &array![[expected]], 1e-3);
+    let alone = variance_by_integral(gram, response, 0.0, mode);
+    assert!((alone - expected).abs() > 1e-2 * expected, "the fixed strength must matter here");
+}
+
+/// Two penalties on the same coefficients under one strength are their sum.
+#[test]
+fn overlapping_penalties_of_one_strength_are_their_sum() {
+    let rho = 0.7_f64;
+    let (one, other) = (array![[1.0, 1.0], [1.0, 1.0]], Array2::<f64>::eye(2));
+    let sum = &one + &other;
+    let gram = array![[4.0, 1.0], [1.0, 9.0]];
+    let precision = &gram + &(&sum * rho.exp());
+    let whole = Fixture {
+        specs: vec![block(vec![sum])],
         per_block: vec![array![rho]],
         outer_of: vec![Some(0)],
-        gram: array![[4.0 + fixed.exp()]],
-        rho: beside.rho.clone(),
-        response: beside.response.clone(),
+        rho: array![rho],
+        gram,
+        response: array![3.0, -2.0],
         excluded: Vec::new(),
     };
-    let one = beside.averaged(&precision, &array![[2.0]]);
-    close(&one.correction, &inside.averaged(&precision, &array![[2.0]]).correction, 1e-13);
+    let expected = whole.averaged(&precision, &array![[2.0]]).correction;
+    let parts = Fixture {
+        specs: vec![block(vec![one, other])],
+        per_block: vec![array![rho, rho]],
+        outer_of: vec![Some(0), Some(0)],
+        ..whole
+    };
+    close(&parts.averaged(&precision, &array![[2.0]]).correction, &expected, 1e-12);
+}
+
+/// `4β²/2 − 3β` under a ridge of strength 2, whose mode is `β̂ = 1/2`.
+#[derive(Clone)]
+struct Ridge;
+
+impl CustomFamily for Ridge {
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let beta = states[0].beta[0];
+        Ok(FamilyEvaluation {
+            log_likelihood: 3.0 * beta - 2.0 * beta * beta,
+            blockworking_sets: vec![],
+        })
+    }
+}
+
+/// The likelihood's quadratic comes from the score the mode kept, and from the stationarity of a
+/// mode that kept none.
+#[test]
+fn the_likelihood_at_a_free_mode_is_its_own_quadratic() {
+    let kept = TerminalLikelihoodScore { beta: array![0.5], score: array![1.0] };
+    for score in [Some(&kept), None] {
+        let states = [ParameterBlockState { beta: array![0.5], eta: array![0.0] }];
+        let likelihood = compute_joint_posterior(
+            &Ridge,
+            &[block(vec![array![[1.0]]])],
+            &states,
+            &[array![2.0_f64.ln()]],
+            &BlockwiseFitOptions { compute_covariance: true, ..BlockwiseFitOptions::default() },
+            Some(&array![[4.0]]),
+            None,
+            None,
+            score,
+        )
+        .expect("a proper posterior")
+        .likelihood
+        .expect("beside the covariance");
+        assert_eq!(likelihood.gram, array![[4.0]]);
+        assert!((likelihood.response[0] - 3.0).abs() <= 1e-15, "{}", likelihood.response[0]);
+    }
 }
 
 /// Precision 2 and centre `center` on `β ≥ 0`, corrected by `C = (Σ·u)²·V_ψ` with `u = 1` and
