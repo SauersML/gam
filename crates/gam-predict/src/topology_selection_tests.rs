@@ -6,6 +6,7 @@ use crate::topology_selection::{
     select_topology,
 };
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::saved_summary::saved_model_summary;
 use gam_solve::topology_formula::CandidateTopology;
 use gam_solve::{TopologySelectionScoreKind, TopologySelectionScoreScale};
@@ -43,14 +44,23 @@ fn sphere() -> CandidateTopology {
 }
 
 #[test]
-fn the_auto_formula_smooths_every_column_the_fit_does_not_otherwise_read() {
+fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     let dataset = angle_dataset(8);
-    let (formula, dim) = auto_topology_formula(&dataset, "y", None).expect("formula");
+    let config = FitConfig::default();
+    let formula = auto_topology_formula(&dataset, "y", &config).expect("formula");
     assert_eq!(formula, "y ~ s(theta, type=AUTO)");
-    assert_eq!(dim, 1);
-    assert!(auto_topology_formula(&dataset, "y ~ theta", None).is_err());
-    assert!(auto_topology_formula(&dataset, "missing", None).is_err());
+    assert!(auto_topology_formula(&dataset, "missing", &config).is_err());
+    let weighted = FitConfig {
+        weight_column: Some("theta".to_string()),
+        ..FitConfig::default()
+    };
+    let error = auto_topology_formula(&dataset, "y", &weighted).expect_err("no column is left");
+    assert!(error.contains("at least one column to smooth"), "{error}");
+}
 
+/// A name that is no plain identifier stays one column of the smooth.
+#[test]
+fn a_quoted_column_name_is_one_covariate_of_the_auto_formula() {
     let headers = ["y value", "theta", "x, 2", "w", "o"].map(str::to_string).to_vec();
     let records = (0..6)
         .map(|row| {
@@ -60,12 +70,15 @@ fn the_auto_formula_smooths_every_column_the_fit_does_not_otherwise_read() {
         })
         .collect();
     let dataset = encode_recordswith_inferred_schema(headers, records).expect("encode");
-    let roles = r#"{"weights": "w", "offset": "o"}"#;
+    let config = FitConfig {
+        weight_column: Some("w".to_string()),
+        offset_column: Some("o".to_string()),
+        ..FitConfig::default()
+    };
     assert_eq!(
-        auto_topology_formula(&dataset, "y value", Some(roles)).expect("formula"),
-        ("`y value` ~ s(theta, `x, 2`, type=AUTO)".to_string(), 2)
+        auto_topology_formula(&dataset, "y value", &config).expect("formula"),
+        "`y value` ~ s(theta, `x, 2`, type=AUTO)"
     );
-    assert_eq!(auto_topology_formula(&dataset, "y value", None).expect("formula").1, 4);
 }
 
 /// Unit weights change nothing about the fits, so naming a column of them must not change
@@ -88,11 +101,10 @@ fn a_unit_weight_column_leaves_the_race_as_it_was() {
         .collect();
     let weighted = encode_recordswith_inferred_schema(headers, records).expect("encode");
     let race = |dataset: &EncodedDataset, config_json: Option<&str>| {
-        let (formula, _) = auto_topology_formula(dataset, "y", config_json).expect("formula");
         let selection = select_topology(
             dataset,
             TopologySelectionRequest {
-                formula: &formula,
+                formula: "y",
                 candidates: vec![
                     TopologyCandidate { name: "circle".to_string(), topology: circle() },
                     TopologyCandidate {

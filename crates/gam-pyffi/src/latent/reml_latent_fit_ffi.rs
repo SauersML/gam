@@ -427,16 +427,9 @@ fn glm_reml_fit_latent<'py>(
     dim_selection_log_precision: Option<PyReadonlyArray1<'py, f64>>,
     analytic_penalties: Option<String>,
 ) -> PyResult<Py<PyDict>> {
-    let analytic_penalties: Option<serde_json::Value> = match analytic_penalties {
-        Some(s) => Some(serde_json::from_str(&s).map_err(serde_json_error_to_pyerr)?),
-        None => None,
-    };
-    let latent_payload = serde_json::json!({"t": {"name": "t", "n": n_obs, "d": latent_dim}});
-    let registry = build_analytic_penalty_registry_from_json(
-        Some(&latent_payload),
-        analytic_penalties.as_ref(),
-    )
-    .map_err(py_value_error)?;
+    let registry =
+        latent_analytic_penalty_registry(n_obs, latent_dim, analytic_penalties.as_deref())
+            .map_err(py_value_error)?;
     let family_name = family.clone();
     let family_normalized = family_name.to_ascii_lowercase().replace('_', "-");
     let aux_family = AuxPriorFamily::from_name(&aux_family).map_err(py_value_error)?;
@@ -493,14 +486,8 @@ fn glm_reml_fit_latent<'py>(
         );
     }
     let family = latent_family_spec(&family, tweedie_p, negbin_theta, beta_phi)?;
-    let analytic_penalties_for_thread = analytic_penalties.clone();
-    let latent_payload_for_thread = latent_payload.clone();
     let (fit, design, _, aux_strength_state) =
         detach_py_result(py, "glm_reml_fit_latent", move || {
-            let registry = build_analytic_penalty_registry_from_json(
-                Some(&latent_payload_for_thread),
-                analytic_penalties_for_thread.as_ref(),
-            )?;
             let effective_weights = latent_scalar_weights_with_fisher(
                 n_obs,
                 weight_values.as_ref().map(|w| w.view()),
@@ -632,7 +619,7 @@ fn latent_analytic_penalty_registry(
         .map(serde_json::from_str::<serde_json::Value>)
         .transpose()
         .map_err(|err| format!("invalid analytic_penalties json: {err}"))?;
-    let latent_payload = serde_json::json!({"t": {"name": "t", "n": n_obs, "d": latent_dim}});
+    let latent_payload = serde_json::json!({"t": {"n": n_obs, "d": latent_dim}});
     build_analytic_penalty_registry_from_json(Some(&latent_payload), descriptors.as_ref())
 }
 
@@ -1198,23 +1185,6 @@ struct BatchedGaussianRemlBackwardResult {
     grad_weights: Array1<f64>,
 }
 
-struct PositionGaussianRemlBackwardResult {
-    grad_t: Array1<f64>,
-    grad_y: Array2<f64>,
-    grad_penalty: Array2<f64>,
-    grad_weights: Array1<f64>,
-    grad_by: Option<Array1<f64>>,
-}
-
-struct BatchedPositionGaussianRemlBackwardResult {
-    statuses: Vec<String>,
-    grad_t: Array1<f64>,
-    grad_y: Array2<f64>,
-    grad_penalty: Array2<f64>,
-    grad_weights: Array1<f64>,
-    grad_by: Option<Array1<f64>>,
-}
-
 fn gaussian_reml_fit_batched_impl(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
@@ -1697,871 +1667,6 @@ fn validate_batched_reml_upstreams(
     Ok(())
 }
 
-fn gaussian_reml_fit_positions_backward_impl(
-    t: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    grad_lambda: f64,
-    grad_coefficients: Option<ArrayView2<'_, f64>>,
-    grad_fitted: Option<ArrayView2<'_, f64>>,
-    grad_reml_score: f64,
-    grad_edf: f64,
-    by: Option<ArrayView1<'_, f64>>,
-    by_start_col: usize,
-    forward_fit: Option<&gam::solver::gaussian_reml::GaussianRemlMultiResult>,
-) -> Result<PositionGaussianRemlBackwardResult, String> {
-    let x = position_basis_design(
-        t,
-        knots_or_centers,
-        basis_kind,
-        basis_order,
-        periodic,
-        period,
-    )?;
-    let basis_derivative = position_basis_derivative(
-        t,
-        knots_or_centers,
-        basis_kind,
-        basis_order,
-        periodic,
-        period,
-    )?;
-    let gated_x = gate_design_for_forward(x.view(), by, by_start_col)?;
-    let fit_x = gated_x.as_ref().map_or(x.view(), |g| g.view());
-    let gated_weights = gate_weights_for_forward(weights, by, x.nrows())?;
-    let backward = if let Some(fit) = forward_fit {
-        gaussian_reml_multi_closed_form_backward_from_fit(
-            fit_x,
-            y,
-            penalty,
-            gated_weights.as_ref().map(|w| w.view()),
-            fit,
-            grad_lambda,
-            grad_coefficients,
-            grad_fitted,
-            grad_reml_score,
-            grad_edf,
-        )
-    } else {
-        gaussian_reml_multi_closed_form_backward(
-            fit_x,
-            y,
-            penalty,
-            gated_weights.as_ref().map(|w| w.view()),
-            init_lambda,
-            grad_lambda,
-            grad_coefficients,
-            grad_fitted,
-            grad_reml_score,
-            grad_edf,
-        )
-    }
-    .map_err(|err| err.to_string())?;
-    let (grad_x, grad_by) = ungate_design_gradient(x.view(), by, by_start_col, backward.grad_x)?;
-    let grad_t = contract_position_gradient(grad_x.view(), basis_derivative.view())?;
-    Ok(PositionGaussianRemlBackwardResult {
-        grad_t,
-        grad_y: backward.grad_y,
-        grad_penalty: backward.grad_penalty,
-        grad_weights: ungate_weight_gradient(by, backward.grad_weights),
-        grad_by,
-    })
-}
-
-fn gaussian_reml_fit_positions_batched_impl(
-    t: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    row_offsets: ArrayView1<'_, usize>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<ArrayView1<'_, f64>>,
-    by_start_col: usize,
-) -> Result<BatchedGaussianRemlResult, String> {
-    gaussian_reml_fit_positions_batched_streaming_impl(
-        t,
-        y,
-        row_offsets,
-        knots_or_centers,
-        basis_kind,
-        basis_order,
-        periodic,
-        period,
-        penalty,
-        weights,
-        init_lambda,
-        by,
-        by_start_col,
-    )
-}
-
-fn validate_position_batched_reml_common(
-    t: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    row_offsets: ArrayView1<'_, usize>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<ArrayView1<'_, f64>>,
-    by_start_col: usize,
-) -> Result<(usize, usize, usize), String> {
-    validate_vector("t", t)?;
-    validate_vector("knots_or_centers", knots_or_centers)?;
-    if row_offsets.len() < 2 {
-        return Err("row_offsets must contain at least [0, n]".to_string());
-    }
-    if row_offsets[0] != 0 || row_offsets[row_offsets.len() - 1] != t.len() {
-        return Err(format!(
-            "row_offsets must start at 0 and end at t.len(); got start={}, end={}, n={}",
-            row_offsets[0],
-            row_offsets[row_offsets.len() - 1],
-            t.len()
-        ));
-    }
-    for idx in 0..row_offsets.len() - 1 {
-        if row_offsets[idx] > row_offsets[idx + 1] {
-            return Err("row_offsets must be non-decreasing".to_string());
-        }
-    }
-    if y.nrows() != t.len() {
-        return Err(format!(
-            "position batched Gaussian REML row mismatch: t has {} rows but Y has {}",
-            t.len(),
-            y.nrows()
-        ));
-    }
-    if y.ncols() == 0 {
-        return Err("batched Gaussian REML requires non-empty Y columns".to_string());
-    }
-    if penalty.nrows() == 0 || penalty.ncols() != penalty.nrows() {
-        return Err(format!(
-            "penalty must be a non-empty square matrix; got {}x{}",
-            penalty.nrows(),
-            penalty.ncols()
-        ));
-    }
-    if by_start_col > penalty.nrows() {
-        return Err(format!(
-            "by_start_col must be <= number of columns; got {by_start_col} for {} columns",
-            penalty.nrows()
-        ));
-    }
-    if y.iter()
-        .chain(penalty.iter())
-        .any(|value| !value.is_finite())
-    {
-        return Err("batched Gaussian REML inputs must be finite".to_string());
-    }
-    if let Some(weights) = weights {
-        if weights.len() != t.len() {
-            return Err(format!(
-                "weights length mismatch: expected {}, got {}",
-                t.len(),
-                weights.len()
-            ));
-        }
-        if weights
-            .iter()
-            .any(|value| !value.is_finite() || *value < 0.0)
-        {
-            return Err(
-                "batched Gaussian REML weights must be finite non-negative values".to_string(),
-            );
-        }
-    }
-    if let Some(lambda) = init_lambda {
-        if !lambda.is_finite() || lambda <= 0.0 {
-            return Err(format!(
-                "init_lambda must be finite and positive when provided; got {lambda}"
-            ));
-        }
-    }
-    if let Some(by) = by {
-        if by.len() != t.len() {
-            return Err(format!(
-                "by gate length mismatch: expected {}, got {}",
-                t.len(),
-                by.len()
-            ));
-        }
-        if by.iter().any(|value| !value.is_finite()) {
-            return Err("by gate must contain only finite values".to_string());
-        }
-    }
-    Ok((row_offsets.len() - 1, penalty.nrows(), y.ncols()))
-}
-
-fn position_fit_design_for_slice(
-    t: ArrayView1<'_, f64>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    by: Option<ArrayView1<'_, f64>>,
-    by_start_col: usize,
-    expected_cols: usize,
-    batch_index: usize,
-    radial_reparam: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, String> {
-    let x = position_basis_design_with_radial_reparam(
-        t,
-        knots_or_centers,
-        basis_kind,
-        basis_order,
-        periodic,
-        period,
-        radial_reparam,
-    )?;
-    if x.ncols() != expected_cols {
-        return Err(format!(
-            "position basis width mismatch in batch {batch_index}: penalty expects {expected_cols}, basis produced {}",
-            x.ncols()
-        ));
-    }
-    if let Some(by_values) = by {
-        apply_by_gate(x.view(), by_values, by_start_col)
-    } else {
-        Ok(x)
-    }
-}
-
-fn gaussian_reml_fit_positions_batched_streaming_impl(
-    t: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    row_offsets: ArrayView1<'_, usize>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    by: Option<ArrayView1<'_, f64>>,
-    by_start_col: usize,
-) -> Result<BatchedGaussianRemlResult, String> {
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    let (batch, p, d) = validate_position_batched_reml_common(
-        t,
-        y,
-        row_offsets,
-        knots_or_centers,
-        penalty,
-        weights,
-        init_lambda,
-        by,
-        by_start_col,
-    )?;
-
-    // Fold the `by` gate into the prior weights ONCE for the whole batch, then
-    // slice the gated array per segment. Zero-`by` rows get weight 0, so they
-    // drop out of the segment fit's weighted design and out of `ywy` / the
-    // effective-DoF `ν` in the solver (#2031).
-    let gated_weights = gate_weights_for_forward(weights, by, t.len())?;
-    let weights = gated_weights.as_ref().map(|w| w.view());
-
-    // Duchon's data-metric radial chart is a property of the whole position
-    // collection. Compute it once from a streamed global Gram and freeze it
-    // into every ragged segment; segment-local charts represent different
-    // coefficient bases and cannot share one penalty or λ coordinate.
-    let radial_reparam = if normalized_position_basis_kind(basis_kind)? == "duchon" {
-        duchon_position_radial_reparam_streamed(t, knots_or_centers, basis_order, periodic, period)?
-    } else {
-        None
-    };
-
-    // Build each ragged segment's basis independently. This makes it
-    // impossible for the position-batched API to materialize the concatenated
-    // n_total x p design, which is exactly the shape that becomes
-    // operator-backed for large Duchon batches.
-    // Each segment's eigen cache is built from its own design inside the fit,
-    // at the design's one rank decision (see `gaussian_reml_fit_batched_impl`).
-    let fit_results: Vec<
-        Result<
-            (
-                usize,
-                Option<gam::solver::gaussian_reml::GaussianRemlMultiResult>,
-            ),
-            String,
-        >,
-    > = (0..batch)
-        .into_par_iter()
-        .map(|b| {
-            let start = row_offsets[b];
-            let end = row_offsets[b + 1];
-            if start == end {
-                return Ok((b, None));
-            }
-            let x = position_fit_design_for_slice(
-                t.slice(s![start..end]),
-                knots_or_centers,
-                basis_kind,
-                basis_order,
-                periodic,
-                period,
-                by.as_ref().map(|values| values.slice(s![start..end])),
-                by_start_col,
-                p,
-                b,
-                radial_reparam.as_ref(),
-            )?;
-            let weight_slice = weights.as_ref().map(|w| w.slice(s![start..end]));
-            match gaussian_reml_multi_closed_form_with_cache(
-                x.view(),
-                y.slice(s![start..end, ..]),
-                penalty,
-                weight_slice,
-                init_lambda,
-                None,
-            ) {
-                Ok(result) => Ok((b, Some(result))),
-                Err(
-                    EstimationError::InnerSolveUnresolvedAtRho { .. }
-                    | EstimationError::ModelIsUnidentified { .. },
-                ) => Ok((b, None)),
-                Err(err) => Err(format!(
-                    "batched position Gaussian REML fit {b} failed: {err}"
-                )),
-            }
-        })
-        .collect();
-
-    let mut lambdas = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut rhos = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut reml_scores = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut reml_grad_lambdas = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut reml_hess_lambdas = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut reml_grad_rhos = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut reml_hess_rhos = Array1::<f64>::from_elem(batch, f64::NAN);
-    // NaN marks a fit whose evaluator accumulated no bound (#2729).
-    let mut reml_score_roundoffs = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut reml_hess_rho_roundoffs = Array1::<f64>::from_elem(batch, f64::NAN);
-    let mut edf = Array1::<f64>::zeros(batch);
-    let mut coefficients = Array3::<f64>::zeros((batch, p, d));
-    let mut fitted = Array2::<f64>::zeros((t.len(), d));
-    let mut sigma2 = Array2::<f64>::from_elem((batch, d), f64::NAN);
-    let mut statuses = vec!["degenerate".to_string(); batch];
-    let mut cache_penalty_eigenvalues = Array2::<f64>::zeros((batch, p));
-    let mut cache_eigenvectors = Array3::<f64>::zeros((batch, p, p));
-    let mut cache_coefficient_basis = Array3::<f64>::zeros((batch, p, p));
-    let mut cache_data_null_basis = Array3::<f64>::zeros((batch, p, p));
-    let mut cache_xtwx_fingerprints = Array1::<u64>::zeros(batch);
-    let mut cache_penalty_fingerprints = Array1::<u64>::zeros(batch);
-    let mut cache_logdet_xtwx = Array1::<f64>::zeros(batch);
-    let mut cache_logdet_penalty_positive = Array1::<f64>::zeros(batch);
-    let mut cache_penalty_ranks = Array1::<i64>::zeros(batch);
-    let mut cache_nullities = Array1::<i64>::zeros(batch);
-
-    for result in fit_results {
-        let (b, fit) = result?;
-        if let Some(fit) = fit {
-            let start = row_offsets[b];
-            let end = row_offsets[b + 1];
-            statuses[b] = if fit.lambda.is_finite() && fit.reml_score.is_finite() {
-                "ok".to_string()
-            } else {
-                "diverged".to_string()
-            };
-            lambdas[b] = fit.lambda;
-            rhos[b] = fit.rho;
-            reml_scores[b] = fit.reml_score;
-            reml_grad_lambdas[b] = fit.reml_grad_lambda;
-            reml_hess_lambdas[b] = fit.reml_hess_lambda;
-            reml_grad_rhos[b] = fit.reml_grad_rho;
-            reml_hess_rhos[b] = fit.reml_hess_rho;
-            reml_score_roundoffs[b] = fit.reml_score_roundoff.unwrap_or(f64::NAN);
-            reml_hess_rho_roundoffs[b] = fit.reml_hess_rho_roundoff.unwrap_or(f64::NAN);
-            edf[b] = fit.edf;
-            coefficients
-                .slice_mut(s![b, .., ..])
-                .assign(&fit.coefficients);
-            fitted.slice_mut(s![start..end, ..]).assign(&fit.fitted);
-            sigma2.slice_mut(s![b, ..]).assign(&fit.sigma2);
-            // A design of rank `r < p` has an `r`-mode spectrum and `p − r` data-null
-            // modes (#3366); both are stored left-aligned in the `p`-wide stacks and
-            // the importer slices them back by `r = penalty_rank + nullity`.
-            let data_rank = fit.cache.coefficient_basis.ncols();
-            cache_penalty_eigenvalues
-                .slice_mut(s![b, ..data_rank])
-                .assign(&fit.cache.penalty_eigenvalues);
-            cache_eigenvectors
-                .slice_mut(s![b, ..data_rank, ..data_rank])
-                .assign(&fit.cache.eigenvectors);
-            cache_coefficient_basis
-                .slice_mut(s![b, .., ..data_rank])
-                .assign(&fit.cache.coefficient_basis);
-            cache_data_null_basis
-                .slice_mut(s![b, .., ..p - data_rank])
-                .assign(&fit.cache.data_null_basis);
-            cache_xtwx_fingerprints[b] = fit.cache.xtwx_fingerprint;
-            cache_penalty_fingerprints[b] = fit.cache.penalty_fingerprint;
-            cache_logdet_xtwx[b] = fit.cache.logdet_xtwx;
-            cache_logdet_penalty_positive[b] = fit.cache.logdet_penalty_positive;
-            cache_penalty_ranks[b] = fit.cache.penalty_rank as i64;
-            cache_nullities[b] = fit.cache.nullity as i64;
-        }
-    }
-
-    Ok(BatchedGaussianRemlResult {
-        statuses,
-        lambdas,
-        rhos,
-        reml_scores,
-        reml_grad_lambdas,
-        reml_hess_lambdas,
-        reml_grad_rhos,
-        reml_hess_rhos,
-        reml_score_roundoffs,
-        reml_hess_rho_roundoffs,
-        edf,
-        coefficients,
-        fitted,
-        sigma2,
-        cache_penalty_eigenvalues,
-        cache_eigenvectors,
-        cache_coefficient_basis,
-        cache_data_null_basis,
-        cache_xtwx_fingerprints,
-        cache_penalty_fingerprints,
-        cache_logdet_xtwx,
-        cache_logdet_penalty_positive,
-        cache_penalty_ranks,
-        cache_nullities,
-    })
-}
-
-fn gaussian_reml_fit_positions_batched_backward_impl(
-    t: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    row_offsets: ArrayView1<'_, usize>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    grad_lambda: Option<ArrayView1<'_, f64>>,
-    grad_coefficients: Option<ArrayView3<'_, f64>>,
-    grad_fitted: Option<ArrayView2<'_, f64>>,
-    grad_reml_score: Option<ArrayView1<'_, f64>>,
-    grad_edf: Option<ArrayView1<'_, f64>>,
-    by: Option<ArrayView1<'_, f64>>,
-    by_start_col: usize,
-    forward_fits: Option<&[Option<gam::solver::gaussian_reml::GaussianRemlMultiResult>]>,
-) -> Result<BatchedPositionGaussianRemlBackwardResult, String> {
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    let (batch, p, d) = validate_position_batched_reml_common(
-        t,
-        y,
-        row_offsets,
-        knots_or_centers,
-        penalty,
-        weights,
-        init_lambda,
-        by,
-        by_start_col,
-    )?;
-    validate_batched_reml_upstreams(
-        batch,
-        p,
-        d,
-        t.len(),
-        grad_lambda,
-        grad_coefficients,
-        grad_fitted,
-        grad_reml_score,
-        grad_edf,
-    )?;
-
-    if let Some(fits) = forward_fits {
-        if fits.len() != batch {
-            return Err(format!(
-                "forward_state fit count mismatch: expected {batch}, got {}",
-                fits.len()
-            ));
-        }
-    }
-    let radial_reparam = if normalized_position_basis_kind(basis_kind)? == "duchon" {
-        duchon_position_radial_reparam_streamed(t, knots_or_centers, basis_order, periodic, period)?
-    } else {
-        None
-    };
-    type PositionBackwardParts = (
-        Array1<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Array1<f64>,
-        Option<Array1<f64>>,
-    );
-    let results: Vec<Result<(usize, Option<PositionBackwardParts>), String>> = (0..batch)
-        .into_par_iter()
-        .map(|b| {
-            let start = row_offsets[b];
-            let end = row_offsets[b + 1];
-            if start == end {
-                return Ok((b, None));
-            }
-            let weight_slice = weights.as_ref().map(|w| w.slice(s![start..end]));
-            let upstream_lambda = grad_lambda.as_ref().map_or(0.0, |g| g[b]);
-            let upstream_reml_score = grad_reml_score.as_ref().map_or(0.0, |g| g[b]);
-            let upstream_edf = grad_edf.as_ref().map_or(0.0, |g| g[b]);
-            let upstream_coefficients = grad_coefficients.as_ref().map(|g| g.slice(s![b, .., ..]));
-            let upstream_fitted = grad_fitted.as_ref().map(|g| g.slice(s![start..end, ..]));
-            let x_base = position_basis_design_with_radial_reparam(
-                t.slice(s![start..end]),
-                knots_or_centers,
-                basis_kind,
-                basis_order,
-                periodic,
-                period,
-                radial_reparam.as_ref(),
-            )?;
-            if x_base.ncols() != p {
-                return Err(format!(
-                    "position basis width mismatch in batch {b}: penalty expects {p}, basis produced {}",
-                    x_base.ncols()
-                ));
-            }
-            let basis_derivative = position_basis_derivative_with_radial_reparam(
-                t.slice(s![start..end]),
-                knots_or_centers,
-                basis_kind,
-                basis_order,
-                periodic,
-                period,
-                radial_reparam.as_ref(),
-            )?;
-            if basis_derivative.dim() != x_base.dim() {
-                return Err(format!(
-                    "basis derivative shape mismatch in batch {b}: basis is {}x{} but dX/dt is {}x{}",
-                    x_base.nrows(),
-                    x_base.ncols(),
-                    basis_derivative.nrows(),
-                    basis_derivative.ncols()
-                ));
-            }
-            let by_slice = by.as_ref().map(|values| values.slice(s![start..end]));
-            let gated_x = gate_design_for_forward(x_base.view(), by_slice, by_start_col)?;
-            let x_slice = gated_x.as_ref().map_or(x_base.view(), |g| g.view());
-            // Fold the `by` gate into this segment's weights so the backward's
-            // effective sample size matches the forward's (#2031).
-            let gated_weight_slice = gate_weights_for_forward(weight_slice, by_slice, end - start)?;
-            let y_slice = y.slice(s![start..end, ..]);
-            let backward_result = if let Some(fits) = forward_fits {
-                match fits[b].as_ref() {
-                    Some(fit) => gaussian_reml_multi_closed_form_backward_from_fit(
-                        x_slice,
-                        y_slice,
-                        penalty,
-                        gated_weight_slice.as_ref().map(|w| w.view()),
-                        fit,
-                        upstream_lambda,
-                        upstream_coefficients,
-                        upstream_fitted,
-                        upstream_reml_score,
-                        upstream_edf,
-                    ),
-                    None => return Ok((b, None)),
-                }
-            } else {
-                gaussian_reml_multi_closed_form_backward(
-                    x_slice,
-                    y_slice,
-                    penalty,
-                    gated_weight_slice.as_ref().map(|w| w.view()),
-                    init_lambda,
-                    upstream_lambda,
-                    upstream_coefficients,
-                    upstream_fitted,
-                    upstream_reml_score,
-                    upstream_edf,
-                )
-            };
-            match backward_result {
-                Ok(backward) => {
-                    let (grad_x, grad_by) =
-                        ungate_design_gradient(x_base.view(), by_slice, by_start_col, backward.grad_x)?;
-                    let grad_t = contract_position_gradient(grad_x.view(), basis_derivative.view())?;
-                    Ok((
-                        b,
-                        Some((
-                            grad_t,
-                            backward.grad_y,
-                            backward.grad_penalty,
-                            ungate_weight_gradient(by_slice, backward.grad_weights),
-                            grad_by,
-                        )),
-                    ))
-                }
-                Err(
-                    EstimationError::InnerSolveUnresolvedAtRho { .. }
-                    | EstimationError::ModelIsUnidentified { .. },
-                ) => Ok((b, None)),
-                Err(err) => Err(format!(
-                    "batched position Gaussian REML backward {b} failed: {err}"
-                )),
-            }
-        })
-        .collect();
-
-    let mut statuses = vec!["degenerate".to_string(); batch];
-    let mut grad_t = Array1::<f64>::zeros(t.len());
-    let mut grad_y = Array2::<f64>::zeros(y.dim());
-    let mut grad_penalty = Array2::<f64>::zeros(penalty.dim());
-    let mut grad_weights = Array1::<f64>::zeros(t.len());
-    let mut grad_by = by.map(|_| Array1::<f64>::zeros(t.len()));
-    for result in results {
-        let (b, backward) = result?;
-        if let Some((
-            batch_grad_t,
-            batch_grad_y,
-            batch_grad_penalty,
-            batch_grad_weights,
-            batch_grad_by,
-        )) = backward
-        {
-            let start = row_offsets[b];
-            let end = row_offsets[b + 1];
-            statuses[b] = "ok".to_string();
-            grad_t.slice_mut(s![start..end]).assign(&batch_grad_t);
-            grad_y.slice_mut(s![start..end, ..]).assign(&batch_grad_y);
-            grad_penalty += &batch_grad_penalty;
-            grad_weights
-                .slice_mut(s![start..end])
-                .assign(&batch_grad_weights);
-            if let (Some(target), Some(source)) = (grad_by.as_mut(), batch_grad_by.as_ref()) {
-                target.slice_mut(s![start..end]).assign(source);
-            }
-        }
-    }
-
-    Ok(BatchedPositionGaussianRemlBackwardResult {
-        statuses,
-        grad_t,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-        grad_by,
-    })
-}
-
-fn position_basis_design(
-    t: ArrayView1<'_, f64>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-) -> Result<Array2<f64>, String> {
-    let radial_reparam = if normalized_position_basis_kind(basis_kind)? == "duchon" {
-        duchon_position_radial_reparam_streamed(t, knots_or_centers, basis_order, periodic, period)?
-    } else {
-        None
-    };
-    position_basis_design_with_radial_reparam(
-        t,
-        knots_or_centers,
-        basis_kind,
-        basis_order,
-        periodic,
-        period,
-        radial_reparam.as_ref(),
-    )
-}
-
-fn position_basis_design_with_radial_reparam(
-    t: ArrayView1<'_, f64>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    radial_reparam: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, String> {
-    match normalized_position_basis_kind(basis_kind)?.as_str() {
-        "bspline" => {
-            bspline_position_basis_impl(t, knots_or_centers, basis_order, periodic, period)
-        }
-        "duchon" => {
-            validate_position_period("duchon", knots_or_centers, periodic, period)?;
-            duchon_basis_1d_impl_with_radial_reparam(
-                t,
-                knots_or_centers,
-                basis_order,
-                periodic,
-                period,
-                radial_reparam,
-            )
-        }
-        other => Err(format!(
-            "normalized_position_basis_kind returned an unsupported basis name: {other}"
-        )),
-    }
-}
-
-fn position_basis_derivative(
-    t: ArrayView1<'_, f64>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-) -> Result<Array2<f64>, String> {
-    let radial_reparam = if normalized_position_basis_kind(basis_kind)? == "duchon" {
-        duchon_position_radial_reparam_streamed(t, knots_or_centers, basis_order, periodic, period)?
-    } else {
-        None
-    };
-    position_basis_derivative_with_radial_reparam(
-        t,
-        knots_or_centers,
-        basis_kind,
-        basis_order,
-        periodic,
-        period,
-        radial_reparam.as_ref(),
-    )
-}
-
-fn position_basis_derivative_with_radial_reparam(
-    t: ArrayView1<'_, f64>,
-    knots_or_centers: ArrayView1<'_, f64>,
-    basis_kind: &str,
-    basis_order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    radial_reparam: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, String> {
-    match normalized_position_basis_kind(basis_kind)?.as_str() {
-        "bspline" => {
-            bspline_position_derivative_impl(t, knots_or_centers, basis_order, 1, periodic, period)
-        }
-        "duchon" => {
-            validate_position_period("duchon", knots_or_centers, periodic, period)?;
-            duchon_basis_1d_derivative_impl_with_radial_reparam(
-                t,
-                knots_or_centers,
-                basis_order,
-                1,
-                periodic,
-                period,
-                radial_reparam,
-            )
-        }
-        other => Err(format!(
-            "normalized_position_basis_kind returned an unsupported basis name: {other}"
-        )),
-    }
-}
-
-fn bspline_position_basis_impl(
-    t: ArrayView1<'_, f64>,
-    knots: ArrayView1<'_, f64>,
-    degree: usize,
-    periodic: bool,
-    period: Option<f64>,
-) -> Result<Array2<f64>, String> {
-    if !periodic {
-        validate_position_period("B-spline", knots, periodic, period)?;
-        return bspline_basis_impl(t, knots, degree, false);
-    }
-    let (left, right, num_basis) = periodic_position_domain(knots, period)?;
-    validate_vector("t", t)?;
-    periodic_bspline_basis_dense_via_spec(t, (left, right), degree, num_basis)
-}
-
-fn bspline_position_derivative_impl(
-    t: ArrayView1<'_, f64>,
-    knots: ArrayView1<'_, f64>,
-    degree: usize,
-    order: usize,
-    periodic: bool,
-    period: Option<f64>,
-) -> Result<Array2<f64>, String> {
-    if !periodic {
-        validate_position_period("B-spline", knots, periodic, period)?;
-        return bspline_basis_derivative_impl(t, knots, degree, order, false);
-    }
-    let (left, right, num_basis) = periodic_position_domain(knots, period)?;
-    validate_vector("t", t)?;
-    periodic_bspline_derivative_dense(t, (left, right), degree, num_basis, order)
-}
-
-fn periodic_position_domain(
-    knots_or_centers: ArrayView1<'_, f64>,
-    period: Option<f64>,
-) -> Result<(f64, f64, usize), String> {
-    validate_vector("knots_or_centers", knots_or_centers)?;
-    if knots_or_centers.len() < 2 {
-        return Err("periodic position basis requires at least two knots or centers".to_string());
-    }
-    let Some(period) = period else {
-        return Err(
-            "periodic position basis requires an explicit finite positive period".to_string(),
-        );
-    };
-    if !period.is_finite() || period <= 0.0 {
-        return Err(format!(
-            "periodic position basis period must be finite and positive; got {period}"
-        ));
-    }
-    let left = knots_or_centers[0];
-    let right = left + period;
-    Ok((left, right, knots_or_centers.len() - 1))
-}
-
-fn normalized_position_basis_kind(basis_kind: &str) -> Result<String, String> {
-    let normalized = basis_kind
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', '-'], "");
-    match normalized.as_str() {
-        "bspline" | "spline" => Ok("bspline".to_string()),
-        "duchon" | "duchonspline" => Ok("duchon".to_string()),
-        _ => Err(format!(
-            "basis_kind must be 'bspline' or 'duchon'; got {basis_kind:?}"
-        )),
-    }
-}
-
-fn contract_position_gradient(
-    grad_x: ArrayView2<'_, f64>,
-    basis_derivative: ArrayView2<'_, f64>,
-) -> Result<Array1<f64>, String> {
-    if grad_x.dim() != basis_derivative.dim() {
-        return Err(format!(
-            "basis derivative shape mismatch: grad_x is {}x{} but dX/dt is {}x{}",
-            grad_x.nrows(),
-            grad_x.ncols(),
-            basis_derivative.nrows(),
-            basis_derivative.ncols()
-        ));
-    }
-    let mut grad_t = Array1::<f64>::zeros(grad_x.nrows());
-    for row in 0..grad_x.nrows() {
-        grad_t[row] = grad_x.row(row).dot(&basis_derivative.row(row));
-    }
-    Ok(grad_t)
-}
-
 fn apply_by_gate(
     x: ArrayView2<'_, f64>,
     by: ArrayView1<'_, f64>,
@@ -2791,7 +1896,6 @@ fn posterior_predict_table(
     let out = PyDict::new(py);
     out.set_item("model_class", prediction_model_class_label(&model))?;
     out.set_item("family_kind", family_link_kind(&model_likelihood_spec(&model)))?;
-    out.set_item("link_spec", model_link_spec_json(&model).map_err(py_value_error)?)?;
     let draws = detach_py_result(py, "posterior_predict_table", move || {
         let table = dataset_with_model_schema_from_encoded(&model, &source)?;
         gam_predict::predict_posterior_draws(&model, &table, samples.view())
@@ -2847,60 +1951,6 @@ fn posterior_credible_interval(
         posterior_credible_interval_impl(samples, level)
     })?;
     Ok(intervals.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
-fn posterior_coefficient_names_json(request_json: &str) -> PyResult<String> {
-    posterior_coefficient_names_json_impl(request_json).map_err(py_value_error)
-}
-
-#[pyfunction]
-fn posterior_trace_selection_json(request_json: &str) -> PyResult<String> {
-    posterior_trace_selection_json_impl(request_json).map_err(py_value_error)
-}
-
-#[pyfunction]
-#[pyo3(signature = (eta, family_kind, link_spec=None))]
-fn apply_inverse_link_array(
-    py: Python<'_>,
-    eta: PyReadonlyArray2<'_, f64>,
-    family_kind: String,
-    link_spec: Option<String>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let eta = owned_row_major_f64(eta.as_array());
-    let shape = eta.dim();
-    let values = eta.into_raw_vec_and_offset().0;
-    let transformed = detach_py_result(py, "apply_inverse_link_array", move || {
-        apply_inverse_link_with_optional_spec(&values, &family_kind, link_spec.as_deref())
-    })?;
-    let result = Array2::from_shape_vec(shape, transformed)
-        .map_err(|err| py_value_error(format!("failed to shape inverse-link result: {err}")))?;
-    Ok(result.into_pyarray(py).unbind())
-}
-
-/// Apply the inverse link to `eta`, preferring the typed `link_spec` (a
-/// serialized [`InverseLink`]) when present. The parameterized links (`Sas`,
-/// `Mixture`, `LatentCLogLog`, `BetaLogistic`) carry per-fit state the bare
-/// `family_kind` tag drops, so they are only fully evaluable via the spec; when
-/// no spec is supplied the call falls back to the string-tag path, which still
-/// covers every `Standard` link (issue #1133).
-fn apply_inverse_link_with_optional_spec(
-    eta: &[f64],
-    family_kind: &str,
-    link_spec: Option<&str>,
-) -> Result<Vec<f64>, String> {
-    if let Some(spec_json) = link_spec {
-        let link: InverseLink = serde_json::from_str(spec_json)
-            .map_err(|err| format!("failed to parse link_spec for inverse link: {err}"))?;
-        return apply_inverse_link_spec_vec(eta, &link);
-    }
-    apply_inverse_link_vec(eta, family_kind)
-}
-
-#[pyfunction]
-fn summary_json(model: PyRef<'_, PyFittedModel>) -> PyResult<String> {
-    serde_json::to_string(model.summary_value()?)
-        .map_err(|err| py_value_error(format!("failed to serialize summary: {err}")))
 }
 
 /// #944 curvature-as-an-estimand report for every `curv(...)` constant-curvature
@@ -3057,7 +2107,7 @@ fn debiased_query_design_full_schema(
     // A partial `x0` cannot define m(x0); it would silently evaluate the
     // unspecified smooths at a placeholder. Reject it up front with a clear
     // message instead of the old out-of-bounds abort.
-    let required = required_prediction_columns(model)?;
+    let required = model.prediction_required_columns()?;
     let mut missing: Vec<String> = required
         .iter()
         .filter(|name| !x0.contains_key(name.as_str()))
@@ -3585,132 +2635,39 @@ fn term_blocks_for_model(
 }
 
 #[pyfunction]
-fn difference_smooth_json(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    request_json: String,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    detach_py_result(py, "difference_smooth_json", move || {
-        difference_smooth_json_impl(&model, &request_json)
-    })
-}
-
-#[pyfunction]
 fn difference_smooth_rows(
     py: Python<'_>,
     model: PyRef<'_, PyFittedModel>,
-    request_json: String,
+    view: String,
+    group: Option<String>,
+    pairs: Option<Vec<(String, String)>>,
+    n: usize,
+    level: Option<f64>,
+    simultaneous: bool,
+    n_sim: Option<usize>,
+    seed: Option<u64>,
+    marginalise_random: bool,
+    group_means: bool,
+    template: Option<BTreeMap<String, String>>,
 ) -> PyResult<PyObject> {
+    let request = gam::inference::difference_smooth::DifferenceSmoothRequest {
+        view,
+        group,
+        pairs,
+        n,
+        level,
+        simultaneous,
+        n_sim,
+        seed,
+        marginalise_random,
+        group_means,
+        template,
+    };
     let model = Arc::clone(&model.model);
     let rows = detach_py_result(py, "difference_smooth_rows", move || {
-        let raw = difference_smooth_json_impl(&model, &request_json)?;
-        serde_json::from_str::<Vec<serde_json::Map<String, serde_json::Value>>>(&raw)
-            .map_err(|err| format!("failed to parse difference_smooth rows json: {err}"))
+        difference_smooth_impl(&model, request)
     })?;
-    difference_smooth_rows_to_py(py, rows)
-}
-
-fn difference_smooth_rows_to_py(
-    py: Python<'_>,
-    rows: Vec<serde_json::Map<String, serde_json::Value>>,
-) -> PyResult<PyObject> {
-    let out = PyList::empty(py);
-    for row in rows {
-        let py_row = PyDict::new(py);
-        for (key, value) in row {
-            py_dict_set_json_value(py, &py_row, &key, value)?;
-        }
-        out.append(py_row)?;
-    }
-    Ok(out.unbind().into_any())
-}
-
-fn py_dict_set_json_value(
-    py: Python<'_>,
-    dict: &Bound<'_, PyDict>,
-    key: &str,
-    value: serde_json::Value,
-) -> PyResult<()> {
-    match value {
-        serde_json::Value::Null => dict.set_item(key, py.None()),
-        serde_json::Value::Bool(value) => dict.set_item(key, value),
-        serde_json::Value::Number(value) => py_dict_set_json_number(dict, key, value),
-        serde_json::Value::String(value) => dict.set_item(key, value),
-        serde_json::Value::Array(values) => {
-            let list = PyList::empty(py);
-            for value in values {
-                py_list_append_json_value(py, &list, value)?;
-            }
-            dict.set_item(key, list)
-        }
-        serde_json::Value::Object(values) => {
-            let nested = PyDict::new(py);
-            for (nested_key, nested_value) in values {
-                py_dict_set_json_value(py, &nested, &nested_key, nested_value)?;
-            }
-            dict.set_item(key, nested)
-        }
-    }
-}
-
-fn py_dict_set_json_number(
-    dict: &Bound<'_, PyDict>,
-    key: &str,
-    value: serde_json::Number,
-) -> PyResult<()> {
-    if let Some(value) = value.as_i64() {
-        dict.set_item(key, value)
-    } else if let Some(value) = value.as_u64() {
-        dict.set_item(key, value)
-    } else if let Some(value) = value.as_f64() {
-        dict.set_item(key, value)
-    } else {
-        Err(PyValueError::new_err(
-            "difference_smooth row contains an unsupported JSON number",
-        ))
-    }
-}
-
-fn py_list_append_json_value(
-    py: Python<'_>,
-    list: &Bound<'_, PyList>,
-    value: serde_json::Value,
-) -> PyResult<()> {
-    match value {
-        serde_json::Value::Null => list.append(py.None()),
-        serde_json::Value::Bool(value) => list.append(value),
-        serde_json::Value::Number(value) => py_list_append_json_number(list, value),
-        serde_json::Value::String(value) => list.append(value),
-        serde_json::Value::Array(values) => {
-            let nested = PyList::empty(py);
-            for value in values {
-                py_list_append_json_value(py, &nested, value)?;
-            }
-            list.append(nested)
-        }
-        serde_json::Value::Object(values) => {
-            let nested = PyDict::new(py);
-            for (nested_key, nested_value) in values {
-                py_dict_set_json_value(py, &nested, &nested_key, nested_value)?;
-            }
-            list.append(nested)
-        }
-    }
-}
-
-fn py_list_append_json_number(list: &Bound<'_, PyList>, value: serde_json::Number) -> PyResult<()> {
-    if let Some(value) = value.as_i64() {
-        list.append(value)
-    } else if let Some(value) = value.as_u64() {
-        list.append(value)
-    } else if let Some(value) = value.as_f64() {
-        list.append(value)
-    } else {
-        Err(PyValueError::new_err(
-            "difference_smooth row contains an unsupported JSON number",
-        ))
-    }
+    json_value_to_py(py, &rows)
 }
 
 /// Marshalling for [`gam::inference::shared_precision::shared_precision_updates`]
@@ -3750,21 +2707,6 @@ fn cross_fit_shared_precision_groups_json(
             gam::inference::shared_precision::shared_precision_updates(&fits, &request.groups)?;
         serde_json::to_string(&updates)
             .map_err(|err| format!("failed to serialize shared precision result: {err}"))
-    })
-}
-
-#[pyfunction]
-fn check_json(
-    py: Python<'_>,
-    model: PyRef<'_, PyFittedModel>,
-    headers: Vec<String>,
-    rows: PyRef<'_, PyEncodedTable>,
-) -> PyResult<String> {
-    let model = Arc::clone(&model.model);
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    detach_py_result(py, "check_json", move || {
-        check_dataset_json_impl(&model, dataset)
     })
 }
 
@@ -3924,12 +2866,13 @@ fn classification_metrics(
     Ok(out.unbind())
 }
 
+/// Harrell's C-index, NaN when no pair of rows can be compared.
 #[pyfunction]
 fn survival_concordance(
     event_times: Vec<f64>,
     risk_score: Vec<f64>,
     events: Vec<f64>,
-) -> PyResult<Option<f64>> {
+) -> PyResult<f64> {
     if event_times.len() != risk_score.len() || event_times.len() != events.len() {
         return Err(PyValueError::new_err(format!(
             "survival_concordance length mismatch: times={} risk={} events={}",
@@ -3938,18 +2881,8 @@ fn survival_concordance(
             events.len()
         )));
     }
-    // Delegate to the single source of truth for Harrell's C-index in
-    // gam-models (`survival::predict::harrell_concordance`), which applies the
-    // standard pair rules (tied events are not comparable; an event tied with a
-    // censoring is, the censored subject being the survivor) and returns None
-    // when the score is undefined (no comparable pair, or a non-finite input).
-    // None is surfaced as Python None, matching how the neighboring metric
-    // pyfunctions report an undefined score.
-    Ok(gam::families::survival::predict::harrell_concordance(
-        &event_times,
-        &events,
-        &risk_score,
-    ))
+    Ok(gam::families::survival::predict::harrell_concordance(&event_times, &events, &risk_score)
+        .unwrap_or(f64::NAN))
 }
 
 #[pyfunction]
@@ -4053,21 +2986,15 @@ fn matern_input_location_first_jet<'py>(
     centers: PyReadonlyArray2<'py, f64>,
     length_scale: f64,
     nu: &str,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
+    aniso_log_scales: Option<Vec<f64>>,
 ) -> PyResult<Py<PyArray3<f64>>> {
     let nu_parsed = parse_matern_nu_py("matern_input_location_first_jet", nu)?;
-    let aniso_vec = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?
-        .map(|slice| slice.to_vec());
     let out = matern_input_location_jet_nd(
         t.as_array(),
         centers.as_array(),
         length_scale,
         nu_parsed,
-        aniso_vec.as_deref(),
+        aniso_log_scales.as_deref(),
     )
     .map_err(basis_error_to_pyerr)?;
     Ok(out.into_pyarray(py).unbind())
@@ -4085,185 +3012,18 @@ fn matern_input_location_hessian<'py>(
     centers: PyReadonlyArray2<'py, f64>,
     length_scale: f64,
     nu: &str,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
+    aniso_log_scales: Option<Vec<f64>>,
 ) -> PyResult<Py<PyArray4<f64>>> {
     let nu_parsed = parse_matern_nu_py("matern_input_location_hessian", nu)?;
-    let aniso_vec = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?
-        .map(|slice| slice.to_vec());
     let out = matern_input_location_hessian_nd(
         t.as_array(),
         centers.as_array(),
         length_scale,
         nu_parsed,
-        aniso_vec.as_deref(),
+        aniso_log_scales.as_deref(),
     )
     .map_err(basis_error_to_pyerr)?;
     Ok(out.into_pyarray(py).unbind())
-}
-
-/// Streaming closed-form `dK/dtheta` for Matérn basis values.
-///
-/// `target="log_kappa"` returns the global scale derivative. `target="aniso"`
-/// requires `axis` and returns the derivative for that axis' log-scale.
-#[pyfunction(signature = (
-    data,
-    centers,
-    length_scale,
-    nu = "3/2",
-    target = "log_kappa",
-    axis = None,
-    aniso_log_scales = None,
-    chunk_size = None
-))]
-fn matern_basis_gradient_streaming<'py>(
-    py: Python<'py>,
-    data: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    length_scale: f64,
-    nu: &str,
-    target: &str,
-    axis: Option<usize>,
-    aniso_log_scales: Option<PyReadonlyArray1<'py, f64>>,
-    chunk_size: Option<usize>,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let nu_parsed = parse_matern_nu_py("matern_basis_gradient_streaming", nu)?;
-    let target = match target
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .as_str()
-    {
-        "log_kappa" | "kappa" | "scale" => MaternBasisGradientTarget::LogKappa,
-        "aniso" | "aniso_log_scale" | "axis" => {
-            MaternBasisGradientTarget::AnisoLogScale(axis.ok_or_else(|| {
-                py_value_error(
-                    "matern_basis_gradient_streaming: axis is required for target='aniso'"
-                        .to_string(),
-                )
-            })?)
-        }
-        other => {
-            return Err(py_value_error(format!(
-                "matern_basis_gradient_streaming: target must be 'log_kappa' or 'aniso'; got {other:?}"
-            )));
-        }
-    };
-    let aniso = aniso_log_scales
-        .as_ref()
-        .map(|values| values.as_slice())
-        .transpose()
-        .map_err(|err| py_value_error(format!("aniso_log_scales must be contiguous: {err}")))?;
-    let evaluator = StreamingMaternBasisGradientEvaluator::new(
-        centers.as_array(),
-        length_scale,
-        nu_parsed,
-        aniso,
-        chunk_size,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    let out = evaluator
-        .evaluate(data.as_array(), target)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(out.into_pyarray(py).unbind())
-}
-
-/// Closed-form `(N, n_centers, dim)` jet of the Sobolev sphere kernel
-/// w.r.t. ambient coordinates `t_n ∈ S^{dim-1}`.
-///
-/// The returned jet is tangent-projected by default for the intrinsic
-/// Riemannian gradient (`g − (g · t) t`) used by embedded sphere updates.
-/// Pass `project_to_tangent = false` to receive the ambient gradient.
-#[pyfunction(signature = (points, centers, penalty_order = 2, project_to_tangent = true))]
-fn sphere_input_location_first_derivative<'py>(
-    py: Python<'py>,
-    points: PyReadonlyArray2<'py, f64>,
-    centers: PyReadonlyArray2<'py, f64>,
-    penalty_order: usize,
-    project_to_tangent: bool,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let jet = sphere_first_derivative_nd(
-        points.as_array(),
-        centers.as_array(),
-        penalty_order,
-        project_to_tangent,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
-}
-
-/// Closed-form `(N, num_basis, 1)` jet of the cyclic-B-spline basis w.r.t.
-/// the scalar latent coordinate. `t` is `(N, 1)`.
-#[pyfunction]
-fn periodic_bspline_input_location_first_derivative<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray2<'py, f64>,
-    data_range_left: f64,
-    data_range_right: f64,
-    degree: usize,
-    num_basis: usize,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let jet = periodic_bspline_first_derivative_nd(
-        t.as_array(),
-        (data_range_left, data_range_right),
-        degree,
-        num_basis,
-    )
-    .map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
-}
-
-/// Closed-form `(N, K_total, n_axes)` tensor-product B-spline derivative
-/// jet, via the product rule. `knots_concat` is the per-axis knot vectors
-/// flattened together; `knot_offsets` is `[0, len_axis_0, len_axis_0 +
-/// len_axis_1, ...]` (length `n_axes + 1`) — i.e. the standard CSR-style
-/// concat. `degrees` is per-axis.
-#[pyfunction]
-fn bspline_tensor_input_location_first_derivative<'py>(
-    py: Python<'py>,
-    t: PyReadonlyArray2<'py, f64>,
-    knots_concat: PyReadonlyArray1<'py, f64>,
-    knot_offsets: Vec<usize>,
-    degrees: Vec<usize>,
-) -> PyResult<Py<PyArray3<f64>>> {
-    let n_axes = degrees.len();
-    if knot_offsets.len() != n_axes + 1 {
-        return Err(py_value_error(format!(
-            "bspline_tensor_input_location_first_derivative: knot_offsets must have \
-             length n_axes + 1 = {}, got {}",
-            n_axes + 1,
-            knot_offsets.len()
-        )));
-    }
-    if t.as_array().ncols() != n_axes {
-        return Err(py_value_error(format!(
-            "bspline_tensor_input_location_first_derivative: t has {} cols but \
-             degrees has {} entries",
-            t.as_array().ncols(),
-            n_axes
-        )));
-    }
-    let knots_concat_view = knots_concat.as_array();
-    // Slice the concatenated knot vector into per-axis views.
-    let mut per_axis_views: Vec<ArrayView1<'_, f64>> = Vec::with_capacity(n_axes);
-    for a in 0..n_axes {
-        let lo = knot_offsets[a];
-        let hi = knot_offsets[a + 1];
-        if hi > knots_concat_view.len() || lo > hi {
-            return Err(py_value_error(format!(
-                "bspline_tensor_input_location_first_derivative: knot_offsets axis {a} \
-                 out of range (lo={lo}, hi={hi}, total={})",
-                knots_concat_view.len()
-            )));
-        }
-        per_axis_views.push(knots_concat_view.slice(s![lo..hi]));
-    }
-    let jet = bspline_tensor_first_derivative(t.as_array(), &per_axis_views, &degrees)
-        .map_err(basis_error_to_pyerr)?;
-    Ok(jet.into_pyarray(py).unbind())
 }
 
 // ===========================================================================
@@ -4477,7 +3237,7 @@ mod latent_analytic_penalty_gradient_tests {
     const N_CENTERS: usize = 5;
     const ARD: &str = r#"{"kind": "ard", "target": "t", "weight": 0.7}"#;
     const SPARSITY: &str =
-        r#"{"kind": "sparsity", "target": "t", "sparsity_kind": "smooth_l1", "weight": 0.4, "eps": 0.01}"#;
+        r#"{"kind": "sparsity", "target": "t", "weight": 0.4, "smoothing_eps": 0.01}"#;
     const SCAD: &str =
         r#"{"kind": "scad_mcp", "target": "t", "variant": "scad", "weight": 0.3, "gamma": 3.7}"#;
 
@@ -4761,7 +3521,7 @@ mod latent_analytic_penalty_gradient_tests {
     fn latent_fits_refuse_penalties_they_cannot_price_2933() {
         let f = fixture();
         let beta_tier = registry(Some(
-            r#"[{"kind": "nested_prefix", "target": "t", "prefix_sizes": [1], "shell_weights": [1.0], "tier": "beta"}]"#,
+            r#"[{"kind": "mechanism_sparsity", "target": "t", "feature_groups": [[0]]}]"#,
         ));
         let isometry = registry(Some(r#"[{"kind": "isometry", "target": "t", "weight": 1.0}]"#));
         let beta_gaussian = gaussian_forward(&f, f.t.view(), &beta_tier);

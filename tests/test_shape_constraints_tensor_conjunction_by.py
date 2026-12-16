@@ -95,25 +95,6 @@ def test_monotone_and_concave_conjunction_holds_both_properties() -> None:
     assert pred[-1] - pred[0] > 0.5
 
 
-def test_constraints_mapping_accepts_a_list_value() -> None:
-    rng = np.random.default_rng(12)
-    n = 300
-    x = rng.uniform(0.0, 1.0, n)
-    y = np.sqrt(x) + rng.normal(0.0, 0.15, n)
-    df = pd.DataFrame({"x": x, "y": y})
-    via_mapping = gamfit.fit(
-        df, "y ~ s(x)", constraints={"s(x)": ["monotone_increasing", "concave"]}
-    )
-    via_formula = gamfit.fit(df, "y ~ s(x, shape=[monotone_increasing, concave])")
-    grid = pd.DataFrame({"x": np.linspace(0.0, 1.0, 101)})
-    np.testing.assert_allclose(
-        np.asarray(via_mapping.predict(grid)),
-        np.asarray(via_formula.predict(grid)),
-        rtol=1e-8,
-        atol=1e-8,
-    )
-
-
 def test_every_factor_by_level_curve_satisfies_its_constraint() -> None:
     rng = np.random.default_rng(21)
     n_per = 250

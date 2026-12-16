@@ -1,12 +1,11 @@
 //! Isometric-log-ratio (ILR) charts and Aitchison compositional geometry, with
-//! per-row analytic Jacobians ("jets") for the torch autograd bridge.
+//! per-row analytic Jacobians ("jets") for automatic differentiation.
 //!
 //! The centered-log-ratio (CLR), additive-log-ratio (ALR), closure, and simplex
 //! Fréchet/log/exp primitives already live in [`super::simplex`]. This module
-//! adds the pieces the torch `gamfit.torch.geometry` surface needs on top of
-//! them — the ILR chart (Helmert/pivot orthonormal contrast basis), its inverse,
+//! adds the ILR chart (Helmert/pivot orthonormal contrast basis), its inverse,
 //! the ALR Aitchison Gram, and **value + row-wise Jacobian** kernels for every
-//! chart the torch autograd `Function`s differentiate through.
+//! chart an autograd caller differentiates through.
 //!
 //! ## Why the Jacobians live here
 //!

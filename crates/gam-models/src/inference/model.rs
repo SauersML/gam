@@ -949,24 +949,6 @@ impl PredictModelClass {
         }
     }
 
-    /// Which point-payload shape this class's prediction publishes, read by the
-    /// Python shaper instead of the class label: the estimand-explicit schema,
-    /// a transformation-normal conditional mean, or a Bernoulli marginal-slope
-    /// probability that is clipped to `(0, 1)`. Survival classes publish a
-    /// survival payload, never a point payload.
-    #[inline]
-    pub const fn point_shape(self) -> &'static str {
-        match self {
-            Self::TransformationNormal => "transformation_normal_mean",
-            Self::BernoulliMarginalSlope => "marginal_slope_probability",
-            Self::Survival => "survival",
-            Self::Standard
-            | Self::GaussianLocationScale
-            | Self::BinomialLocationScale
-            | Self::DispersionLocationScale => "estimand_explicit",
-        }
-    }
-
     #[inline]
     pub const fn name(self) -> &'static str {
         match self {
@@ -3336,18 +3318,6 @@ impl FittedModel {
     #[inline]
     pub fn estimator(&self) -> &FittedEstimator {
         &self.payload().estimator
-    }
-
-    /// Point-payload shape this model's prediction publishes. A joint expectile
-    /// fit publishes one curve per level (`expectile_curves`); every other
-    /// model publishes its class shape (`PredictModelClass::point_shape`).
-    pub fn prediction_point_shape(&self) -> &'static str {
-        match self.estimator() {
-            FittedEstimator::ExpectileLocationScale { .. } => "expectile_curves",
-            FittedEstimator::Likelihood | FittedEstimator::Expectile { .. } => {
-                self.predict_model_class().point_shape()
-            }
-        }
     }
 
     /// The column of this model's prediction table that holds its point: the class's, or the

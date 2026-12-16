@@ -8,15 +8,10 @@
 //!   ndarray re-exports the FFI boundary leans on.
 //! * [`ffi_errors`] — the canonical gamfit exception hierarchy and the typed
 //!   engine-error → Python-exception adaptors (issue #343).
-//!
-//! Analytic penalty JSON dispatch is shared through
-//! `build_analytic_penalty_registry_from_json`; the accepted descriptor kinds
-//! include `"nested_prefix"` for `NestedPrefixPenalty`.
 
 // Concern modules are grouped into a submodule tree on disk (issue #1521
-// navigability carve): `ffi/` (foundation prelude/errors + literal/JSON
-// helpers), `inference/` (inference instruments),
-// `io/` (summary render, competing-risks decode, survival-surface I/O),
+// navigability carve): `ffi/` (foundation prelude/errors), `inference/` (inference instruments),
+// `io/` (summary render, survival predictions, survival-surface I/O),
 // `sklearn/` (sklearn-compat metadata), and `manifold/` (manifold
 // descriptor `#[pyclass]`es alongside the geometry/posterior entrypoint
 // fragments). The five large engine-entrypoint files are `include!`d at the
@@ -39,7 +34,6 @@ mod test_support {
     }
 }
 mod event_history_ffi;
-mod term_realization_ffi;
 mod ffi;
 
 mod inference;
@@ -74,7 +68,7 @@ pub(crate) use ffi::ffi_prelude::*;
 // `crate::ffi_errors::…` module path, so the module itself needs no flat alias.
 pub(crate) use ffi::ffi_prelude;
 pub(crate) use inference::inference_instruments;
-pub(crate) use io::{summary_render, survival_surface_io};
+pub(crate) use io::{summary_render, survival_prediction, survival_surface_io};
 pub(crate) use manifold::manifold_pyclasses;
 pub(crate) use sklearn::sklearn_metadata;
 

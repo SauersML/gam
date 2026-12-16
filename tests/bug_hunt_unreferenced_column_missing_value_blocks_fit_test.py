@@ -177,7 +177,7 @@ def test_validate_formula_ignores_missing_values_in_unreferenced_columns() -> No
     validation = gamfit.validate_formula(
         _with_unreferenced_gap(np.nan), "y ~ s(x)", family="gaussian"
     )
-    assert validation["response_column"] == "y"
+    assert validation.response_column == "y"
 
 
 def test_arrow_nulls_in_unreferenced_columns_obey_the_same_projection_contract() -> None:
@@ -221,4 +221,4 @@ def test_arrow_nulls_in_unreferenced_columns_obey_the_same_projection_contract()
     validation = gamfit.validate_formula(
         training, "y ~ s(x)", family="gaussian"
     )
-    assert validation["response_column"] == "y"
+    assert validation.response_column == "y"

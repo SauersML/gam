@@ -4,7 +4,7 @@ The schedule was accepted end to end but never advanced: the per-penalty
 ``apply_schedule`` override macro was empty and nothing called it. A scheduled
 penalty therefore ran at ``w_start`` forever, silently replacing the
 descriptor's own ``weight``. The strength of an analytic penalty is its
-REML-selected log-weight (``weight="auto"``), so the unapplied schedule surface
+REML-selected log-weight (``learnable=True``), so the unapplied schedule surface
 was removed and passing one must fail loudly instead of being dropped.
 """
 

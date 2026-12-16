@@ -44,11 +44,11 @@ def test_an_independent_decoder_jacobian_gives_the_value_and_a_zero_target_gradi
     latents, penalties = _isometry_json(n_obs, latent_dim, p_out)
 
     value, grad_target, grad_rho, grad_jacobian = rust_module().analytic_penalty_value_grad(
-        latents, penalties, target, np.zeros(1), isometry_jacobian=jacobian
+        latents, penalties, target, None, isometry_jacobian=jacobian
     )
 
     assert value > 0.0
-    assert grad_rho[0] == pytest.approx(value, rel=1e-12)
+    assert np.asarray(grad_rho).size == 0  # its weight is a fixed gauge, not a coordinate
     np.testing.assert_array_equal(np.asarray(grad_target), np.zeros_like(target))
     assert grad_jacobian is not None
     assert np.abs(np.asarray(grad_jacobian)).max() > 0.0
@@ -70,7 +70,7 @@ def test_hvp_refuses_an_exact_isometry_hessian_without_the_third_decoder_jet() -
             penalties,
             target,
             direction,
-            np.zeros(1),
+            None,
             isometry_jacobian=jacobian,
             isometry_jacobian_second=motion,
         )
@@ -97,5 +97,5 @@ def test_the_latent_coordinate_fit_refuses_an_isometry_penalty_by_name() -> None
                     aux_prior={"u": t0, "family": "ridge", "strength": "auto"},
                 )
             },
-            penalties=[gamfit.penalties.IsometryPenalty(weight=10.0)],
+            penalties=[gamfit.penalties.IsometryPenalty(weight=10.0, target="t")],
         )

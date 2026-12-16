@@ -226,13 +226,11 @@ pub(crate) fn resolve_fit_request_config(
     if let Some(stage1) = json_config.ctn_stage1 {
         fit_config.ctn_stage1 = Some(stage1.into_recipe()?);
     }
-    if let Some(value) = json_config.frozen_ctn {
+    if let Some(text) = json_config.frozen_ctn {
         // The frozen CTN is a saved model document (`kind`, `version`, then the
         // model; #3350), so it is decoded through the one saved-model reader,
         // which refuses a foreign envelope by name and runs the save checks.
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|error| format!("invalid frozen CTN: {error}"))?;
-        let model = crate::inference::model::FittedModel::from_saved_bytes(&bytes)
+        let model = crate::inference::model::FittedModel::from_saved_bytes(text.as_bytes())
             .map_err(|error| format!("invalid frozen CTN: {error}"))?;
         fit_config.frozen_ctn = Some(crate::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
     }

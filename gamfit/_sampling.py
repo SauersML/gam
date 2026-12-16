@@ -7,35 +7,10 @@ stays a thin marshaling / repr / plotting layer.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping
 
 from ._summary import Summary, _ColumnarCoefficientRecords
-
-
-def _validated_link_spec(value: Any, *, source: str) -> str:
-    """Require the serialized identity of the fitted inverse link."""
-    if not isinstance(value, str) or not value:
-        raise ValueError(
-            f"{source} requires a non-empty JSON string in 'link_spec'; "
-            "a family_kind tag cannot reconstruct a parameterized fitted link"
-        )
-    try:
-        json.loads(value)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"{source} carries invalid link_spec JSON: {exc}") from exc
-    return value
-
-
-def _required_link_spec(payload: Mapping[str, Any], *, source: str) -> str:
-    try:
-        value = payload["link_spec"]
-    except KeyError as exc:
-        raise ValueError(
-            f"{source} is missing required 'link_spec' fitted-link identity"
-        ) from exc
-    return _validated_link_spec(value, source=source)
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -46,15 +21,6 @@ class PosteriorPredictive:
     mean: Any
     family_kind: str
     model_class: str
-    # Serialized parameterized inverse-link spec (JSON). Carries the per-fit
-    # state (skew/tail, mixture weights, latent SD) the bare ``family_kind`` tag
-    # drops, so the parameterized links' response-scale bands are exact
-    # (issue #1133). Required for standard and parameterized links alike so a
-    # payload always names its exact fitted response transform.
-    link_spec: str
-
-    def __post_init__(self) -> None:
-        _validated_link_spec(self.link_spec, source="PosteriorPredictive")
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -69,20 +35,9 @@ class PosteriorPredictive:
         return int(self.eta.shape[1])
 
     def summary(self, level: float = 0.95) -> dict[str, Any]:
-        """Collapse fitted-mean draws to per-row credible bands.
-
-        Dispatches to ``posterior_draw_bands`` in Rust. Both matrices already
-        come from the model-class-specific prediction kernel, so the reducer
-        owns only posterior means and quantiles. The response-scale keys are
-        ``posterior_mean`` / ``posterior_mean_lower`` / ``posterior_mean_upper``:
-        the draw average IS the posterior mean of the response, so it carries
-        the same name as ``Model.predict``'s default estimand (#2785).
-        """
-        import numpy as np
-
-        eta = np.ascontiguousarray(np.asarray(self.eta, dtype=np.float64))
-        mean = np.ascontiguousarray(np.asarray(self.mean, dtype=np.float64))
-        return _call("posterior_draw_bands", eta, mean, float(level))
+        """Each row's posterior mean and credible band, named as in
+        :meth:`PosteriorSamples.predict`."""
+        return _call("posterior_draw_bands", self.eta, self.mean, float(level))
 
     def __repr__(self) -> str:
         return (
@@ -116,23 +71,6 @@ class SamplingConfig:
         }
 
 
-def _config_from_payload(cfg: Mapping[str, Any]) -> SamplingConfig:
-    return SamplingConfig(
-        n_samples=int(cfg.get("n_samples", 0)),
-        n_warmup=int(cfg.get("n_warmup", 0)),
-        n_chains=int(cfg.get("n_chains", 0)),
-        seed=int(cfg.get("seed", 0)),
-    )
-
-
-def _coefficient_names(raw_names: Any, n_coeffs: int) -> tuple[str, ...]:
-    raw = _call(
-        "posterior_coefficient_names_json",
-        json.dumps({"coefficient_names": raw_names, "n_coeffs": int(n_coeffs)}),
-    )
-    return tuple(json.loads(raw))
-
-
 @dataclass(frozen=True, eq=False, slots=True)
 class PosteriorSamples:
     samples: Any
@@ -151,14 +89,11 @@ class PosteriorSamples:
     model_class: str
     family_kind: str
     config: SamplingConfig
-    # Serialized exact inverse-link identity (JSON); see PosteriorPredictive.
-    link_spec: str
     # Compiled fitted model (the ``Model``'s Rust handle) that drew these samples.
     _model: Any = field(repr=False, compare=False, default=None)
     _name_index: Mapping[str, int] = field(repr=False, compare=False, default_factory=dict)
 
     def __post_init__(self) -> None:
-        _validated_link_spec(self.link_spec, source="PosteriorSamples")
         object.__setattr__(
             self,
             "_name_index",
@@ -167,30 +102,15 @@ class PosteriorSamples:
 
     @classmethod
     def from_ffi_payload(cls, payload: Mapping[str, Any], *, model: Any = None) -> "PosteriorSamples":
-        import numpy as np
-        p = payload
-        samples = np.asarray(p["samples"], dtype=np.float64)
-        # allow-list (a): FFI input validation
-        if samples.ndim != 2:
-            raise ValueError(
-                f"FFI sample payload must be a 2-D draw matrix; got shape {samples.shape}"
-            )
-        samples = np.ascontiguousarray(samples)
-        nc = int(samples.shape[1])
-        names = _coefficient_names(p.get("coefficient_names", []), nc)
-        return cls(samples=samples, coefficient_names=names,
-                   mean=np.asarray(p.get("posterior_mean", []), dtype=float),
-                   std=np.asarray(p.get("posterior_std", []), dtype=float),
-                   rhat=float(p["rhat"]), ess=float(p["ess"]), converged=bool(p["converged"]),
-                   method=str(p["method"]),
-                   acceptance_rate=(None if p["acceptance_rate"] is None
-                                    else float(p["acceptance_rate"])),
-                   exact=bool(p["exact"]),
-                   covariance_source=str(p["covariance_source"]),
-                   model_class=str(p.get("model_class", "standard")),
-                   family_kind=str(p.get("family_kind", "identity")),
-                   link_spec=_required_link_spec(p, source="FFI sample payload"),
-                   config=_config_from_payload(p.get("config", {})), _model=model)
+        fields = dict(payload)
+        return cls(
+            coefficient_names=tuple(fields.pop("coefficient_names")),
+            mean=fields.pop("posterior_mean"),
+            std=fields.pop("posterior_std"),
+            config=SamplingConfig(**fields.pop("config")),
+            _model=model,
+            **fields,
+        )
 
     @property
     def n_draws(self) -> int: return int(self.samples.shape[0])
@@ -225,24 +145,12 @@ class PosteriorSamples:
         return pd.DataFrame(self.samples, columns=list(self.coefficient_names))
 
     def interval(self, level: float = 0.95) -> Any:
-        import numpy as np
-        samples = np.ascontiguousarray(np.asarray(self.samples, dtype=np.float64))
-        return np.asarray(
-            _call("posterior_credible_interval", samples, float(level)), dtype=float
-        )
+        return _call("posterior_credible_interval", self.samples, float(level))
 
     def summary(self, level: float = 0.95) -> Summary:
-        import numpy as np
-
         credible_level = float(level)
-        posterior_mean = np.ascontiguousarray(np.asarray(self.mean, dtype=np.float64))
-        posterior_std = np.ascontiguousarray(np.asarray(self.std, dtype=np.float64))
-        intervals = self.interval(credible_level)
         coefficients = _ColumnarCoefficientRecords(
-            self.coefficient_names,
-            posterior_mean,
-            posterior_std,
-            intervals,
+            self.coefficient_names, self.mean, self.std, self.interval(credible_level)
         )
         return Summary.from_dict({
             "kind": "posterior_samples",
@@ -254,24 +162,18 @@ class PosteriorSamples:
             "family_kind": self.family_kind,
             "n_draws": self.n_draws,
             "n_coeffs": self.n_coeffs,
-            "rhat": float(self.rhat),
-            "ess": float(self.ess),
-            "converged": bool(self.converged),
+            "rhat": self.rhat,
+            "ess": self.ess,
+            "converged": self.converged,
             "credible_interval": credible_level,
             "config": self.config.to_dict(),
             "coefficients": coefficients,
         })
 
-    def _need_model(self) -> None:
-        # allow-list (a): FFI input validation
-        if self._model is None:
-            raise RuntimeError("PosteriorSamples has no model context; predict requires the original Model. "
-                               "Re-sample via Model.sample(...) or use Model.predict(...) directly.")
-
-    def _normalize(self, new_data: Any) -> tuple[Any, Any]:
+    def _predict(self, binding: str, new_data: Any, *args: Any) -> Any:
         from ._tables import normalize_table
-        headers, rows, _ = normalize_table(new_data)
-        return headers, rows
+        headers, rows, _ = normalize_table(new_data, columns=self._model.training_headers)
+        return _call(binding, self._model, headers, rows, self.samples, *args)
 
     def predict(self, new_data: Any, *, level: float = 0.95) -> dict[str, Any]:
         """Posterior predictive bands for ``new_data``.
@@ -285,43 +187,10 @@ class PosteriorSamples:
         schema (#2785) — the draw average is the posterior mean of the
         response — and no engine-internal ``eta`` key is exposed.
         """
-        import numpy as np
-        self._need_model()
-        h, r = self._normalize(new_data)
-        samples = np.ascontiguousarray(np.asarray(self.samples, dtype=np.float64))
-        return _call(
-            "posterior_predict_bands_table", self._model, h, r, samples, float(level)
-        )
+        return self._predict("posterior_predict_bands_table", new_data, float(level))
 
     def predict_draws(self, new_data: Any) -> PosteriorPredictive:
-        import numpy as np
-        eta, mean, family_kind, model_class, link_spec = (
-            self._posterior_predict_matrices(new_data)
-        )
-        return PosteriorPredictive(eta=np.asarray(eta, dtype=float),
-                                   mean=np.asarray(mean, dtype=float),
-                                   family_kind=family_kind, model_class=model_class,
-                                   link_spec=link_spec)
-
-    def _posterior_predict_matrices(
-        self, new_data: Any
-    ) -> tuple[Any, Any, str, str, str]:
-        import numpy as np
-        self._need_model()
-        h, r = self._normalize(new_data)
-        samples = np.ascontiguousarray(np.asarray(self.samples, dtype=np.float64))
-        p = _call("posterior_predict_table", self._model, h, r, samples)
-        eta = np.asarray(p["eta"], dtype=float)
-        mean = np.asarray(p["mean"], dtype=float)
-        # allow-list (a): FFI input validation
-        if eta.ndim != 2 or mean.ndim != 2 or eta.shape != mean.shape:
-            raise ValueError(
-                "posterior predict FFI payload must contain same-shaped 2-D eta "
-                f"and mean matrices; got eta={eta.shape}, mean={mean.shape}"
-            )
-        link_spec = _required_link_spec(p, source="FFI posterior-predict payload")
-        return (eta, mean, str(p.get("family_kind", self.family_kind)),
-                str(p.get("model_class", self.model_class)), link_spec)
+        return PosteriorPredictive(**self._predict("posterior_predict_table", new_data))
 
     def plot_trace(self, *, coefficients: Any = None, max_panels: int = 8) -> Any:
         from ._matplotlib import pyplot
@@ -329,19 +198,18 @@ class PosteriorSamples:
         import pandas as pd
 
         plt = pyplot()
-        selection = json.loads(_call(
-            "posterior_trace_selection_json",
-            json.dumps({
-                "coefficient_names": self.coefficient_names,
-                "coefficients": coefficients,
-                "max_panels": int(max_panels),
-            }),
-        ))
-        labels = list(selection["labels"])
-        data = np.asarray(self.samples, dtype=float)[:, np.asarray(selection["indices"], dtype=int)]
-        n = len(labels)
+        if coefficients is None:
+            coefficients = self.coefficient_names[:max_panels]
+        elif np.ndim(coefficients) == 0:
+            coefficients = [coefficients]
+        names = [
+            key if isinstance(key, str) else self.coefficient_names[key] for key in coefficients
+        ]
+        if not names:
+            raise ValueError("plot_trace: no coefficients selected")
+        frame = pd.DataFrame({name: self[name] for name in names})
+        n = frame.shape[1]
         fig, axes_arr = plt.subplots(n, 2, figsize=(10, 2.2 * n), squeeze=False)
-        frame = pd.DataFrame(data, columns=labels)
         frame.plot(ax=axes_arr[:, 0], subplots=True, legend=False, color="#1d4ed8", linewidth=0.7)
         frame.plot(
             kind="hist",

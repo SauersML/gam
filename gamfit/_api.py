@@ -10,20 +10,18 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, overload
 from ._binding import RustExtensionUnavailableError, extension_status
 from ._binding import rust_module as rust_module
 from ._calibrated_slope import CtnStage1 as CtnStage1
-from ._calibrated_slope import normalize_ctn_stage1
-from ._cuda import cuda_diagnostics as _cuda_diagnostics
-from ._cuda import cuda_subprocess_env as _cuda_subprocess_env
-from ._cuda import cuda_subprocess_library_dirs as _cuda_subprocess_library_dirs
-from ._cuda import format_cuda_diagnostics as _format_cuda_diagnostics
 from ._exceptions import map_exception
+from ._fit_request import fit_request, fit_table, penalty_documents
 from ._model import Model
-from ._reml_common import check_forward_state, coerce_grad_payload
 from ._response_geometry import ResponseGeometryModel, fit_response_geometry
 from ._tables import normalize_table
 from ._validation import FormulaValidation
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
+    from ._fit_request import FitOptions, ScalarFitOptions
     from ._joint_events import JointEventModel
     from ._model import MultinomialModel
 
@@ -238,8 +236,8 @@ def build_info() -> dict[str, Any]:
           commit's engine; None when ``commit`` is None.
         - ``model_payload_version`` (int): the saved-model format this engine
           writes. A model saved with a newer payload version is refused by name.
-        - ``capabilities`` and ``supported_model_classes`` (lists of str), and
-          ``cuda_diagnostics`` (dict).
+        - ``supported_model_classes`` (list of str) and ``cuda_diagnostics``
+          (dict).
 
         When the extension did not load, ``reason`` describes why.
 
@@ -250,181 +248,6 @@ def build_info() -> dict[str, Any]:
     True
     """
     return extension_status()
-
-
-def cuda_diagnostics() -> dict[str, object]:
-    """Return CUDA loader diagnostics without forcing Rust GPU dispatch.
-
-    Returns
-    -------
-    dict
-        Loader paths, discovered CUDA libraries, and availability flags.
-    """
-
-    return _cuda_diagnostics()
-
-
-def cuda_subprocess_library_dirs() -> tuple[str, ...]:
-    """Return packaged CUDA wheel library directories for subprocess launchers."""
-
-    return _cuda_subprocess_library_dirs()
-
-
-def cuda_subprocess_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return ``env`` with packaged CUDA wheel dirs prepended to ``LD_LIBRARY_PATH``.
-
-    Parameters
-    ----------
-    env:
-        Base environment mapping. ``None`` starts from an empty mapping.
-    """
-
-    return _cuda_subprocess_env(env)
-
-
-def format_cuda_diagnostics() -> str:
-    """Return CUDA loader diagnostics as stable, grep-friendly text."""
-
-    return _format_cuda_diagnostics()
-
-
-def _build_fit_payload(
-    *,
-    family: str = "auto",
-    negative_binomial_theta: float | None = None,
-    expectile_tau: float | Sequence[float] | None = None,
-    offset: str | None = None,
-    weights: str | None = None,
-    transformation_normal: bool | None = None,
-    transformation_normal_stage1: Any | None = None,
-    survival_likelihood: str | None = None,
-    survival_time_anchor: float | None = None,
-    baseline_target: str | None = None,
-    baseline_scale: float | None = None,
-    baseline_shape: float | None = None,
-    baseline_rate: float | None = None,
-    baseline_makeham: float | None = None,
-    z_column: str | None = None,
-    link: str | None = None,
-    slope_formula: str | None = None,
-    frailty_kind: str | None = None,
-    frailty_sd: float | None = None,
-    hazard_loading: str | None = None,
-    scale_dimensions: bool | None = None,
-    firth: bool | None = None,
-    noise_formula: str | None = None,
-    noise_offset: str | None = None,
-    flexible_link: bool | None = None,
-    precision_hyperpriors: Any | None = None,
-    latents: Mapping[str, Any] | None = None,
-    penalties: Sequence[Any] | None = None,
-    smooths: Mapping[Any, Any] | None = None,
-    config: dict[str, Any] | None = None,
-    residual_columns: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    normalized_latents = _normalize_latents(latents)
-    payload: dict[str, Any] = {
-        "family": family,
-        "offset": offset,
-        "weights": weights,
-    }
-    if transformation_normal_stage1 is not None:
-        if isinstance(transformation_normal_stage1, Model):
-            payload["frozen_ctn"] = json.loads(transformation_normal_stage1.dumps())
-        else:
-            recipe = normalize_ctn_stage1(transformation_normal_stage1)
-            payload["ctn_stage1"] = recipe.native_document()
-    kwarg_items: dict[str, Any] = {
-        "negative_binomial_theta": negative_binomial_theta,
-        # One level, or a strictly increasing sequence fitted jointly; a
-        # sequence rides the JSON document as a list.
-        "expectile_tau": (
-            expectile_tau
-            if expectile_tau is None or isinstance(expectile_tau, (int, float))
-            else [float(tau) for tau in expectile_tau]
-        ),
-        "transformation_normal": transformation_normal,
-        "survival_likelihood": survival_likelihood,
-        "survival_time_anchor": survival_time_anchor,
-        "baseline_target": baseline_target,
-        "baseline_scale": baseline_scale,
-        "baseline_shape": baseline_shape,
-        "baseline_rate": baseline_rate,
-        "baseline_makeham": baseline_makeham,
-        "z_column": z_column,
-        "residual_columns": (
-            None if residual_columns is None else [str(name) for name in residual_columns]
-        ),
-        "link": link,
-        "slope_formula": slope_formula,
-        "frailty_kind": frailty_kind,
-        "frailty_sd": frailty_sd,
-        "hazard_loading": hazard_loading,
-        "scale_dimensions": scale_dimensions,
-        "firth": firth,
-        "noise_formula": noise_formula,
-        "noise_offset": noise_offset,
-        "flexible_link": flexible_link,
-        "precision_hyperpriors": precision_hyperpriors,
-        # Key names of `FitRequestConfigDocument`, which refuses unknown fields.
-        "latent_coordinates": normalized_latents,
-        "analytic_penalties": _normalize_penalties(penalties),
-        "smooth_descriptors": _normalize_smooths(smooths),
-    }
-    for key, value in kwarg_items.items():
-        if value is not None:
-            payload[key] = value
-    if config:
-        # A request field with a dedicated keyword has exactly one spelling.
-        keyword_for = {key: key for key in kwarg_items}
-        keyword_for.update(
-            family="family",
-            offset="offset",
-            weights="weights",
-            ctn_stage1="transformation_normal_stage1",
-            frozen_ctn="transformation_normal_stage1",
-            latent_coordinates="latents",
-            analytic_penalties="penalties",
-            smooth_descriptors="smooths",
-            response_geometry="response_geometry",
-            response_columns="response_columns",
-            response_coordinates="response_coordinates",
-            response_reference="response_reference",
-        )
-        for key, value in config.items():
-            if key in keyword_for:
-                raise ValueError(
-                    f"config[{key!r}] duplicates the {keyword_for[key]}= keyword; "
-                    "pass the keyword instead"
-                )
-            payload[key] = _jsonable_array(value)
-    return payload
-
-
-# The :func:`fit` inputs that act outside its request document.
-_NON_DOCUMENT_FIT_KWARGS = (
-    "constraints",
-    "warm_start_from",
-    "fisher_rao_w",
-    "response_geometry",
-    "response_columns",
-    "response_coordinates",
-    "response_reference",
-)
-
-
-def _fit_request_document(fit_kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """The request document :func:`fit` would build from ``fit_kwargs``, for an
-    entry point that fits several models from one request (topology selection).
-
-    The inputs that never reach the document are refused by name.
-    """
-    for name in _NON_DOCUMENT_FIT_KWARGS:
-        if fit_kwargs.get(name) is not None:
-            raise ValueError(f"{name} is not supported by topology selection")
-    return _build_fit_payload(
-        **{key: value for key, value in fit_kwargs.items() if key not in _NON_DOCUMENT_FIT_KWARGS}
-    )
 
 
 def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
@@ -439,174 +262,9 @@ def _warm_start_model_bytes(warm_start_from: Any) -> bytes | None:
     return bytes(warm_start_from._model_bytes)
 
 
-def _jsonable_array(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, (Path,)):
-        return str(value)
-    if hasattr(value, "to_rust_descriptor"):
-        return _jsonable_array(value.to_rust_descriptor())
-    if hasattr(value, "_to_rust_payload"):
-        return _jsonable_array(value._to_rust_payload())
-    if isinstance(value, Mapping):
-        return {str(k): _jsonable_array(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable_array(v) for v in value]
-    import numpy as np
-
-    try:
-        arr = np.asarray(value, dtype=float)
-    except (TypeError, ValueError) as exc:
-        raise TypeError(
-            f"cannot serialize config value of type {type(value).__name__} as JSON"
-        ) from exc
-    if not np.all(np.isfinite(arr)):
-        raise ValueError("numeric config arrays must contain only finite values")
-    return arr.tolist()
-
-
-def _normalize_latents(latents: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    if latents is None:
-        return None
-    out: dict[str, Any] = {}
-    for name, latent in latents.items():
-        raw = {
-            "name": getattr(latent, "name", None) or str(name),
-            "n": int(getattr(latent, "n")),
-            "d": int(getattr(latent, "d")),
-            "init": _jsonable_array(getattr(latent, "init", "pca")),
-            "manifold": _jsonable_array(getattr(latent, "manifold", "auto")),
-            "retraction": _jsonable_array(getattr(latent, "retraction", "euclidean")),
-            "aux_prior": _jsonable_array(getattr(latent, "aux_prior", None)),
-            "dim_selection": bool(getattr(latent, "dim_selection", False)),
-        }
-        out[str(name)] = {k: v for k, v in raw.items() if v is not None}
-    return out
-
-
-def _normalize_smooths(
-    smooths: Mapping[Any, Any] | None,
-) -> dict[str, dict[str, Any]] | None:
-    """Serialize ``smooths={symbol: BasisDescriptor}`` to the Rust bridge form.
-
-    Keys may be either a single column name (``"x"``) or a tuple of column
-    names for multivariate smooths (``("lat", "lon")``); the latter is
-    normalized to a comma-joined string so the Rust side can deserialize
-    into a plain ``BTreeMap<String, _>``. Values must implement
-    :meth:`Smooth.to_rust_descriptor`; arrays inside the descriptor (centers
-    matrices, knot vectors) are pre-flattened to JSON-able nested lists.
-    """
-    if smooths is None:
-        return None
-    if not isinstance(smooths, Mapping):
-        raise TypeError(
-            "smooths must be a mapping of formula symbol -> Smooth descriptor"
-        )
-    from .smooth import Smooth as _Smooth
-
-    out: dict[str, dict[str, Any]] = {}
-    for raw_key, descriptor in smooths.items():
-        if isinstance(raw_key, (tuple, list)):
-            key = ",".join(str(v).strip() for v in raw_key)
-        else:
-            key = str(raw_key).strip()
-        if not key:
-            raise ValueError("smooths keys must be non-empty symbols")
-        if not isinstance(descriptor, _Smooth):
-            raise TypeError(
-                f"smooths[{key!r}] must be a gamfit.smooth.Smooth descriptor "
-                f"(Duchon / Matern / MeasureJet / Sphere / BSpline / "
-                f"TensorBSpline / Pca / PeriodicSplineCurve / Categorical), "
-                f"got {type(descriptor).__name__}"
-            )
-        by = getattr(descriptor, "by", None)
-        if by is not None and not isinstance(by, str):
-            # On the formula `smooths={}` descriptor path the gating variable
-            # is named by data-frame column (resolved to a `by_col` in the Rust
-            # merge, identical to `s(x, by=g)`). A raw per-row `by` *array* is
-            # the contract of the primitive numpy API (`gamfit.basis.duchon_basis`,
-            # ... — `crates/gam-pyffi/src/model_ffi.rs`), which has no data
-            # frame to name. Reject it loudly here rather than mis-serialize.
-            raise ValueError(
-                f"smooths[{key!r}]: by= on the smooths={{}} descriptor path must "
-                f"be the *name* of a data-frame column (the gating variable), "
-                f"e.g. Duchon(..., by='g'); got {type(by).__name__}. Raw per-row "
-                f"by arrays are supported only on the primitive numpy API."
-            )
-        payload = descriptor.to_rust_descriptor()
-        if not isinstance(payload, Mapping):
-            raise TypeError(
-                f"{type(descriptor).__name__}.to_rust_descriptor() must return a "
-                f"mapping; got {type(payload).__name__}"
-            )
-        payload = dict(payload)
-        payload.setdefault("vars", [v.strip() for v in key.split(",")])
-        out[key] = payload
-    return out
-
-
-def _normalize_penalties(
-    penalties: Sequence[Any] | None,
-) -> list[dict[str, Any]] | None:
-    if penalties is None:
-        return None
-    if isinstance(penalties, (str, bytes)) or not isinstance(penalties, Sequence):
-        raise TypeError("penalties must be a sequence of analytic penalty wrappers")
-    from .smooth import Smooth as _Smooth
-
-    out: list[dict[str, Any]] = []
-    for index, penalty in enumerate(penalties):
-        if isinstance(penalty, _Smooth):
-            # `penalties=` is reserved for analytic penalty wrappers that
-            # target latent blocks (OrthogonalityPenalty, ARDPenalty,
-            # SparsityPenalty, ...). Smooth descriptors (Duchon, Matern,
-            # Sphere, ...) describe formula *terms*, not latent-block
-            # penalties, so they belong on the sibling ``smooths=`` kwarg
-            # (gam issue #315). Point users at it instead of dropping the
-            # value silently.
-            raise TypeError(
-                f"penalties[{index}] is a {type(penalty).__name__} smooth "
-                "descriptor; pass it via the `smooths=` kwarg of fit() "
-                "instead. `penalties=` is for analytic penalty wrappers "
-                "targeting latent blocks (OrthogonalityPenalty, ARDPenalty, "
-                "SparsityPenalty, ...). Example: "
-                f"`fit(df, formula, smooths={{<symbol>: {type(penalty).__name__}(...)}})`."
-            )
-        if hasattr(penalty, "to_rust_descriptor"):
-            descriptor = penalty.to_rust_descriptor()
-        elif hasattr(penalty, "_to_rust_payload"):
-            descriptor = penalty._to_rust_payload()
-        elif isinstance(penalty, Mapping):
-            descriptor = dict(penalty)
-        else:
-            raise TypeError(
-                f"penalties[{index}] must expose to_rust_descriptor() or be a mapping"
-            )
-        out.append(_jsonable_array(descriptor))
-    return out
-
-
-def _normalize_penalty_descriptors(penalties: Sequence[Any] | None) -> str | None:
-    """JSON text of the analytic-penalty descriptors, the form the latent fit
-    entry points take as ``analytic_penalties``."""
-    if penalties is None:
-        return None
-    if isinstance(penalties, (str, bytes)) or not isinstance(penalties, Sequence):
-        raise TypeError("penalties must be a sequence of analytic penalty wrappers")
-    out: list[dict[str, Any]] = []
-    for index, penalty in enumerate(penalties):
-        if hasattr(penalty, "to_rust_descriptor"):
-            descriptor = penalty.to_rust_descriptor()
-        elif hasattr(penalty, "_to_rust_payload"):
-            descriptor = penalty._to_rust_payload()
-        elif isinstance(penalty, Mapping):
-            descriptor = dict(penalty)
-        else:
-            raise TypeError(
-                f"penalties[{index}] must expose to_rust_descriptor() or be a mapping"
-            )
-        out.append(_jsonable_array(descriptor))
-    return json.dumps(out)
+def _penalties_json(penalties: Sequence[Any] | None) -> str | None:
+    """The form the latent fit entry points take as ``analytic_penalties``."""
+    return None if penalties is None else json.dumps(penalty_documents(penalties))
 
 
 def _normalize_aux_strength(value: Any) -> float | None:
@@ -656,43 +314,10 @@ def fit(
     formula: str,
     *,
     family: MultinomialFamily,
-    negative_binomial_theta: float | None = ...,
-    expectile_tau: float | None = ...,
-    offset: str | None = ...,
-    weights: str | None = ...,
-    transformation_normal: bool | None = ...,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = ...,
-    survival_likelihood: str | None = ...,
-    survival_time_anchor: float | None = ...,
-    baseline_target: str | None = ...,
-    baseline_scale: float | None = ...,
-    baseline_shape: float | None = ...,
-    baseline_rate: float | None = ...,
-    baseline_makeham: float | None = ...,
-    z_column: str | None = ...,
-    residual_columns: Sequence[str] | None = ...,
-    link: str | None = ...,
-    slope_formula: str | None = ...,
-    frailty_kind: str | None = ...,
-    frailty_sd: float | None = ...,
-    hazard_loading: str | None = ...,
-    scale_dimensions: bool | None = ...,
-    firth: bool | None = ...,
-    noise_formula: str | None = ...,
-    noise_offset: str | None = ...,
-    flexible_link: bool | None = ...,
     warm_start_from: None = ...,
-    precision_hyperpriors: Any | None = ...,
-    constraints: Mapping[str, Any] | None = ...,
     response_geometry: None = ...,
-    response_columns: list[str] | tuple[str, ...] | None = ...,
-    response_coordinates: str | None = ...,
-    response_reference: int | None = ...,
     fisher_rao_w: Any | None = ...,
-    latents: Mapping[str, Any] | None = ...,
-    penalties: Sequence[Any] | None = ...,
-    smooths: Mapping[Any, Any] | None = ...,
-    config: dict[str, Any] | None = ...,
+    **options: Unpack[ScalarFitOptions],
 ) -> MultinomialModel: ...
 
 
@@ -702,43 +327,10 @@ def fit(
     formula: str,
     *,
     family: str = ...,
-    negative_binomial_theta: float | None = ...,
-    expectile_tau: float | Sequence[float] | None = ...,
-    offset: str | None = ...,
-    weights: str | None = ...,
-    transformation_normal: bool | None = ...,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = ...,
-    survival_likelihood: str | None = ...,
-    survival_time_anchor: float | None = ...,
-    baseline_target: str | None = ...,
-    baseline_scale: float | None = ...,
-    baseline_shape: float | None = ...,
-    baseline_rate: float | None = ...,
-    baseline_makeham: float | None = ...,
-    z_column: str | None = ...,
-    residual_columns: Sequence[str] | None = ...,
-    link: str | None = ...,
-    slope_formula: str | None = ...,
-    frailty_kind: str | None = ...,
-    frailty_sd: float | None = ...,
-    hazard_loading: str | None = ...,
-    scale_dimensions: bool | None = ...,
-    firth: bool | None = ...,
-    noise_formula: str | None = ...,
-    noise_offset: str | None = ...,
-    flexible_link: bool | None = ...,
     warm_start_from: Model | None = ...,
-    precision_hyperpriors: Any | None = ...,
-    constraints: Mapping[str, Any] | None = ...,
     response_geometry: None = ...,
-    response_columns: list[str] | tuple[str, ...] | None = ...,
-    response_coordinates: str | None = ...,
-    response_reference: int | None = ...,
     fisher_rao_w: Any | None = ...,
-    latents: Mapping[str, Any] | None = ...,
-    penalties: Sequence[Any] | None = ...,
-    smooths: Mapping[Any, Any] | None = ...,
-    config: dict[str, Any] | None = ...,
+    **options: Unpack[ScalarFitOptions],
 ) -> Model: ...
 
 
@@ -748,43 +340,12 @@ def fit(
     formula: str,
     *,
     family: str = ...,
-    negative_binomial_theta: float | None = ...,
-    expectile_tau: float | Sequence[float] | None = ...,
-    offset: str | None = ...,
-    weights: str | None = ...,
-    transformation_normal: bool | None = ...,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = ...,
-    survival_likelihood: str | None = ...,
-    survival_time_anchor: float | None = ...,
-    baseline_target: str | None = ...,
-    baseline_scale: float | None = ...,
-    baseline_shape: float | None = ...,
-    baseline_rate: float | None = ...,
-    baseline_makeham: float | None = ...,
-    z_column: str | None = ...,
-    residual_columns: Sequence[str] | None = ...,
-    link: str | None = ...,
-    slope_formula: str | None = ...,
-    frailty_kind: str | None = ...,
-    frailty_sd: float | None = ...,
-    hazard_loading: str | None = ...,
-    scale_dimensions: bool | None = ...,
-    firth: bool | None = ...,
-    noise_formula: str | None = ...,
-    noise_offset: str | None = ...,
-    flexible_link: bool | None = ...,
-    warm_start_from: Model | None = ...,
-    precision_hyperpriors: Any | None = ...,
-    constraints: Mapping[str, Any] | None = ...,
     response_geometry: str,
-    response_columns: list[str] | tuple[str, ...] | None = ...,
+    response_columns: Sequence[str],
     response_coordinates: str | None = ...,
     response_reference: int | None = ...,
     fisher_rao_w: Any | None = ...,
-    latents: Mapping[str, Any] | None = ...,
-    penalties: Sequence[Any] | None = ...,
-    smooths: Mapping[Any, Any] | None = ...,
-    config: dict[str, Any] | None = ...,
+    **options: Unpack[ScalarFitOptions],
 ) -> ResponseGeometryModel: ...
 
 
@@ -820,7 +381,6 @@ def fit(
     flexible_link: bool | None = None,
     warm_start_from: Model | None = None,
     precision_hyperpriors: Any | None = None,
-    constraints: Mapping[str, Any] | None = None,
     response_geometry: str | None = None,
     response_columns: list[str] | tuple[str, ...] | None = None,
     response_coordinates: str | None = None,
@@ -1023,29 +583,6 @@ def fit(
         not use it. The model notes say which. A model of another formula, or
         one recording no point (fitted before this version: refit it), is
         refused by name.
-    constraints:
-        Optional mapping of smooth-term text to a shape-constraint kind.
-        Keys are the literal smooth term as it appears in ``formula`` (e.g.
-        ``"s(x)"`` or ``"s(x, k=12)"``; whitespace differences are ignored).
-        Values take the same forms as ``shape=`` in the formula: one of
-        ``"monotone_increasing"``, ``"monotone_decreasing"``, ``"convex"``,
-        ``"concave"``, or ``"none"`` / ``None`` for the default
-        unconstrained fit; a list of atoms that must all hold
-        (``["monotone_increasing", "concave"]``); or, for a ``te()`` term,
-        one entry per margin (``["monotone_increasing", None]``). The
-        mapping is rewritten into the formula option ``shape=...``. The
-        constraint is exact on the B-spline control polygon (``β = C·γ``
-        with ``γ ≥ 0`` for one shape, inequality rows ``A·β ≥ 0`` for a list
-        or a tensor margin), so it holds everywhere on the knot range, and
-        the term stays centred like an unconstrained smooth. Supported on
-        open 1-D B-spline ``s(x)`` smooths, ``te()`` tensor products of
-        them, and either of those with ``by=``; see ``docs/formulas.md``
-        (Shape-constrained smooths) and ``Smooth.shape_constraint``.
-
-        Example::
-
-            gamfit.fit(df, "y ~ s(x)",
-                       constraints={"s(x)": "monotone_increasing"})
     config:
         Request fields that have no dedicated keyword, such as
         ``group_metadata``. A key that
@@ -1056,17 +593,8 @@ def fit(
         standard workflow maps the named formula smooth onto the latent
         coordinate matrix and optimizes it jointly with the REML parameters.
     penalties:
-        Analytic penalty wrappers such as :class:`gamfit.penalties.OrthogonalityPenalty`
-        or :class:`gamfit.penalties.ARDPenalty`, targeted at latent block names declared
-        in ``latents``. The Rust-backed public wrappers also
-        include the SAE/assignment family
-        (:class:`gamfit.penalties.SoftmaxAssignmentSparsityPenalty`,
-        :class:`gamfit.penalties.OrderedBetaBernoulliPenalty`,
-        :class:`gamfit.penalties.TopKActivationPenalty`,
-        :class:`gamfit.penalties.SmoothThresholdPenalty`) and newer structured penalties such
-        as :class:`gamfit.penalties.ScadMcpPenalty` and
-        :class:`gamfit.penalties.NuclearNormPenalty`. ``penalties=`` is not for smooth
-        basis descriptors; pass those through ``smooths=``.
+        Penalties on the latent blocks declared in ``latents``, from
+        :mod:`gamfit.penalties`.
     smooths:
         Optional mapping from formula symbol to :class:`gamfit.smooth.Smooth`
         basis descriptor (``Duchon``, ``Matern``, ``MeasureJet``, ``Sphere``,
@@ -1116,22 +644,6 @@ def fit(
         Rust engine errors are mapped into the typed gamfit exception
         hierarchy.
     """
-    if constraints and response_geometry is not None:
-        raise ValueError("constraints is not supported with response_geometry")
-    if constraints:
-        # Alias normalization, smooth-term scanning, and the `shape=` rewrite all
-        # live in Rust (`gam::terms::smooth::apply_shape_constraints_to_formula`);
-        # Python only marshals the mapping across the FFI.
-        from .smooth import shape_constraint_text
-
-        try:
-            formula = rust_module().apply_shape_constraints_to_formula(
-                formula,
-                [(str(k), shape_constraint_text(v)) for k, v in constraints.items()],
-            )
-        except Exception as exc:
-            raise map_exception(exc) from exc
-
     if response_geometry is not None:
         # The response-geometry fit is one Rust owner; it refuses every request
         # field its joint tangent fit cannot honour. Only the two inputs that
@@ -1142,39 +654,41 @@ def fit(
             raise ValueError("warm_start_from is not supported with response_geometry")
 
     warm_start_bytes = _warm_start_model_bytes(warm_start_from)
-    rust_config = dict(config or {})
-    payload = _build_fit_payload(
-        family=family,
-        negative_binomial_theta=negative_binomial_theta,
-        expectile_tau=expectile_tau,
-        offset=offset,
-        weights=weights,
-        transformation_normal=transformation_normal,
-        transformation_normal_stage1=transformation_normal_stage1,
-        survival_likelihood=survival_likelihood,
-        survival_time_anchor=survival_time_anchor,
-        baseline_target=baseline_target,
-        baseline_scale=baseline_scale,
-        baseline_shape=baseline_shape,
-        baseline_rate=baseline_rate,
-        baseline_makeham=baseline_makeham,
-        z_column=z_column,
-        residual_columns=residual_columns,
-        link=link,
-        slope_formula=slope_formula,
-        frailty_kind=frailty_kind,
-        frailty_sd=frailty_sd,
-        hazard_loading=hazard_loading,
-        scale_dimensions=scale_dimensions,
-        firth=firth,
-        noise_formula=noise_formula,
-        noise_offset=noise_offset,
-        flexible_link=flexible_link,
-        precision_hyperpriors=precision_hyperpriors,
-        latents=latents,
-        penalties=penalties,
-        smooths=smooths,
-        config=rust_config or None,
+    payload = fit_request(
+        {
+            "family": family,
+            "negative_binomial_theta": negative_binomial_theta,
+            "expectile_tau": expectile_tau,
+            "offset": offset,
+            "weights": weights,
+            "transformation_normal": transformation_normal,
+            "transformation_normal_stage1": transformation_normal_stage1,
+            "survival_likelihood": survival_likelihood,
+            "survival_time_anchor": survival_time_anchor,
+            "baseline_target": baseline_target,
+            "baseline_scale": baseline_scale,
+            "baseline_shape": baseline_shape,
+            "baseline_rate": baseline_rate,
+            "baseline_makeham": baseline_makeham,
+            "z_column": z_column,
+            "residual_columns": residual_columns,
+            "link": link,
+            "slope_formula": slope_formula,
+            "frailty_kind": frailty_kind,
+            "frailty_sd": frailty_sd,
+            "hazard_loading": hazard_loading,
+            "scale_dimensions": scale_dimensions,
+            "firth": firth,
+            "noise_formula": noise_formula,
+            "noise_offset": noise_offset,
+            "flexible_link": flexible_link,
+            "precision_hyperpriors": precision_hyperpriors,
+            "latents": latents,
+            "penalties": penalties,
+            "smooths": smooths,
+            "config": config,
+        },
+        caller="fit",
     )
 
     if response_geometry is not None and response_columns is not None:
@@ -1189,14 +703,7 @@ def fit(
             fisher_rao_w=fisher_rao_w,
         )
 
-    # Column discovery and fitting consume the same request. In particular,
-    # CTN mode and its response-basis settings must survive this boundary.
-    required_columns = None
-    if ("ctn_stage1" in payload or "frozen_ctn" in payload
-            or payload.get("transformation_normal")
-            or payload.get("family") == "transformation-normal"):
-        required_columns = rust_module().ctn_required_fit_columns(formula, json.dumps(payload))
-    headers, rows, table_kind = normalize_table(data, required_columns=required_columns)
+    headers, rows, table_kind = fit_table(data, formula, payload)
     payload["training_table_kind"] = table_kind
 
     fisher_w = None
@@ -1230,38 +737,8 @@ def fit_array(
     Y: Any,
     formula: str,
     *,
-    family: str = "auto",
-    negative_binomial_theta: float | None = None,
-    expectile_tau: float | Sequence[float] | None = None,
-    offset: str | None = None,
-    weights: str | None = None,
-    transformation_normal: bool | None = None,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = None,
-    survival_likelihood: str | None = None,
-    survival_time_anchor: float | None = None,
-    baseline_target: str | None = None,
-    baseline_scale: float | None = None,
-    baseline_shape: float | None = None,
-    baseline_rate: float | None = None,
-    baseline_makeham: float | None = None,
-    z_column: str | None = None,
-    residual_columns: Sequence[str] | None = None,
-    link: str | None = None,
-    slope_formula: str | None = None,
-    frailty_kind: str | None = None,
-    frailty_sd: float | None = None,
-    hazard_loading: str | None = None,
-    scale_dimensions: bool | None = None,
-    firth: bool | None = None,
-    noise_formula: str | None = None,
-    noise_offset: str | None = None,
-    flexible_link: bool | None = None,
     warm_start_from: Model | None = None,
-    precision_hyperpriors: Any | None = None,
-    latents: Mapping[str, Any] | None = None,
-    penalties: Sequence[Any] | None = None,
-    smooths: Mapping[Any, Any] | None = None,
-    config: dict[str, Any] | None = None,
+    **options: Unpack[FitOptions],
 ) -> Model:
     """Fit directly from numeric NumPy-compatible arrays.
 
@@ -1269,9 +746,8 @@ def fit_array(
     ``Y`` is named from the formula response; multi-column ``Y`` is named
     ``y0``, ``y1``, ...
 
-    Other keyword arguments have the same semantics as :func:`fit`, except
-    response-geometry and shape-constraint helpers are available only on the
-    table/formula entry point.
+    The other keyword arguments are those of :func:`fit`, with the same
+    meaning, except the response-geometry ones, which need named columns.
 
     Returns
     -------
@@ -1290,44 +766,10 @@ def fit_array(
         raise ValueError(
             f"X and Y row counts must match; got {X_arr.shape[0]} and {Y_arr.shape[0]}"
         )
-    rust_config = dict(config or {})
-    # See the matching note in `fit`: persist the training-table container type
-    # (always "numpy" for the array entry point) so the predict-time
-    # output-container fallback round-trips through save/load (#394).
-    rust_config["training_table_kind"] = "numpy"
-    payload = _build_fit_payload(
-        family=family,
-        negative_binomial_theta=negative_binomial_theta,
-        expectile_tau=expectile_tau,
-        offset=offset,
-        weights=weights,
-        transformation_normal=transformation_normal,
-        transformation_normal_stage1=transformation_normal_stage1,
-        survival_likelihood=survival_likelihood,
-        survival_time_anchor=survival_time_anchor,
-        baseline_target=baseline_target,
-        baseline_scale=baseline_scale,
-        baseline_shape=baseline_shape,
-        baseline_rate=baseline_rate,
-        baseline_makeham=baseline_makeham,
-        z_column=z_column,
-        residual_columns=residual_columns,
-        link=link,
-        slope_formula=slope_formula,
-        frailty_kind=frailty_kind,
-        frailty_sd=frailty_sd,
-        hazard_loading=hazard_loading,
-        scale_dimensions=scale_dimensions,
-        firth=firth,
-        noise_formula=noise_formula,
-        noise_offset=noise_offset,
-        flexible_link=flexible_link,
-        precision_hyperpriors=precision_hyperpriors,
-        latents=latents,
-        penalties=penalties,
-        smooths=smooths,
-        config=rust_config or None,
-    )
+    payload = fit_request(options, caller="fit_array")
+    # The model keeps the training container's type, so a prediction from a
+    # reloaded model comes back in it (#394).
+    payload["training_table_kind"] = "numpy"
     warm_start_bytes = _warm_start_model_bytes(warm_start_from)
     try:
         model_bytes = bytes(
@@ -1427,98 +869,28 @@ def loads(model_bytes: bytes) -> LoadedModel:
 
 
 def validate_formula(
-    data: Any,
-    formula: str,
-    *,
-    family: str = "auto",
-    negative_binomial_theta: float | None = None,
-    expectile_tau: float | Sequence[float] | None = None,
-    offset: str | None = None,
-    weights: str | None = None,
-    transformation_normal: bool | None = None,
-    transformation_normal_stage1: Model | CtnStage1 | Mapping[str, Any] | None = None,
-    survival_likelihood: str | None = None,
-    survival_time_anchor: float | None = None,
-    baseline_target: str | None = None,
-    baseline_scale: float | None = None,
-    baseline_shape: float | None = None,
-    baseline_rate: float | None = None,
-    baseline_makeham: float | None = None,
-    z_column: str | None = None,
-    residual_columns: Sequence[str] | None = None,
-    link: str | None = None,
-    slope_formula: str | None = None,
-    frailty_kind: str | None = None,
-    frailty_sd: float | None = None,
-    hazard_loading: str | None = None,
-    scale_dimensions: bool | None = None,
-    firth: bool | None = None,
-    noise_formula: str | None = None,
-    noise_offset: str | None = None,
-    flexible_link: bool | None = None,
-    config: dict[str, Any] | None = None,
+    data: Any, formula: str, **options: Unpack[FitOptions]
 ) -> FormulaValidation:
-    """Validate a formula against a dataset without fitting.
+    """Check a formula against a dataset without fitting.
 
-    Accepts the scalar formula pipeline kwargs present in this function's
-    signature, with the same semantics as :func:`fit`. Validation deliberately
-    does not accept fit-only objects such as ``constraints``, ``latents``,
-    ``penalties``, ``smooths``, ``precision_hyperpriors``, or
-    ``response_geometry``.
+    Takes the request options of :func:`fit` with the same meaning, and builds
+    the same request, so what validates here is what :func:`fit` is asked to
+    fit. The arguments of :func:`fit` that act outside its request are not
+    accepted: ``warm_start_from``, ``fisher_rao_w`` and the ``response_*``
+    group.
 
     Returns
     -------
     FormulaValidation
-        Structured validation diagnostics from the Rust parser/materializer.
+        The model the formula describes and the shape of its data.
     """
-    rust_config = dict(config or {})
-    payload = _build_fit_payload(
-        family=family,
-        negative_binomial_theta=negative_binomial_theta,
-        expectile_tau=expectile_tau,
-        offset=offset,
-        weights=weights,
-        transformation_normal=transformation_normal,
-        transformation_normal_stage1=transformation_normal_stage1,
-        survival_likelihood=survival_likelihood,
-        survival_time_anchor=survival_time_anchor,
-        baseline_target=baseline_target,
-        baseline_scale=baseline_scale,
-        baseline_shape=baseline_shape,
-        baseline_rate=baseline_rate,
-        baseline_makeham=baseline_makeham,
-        z_column=z_column,
-        residual_columns=residual_columns,
-        link=link,
-        slope_formula=slope_formula,
-        frailty_kind=frailty_kind,
-        frailty_sd=frailty_sd,
-        hazard_loading=hazard_loading,
-        scale_dimensions=scale_dimensions,
-        firth=firth,
-        noise_formula=noise_formula,
-        noise_offset=noise_offset,
-        flexible_link=flexible_link,
-        precision_hyperpriors=None,
-        latents=None,
-        penalties=None,
-        smooths=None,
-        config=rust_config or None,
-    )
+    payload = fit_request(options, caller="validate_formula")
     try:
-        required_columns = None
-        if payload.get("ctn_stage1") is not None or payload.get("frozen_ctn") is not None:
-            required_columns = rust_module().ctn_required_fit_columns(formula, json.dumps(payload))
-        headers, rows, _table_kind = normalize_table(data, required_columns=required_columns)
-        raw = rust_module().validate_formula_json(
-            headers,
-            rows,
-            formula,
-            json.dumps(payload),
-        )
+        headers, rows, _table_kind = fit_table(data, formula, payload)
+        raw = rust_module().validate_formula_json(headers, rows, formula, json.dumps(payload))
     except Exception as exc:
         raise map_exception(exc) from exc
-    return FormulaValidation.from_dict(json.loads(raw))
+    return FormulaValidation(**json.loads(raw))
 
 
 def explain_error(exc: BaseException) -> str:
@@ -2242,6 +1614,23 @@ def gaussian_reml_fit(
     return _coerce_gaussian_reml_payload(out, np)
 
 
+def _require_forward_state(state: Any, *, name: str) -> None:
+    """The result of the matching fit, which carries what the gradient needs."""
+    if not isinstance(state, dict):
+        raise TypeError(f"{name}: forward_state must be a dict, got {type(state).__name__}")
+    for required in ("coefficients", "fitted"):
+        if required not in state:
+            raise KeyError(f"{name}: forward_state has no {required!r}; pass the result of the fit")
+
+
+def _gradient_arrays(payload: Any, *, design_grad_key: str = "grad_x") -> dict[str, Any]:
+    result = dict(payload)
+    for key in (design_grad_key, "grad_y", "grad_penalty", "grad_weights", "grad_by"):
+        if result.get(key) is not None:
+            result[key] = _numpy_module().asarray(result[key], dtype=float)
+    return result
+
+
 def gaussian_reml_fit_backward(
     x: Any,
     y: Any,
@@ -2260,7 +1649,7 @@ def gaussian_reml_fit_backward(
 ) -> dict[str, Any]:
     """Run the analytic VJP for ``gaussian_reml_fit`` outputs."""
     if forward_state is not None:
-        check_forward_state(forward_state, name="gaussian_reml_fit_backward")
+        _require_forward_state(forward_state, name="gaussian_reml_fit_backward")
     try:
         out = rust_module().gaussian_reml_fit_backward(
             _numeric_matrix(x, "x"),
@@ -2281,7 +1670,7 @@ def gaussian_reml_fit_backward(
         )
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out)
+    return _gradient_arrays(out)
 
 
 def gaussian_reml_fit_batched(
@@ -2333,7 +1722,7 @@ def gaussian_reml_fit_batched_backward(
 ) -> dict[str, Any]:
     """Run packed ragged analytic VJPs for ``gaussian_reml_fit_batched``."""
     if forward_state is not None:
-        check_forward_state(forward_state, name="gaussian_reml_fit_batched_backward")
+        _require_forward_state(forward_state, name="gaussian_reml_fit_batched_backward")
     offsets = _index_vector(row_offsets, "row_offsets")
     batch = int(offsets.size - 1)
     try:
@@ -2357,230 +1746,7 @@ def gaussian_reml_fit_batched_backward(
         )
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out)
-
-
-def _position_locations_arg(knots_or_centers: Any) -> Any:
-    """Marshal ``knots_or_centers``: ``None`` and an integer basis size pass
-    through, anything else becomes a float64 vector. The Rust owner resolves the
-    basis from it."""
-    if knots_or_centers is None or (
-        isinstance(knots_or_centers, int) and not isinstance(knots_or_centers, bool)
-    ):
-        return knots_or_centers
-    return _numeric_vector(knots_or_centers, "knots_or_centers")
-
-
-def _position_penalty_arg(penalty: Any | None) -> Any:
-    """Marshal ``penalty``: ``None`` and a penalty name pass through, anything
-    else becomes a float64 matrix."""
-    if penalty is None or isinstance(penalty, str):
-        return penalty
-    return _numeric_matrix(penalty, "penalty")
-
-
-def gaussian_reml_fit_positions(
-    t: Any,
-    y: Any,
-    basis_kind: str | None = None,
-    knots_or_centers: Any = None,
-    penalty: Any | None = None,
-    *,
-    basis_order: int | None = None,
-    periodic: bool = False,
-    period: float | None = None,
-    weights: Any | None = None,
-    init_lambda: float | None = None,
-    by: Any | None = None,
-    by_start_col: int = 0,
-) -> dict[str, Any]:
-    """Fit closed-form Gaussian REML from 1D positions and an internal basis.
-
-    ``knots_or_centers`` may be ``None``, an ``int`` (basis size), or an
-    array; an omitted size takes the formula front door's default for the
-    same basis on ``t``. ``penalty`` may be ``None`` (the basis's canonical
-    single-λ penalty), its name, or an explicit matrix. The Rust engine
-    resolves the basis, and the result carries the resolved
-    ``knots_or_centers``, ``penalty``, ``basis_kind``, ``basis_order``,
-    ``periodic`` and ``period`` so the same basis can be replayed.
-    """
-    import numpy as np
-
-    try:
-        out = rust_module().gaussian_reml_fit_positions(
-            _numeric_vector(t, "t"),
-            _numeric_matrix(y, "y"),
-            basis_kind,
-            _position_locations_arg(knots_or_centers),
-            _position_penalty_arg(penalty),
-            basis_order,
-            bool(periodic),
-            None if period is None else float(period),
-            None if weights is None else _numeric_vector(weights, "weights"),
-            None if init_lambda is None else float(init_lambda),
-            None if by is None else _numeric_vector(by, "by"),
-            int(by_start_col),
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
-    return _coerce_gaussian_reml_payload(out, np)
-
-
-def gaussian_reml_fit_positions_backward(
-    t: Any,
-    y: Any,
-    basis_kind: str | None = None,
-    knots_or_centers: Any = None,
-    penalty: Any | None = None,
-    *,
-    grad_lambda: float = 0.0,
-    grad_coefficients: Any | None = None,
-    grad_fitted: Any | None = None,
-    grad_reml_score: float = 0.0,
-    grad_edf: float = 0.0,
-    forward_state: dict[str, Any] | None = None,
-    basis_order: int | None = None,
-    periodic: bool = False,
-    period: float | None = None,
-    weights: Any | None = None,
-    init_lambda: float | None = None,
-    by: Any | None = None,
-    by_start_col: int = 0,
-) -> dict[str, Any]:
-    """Run the analytic VJP for ``gaussian_reml_fit_positions`` outputs.
-
-    ``knots_or_centers`` and ``penalty`` accept the same forms and defaults
-    as :func:`gaussian_reml_fit_positions`.
-    """
-    try:
-        out = rust_module().gaussian_reml_fit_positions_backward(
-            _numeric_vector(t, "t"),
-            _numeric_matrix(y, "y"),
-            basis_kind,
-            _position_locations_arg(knots_or_centers),
-            _position_penalty_arg(penalty),
-            float(grad_lambda),
-            None
-            if grad_coefficients is None
-            else _numeric_matrix(grad_coefficients, "grad_coefficients"),
-            None if grad_fitted is None else _numeric_matrix(grad_fitted, "grad_fitted"),
-            float(grad_reml_score),
-            float(grad_edf),
-            forward_state,
-            basis_order,
-            bool(periodic),
-            None if period is None else float(period),
-            None if weights is None else _numeric_vector(weights, "weights"),
-            None if init_lambda is None else float(init_lambda),
-            None if by is None else _numeric_vector(by, "by"),
-            int(by_start_col),
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
-    return coerce_grad_payload(out, design_grad_key="grad_t")
-
-
-def gaussian_reml_fit_positions_batched(
-    t: Any,
-    y: Any,
-    row_offsets: Any,
-    basis_kind: str | None = None,
-    knots_or_centers: Any = None,
-    penalty: Any | None = None,
-    *,
-    basis_order: int | None = None,
-    periodic: bool = False,
-    period: float | None = None,
-    weights: Any | None = None,
-    init_lambda: float | None = None,
-    by: Any | None = None,
-    by_start_col: int = 0,
-) -> dict[str, Any]:
-    """Fit packed ragged closed-form Gaussian REML problems from positions.
-
-    ``knots_or_centers`` and ``penalty`` accept the same forms and defaults
-    as :func:`gaussian_reml_fit_positions`. The basis locations are placed on
-    the concatenated positions across all groups.
-    """
-    import numpy as np
-
-    try:
-        out = rust_module().gaussian_reml_fit_positions_batched(
-            _numeric_vector(t, "t"),
-            _numeric_matrix(y, "y"),
-            _index_vector(row_offsets, "row_offsets"),
-            basis_kind,
-            _position_locations_arg(knots_or_centers),
-            _position_penalty_arg(penalty),
-            basis_order,
-            bool(periodic),
-            None if period is None else float(period),
-            None if weights is None else _numeric_vector(weights, "weights"),
-            None if init_lambda is None else float(init_lambda),
-            None if by is None else _numeric_vector(by, "by"),
-            int(by_start_col),
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
-    return _coerce_gaussian_reml_payload(out, np)
-
-
-def gaussian_reml_fit_positions_batched_backward(
-    t: Any,
-    y: Any,
-    row_offsets: Any,
-    basis_kind: str | None = None,
-    knots_or_centers: Any = None,
-    penalty: Any | None = None,
-    *,
-    grad_lambda: Any | None = None,
-    grad_coefficients: Any | None = None,
-    grad_fitted: Any | None = None,
-    grad_reml_score: Any | None = None,
-    grad_edf: Any | None = None,
-    forward_state: dict[str, Any] | None = None,
-    basis_order: int | None = None,
-    periodic: bool = False,
-    period: float | None = None,
-    weights: Any | None = None,
-    init_lambda: float | None = None,
-    by: Any | None = None,
-    by_start_col: int = 0,
-) -> dict[str, Any]:
-    """Run the analytic VJP for packed position-based Gaussian REML fits.
-
-    ``knots_or_centers`` and ``penalty`` accept the same forms and defaults
-    as :func:`gaussian_reml_fit_positions_batched`.
-    """
-    offsets = _index_vector(row_offsets, "row_offsets")
-    batch = int(offsets.size - 1)
-    try:
-        out = rust_module().gaussian_reml_fit_positions_batched_backward(
-            _numeric_vector(t, "t"),
-            _numeric_matrix(y, "y"),
-            offsets,
-            basis_kind,
-            _position_locations_arg(knots_or_centers),
-            _position_penalty_arg(penalty),
-            _optional_batch_vector(grad_lambda, batch, "grad_lambda"),
-            None
-            if grad_coefficients is None
-            else _numeric_tensor3(grad_coefficients, "grad_coefficients"),
-            None if grad_fitted is None else _numeric_matrix(grad_fitted, "grad_fitted"),
-            _optional_batch_vector(grad_reml_score, batch, "grad_reml_score"),
-            _optional_batch_vector(grad_edf, batch, "grad_edf"),
-            forward_state,
-            basis_order,
-            bool(periodic),
-            None if period is None else float(period),
-            None if weights is None else _numeric_vector(weights, "weights"),
-            None if init_lambda is None else float(init_lambda),
-            None if by is None else _numeric_vector(by, "by"),
-            int(by_start_col),
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
-    return coerce_grad_payload(out, design_grad_key="grad_t")
+    return _gradient_arrays(out)
 
 
 def gaussian_reml_fit_latent(
@@ -2681,7 +1847,7 @@ def gaussian_reml_fit_latent(
             None
             if dim_selection_log_precision is None
             else _numeric_vector(dim_selection_log_precision, "dim_selection_log_precision"),
-            _normalize_penalty_descriptors(penalties),
+            _penalties_json(penalties),
             str(basis_kind),
             None
             if tensor_knots_concat is None
@@ -2784,7 +1950,7 @@ def gaussian_reml_fit_latent_backward(
             else _numeric_vector(tensor_knots_concat, "tensor_knots_concat"),
             None if tensor_knot_offsets is None else [int(v) for v in tensor_knot_offsets],
             None if tensor_degrees is None else [int(v) for v in tensor_degrees],
-            _normalize_penalty_descriptors(penalties),
+            _penalties_json(penalties),
         )
     except Exception as exc:
         raise map_exception(exc) from exc
@@ -3026,7 +2192,7 @@ def glm_reml_fit_latent(
             None
             if dim_selection_log_precision is None
             else _numeric_vector(dim_selection_log_precision, "dim_selection_log_precision"),
-            _normalize_penalty_descriptors(penalties),
+            _penalties_json(penalties),
         )
     except Exception as exc:
         raise map_exception(exc) from exc
@@ -3107,7 +2273,7 @@ def glm_reml_fit_latent_backward(
             None if tweedie_p is None else float(tweedie_p),
             None if negbin_theta is None else float(negbin_theta),
             None if beta_phi is None else float(beta_phi),
-            _normalize_penalty_descriptors(penalties),
+            _penalties_json(penalties),
         )
     except Exception as exc:
         raise map_exception(exc) from exc
@@ -3115,48 +2281,6 @@ def glm_reml_fit_latent_backward(
     if result.get("grad_t") is not None:
         result["grad_t"] = np.asarray(result["grad_t"], dtype=float)
     return result
-
-
-def gaussian_reml_fit_formula(
-    data: Any,
-    formula: str,
-    y: Any,
-    *,
-    config: dict[str, Any] | None = None,
-    fisher_rao_w: Any | None = None,
-) -> dict[str, Any]:
-    """Fit closed-form Gaussian REML after materialising a formula design."""
-    import numpy as np
-
-    headers, rows, _kind = normalize_table(data)
-    y_arr = np.asarray(y, dtype=float)
-    if y_arr.ndim == 1:
-        y_arr = y_arr.reshape(-1, 1)
-    if y_arr.ndim != 2:
-        raise ValueError("y must be a 1D or 2D numeric array")
-    if y_arr.shape[0] != len(rows):
-        raise ValueError(
-            f"formula design and y row counts must match; got {len(rows)} and {y_arr.shape[0]}"
-        )
-    if not np.all(np.isfinite(y_arr)):
-        raise ValueError("y must contain only finite values")
-    fisher_w = None
-    if fisher_rao_w is not None:
-        fisher_w = _normalize_fisher_rao_w(
-            fisher_rao_w, n_rows=y_arr.shape[0], dim=y_arr.shape[1]
-        )
-    try:
-        out = rust_module().gaussian_reml_fit_formula_table(
-            headers,
-            rows,
-            formula,
-            np.ascontiguousarray(y_arr, dtype=np.float64),
-            None if config is None else json.dumps(config),
-            fisher_w,
-        )
-    except Exception as exc:
-        raise map_exception(exc) from exc
-    return _coerce_gaussian_reml_payload(out, np)
 
 
 def gaussian_reml_fit_blocks_forward(
@@ -3487,7 +2611,7 @@ def gaussian_reml_fit_with_constraints_backward(
         raise
     except Exception as exc:
         raise map_exception(exc) from exc
-    return coerce_grad_payload(out)
+    return _gradient_arrays(out)
 
 
 def _coerce_gaussian_reml_payload(payload: Any, np: Any) -> dict[str, Any]:

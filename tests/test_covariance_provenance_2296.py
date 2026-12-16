@@ -198,7 +198,7 @@ def test_single_cause_survival_interval_labels_exact_fixed_outer_covariance() ->
     # on and off the grid, and closes on S(0) = 1.
     grid = np.asarray(default.times, dtype=float)
     times = np.concatenate([[0.0], grid, 0.5 * (grid[1:] + grid[:-1])])
-    lower, upper = default.survival_band_at(times)
+    lower, upper = default.survival_interval_at(times)
     curve = default.survival_at(times)
     assert lower.shape == upper.shape == curve.shape
     assert np.all((0.0 <= lower) & (lower <= curve) & (curve <= upper) & (upper <= 1.0))
@@ -209,7 +209,7 @@ def test_single_cause_survival_interval_labels_exact_fixed_outer_covariance() ->
     # must not claim one.
     plain = model.predict(new_data)
     assert plain.covariance_source is None
-    assert plain.survival_band_at(times) is None
+    assert plain.survival_interval_at(times) is None
 
 
 def test_spline_scan_interval_refuses_corrected_and_labels_conditional() -> None:

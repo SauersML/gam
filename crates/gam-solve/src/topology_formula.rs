@@ -144,6 +144,20 @@ pub fn has_auto_smooth_term(formula: &str) -> Result<bool, String> {
     find_auto_smooth_call(formula).map(|span| span.is_some())
 }
 
+/// `formula` with its AUTO term written as a plain smooth of the same columns.
+pub fn without_auto_type(formula: &str) -> Result<String, String> {
+    let Some(span) = find_auto_smooth_call(formula)? else {
+        return Ok(formula.to_string());
+    };
+    let (variables, options, _) = auto_call_parts(&formula[span.start..span.end])?;
+    Ok(format!(
+        "{}s({}){}",
+        &formula[..span.start],
+        [variables, options].concat().join(", "),
+        &formula[span.end..],
+    ))
+}
+
 fn find_auto_smooth_call(formula: &str) -> Result<Option<AutoSpan>, String> {
     let bytes = formula.as_bytes();
     let mut idx = 0usize;

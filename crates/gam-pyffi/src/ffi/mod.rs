@@ -1,5 +1,5 @@
 //! FFI foundation: the shared engine/pyo3 import prelude, the typed
-//! engine-error → Python-exception boundary, and the Python log bridge.
+//! engine-error → Python-exception boundary, and the Python logging bridge.
 //!
 //! These are re-exported at the crate root (see `lib.rs`) under their historical
 //! flat names so the `include!`-fragment entrypoint code keeps reaching them

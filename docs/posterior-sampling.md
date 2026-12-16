@@ -117,8 +117,8 @@ and seed. Both forms are useful for simulation, posterior-predictive checks,
 and calibration probes.
 
 Multinomial models expose the categorical analogue, `posterior_predict`, which
-draws replicate class-label vectors (`Categorical(softmax(X·beta_hat))`) you can
-feed into your own posterior-predictive check:
+draws replicate class labels with the probabilities `predict` returns. You can
+feed them into your own posterior-predictive check:
 
 ```python
 import numpy as np
