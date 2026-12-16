@@ -3183,6 +3183,11 @@ impl BernoulliMarginalSlopeFamily {
                 })
                 .collect();
         }
+        if let Some(thirds) = self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
+            lowered.third(&row_dirs.iter().collect::<Vec<_>>())
+        })? {
+            return Ok(thirds);
+        }
         // The contraction is linear in its direction. Past the row's `r` axes,
         // contract those once and read every direction off them, `T3[d] =
         // Σ_a d_a·T3[e_a]`, the way the rigid path reads its directions off
