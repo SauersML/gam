@@ -3137,8 +3137,9 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(wanted("y ~ s(x)", None, noise, |x, _| (60.0 * x).sin()), [true]);
     }
 
-    /// The same for a tensor smooth, along each covariate and along both. The
-    /// question has an answer for a wide basis too, where a refit takes longest.
+    /// The same for a tensor smooth, split by split: a wave along `z` asks for a
+    /// finer margin of `z` and not of `x`. The question has an answer for a wide
+    /// basis too, where a refit takes longest.
     #[test]
     fn only_a_surface_the_tensor_cannot_follow_asks_for_a_refit() {
         let noise = |i: i32| {
@@ -3150,8 +3151,7 @@ mod adaptive_spatial_resolution_tests {
             assert_eq!(flat, [false; 3]);
         }
         let along_z = wanted("y ~ te(x, z)", None, noise, |x, z| x * (40.0 * z).sin());
-        assert!(along_z.iter().any(|&wanted| !wanted), "{along_z:?}");
-        assert_eq!(along_z.last(), Some(&true), "{along_z:?}");
+        assert_eq!(along_z[..2], [false, true]);
     }
 
     #[test]
