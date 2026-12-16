@@ -22,15 +22,17 @@ use crate::estimate::prefit::{
     arm_jeffreys_on_prefit_binomial_separation, reject_prefit_unidentifiable_unpenalized_space,
     reject_prefit_unpenalized_rank_deficiency,
 };
+use crate::model_types::PosteriorCenter;
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
 use gam_linalg::utils::inf_norm;
-use gam_problem::rho_posterior::{RhoPosteriorNotComputed, RhoPosteriorOutcome};
+use gam_problem::EtaFeasibility;
 use gam_terms::inference::smooth_score_test::WorkingResidual;
 use std::sync::atomic::Ordering;
 
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
+mod posterior_center;
 mod response_units;
 mod search;
 
@@ -390,22 +392,29 @@ pub(crate) fn optimize_external_design_with_specs(
     let identified_subspace = identified_rank::identified_subspace(&fit, &search.domain)?;
 
     let mut covariance = CoefficientCovariance::default();
-    let mut rho_posterior =
-        RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
-    let mut rho_posterior_escalation = None;
+    let mut posterior_center = PosteriorCenter::default();
     let mut inference = None;
     if opts.compute_inference {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
-        // The PSIS grade of the plug-in ρ and the tier it escalates to (#938)
-        // cost thousands of inner solves, so they run only on request, uncharged
-        // to the search (#3010). A draw past a saturated face takes the
-        // criterion's exact limit there, not the box edge (#2812).
-        if !opts.skip_rho_posterior_inference {
-            (rho_posterior, rho_posterior_escalation) =
-                state.arena.without_charging_the_search(|| {
-                    state.rho_posterior_inference(&rho, &search.domain.continuation(), &railed)
-                });
+        // Beside the wall of a link's domain a prediction averages over a law that ends
+        // there, and a Firth fit's score has one more term. Both still average around
+        // the mode.
+        let spec = &accepted.likelihood.spec;
+        if spec.link_function() != LinkFunction::Identity
+            && spec.eta_feasibility() == EtaFeasibility::Unrestricted
+            && constraints.is_none()
+            && !cfg.firth_bias_reduction
+            && !dispersion.is_zero
+        {
+            posterior_center = posterior_center::FitAtMode {
+                state: &state,
+                pirls: accepted,
+                factor: &factors.transformed,
+                covariance: covariance.conditional.as_ref(),
+                covariance_scale: dispersion.covariance_scale,
+            }
+            .posterior_center();
         }
         // At the accepted step the score is `u = W_F(z − η)` with `W_F` the
         // Fisher weight, and the norm is `Σ u²/W_F`, each row of null mean `φ`
@@ -525,12 +534,11 @@ pub(crate) fn optimize_external_design_with_specs(
             pirls: Some(constrained.unwrap_or(free)),
             criterion_certificate: outer.criterion_certificate,
             lower_face_probe,
-            rho_posterior,
-            rho_posterior_escalation,
             rho_covariance: covariance.rho_covariance,
             // A saved model samples the posterior it was fitted to (#2245).
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
+            posterior_center,
             ..Default::default()
         },
         outer_cost_evals: usize::try_from(

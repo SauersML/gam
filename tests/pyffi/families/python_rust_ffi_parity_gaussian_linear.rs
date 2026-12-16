@@ -3,7 +3,7 @@
 //! Both halves must call the SAME public entry point. `gamfit.fit` reaches the
 //! estimator through `fit_materialized_standard_with_notes`, whose in-process
 //! twin is `fit_from_formula` — not `fit_model`, which is the estimator switch
-//! one level BELOW the dispatch that owns the exact-fit / spline-scan /
+//! one level BELOW the dispatch that owns the exact-fit and
 //! residual-cascade fast paths. Comparing `fit_model` against `gamfit` compares
 //! two different routes and blames the difference on the FFI: that is exactly
 //! what #2595 was, and the noiseless fixture below is the case that separates

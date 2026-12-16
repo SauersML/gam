@@ -160,7 +160,8 @@ fn posterior_mean_and_score_derivative(
             // Exact: every quadrature node re-solves the anchor. Rows are
             // independent, and an empirical law costs a root solve per node,
             // so spread them across the pool.
-            let integrate = |i: usize, eta_z_per_slope: Option<f64>| {
+            let integrate = |i: usize| {
+                let eta_z_per_slope = kernels[i].eta_raw_score_derivative_per_slope();
                 PREDICT_QUADRATURE_CONTEXT.with(|quadctx| {
                     projected_bivariate_posterior_mean_result(
                         quadctx,
@@ -168,44 +169,36 @@ fn posterior_mean_and_score_derivative(
                         [[var_q[i], cov_qb[i]], [cov_qb[i], var_b[i]]],
                         |q_node, b_node| {
                             let eta_node = kernels[i].eta(q_node, b_node)?;
-                            let mean_z = eta_z_per_slope
-                                .map_or(0.0, |per_slope| normal_pdf(eta_node) * per_slope * b_node);
-                            Ok((normal_cdf(eta_node), mean_z))
+                            Ok((
+                                normal_cdf(eta_node),
+                                normal_pdf(eta_node) * eta_z_per_slope * b_node,
+                            ))
                         },
                     )
                 })
             };
-            let eta_z_per_slope: Option<Vec<f64>> = kernels
-                .iter()
-                .map(|kernel| kernel.eta_raw_score_derivative_per_slope())
-                .collect();
             let rows: Vec<(f64, f64)> = (0..eta.len())
                 .into_par_iter()
-                .map(|i| integrate(i, eta_z_per_slope.as_ref().map(|per_slope| per_slope[i])))
+                .map(integrate)
                 .collect::<Result<_, EstimationError>>()?;
             let (mean, mean_z): (Vec<f64>, Vec<f64>) = rows.into_iter().unzip();
-            let score_derivative = match eta_z_per_slope {
-                None => None,
-                Some(_) => {
-                    let probit = mean
-                        .iter()
-                        .zip(&mean_z)
-                        .map(|(&p, &p_z)| {
-                            if p > 0.0 && p < 1.0 {
-                                standard_normal_quantile(p)
-                                    .map(|probit_p| p_z / normal_pdf(probit_p))
-                                    .map_err(EstimationError::InvalidInput)
-                            } else {
-                                Ok(f64::NAN)
-                            }
-                        })
-                        .collect::<Result<Array1<f64>, _>>()?;
-                    Some(ScoreDerivative {
-                        mean: Array1::from_vec(mean_z),
-                        probit,
-                    })
-                }
-            };
+            let probit = mean
+                .iter()
+                .zip(&mean_z)
+                .map(|(&p, &p_z)| {
+                    if p > 0.0 && p < 1.0 {
+                        standard_normal_quantile(p)
+                            .map(|probit_p| p_z / normal_pdf(probit_p))
+                            .map_err(EstimationError::InvalidInput)
+                    } else {
+                        Ok(f64::NAN)
+                    }
+                })
+                .collect::<Result<Array1<f64>, _>>()?;
+            let score_derivative = Some(ScoreDerivative {
+                mean: Array1::from_vec(mean_z),
+                probit,
+            });
             Ok((Array1::from_vec(mean), score_derivative))
         }
     }

@@ -211,7 +211,6 @@ mod tests {
             sas_link: None,
             optimize_sas: false,
             compute_inference: true,
-            skip_rho_posterior_inference: true,
             max_iter: 100,
             tol: 1e-10,
             nullspace_dims: vec![0],
