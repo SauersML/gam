@@ -35,7 +35,7 @@
 //! `u = κ^(−½) Vᵀ K^½ s` is `N(0, φI)` under the null, exactly for a Gaussian
 //! response, and `N(0, φ(I + τ·diag(κ)))` under the alternative. The p-value is
 //! the integrated likelihood-ratio test of those two laws
-//! ([`super::variance_component_lr`]).
+//! (`variance_component_lr`).
 //!
 //! When `φ` is estimated, it is judged by the residual of the full model fit
 //! unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. That residual is

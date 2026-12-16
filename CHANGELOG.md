@@ -1,5 +1,27 @@
 ## Unreleased
 
+- **The p-value of a smooth no longer depends on how the other smooths were shrunk, and there is
+  one of them.** The score test fitted the other terms with their estimated smoothing parameters.
+  When two covariates are correlated, REML sometimes gives a real neighbour's effect to the null
+  term and shrinks the neighbour away, and the test then rejected with certainty: at latent
+  correlation 0.9 a simulated Gaussian null was rejected 13% of the time at the 5% level. The
+  other terms are now projected out unpenalized; only a true random effect `group(g)` keeps its
+  fitted prior. The statistic is now the likelihood ratio of the term's score averaged over the
+  size of its effect, which also finds effects wigglier than a trend.
+  **Breaking:** `Model.smooth_significance(data)`, `gamfit.inference.lawley_bartlett_factor` and
+  `lawley_bartlett_factor_estimated_lambda` are removed. Use `summary().smooth_terms`. The
+  likelihood-ratio refit answered the same question a second time, with four p-values per term, and
+  took minutes on a model with a tensor smooth (gam#4563).
+
+- **A three-way interaction no longer depends on the names of the factor levels.** In
+  `x + g + h + x:g:h` each factor dropped its first level because the main effects were present, so
+  every cell at a first level shared one slope. A factor now drops a level only when the two-way
+  term without it (`x:h` for `g`) is in the model.
+
+- **`s(x, by=g)` fits again when a level of `g` has a single row.** The level's main effect already
+  fits that row, so its smooth keeps no coefficient. The fit was refused with "the balanced metric
+  on the kept span has eigenvalue 0".
+
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's
   normwise rounding bound, which grows when one coefficient is rescaled although the criterion does
