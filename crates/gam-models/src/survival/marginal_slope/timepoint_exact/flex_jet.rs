@@ -1308,7 +1308,7 @@ mod moment_engine_tests {
     // ── §3c: real-family finite-difference and nested-dual gates ──────────────
     /// A minimal g-only survival marginal-slope family for the §3c directional gates:
     /// scalar score covariance, raw `z`, a 1-col marginal + 1-col slope design, no
-    /// score-warp/link-dev/wiggle/absorber. Deterministic synthetic data.
+    /// score-warp/link-dev/wiggle. Deterministic synthetic data.
     fn make_g_only_flex_family(n: usize) -> SurvivalMarginalSlopeFamily {
         let event: Array1<f64> =
             Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
@@ -1355,7 +1355,6 @@ mod moment_engine_tests {
             slope_layout: DesignMatrix::from(slope_design).into(),
             score_warp: None,
             link_dev: None,
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
@@ -1524,7 +1523,6 @@ mod moment_engine_tests {
                 slope: theta[primary.g],
                 beta_h: h.as_ref(),
                 beta_w: w.as_ref(),
-                o_infl: 0.0,
             };
             let expansion = family
                 .flex_timepoint_expansion::<4>(

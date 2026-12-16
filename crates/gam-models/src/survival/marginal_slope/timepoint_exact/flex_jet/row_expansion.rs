@@ -109,15 +109,14 @@ fn calibration_powers<'l, const ORDER: usize>(
     (mass, density)
 }
 
-/// Where a flexible row is expanded: the marginal indices `[q0, q1, dq1/dt]`, the slope, the score
-/// warp's and the link deviation's coefficients, and the absorbed-influence offset of the index.
+/// Where a flexible row is expanded: the marginal indices `[q0, q1, dq1/dt]`, the slope, and
+/// the score warp's and the link deviation's coefficients.
 #[derive(Clone, Copy)]
 pub(crate) struct FlexRowPoint<'a> {
     pub(crate) q: [f64; 3],
     pub(crate) slope: f64,
     pub(crate) beta_h: Option<&'a Array1<f64>>,
     pub(crate) beta_w: Option<&'a Array1<f64>>,
-    pub(crate) o_infl: f64,
 }
 
 /// The observed index `η`, its slope `χ = ∂η/∂a` and the density normalization `D = ∂F/∂a` of one
@@ -182,13 +181,7 @@ impl SurvivalMarginalSlopeFamily {
         let ab = ab_monomials(&da, &du[g]);
         let (coefficients, fixed) = observed_fixed_for(self, primary, row, a, b, beta_h, beta_w)?;
         let z = self.observed_score_projection(row);
-        let mut eta =
-            eval_coeff_jet_at(&cell_coeff_jets(coefficients, &fixed, g, &ab, &du), z);
-        eta = eta.with_value(eta.value() + point.o_infl);
-        if let Some(axis) = primary.infl {
-            // The absorbed influence shifts the index and nothing else (gam#461).
-            eta = eta.add(&du[axis]);
-        }
+        let eta = eval_coeff_jet_at(&cell_coeff_jets(coefficients, &fixed, g, &ab, &du), z);
         let chi = eval_coeff_jet_at(&cell_chi_poly_jets(&fixed, g, &ab, &du), z);
         let density = match density {
             Some(powers) => Taylor::substitute(&powers, &da, ORDER),
@@ -211,7 +204,6 @@ impl SurvivalMarginalSlopeFamily {
             slope: block_states[2].eta[row],
             beta_h: self.flex_score_beta(block_states)?,
             beta_w: self.flex_link_beta(block_states)?,
-            o_infl: self.influence_index_offset(row, block_states)?,
         };
         self.flex_row_derivatives_at::<ORDER>(row, primary, &point)
     }

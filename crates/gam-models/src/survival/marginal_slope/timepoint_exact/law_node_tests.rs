@@ -81,7 +81,6 @@ fn gaussian_flex_family() -> SurvivalMarginalSlopeFamily {
         slope_layout: DesignMatrix::from(slope_design).into(),
         score_warp: Some(deviation_runtime()),
         link_dev: Some(deviation_runtime()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -293,7 +292,6 @@ fn zero_deviation_anchored_flex_is_the_rigid_anchored_frame_2948() {
             slope,
             beta_h: Some(&beta_h),
             beta_w: Some(&beta_w),
-            o_infl: 0.0,
         };
         let flex_row =
             flex.flex_row_derivatives_at::<2>(row, &primary, &point).expect("anchored flex row");
@@ -378,7 +376,6 @@ fn anchored_flex_row_matches_finite_differences_2948() {
                 slope: theta[primary.g],
                 beta_h: Some(&bh),
                 beta_w: Some(&bw),
-                o_infl: 0.0,
             };
             let parts = family
                 .flex_row_derivatives_at::<2>(row, &primary, &point)

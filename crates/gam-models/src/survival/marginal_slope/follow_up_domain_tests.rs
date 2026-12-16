@@ -130,7 +130,6 @@ fn family(frame_is_follow_up_varying: bool) -> SurvivalMarginalSlopeFamily {
         slope_layout,
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,

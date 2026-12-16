@@ -217,14 +217,6 @@ impl SurvivalMarginalSlopeFamily {
     /// entry anchoring residuals `(r, sd, π(1−π), node probabilities)` under `law`, at the row's own
     /// marginal indices and on each anchor's own slope channel, through the flex
     /// program when a flex block is installed and the rigid closed form otherwise.
-    ///
-    /// An installed CTN Stage-1 influence absorber is not read. The certificate asks
-    /// whether each closed-form anchor satisfies its own defining equation
-    /// `Σ∫Φ(−η_raw(a, g, z))φ(z) dz = Φ(−q)` under the estimated law, and that equation
-    /// is offset-free: the fit solves the anchor with the offset absent and adds
-    /// `o_infl` to the observed index only afterwards, and prediction drops the
-    /// absorber (#461). Scoring the offset here would score the Stage-1 correction,
-    /// not the anchoring error.
     pub(crate) fn closed_form_certificate_anchors(
         &self,
         row: usize,
@@ -259,8 +251,7 @@ impl SurvivalMarginalSlopeFamily {
     /// probabilities)` of the closed form `q·√(1 + s²·rᵀΣ(a)r) + s·rᵀz` under the joint latent law the fit
     /// would re-solve on, transported to the row's context (gam#2929). `r` is the
     /// row's per-score slope vector, or the shared slope on every score, read at
-    /// each anchor's own follow-up time. Like the scalar certificate it reads no
-    /// influence absorber.
+    /// each anchor's own follow-up time.
     pub(crate) fn closed_form_joint_certificate_anchors(
         &self,
         row: usize,

@@ -205,29 +205,15 @@ fn chosen_calibration(
     marginal_design: &TermCollectionDesign,
     chosen: ChosenLatentLaw,
 ) -> Result<SurvivalLatentScoreCalibration, FitFailure> {
-    let absorber_active = spec
-        .score_influence_jacobian
-        .as_ref()
-        .is_some_and(|jacobian| jacobian.ncols() > 0);
-    let conditioning = (!absorber_active)
-        .then(|| {
-            marginal_design
-                .design
-                .try_to_dense_arc("survival marginal-slope re-solve conditioning span")
-        })
-        .transpose()
+    let conditioning = marginal_design
+        .design
+        .try_to_dense_arc("survival marginal-slope re-solve conditioning span")
         .map_err(FitFailure::input)?;
     let raw_scores = spec.z.clone();
     for (col, calibration) in chosen.calibrations.iter().enumerate() {
         if let LatentMeasureCalibration::ConditionalLocationScale(calibration) = calibration {
-            let span = conditioning.as_ref().ok_or_else(|| {
-                FitFailure::invariant(
-                    "survival marginal-slope re-solve on a location-scale law requires the \
-                     marginal conditioning block",
-                )
-            })?;
             let calibrated = FittedLatentScoreMap::conditional_only(calibration)
-                .calibrate(raw_scores.column(col), Some(span.view()))
+                .calibrate(raw_scores.column(col), Some(conditioning.view()))
                 .map_err(FitFailure::invariant)?;
             spec.z.column_mut(col).assign(&calibrated);
         }
@@ -240,7 +226,7 @@ fn chosen_calibration(
         moving_law: None,
         primary_build: chosen.primary_build,
         raw_scores,
-        conditioning,
+        conditioning: Some(conditioning),
     })
 }
 
@@ -249,9 +235,6 @@ fn chosen_calibration(
 pub(super) struct ExtraBlocks {
     pub(super) score_warp: Option<PerZScoreWarpPrepared>,
     pub(super) link_dev: Option<DeviationPrepared>,
-    /// The Stage-1 influence columns `Z̃ = residualize(diag(s_f·β̂₀)·J, marginal, W)`,
-    /// whose coefficient shifts `η₁` by `Z̃·γ` (gam#461).
-    pub(super) influence: Option<Array2<f64>>,
 }
 
 /// The one-step pilot's reading of the training rows, which the extra blocks are
@@ -271,30 +254,8 @@ struct PilotGeometry<'a> {
 impl ExtraBlocks {
     fn prepare(
         spec: &SurvivalMarginalSlopeTermSpec,
-        marginal_design: &TermCollectionDesign,
         pilot: &PilotGeometry<'_>,
-        baseline_slope: f64,
-        probit_scale: f64,
     ) -> Result<Self, FitFailure> {
-        let influence = spec
-            .score_influence_jacobian
-            .as_ref()
-            .filter(|jacobian| jacobian.ncols() > 0)
-            .map(|jacobian| -> Result<Array2<f64>, FitFailure> {
-                let marginal = marginal_design
-                    .design
-                    .try_to_dense_by_chunks("survival marginal-slope influence-absorber marginal span")
-                    .map_err(FitFailure::input)?;
-                crate::marginal_slope_orthogonal::residualized_influence_block(
-                    jacobian,
-                    &(&spec.slope_offset + baseline_slope),
-                    probit_scale,
-                    marginal.view(),
-                    &pilot.row_metric,
-                )
-                .map_err(|reason| SurvivalMarginalSlopeError::NumericalFailure { reason }.into())
-            })
-            .transpose()?;
         // The scalar warp is orthogonalised before it is striped over the scores, so
         // every stripe carries the same residual basis.
         let score_warp = spec
@@ -333,29 +294,20 @@ impl ExtraBlocks {
                 Ok(prepared)
             })
             .transpose()?;
-        Ok(Self {
-            score_warp,
-            link_dev,
-            influence,
-        })
+        Ok(Self { score_warp, link_dev })
     }
 
     /// Each block's design and dense penalties, in block order.
     fn penalized_designs(&self) -> Vec<(DesignMatrix, Vec<Array2<f64>>)> {
-        let flex = self
-            .score_warp
+        self.score_warp
             .iter()
             .map(|warp| &warp.block)
             .chain(self.link_dev.iter().map(|deviation| &deviation.block))
             .map(|block| {
                 let penalties = block.penalties.iter().map(|penalty| penalty.to_dense());
                 (block.design.clone(), penalties.collect::<Vec<_>>())
-            });
-        let influence = self.influence.iter().map(|columns| {
-            let ridge = Array2::<f64>::eye(columns.ncols());
-            (DesignMatrix::from(columns.clone()), vec![ridge])
-        });
-        flex.chain(influence).collect()
+            })
+            .collect()
     }
 
     /// The coefficients of a converged solve, read off its block states in the
@@ -667,7 +619,6 @@ impl SurvivalFitProblem {
         })?;
         let extra = ExtraBlocks::prepare(
             &spec,
-            &marginal_design,
             &PilotGeometry {
                 location_anchor: &location_anchor,
                 slope_design: &tensored_slope.design,
@@ -675,8 +626,6 @@ impl SurvivalFitProblem {
                 eta: &pilot.eta1,
                 row_metric,
             },
-            baseline_slope,
-            probit_scale,
         )?;
         let time_width = spec.time_block.design_exit.ncols();
         let pilot_coefficients = [
@@ -857,7 +806,6 @@ impl SurvivalFitProblem {
             link_dev: extra
                 .and_then(|extra| extra.link_dev.as_ref())
                 .map(|deviation| deviation.runtime.clone()),
-            influence_absorber: extra.and_then(|extra| extra.influence.clone()),
             time_linear_constraints: self.time_linear_constraints.clone(),
             time_wiggle_knots: timewiggle.map(|wiggle| wiggle.knots.clone()),
             time_wiggle_degree: timewiggle.map(|wiggle| wiggle.degree),
@@ -947,24 +895,6 @@ impl SurvivalFitProblem {
                 None,
                 hints.link_dev_beta.clone(),
             )?;
-            if let Some(columns) = self.extra.influence.as_ref() {
-                let width = columns.ncols();
-                blocks.push(ParameterBlockSpec {
-                    name: "influence_absorber".to_string(),
-                    design: DesignMatrix::from(columns.clone()),
-                    offset: Array1::zeros(columns.nrows()),
-                    penalties: vec![PenaltyMatrix::Dense(Array2::<f64>::eye(width))],
-                    nullspace_dims: vec![0],
-                    initial_log_lambdas: take(rho, &mut cursor, 1),
-                    initial_beta: Some(Array1::zeros(width)),
-                    // Between marginal (150) and slope (120): on a shared leakage axis
-                    // the canonical gauge demotes the slope direction (gam#461).
-                    gauge_priority: 130,
-                    jacobian_callback: None,
-                    stacked_design: None,
-                    stacked_offset: None,
-                });
-            }
         }
         if let Some(wiggle) = self.spec.timewiggle_block.as_ref()
             && self.time_wiggle_ncols > 0
@@ -1083,12 +1013,6 @@ fn follow_up_slope_refusal(spec: &SurvivalMarginalSlopeTermSpec) -> Option<&'sta
              link-deviation flex block: those surfaces add their own primaries on top of the \
              time-constant frame",
         )
-    } else if spec.score_influence_jacobian.is_some() {
-        Some(
-            "a follow-up-varying slope is not yet supported together with a CTN Stage-1 influence \
-             absorber: the absorber adds a trailing primary that the time-constant frame's \
-             cross-block assembly indexes by position",
-        )
     } else if spec.timewiggle_block.is_some()
         && matches!(
             spec.baseline_hyper,
@@ -1181,14 +1105,6 @@ fn rho_seed_and_domain(
         lower.extend(lo);
         upper.extend(hi);
         seed.extend(penalties.iter().map(|_| 0.0));
-    }
-    // The absorber's ridge, the trailing coordinate, starts at the leakage scale.
-    if extra.influence.is_some()
-        && let Some(absorber) = seed.last_mut()
-    {
-        *absorber = crate::marginal_slope_orthogonal::influence_absorber_log_lambda(
-            spec.age_entry.len(),
-        );
     }
     Ok([seed, lower, upper].map(Array1::from_vec))
 }

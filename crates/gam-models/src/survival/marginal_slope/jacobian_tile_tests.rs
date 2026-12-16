@@ -142,7 +142,6 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
         slope_layout: design(&slope, covariate_storage).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,

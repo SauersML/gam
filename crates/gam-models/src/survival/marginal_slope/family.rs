@@ -223,16 +223,6 @@ pub(crate) struct SurvivalMarginalSlopeFamily {
     pub(crate) slope_layout: SlopeLayout,
     pub(crate) score_warp: Option<DeviationRuntime>,
     pub(crate) link_dev: Option<DeviationRuntime>,
-    /// Absorbed Stage-1 influence columns `Z̃_infl` at the training rows
-    /// (`n × p₁`), residualized against the marginal location span in the
-    /// rigid-pilot row metric (#461, design §3). When `Some`, the family hosts a
-    /// dedicated additive absorber block whose coefficient `γ` shifts the
-    /// de-nested observed index `η₁` by `+Z̃_infl[row,:]·γ` (sibling of the
-    /// per-row calibration intercept — un-`c(g)`-scaled, unlike the marginal
-    /// block which enters the time-quantile location through `q·c(g)`). The
-    /// block carries a fixed small ridge and is dropped at predict. `None` ⇒ raw
-    /// `z` with no CTN Stage-1; the free-warp `score_warp` is the fallback basis.
-    pub(crate) influence_absorber: Option<Array2<f64>>,
     pub(crate) time_linear_constraints: Option<LinearInequalityConstraints>,
     pub(crate) time_wiggle_knots: Option<Array1<f64>>,
     pub(crate) time_wiggle_degree: Option<usize>,
@@ -290,7 +280,6 @@ impl SurvivalMarginalSlopeFamily {
             slope_layout,
             score_warp,
             link_dev,
-            influence_absorber,
             time_linear_constraints,
             time_wiggle_knots,
             time_wiggle_degree,
@@ -336,13 +325,6 @@ impl SurvivalMarginalSlopeFamily {
                 }
                 None => hasher.write_bool(false),
             }
-        }
-        match influence_absorber {
-            Some(columns) => {
-                hasher.write_bool(true);
-                hasher.write_f64_array2(columns);
-            }
-            None => hasher.write_bool(false),
         }
         match time_linear_constraints {
             Some(LinearInequalityConstraints { a, b }) => {
@@ -665,11 +647,7 @@ impl SurvivalMarginalSlopeFamily {
     }
 
     pub(crate) fn flex_active(&self) -> bool {
-        // The absorbed influence block (#461) rides the dynamic-Q primary-jet
-        // path (it adds the `o_infl` primary coordinate), so it counts as "flex"
-        // for dispatch purposes even when no score_warp / link_dev is present —
-        // the rigid closed-form row kernel has no `o_infl` channel.
-        self.score_warp.is_some() || self.link_dev.is_some() || self.influence_absorber.is_some()
+        self.score_warp.is_some() || self.link_dev.is_some()
     }
 
     pub(crate) fn effective_flex_active(
@@ -685,12 +663,6 @@ impl SurvivalMarginalSlopeFamily {
         if self.link_dev.is_some() && self.flex_link_beta(block_states)?.is_none() {
             return Err(SurvivalMarginalSlopeError::InvalidInput {
                 reason: "missing survival link-deviation block state".to_string(),
-            }
-            .into());
-        }
-        if self.influence_absorber.is_some() && self.flex_influence_beta(block_states)?.is_none() {
-            return Err(SurvivalMarginalSlopeError::InvalidInput {
-                reason: "missing survival influence-absorber block state".to_string(),
             }
             .into());
         }
@@ -722,46 +694,5 @@ impl SurvivalMarginalSlopeFamily {
             .get(idx)
             .map(|state| Some(&state.beta))
             .ok_or_else(|| "missing survival link-deviation block state".to_string())
-    }
-
-    /// Coefficient `γ` of the absorbed Stage-1 influence block (#461). The
-    /// absorber is the trailing block, so its index is `3 + score_warp? +
-    /// link_dev?`. `None` when no influence Jacobian was installed.
-    pub(crate) fn flex_influence_beta<'a>(
-        &self,
-        block_states: &'a [ParameterBlockState],
-    ) -> Result<Option<&'a Array1<f64>>, String> {
-        if self.influence_absorber.is_none() {
-            return Ok(None);
-        }
-        let idx = 3 + usize::from(self.score_warp.is_some()) + usize::from(self.link_dev.is_some());
-        block_states
-            .get(idx)
-            .map(|state| Some(&state.beta))
-            .ok_or_else(|| "missing survival influence-absorber block state".to_string())
-    }
-
-    /// Per-row absorbed-influence index offset `o_infl[row] = Z̃_infl[row,:]·γ`.
-    /// Returns `0.0` when no absorber is installed (the additive shift vanishes),
-    /// so callers can fold it unconditionally into the de-nested observed `η₁`.
-    pub(crate) fn influence_index_offset(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-    ) -> Result<f64, String> {
-        let (Some(z_tilde), Some(gamma)) = (
-            self.influence_absorber.as_ref(),
-            self.flex_influence_beta(block_states)?,
-        ) else {
-            return Ok(0.0);
-        };
-        if gamma.len() != z_tilde.ncols() {
-            return Err(format!(
-                "survival influence-absorber β length {} != Z̃_infl columns {}",
-                gamma.len(),
-                z_tilde.ncols()
-            ));
-        }
-        Ok(z_tilde.row(row).dot(gamma))
     }
 }

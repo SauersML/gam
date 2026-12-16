@@ -361,7 +361,7 @@ impl PooledPilotFixture {
 }
 
 /// gam#4250: the pilot slope becomes part of the model (the slope block's
-/// offset, the frailty gate, the absorber columns and the saved baseline), so
+/// offset, the frailty gate and the saved baseline), so
 /// it must be a certified root of the pooled score, not the lowest probe of a
 /// capped search. At the returned slope the pooled score is zero to the
 /// rounding of its own sum, or it changes sign across the adjacent floats, so
@@ -473,7 +473,6 @@ fn make_closed_form_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -1023,9 +1022,6 @@ fn assert_blockwise_matches_joint_principal_blocks(
     if let Some(range) = slices.link_dev.clone() {
         block_ranges.push(range);
     }
-    if let Some(range) = slices.influence.clone() {
-        block_ranges.push(range);
-    }
 
     assert!((eval.log_likelihood - joint_ll).abs() <= 1e-10);
     assert_eq!(eval.blockworking_sets.len(), block_ranges.len());
@@ -1074,7 +1070,6 @@ fn test_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 3)))).into(),
         score_warp,
         link_dev,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -1086,7 +1081,7 @@ fn test_family(
 
 /// A two-row spec over `score_dim` latent scores, optionally carrying a
 /// score-warp flex block, with every other anchored-frame boundary absent: a
-/// static slope, no time wiggle, no CTN influence absorber and no declared law.
+/// static slope, no time wiggle and no declared law.
 /// So `anchored_kernel_unavailable_reason` answers only about the score count
 /// and the flex block.
 fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTermSpec {
@@ -1140,7 +1135,6 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
             monotonicity_eps: 1e-4,
         }),
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     }
@@ -1219,7 +1213,6 @@ fn validate_spec_rejects_coordinate_cone_without_guard_offset() {
         slope_offset: Array1::zeros(2),
         score_warp: None,
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     };
@@ -1285,7 +1278,6 @@ fn validate_spec_accepts_learned_gaussian_shift_sigma() {
         slope_offset: Array1::zeros(2),
         score_warp: None,
         link_dev: None,
-        score_influence_jacobian: None,
         latent_z_policy: LatentZPolicy::default(),
         declared_latent_law: None,
     };
@@ -1373,7 +1365,6 @@ fn exact_flex_row_matches_rigid_closed_form_without_deviations() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -1728,7 +1719,6 @@ fn oracle_rigid_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((n, 0)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -1859,7 +1849,6 @@ fn exact_flex_row_value_matches_rigid_with_zero_score_and_link_coefficients() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -2009,7 +1998,6 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
@@ -2209,7 +2197,6 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -2652,7 +2639,6 @@ fn link_flex_family_supports_second_order_exact_outer_path() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -2709,7 +2695,6 @@ fn the_survival_likelihood_reads_a_frailty_only_through_the_observed_slope_2938(
         slope_layout: (DesignMatrix::from(Array2::ones((n, 1)))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -2793,7 +2778,6 @@ fn censored_rows_still_reject_invalid_time_derivative() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -2867,7 +2851,6 @@ fn exact_newton_evaluation_propagates_invalid_rows() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -2943,7 +2926,6 @@ fn time_constraints_use_exact_derivative_guard_rows() {
         .expect("time derivative guard constraints"),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
@@ -3031,7 +3013,6 @@ fn time_block_constraints_synthesize_qd1_rows_when_stored_constraints_missing() 
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -3107,7 +3088,6 @@ fn time_block_max_feasible_step_uses_synthesized_qd1_rows() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -3175,7 +3155,6 @@ fn coupled_qd1_guard_limits_time_step_before_post_update_projection() {
         time_linear_constraints: Some(constraints),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 0,
@@ -3255,7 +3234,6 @@ fn timewiggle_tail_step_is_clipped_before_it_can_flip_derivative() {
         time_linear_constraints: Some(constraints),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
@@ -3324,7 +3302,6 @@ fn time_block_post_update_rejects_infeasible_beta_instead_of_projecting() {
         .expect("combined time constraints"),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
         time_wiggle_ncols: 1,
@@ -3405,7 +3382,6 @@ fn time_block_post_update_rejects_qd1_when_no_linear_constraints() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -3491,7 +3467,6 @@ fn time_block_post_update_errors_when_current_violates_qd1() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -3565,7 +3540,6 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
         .into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: time_derivative_guard_constraints(
             &DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[
                 1.0, 0.0
@@ -3656,7 +3630,6 @@ fn mixed_blockwise_exact_newton_preserves_sparse_block_hessians() {
         slope_layout: (DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0], [0.5]]))).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -3776,7 +3749,6 @@ fn make_block_psi_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(slope_design)).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -3992,7 +3964,6 @@ fn make_flex_no_wiggle_test_family(n: usize) -> SurvivalMarginalSlopeFamily {
         slope_layout: (DesignMatrix::from(slope_design)).into(),
         score_warp: Some(score_runtime),
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -4501,7 +4472,6 @@ fn flex_contraction_fixture_family(
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -4726,7 +4696,6 @@ fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMargin
         slope_layout: (DesignMatrix::from(array![[1.0]])).into(),
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -4820,7 +4789,6 @@ fn zz_diag_failure1_flex_vs_rigid_vs_fdhess() {
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
@@ -6488,7 +6456,6 @@ fn make_timewiggle_test_family(
         slope_layout,
         score_warp: None,
         link_dev: None,
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: Some(timewiggle_test_knots()),
         time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
@@ -7139,7 +7106,6 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
             slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
             score_warp: Some(score_runtime.clone()),
             link_dev: Some(link_runtime.clone()),
-            influence_absorber: None,
             time_linear_constraints: None,
             time_wiggle_knots: None,
             time_wiggle_degree: None,
@@ -7416,48 +7382,6 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
     }
 }
 
-/// gam#2926: the closed-form certificate scores each anchor's defining equation,
-/// which is offset-free. With a CTN Stage-1 influence absorber installed and a
-/// nonzero offset `o_infl` on every row, the certificate's anchors are exactly the
-/// ones the same rows have with no absorber.
-#[test]
-fn closed_form_certificate_anchors_exclude_the_influence_offset_2926() {
-    let n = 8;
-    let family = make_flex_no_wiggle_test_family(n);
-    let block_states = flex_no_wiggle_test_block_states(&family);
-    let law = normal_quantile_law(401);
-
-    let mut absorbed = make_flex_no_wiggle_test_family(n);
-    absorbed.influence_absorber = Some(Array2::from_shape_fn((n, 1), |(row, _)| {
-        0.3 + 0.1 * row as f64
-    }));
-    // The absorber is the trailing block, after the score-warp block.
-    let mut absorbed_states = block_states.clone();
-    let mut influence = block_states[3].clone();
-    influence.beta = array![0.7];
-    absorbed_states.push(influence);
-
-    for row in 0..n {
-        let offset = absorbed
-            .influence_index_offset(row, &absorbed_states)
-            .expect("absorber offset");
-        assert!(
-            offset.abs() > 0.1,
-            "fixture invariant: row {row} must carry a nonzero absorber offset, got {offset}"
-        );
-        let plain = family
-            .closed_form_certificate_anchors(row, &block_states, &law)
-            .expect("certificate anchors without an absorber");
-        let with_absorber = absorbed
-            .closed_form_certificate_anchors(row, &absorbed_states, &law)
-            .expect("certificate anchors with an absorber");
-        assert_eq!(
-            plain, with_absorber,
-            "row {row}: the certificate must score the offset-free anchor, whatever o_infl = {offset}"
-        );
-    }
-}
-
 /// gam#2971: a survival event row's likelihood keeps its value and its slope as
 /// the row's link-deviation argument `u = a₁ + g·z` crosses the support's right
 /// end. The event density carries `ln χ₁`, `χ₁ = 1 + w′(u)`, and outside the
@@ -7516,7 +7440,6 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         slope_layout: (DesignMatrix::from(Array2::zeros((1, 0)))).into(),
         score_warp: Some(score_runtime.clone()),
         link_dev: Some(link_runtime.clone()),
-        influence_absorber: None,
         time_linear_constraints: None,
         time_wiggle_knots: None,
         time_wiggle_degree: None,
@@ -7703,9 +7626,6 @@ fn warm_start_fingerprint_moves_with_every_likelihood_field_3697() {
     vary("marginal_design ones", &|f| f.marginal_design = column(1.0));
     vary("marginal_design twos", &|f| f.marginal_design = column(2.0));
     vary("slope_layout", &|f| f.slope_layout = column(1.0).into());
-    vary("influence_absorber", &|f| {
-        f.influence_absorber = Some(Array2::from_elem((n, 1), 0.5));
-    });
     vary("time_linear_constraints", &|f| {
         f.time_linear_constraints = Some(LinearInequalityConstraints {
             a: array![[1.0]],

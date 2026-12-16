@@ -3,10 +3,10 @@
 //! A row's negative log-likelihood is `ℓ(G(ζ))`. The row coordinate ζ is affine in β. Its
 //! z block holds the entry index `h₀`, the exit index `h₁`, the raw derivative index `d`
 //! and the wiggle coefficients γ; after it come the linear primaries, which are the slope
-//! channels, the identity-mapped flex coordinates and the absorbed influence offset. `G` maps ζ to
-//! the primaries. Only three of them can be nonlinear: `q₀ = h₀ + B(h₀)·γ`, `q₁ = h₁ + B(h₁)·γ` and
-//! `q̇₁ = (1 + B'(h₁)·γ)·d`, and each is at most linear in γ and in `d`. Without a time wiggle there
-//! is no γ, and `G` is the identity.
+//! channels and the identity-mapped flex coordinates. `G` maps ζ to the primaries. Only three of
+//! them can be nonlinear: `q₀ = h₀ + B(h₀)·γ`, `q₁ = h₁ + B(h₁)·γ` and `q̇₁ = (1 + B'(h₁)·γ)·d`,
+//! and each is at most linear in γ and in `d`. Without a time wiggle there is no γ, and `G` is the
+//! identity.
 //!
 //! With `Ã` the ζ image of the coefficients, a row contributes `Ãᵀ∇_ζ(ℓ∘G)` to the joint score and
 //! `Ãᵀ∇²_ζ(ℓ∘G)Ã` to the joint Hessian. An axis `x` (a coefficient direction, a design
@@ -1000,15 +1000,6 @@ impl<'f> RowComposition<'f> {
         for (primaries, coefficients) in flex_identity_block_pairs(&self.primary, slices) {
             for (k, c) in primaries.zip(coefficients) {
                 images[c].push(self.zeta_of(k), 1.0);
-            }
-        }
-        if let (Some(k), Some(range), Some(design)) = (
-            self.primary.infl,
-            slices.influence.as_ref(),
-            family.influence_absorber.as_ref(),
-        ) {
-            for (c, &value) in range.clone().zip(design.row(row)) {
-                images[c].push(self.zeta_of(k), value);
             }
         }
         Ok(ZetaRow {
