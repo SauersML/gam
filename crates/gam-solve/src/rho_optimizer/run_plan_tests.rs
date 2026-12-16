@@ -1,4 +1,5 @@
 use super::*;
+use crate::rho_optimizer::run::test_support::audit_stationary_point_in;
 use ::opt::FixedPointObjective;
 use ndarray::array;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
