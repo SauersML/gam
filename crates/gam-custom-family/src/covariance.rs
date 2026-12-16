@@ -1707,7 +1707,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         response: gram.dot(&mode) + likelihood_score + &jeffreys_gradient,
     };
     let mut improper_posterior = None;
-    let mut likelihood = None;
+    let likelihood;
     let (covariance_conditional, constrained_posterior, reported_beta) = match joint_constraints {
         None => {
             if !family.joint_jeffreys_term_required() {
@@ -1722,18 +1722,10 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     )
                 })
                 .transpose()?;
-            if options.compute_covariance {
-                // A mode that kept no score has the one its own stationarity gives.
-                let likelihood_score = terminal_likelihood_score(
-                    preferred_workspace,
-                    preferred_working_sets,
-                    preferred_likelihood_score,
-                    specs,
-                    states,
-                )
-                .unwrap_or_else(|_| &penalty_score - &jeffreys_gradient);
-                likelihood = Some(quadratic(&likelihood_score));
-            }
+            // At a free mode the score of `ℓ + Φ` is that of the penalties.
+            likelihood = options
+                .compute_covariance
+                .then(|| quadratic(&(&penalty_score - &jeffreys_gradient)));
             (covariance, None, None)
         }
         Some(constraints) => {
