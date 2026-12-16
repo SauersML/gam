@@ -189,8 +189,13 @@ fn gaussian_smooths() {
 }
 
 #[test]
+fn one_dense_smooth() {
+    check("one-smooth", "y ~ s(x)", 160, weighted(family("gaussian")));
+}
+
+#[test]
 fn spline_scan() {
-    check("spline-scan", "y ~ s(x)", 160, weighted(family("gaussian")));
+    check("spline-scan", "y ~ s(x, double_penalty=false)", 160, weighted(family("gaussian")));
 }
 
 #[test]
@@ -201,6 +206,11 @@ fn poisson() {
 #[test]
 fn binomial() {
     check("binomial", "binary ~ s(x) + z", 200, family("binomial"));
+}
+
+#[test]
+fn binomial_link_wiggle() {
+    check("binomial-wiggle", "binary ~ x + z + linkwiggle(internal_knots=3)", 400, family("binomial"));
 }
 
 #[test]
@@ -304,4 +314,71 @@ fn automatic_term() {
     let library = fit_from_formula_with_notes("y ~ .", &data, &config).expect("library fit");
     assert_ne!(payload.formula, "y ~ .", "the saved model names the fitted formula");
     assert_eq!(payload.inference_notes, library.inference_notes.advisories);
+}
+
+/// Only the standard fit reads a coefficient or shape constraint. Every other
+/// family used to accept the term and fit it unconstrained; each now names it.
+#[test]
+fn a_constrained_term_is_refused_where_the_fit_would_drop_it() {
+    let marginal_slope = |config: FitConfig| FitConfig {
+        z_column: Some("z".to_string()),
+        slope_formula: Some("1".to_string()),
+        ..config
+    };
+    let models = [
+        ("y", with_noise(family("gaussian"))),
+        ("binary", with_noise(family("binomial"))),
+        ("positive", with_noise(family("gamma"))),
+        ("y", family("expectile(0.2, 0.8)")),
+        ("y", family("transformation-normal")),
+        ("binary", marginal_slope(family("bernoulli-marginal-slope"))),
+        ("Surv(time, event)", survival("transformation")),
+        ("Surv(time, event)", survival("weibull")),
+        ("Surv(time, event)", survival("location-scale")),
+        ("Surv(time, event)", latent("latent")),
+        ("Surv(time, event)", latent("latent-binary")),
+        (
+            "Surv(time, event)",
+            marginal_slope(FitConfig {
+                baseline_target: "weibull".to_string(),
+                ..survival("marginal-slope")
+            }),
+        ),
+    ];
+    let data = table(120);
+    for (response, config) in models {
+        for term in [
+            "nonnegative(x)",
+            "linear(x, min=0, max=1)",
+            "bounded(x, min=0, max=1)",
+            "s(x, shape=increasing)",
+        ] {
+            let formula = format!("{response} ~ {term}");
+            let error = fit_formula_to_payload(formula.clone(), &data, &config)
+                .err()
+                .unwrap_or_else(|| panic!("{formula} was fitted without its constraint"))
+                .to_string();
+            assert!(error.contains("constrained terms"), "{formula}: {error}");
+        }
+    }
+
+    let noise = FitConfig {
+        noise_formula: Some("1 + nonnegative(x)".to_string()),
+        ..family("gaussian")
+    };
+    let error = fit_formula_to_payload("y ~ x".to_string(), &data, &noise)
+        .err()
+        .expect("a constrained noise term was fitted without its constraint")
+        .to_string();
+    assert!(error.contains("constrained terms"), "{error}");
+
+    let wiggle = fit_formula_to_payload(
+        "binary ~ nonnegative(x) + z + linkwiggle(internal_knots=3)".to_string(),
+        &data,
+        &family("binomial"),
+    )
+    .err()
+    .expect("the link-wiggle stage was fitted without the constraint")
+    .to_string();
+    assert!(wiggle.contains("constrained terms"), "{wiggle}");
 }

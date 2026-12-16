@@ -4,6 +4,7 @@ use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_terms::smooth::AdaptiveResolution;
+use std::collections::BTreeSet;
 
 /// Request-specific inputs to the canonical standard-fit `FitOptions`.
 ///
@@ -3941,7 +3942,8 @@ pub(super) fn materialize_resolved<'a>(
         config
     };
 
-    if let Some((left_col, right_col, event_col)) = parse_surv_interval_response(&parsed.response)?
+    let materialized = if let Some((left_col, right_col, event_col)) =
+        parse_surv_interval_response(&parsed.response)?
     {
         if effective_config.transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
@@ -4049,7 +4051,66 @@ pub(super) fn materialize_resolved<'a>(
         } else {
             materialize_standard(&parsed, data, &col_map, effective_config)
         }
+    }?;
+    refuse_unread_term_constraints(&materialized.request)?;
+    Ok(materialized)
+}
+
+/// Refuse a constrained term in a model whose solver does not read term
+/// constraints. Only the standard fit does; every other family would fit the
+/// coefficient as if it were free.
+fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), WorkflowError> {
+    let (model, specs) = match request {
+        FitRequest::Standard(request) if request.wiggle.is_none() => return Ok(()),
+        FitRequest::Standard(request) => ("a link-wiggle fit", vec![&request.spec]),
+        FitRequest::GaussianLocationScale(request) => (
+            "a location-scale fit",
+            vec![&request.spec.meanspec, &request.spec.log_sigmaspec],
+        ),
+        FitRequest::BinomialLocationScale(request) => (
+            "a location-scale fit",
+            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
+        ),
+        FitRequest::DispersionLocationScale(request) => (
+            "a location-scale fit",
+            vec![&request.spec.meanspec, &request.spec.log_dispspec],
+        ),
+        FitRequest::BernoulliMarginalSlope(request) => (
+            "a marginal-slope fit",
+            vec![&request.spec.marginalspec, &request.spec.slopespec],
+        ),
+        FitRequest::TransformationNormal(request) => {
+            ("a transformation-normal fit", vec![&request.covariate_spec])
+        }
+        FitRequest::SurvivalTransformation(request) => {
+            ("a survival fit", vec![&request.spec.covariate_spec])
+        }
+        FitRequest::SurvivalLocationScale(request) => (
+            "a survival fit",
+            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
+        ),
+        FitRequest::SurvivalMarginalSlope(request) => {
+            let mut specs = vec![&request.spec.marginalspec, &request.spec.slopespec];
+            specs.extend(request.spec.slopespecs.iter().flatten());
+            ("a survival fit", specs)
+        }
+        FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
+        FitRequest::LatentBinary(request) => ("a survival fit", vec![&request.spec.meanspec]),
+    };
+    let terms: BTreeSet<&str> = specs
+        .into_iter()
+        .flat_map(TermCollectionSpec::constrained_terms)
+        .collect();
+    if terms.is_empty() {
+        return Ok(());
     }
+    Err(WorkflowError::InvalidConfig {
+        reason: format!(
+            "{model} does not support constrained terms, and these are constrained: {}. Remove \
+             shape=, min=/max=, bounded(), nonnegative() or nonpositive() from them",
+            terms.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    })
 }
 
 #[cfg(test)]
