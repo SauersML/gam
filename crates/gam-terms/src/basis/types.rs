@@ -1195,12 +1195,6 @@ pub struct DuchonBasisSpec {
 }
 
 impl DuchonBasisSpec {
-    /// Whether this is the hybrid Duchon–Matérn kernel (a κ exists), whatever
-    /// owns its width.
-    pub const fn is_hybrid(&self) -> bool {
-        self.length_scale.is_some()
-    }
-
     /// Whether the hybrid width is user-pinned (`length_scale=ℓ`).
     pub const fn length_scale_is_fixed(&self) -> bool {
         matches!(self.length_scale, Some(MaternLengthScale::Fixed(_)))
