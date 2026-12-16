@@ -19,6 +19,19 @@
   nothing took up their means, and then took the means out of the first coefficient:
   `y ~ 0 + z + bounded(x, min=0, max=2)` had a wrong slope of `z`.
 
+- **An array is read in the order of the training table also when the columns there are named
+  `x0`, `x1`, ….** `Model.predict` read an array without names as `x0`, `x1`, … whenever these
+  names covered the predictors. A model of a table with the columns `x1, x0, y` got the two
+  swapped, and one of `x1, y` took the second column of an array for `x1`, both without a word.
+  A list of rows is now bound in the same way as an array.
+
+- **The curvature of a response space is no longer estimated beside predictors.**
+  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
+  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
+  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
+  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
+  estimate before. With the formula `y ~ 1` it is still estimated.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
