@@ -4652,7 +4652,7 @@ fn build_joint_marginal_slope_predict_context(
         });
     }
     let cov_eta = cov_design.dot(beta_marginal);
-    let conditioning = law.conditional.is_some().then(|| cov_design.to_dense());
+    let conditioning = law.moves_on_the_span().then(|| cov_design.to_dense());
     let runtime = law.runtime(conditioning.as_ref().map(|block| block.view()), n)?;
     let sigma = match model.family_state.frailty() {
         None | Some(FrailtySpec::None) => None,

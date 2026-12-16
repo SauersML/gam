@@ -109,8 +109,7 @@ comparison; with a score-warp or link-deviation runtime the anchor depends on
 those coefficient vectors as well and the point is the first-order
 (linearised-anchor) integration. Passing `return_type=` asks for a table.
 Passing `interval=0.95` asks for the interval table with `linear_predictor`,
-`mean`, `std_error`, `mean_lower`, and `mean_upper`; probability-scale
-values are clipped to `[0, 1]`. `std_error` is the probability-scale
+`mean`, `std_error`, `mean_lower`, and `mean_upper`. `std_error` is the probability-scale
 posterior standard error (the same response-scale quantity every class's
 `std_error` / `posterior_mean_standard_error` column carries); the bounds
 are the inverse probit of the η-scale endpoints `η ± z·se_η`, so they are
@@ -637,13 +636,15 @@ Two limits are worth stating plainly:
   When some score's law moves, the fit starts on the scores calibrated to
   `ζ = (z − m(a))/√v(a)` where their mean or variance moves, and the converged
   fit certifies that law of the score vector against the others: the closed form
-  on the scores as given, the closed form on the calibrated scores, and the joint
-  law of the calibrated scores. Each is one law of the drive `rᵀz` per row, scored
-  by the cross-fitted rule one score uses. The choice is recorded as
-  `estimated-moving-law` with its certificate, and the fit re-solves on another
-  arm where the rule prefers it (gam#2949). No arm follows a joint law whose
-  shape moves with the covariates: a calibrated score whose third moment still moves
-  on the span is named in the record's `uncertified`, beside the certificate.
+  on the scores as given, the closed form on the calibrated scores, the joint
+  law of the calibrated scores, and, where the third moment of a calibrated score
+  still moves on the span, that joint law with a moving shape. Each is one law of
+  the drive `rᵀz` per row, scored by the cross-fitted rule one score uses. The
+  choice is recorded as `estimated-moving-law` with its certificate, and the fit
+  re-solves on another arm where the rule prefers it (gam#2949). The moving shape
+  keeps the 128 nodes and moves their weights, `w_m(a) ∝ w_m·exp(θ(a)ᵀh(ε_m))`,
+  with `h` the first three Hermite polynomials of each residual coordinate and
+  `θ(a)` linear in the span, fitted by penalised maximum likelihood.
   When every score passes the screen, the closed form at `Σ(a)` is
   provisional, and the converged fit certifies it by `D̂` under the joint
   law, each row's residual `Σ_m w_m Φ(−(q·√(1 + rᵀΣ(a)r) + rᵀu_m)) − Φ(−q)`

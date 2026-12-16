@@ -77,29 +77,36 @@ struct Fixture {
     times: Vec<f64>,
     x: Vec<f64>,
     scores: Vec<[f64; 2]>,
-}
-
-impl Fixture {
     /// The true conditional survival of every subject at its own exit time.
-    fn true_survival(&self) -> Vec<f64> {
-        (0..N)
-            .map(|row| {
-                let drive = SLOPES[0] * self.scores[row][0] + SLOPES[1] * self.scores[row][1];
-                normal_cdf(-(planted_index(self.times[row]) * conditional_scale(self.x[row]) + drive))
-            })
-            .collect()
-    }
+    survival: Vec<f64>,
 }
 
-/// Simulate `S(t | x, z) = Φ(−(q(t)·c(x) + bᵀz))`: the closed form at the
-/// CONDITIONAL covariance, whose marginal survival is `Φ(−q(t))` at every `x`.
+/// The mean of `Φ(−(α + bᵀz))` over the scores' law at `x`. The second score's own
+/// innovation is Gaussian and taken in closed form; the first's is averaged by the
+/// trapezoid rule over the normal draw that `plant` maps, with a node at zero, where
+/// a planted map may bend.
+fn marginal_survival(alpha: f64, x: f64, plant: &dyn Fn(f64, f64) -> f64) -> f64 {
+    let rho = CORRELATION_AMPLITUDE * x;
+    let scale = (1.0 + SLOPES[1] * SLOPES[1] * (1.0 - rho * rho)).sqrt();
+    let (mut mass, mut total) = (0.0, 0.0);
+    for step in -80..=80 {
+        let draw = 0.1 * f64::from(step);
+        let weight = (-0.5 * draw * draw).exp();
+        mass += weight;
+        total += weight * normal_cdf(-(alpha + (SLOPES[0] + rho * SLOPES[1]) * plant(draw, x)) / scale);
+    }
+    total / mass
+}
+
+/// Simulate `S(t | x, z) = Φ(−(α(t, x) + bᵀz))` with the anchor `α(t, x)` that makes
+/// the marginal survival `Φ(−q(t))` at every `x`: `q(t)·c(x)` for Gaussian scores.
 fn build_fixture(seed: u64) -> Fixture {
-    build_fixture_with(seed, |e| e)
+    build_fixture_with(seed, |e, _| e)
 }
 
 /// [`build_fixture`] with the first score's standard-normal innovation mapped
-/// through `plant`, and the outcome simulated on the scores as planted.
-fn build_fixture_with(seed: u64, plant: impl Fn(f64) -> f64) -> Fixture {
+/// through `plant` at its `x`, and the outcome simulated on the scores as planted.
+fn build_fixture_with(seed: u64, plant: impl Fn(f64, f64) -> f64) -> Fixture {
     let headers = ["time", "event", "x", "x2", "z0", "z1"]
         .iter()
         .map(|name| name.to_string())
@@ -109,17 +116,18 @@ fn build_fixture_with(seed: u64, plant: impl Fn(f64) -> f64) -> Fixture {
     let mut times = Vec::with_capacity(N);
     let mut xs = Vec::with_capacity(N);
     let mut scores = Vec::with_capacity(N);
+    let mut survival = Vec::with_capacity(N);
     for _ in 0..N {
         let x = 2.0 * next_unit(&mut state) - 1.0;
         let radius = (-2.0 * next_unit(&mut state).ln()).sqrt();
         let angle = std::f64::consts::TAU * next_unit(&mut state);
-        let (e0, e1) = (plant(radius * angle.cos()), radius * angle.sin());
+        let (e0, e1) = (plant(radius * angle.cos(), x), radius * angle.sin());
         let rho = CORRELATION_AMPLITUDE * x;
         let z = [e0, rho * e0 + (1.0 - rho * rho).sqrt() * e1];
         let drive = SLOPES[0] * z[0] + SLOPES[1] * z[1];
         let u = next_unit(&mut state).clamp(1e-6, 1.0 - 1e-6);
-        // Φ(−η(T)) = u  ⇔  q(T)·c(x) + bᵀz = −Φ⁻¹(u).
-        let q = (-normal_quantile(u) - drive) / conditional_scale(x);
+        // Φ(−η(T)) = u  ⇔  α(T, x) + bᵀz = −Φ⁻¹(u).
+        let q = -normal_quantile(marginal_survival(-normal_quantile(u) - drive, x, &plant));
         let event_time = ((q - LOCATION_LEVEL) / LOCATION_TREND).exp();
         let censor = 0.35 + 5.0 * next_unit(&mut state);
         let (time, event) = if event_time <= censor {
@@ -128,6 +136,17 @@ fn build_fixture_with(seed: u64, plant: impl Fn(f64) -> f64) -> Fixture {
             (censor, 0u8)
         };
         let time = time.clamp(1e-3, 1e3);
+        survival.push(if time == event_time {
+            u
+        } else {
+            let marginal = normal_cdf(-planted_index(time));
+            let (mut low, mut high) = (-40.0, 40.0);
+            for _ in 0..50 {
+                let alpha = 0.5 * (low + high);
+                if marginal_survival(alpha, x, &plant) > marginal { low = alpha } else { high = alpha }
+            }
+            normal_cdf(-(0.5 * (low + high) + drive))
+        });
         times.push(time);
         xs.push(x);
         scores.push(z);
@@ -147,6 +166,7 @@ fn build_fixture_with(seed: u64, plant: impl Fn(f64) -> f64) -> Fixture {
         times,
         x: xs,
         scores,
+        survival,
     }
 }
 
@@ -253,7 +273,7 @@ fn predict_at_training_rows(
 fn anchored_joint_law_is_calibrated_where_the_pooled_closed_form_is_not_2929() {
     install();
     let fixture = build_fixture(0x2929_0000_0001);
-    let truth = fixture.true_survival();
+    let truth = &fixture.survival;
 
     // The pooled-Σ closed form: no covariate in the marginal formula, so the
     // pair gate has no span to condition on and one `Σ̄` serves every row.
@@ -381,7 +401,7 @@ fn declared_on_planted_scores(
     ),
     String,
 > {
-    let fixture = build_fixture_with(seed, plant);
+    let fixture = build_fixture_with(seed, |e, _| plant(e));
     let result = fit_from_formula(
         "Surv(time, event) ~ 1",
         &fixture.data,
@@ -627,13 +647,15 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
 /// recorded as `0.6·x + 0.8·z₀`, so the model simulated on `z₀` is the closed form on
 /// the calibrated score, and the certificate must keep it. With the upper half of
 /// `z₀` halved the residual is no Gaussian law: the finite joint law is chosen, saved
-/// with the first score's map, and read back by prediction.
+/// with the first score's map, and read back by prediction. Where one side of `z₀` is
+/// doubled and the side turns with the sign of `x`, so does the shape, and the chosen
+/// law's weights move with it.
 #[test]
 fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     use gam_models::bms::{LatentLawConsumed, MovingLawArm};
     install();
     let formula = "Surv(time, event) ~ x + x2";
-    let moving = |seed: u64, plant: &dyn Fn(f64) -> f64| {
+    let moving = |seed: u64, plant: &dyn Fn(f64, f64) -> f64| {
         let mut fixture = build_fixture_with(seed, plant);
         for row in 0..N {
             fixture.data.values[[row, 4]] = 0.6 * fixture.x[row] + 0.8 * fixture.scores[row][0];
@@ -649,7 +671,7 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
         other => panic!("a moving score must be certified on the joint arms; got {other:?}"),
     };
 
-    let gaussian = moving(0x2949_0000_0001, &|e| e);
+    let gaussian = moving(0x2949_0000_0001, &|e, _| e);
     let fitted = fit(&gaussian.data, formula, &config("auto"));
     assert_eq!(certified(&fitted.latent_law_consumed), MovingLawArm::LocationScaleGaussian);
     for k in 0..2 {
@@ -661,22 +683,32 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
         );
     }
 
-    let skewed = moving(0x2949_0000_0002, &|e| if e > 0.0 { 0.5 * e } else { e });
-    let payload = fit_formula_to_payload(formula.to_string(), &skewed.data, &config("auto"))
-        .expect("fit the default K=2 model to a saved payload");
-    let consumed = payload.latent_law_consumed.as_ref().expect("the saved model records its law");
-    assert_eq!(certified(consumed), MovingLawArm::LocationScaleEmpirical);
-    let law = payload.survival_marginal_slope_joint_latent_law.as_ref();
-    assert!(
-        law.is_some_and(|law| law.score_calibrations.first().is_some_and(Option::is_some)),
-        "the moving score's map travels with the law"
-    );
-    let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &skewed.data);
-    let truth = skewed.true_survival();
-    let error = (0..N).map(|row| (prediction.survival[[row, 0]] - truth[row]).abs()).sum::<f64>()
-        / N as f64;
-    eprintln!("[2949 K=2 skewed residual] mean |Ŝ − S| = {error:.4}");
-    assert!(error < 0.02, "the saved fit must be calibrated in context; mean |Ŝ − S| = {error:.4}");
+    let bent = |e: f64, side: f64, by: f64| if e * side > 0.0 { by * e } else { e };
+    for (fixture, arm) in [
+        (moving(0x2949_0000_0002, &|e, _| bent(e, 1.0, 0.5)), MovingLawArm::LocationScaleEmpirical),
+        (moving(0x2949_0000_0003, &|e, x| bent(e, x, 2.0)), MovingLawArm::Local),
+    ] {
+        let payload = fit_formula_to_payload(formula.to_string(), &fixture.data, &config("auto"))
+            .expect("fit the default K=2 model to a saved payload");
+        let consumed = payload.latent_law_consumed.as_ref().expect("the saved model records its law");
+        assert_eq!(certified(consumed), arm);
+        let law = payload.survival_marginal_slope_joint_latent_law.as_ref().expect("a joint law");
+        assert!(
+            law.score_calibrations.first().is_some_and(Option::is_some),
+            "the moving score's map travels with the law"
+        );
+        assert_eq!(law.shape.is_some(), arm == MovingLawArm::Local);
+        let saved = serde_json::to_string(&payload).expect("serialize the saved payload");
+        let read = serde_json::from_str(&saved).expect("deserialize the saved payload");
+        let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &fixture.data);
+        let replayed = predict_at_training_rows(&FittedModel::from_payload(read), &fixture.data);
+        assert_eq!(prediction.survival, replayed.survival, "a saved law predicts bit for bit");
+        let truth = &fixture.survival;
+        let error = (0..N).map(|row| (prediction.survival[[row, 0]] - truth[row]).abs()).sum::<f64>()
+            / N as f64;
+        eprintln!("[2949 K=2 {}] mean |Ŝ − S| = {error:.4}", arm.label());
+        assert!(error < 0.02, "the saved fit must be calibrated in context; mean |Ŝ − S| = {error:.4}");
+    }
 }
 
 /// gam#2926: the default on the same two conditionally standard-normal scores.

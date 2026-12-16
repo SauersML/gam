@@ -162,9 +162,9 @@ impl EventHistoryPredictor {
             .ok_or_else(|| EventHistoryError::Fit {
                 reason: "the fit publishes no posterior covariance of its coefficients to average a forecast over".to_string(),
             })?;
-        let posterior = CoefficientPosterior::of(covariance, fit.family.quadrature_tolerance(), |direction| {
-            let change = fit.family.directional_hessian(&fit.fit.block_states, direction);
-            change.map(|change| -change).map_err(|reason| EventHistoryError::Fit { reason })
+        let widths: Vec<usize> = fit.fit.block_states[..fit.marks()].iter().map(|state| state.beta.len()).collect();
+        let posterior = CoefficientPosterior::of(covariance, &widths, |j| {
+            fit.family.rate_skew(&fit.fit.block_states, j).map_err(|reason| EventHistoryError::Fit { reason })
         })?;
         Self::derive(PredictorDocument {
             mark_names: cohort.mark_names.clone(),
@@ -230,7 +230,7 @@ impl EventHistoryPredictor {
             block_offsets.push(block_offsets[block_offsets.len() - 1] + width);
         }
         let width = block_offsets[blocks];
-        if document.coefficients.len() != width || !document.posterior.fits(width) {
+        if document.coefficients.len() != width || !document.posterior.fits(&document.block_widths[..marks], width) {
             return Err(inconsistent(format!(
                 "a saved event-history model's blocks are {width} coefficients wide, and it holds {} with a posterior of {}",
                 document.coefficients.len(),

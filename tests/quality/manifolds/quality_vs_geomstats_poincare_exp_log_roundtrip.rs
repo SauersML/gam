@@ -34,10 +34,10 @@
 //! `[1e-8, 0.95]` (strictly below the saturation radius) across dimensions
 //! `d ∈ {2, 4, 8}`.
 //!
-//! No data-driven fitting is involved; this checks the manifold primitives that
-//! back `gamfit.torch.PoincareAtoms` against their defining geometric axioms.
+//! No data-driven fitting is involved; this checks the manifold primitives
+//! against their defining geometric axioms.
 
-use gam::geometry::poincare::{exp_origin, log_origin, poincare_distance};
+use gam::geometry::{ConstantCurvature, RiemannianManifold};
 use gam::test_support::reference::{Column, QualityPair, max_abs_diff, relative_l2, run_python};
 use ndarray::Array1;
 
@@ -141,11 +141,12 @@ fn gam_poincare_exp_log_satisfies_manifold_axioms() {
     let mut gam_roundtrip_maxabs = 0.0f64;
     let mut gam_isometry_maxabs = 0.0f64;
     let mut gam_closedform_maxabs = 0.0f64;
-    let origin_max = Array1::<f64>::zeros(max_d);
     for (i, v) in vectors.iter().enumerate() {
         let vv = Array1::from(v.clone());
-        let y = exp_origin(vv.view(), CURVATURE).expect("gam exp_origin");
-        let back = log_origin(y.view(), CURVATURE).expect("gam log_origin");
+        let ball = ConstantCurvature::new(v.len(), CURVATURE);
+        let origin = Array1::<f64>::zeros(v.len());
+        let y = ball.exp_map(origin.view(), vv.view()).expect("gam exp");
+        let back = ball.log_map(origin.view(), y.view()).expect("gam log");
 
         // (1) round-trip identity log_0(exp_0(v)) == v.
         let l2 = relative_l2(back.as_slice().expect("contig"), v);
@@ -162,12 +163,7 @@ fn gam_poincare_exp_log_satisfies_manifold_axioms() {
         // d = 2·asinh(√δ)/√k = 2s/√k = 2|v| — matching geomstats'
         // `PoincareBallMetric.dist` (acosh(1+2δ)) and the in-crate textbook
         // formula test, not the bare Euclidean |v|.
-        let d_geo = poincare_distance(
-            origin_max.slice(ndarray::s![0..v.len()]),
-            y.view(),
-            CURVATURE,
-        )
-        .expect("gam poincare_distance");
+        let d_geo = ball.distance(origin.view(), y.view()).expect("gam distance");
         gam_isometry_maxabs = gam_isometry_maxabs.max((d_geo - 2.0 * norm(v)).abs());
 
         // (3) closed-form ground truth: exp_0(v) == phi * v with the textbook

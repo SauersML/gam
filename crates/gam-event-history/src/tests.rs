@@ -2627,6 +2627,38 @@ fn the_fixed_lambda_inner_solve_converges_with_and_without_shared_risk() {
     }
 }
 
+/// Two factors over gaps so short that the inner points at the hull's edge fall just
+/// past it, at an order whose polynomial grows fast there. Extrapolated without a lower
+/// bound it pulled one line of readings far down, the next axis read an end pair that
+/// pointed upwards, and the predicted density lost its mass. The values are an
+/// independent implementation's of the same filter.
+#[test]
+fn the_polynomial_past_the_hull_is_bounded_from_below_4594() {
+    let nodes = subject(
+        &[0.0, 0.004, 0.011, 0.016],
+        &[0.3, 0.0, 0.5, 0.2],
+        &[vec![0.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 0.0]],
+    );
+    for (order, expected) in [(9, -2.504029205), (17, -2.504032120), (31, -2.504032121)] {
+        let loglik = subject_marginal(
+            &SubjectInputs {
+                nodes: &nodes,
+                eta0: &[0.2, -0.3].repeat(4),
+                loadings: &[0.8, -0.4, 0.3, 0.6],
+                rates: &[0.82, 1.65],
+                time_scale: 1.0,
+                gh: &GaussHermite::new(order).expect("rule"),
+                continuation_gap: 0.0,
+                log_normaliser: None,
+            },
+            Evaluation::Value,
+        )
+        .expect("marginal")
+        .loglik;
+        assert!((loglik - expected).abs() < 2e-9, "order {order}: {loglik} vs {expected}");
+    }
+}
+
 #[test]
 fn gradient_and_hessian_match_central_differences_at_tiny_gaps() {
     // Gaps of a few thousandths of the time scale drive `1 − φ²` to 1e-3;
@@ -3151,11 +3183,10 @@ fn predictor_of(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHist
     EventHistoryPredictor::of(fit, cohort).expect("a predictor of the fit")
 }
 
-/// A Gaussian posterior of the coefficients.
-fn gaussian(covariance: &Array2<f64>) -> CoefficientPosterior {
-    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
-    let symmetric = |direction: &Array1<f64>| Ok(Array2::zeros((direction.len(), direction.len())));
-    CoefficientPosterior::of(covariance, tolerance, symmetric).expect("a posterior")
+/// A Gaussian posterior of coefficients whose first blocks, of these `widths`, are the
+/// marks'.
+fn gaussian_posterior(covariance: &Array2<f64>, widths: &[usize]) -> CoefficientPosterior {
+    CoefficientPosterior::of(covariance, widths, |_| Ok(Array2::zeros(covariance.dim()))).expect("a posterior")
 }
 
 /// The predictor of a fit with a posterior that spreads nowhere: it forecasts
@@ -3164,7 +3195,8 @@ fn gaussian(covariance: &Array2<f64>) -> CoefficientPosterior {
 fn at_the_fit(fit: &EventHistoryFit, cohort: &EventHistoryCohort) -> EventHistoryPredictor {
     let mut predictor = predictor_of(fit, cohort);
     let width = predictor.coefficients().len();
-    predictor.document.posterior = gaussian(&Array2::zeros((width, width)));
+    let widths: Vec<usize> = (0..fit.marks()).map(|d| fit.mark_coefficients(d).len()).collect();
+    predictor.document.posterior = gaussian_posterior(&Array2::zeros((width, width)), &widths);
     predictor
 }
 
@@ -3356,7 +3388,7 @@ fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
     for d in 0..2 {
         covariance[[d, d]] = 25.0;
     }
-    predictor.document.posterior = gaussian(&covariance);
+    predictor.document.posterior = gaussian_posterior(&covariance, &[1, 1, 1]);
     let f = constant_hazard_population(&predictor, &[1.0 / (rates[0] + rates[1])]);
     let mass = f.survival[0] + f.expected_counts[[0, 0]] + f.expected_counts[[0, 1]];
     assert!((mass - 1.0).abs() < 1e-12, "survival and terminal incidences average to {mass}");
@@ -3370,7 +3402,7 @@ fn a_forecast_under_a_very_wide_posterior_accounts_for_everyone() {
 fn a_coefficient_in_small_units_keeps_its_posterior_direction() {
     let draws = |unit: f64| {
         let covariance = array![[1.0, 0.5 * unit], [0.5 * unit, unit * unit]];
-        gaussian(&covariance).steps
+        gaussian_posterior(&covariance, &[1, 1]).steps
     };
     let (small, one) = (draws(1e-9), draws(1.0));
     assert_eq!(small.ncols(), 2);
@@ -3401,7 +3433,7 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
     for (d, sd) in sds.iter().enumerate() {
         covariance[[d, d]] = sd * sd;
     }
-    predictor.document.posterior = gaussian(&covariance);
+    predictor.document.posterior = gaussian_posterior(&covariance, &[1, 1, 1]);
     // A log-rate with posterior sd s has mean rate `r exp(s²/2)`.
     let baseline = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
     for d in 0..2 {
@@ -3457,9 +3489,10 @@ fn a_forecast_is_the_posterior_mean_of_its_probability_2964() {
 /// `c` that maximises the evidence. All marks share the exposure `E` here, so
 /// `c = DE/Y` for `D` marks with `Y` events between them, and a rate with `y`
 /// events is Gamma(`y + 1`, `E + c`) afterwards. The mark without events has no
-/// finite likelihood estimate: Jeffreys' prior fits it at half an event. The two
-/// priors differ by half an event, so the means have to agree within half a
-/// posterior standard deviation.
+/// finite likelihood estimate: Jeffreys' prior fits it at half an event, and its rate
+/// is Gamma(1/2, `E`). A mark with events keeps its own estimate, `y/E`: the prior
+/// another mark needs does not reach it. So the two models differ by what their priors
+/// count, half an event for the empty mark and one for the others.
 #[test]
 fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     install_diagnostic_logger();
@@ -3483,12 +3516,16 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
     let predictor = predictor_of(&fit, &cohort);
     let rates = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates");
     for d in 0..3 {
-        let (shape, rate) = (counts[d] + 1.0, exposure + strength);
-        let (mean, sd) = (shape / rate, shape.sqrt() / rate);
-        emit(&format!("[exact rates] mark {d}, {} events: {:.4}/E, exact {:.4} ± {:.4}", counts[d], rates[[0, d]] * exposure, mean * exposure, sd * exposure));
-        assert!((rates[[0, d]] - mean).abs() < 0.5 * sd, "mark {d}: mean rate {} for {mean} ± {sd}", rates[[0, d]]);
+        // In events. This model's draws are held to a twentieth of a standard deviation.
+        let (shape, shrunk) = (counts[d] + 1.0, exposure / (exposure + strength));
+        let (exact, sd) = (shape * shrunk, shape.sqrt() * shrunk);
+        let mean = rates[[0, d]] * exposure;
+        emit(&format!("[exact rates] mark {d}, {} events: {mean:.4}/E, exact {exact:.4} ± {sd:.4}", counts[d]));
+        assert!((mean - expected[d]).abs() < 0.1 * expected[d].sqrt(), "mark {d}: mean rate {mean}/E for {}/E", expected[d]);
+        assert!((mean - exact).abs() < 0.6 * sd, "mark {d}: mean rate {mean}/E, exact {exact} ± {sd}");
     }
     let f = constant_hazard_population(&predictor, &[1.0]);
+    // The other two marks are absorbing, so it is expected less often than its rate says.
     let (count, sd) = (f.expected_counts[[0, 2]], f.expected_count_sds[[0, 2]]);
     assert!(count > 0.0 && count < rates[[0, 2]], "the unseen mark is expected {count} times");
     assert!(sd > 0.5 * count && sd < 3.0 * count, "the unseen mark's count is {count} ± {sd}");
@@ -3499,7 +3536,7 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
 /// The two levels share no coefficient but the intercept, so the likelihood sends the
 /// effect to minus infinity. Jeffreys' prior counts half an event at the empty level:
 /// the fitted rate there is `1/(2E₁)`, and the other level keeps its own events over
-/// its exposure to within that half event.
+/// its exposure.
 #[test]
 fn a_level_without_events_is_fitted_at_half_an_event() {
     install_diagnostic_logger();
@@ -3522,8 +3559,11 @@ fn a_level_without_events_is_fitted_at_half_an_event() {
     let counted = [fitted[[0, 2]] * exposure[0], fitted[[1, 2]] * exposure[1]];
     emit(&format!("[empty level] rank {}, {events:?} events: coefficients {beta:?}, mean rates {counted:?} over the exposures", fit.rank()));
     assert!(beta.iter().all(|b| b.abs() < 20.0), "a coefficient ran away: {beta:?}");
-    assert!((counted[0] - events[0]).abs() < events[0].sqrt(), "the full level: {} for {} events", counted[0], events[0]);
-    assert!(counted[1] > 0.2 && counted[1] < 1.5, "the empty level: {} events", counted[1]);
+    let modes = [beta[0].exp() * exposure[0], (beta[0] + beta[1]).exp() * exposure[1]];
+    for (level, own) in [events[0], 0.5].into_iter().enumerate() {
+        assert!((modes[level] / own - 1.0).abs() < 1e-3, "level {level}: fitted at {} events for {own}", modes[level]);
+        assert!((counted[level] - own).abs() < 0.1 * own.sqrt(), "level {level}: {} for {own} events", counted[level]);
+    }
     let f = predictor
         .population_forecast(&PopulationForecastRequest {
             start: 0.0,
@@ -3536,14 +3576,76 @@ fn a_level_without_events_is_fitted_at_half_an_event() {
     assert!(count > 0.0 && sd > 0.5 * count && sd < 3.0 * count, "the empty level's count is {count} ± {sd}");
 }
 
-/// A rare mark's forecast has the mean of the rate's own posterior, which is
-/// not Gaussian on the log scale.
+/// The rate of a rare mark has the mean and the standard deviation of its own
+/// posterior, whatever the other marks are.
 ///
-/// With three events over an exposure `E` and a flat prior on the log-rate, the
-/// rate is Gamma(3, E): a recurrent mark is expected `3t/E` times by `t`, with
-/// standard deviation `√3 t/E`. The Gaussian at the mode expects `e^{1/6}`, 18 %,
-/// more. Weighting the two ends of every pair of draws has to take away two
-/// thirds of that.
+/// With `y` events in each of several groups of people, a flat prior on the log-rates
+/// and one coefficient per group, the rate of a group is Gamma(`y`) over its exposure:
+/// mean `y`, standard deviation `√y`. The coefficients are an intercept and the
+/// differences to the first group, so the block's third derivative is not diagonal. The
+/// map is integrated on a product rule, no draws. The Gaussian has these means 65, 18
+/// and 10 % too high at 1, 3 and 5 events.
+#[test]
+fn a_rare_rate_has_the_moments_of_its_gamma_posterior() {
+    let blocks: [&[f64]; 3] = [&[1.0, 5.0], &[3.0], &[0.5]];
+    let widths = blocks.map(|events| events.len());
+    let designs = blocks.map(|events| {
+        Array2::from_shape_fn((events.len(), events.len()), |(group, j)| f64::from(j == 0 || j == group))
+    });
+    let starts = [0, 2, 3];
+    let mut information = Array2::<f64>::zeros((4, 4));
+    let mut inverse = Array2::<f64>::zeros((4, 4));
+    for ((events, design), start) in blocks.iter().zip(&designs).zip(starts) {
+        // The rates are `exp(X θ)` and `X⁻¹` takes the first group from every other.
+        let back = Array2::from_shape_fn(design.dim(), |(j, group)| f64::from(j == group) - f64::from(group == 0 && j > 0));
+        for (group, y) in events.iter().enumerate() {
+            for (i, j) in (0..events.len()).flat_map(|i| (0..events.len()).map(move |j| (i, j))) {
+                information[[start + i, start + j]] += y * design[[group, i]] * design[[group, j]];
+                inverse[[start + i, start + j]] += back[[i, group]] * back[[j, group]] / y;
+            }
+        }
+    }
+    assert!((information.dot(&inverse) - Array2::<f64>::eye(4)).iter().all(|x| x.abs() < 1e-12));
+    let posterior = CoefficientPosterior::of(&inverse, &widths, |along| {
+        let mut third = Array2::zeros((4, 4));
+        for ((events, design), start) in blocks.iter().zip(&designs).zip(starts).filter(|((events, _), _)| along < events.len()) {
+            for (group, y) in events.iter().enumerate() {
+                for (i, j) in (0..events.len()).flat_map(|i| (0..events.len()).map(move |j| (i, j))) {
+                    third[[start + i, start + j]] -= y * design[[group, along]] * design[[group, i]] * design[[group, j]];
+                }
+            }
+        }
+        Ok(third)
+    })
+    .expect("a posterior");
+    let gh = GaussHermite::new(11).expect("rule");
+    let (nodes, weights) = &gh.normal_rules[10];
+    let mut moments = [[0.0; 2]; 4];
+    for flat in 0..11_usize.pow(4) {
+        let at = [0, 1, 2, 3].map(|axis| flat / 11_usize.pow(axis) % 11);
+        let weight: f64 = at.iter().map(|&i| weights[i]).product();
+        let step = posterior.step(&at.map(|i| std::f64::consts::SQRT_2 * nodes[i]).to_vec().into()).expect("a step");
+        for ((design, start), first) in designs.iter().zip(starts).zip(starts) {
+            let moved = design.dot(&step.slice(ndarray::s![start..start + design.ncols()]));
+            for (group, over) in moved.iter().enumerate() {
+                moments[first + group][0] += weight * over.exp();
+                moments[first + group][1] += weight * (2.0 * over).exp();
+            }
+        }
+    }
+    for (events, [first, second]) in blocks.concat().iter().zip(moments) {
+        let (mean, sd) = (first * events, (second - first * first).sqrt() * events);
+        emit(&format!("[rare rate] {events} events: mean {mean:.4}, sd {sd:.4} for {:.4}", events.sqrt()));
+        let bar = if *events < 1.0 { 0.02 } else { 0.005 };
+        assert!((mean / events - 1.0).abs() < bar, "{events} events: mean {mean}");
+        assert!((sd / events.sqrt() - 1.0).abs() < bar, "{events} events: sd {sd}");
+    }
+}
+
+/// A forecast of a mark seen three times, over an exposure `E`, expects it `3t/E` times
+/// by `t`, with standard deviation `√3 t/E`: the moments of the rate's own posterior.
+/// The Gaussian at the mode expects 18 % more. The model's draws are held to a
+/// twentieth of the standard deviation.
 #[test]
 fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
     install_diagnostic_logger();
@@ -3563,8 +3665,7 @@ fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
     let predictor = predictor_of(&fit, &cohort);
     let mean = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates")[[0, 2]] * exposure;
     emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, 3 exact, {:.4} log-normal", 3.0 * (1.0_f64 / 6.0).exp()));
-    let excess = 3.0 * ((1.0_f64 / 6.0).exp() - 1.0);
-    assert!((mean - 3.0).abs() < excess / 3.0, "mean rate {mean}/E for 3/E");
+    assert!((mean - 3.0).abs() < 2.0 * 0.05 * 3.0_f64.sqrt(), "mean rate {mean}/E for 3/E");
 }
 
 /// A saved predictor forecasts what the fit it came from forecasts, bit for

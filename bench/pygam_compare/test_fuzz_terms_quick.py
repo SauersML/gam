@@ -65,12 +65,12 @@ def test_failure_cause_groups_by_recorded_exception_head() -> None:
     rec = {
         "status": "ok",
         "errors": {"fit": tail[-2000:]},
-        "error_types": {"fit": "RemlConvergenceError"},
+        "error_types": {"fit": "ConvergenceError"},
         "error_heads": {"fit": message},
     }
     cause = failure_cause(rec)
     assert cause is not None
     assert cause.startswith(
-        "fit:RemlConvergenceError: [EstimationError::RemlDidNotConverge] "
+        "fit:ConvergenceError: [EstimationError::RemlDidNotConverge] "
         "Outer optimization did not certify: |Pg|=#"
     ), cause

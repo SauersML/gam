@@ -461,6 +461,16 @@ impl DirectionProfile {
             Some(i) => i - 1,
             None => n - 2,
         };
+        self.cubic(i, t)
+    }
+
+    /// The last interval's cubic, continued to `t`.
+    pub(crate) fn continued(&self, t: f64) -> f64 {
+        self.cubic(self.points.len() - 2, t).0
+    }
+
+    /// The Hermite cubic of interval `i` at `t`, and the sum of its terms' magnitudes.
+    fn cubic(&self, i: usize, t: f64) -> (f64, f64) {
         let (t0, t1) = (self.points[i], self.points[i + 1]);
         let h = t1 - t0;
         let s = (t - t0) / h;
@@ -845,9 +855,7 @@ pub(crate) struct NewAtom {
     pub standardised_gain: f64,
     /// The empirical-Bayes prior and its decision.
     pub ridge: RidgeProfile,
-    /// The residuals cannot tell the proposed rate from one twice as slow
-    /// (the gain is flat to double precision across that doubling), or the
-    /// proposal sits at [`resolvable_rate_band`]'s lower limit. This proposes
+    /// No rate gains more than [`resolvable_rate_band`]'s lower limit. This proposes
     /// an actual static factor, whose likelihood is evaluated at rate zero.
     /// Flatness of the proposal statistic does not prove likelihood equality.
     pub at_lower_limit: bool,
@@ -993,8 +1001,7 @@ pub(crate) fn best_new_atom(
     // Maximise the gain on the resolvable band from the cohort's own time
     // scale (rate = 1 / T̄), with `opt`'s bounded quasi-Newton on the exact
     // slope. Only a certified projected-stationary rate is read: the slope
-    // under `√ε` relative to the seed's gain, the resolution the plateau
-    // tests below compare against.
+    // under `√ε` relative to the seed's gain.
     let seed = 0.0_f64.clamp(lower, upper);
     let resolution = f64::EPSILON.sqrt();
     let bounds = Bounds::new(
@@ -1030,6 +1037,20 @@ pub(crate) fn best_new_atom(
         });
     }
     let point = evaluate(solution.final_point[0])?;
+    // The kernel depends on the rate, so the gain's slope in the log-rate dies out
+    // towards a static factor and the search stops wherever on that plateau it is
+    // small enough. Where the band's slowest rate does as well as the point it
+    // stopped at, the static factor is what it was heading for. A gain that is flat
+    // to `resolution` across one halving of the rate is flat to twice that all the
+    // way down.
+    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain.abs());
+    let slowest = evaluate(lower)?;
+    let at_lower_limit = slowest.gain >= point.gain - 2.0 * resolution;
+    let point = if at_lower_limit { slowest } else { point };
+    // Too fast to tell apart from a rate twice as fast, or held at the band's end.
+    let at_upper_limit = !at_lower_limit
+        && (point.rho >= upper - f64::EPSILON.sqrt() * (1.0 + upper.abs())
+            || (evaluate((point.rho + std::f64::consts::LN_2).min(upper))?.gain - point.gain).abs() <= resolution);
     let rate = point.rho.exp() / time_scale;
     // The information along every eigen-direction of the score at the rate
     // found: the quartic model of the evidence is read on the whole spectrum,
@@ -1062,28 +1083,6 @@ pub(crate) fn best_new_atom(
     };
     let direction: Vec<f64> = point.vectors.column(0).to_vec();
     let loading: Vec<f64> = direction.iter().map(|x| ridge.mode_scale * x).collect();
-    // A plateau: the gain does not change, to the resolution the search
-    // itself converged at, when the rate is halved or doubled. The kernel is
-    // monotone in the rate, so a gain flat across one doubling is flat all
-    // the way to the limit on that side.
-    let margin = |limit: f64| f64::EPSILON.sqrt() * (1.0 + limit.abs());
-    let resolution = f64::EPSILON.sqrt() * (1.0 + point.gain.abs());
-    let flat_toward = |delta: f64| -> Result<bool, EventHistoryError> {
-        let target = (point.rho + delta).clamp(lower, upper);
-        if target == point.rho {
-            return Ok(true);
-        }
-        let trial = evaluate(target)?;
-        Ok((trial.gain - point.gain).abs() <= resolution)
-    };
-    let flat_slower = flat_toward(-std::f64::consts::LN_2)?;
-    let flat_faster = flat_toward(std::f64::consts::LN_2)?;
-    // Flat on both sides is the static plateau: the rate is already too slow
-    // for the follow-up to see, and doubling it changes nothing either. The
-    // fast plateau is the one that is flat only toward faster rates, or the
-    // wall the search was clamped at.
-    let at_lower_limit = point.rho <= lower + margin(lower) || flat_slower;
-    let at_upper_limit = point.rho >= upper - margin(upper) || (flat_faster && !flat_slower);
     Ok(Some(NewAtom {
         log_rate: if at_lower_limit {
             f64::NEG_INFINITY

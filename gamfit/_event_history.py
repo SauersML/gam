@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import numpy as np
 
 from ._binding import rust_module
+from .errors import DataError, FormulaError
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
@@ -24,9 +25,9 @@ if TYPE_CHECKING:
 
 def _positional_index(value: Any, name: str) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must contain integer indices, got {value!r}")
+        raise FormulaError(f"{name} must contain integer indices, got {value!r}")
     if value < 0:
-        raise ValueError(f"{name} indices must be nonnegative, got {value!r}")
+        raise FormulaError(f"{name} indices must be nonnegative, got {value!r}")
     return int(value)
 
 
@@ -60,7 +61,7 @@ def _labels(values: np.ndarray, what: str) -> list[str]:
     for raw, label in zip(values, out):
         seen = first.setdefault(label, raw)
         if seen is not raw and not _same_value(seen, raw):
-            raise ValueError(
+            raise DataError(
                 f"{what} {seen!r} and {raw!r} are different values that spell the same identifier {label!r}"
             )
     return out
@@ -151,7 +152,7 @@ class EventHistoryPredictor:
         ``start``."""
         path = self._future(covariates, float(start))
         if not path:
-            raise ValueError("population_forecast needs covariate values")
+            raise FormulaError("population_forecast needs covariate values")
         out = self._predictor.population_forecast(
             float(start), [float(h) for h in horizons], path, _positional_index(stratum, "stratum")
         )
@@ -184,7 +185,7 @@ class EventHistoryPredictor:
         event_marks = [str(mark) for _, mark in events]
         segments = self._future(covariates, float(entry))
         if not segments:
-            raise ValueError("forecast_history needs the history's covariate values")
+            raise FormulaError("forecast_history needs the history's covariate values")
         records = [values for _, values in segments]
         starts = [start for start, _ in segments]
         window_start = float(exit) if cutoff is None else float(cutoff)
@@ -516,7 +517,7 @@ def fit_event_history(
     subject_values = _column(subjects, id_column)
     subject_ids = _labels(subject_values, "subject identifiers")
     if len(set(subject_ids)) != len(subject_ids):
-        raise ValueError("subject identifiers must be distinct")
+        raise DataError("subject identifiers must be distinct")
     index = {sid: i for i, sid in enumerate(subject_ids)}
     entry = _column(subjects, "entry").astype(float).tolist()
     exit_ = _column(subjects, "exit").astype(float).tolist()
@@ -525,7 +526,7 @@ def fit_event_history(
     # all recurrent) and refuses events whose mark is outside the vocabulary.
     if marks is None:
         if not mark_values:
-            raise ValueError(
+            raise FormulaError(
                 "the events table has no rows, so the mark vocabulary must be given: marks={name: kind}"
             )
         declared_marks = None
@@ -537,7 +538,7 @@ def fit_event_history(
     for v in _column(events, id_column):
         label = str(v)
         if label not in index:
-            raise ValueError(f"event subject {label!r} is not in the subjects table")
+            raise DataError(f"event subject {label!r} is not in the subjects table")
         event_subject.append(index[label])
     event_time = _column(events, "time").astype(float).tolist()
     if covariates is None:
@@ -556,7 +557,7 @@ def fit_event_history(
     for v in _column(covariates, id_column):
         label = str(v)
         if label not in index:
-            raise ValueError(f"covariate subject {label!r} is not in the subjects table")
+            raise DataError(f"covariate subject {label!r} is not in the subjects table")
         segment_subject.append(index[label])
     segment_start = _column(covariates, "start").astype(float).tolist()
     segment_row = list(range(len(segment_subject)))
@@ -568,30 +569,30 @@ def fit_event_history(
         else [_positional_index(value, "reference_profiles") for value in reference_profiles]
     )
     if reference_profiles is not None and not reference_rows:
-        raise ValueError("reference_profiles must contain at least one profile row")
+        raise FormulaError("reference_profiles must contain at least one profile row")
     if reference_stratum is not None and not reference_rows:
-        raise ValueError("reference_stratum needs reference_profiles to assign subjects to")
+        raise FormulaError("reference_stratum needs reference_profiles to assign subjects to")
     if not reference_rows:
         subject_stratum: list[int] = []
     elif reference_stratum is None:
         if len(reference_rows) != 1:
-            raise ValueError(
+            raise FormulaError(
                 f"{len(reference_rows)} reference profiles need reference_stratum to say which subject is in which"
             )
         subject_stratum = [0] * len(subject_ids)
     else:
         subject_stratum = [_positional_index(value, "reference_stratum") for value in reference_stratum]
         if len(subject_stratum) != len(subject_ids):
-            raise ValueError(
+            raise FormulaError(
                 f"{len(subject_stratum)} subject strata for {len(subject_ids)} subjects"
             )
         if any(not 0 <= value < len(reference_rows) for value in subject_stratum):
-            raise ValueError(
+            raise FormulaError(
                 f"reference_stratum indices must be in 0..{len(reference_rows) - 1}"
             )
     for row in reference_rows:
         if not 0 <= row < n_segments:
-            raise ValueError(
+            raise FormulaError(
                 f"reference profile row {row} is outside the {n_segments} covariate rows"
             )
     native = rust.fit_event_history(

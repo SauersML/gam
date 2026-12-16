@@ -1,6 +1,6 @@
 use crate::cubic_cell_kernel as exact_kernel;
 use crate::custom_family::{
-    BatchedOuterGradientTerms, BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
+    BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
@@ -46,7 +46,6 @@ use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
     HyperOperator, InverseLink, StandardLink, WigglePenaltyConfig,
 };
-use gam_solve::estimate::reml::reml_outer_engine::{DenseSpectralOperator, HessianFactorization};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
@@ -982,7 +981,8 @@ pub enum LatentLawConsumed {
     /// ([`MovingLawCertificate`]) chose at the converged fit, the simplest of the
     /// Gaussian, location-scale and local laws whose cross-fitted excess anchoring
     /// loss is within one paired standard error of the lowest. `contexts` is the
-    /// local arm's context count, whichever arm was chosen.
+    /// local arm's context count, whichever arm was chosen; the local law of several
+    /// scores has none, as its weights move with the span itself.
     EstimatedMovingLaw {
         evidence: ConditionalLawEvidence,
         arm: MovingLawArm,
@@ -991,9 +991,8 @@ pub enum LatentLawConsumed {
         /// certificate can be taken, which `uncertified` then names; a model is
         /// never persisted with neither.
         certificate: Option<MovingLawCertificate>,
-        /// What no certificate covers. Without one, the anchor is one the
-        /// certificate does not evaluate, and `arm` is the arm the default fits
-        /// first; beside one, a score's shape moves and no arm follows it.
+        /// Why there is no certificate: the anchor is one the certificate does not
+        /// evaluate, and `arm` is the arm the default fits first.
         #[serde(default)]
         uncertified: Option<String>,
     },
@@ -1056,7 +1055,7 @@ impl LatentLawConsumed {
     }
 
     /// Why the law is not certified, when the fit recorded a reason: a default whose
-    /// anchor the certificate cannot evaluate, or a moving shape no arm follows.
+    /// anchor the certificate cannot evaluate.
     /// `None` for every certified or declared law, and for a provisional record.
     pub fn uncertified_reason(&self) -> Option<&str> {
         match self {

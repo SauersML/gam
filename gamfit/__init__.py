@@ -13,14 +13,13 @@ attribute access:
 
 - ``gamfit.errors`` -- the exception hierarchy (``gamfit.errors.GamfitError``, ...)
 - ``gamfit.results`` -- result, prediction, and posterior-sample types
-- ``gamfit.plot`` -- matplotlib plotting (optional ``gamfit[plot]`` extra)
-- ``gamfit.smooth`` / ``gamfit.basis`` / ``gamfit.penalties`` -- term
-  specifications, raw basis builders, and analytic penalties
+- ``gamfit.smooth`` / ``gamfit.penalties`` -- smooth terms and their bases, and
+  analytic penalties
 - ``gamfit.reml`` -- array-level REML / ridge primitives
-- ``gamfit.topology`` / ``gamfit.manifolds`` / ``gamfit.geometry`` -- latent
-  topologies, topology selection, and manifold descriptors
-- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.diagnostics``,
-  ``gamfit.kernels``, ``gamfit.cuda``, ``gamfit.sklearn``
+- ``gamfit.topology`` -- topology selection and stacking
+- ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
+- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
+  ``gamfit.sklearn``
 
 Quick start::
 
@@ -46,16 +45,15 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 from ._api import (
     CtnStage1,
     build_info,
-    explain_error,
     fit,
-    fit_array,
     load,
     loads,
     validate_formula,
 )
 from ._compare import compare_models
 from ._event_history import EventHistoryModel, EventHistoryPredictor, fit_event_history
-from ._model import Model, MultinomialModel, competing_risks_cif
+from ._model import Model, competing_risks_cif
+from ._multinomial import MultinomialModel
 from ._response_geometry import ResponseGeometryModel
 
 __all__ = [
@@ -69,32 +67,23 @@ __all__ = [
     "build_info",
     "compare_models",
     "competing_risks_cif",
-    "explain_error",
     "fit",
-    "fit_array",
     "fit_event_history",
     "load",
     "loads",
     "validate_formula",
 ]
 
-# Public submodules. They are imported on first attribute access so that
-# ``import gamfit`` stays cheap and never pulls in optional dependencies.
-# They are not in ``__all__``: ``from gamfit import *`` must not import torch.
+# Public submodules, imported on first attribute access so that ``import gamfit``
+# stays cheap. They are not in ``__all__``: ``from gamfit import *`` must not
+# import scikit-learn.
 _SUBMODULES = frozenset(
     {
-        "basis",
         "cuda",
-        "diagnostics",
         "errors",
-        "geometry",
         "inference",
-        "kernels",
-        "kernels_jax",
-        "kernels_torch",
         "manifolds",
         "penalties",
-        "plot",
         "reml",
         "response_geometry",
         "results",
@@ -108,18 +97,11 @@ _SUBMODULES = frozenset(
 if _TYPE_CHECKING:
     __version__: str
     from . import (
-        basis,
         cuda,
-        diagnostics,
         errors,
-        geometry,
         inference,
-        kernels,
-        kernels_jax,
-        kernels_torch,
         manifolds,
         penalties,
-        plot,
         reml,
         response_geometry,
         results,
@@ -132,9 +114,9 @@ if _TYPE_CHECKING:
 def __getattr__(name: str) -> _ModuleType | str:
     """Resolve ``__version__`` or import a public submodule on first access.
 
-    A submodule whose optional dependency (e.g. ``torch``) is missing raises
+    A submodule whose optional dependency (e.g. ``sklearn``) is missing raises
     ``AttributeError`` chained from the ``ModuleNotFoundError``, so
-    ``hasattr(gamfit, "torch")`` returns a bool instead of raising.
+    ``hasattr(gamfit, "sklearn")`` returns a bool instead of raising.
     """
     if name == "__version__":
         # Read from the installed distribution on first access, not at import:

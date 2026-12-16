@@ -76,19 +76,17 @@ impl IntensityRows {
     }
 
     /// The posterior mean of `exp(η⁰)`, `rows × marks`.
-    pub(crate) fn mean_rates(&self, model: &EventHistoryPredictor) -> Array2<f64> {
+    pub(crate) fn mean_rates(&self, model: &EventHistoryPredictor) -> Result<Array2<f64>, EventHistoryError> {
         let marks = self.designs.len();
         let eta0 = self.eta0(&model.fitted);
         let mut rates = Array2::from_shape_fn((self.times.len(), marks), |(row, d)| eta0[row * marks + d]);
         for (d, design) in self.designs.iter().enumerate() {
-            let block = model.block_offsets[d]..model.block_offsets[d + 1];
-            let posterior = &model.document.posterior;
-            let moves = design.dot(&posterior.steps.slice(s![block, ..]));
-            for (rate, moves) in rates.column_mut(d).iter_mut().zip(moves.rows()) {
-                *rate = rate.exp() * posterior.mean_exponential(&moves.to_owned());
+            let over_the_mode = model.document.posterior.mean_exponentials(d, design, model.quadrature_tolerance())?;
+            for (rate, factor) in rates.column_mut(d).iter_mut().zip(&over_the_mode) {
+                *rate = rate.exp() * factor;
             }
         }
-        rates
+        Ok(rates)
     }
 
     pub(crate) fn at(&self, state: &ParameterState, stratum: usize) -> Result<Intensities, EventHistoryError> {
