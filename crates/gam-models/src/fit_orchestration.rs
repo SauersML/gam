@@ -151,6 +151,7 @@ mod error;
 mod fit;
 mod fit_config;
 mod materialize;
+mod pipeline;
 mod request;
 mod warm_start_from;
 
@@ -195,6 +196,7 @@ pub use error::*;
 pub(crate) use fit::*;
 pub use fit_config::*;
 pub use materialize::*;
+pub use pipeline::*;
 pub use request::*;
 pub use warm_start_from::*;
 

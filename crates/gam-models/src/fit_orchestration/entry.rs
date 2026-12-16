@@ -91,12 +91,12 @@ pub fn canonical_standard_fit_options(
 }
 
 /// A fit failure raised in this module under the category it belongs to.
-fn raised_fit_failure(category: FailureCategory, reason: impl Into<String>) -> WorkflowError {
+pub(super) fn raised_fit_failure(category: FailureCategory, reason: impl Into<String>) -> WorkflowError {
     WorkflowError::Fit(FitFailure::raised(category, reason))
 }
 
 /// An exact smoothing-spline scan refusal, under its category.
-fn spline_scan_failure(error: gam_solve::spline_scan::SplineScoreProofError) -> WorkflowError {
+pub(super) fn spline_scan_failure(error: gam_solve::spline_scan::SplineScoreProofError) -> WorkflowError {
     use gam_solve::spline_scan::SplineScoreProofError as E;
     let category = match &error {
         E::InnovationContainsZero { .. }
@@ -116,7 +116,7 @@ fn spline_scan_failure(error: gam_solve::spline_scan::SplineScoreProofError) -> 
 }
 
 /// A residual-cascade proof or convergence refusal, under its category.
-fn residual_cascade_failure(
+pub(super) fn residual_cascade_failure(
     error: gam_solve::residual_cascade::ResidualCascadeError,
 ) -> WorkflowError {
     use gam_solve::residual_cascade::ResidualCascadeError as E;
@@ -141,13 +141,12 @@ fn residual_cascade_failure(
 ///
 /// `realized_design` is the design that certificate realized, when it built one;
 /// the REML fit starts from it instead of realizing the same design again.
-fn fit_standard_past_exact_gaussian_boundary(
+pub(super) fn fit_standard_past_exact_gaussian_boundary(
     request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
-) -> Result<FitResult, WorkflowError> {
+) -> Result<StandardFitResult, WorkflowError> {
     gam_runtime::parallel::install(move || {
         fit_standard_model_on_design(request, realized_design)
-            .map(FitResult::Standard)
             .map_err(|failure| WorkflowError::from(failure.ending_the_fit()))
     })
 }
@@ -171,7 +170,7 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
         FitRequest::Standard(request) => match try_deterministic_gaussian_standard_fit(&request)? {
             GaussianStandardRoute::Exact(fitted) => Ok(FitResult::Standard(fitted)),
             GaussianStandardRoute::Iterative(design) => {
-                fit_standard_past_exact_gaussian_boundary(request, design)
+                fit_standard_past_exact_gaussian_boundary(request, design).map(FitResult::Standard)
             }
         },
         FitRequest::GaussianLocationScale(request) => fit_gaussian_location_scale_model(request)
@@ -741,7 +740,7 @@ enum ExactGaussianVerdict {
 }
 
 /// Who fits a Gaussian identity standard request.
-enum GaussianStandardRoute {
+pub(super) enum GaussianStandardRoute {
     /// The deterministic zero-residual boundary fit.
     Exact(StandardFitResult),
     /// The iterative REML solver, handed the design the boundary check
@@ -1432,7 +1431,7 @@ fn deterministic_gaussian_standard_fit(
     }))
 }
 
-fn gaussian_response_is_constant(request: &StandardFitRequest<'_>) -> bool {
+pub(super) fn gaussian_response_is_constant(request: &StandardFitRequest<'_>) -> bool {
     if !request.family.is_gaussian_identity() || request.y.is_empty() {
         return false;
     }
@@ -2089,7 +2088,7 @@ fn embedded_penalty_null_basis(
     Ok((basis, rotation_radius))
 }
 
-fn try_deterministic_gaussian_standard_fit(
+pub(super) fn try_deterministic_gaussian_standard_fit(
     request: &StandardFitRequest<'_>,
 ) -> Result<GaussianStandardRoute, WorkflowError> {
     if gaussian_response_is_constant(request) {
@@ -2144,131 +2143,6 @@ pub fn drop_zero_weight_rows<'a>(
         })
 }
 
-pub fn fit_from_formula(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<FitResult, WorkflowError> {
-    fit_from_formula_with_notes(formula, data, config).map(|outcome| outcome.result)
-}
-
-/// A fitted formula result together with advisories emitted by its one
-/// authoritative materialization pass.
-pub struct FormulaFitResult {
-    pub result: FitResult,
-    pub inference_notes: FitNotes,
-    /// Scalar terms the training rows could not identify, removed before the fit.
-    pub unidentified_scalar_terms: Vec<UnidentifiedScalarTerm>,
-}
-
-/// Resolve, materialize, and fit a formula without making front ends repeat any
-/// model construction. Unlike `fit_from_formula`, this service also returns the
-/// materializer's user-facing advisories for CLI/Python presentation.
-///
-/// An automatic `.` term is expanded against `data` first; its notes (the
-/// first of which spells out the fitted formula) lead the returned notes.
-pub fn fit_from_formula_with_notes(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<FormulaFitResult, WorkflowError> {
-    gam_runtime::parallel::install(|| fit_from_formula_with_notes_on_pool(formula, data, config))
-}
-
-fn fit_from_formula_with_notes_on_pool(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<FormulaFitResult, WorkflowError> {
-    let data = &*drop_zero_weight_rows(data, config)?;
-    let automatic = expand_automatic_fit_formula(formula, data, config)?;
-    if automatic.notes.is_empty() {
-        return fit_expanded_formula_with_notes(formula, data, config);
-    }
-    let mut outcome = fit_expanded_formula_with_notes(&automatic.formula, data, config)?;
-    // The expansion is an advisory: the fitted formula is not the literal one.
-    let mut advisories = automatic.notes;
-    advisories.append(&mut outcome.inference_notes.advisories);
-    outcome.inference_notes.advisories = advisories;
-    Ok(outcome)
-}
-
-fn fit_expanded_formula_with_notes(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<FormulaFitResult, WorkflowError> {
-    if config.ctn_stage1.is_some() || config.frozen_ctn.is_some() {
-        let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
-            formula.to_string(),
-            data,
-            config,
-        )?;
-        return Ok(FormulaFitResult {
-            inference_notes: FitNotes {
-                advisories: payload.inference_notes.clone(),
-                informational: payload.informational_notes.clone(),
-            },
-            unidentified_scalar_terms: payload.unidentified_scalar_terms.clone(),
-            result: FitResult::Ctn(Box::new(payload)),
-        });
-    }
-    fit_formula_through_adaptive_resolution(formula, data, config)
-}
-
-/// Resolve `config`, fit `formula` at the adaptive structural start, and
-/// continue through the saturation-driven resolution loop. This is the one
-/// owner of that loop for a formula fit, so the library and the payload
-/// service reach the same fitted basis for the same request (the expectile
-/// payload route used to fit the fully provisioned basis with no loop, #4062).
-pub(crate) fn fit_formula_through_adaptive_resolution(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<FormulaFitResult, WorkflowError> {
-    let mut config = config
-        .clone()
-        .resolve()
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-    // Only this entry point owns the fit→measure→expand loop. Raw public
-    // `materialize()` callers receive the ordinary fully provisioned basis;
-    // activating the structural start without an owner would strand them in an
-    // under-resolved function space.
-    config.adaptive_resolution = Some(Vec::new());
-    let current = fit_from_formula_once_with_notes(formula, data, &config)?;
-    finish_adaptive_spatial_fit(formula, data, config, current)
-}
-
-/// Fit an already-materialized standard request, then continue through the
-/// canonical saturation-driven spatial-resolution loop.
-///
-/// Front ends that must inspect the request variant for payload dispatch use
-/// this seam so the dispatch materialization is also the first estimator
-/// materialization. Re-entering [`fit_from_formula_with_notes`] after matching a
-/// `Standard` request would build and discard one complete spatial basis before
-/// the real fit (#1689), duplicating construction work and peak memory on the
-/// Python path.
-pub(crate) fn fit_materialized_standard_with_notes(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-    request: StandardFitRequest<'_>,
-    inference_notes: FitNotes,
-) -> Result<FormulaFitResult, WorkflowError> {
-    let mut config = config
-        .clone()
-        .resolve()
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-    config.adaptive_resolution = Some(Vec::new());
-    let current = fit_materialized_once_with_notes(MaterializedModel {
-        request: FitRequest::Standard(request),
-        inference_notes,
-        unidentified_scalar_terms: Vec::new(),
-        survival_time_basis: None,
-    })?;
-    finish_adaptive_spatial_fit(formula, data, config, current)
-}
-
 /// Grow every formula-default smooth basis while the converged fits' own
 /// evidence certifies that the larger basis is better (#1689, #3078, #3331).
 ///
@@ -2302,7 +2176,7 @@ pub(crate) fn fit_materialized_standard_with_notes(
 /// converge, or whose realized refinement is not nested, is closed and never
 /// proposed again, so the loop terminates after at most one rejected refit per
 /// term plus one accepted refit per level grown.
-fn finish_adaptive_spatial_fit(
+pub(super) fn finish_adaptive_spatial_fit(
     formula: &str,
     data: &Dataset,
     mut config: FitConfig,
@@ -2365,8 +2239,7 @@ fn finish_adaptive_spatial_fit(
             // incumbent standing. Only a refit that breaks the loop's own
             // invariant — a different estimator representation for the same
             // formula — is still an error.
-            let candidate = match fit_from_formula_once_with_notes(formula, data, &candidate_config)
-            {
+            let candidate = match fit_once(formula, data, &candidate_config) {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     declined.push(refinement_declined_note(&attempt, &error.to_string()));
@@ -2918,304 +2791,6 @@ mod adaptive_spatial_resolution_tests {
     }
 }
 
-fn fit_from_formula_once_with_notes(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<FormulaFitResult, WorkflowError> {
-    // Expectile regression (Newey–Powell asymmetric least squares): when the
-    // family resolves to "expectile", the τ-expectile of `y | x` is the
-    // minimizer of `Σ wᵢ(τ)·(yᵢ − μᵢ)²`, `wᵢ(τ) = τ` if `yᵢ > μᵢ` else `1 − τ`
-    // — the smooth analogue of the τ-quantile. The minimizer is a Least
-    // Asymmetrically Weighted Squares (LAWS) fixed point: iterate the penalized
-    // Gaussian-identity GAM with `wᵢ(τ)` recomputed from the current `μᵢ` until
-    // the residual-sign pattern stabilizes. REML λ-selection runs inside each
-    // inner Gaussian solve, so every gam smooth/tensor/spatial basis becomes a
-    // penalized expectile smooth with data-driven smoothing for free. This is a
-    // genuine estimator route, not a silent swap: it fires only on the explicit
-    // `family = "expectile"`. Every other family falls through unchanged.
-    if let Some(outcome) = fit_expectile_if_requested(formula, data, &config)? {
-        return Ok(FormulaFitResult {
-            result: outcome.fit.into_fit_result(),
-            inference_notes: outcome.materialized.inference_notes,
-            unidentified_scalar_terms: outcome.materialized.unidentified_scalar_terms,
-        });
-    }
-    let mat = materialize(formula, data, &config)?;
-    fit_materialized_once_with_notes(mat)
-}
-
-fn fit_materialized_once_with_notes(
-    mat: MaterializedModel<'_>,
-) -> Result<FormulaFitResult, WorkflowError> {
-    let inference_notes = mat.inference_notes;
-    let unidentified_scalar_terms = mat.unidentified_scalar_terms;
-    // The materialized numeric covariate frame, kept across the `fit_model`
-    // move. `SmoothBasisSpec::structural_feature_cols` indexes THIS matrix, so
-    // it is the only frame in which a smooth's covariates can be identified;
-    // `fit_model` consumes the request and the fitted result does not carry it.
-    // Cloning the handle is `O(1)` by construction — a `Copy` view or an `Arc`
-    // bump, aliasing the same storage — and its lifetime is the caller's
-    // dataset, not `mat`, so it outlives the move.
-    //
-    // The response side travels with it: the conditional reference for a
-    // canonical binomial/Poisson fit conditions on `Xᵀ(w∘y)`, so it needs the
-    // response and prior weights the fit consumed (both `Arc` handles, so this
-    // is a refcount bump too).
-    let standard_covariate_frame = match &mat.request {
-        FitRequest::Standard(request) => Some(BasisAdequacyInputs {
-            frame: request.data.clone(),
-            y: request.y.clone(),
-            prior_weights: request.weights.clone(),
-            canonical_family: crate::fit_orchestration::drivers::basis_adequacy_canonical_family(
-                &request.family,
-                request.wiggle.is_some(),
-                request.latent_coord.is_some(),
-            ),
-        }),
-        _ => None,
-    };
-    // Exact O(n) spline-scan fast path (#1030): when the materialized request
-    // is the single 1-D Gaussian-identity penalized-smooth shape the
-    // state-space scan solves exactly, route through it and return the
-    // scan-bearing model directly — the same penalized posterior at O(n) per
-    // λ-trial instead of the dense design/Gram route. Detection is structural
-    // and conservative (see `spline_scan_fast_path`); every other shape falls
-    // through to the dense `fit_model` path unchanged. Mirrors the CLI
-    // (main.rs run_fit) and FFI consumers, which build the persistence payload
-    // from this same `SplineScanFit`.
-    let mut realized_design = None;
-    if let FitRequest::Standard(request) = &mat.request {
-        // Route selection comes before the exact Gaussian boundary. The
-        // residual cascade below is a different estimator from the dense
-        // model, so whether the DENSE model reproduces `y` exactly is not its
-        // question, and asking it would build and factor the n×p dense design
-        // the cascade exists to avoid (#3472). Only a constant response, whose
-        // exactness is read off `y - offset` with no certificate, still takes
-        // the deterministic route ahead of the cascade.
-        let cascade_inputs = residual_cascade_fast_path(request);
-        if cascade_inputs.is_none() || gaussian_response_is_constant(request) {
-            match try_deterministic_gaussian_standard_fit(request)? {
-                GaussianStandardRoute::Exact(result) => {
-                    return Ok(attach_basis_adequacy(
-                        FitResult::Standard(result),
-                        standard_covariate_frame,
-                        inference_notes,
-                        unidentified_scalar_terms,
-                    ));
-                }
-                GaussianStandardRoute::Iterative(design) => realized_design = design,
-            }
-        }
-        if let Some(inputs) = spline_scan_fast_path(request) {
-            let scan = gam_solve::spline_scan::fit_spline_scan(
-                &inputs.x,
-                &inputs.y,
-                &inputs.w,
-                inputs.order,
-            )
-            .map_err(spline_scan_failure)?;
-            return Ok(FormulaFitResult {
-                result: FitResult::SplineScan(scan),
-                inference_notes,
-                unidentified_scalar_terms,
-            });
-        }
-        // O(n log n) multiresolution residual-cascade fast path (#1032): a
-        // scattered low-d Gaussian-identity Duchon/Matérn smooth past the
-        // dense-kernel cliff. UNLIKE the scan, the cascade is a DIFFERENT
-        // posterior from the dense radial term, so it only ever fires as an
-        // explicit alternative estimator on the exact structural signature
-        // (`residual_cascade_fast_path`). Once that explicit structural route
-        // is selected, a proof or convergence refusal is propagated: silently
-        // replacing it with the different dense-kernel estimator would erase
-        // the typed reason automatic REML was unavailable. The save paths
-        // build the persistence payload from this `ResidualCascadeFit`'s
-        // `to_state` snapshot.
-        if let Some(inputs) = cascade_inputs {
-            let coord_refs: Vec<&[f64]> = inputs.coords.iter().map(Vec::as_slice).collect();
-            let fit = gam_solve::residual_cascade::fit_residual_cascade(
-                &coord_refs,
-                &inputs.y,
-                &inputs.w,
-                &inputs.metric,
-                inputs.sobolev_s,
-            )
-            .map_err(residual_cascade_failure)?;
-            return Ok(FormulaFitResult {
-                result: FitResult::ResidualCascade(fit),
-                inference_notes,
-                unidentified_scalar_terms,
-            });
-        }
-    }
-    // `fit_model` already returns `WorkflowError` end-to-end; propagate it
-    // directly instead of stringifying then re-wrapping. A standard request
-    // was refused by the exact Gaussian boundary above, so it skips that
-    // certificate's second design build inside `fit_model` and fits on the
-    // design the certificate realized.
-    let result = match mat.request {
-        FitRequest::Standard(request) => {
-            fit_standard_past_exact_gaussian_boundary(request, realized_design)?
-        }
-        request => fit_model(request)?,
-    };
-    Ok(attach_basis_adequacy(
-        result,
-        standard_covariate_frame,
-        inference_notes,
-        unidentified_scalar_terms,
-    ))
-}
-
-/// What [`attach_basis_adequacy`] needs from the standard request, kept across
-/// the `fit_model` move.
-struct BasisAdequacyInputs<'a> {
-    frame: StandardFitData<'a>,
-    y: std::sync::Arc<ndarray::Array1<f64>>,
-    prior_weights: std::sync::Arc<ndarray::Array1<f64>>,
-    canonical_family: Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily>,
-}
-
-/// Measure each smooth's basis adequacy (#2774) and fold the verdict into the
-/// fit result and its user-facing advisories.
-///
-/// This is the ONE seam where it happens, for the same reason the per-term
-/// summary walk lives in one place: the report needs the materialized covariate
-/// frame, the realized design and the converged fit at once, and exactly one
-/// function in the engine holds all three. `fit_model` holds the first two but
-/// not the frame's column meaning; the payload builders hold the last two but
-/// have already dropped the request.
-///
-/// A missing verdict is never an error. `basis_adequacy_report` returns a typed
-/// reason per term instead, and a fit is not refused, delayed, or altered by
-/// what this finds — the only thing that changes is what the caller is told.
-fn attach_basis_adequacy(
-    result: FitResult,
-    covariate_frame: Option<BasisAdequacyInputs<'_>>,
-    mut inference_notes: FitNotes,
-    unidentified_scalar_terms: Vec<UnidentifiedScalarTerm>,
-) -> FormulaFitResult {
-    let FitResult::Standard(mut standard) = result else {
-        return FormulaFitResult {
-            result,
-            inference_notes,
-            unidentified_scalar_terms,
-        };
-    };
-    // The random-effect test needs only the design and the converged fit, so
-    // it runs whether or not the covariate frame is available.
-    let variance_component_tests =
-        crate::fit_orchestration::drivers::variance_component_test_records(
-            &standard.design,
-            &standard.fit,
-        );
-    standard.fit.artifacts.random_effect_tests = variance_component_tests.random_effect;
-    standard.fit.artifacts.linear_term_tests = variance_component_tests.linear_term;
-    if let Some(inputs) = covariate_frame {
-        standard.basis_adequacy = crate::fit_orchestration::drivers::basis_adequacy_report(
-            inputs.frame.view(),
-            &standard.design,
-            &standard.resolvedspec,
-            &standard.fit,
-            &crate::fit_orchestration::drivers::BasisAdequacyResponse {
-                y: inputs.y.view(),
-                prior_weights: inputs.prior_weights.view(),
-                canonical_family: inputs.canonical_family,
-            },
-        );
-        inference_notes
-            .advisories
-            .extend(crate::fit_orchestration::drivers::basis_adequacy_notes(
-                &standard.basis_adequacy,
-            ));
-    }
-    FormulaFitResult {
-        result: FitResult::Standard(standard),
-        inference_notes,
-        unidentified_scalar_terms,
-    }
-}
-
-/// THE single dispatch seam for the expectile (Newey–Powell LAWS) family.
-///
-/// Returns `Ok(Some(result))` with the converged τ-expectile as an ordinary
-/// [`StandardFitResult`] when `config.family` selects the expectile family
-/// (`"expectile"` or `"expectile(τ)"`, optionally pinned by
-/// [`FitConfig::expectile_tau`]), `Ok(None)` for every other family — in which
-/// case the caller runs its normal materialize/`fit_model` path — and `Err` on a
-/// malformed expectile request or an inner-fit failure.
-///
-/// Every public entry point that resolves a family routes through this seam
-/// *before* materializing: the in-process [`fit_from_formula`], the Python FFI
-/// (`gam-pyffi`), and the `gam` CLI. Centralizing the dispatch here is what makes
-/// the estimator reachable from every interface instead of only the library
-/// call — and what prevents the class of bug where a newly-added outer estimator
-/// is wired into one entry point and silently bypassed by the others (#1777).
-/// The returned [`StandardFitResult`] carries the full design / resolved spec /
-/// fit, so each caller builds its persistence payload from it exactly as it does
-/// for any other standard fit.
-pub(crate) fn fit_expectile_if_requested(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
-) -> Result<Option<ExpectileOutcome>, WorkflowError> {
-    let Some(levels) = expectile_levels_for_config(config)? else {
-        return Ok(None);
-    };
-    let mut materialized = ExpectileMaterializeNotes::default();
-    let fit = match levels.as_slice() {
-        [tau] => ExpectileFit::Single(fit_expectile_laws(
-            formula,
-            data,
-            config,
-            *tau,
-            &mut materialized,
-        )?),
-        _ => ExpectileFit::Joint(fit_expectile_location_scale(
-            formula,
-            data,
-            config,
-            levels,
-            &mut materialized,
-        )?),
-    };
-    Ok(Some(ExpectileOutcome { fit, materialized }))
-}
-
-/// An expectile fit together with what its one inner materialization reported.
-pub(crate) struct ExpectileOutcome {
-    pub(crate) fit: ExpectileFit,
-    pub(crate) materialized: ExpectileMaterializeNotes,
-}
-
-/// The advisories and removed-term records of the inner Gaussian
-/// materialization an expectile driver runs. They describe the model that was
-/// fitted (a capped basis, a structural warning, a pruned scalar term), so every
-/// front end reports them exactly as it does for any other formula fit (#1543).
-#[derive(Default)]
-pub(crate) struct ExpectileMaterializeNotes {
-    pub(crate) inference_notes: FitNotes,
-    pub(crate) unidentified_scalar_terms: Vec<UnidentifiedScalarTerm>,
-}
-
-/// The two shapes an expectile request resolves to.
-pub(crate) enum ExpectileFit {
-    /// One level: the LAWS fit of that level alone.
-    Single(StandardFitResult),
-    /// Several levels: one joint non-crossing location-scale fit.
-    Joint(ExpectileLocationScaleFitResult),
-}
-
-impl ExpectileFit {
-    pub(crate) fn into_fit_result(self) -> FitResult {
-        match self {
-            Self::Single(result) => FitResult::Standard(result),
-            Self::Joint(result) => FitResult::ExpectileLocationScale(result),
-        }
-    }
-}
-
 /// The log-σ formula of a joint expectile fit: the caller's `noise_formula`, or
 /// else the mean formula's right-hand side, so `σ(x)` is as flexible as `μ(x)`.
 pub(crate) fn expectile_noise_formula(
@@ -3261,32 +2836,11 @@ pub(crate) fn expectile_noise_formula(
 /// block's conditional Gaussian posterior `N(m, v)` — the same functional the
 /// predictor evaluates — and `μ` is identity-linked, so its plug-in is its
 /// posterior mean.
-fn fit_expectile_location_scale(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
+pub(super) fn fit_expectile_location_scale(
+    request: FitRequest<'_>,
     levels: Vec<f64>,
-    materialized: &mut ExpectileMaterializeNotes,
 ) -> Result<ExpectileLocationScaleFitResult, WorkflowError> {
-    if config.frailty.is_active() {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support frailty; use a survival/frailty-aware family instead"
-                .to_string(),
-        });
-    }
-    let noise_formula = expectile_noise_formula(formula, config)?;
-    let location_scale_config = FitConfig {
-        family: Some("gaussian".to_string()),
-        link: Some("identity".to_string()),
-        expectile_tau: None,
-        frailty: FrailtySpec::None,
-        noise_formula: Some(noise_formula),
-        ..config.clone()
-    };
-    let mat = materialize(formula, data, &location_scale_config)?;
-    materialized.inference_notes = mat.inference_notes;
-    materialized.unidentified_scalar_terms = mat.unidentified_scalar_terms;
-    let FitRequest::GaussianLocationScale(request) = mat.request else {
+    let FitRequest::GaussianLocationScale(request) = request else {
         return Err(WorkflowError::InvalidConfig {
             reason: "joint expectile regression is only defined for a Gaussian location-scale \
                      response (non-survival, non-latent)"
@@ -3302,15 +2856,8 @@ fn fit_expectile_location_scale(
     let prior_weights = request.spec.weights.clone();
     let mean_offset = request.spec.mean_offset.clone();
     let log_sigma_offset = request.spec.log_sigma_offset.clone();
-    let FitResult::GaussianLocationScale(location_scale) =
-        fit_model(FitRequest::GaussianLocationScale(request))?
-    else {
-        return Err(raised_fit_failure(
-            FailureCategory::Invariant,
-            "joint expectile: the Gaussian location-scale request returned another fit kind"
-                .to_string(),
-        ));
-    };
+    let location_scale = fit_gaussian_location_scale_model(request)
+        .map_err(|failure| WorkflowError::from(failure.ending_the_fit()))?;
 
     let standardized_expectiles = joint_expectile_standardized_expectiles(
         &location_scale,
@@ -3479,39 +3026,17 @@ fn joint_expectile_standardized_expectiles(
 /// unchanged. Its published coefficient covariance is the penalized
 /// Newey–Powell sandwich of [`publish_expectile_sandwich_covariance`], never
 /// the Gaussian working-model `φ̂·H⁻¹` of the last inner solve.
-fn fit_expectile_laws(
-    formula: &str,
-    data: &Dataset,
-    config: &FitConfig,
+///
+/// Inner fits are ordinary Gaussian-identity GAMs on the one materialized
+/// request; the τ asymmetry lives entirely in the per-iteration prior weights
+/// this driver injects. The design (basis, penalties, identifiability
+/// transforms) does not depend on the prior weights, so it is reused across
+/// every LAWS iteration; only the weight vector and the resulting β change.
+pub(super) fn fit_expectile_laws(
+    request: FitRequest<'_>,
     tau: f64,
-    materialized: &mut ExpectileMaterializeNotes,
 ) -> Result<StandardFitResult, WorkflowError> {
-    if config.frailty.is_active() {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support frailty; use a survival/frailty-aware family instead"
-                .to_string(),
-        });
-    }
-
-    // Inner fits are ordinary Gaussian-identity GAMs; the τ asymmetry lives
-    // entirely in the per-iteration prior weights this driver injects.
-    let gaussian_config = FitConfig {
-        family: Some("gaussian".to_string()),
-        link: Some("identity".to_string()),
-        expectile_tau: None,
-        // The inner Gaussian-identity design carries no frailty.
-        frailty: FrailtySpec::None,
-        ..config.clone()
-    };
-
-    // Materialize once to capture the fixed training design, response, offset,
-    // and base prior weights. The design (basis, penalties, identifiability
-    // transforms) does not depend on the prior weights, so it is reused across
-    // every LAWS iteration; only the weight vector and the resulting β change.
-    let base_mat = materialize(formula, data, &gaussian_config)?;
-    materialized.inference_notes = base_mat.inference_notes;
-    materialized.unidentified_scalar_terms = base_mat.unidentified_scalar_terms;
-    let FitRequest::Standard(base_request) = base_mat.request else {
+    let FitRequest::Standard(base_request) = request else {
         return Err(WorkflowError::InvalidConfig {
             reason: "expectile regression is only defined for standard (non-survival, \
                      non-location-scale) responses"
@@ -4410,7 +3935,8 @@ pub fn materialize<'a>(
             reason: "CTN composition requires fit_from_formula or fit_formula_to_payload".into(),
         });
     }
-    gam_runtime::parallel::install(|| materialize_impl(formula, data, config, false))
+    let config = resolved(config)?;
+    gam_runtime::parallel::install(|| materialize_resolved(formula, data, &config, false))
 }
 
 /// Structural-only materialization for `validate_formula`: builds the same
@@ -4421,20 +3947,25 @@ pub fn materialize_structural<'a>(
     data: &'a Dataset,
     config: &FitConfig,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    gam_runtime::parallel::install(|| materialize_impl(formula, data, config, true))
+    let config = resolved(config)?;
+    gam_runtime::parallel::install(|| materialize_resolved(formula, data, &config, true))
 }
 
-fn materialize_impl<'a>(
+/// The normalized, validated configuration ([`FitConfig::resolve`]).
+pub(super) fn resolved(config: &FitConfig) -> Result<FitConfig, WorkflowError> {
+    config
+        .clone()
+        .resolve()
+        .map_err(|reason| WorkflowError::InvalidConfig { reason })
+}
+
+/// Materialize under a configuration that is already [`resolved`].
+pub(super) fn materialize_resolved<'a>(
     formula: &str,
     data: &'a Dataset,
     config: &FitConfig,
     structural_only: bool,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    let config = config
-        .clone()
-        .resolve()
-        .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
-    let config = &config;
     gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
@@ -4892,14 +4423,11 @@ mod joint_expectile_scale_posterior_tests {
             expectile_tau: Some(LEVELS.to_vec()),
             ..FitConfig::default()
         };
-        let mut result = fit_expectile_location_scale(
-            "y ~ s(x)",
-            &data,
-            &config,
-            LEVELS.to_vec(),
-            &mut ExpectileMaterializeNotes::default(),
-        )
-        .expect("joint expectile fit");
+        let FitResult::ExpectileLocationScale(mut result) =
+            fit_from_formula("y ~ s(x)", &data, &config).expect("joint expectile fit")
+        else {
+            panic!("two levels must give the joint expectile fit");
+        };
         let y_index = data
             .headers
             .iter()
