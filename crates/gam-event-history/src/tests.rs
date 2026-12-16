@@ -559,7 +559,7 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     let minus_u = evaluate_at(&nodes, &gh, &shifted(-h, &u));
     for idx in 0..p * p {
         let fd = (plus_u.hessian[idx] - minus_u.hessian[idx]) / (2.0 * h);
-        let dual = two.hessian[idx].eps.value();
+        let dual = two.hessian[idx].eps();
         assert!(
             (dual - fd).abs() < 2e-5 * (1.0 + fd.abs()),
             "D H[u] at {idx}: dual {dual} vs finite difference {fd}"
@@ -592,8 +592,8 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     let plus_v = one_at(&shifted(h, &v));
     let minus_v = one_at(&shifted(-h, &v));
     for idx in 0..p * p {
-        let fd = (plus_v[idx].eps.value() - minus_v[idx].eps.value()) / (2.0 * h);
-        let dual = two.hessian[idx].eps_del.value();
+        let fd = (plus_v[idx].eps() - minus_v[idx].eps()) / (2.0 * h);
+        let dual = two.hessian[idx].eps_del();
         assert!(
             (dual - fd).abs() < 5e-5 * (1.0 + fd.abs()),
             "D²H[u,v] at {idx}: dual {dual} vs finite difference {fd}"
