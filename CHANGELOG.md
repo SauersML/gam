@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`precision_hyperpriors` no longer changes which model is fitted.** A prior on any term made the
+  fit skip the search for the length scales of its spatial smooths and for the curvature of `curv()`,
+  and fit a `bounded()` coefficient without its bounds. With a flexible link the prior itself was
+  ignored. Length scales are now searched as in every other fit. `bounded()`, a flexible link and a
+  `curv()` that estimates its geometry are refused together with a prior.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
