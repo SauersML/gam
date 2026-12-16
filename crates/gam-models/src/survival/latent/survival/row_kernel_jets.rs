@@ -1019,8 +1019,7 @@ fn latent_kernel_sum_over_rungs(
         let prefix = k * state.mu + 0.5 * (k * state.sigma).powi(2);
         summands.push(
             term.coeff.abs().ln()
-                // No mass at entry is `q = −∞`, which only `q⁰` can carry.
-                + if term.q_exp == 0 { 0.0 } else { term.q_exp as f64 * state.q }
+                + term.q_exp as f64 * state.q
                 + term.tau_exp as f64 * state.log_sigma_factor
                 + term.qdot_power as f64 * log_qdot
                 + log_kernel,
@@ -1062,9 +1061,12 @@ fn latent_kernel_sum_over_a_derivatives(
         max_qdot_power = max_qdot_power.max(term.qdot_power);
     }
     // One accumulator per `(qdot_power, tau_exp, j)` monomial. Terms sharing a
-    // cell share every factor except the integer coefficient, so collecting them
-    // here is where the analytic cancellation happens — exactly, in integers
-    // scaled by one common power of σ.
+    // cell share every factor except the coefficient, so collecting them here is
+    // where the analytic cancellation happens. A step along `log σ` brings `σ²`
+    // together with `∂_a²`, and a row starts without a `σ`, so the cells with
+    // `j < tau_exp` are zero and stay empty. Summing them would not give zero: the
+    // coefficients of an exact event carry its unloaded hazard, and what their
+    // rounding leaves is multiplied by `σ^{tau_exp − j}`.
     let rung_stride = max_rung + 1;
     let tau_stride = max_tau_exp + 1;
     let mut coefficients =
@@ -1072,7 +1074,7 @@ fn latent_kernel_sum_over_a_derivatives(
     for term in terms.iter().filter(|term| term.coeff != 0.0) {
         let rung_parity = if term.k % 2 == 0 { 1.0 } else { -1.0 };
         let cell = (term.qdot_power * tau_stride + term.tau_exp) * rung_stride;
-        for power in 0..=term.k {
+        for power in term.tau_exp..=term.k {
             coefficients[cell + power] +=
                 rung_parity * term.coeff * LATENT_FALLING_FACTORIAL[term.k][power] as f64;
         }

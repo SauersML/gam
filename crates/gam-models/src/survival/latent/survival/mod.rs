@@ -2019,8 +2019,11 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
     let entry_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
         latent_survival_map_entry_direction(latent_survival_basis_direction(a))
     });
-    let denominator = backend
-        .kernel_sum_log(
+    let denominator = if q_entry == f64::NEG_INFINITY {
+        // Entry at time zero truncates nothing.
+        B::Jet::row_constant(0.0)
+    } else {
+        backend.kernel_sum_log(
             quadctx,
             &[LatentKernelPrimaryTerm {
                 coeff: 1.0,
@@ -2032,7 +2035,8 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             entry_state,
             &entry_directions,
             "latent survival denominator",
-        )?;
+        )?
+    };
 
     let numerator = match row.event_type {
         LatentSurvivalEventType::RightCensored => {
