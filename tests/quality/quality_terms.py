@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from quality_harness import Quality, Split, dataset, fit, folds, predict, replicates, rmse, run_r
 from quality_mgcv_smooths import mgcv
+from scipy.spatial.transform import Rotation
 
 PI = np.pi
 GROUPS = [f"g{i}" for i in range(8)]
@@ -123,13 +124,26 @@ def test_recovers_mean(quality: Quality, case: Case) -> None:
 
 
 def test_sphere_is_rotation_invariant(quality: Quality) -> None:
-    """Turning the globe about its axis turns the fit with it."""
+    """Turning the globe turns the fit with it, whatever the axis."""
     rng = np.random.default_rng(20)
     data = covariates("sphere", rng, 300)
     data["y"] = sphere(data, np.empty(0)) + rng.normal(0, 0.2, 300)
-    turned = data.assign(lon=(data["lon"] + 77 + 180) % 360 - 180)
+    lat, lon = np.radians(data["lat"]), np.radians(data["lon"])
+    points = np.column_stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)])
+    x, y, z = Rotation.from_euler("zxz", [77, 65, -20], degrees=True).apply(points).T
+    turned = data.assign(lat=np.degrees(np.arcsin(z)), lon=np.degrees(np.arctan2(y, x)))
     fitted = [predict(fit(Split(d, d), "y ~ sphere(lat, lon, k=30, method=harmonic)"), d)["mean"] for d in (data, turned)]
     quality.bar("rotation_change", rmse(*fitted), most=1e-3)
+
+
+def test_group_deviations_sum_to_zero(quality: Quality) -> None:
+    """The curves of an `sz` smooth are deviations: at every x they cancel over the groups."""
+    rng = np.random.default_rng(24)
+    data = covariates("group", rng, 500)
+    data["y"] = group_curve(data, rng.normal(0, 1, (8, 2)) * (0.7, 0.4)) + rng.normal(0, 0.2, 500)
+    grid = pd.DataFrame({"x": np.repeat(np.linspace(0, 1, 40), 8), "g": np.tile(GROUPS, 40)})
+    fitted = predict(fit(Split(data, grid), "y ~ s(g, x, bs='sz')"), grid)["mean"].reshape(40, 8)
+    quality.bar("spread_of_group_mean", float(np.ptp(fitted.mean(axis=1))), most=1e-6)
 
 
 @dataclass(frozen=True)
