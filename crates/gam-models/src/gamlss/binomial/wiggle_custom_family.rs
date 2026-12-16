@@ -141,83 +141,43 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<f64>, String> {
-        let (_, eta_t, eta_ls, etaw) = self.validated_block_etas(block_states)?;
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            Some(etaw),
-            &self.link_kind,
-        )?;
+        let core = self.core(block_states)?;
         super::kernel::binomial_classical_deviance(&self.y, &self.weights, &core.mu).map(Some)
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let (n, eta_t, eta_ls, etaw) = self.validated_block_etas(block_states)?;
-
-        let core = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            Some(etaw),
-            &self.link_kind,
-        )?;
-        let wiggle_design = self.wiggle_design(core.q0.view())?;
-        let dq_dq0 =
-            self.wiggle_dq_dq0(core.q0.view(), block_states[Self::BLOCK_WIGGLE].beta.view())?;
-        // Per-block gradients from the eta-space score.
-        //
-        //   q = q0 + w(q0), a = dq/dq0
-        //   score_q = -m1   (m1 = dF/dq, F = -ℓ)
-        //   grad_eta_t[i]  = score_q * a * q0_t
-        //   grad_eta_ls[i] = score_q * a * q0_ls
-        //   grad_q[i]      = score_q          (wiggle basis acts on q)
-        let mut grad_eta_t = Array1::<f64>::zeros(n);
-        let mut grad_eta_ls = Array1::<f64>::zeros(n);
-        let mut grad_q = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            let q_i = core.q0[i] + etaw[i];
-            let (m1, _, _) = binomial_neglog_q_derivatives_dispatch(
-                self.y[i],
-                self.weights[i],
-                q_i,
-                core.mu[i],
-                core.dmu_dq[i],
-                core.d2mu_dq2[i],
-                core.d3mu_dq3[i],
-                &self.link_kind,
-            );
-            let score_q = -m1;
-            let q0d = nonwiggle_q_derivs(eta_t[i], core.sigma[i]);
-            grad_eta_t[i] = score_q * dq_dq0[i] * q0d.q_t;
-            grad_eta_ls[i] = score_q * dq_dq0[i] * q0d.q_ls;
-            grad_q[i] = score_q;
+        let core = self.core(block_states)?;
+        let LikelihoodRows { rows, basis } = self.likelihood_rows_over(&core, block_states, 0)?;
+        // The rows differentiate the loss `−ℓ`. The threshold and log-σ blocks
+        // carry their row score and within-block curvature, which the caller
+        // contracts with the designs it solves on (#3015). The wiggle block's
+        // design is the basis at this state's `q0`, so it stays in coefficient
+        // space.
+        let mut score: [Array1<f64>; 3] = std::array::from_fn(|_| Array1::zeros(rows.len()));
+        let mut curvature = score.clone();
+        for (i, row) in rows.iter().enumerate() {
+            let (gradient, hessian) = row.gradient_hessian();
+            for c in 0..3 {
+                score[c][i] = -gradient[c];
+                curvature[c][i] = hessian[c][c];
+            }
         }
-        let grad_w = fast_atv(&wiggle_design, &grad_q);
-
-        // The threshold and log-σ blocks carry their row score and within-block
-        // curvature `c_bb`, which the caller contracts with the designs it solves on,
-        // so they read no design copy of the family's own (#3015). The wiggle block's
-        // design is the basis at this state's q0, built here, so it stays in
-        // coefficient space. The cross blocks (h_tl, h_tw, h_lw) are not formed.
-        let pieces = self.wiggle_order2_rows(block_states)?;
-        let h_ww = xt_diag_x_dense(&pieces.b0, &pieces.coeff_ww)?;
+        let [score_t, score_ls, score_w] = score;
+        let [curvature_t, curvature_ls, curvature_w] = curvature;
         Ok(FamilyEvaluation {
             log_likelihood: core.log_likelihood,
             blockworking_sets: vec![
                 BlockWorkingSet::NaturalDiagonal {
-                    score: grad_eta_t,
-                    observed_curvature: pieces.coeff_tt,
+                    score: score_t,
+                    observed_curvature: curvature_t,
                 },
                 BlockWorkingSet::NaturalDiagonal {
-                    score: grad_eta_ls,
-                    observed_curvature: pieces.coeff_ll,
+                    score: score_ls,
+                    observed_curvature: curvature_ls,
                 },
                 BlockWorkingSet::ExactNewton {
-                    gradient: grad_w,
-                    hessian: SymmetricMatrix::Dense(h_ww),
+                    gradient: fast_atv(&basis[0], &score_w),
+                    hessian: SymmetricMatrix::Dense(xt_diag_x_dense(&basis[0], &curvature_w)?),
                 },
             ],
         })
@@ -378,22 +338,12 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
-        // Exact joint Hessian for the 3-block binomial location-scale wiggle family.
-        //
-        // Model:
-        //   q0 = -eta_t / sigma(eta_ls),
-        //   q  = q0 + betaw^T B(q0),
-        //   mu = Phi(q),
-        //   F  = -sum_i ell_i(mu_i).
-        //
-        // The typed probe lowering evaluates the canonical row expression once
-        // per observation and extracts its structured B/B' channels.  Dense
-        // and matrix-free paths consume those identical generated rows.
         let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(None)? else {
             return Ok(None);
         };
-        let pieces = self.wiggle_order2_rows(block_states)?;
-        Ok(Some(pieces.assemble_dense(&x_t, &x_ls)?))
+        let rows = self.likelihood_rows(block_states, 0)?;
+        let (_, hessian) = rows.gradient_hessian(&[&x_t, &x_ls])?;
+        Ok(Some(hessian))
     }
 
     fn joint_jeffreys_information_with_specs(
@@ -446,20 +396,9 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(None)? else {
             return Ok(None);
         };
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let program = BinomialLocationScaleWiggleRowProgram::new(self, block_states, 3)?;
-        let pw = program.beta_w.len();
-        let beta_layout = GamlssBetaLayout::withwiggle(pt, pls, pw);
-        let (u_t, u_ls, uw) = beta_layout.split_three(d_beta_flat, "wiggle joint d_beta")?;
-        let d_eta_t = fast_av(&x_t, &u_t);
-        let d_eta_ls = fast_av(&x_ls, &u_ls);
-        let rows = program.first_directional_rows(&d_eta_t, &d_eta_ls, uw.view())?;
-        Ok(Some(rows.assemble_dense(
-            x_t.as_ref(),
-            x_ls.as_ref(),
-            program.basis_derivatives(),
-        )?))
+        self.likelihood_rows(block_states, 1)?
+            .hessian_along(&[&x_t, &x_ls], d_beta_flat)
+            .map(Some)
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(
@@ -471,30 +410,11 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(None)? else {
             return Ok(None);
         };
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let program = BinomialLocationScaleWiggleRowProgram::new(self, block_states, 4)?;
-        let layout = GamlssBetaLayout::withwiggle(pt, pls, program.beta_w.len());
-        let (u_t, u_ls, u_w) = layout.split_three(d_beta_u_flat, "wiggle joint d_beta_u")?;
-        let (v_t, v_ls, v_w) = layout.split_three(d_betav_flat, "wiggle joint d_beta_v")?;
-        let d_eta_t_u = fast_av(&x_t, &u_t);
-        let d_eta_ls_u = fast_av(&x_ls, &u_ls);
-        let d_eta_t_v = fast_av(&x_t, &v_t);
-        let d_eta_ls_v = fast_av(&x_ls, &v_ls);
-        let rows = program.second_directional_rows(
-            &d_eta_t_u,
-            &d_eta_ls_u,
-            u_w.view(),
-            &d_eta_t_v,
-            &d_eta_ls_v,
-            v_w.view(),
-        )?;
-        Ok(Some(rows.assemble_dense(
-            x_t.as_ref(),
-            x_ls.as_ref(),
-            program.basis_derivatives(),
-        )?))
+        self.likelihood_rows(block_states, 2)?
+            .hessian_along_both(&[&x_t, &x_ls], d_beta_u_flat, d_betav_flat)
+            .map(Some)
     }
+
     fn exact_newton_joint_hessian_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -535,30 +455,7 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         )
     }
 
-    impl_location_scale_joint_psi_custom_family_hooks!("BinomialLocationScaleWiggleFamily");
-
-    fn exact_newton_joint_psi_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err("BinomialLocationScaleWiggleFamily does not declare family-owned hyper axes"
-                .to_string());
-        }
-        if !self.exact_joint_supported() {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(
-            BinomialLocationScaleWiggleExactNewtonJointPsiWorkspace::new(
-                self.clone(),
-                block_states.to_vec(),
-                specs,
-                hyper_layout.design_derivative_blocks().to_vec(),
-            )?,
-        )))
-    }
+    design_motion_hooks!();
 
     fn block_geometry(
         &self,
@@ -614,64 +511,65 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        let workspace = BinomialLocationScaleWiggleHessianWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            x_t.into_owned(),
-            x_ls.into_owned(),
-        )?;
-        Ok(Some(Arc::new(workspace)))
+        self.hessian_workspace(block_states, specs, None)
     }
 
-    /// Outer-aware joint-Hessian workspace with optional row subsample.
-    ///
-    /// When `options.outer_score_subsample` is `None`, this is byte-identical
-    /// to `exact_newton_joint_hessian_workspace`. When `Some`, the precomputed
-    /// per-row coefficient arrays in `pieces` (`coeff_tt`, `coeff_tl`,
-    /// `coeff_ll`, `coeff_tw_b`, `coeff_tw_d`, `coeff_lw_b`, `coeff_lw_d`,
-    /// `coeffww`) — which every downstream assembly (`hessian_dense`,
-    /// `hessian_matvec`, `hessian_diagonal`) consumes row-linearly via
-    /// `Xᵀ diag(W) Y` — are replaced by a Horvitz–Thompson mask: each sampled
-    /// row's coefficient is multiplied by `WeightedOuterRow.weight` (the
-    /// inverse-inclusion factor 1/π_i; uniform or stratified sampling both
-    /// supported), and non-sampled rows are zeroed. The resulting joint
-    /// Hessian is an unbiased estimator of the full-data joint Hessian.
-    /// Inner PIRLS never installs the option, so the inner solve continues
-    /// to consume the exact full-data Hessian.
+    /// The workspace over the outer row subsample, when `options` carries one.
+    /// Every row's weights are multiplied by its inverse inclusion probability,
+    /// so the joint Hessian is an unbiased estimate of the full-data one. The
+    /// inner solve never installs a subsample.
     fn exact_newton_joint_hessian_workspace_with_options(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         options: &BlockwiseFitOptions,
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        let mut workspace = BinomialLocationScaleWiggleHessianWorkspace::new(
-            self.clone(),
-            block_states.to_vec(),
-            x_t.into_owned(),
-            x_ls.into_owned(),
-        )?;
-        if let Some(subsample) = options.outer_score_subsample.as_ref() {
-            workspace.apply_outer_subsample(subsample.rows.as_ref());
-        }
-        Ok(Some(Arc::new(workspace)))
+        let subsample = options.outer_score_subsample.as_ref();
+        self.hessian_workspace(block_states, specs, subsample.map(|sample| sample.rows.as_slice()))
     }
 
     fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         // Same gating as the workspace impl: matrix-free path is available
-        // when both threshold and log-σ block designs are present (the
-        // wiggle block is folded into the per-row pieces inside
-        // `BinomialLocationScaleWiggleHessianWorkspace`). This advertises
-        // β-space representation support only.
+        // when both threshold and log-σ block designs are present. This
+        // advertises β-space representation support only.
         self.exact_joint_supported()
             && matches!(
                 self.exact_joint_dense_block_designs(Some(specs)),
                 Ok(Some(_))
             )
+    }
+}
+
+impl CustomFamilyGenerative for BinomialLocationScaleWiggleFamily {
+    fn generativespec(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<GenerativeSpec, String> {
+        validate_block_count::<GamlssError>(
+            "BinomialLocationScaleWiggleFamily",
+            3,
+            block_states.len(),
+        )?;
+        let eta_t = &block_states[Self::BLOCK_T].eta;
+        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
+        let etaw = &block_states[Self::BLOCK_WIGGLE].eta;
+        if eta_t.len() != self.y.len() || eta_ls.len() != self.y.len() || etaw.len() != self.y.len()
+        {
+            return Err(GamlssError::DimensionMismatch {
+                reason: "BinomialLocationScaleWiggleFamily generative size mismatch".to_string(),
+            }
+            .into());
+        }
+        let mean = gamlss_rowwise_map_result(self.y.len(), |i| {
+            let sigma = exp_sigma_from_eta_scalar(eta_ls[i]);
+            let q0 = binomial_location_scale_q0(eta_t[i], sigma);
+            let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q0 + etaw[i])
+                .map_err(|e| format!("location-scale inverse-link evaluation failed: {e}"))?;
+            Ok(jet.mu)
+        })?;
+        Ok(GenerativeSpec {
+            mean,
+            noise: NoiseModel::Bernoulli,
+        })
     }
 }

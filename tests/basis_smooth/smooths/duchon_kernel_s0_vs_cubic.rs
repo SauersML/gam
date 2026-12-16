@@ -12,16 +12,15 @@
 //! These are NOT two different bases — they are the SAME Duchon construction at
 //! two values of `s`. `s = ½` is gam's default `duchon(x, z, k)`; `s = 0` is the
 //! explicit `duchon(x, z, k, power=0)`. This test exercises BOTH and asserts:
-//!   (1) each recovers the known surface (objective truth recovery), and matches
-//!       or beats mgcv's Duchon (`bs="ds"`) on truth-recovery accuracy;
+//!   (1) each recovers the known surface;
 //!   (2) `power=0` is genuinely REACHABLE — it produces a fit demonstrably
 //!       different from the `r³` default (if `power=0` were silently swallowed
 //!       back to the cubic default, the two gam fits would be identical).
-//! It also prints both truth-recovery RMSEs so the kernels can be compared.
+//! The comparison with mgcv is in tests/quality/quality_mgcv_smooths.py.
 
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::test_support::reference::{Column, relative_l2, rmse, run_r};
+use gam::test_support::reference::{relative_l2, rmse};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
@@ -109,7 +108,6 @@ fn duchon_s0_thinplate_and_cubic_are_both_reachable_and_recover() {
             y_truth.push(truth_surface(xi, zi));
         }
     }
-    let m = gx.len();
 
     // ---- gam: BOTH Duchon spectral powers through one construction ---------
     // Default (no power) is the magic cubic s=(d-1)/2 → r³; explicit power=0 is
@@ -124,20 +122,13 @@ fn duchon_s0_thinplate_and_cubic_are_both_reachable_and_recover() {
         &gz,
     );
 
-    // ---- gam-only verdicts, taken BEFORE the reference subprocess ----------
-    // Assertions (1) and (2) below are statements about gam alone. Evaluating
-    // them here, ahead of `run_r`, keeps them measurable on a host that has no
-    // R: a missing interpreter then withholds only the comparison it actually
-    // owns, instead of silently withdrawing gam's own recovery and reachability
-    // coverage along with it.
     let rmse_cubic = rmse(&gam_cubic, &y_truth);
     let rmse_thinplate = rmse(&gam_thinplate, &y_truth);
     // How different are the two gam fits from each other (reachability proof)?
     let rel_cubic_vs_thinplate = relative_l2(&gam_cubic, &gam_thinplate);
-    let rms_truth = (y_truth.iter().map(|t| t * t).sum::<f64>() / y_truth.len() as f64).sqrt();
 
     // (1) Both Duchon spectral powers recover the surface (non-degeneracy +
-    //     denoising; a constant predictor scores ≈ rms_truth ≈ 0.5).
+    //     denoising; a constant predictor scores ≈ 0.5).
     assert!(
         rmse_cubic < 0.15,
         "gam cubic (r³) failed to recover the surface: rmse={rmse_cubic:.4}"
@@ -155,55 +146,5 @@ fn duchon_s0_thinplate_and_cubic_are_both_reachable_and_recover() {
         rel_cubic_vs_thinplate > 1e-3,
         "power=0 produced the SAME fit as the r³ default (rel_l2={rel_cubic_vs_thinplate:.2e}): \
          the s=0 thin-plate Duchon kernel is not reachable — power=0 is being swallowed."
-    );
-
-    // ---- mgcv Duchon bs="ds", m=c(2,0): the r²·log r reference -------------
-    let mut x_all = x.clone();
-    x_all.extend_from_slice(&gx);
-    let mut z_all = z.clone();
-    z_all.extend_from_slice(&gz);
-    let mut y_all = y.clone();
-    y_all.extend(std::iter::repeat_n(0.0, m));
-    let mut is_train = vec![1.0; n];
-    is_train.extend(std::iter::repeat_n(0.0, m));
-    let r = run_r(
-        &[
-            Column::new("x", &x_all),
-            Column::new("z", &z_all),
-            Column::new("y", &y_all),
-            Column::new("is_train", &is_train),
-        ],
-        r#"
-        suppressPackageStartupMessages(library(mgcv))
-        train <- df[df$is_train > 0.5, ]
-        grid  <- df[df$is_train < 0.5, ]
-        m <- gam(y ~ s(x, z, bs = "ds", k = 49, m = c(2, 0)), data = train, method = "REML")
-        emit("fitted", as.numeric(predict(m, newdata = grid)))
-        "#,
-    );
-    let mgcv_fitted = r.vector("fitted");
-    assert_eq!(mgcv_fitted.len(), m, "mgcv prediction length mismatch");
-
-    // ---- objective truth recovery -----------------------------------------
-    let rmse_mgcv = rmse(mgcv_fitted, &y_truth);
-
-    eprintln!(
-        "duchon-kernel-compare-2d: n={n} grid={m} sigma=0.10 rms_truth={rms_truth:.4}\n  \
-         gam r³ (s=½, default)         truth_rmse={rmse_cubic:.4}\n  \
-         gam r²·log r (s=0, power=0)   truth_rmse={rmse_thinplate:.4}\n  \
-         mgcv bs=ds m=c(2,0) (r²·log r) truth_rmse={rmse_mgcv:.4}\n  \
-         rel_l2(gam r³, gam r²·log r)  = {rel_cubic_vs_thinplate:.4}"
-    );
-
-    // (3) Match-or-beat mgcv on truth recovery, for BOTH spectral powers (mgcv
-    //     uses the same r²·log r kernel as the s=0 variant; a 10% accuracy margin
-    //     absorbs differing low-rank constructions and REML λ selection).
-    assert!(
-        rmse_cubic <= rmse_mgcv * 1.10,
-        "gam cubic recovers worse than mgcv: {rmse_cubic:.4} > 1.10*{rmse_mgcv:.4}"
-    );
-    assert!(
-        rmse_thinplate <= rmse_mgcv * 1.10,
-        "gam thin-plate recovers worse than mgcv: {rmse_thinplate:.4} > 1.10*{rmse_mgcv:.4}"
     );
 }

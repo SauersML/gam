@@ -1165,7 +1165,7 @@ impl FittedModelPredictExt for FittedModel {
             "bernoulli marginal-slope predictor requires a unified fit".to_string()
         })?;
         let payload = self.payload();
-        let z_column = payload.z_column.clone().ok_or_else(|| {
+        let z_column = payload.z_column().cloned().ok_or_else(|| {
             "bernoulli marginal-slope predictor requires a saved z column".to_string()
         })?;
         BernoulliMarginalSlopePredictor::from_unified(
@@ -1194,7 +1194,6 @@ impl FittedModelPredictExt for FittedModel {
                 .clone(),
             runtime.score_warp,
             runtime.link_deviation,
-            runtime.latent_z_rank_int_calibration,
             runtime.latent_z_conditional_calibration,
             // The Bernoulli predictor's primary design IS the marginal design.
             LatentConditioningSpan::PrimaryDesign,
@@ -2833,7 +2832,7 @@ where
         && options.confidence_level < 1.0)
     {
         return Err(EstimationError::InvalidInput(format!(
-            "confidence_level must be in (0,1), got {}",
+            "the interval level must be between 0 and 1, such as 0.95; got {}",
             options.confidence_level
         )));
     }
@@ -3977,7 +3976,6 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
-            latent_z_calibration: None,
             latent_conditioning_span:
                 gam_inference::predict_io::LatentConditioningSpan::PrimaryDesign,
             residual_repair: None,
@@ -4529,10 +4527,9 @@ mod tests {
     }
 
     fn saved_survival_location_scale_model(link: Option<InverseLink>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::{FittedModelPayload, SavedSurvivalLocationScaleStructure};
         let mut payload = FittedModelPayload::new(
             "Surv(t0, t1, event) ~ 1".to_string(),
-            ModelKind::Survival,
             FittedFamily::Survival {
                 likelihood: gam_problem::LikelihoodSpec::royston_parmar(),
                 survival_likelihood: Some("location-scale".to_string()),
@@ -4541,19 +4538,28 @@ mod tests {
             },
             "survival".to_string(),
         );
-        payload.fit_result = Some(survival_fit_with_covariance(
-            array![-1.0],
-            array![0.0],
-            Array2::zeros((2, 2)),
-        ));
+        let mut fit = survival_fit_with_covariance(array![-1.0], array![0.0], Array2::zeros((2, 2)));
+        fit.blocks.insert(
+            0,
+            FittedBlock { beta: array![0.0], role: BlockRole::Time, edf: 0.0, lambdas: Array1::zeros(0) },
+        );
+        fit.beta = array![0.0, -1.0, 0.0];
+        fit.covariance_conditional = None;
+        payload.fit_result = Some(fit);
+        payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
+            time_parameterization:
+                gam_models::survival::location_scale::SurvivalLocationScaleTimeParameterization::ReducedParametricAft,
+            threshold_time_basis: None,
+            log_sigma_time_basis: None,
+        });
         payload.link = link;
         FittedModel::from_payload(payload)
     }
 
     fn saved_standard_predictor_fixture(fit: Option<UnifiedFitResult>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut payload = FittedModelPayload::new(
-            "y ~ 1".to_string(), ModelKind::Standard,
+            "y ~ 1".to_string(),
             FittedFamily::Standard {
                 likelihood: gam_problem::LikelihoodSpec::gaussian_identity(),
                 link: Some(StandardLink::Identity),
@@ -4573,11 +4579,11 @@ mod tests {
     }
 
     pub(super) fn saved_gaussian_predictor_fixture(scale: Option<f64>) -> FittedModel {
-        use gam_models::inference::model::{FittedModelPayload, ModelKind};
+        use gam_models::inference::model::FittedModelPayload;
         let mut fit = survival_fit_with_covariance(array![2.0], array![0.0], Array2::zeros((2, 2)));
         fit.blocks[0].role = BlockRole::Location;
         let mut payload = FittedModelPayload::new(
-            "y ~ 1".to_string(), ModelKind::LocationScale,
+            "y ~ 1".to_string(),
             FittedFamily::LocationScale {
                 likelihood: gam_problem::LikelihoodSpec::gaussian_identity(), base_link: None,
             },
@@ -6009,12 +6015,6 @@ mod conformal_held_out_calibration_fold_size_mismatch_tests;
 
 #[cfg(test)]
 mod large_scale_reml_stress_tests;
-
-#[cfg(test)]
-mod quality_vs_inla_binomial_smooth_probability_tests;
-
-#[cfg(test)]
-mod quality_vs_interpretml_ebm_poisson_log_tests;
 
 #[cfg(test)]
 mod dispersion_location_scale_generate_predict_variance_agreement_tests;

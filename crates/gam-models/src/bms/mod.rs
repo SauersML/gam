@@ -244,7 +244,7 @@ pub(crate) const AUTO_Z_NORMAL_TAIL_SIGMA_OUTER: f64 = 6.0;
 /// Significance level for the conditional `E[z|C]` / `Var(z|C)` Rao gate in the
 /// core Auto path (#905). When the latent score's conditional mean or variance
 /// on the marginal-index span `a(C)` is significant at this level, the Auto
-/// path escalates from the pooled-marginal rank-INT to a conditional
+/// path escalates from the pooled marginal law to a conditional
 /// location-scale correction. Chosen small (0.1%) so the escalation fires only
 /// on clear conditional structure, not finite-sample noise — the gate runs once
 /// over the whole training sample, so a per-test α this tight still has ample
@@ -1799,250 +1799,9 @@ impl LatentZNormalization {
     }
 }
 
-/// Weighted mid-distribution rank inverse-normal transform for the
-/// latent score.
-///
-/// When the latent z fails the standard-normal auto-detection
-/// (`latent_z_normal_adequacy`), the BMS family applied to
-/// pretend the score is N(0,1) anyway would distort the closed-form
-/// probit log-CDF kernel. The historical fallback (local- or
-/// global-empirical latent measure) is *mathematically correct* but
-/// triggers the per-row intercept Newton solve in the empirical-grid
-/// closed-form kernels (`empirical_rigid_primary_grad_hess_closed_form`
-/// and its higher-order siblings); at large scale that is the dominant
-/// cost.
-///
-/// **Rank-INT is a modeling choice, not a reparameterisation.** The
-/// rigid BMS predictor is *affine* in the latent score
-/// (`η = q·√(1+b²) + b·z`), so a nonlinear monotone map of `z` changes
-/// the model class and its likelihood — it does not leave them
-/// invariant. Applying the calibration redefines the latent axis: the
-/// affine model is *specified on the calibrated score* `T(z)`. Nor is
-/// the calibrated training sample exactly N(0,1): a finite set of
-/// normal scores is discrete, and with heavy ties it can stay far from
-/// Gaussian. The closed-form standard-normal kernel is therefore
-/// adequate only when the calibrated sample itself passes the same
-/// standard-normal adequacy gate applied to raw z
-/// (`latent_z_normal_adequacy`). Since gam#2926 no fit mints one: the
-/// default anchors on the estimated law of the score instead of making
-/// the score look Gaussian. Models saved with one still carry it, and
-/// prediction applies the same monotone map to incoming z and re-routes
-/// through the closed-form kernel.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LatentZRankIntCalibration {
-    /// Sorted unique positive-mass z values seen during training, ascending.
-    /// Knot table for `apply_to_training` / `apply_at_predict`. Zero-weight
-    /// knots carry no probability mass and are not stored.
-    pub sorted_z: Vec<f64>,
-    /// Weighted mid-distribution rank `(W_before + w_knot/2) / W_total` at
-    /// each `sorted_z` knot. Strictly increasing, strictly inside `(0, 1)`
-    /// (each knot is bounded away from the endpoints by half its own mass),
-    /// and invariant to a common rescaling of the weights.
-    pub weighted_cdf: Vec<f64>,
-    /// Weighted mean of the calibrated training sample. Used as a
-    /// sanity-check value on `fit`; should be very close to zero.
-    pub post_mean: f64,
-    /// Weighted SD of the calibrated training sample. Used as a
-    /// sanity-check value on `fit`; should be very close to one.
-    pub post_sd: f64,
-}
-
-impl LatentZRankIntCalibration {
-    /// Fit the weighted rank-INT calibration from training z and weights.
-    ///
-    /// Algorithm:
-    /// 1. Sort rows by ascending z and merge ties into one knot per unique
-    ///    z with the tie group's total weight `w_g`; discard zero-mass
-    ///    knots.
-    /// 2. Weighted mid-distribution rank at each knot:
-    ///    `p_g = (W_before + w_g/2) / W_total`,
-    ///    with `W_before` the cumulative weight strictly below the knot.
-    /// 3. Store `(sorted_z, weighted_cdf = p_g)`.
-    ///
-    /// The mid-rank depends only on *relative* weights (rescaling every
-    /// weight by a common factor leaves every `p_g` unchanged), is strictly
-    /// increasing across knots, and lies strictly inside `(0, 1)` — each
-    /// knot is separated from the endpoints by half its own mass, so no
-    /// ad-hoc clamp is needed and `Φ⁻¹(p_g)` is always finite.
-    ///
-    /// Returns the calibration plus the post-transform sample's weighted
-    /// mean / SD for sanity-check logging.
-    pub fn fit(z: &Array1<f64>, weights: &Array1<f64>) -> Result<Self, String> {
-        if z.len() != weights.len() {
-            return Err(format!(
-                "rank-INT calibration: z length {} != weights length {}",
-                z.len(),
-                weights.len()
-            ));
-        }
-        if z.is_empty() {
-            return Err("rank-INT calibration requires at least one observation".to_string());
-        }
-        let w_total = weights.iter().copied().sum::<f64>();
-        if !(w_total.is_finite() && w_total > 0.0) {
-            return Err(format!(
-                "rank-INT calibration requires positive finite total weight, got {w_total}"
-            ));
-        }
-        for (idx, value) in z.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!(
-                    "rank-INT calibration: z[{idx}] = {value} not finite"
-                ));
-            }
-        }
-        for (idx, weight) in weights.iter().enumerate() {
-            if !(weight.is_finite() && *weight >= 0.0) {
-                return Err(format!(
-                    "rank-INT calibration: weight[{idx}] = {weight} not finite/non-negative"
-                ));
-            }
-        }
-        let mut order: Vec<usize> = (0..z.len()).collect();
-        order.sort_by(|&a, &b| z[a].partial_cmp(&z[b]).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut sorted_z: Vec<f64> = Vec::with_capacity(z.len());
-        let mut weighted_cdf: Vec<f64> = Vec::with_capacity(z.len());
-        // Merge ties into one knot per unique z, then assign the weighted
-        // mid-distribution rank p_g = (W_before + w_g/2) / W_total. This is
-        // the mid-point of the tie group's probability mass, so it depends
-        // only on relative weights, is strictly increasing, and sits
-        // strictly inside (0, 1) without any clamp. Zero-mass tie groups
-        // are not knots of the weighted empirical distribution and are
-        // dropped.
-        let mut cum_before = 0.0_f64;
-        let mut pos = 0usize;
-        while pos < order.len() {
-            let zi = z[order[pos]];
-            let mut w_group = 0.0_f64;
-            let mut end = pos;
-            while end < order.len() && z[order[end]] == zi {
-                w_group += weights[order[end]];
-                end += 1;
-            }
-            if w_group > 0.0 {
-                sorted_z.push(zi);
-                weighted_cdf.push((cum_before + 0.5 * w_group) / w_total);
-                cum_before += w_group;
-            }
-            pos = end;
-        }
-        if sorted_z.is_empty() {
-            return Err(
-                "rank-INT calibration requires at least one positive-weight observation"
-                    .to_string(),
-            );
-        }
-
-        // Compute sanity-check post-mean and post-sd on the transformed
-        // sample, weighted by the original weights.
-        let mut sum_wz = 0.0_f64;
-        let mut sum_w = 0.0_f64;
-        for &idx in &order {
-            let zi = z[idx];
-            let calibrated = Self::apply_with_knots(zi, &sorted_z, &weighted_cdf);
-            sum_wz += weights[idx] * calibrated;
-            sum_w += weights[idx];
-        }
-        let post_mean = if sum_w > 0.0 { sum_wz / sum_w } else { 0.0 };
-        let mut sum_w_dev = 0.0_f64;
-        for &idx in &order {
-            let zi = z[idx];
-            let calibrated = Self::apply_with_knots(zi, &sorted_z, &weighted_cdf);
-            let d = calibrated - post_mean;
-            sum_w_dev += weights[idx] * d * d;
-        }
-        let post_sd = if sum_w > 0.0 {
-            (sum_w_dev / sum_w).sqrt()
-        } else {
-            1.0
-        };
-
-        Ok(Self {
-            sorted_z,
-            weighted_cdf,
-            post_mean,
-            post_sd,
-        })
-    }
-
-    /// Apply the calibration to the full training z vector, returning the
-    /// calibrated sample. Equivalent to mapping each row's z through
-    /// [`Self::apply_at_predict`], but vectorised.
-    pub fn apply_to_training(&self, z: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if self.sorted_z.is_empty() {
-            return Err("rank-INT calibration has no knots".to_string());
-        }
-        let mut out = Array1::<f64>::zeros(z.len());
-        for (idx, &zi) in z.iter().enumerate() {
-            if !zi.is_finite() {
-                return Err(format!(
-                    "rank-INT calibration apply: z[{idx}] = {zi} not finite"
-                ));
-            }
-            out[idx] = self.apply_at_predict(zi);
-        }
-        Ok(out)
-    }
-
-    /// Apply the calibration to a single z at predict time.
-    ///
-    /// Linear interpolation on `(sorted_z, weighted_cdf)` to obtain
-    /// `p ∈ [eps, 1 − eps]`, then `Φ⁻¹(p)` via
-    /// [`standard_normal_quantile`]. Out-of-range z's clip to the
-    /// boundary CDF before the quantile, so the calibration extrapolates
-    /// monotonically beyond the training support.
-    pub fn apply_at_predict(&self, z: f64) -> f64 {
-        Self::apply_with_knots(z, &self.sorted_z, &self.weighted_cdf)
-    }
-
-    pub(crate) fn apply_with_knots(z: f64, sorted_z: &[f64], weighted_cdf: &[f64]) -> f64 {
-        assert_eq!(sorted_z.len(), weighted_cdf.len());
-        assert!(!sorted_z.is_empty());
-        let n = sorted_z.len();
-        let p = if z <= sorted_z[0] {
-            weighted_cdf[0]
-        } else if z >= sorted_z[n - 1] {
-            weighted_cdf[n - 1]
-        } else {
-            // Binary search for the right knot.
-            let mut lo = 0usize;
-            let mut hi = n - 1;
-            while hi - lo > 1 {
-                let mid = (lo + hi) / 2;
-                if sorted_z[mid] <= z {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            let z_lo = sorted_z[lo];
-            let z_hi = sorted_z[hi];
-            let p_lo = weighted_cdf[lo];
-            let p_hi = weighted_cdf[hi];
-            if z_hi == z_lo {
-                p_hi
-            } else {
-                let t = (z - z_lo) / (z_hi - z_lo);
-                p_lo + t * (p_hi - p_lo)
-            }
-        };
-        // Φ⁻¹(p); clip away from {0, 1} to keep the quantile finite.
-        standard_normal_quantile(p).unwrap_or_else(|err| {
-            let clipped = if p < 0.5 { -8.0 } else { 8.0 };
-            log::trace!(
-                "standard_normal_quantile({p}) failed ({err}); clipping the latent score to {clipped}"
-            );
-            clipped
-        })
-    }
-}
-
 /// The map a fit applies to the latent score before the kernel runs. Only the
 /// declared conditional location-scale law has one (gam#2926); every other law
-/// is anchored on the score as given. A rank inverse-normal calibration is never
-/// minted by a fit any more — making the score look Gaussian is not a law — and
-/// survives only as a saved-model field older models replay.
+/// is anchored on the score as given.
 #[derive(Clone, Debug)]
 pub enum LatentMeasureCalibration {
     None,
@@ -2051,12 +1810,11 @@ pub enum LatentMeasureCalibration {
 
 /// Conditional location-scale calibration of the latent score (#905).
 ///
-/// The marginal-slope Auto trigger's pooled-z gate (KS / skewness / kurtosis +
-/// the rank inverse-normal transform) only inspects the **marginal** law of
-/// `z`. A conditional shift `E[z | C] = m(C) ≠ 0` — the allele-frequency-driven
+/// The marginal-slope Auto trigger's pooled-z gate (KS / skewness / kurtosis)
+/// only inspects the **marginal** law of `z`. A conditional shift `E[z | C] = m(C) ≠ 0` — the allele-frequency-driven
 /// grouping mean shift — passes the marginal gate while leaving `z | C`
 /// off-center, so the slope contribution `b(C)·m(C)` leaks into the influence
-/// channel `q`. Rank-INT provably cannot fix this: no transform `T` depending
+/// channel `q`. No map of `z` alone fixes this: no transform `T` depending
 /// only on the marginal `F_Z` can enforce `E[T(Z) | C] ≡ const` for all joint
 /// laws.
 ///
@@ -3064,7 +2822,7 @@ pub(crate) fn robust_score_contributions_pvalue(
 ///
 /// Returns `None` when there is no conditional structure to correct (the gate
 /// does not fire, or the basis is degenerate) — in that case the caller falls
-/// back to the existing pooled-marginal gate (rank-INT or no calibration).
+/// back to the pooled-marginal gate.
 pub(crate) fn fit_conditional_latent_calibration_if_needed(
     z: &Array1<f64>,
     weights: &Array1<f64>,
@@ -4559,7 +4317,6 @@ mod stacked_first_stage_sandwich_2484_tests {
 mod anchor_law_2926_tests;
 pub(crate) mod axis_direction_search;
 pub(crate) mod cell_moment_assembly;
-mod calibration_cells;
 #[cfg(test)]
 mod closed_form_certificate_2926_tests;
 #[cfg(test)]
@@ -4570,6 +4327,7 @@ mod first_stage_variance_stage_tests;
 mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
+mod empirical_flex_row;
 pub(crate) mod empirical_measure_sensitivity;
 #[cfg(test)]
 mod empirical_grid_sampling_3452_tests;

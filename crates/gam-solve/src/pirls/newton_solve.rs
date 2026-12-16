@@ -775,7 +775,7 @@ mod square_root_solve_tests {
         let half = 0.5_f64.sqrt();
         let turn = array![[half, half], [half, -half]];
         let turned = data.dot(&turn);
-        let transform = WorkingReparamTransform::Dense(Arc::new(turn));
+        let transform = WorkingReparamTransform(Arc::new(turn));
         let gram = data.t().dot(&data);
         let norms = transform.column_norms(&gram_column_norms(&gram));
         let gram = transform.conjugate_matrix(&gram);
