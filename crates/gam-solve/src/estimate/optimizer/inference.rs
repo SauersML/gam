@@ -9,13 +9,10 @@ use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
-use crate::estimate::reml::eval::SmoothingCorrectionOutcome;
-use crate::estimate::smoothing_correction::{
-    smoothing_correction_gram, unavailable_correction_refuses_fit,
-};
+use crate::estimate::smoothing_correction::{first_order_correction, smoothing_correction_gram};
 use crate::model_types::{
-    FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
-    SmoothingCorrectionMethod,
+    FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
+    SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
 };
 use crate::rho_optimizer::OuterResult;
 use gam_linalg::curvature_resolution::MeasuredHessianError;
@@ -536,6 +533,9 @@ impl CoefficientCovariance {
         &mut self,
         fit: &AcceptedFit<'_, '_>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
+        if fit.rho.is_empty() {
+            return Ok(None);
+        }
         let outer = fit.outer;
         let certificate = outer.criterion_certificate.as_ref();
         // The correction judges the same ρ-Hessian at the same point as the
@@ -564,7 +564,8 @@ impl CoefficientCovariance {
         .filter_map(|(source, value)| Some(MeasuredHessianError::new(source, value?)))
         .collect();
         let no_gradient = Array1::<f64>::zeros(0);
-        let outcome = fit.state.compute_smoothing_correction_outcome(
+        let correction = first_order_correction(
+            fit.state,
             fit.rho,
             fit.lambdas,
             fit.free,
@@ -573,21 +574,24 @@ impl CoefficientCovariance {
             &measured_error,
             // `∂β̂/∂ρ_k = 0` at a rail, so those axes carry no variance.
             fit.railed,
-        );
-        if let SmoothingCorrectionOutcome::Unavailable { reason, .. } = &outcome {
-            if unavailable_correction_refuses_fit(reason) {
-                crate::bail_invalid_estim!(
-                    "exact smoothing-corrected covariance unavailable: {reason:?}"
-                );
-            }
-            // The criterion declares no ρ-Hessian, so nothing is missing
-            // (gam#3234).
+        )
+        .map_err(|reason| {
+            EstimationError::InvalidInput(format!(
+                "exact smoothing-corrected covariance unavailable: {reason}"
+            ))
+        })?;
+        let Some(correction) = correction else {
+            self.correction_absence = Some(SmoothingCorrectionAbsence::OuterHessianUndeclared {
+                reason: OuterHessianAbsence::NotPublished,
+            });
             return Ok(None);
-        }
-        self.rho_covariance = outcome.rho_covariance().cloned();
-        let (factor, method) = outcome.into_correction_with_method();
-        self.correction_method = method;
-        Ok(factor)
+        };
+        self.rho_covariance = Some(correction.rho_covariance);
+        self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+            active_rank: correction.factor.ncols(),
+            rho_dimension: fit.rho.len(),
+        });
+        Ok(Some(correction.factor))
     }
 
     /// `Vp` where `Vb` is a matrix.

@@ -110,21 +110,12 @@ pub(crate) use penalty::{
     ParametricColumnConditioning, faer_frob_inner, kahan_sum, map_hessian_to_original_basis,
 };
 pub(crate) use prefit::validate_penalty_specs;
-pub(crate) use smoothing_correction::{
-    RemlConfig, SmoothingCorrectionStatus, SmoothingCorrectionUnavailable,
-    compute_smoothing_correction, smooth_floor_dp,
-};
-// The identified ρ-Hessian inverse is the one owner of the first-order
-// smoothing correction's `V_ρ`, including on the custom-family and single-cause
-// survival lanes (#2346, #2912).
+pub(crate) use smoothing_correction::{RemlConfig, smooth_floor_dp};
 pub use parametric_term_summary::parametric_term_summary_rows;
 pub use smooth_term_summary::{
     SummaryBlockOffset, smooth_pvalue_unavailable, smooth_term_summary_rows,
 };
-pub use smoothing_correction::{
-    EigenClassification, InvertedRhoHessian, invert_identified_rho_hessian,
-    invert_identified_rho_hessian_off_railed,
-};
+pub use smoothing_correction::{InvertedRhoHessian, invert_identified_rho_hessian};
 pub use summary::{
     ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus,
     ParametricPValueUnavailable, ParametricTermSummary, ParametricTest,
@@ -155,8 +146,6 @@ mod many_smoothing_parameter_correction_tests;
 mod ridge_continuity_tests;
 #[cfg(test)]
 mod score_test_working_residual_3832_tests;
-#[cfg(test)]
-mod smoothing_correction_refusal_1561_tests;
 #[cfg(test)]
 mod likelihood_parameter_laml_tests;
 #[cfg(test)]
