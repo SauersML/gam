@@ -201,3 +201,21 @@ fn a_penalty_without_data_has_no_average() {
     .expect("no failure");
     assert!(averaged.is_none());
 }
+
+/// Two parameters that move together and one at its limit. The covariance is the inverse of
+/// `[[2, 1], [1, 3]]`, so each of the two keeps `1/H_kk` when the other is held.
+#[test]
+fn a_parameter_keeps_the_variance_it_has_with_the_others_held() {
+    let own = own_variances(&array![[0.6, -0.2, 0.0], [-0.2, 0.4, 0.0], [0.0, 0.0, 0.0]])
+        .expect("a spectrum");
+    assert!((own[0] - 1.0 / 2.0).abs() < 1e-14, "{own}");
+    assert!((own[1] - 1.0 / 3.0).abs() < 1e-14, "{own}");
+    assert_eq!(own[2], 0.0);
+}
+
+/// Only the sum of the two is known to vary, so neither has a part of its own.
+#[test]
+fn a_parameter_held_in_part_has_no_variance_of_its_own() {
+    let own = own_variances(&array![[1.0, 1.0], [1.0, 1.0]]).expect("a spectrum");
+    assert_eq!(own, array![0.0, 0.0]);
+}

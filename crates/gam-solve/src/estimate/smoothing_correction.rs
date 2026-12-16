@@ -1558,45 +1558,9 @@ fn dump_indefinite_rho_hessian_diagnostic(
     }
 }
 
-/// The variance of each parameter under `V_ρ` with the others held, `1/(e_kᵀV_ρ⁺e_k)`.
-///
-/// Zero for a parameter that `V_ρ` doesn't hold wholly, one at its limit above all: `V_ρ` has no
-/// variance in the direction that is missing, and taking out any of `e_k e_kᵀ` would make it
-/// negative there.
-fn own_variances(rho_covariance: &Array2<f64>) -> Result<Array1<f64>, String> {
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let (variances, directions) = rho_covariance
-        .eigh(faer::Side::Lower)
-        .map_err(|error| format!("the parameters' covariance has no spectrum: {error}"))?;
-    let resolution = super::reml::reml_outer_engine::positive_eigenvalue_threshold(
-        variances.as_slice().ok_or("strided variances")?,
-    );
-    Ok(directions
-        .rows()
-        .into_iter()
-        .map(|shares| {
-            let (held, precision) = shares
-                .iter()
-                .zip(&variances)
-                .filter(|&(_, &variance)| variance > resolution)
-                .fold((0.0, 0.0), |(held, precision), (share, variance)| {
-                    (held + share * share, precision + share * share / variance)
-                });
-            let own = f64::recip(precision);
-            if (1.0 - held) * own <= resolution { own } else { 0.0 }
-        })
-        .collect())
-}
-
 /// The smoothing correction of a covariance that is averaged over every smoothing parameter, on the
-/// variance scale. `scale` is the coefficients' covariance scale, and `profiled` holds the degrees of
-/// freedom of a scale that was estimated from the penalized deviance.
-///
-/// The first-order correction `J·V_ρ·Jᵀ` holds how the parameters move together. Each parameter's
-/// own part of it ([`own_variances`]) is exchanged for the average over that parameter
-/// ([`crate::strength_average`]). A parameter at its limit has no first-order part, and only its
-/// average is left. The coefficients are reported at their mode, so the average's distance from it
-/// belongs to their variance.
+/// variance scale ([`crate::strength_average`]). `scale` is the coefficients' covariance scale, and
+/// `profiled` holds the degrees of freedom of a scale that was estimated from the penalized deviance.
 pub(crate) fn averaged_smoothing_correction(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
@@ -1657,58 +1621,15 @@ pub(crate) fn averaged_smoothing_correction(
         },
         None => NoiseVariance::Known(scale),
     };
-    let quadratic = QuadraticFit {
+    QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,
         strengths,
         noise,
-    };
-    let mut correction = Array2::<f64>::zeros(hessian.dim());
-    let mut shift = Array1::<f64>::zeros(beta.len());
-    let mut slopes = Array2::<f64>::zeros((beta.len(), strengths.len()));
-    for index in 0..strengths.len() {
-        // Without an average the data don't see the penalized coefficients, and their slope is zero.
-        let Some(average) = quadratic.averaged_over(index).map_err(failed)? else {
-            continue;
-        };
-        slopes.column_mut(index).assign(&average.slope);
-        correction.scaled_add(average.noise - scale, inverse);
-        correction += &average.directions.dot(&average.spread).dot(&average.directions.t());
-        shift += &average.shift;
     }
-    let mut together = rho_covariance.clone();
-    together.diag_mut().scaled_add(-1.0, &own_variances(rho_covariance).map_err(failed)?);
-    correction += &slopes.dot(&together).dot(&slopes.t());
-    for (mut row, &entry) in correction.rows_mut().into_iter().zip(&shift) {
-        row.scaled_add(entry, &shift);
-    }
-    gam_linalg::matrix::symmetrize_in_place(&mut correction);
-    Ok(correction)
-}
-
-#[cfg(test)]
-mod own_variance_tests {
-    use super::own_variances;
-    use ndarray::array;
-
-    /// Two parameters that move together and one at its limit. The covariance is the inverse of
-    /// `[[2, 1], [1, 3]]`, so each of the two keeps `1/H_kk` when the other is held.
-    #[test]
-    fn a_parameter_keeps_the_variance_it_has_with_the_others_held() {
-        let own = own_variances(&array![[0.6, -0.2, 0.0], [-0.2, 0.4, 0.0], [0.0, 0.0, 0.0]])
-            .expect("a spectrum");
-        assert!((own[0] - 1.0 / 2.0).abs() < 1e-14, "{own}");
-        assert!((own[1] - 1.0 / 3.0).abs() < 1e-14, "{own}");
-        assert_eq!(own[2], 0.0);
-    }
-
-    /// Only the sum of the two is known to vary, so neither has a part of its own.
-    #[test]
-    fn a_parameter_held_in_part_has_no_variance_of_its_own() {
-        let own = own_variances(&array![[1.0, 1.0], [1.0, 1.0]]).expect("a spectrum");
-        assert_eq!(own, array![0.0, 0.0]);
-    }
+    .smoothing_correction(inverse, rho_covariance)
+    .map_err(failed)
 }
 
 /// `outer_gradient` is the outer loop's residual gradient at the certified ρ̂,

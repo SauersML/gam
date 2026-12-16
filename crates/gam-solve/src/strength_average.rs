@@ -49,6 +49,15 @@ pub enum NoiseVariance {
     Profiled { estimate: f64, deviance: f64, degrees: f64, floor: f64 },
 }
 
+impl NoiseVariance {
+    fn at_the_fit(self) -> f64 {
+        match self {
+            Self::Known(noise) => noise,
+            Self::Profiled { estimate, .. } => estimate,
+        }
+    }
+}
+
 /// A fit at its optimum, with a likelihood that is quadratic in the coefficients. `gram` and
 /// `response` are `G` and `XᵀWz`, both without the factor `1/φ`.
 pub struct QuadraticFit<'a> {
@@ -61,13 +70,13 @@ pub struct QuadraticFit<'a> {
 
 /// What the average over one strength makes of the law `N(β̂, φ̂H⁻¹)`: its mean is `β̂ + shift` and its
 /// covariance `noise·H⁻¹ + directions·spread·directionsᵀ`.
-pub struct StrengthAverage {
-    pub shift: Array1<f64>,
-    pub noise: f64,
-    pub directions: Array2<f64>,
-    pub spread: Array2<f64>,
+struct StrengthAverage {
+    shift: Array1<f64>,
+    noise: f64,
+    directions: Array2<f64>,
+    spread: Array2<f64>,
     /// `∂β̂/∂ln λ` at the optimum.
-    pub slope: Array1<f64>,
+    slope: Array1<f64>,
 }
 
 /// `θ` and `a` of the directions of one penalty. A direction that nothing else sees has `a = 0`.
@@ -88,9 +97,45 @@ fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
 }
 
 impl QuadraticFit<'_> {
+    /// What the uncertainty of the strengths adds to the covariance `φ̂H⁻¹`. `inverse` is `H⁻¹`, and
+    /// `V_ρ = rho_covariance` is the covariance of `ln λ`, zero for a strength at its limit.
+    ///
+    /// The first-order correction `J·V_ρ·Jᵀ` holds how the strengths move together. Each strength's
+    /// own part of it ([`own_variances`]) is exchanged for the average over that strength. One at
+    /// its limit has no first-order part, and only its average is left. The coefficients are
+    /// reported at their mode, so the average's distance from it belongs to their variance.
+    pub fn smoothing_correction(
+        &self,
+        inverse: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+    ) -> Result<Array2<f64>, String> {
+        let mut correction = Array2::<f64>::zeros(inverse.dim());
+        let mut shift = Array1::<f64>::zeros(inverse.nrows());
+        let mut slopes = Array2::<f64>::zeros((inverse.nrows(), self.strengths.len()));
+        for index in 0..self.strengths.len() {
+            // Without an average the data don't see the penalized coefficients, and their slope
+            // is zero.
+            let Some(average) = self.averaged_over(index)? else {
+                continue;
+            };
+            slopes.column_mut(index).assign(&average.slope);
+            correction.scaled_add(average.noise - self.noise.at_the_fit(), inverse);
+            correction += &average.directions.dot(&average.spread).dot(&average.directions.t());
+            shift += &average.shift;
+        }
+        let mut together = rho_covariance.clone();
+        together.diag_mut().scaled_add(-1.0, &own_variances(rho_covariance)?);
+        correction += &slopes.dot(&together).dot(&slopes.t());
+        for (mut row, &entry) in correction.rows_mut().into_iter().zip(&shift) {
+            row.scaled_add(entry, &shift);
+        }
+        gam_linalg::matrix::symmetrize_in_place(&mut correction);
+        Ok(correction)
+    }
+
     /// The average over the strength of penalty `index`, or `None` where the data say nothing
     /// about the coefficients that it restrains.
-    pub fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, String> {
+    fn averaged_over(&self, index: usize) -> Result<Option<StrengthAverage>, String> {
         let penalty = &self.penalties[index];
         let block = penalty.col_range.clone();
         let data: f64 = block.clone().map(|column| self.gram[[column, column]]).sum();
@@ -262,6 +307,35 @@ impl QuadraticFit<'_> {
         });
         Ok(Directions { held, free })
     }
+}
+
+/// The variance of each parameter under `V_ρ` with the others held, `1/(e_kᵀV_ρ⁺e_k)`.
+///
+/// Zero for a parameter that `V_ρ` doesn't hold wholly, one at its limit above all: `V_ρ` has no
+/// variance in the direction that is missing, and taking out any of `e_k e_kᵀ` would make it
+/// negative there.
+fn own_variances(rho_covariance: &Array2<f64>) -> Result<Array1<f64>, String> {
+    let (variances, directions) = rho_covariance
+        .eigh(Side::Lower)
+        .map_err(|error| format!("the parameters' covariance has no spectrum: {error}"))?;
+    let resolution = positive_eigenvalue_threshold(
+        variances.as_slice().ok_or("strided variances")?,
+    );
+    Ok(directions
+        .rows()
+        .into_iter()
+        .map(|shares| {
+            let (held, precision) = shares
+                .iter()
+                .zip(&variances)
+                .filter(|&(_, &variance)| variance > resolution)
+                .fold((0.0, 0.0), |(held, precision), (share, variance)| {
+                    (held + share * share, precision + share * share / variance)
+                });
+            let own = f64::recip(precision);
+            if (1.0 - held) * own <= resolution { own } else { 0.0 }
+        })
+        .collect())
 }
 
 #[cfg(test)]
