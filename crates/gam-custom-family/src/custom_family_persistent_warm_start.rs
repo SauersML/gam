@@ -288,6 +288,7 @@ pub(crate) fn consume_fit_artifact<F: CustomFamily + ?Sized>(
             Some(ConstrainedWarmStart {
                 rho: result.rho,
                 block_beta: result.block_beta,
+                agreement: None,
             })
         }
         Err(err) => {
@@ -509,6 +510,7 @@ pub(crate) fn load_persistent_custom_family_warm_start<F: CustomFamily + ?Sized>
                 .into_iter()
                 .map(Array1::from_vec)
                 .collect(),
+            agreement: None,
         }),
     ))
 }

@@ -47,6 +47,7 @@ pub(crate) fn constrained_warm_start_from_inner(
             .iter()
             .map(|state| state.beta.clone())
             .collect(),
+        agreement: None,
     }
 }
 
@@ -73,7 +74,7 @@ pub(crate) fn constrained_warm_start_from_cached_beta(
             block
         })
         .collect();
-    Ok(ConstrainedWarmStart { rho: Array1::zeros(rho_dim), block_beta })
+    Ok(ConstrainedWarmStart { rho: Array1::zeros(rho_dim), block_beta, agreement: None })
 }
 
 pub(crate) fn nonconverged_outer_efs_result(

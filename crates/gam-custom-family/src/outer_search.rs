@@ -194,7 +194,11 @@ impl OuterCriterion<'_> {
                     mode,
                 ),
             }
-            .map(|eval| OuterObjectiveEvalResult { incumbent_mode_excess, ..eval }),
+            .map(|eval| OuterObjectiveEvalResult {
+                incumbent_mode_excess,
+                warm_start: published.evaluation.warm_start.clone(),
+                ..eval
+            }),
             None => {
                 // Its outer Hessian may hold a whole workspace, and this solve needs the room.
                 outer.published = None;
@@ -385,8 +389,9 @@ pub(crate) struct CustomOuterState {
     pub(crate) last_criterion_rank: Option<usize>,
     /// How far the incumbent's own mode sat above the published one there (gam#3173).
     pub(crate) last_incumbent_mode_excess: Option<f64>,
-    /// Starts every evaluation solves from as well, to publish the lowest certified mode
-    /// ([`evaluate_lowest_mode`], gam#3173).
+    /// Starts an evaluation solves from as well, to publish the lowest certified mode
+    /// ([`evaluate_lowest_mode`], gam#3173), except while the search follows one that they agree
+    /// on.
     pub(crate) fixed_starts: Vec<Option<ConstrainedWarmStart>>,
 }
 
@@ -493,24 +498,24 @@ impl CustomOuterState {
     ///
     /// A seed that is already this rule's published mode at bitwise `theta` (a walk's, or the
     /// evaluated incumbent's own) was selected there against the same fixed starts, and solving
-    /// them again reproduces that selection, so they are left out.
+    /// them again reproduces that selection, so they are left out. A mode that the search only
+    /// followed to `theta` was not.
     pub(crate) fn mode_starts_for(
         &self,
         theta: &Array1<f64>,
     ) -> Vec<Option<&ConstrainedWarmStart>> {
         let key = theta_bits(theta);
-        let published_here = self.walk_endpoints.iter().any(|(bits, _)| *bits == key)
-            || (self.incumbent_established
-                && self
-                    .warm_cache
-                    .as_ref()
-                    .is_some_and(|mode| theta_bits(&mode.rho) == key));
+        let seed = self.seed_for(theta);
+        let is_a_published_mode =
+            self.incumbent_established || self.walk_endpoints.iter().any(|(bits, _)| *bits == key);
+        let published_here = is_a_published_mode
+            && seed.is_some_and(|mode| theta_bits(&mode.rho) == key && !mode.was_followed());
         let fixed: &[Option<ConstrainedWarmStart>] = if published_here {
             &[]
         } else {
             &self.fixed_starts
         };
-        std::iter::once(self.seed_for(theta))
+        std::iter::once(seed)
             .chain(fixed.iter().map(Option::as_ref))
             .collect()
     }
@@ -547,7 +552,8 @@ impl CustomOuterState {
             theta: theta_bits(theta),
             block_beta: block_states.iter().map(|state| theta_bits(&state.beta)).collect(),
         };
-        (seed.as_ref() == Some(&itself)).then_some((published, None))
+        (seed.as_ref() == Some(&itself) && !published.evaluation.warm_start.was_followed())
+            .then_some((published, None))
     }
 
     /// Whether this evaluation starts cold ([`Self::force_cold_latched`]).

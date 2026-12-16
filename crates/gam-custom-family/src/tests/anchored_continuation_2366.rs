@@ -236,6 +236,7 @@ fn follow_script(
             warm_start: crate::assembly::ConstrainedWarmStart {
                 rho: array![0.0],
                 block_beta: vec![array![criterion]],
+                agreement: None,
             },
             predictors: vec![criterion],
             criterion,
@@ -930,6 +931,7 @@ fn deep_well_seed_3173() -> crate::assembly::ConstrainedWarmStart {
     crate::assembly::ConstrainedWarmStart {
         rho: array![0.0],
         block_beta: vec![array![-2.0]],
+        agreement: None,
     }
 }
 
@@ -1031,6 +1033,72 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
     );
 }
 
+/// Where every start certifies one mode, the search follows it from the accepted iterate alone and
+/// solves the other start again after 1, 2, 4, … steps, and at a followed mode's own θ. The
+/// double well has one minimum while `e^ρ > 4`, and two at ρ = 0.5.
+#[test]
+fn a_search_follows_the_mode_its_starts_agree_on_3173() {
+    let family = TiltedDoubleWellFamily::new(TILT);
+    let specs = [double_well_spec(2.0)];
+    let options = double_well_options();
+    let layout = penalty_label_layout_with_joint(&specs, vec![1], Vec::new())
+        .expect("single-penalty label layout");
+    let solves = std::cell::Cell::new(0);
+    let incumbent_refuses = std::cell::Cell::new(false);
+    let step = |mode: &mut crate::assembly::ConstrainedWarmStart, rho: f64| {
+        solves.set(0);
+        let rho = array![rho];
+        *mode = evaluate_lowest_mode(
+            &family,
+            &rho,
+            &[Some(&*mode), None],
+            |start| {
+                solves.set(solves.get() + 1);
+                if start.is_some() && incumbent_refuses.get() {
+                    return Err(CustomFamilyError::trial_point("the incumbent's solve"));
+                }
+                correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
+                    .map(|(inner, _)| inner)
+            },
+            |inner| {
+                outerobjective_from_coefficient_mode_labeled(
+                    &family,
+                    &specs,
+                    &options,
+                    &layout,
+                    &rho,
+                    &gam_problem::RhoPrior::Flat,
+                    inner,
+                    EvalMode::ValueAndGradient,
+                )
+            },
+        )
+        .expect("a mode")
+        .evaluation
+        .warm_start;
+        solves.get()
+    };
+    let mut mode = deep_well_seed_3173();
+    let counts = [3.0, 2.9, 2.8, 2.7, 2.6, 2.5, 2.4].map(|rho| step(&mut mode, rho));
+    assert_eq!(counts, [2, 1, 2, 1, 1, 2, 1], "the checks come after 1 and 2 followed steps");
+    assert!(mode.was_followed());
+    assert_eq!(step(&mut mode, 2.4), 2, "a followed mode is checked at its own θ");
+    assert!(!mode.was_followed());
+
+    incumbent_refuses.set(true);
+    assert_eq!(step(&mut mode, 2.3), 2, "a refused solve brings the other start back");
+    assert_eq!(mode.agreement, None);
+    incumbent_refuses.set(false);
+    assert_eq!(step(&mut mode, 2.2), 2);
+
+    mode.agreement = Some(StartAgreement { followed: 1, span: 1 });
+    for rho in [0.5, 0.45] {
+        assert_eq!(step(&mut mode, rho), 2, "the starts part, so none is left out again");
+        assert!(is_deep_mode_2973(rho, mode.block_beta[0][0]));
+        assert_eq!(mode.agreement, None);
+    }
+}
+
 /// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
 /// a θ where the rule already published a mode (here the incumbent's): the fixed starts would
 /// reproduce that selection there, so they are left out, and only there.
@@ -1049,6 +1117,10 @@ fn the_fixed_starts_are_left_out_only_where_the_rule_already_published_3173() {
         1,
         "the incumbent's mode at this θ was selected against the same fixed starts"
     );
+    if let Some(incumbent) = state.warm_cache.as_mut() {
+        incumbent.agreement = Some(StartAgreement { followed: 1, span: 2 });
+    }
+    assert_eq!(state.mode_starts_for(&theta).len(), 2, "a followed mode was not");
     assert_eq!(
         state.mode_starts_for(&array![0.6]).len(),
         2,
@@ -1109,6 +1181,7 @@ fn shallow_well_incumbent_3173() -> CustomFamilyWarmStart {
         inner: crate::assembly::ConstrainedWarmStart {
             rho: array![0.4],
             block_beta: vec![array![2.0]],
+            agreement: None,
         },
     }
 }

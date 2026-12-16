@@ -580,6 +580,7 @@ pub fn upgrade_custom_family_joint_hyper_mode_shared<
         rho_current.len() + hyper_layout.len(),
         selected_candidate,
     )?;
+    derivative_eval.warm_start = screened_result.warm_start.inner;
     let owned = outer_eval_result_into_joint_hyper_owned_result(derivative_eval);
     Ok(CustomFamilyJointHyperModeSelection {
         result: owned.result,
@@ -625,6 +626,7 @@ mod mode_selection_value_tests {
             warm_start: ConstrainedWarmStart {
                 rho: Array1::zeros(0),
                 block_beta: Vec::new(),
+                agreement: None,
             },
             inner_converged,
             hyper_values: Array1::zeros(0),

@@ -19,7 +19,43 @@
 //!
 //! An evaluation refuses only when no start certified a mode. Where two branches' `f` cross, the
 //! published mode changes branch and `V` has a kink.
+//!
+//! Where every start certifies one mode, the starts beside the incumbent's cost a solve each and
+//! change nothing. A search then follows that mode for a while and solves the others only at
+//! checks ([`StartAgreement`]).
 use super::*;
+
+/// What a published mode knows about the evaluation's other starts: at the last check all of them
+/// certified the mode the search carries.
+///
+/// The steps between two checks double, from one, so a search of `n` accepted steps makes about
+/// `log₂ n` of them, and an evaluation at the followed mode's own θ, as a certificate asks for,
+/// is one more. In between, a θ where another start would reach a lower mode prices the followed
+/// one. A check where the starts part ends the following, and so do a refused solve and a lower
+/// mode past the saddle: every later evaluation solves from every start until they agree again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StartAgreement {
+    /// The accepted steps since the last check.
+    pub(crate) followed: usize,
+    /// How many steps may follow it.
+    pub(crate) span: usize,
+}
+
+impl StartAgreement {
+    /// The agreement of a mode solved at `rho` from `incumbent` alone. `None` where the other
+    /// starts must be solved as well.
+    fn followed_to(incumbent: &ConstrainedWarmStart, rho: &Array1<f64>) -> Option<Self> {
+        let Self { followed, span } = incumbent.agreement?;
+        let checks_its_own_theta = followed > 0 && same_bits(&incumbent.rho, rho);
+        (followed < span && !checks_its_own_theta)
+            .then_some(Self { followed: followed + 1, span })
+    }
+
+    /// The agreement after a check that found one mode, `last` being the one before it.
+    fn renewed(last: Option<Self>) -> Self {
+        Self { followed: 0, span: last.map_or(1, |last| 2 * last.span) }
+    }
+}
 
 /// The inner objective `f = −ℓ + ½βᵀS_λβ − Φ` at a mode, with what its evaluation accumulated, so
 /// that two modes are compared to the rounding the comparison can carry.
@@ -85,7 +121,8 @@ pub(crate) struct PublishedMode {
 
 /// Solve a mode from each distinct start, publish the one the rule names, and price it.
 ///
-/// `starts` holds the incumbent's first, and `None` is the blocks' own coefficients. A tie within
+/// `starts` holds the incumbent's first, and `None` is the blocks' own coefficients. The others are
+/// left out while the incumbent's agreement with them lasts ([`StartAgreement`]). A tie within
 /// rounding keeps the earlier start. `certify` solves and certifies a mode from one start; `price`
 /// evaluates the criterion at a mode. A published mode that cannot be priced refuses the
 /// evaluation, since a higher mode in its place would change the criterion.
@@ -104,7 +141,12 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
     let mut objectives: Vec<Option<PenalizedObjective>> = Vec::with_capacity(starts.len());
     let mut refusals = Vec::with_capacity(starts.len());
     let mut lowest: Option<(usize, BlockwiseInnerResult)> = None;
+    let incumbent = starts.first().copied().flatten();
+    let followed = incumbent.and_then(|incumbent| StartAgreement::followed_to(incumbent, rho));
     for &start in starts {
+        if followed.is_some() && matches!(objectives[..], [Some(_)]) {
+            break;
+        }
         let identity = SeedIdentity::of(start);
         if identities.contains(&identity) {
             continue;
@@ -131,6 +173,14 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
     let Some((mut start, inner)) = lowest else {
         return Err(no_certified_mode(refusals));
     };
+    let mut agreement = if objectives.len() == 1 {
+        followed
+    } else {
+        objectives
+            .iter()
+            .all(|other| other.is_some_and(|other| !inner.objective.resolvably_below(&other)))
+            .then(|| StartAgreement::renewed(incumbent.and_then(|incumbent| incumbent.agreement)))
+    };
     let mut evaluation = price(inner)?;
     while inner_objective_may_have_several_modes(family)
         && let Some(seed) = fold_crossing_seed(rho, &evaluation)
@@ -150,8 +200,10 @@ pub(crate) fn evaluate_lowest_mode<F: CustomFamily + ?Sized>(
             break;
         }
         start = objectives.len() - 1;
+        agreement = None;
         evaluation = price(inner)?;
     }
+    evaluation.warm_start.agreement = agreement;
     let published = evaluation.inner.objective;
     evaluation.incumbent_mode_excess = objectives[0]
         .filter(|incumbent| start != 0 && published.resolvably_below(incumbent))
@@ -238,6 +290,7 @@ pub(crate) fn fold_crossing_seed(
     Some(ConstrainedWarmStart {
         rho: rho_current.clone(),
         block_beta,
+        agreement: None,
     })
 }
 

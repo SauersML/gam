@@ -2073,6 +2073,7 @@ pub(crate) fn screened_outer_warm_start_reuses_any_matching_rho_dimension() {
     let cache = Some(ConstrainedWarmStart {
         rho: array![0.0, -0.5],
         block_beta: vec![array![1.0, -1.0]],
+        agreement: None,
     });
 
     let retained = screened_outer_warm_start(cache.as_ref(), &rho_far)
@@ -2136,6 +2137,7 @@ pub(crate) fn custom_outer_state_reset_preserves_existing_persistent_warm_start(
     let persistent = ConstrainedWarmStart {
         rho: array![0.25],
         block_beta: vec![array![1.0, 2.0]],
+        agreement: None,
     };
     let mut state = CustomOuterState::new(Some(persistent.clone()));
 
@@ -2156,6 +2158,7 @@ pub(crate) fn public_warm_start_compatibility_checks_rho_dimension() {
         inner: ConstrainedWarmStart {
             rho: array![0.0, -0.5],
             block_beta: vec![array![1.0, -1.0]],
+            agreement: None,
         },
     };
 
@@ -4471,6 +4474,7 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     let seed_at = |beta: f64| ConstrainedWarmStart {
         rho: Array1::zeros(0),
         block_beta: vec![array![beta]],
+        agreement: None,
     };
 
     // A seed three units outside the set: the solve must start inside it and

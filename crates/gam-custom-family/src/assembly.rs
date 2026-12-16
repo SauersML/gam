@@ -872,4 +872,13 @@ impl std::fmt::Debug for BlockwiseInnerResult {
 pub(crate) struct ConstrainedWarmStart {
     pub(crate) rho: Array1<f64>,
     pub(crate) block_beta: Vec<Array1<f64>>,
+    /// Whether the starts of the evaluation that published this mode agreed on it.
+    pub(crate) agreement: Option<StartAgreement>,
+}
+
+impl ConstrainedWarmStart {
+    /// Whether the evaluation that published this mode solved from the incumbent alone.
+    pub(crate) fn was_followed(&self) -> bool {
+        self.agreement.is_some_and(|agreement| agreement.followed > 0)
+    }
 }

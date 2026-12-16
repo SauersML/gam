@@ -343,8 +343,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         &rho0,
         persistent_warm_start.clone(),
     );
-    // Every evaluation also solves a mode from each of these and publishes the certified one
-    // with the lowest penalized objective (gam#3173).
+    // The search also solves a mode from each of these and publishes the certified one with the
+    // lowest penalized objective (gam#3173).
     let fixed_starts = if inner_objective_may_have_several_modes(family) {
         vec![starting_mode.clone(), persistent_warm_start.clone()]
     } else {
