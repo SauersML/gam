@@ -37,7 +37,7 @@ use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use gam_model_api::saved_model::{
+use gam_problem::saved_model::{
     SavedModelError, read_saved_model_bytes, saved_model_text, write_saved_model,
 };
 use std::fs;
@@ -45,7 +45,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 /// The kind a saved GAM file carries in the shared saved-model envelope
-/// (`gam_model_api::saved_model`).
+/// (`gam_problem::saved_model`).
 pub const SAVED_MODEL_KIND: &str = "gam";
 
 /// Saved-model schema version: the envelope version of every file of
@@ -289,7 +289,7 @@ pub enum FittedModelError {
     InvalidInput { reason: String },
 }
 
-impl_reason_error_boilerplate! {
+gam_linalg::impl_reason_error_boilerplate! {
     FittedModelError {
         SchemaMismatch,
         PayloadCorrupt,
@@ -2885,6 +2885,96 @@ impl FittedFamily {
     }
 }
 
+/// The columns of [`FittedModel::random_effect_group_columns`], for the frozen
+/// `specs` of any model trained on `training_headers`.
+pub(crate) fn random_effect_group_columns(
+    specs: &[&TermCollectionSpec],
+    training_headers: &[String],
+) -> HashSet<String> {
+    let mut per_level_curve_cols = HashSet::<usize>::new();
+    let mut lenient_cols = HashSet::<usize>::new();
+    for spec in specs {
+        for term in &spec.smooth_terms {
+            collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
+            // `s(x, g, bs="re")` is a smooth term with a `FactorSmooth { flavour: Re }`
+            // basis, not a `random_effect_terms` entry (#2365).
+            lenient_cols.extend(re_factor_smooth_group_col(&term.basis));
+        }
+        lenient_cols.extend(
+            spec.random_effect_terms
+                .iter()
+                .filter(|term| term.lenient_unseen)
+                .map(|term| term.feature_col),
+        );
+    }
+    lenient_cols
+        .difference(&per_level_curve_cols)
+        .filter_map(|&col| training_headers.get(col).cloned())
+        .collect()
+}
+
+/// The refusals of [`FittedModel::unseen_numeric_factor_levels`], for the frozen
+/// `specs` of any model trained on `training_headers` under `schema`.
+pub(crate) fn unseen_numeric_factor_levels(
+    specs: &[&TermCollectionSpec],
+    training_headers: &[String],
+    schema: &gam_data::DataSchema,
+    headers: &[String],
+    values: ndarray::ArrayView2<'_, f64>,
+) -> Vec<gam_data::DataError> {
+    let mut out = Vec::new();
+    for spec in specs {
+        for term in &spec.random_effect_terms {
+            if term.lenient_unseen {
+                continue;
+            }
+            let Some(levels) = term.frozen_levels.as_ref() else {
+                continue;
+            };
+            let Some(name) = training_headers.get(term.feature_col) else {
+                continue;
+            };
+            // Skip string factors: they are Categorical in the schema and
+            // are already validated by the schema projection.
+            let is_numeric = schema
+                .columns
+                .iter()
+                .find(|c| &c.name == name)
+                .map(|c| matches!(c.kind, ColumnKindTag::Continuous | ColumnKindTag::Binary))
+                .unwrap_or(false);
+            if !is_numeric {
+                continue;
+            }
+            let Some(index) = headers.iter().position(|header| header == name) else {
+                continue;
+            };
+            let vocab: HashSet<u64> = levels
+                .iter()
+                .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
+                .collect();
+            let column = values.column(index);
+            let Some((row, value)) = column
+                .iter()
+                .enumerate()
+                .find(|(_, value)| !vocab.contains(&gam_data::canonical_level_bits(**value)))
+            else {
+                continue;
+            };
+            let known_levels = levels
+                .iter()
+                .map(|&b| f64::from_bits(b).to_string())
+                .collect::<Vec<_>>();
+            out.push(gam_data::DataError::unseen_level_cell(
+                name,
+                row + 1,
+                &value.to_string(),
+                &known_levels,
+            ));
+        }
+    }
+    out
+}
+
 /// The grouping column of a random-slope factor smooth (`s(x, g, bs="re")`),
 /// unwrapped through `by=`/sum-to-zero wrappers (#2365). `None` for every
 /// other basis: only the `Re` flavour is a genuine random effect under the
@@ -5042,45 +5132,9 @@ impl FittedModel {
     /// column is therefore removed from the whitelist, so an unseen level hits
     /// the strict schema encode (see `collect_per_level_curve_group_cols`).
     pub fn random_effect_group_columns(&self) -> HashSet<String> {
-        let Some(training_headers) = self.training_headers.as_ref() else {
-            return HashSet::new();
-        };
-        let mut per_level_curve_cols = HashSet::<usize>::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_per_level_curve_group_cols(&term.basis, &mut per_level_curve_cols);
-            }
-        }
-        let per_level_curve_names: HashSet<&String> = per_level_curve_cols
-            .iter()
-            .filter_map(|&col| training_headers.get(col))
-            .collect();
-        let mut out = HashSet::<String>::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if !term.lenient_unseen {
-                    continue;
-                }
-                if let Some(name) = training_headers.get(term.feature_col) {
-                    out.insert(name.clone());
-                }
-            }
-            // The `s(x, g, bs="re")` spelling is a smooth term whose basis is
-            // `FactorSmooth { flavour: Re }`, not a `random_effect_terms`
-            // entry — without this arm its group column never entered the
-            // lenient whitelist and the schema encode rejected a held-out
-            // group before the design operator could apply its zero-deviation
-            // contract (#2365).
-            for term in &spec.smooth_terms {
-                if let Some(group_col) = re_factor_smooth_group_col(&term.basis)
-                    && let Some(name) = training_headers.get(group_col)
-                {
-                    out.insert(name.clone());
-                }
-            }
-        }
-        out.retain(|name| !per_level_curve_names.contains(name));
-        out
+        self.training_headers.as_ref().map_or_else(HashSet::new, |headers| {
+            random_effect_group_columns(&self.saved_term_specs(), headers)
+        })
     }
 
     /// Refuse the out-of-vocabulary levels of FIXED-factor terms (`factor(g)`
@@ -5107,63 +5161,18 @@ impl FittedModel {
         headers: &[String],
         values: ndarray::ArrayView2<'_, f64>,
     ) -> Vec<gam_data::DataError> {
-        let Some(training_headers) = self.training_headers.as_ref() else {
+        let (Some(training_headers), Some(schema)) =
+            (self.training_headers.as_ref(), self.data_schema.as_ref())
+        else {
             return Vec::new();
         };
-        let Some(schema) = self.data_schema.as_ref() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if term.lenient_unseen {
-                    continue;
-                }
-                let Some(levels) = term.frozen_levels.as_ref() else {
-                    continue;
-                };
-                let Some(name) = training_headers.get(term.feature_col) else {
-                    continue;
-                };
-                // Skip string factors: they are Categorical in the schema and
-                // are already validated by the schema projection.
-                let is_numeric = schema
-                    .columns
-                    .iter()
-                    .find(|c| &c.name == name)
-                    .map(|c| matches!(c.kind, ColumnKindTag::Continuous | ColumnKindTag::Binary))
-                    .unwrap_or(false);
-                if !is_numeric {
-                    continue;
-                }
-                let Some(index) = headers.iter().position(|header| header == name) else {
-                    continue;
-                };
-                let vocab: HashSet<u64> = levels
-                    .iter()
-                    .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
-                    .collect();
-                let column = values.column(index);
-                let Some((row, value)) = column
-                    .iter()
-                    .enumerate()
-                    .find(|(_, value)| !vocab.contains(&gam_data::canonical_level_bits(**value)))
-                else {
-                    continue;
-                };
-                let known_levels = levels
-                    .iter()
-                    .map(|&b| f64::from_bits(b).to_string())
-                    .collect::<Vec<_>>();
-                out.push(gam_data::DataError::unseen_level_cell(
-                    name,
-                    row + 1,
-                    &value.to_string(),
-                    &known_levels,
-                ));
-            }
-        }
-        out
+        unseen_numeric_factor_levels(
+            &self.saved_term_specs(),
+            training_headers,
+            schema,
+            headers,
+            values,
+        )
     }
 
     pub fn validate_for_persistence(&self) -> Result<(), FittedModelError> {

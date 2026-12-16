@@ -12,6 +12,11 @@
   A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
   fixed parts the model does not hold apart, the report says that it draws no curves.
 
+- **A multinomial model predicts new rows by their factor labels.** It read the new table's own
+  level numbers as the training ones, so one row with group "c" was scored as group "a", and so
+  was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
+  Saved multinomial models have to be fitted again.
+
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
   searched gradient-only and reached the terminal certificate with no curvature to price the
