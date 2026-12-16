@@ -116,22 +116,17 @@ pub struct BasisAdequacyRow {
     /// of saturation when they are evidence of nothing (#2774).
     ///
     /// `None` when the term owns no penalty block whose EDF could be traced.
-    #[serde(default)]
     pub edf: Option<f64>,
     /// Realized column width of the higher-resolution alternative the residuals
     /// were tested against (equal to its center count — the spec-chart builder's
     /// width is a function of the centers alone, so the reference d.f. of the
     /// test cannot depend on which rows the basis was evaluated at).
-    #[serde(default)]
     pub enrichment_dim: Option<usize>,
     /// Estimable enrichment directions left after the design was projected out
     /// — the reference d.f. of the test, and a direct measure of how much NEW
     /// resolution the alternative carried.
-    #[serde(default)]
     pub enrichment_rank: Option<usize>,
-    #[serde(default)]
     pub statistic: Option<f64>,
-    #[serde(default)]
     pub p_value: Option<f64>,
     pub provenance: BasisAdequacyProvenance,
 }

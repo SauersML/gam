@@ -477,7 +477,6 @@ fn replayed_penalty_offset(
     match predictor.placement {
         SummaryBlockPlacement::Leading => {
             crate::inference::model::saved_lambdas_index_rebuilt_layout(
-                predictor.spec,
                 design.penalties.len(),
                 fit,
                 context,
@@ -1371,8 +1370,8 @@ pub struct SummaryCurvatureRow {
 /// Measured AT FIT TIME and persisted with the model, because the residual
 /// lack-of-fit score needs the converged IRLS row state (weights, working
 /// response, linear predictor) and a saved model carries none of it. A caller
-/// holding the training rows can recompute the whole table — including on a
-/// model saved before this existed — via `basis_adequacy_json` (Python
+/// holding the training rows can recompute the whole table via
+/// `basis_adequacy_json` (Python
 /// `Model.basis_check(data)`), which refits at the frozen spec first.
 ///
 /// `p_value` is present exactly when `provenance == "radial_enrichment"`; every
@@ -1472,8 +1471,7 @@ pub struct SummaryPayload {
     /// `compare_models` refuses two candidates whose fingerprints disagree: an
     /// AIC gap is an evidence ratio only between two fits of ONE experiment, and
     /// equal `n_obs` is necessary for that and does not establish it. `None`
-    /// means this summary's fit established none — a model saved before the
-    /// field existed, a route whose response is not a `(response, weights)`
+    /// means this summary's fit established none — a route whose response is not a `(response, weights)`
     /// pair, or a summary kind with no fit — and a comparison then falls back to
     /// the necessary conditions it can test, which it says in its refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1549,7 +1547,7 @@ pub struct SummaryPayload {
     pub curvature_estimands: Vec<SummaryCurvatureRow>,
     /// Per-smooth basis-adequacy evidence (#2774): does the fit's residual still
     /// carry structure in each smooth's covariates that its realized basis
-    /// cannot represent? Empty for a model saved before the check existed, or
+    /// cannot represent? Empty for a model
     /// fitted through a route that retains no IRLS row state. The convergence
     /// certificate below covers the OPTIMIZER only — it makes no statement about
     /// the adequacy of the basis it converged on, and this table is where that

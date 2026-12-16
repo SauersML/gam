@@ -1186,9 +1186,7 @@ fn validate_location_scale_saved_fit(
 }
 
 /// The saved σ floor of a Gaussian location-scale model, in standardized response
-/// units. A payload without one was fitted before the floor became a property of
-/// the data (payload version 28) and predicts through a link this binary no longer
-/// has, so it is refused by name rather than read under any substitute floor.
+/// units.
 pub fn gaussian_location_scale_saved_sigma_floor(
     payload: &FittedModelPayload,
 ) -> Result<f64, FittedModelError> {
@@ -1200,9 +1198,8 @@ pub fn gaussian_location_scale_saved_sigma_floor(
             ),
         }),
         None => Err(FittedModelError::MissingField {
-            reason: "gaussian-location-scale model is missing gaussian_sigma_floor: it was saved \
-                     before payload version 30, when σ = b + exp(η) used a fixed floor b instead \
-                     of the response's recording-grid bound. Refit with the current version."
+            reason: "gaussian-location-scale model is missing gaussian_sigma_floor, the floor b \
+                     of σ = b + exp(η)"
                 .to_string(),
         }),
     }
@@ -4131,7 +4128,6 @@ impl FittedModel {
         })?;
         let lambdas = &fit.lambdas;
         saved_lambdas_index_rebuilt_layout(
-            &spec,
             design.penalties.len(),
             fit,
             "measure-jet extrapolation variance",
@@ -5436,24 +5432,13 @@ fn validate_frozen_term_collectionspec(
 /// Refuse a rebuilt penalty layout that the saved smoothing parameters don't
 /// index.
 ///
-/// A saved fit carries one λ per penalty block of the layout it was fitted in,
-/// and every replay reads them by global index through the design rebuilt from
-/// `spec`. A rebuild that emits a different number of blocks shifts every later
-/// index while staying in bounds, so the read silently takes another block's λ.
-/// The known cause is #2953: an anisotropic ν ≥ 5/2 Matérn term now carries the
-/// third-order operator penalty, as the isotropic one always did, so a model
-/// saved before that has one λ fewer for each such term. The refusal names those
-/// terms when the spec has any.
-///
-/// `spec` is the mean predictor's spec, so the saved count is the λ of the
-/// block that spec builds: the Mean block of a single-predictor fit, or the
-/// Location block of a location-scale fit, whose trailing Scale block carries
-/// the noise predictor's own λ. Counting every λ of a location-scale fit against
-/// the location spec refused every such summary as a stale layout. The walk
-/// reads λ from global index 0, so that block must lead the fit; a fit with
-/// neither role counts all of its λ.
+/// Every replay reads the λ of the mean predictor's terms by global index, from
+/// zero, through the design rebuilt from its frozen spec. A rebuild with another
+/// number of penalty blocks would silently read another block's λ. That spec
+/// builds the Mean block, or the Location block of a location-scale fit, so the
+/// block must lead the fit and only its λ are counted; a fit with neither role
+/// counts all of its λ.
 pub fn saved_lambdas_index_rebuilt_layout(
-    spec: &TermCollectionSpec,
     rebuilt_penalties: usize,
     fit: &UnifiedFitResult,
     context: &str,
@@ -5480,31 +5465,10 @@ pub fn saved_lambdas_index_rebuilt_layout(
     if rebuilt_penalties == saved_lambdas {
         return Ok(());
     }
-    let third_order_terms: Vec<&str> = spec
-        .smooth_terms
-        .iter()
-        .filter(|term| {
-            matches!(
-                &term.basis,
-                gam_terms::smooth::SmoothBasisSpec::Matern { spec, .. }
-                    if spec.aniso_log_scales.is_some() && spec.nu.admits_third_order_operator()
-            )
-        })
-        .map(|term| term.name.as_str())
-        .collect();
-    let cause = if third_order_terms.is_empty() {
-        "the saved smoothing parameters index a different penalty layout".to_string()
-    } else {
-        format!(
-            "the anisotropic ν ≥ 5/2 Matérn term(s) {third_order_terms:?} carry the third-order \
-             operator penalty since #2953, and a model saved before it was added has one λ fewer \
-             for each"
-        )
-    };
     Err(FittedModelError::SchemaMismatch {
         reason: format!(
             "{context}: the rebuilt design has {rebuilt_penalties} penalty blocks but the saved \
-             fit has {saved_lambdas} smoothing parameters; {cause}. Refit the model."
+             fit has {saved_lambdas} smoothing parameters. Refit the model."
         ),
     })
 }
@@ -6981,7 +6945,7 @@ mod tests {
         );
     }
 
-    /// #2902 row 34: a v17 binomial beta-logistic model round-trips through the
+    /// #2902 row 34: a binomial beta-logistic model round-trips through the
     /// saved-model wire format with its link state and coefficients bit for bit,
     /// and the restored link evaluates identically, so a restored model predicts
     /// through the same standardized link it was fitted with.
@@ -7088,77 +7052,6 @@ mod tests {
         assert!(error.to_string().contains("mean design has 2 columns"));
     }
 
-    /// A Matérn term over `(x, z)` on five fixed centers, anisotropic when `aniso`.
-    fn matern_termspec_2953(aniso: Option<Vec<f64>>) -> TermCollectionSpec {
-        use gam_terms::basis::{
-            CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
-        };
-        use gam_terms::smooth::{ShapeConstraint, SmoothBasisSpec, SmoothTermSpec};
-        TermCollectionSpec {
-            linear_terms: vec![],
-            random_effect_terms: vec![],
-            smooth_terms: vec![SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: "matern(x, z)".to_string(),
-                basis: SmoothBasisSpec::Matern {
-                    feature_cols: vec![0, 1],
-                    spec: MaternBasisSpec {
-                        periodic: None,
-                        center_strategy: CenterStrategy::UserProvided(array![
-                            [0.0, 0.0],
-                            [0.7, 0.1],
-                            [0.2, 0.9],
-                            [1.1, 0.8],
-                            [0.5, 0.45]
-                        ]),
-                        length_scale: MaternLengthScale::fixed(0.8),
-                        nu: MaternNu::FiveHalves,
-                        include_intercept: false,
-                        double_penalty: false,
-                        identifiability: MaternIdentifiability::CenterSumToZero,
-                        aniso_log_scales: aniso,
-                    },
-                    input_scale: None,
-                },
-                shape: ShapeConstraint::None.into(),
-                joint_null_rotation: None,
-            }],
-            level: Default::default(),
-        }
-    }
-
-    fn mean_block_fit_2953(width: usize, saved_lambdas: usize) -> UnifiedFitResult {
-        saved_fit(vec![FittedBlock {
-            beta: Array1::zeros(width),
-            role: BlockRole::Mean,
-            edf: 1.0,
-            lambdas: Array1::ones(saved_lambdas),
-        }])
-    }
-
-    /// #2953: saved smoothing parameters are read by global index through a
-    /// rebuilt penalty layout, so a count mismatch refuses. It names the
-    /// anisotropic ν ≥ 5/2 Matérn terms that gained the third-order block, and
-    /// gives the generic cause for any other mismatch.
-    #[test]
-    fn a_rebuilt_layout_the_saved_lambdas_do_not_index_refuses_2953() {
-        let fit = mean_block_fit_2953(1, 3);
-        let anisotropic = matern_termspec_2953(Some(vec![0.0, 0.0]));
-        assert!(saved_lambdas_index_rebuilt_layout(&anisotropic, 3, &fit, "replay").is_ok());
-        let named = saved_lambdas_index_rebuilt_layout(&anisotropic, 4, &fit, "replay")
-            .expect_err("a rebuild with one block more than the saved lambdas must refuse")
-            .to_string();
-        for needle in ["matern(x, z)", "third-order", "4 penalty blocks", "3 smoothing parameters"] {
-            assert!(named.contains(needle), "missing {needle:?} in {named}");
-        }
-        let generic =
-            saved_lambdas_index_rebuilt_layout(&matern_termspec_2953(None), 4, &fit, "replay")
-                .expect_err("an isotropic layout mismatch must refuse too")
-                .to_string();
-        assert!(generic.contains("different penalty layout"), "{generic}");
-        assert!(!generic.contains("third-order"), "{generic}");
-    }
-
     /// A location-scale fit's resolved spec is the location predictor's, so the
     /// rebuilt layout is checked against the Location block's λ alone; the
     /// trailing Scale block's λ belong to the noise predictor. Counting both
@@ -7171,13 +7064,12 @@ mod tests {
             edf: 1.0,
             lambdas: Array1::ones(lambdas),
         };
-        let spec = matern_termspec_2953(None);
         let fit = saved_fit(vec![
             block(BlockRole::Location, 3, 4),
             block(BlockRole::Scale, 2, 2),
         ]);
-        assert!(saved_lambdas_index_rebuilt_layout(&spec, 4, &fit, "replay").is_ok());
-        let stale = saved_lambdas_index_rebuilt_layout(&spec, 6, &fit, "replay")
+        assert!(saved_lambdas_index_rebuilt_layout(4, &fit, "replay").is_ok());
+        let stale = saved_lambdas_index_rebuilt_layout(6, &fit, "replay")
             .expect_err("a rebuild that disagrees with the Location block must refuse")
             .to_string();
         assert!(stale.contains("4 smoothing parameters"), "{stale}");
@@ -7186,75 +7078,10 @@ mod tests {
             block(BlockRole::Scale, 2, 2),
             block(BlockRole::Location, 3, 4),
         ]);
-        let shifted = saved_lambdas_index_rebuilt_layout(&spec, 4, &scale_first, "replay")
+        let shifted = saved_lambdas_index_rebuilt_layout(4, &scale_first, "replay")
             .expect_err("a Location block that does not lead the fit must refuse")
             .to_string();
         assert!(shifted.contains("not the fit's leading block"), "{shifted}");
-    }
-
-    /// #2953, through a real replay: the saved per-smooth summary rebuilds the
-    /// frozen design and walks the fit's per-penalty record by its global
-    /// index. A fit saved with one λ fewer than an anisotropic ν = 5/2 Matérn now
-    /// carries must refuse by name instead of producing a table.
-    #[test]
-    fn the_per_smooth_summary_refuses_a_fit_saved_before_the_third_order_block_2953() {
-        let data = array![
-            [0.0, 0.0],
-            [0.7, 0.1],
-            [0.2, 0.9],
-            [1.1, 0.8],
-            [0.5, 0.45],
-            [0.9, 0.3],
-            [0.3, 0.6],
-            [0.8, 0.7]
-        ];
-        let spec = matern_termspec_2953(Some(vec![0.0, 0.0]));
-        let design = gam_terms::smooth::build_term_collection_design(data.view(), &spec)
-            .expect("Matérn design");
-        let frozen = gam_terms::smooth::freeze_term_collection_from_design(&spec, &design)
-            .expect("frozen spec");
-        let blocks = design.penalties.len();
-        assert_eq!(blocks, 4, "an anisotropic ν = 5/2 Matérn carries four operator blocks");
-        let width = design.design.ncols();
-        let summary_with = |saved_lambdas: usize| {
-            let fit = mean_block_fit_2953(width, saved_lambdas);
-            let mut payload = FittedModelPayload::new(
-                "y ~ matern(x, z)".to_string(),
-                FittedFamily::Standard {
-                    likelihood: LikelihoodSpec::binomial_probit(),
-                    link: Some(StandardLink::Probit),
-                    latent_cloglog_state: None,
-                    mixture_state: None,
-                    sas_state: None,
-                },
-                "binomial".to_string(),
-            );
-            payload.fit_result = Some(fit);
-            payload.resolved_termspec = Some(frozen.clone());
-            payload.set_training_feature_metadata(
-                vec!["x".to_string(), "z".to_string()],
-                vec![(0.0, 1.1), (0.0, 0.9)],
-            );
-            crate::inference::saved_summary::saved_model_summary(&FittedModel::from_payload(payload))
-                .expect("the summary itself succeeds")
-        };
-        let old_shape = summary_with(blocks - 1);
-        let reason = old_shape
-            .smooth_terms_unavailable
-            .expect("a fit saved with one λ fewer must not produce a per-smooth table");
-        assert!(
-            reason.contains("matern(x, z)") && reason.contains("third-order"),
-            "the refusal must name the term and the cause: {reason}"
-        );
-        let current = summary_with(blocks);
-        assert!(
-            current
-                .smooth_terms_unavailable
-                .as_deref()
-                .is_none_or(|reason| !reason.contains("smoothing parameters")),
-            "a fit whose λ index the rebuilt layout must pass the check: {:?}",
-            current.smooth_terms_unavailable
-        );
     }
 
     /// A summary refusal keeps the category of the step that refused

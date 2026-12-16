@@ -604,7 +604,6 @@ pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
                         matches!(term.metadata, gam::basis::BasisMetadata::MeasureJet { .. })
                     }) {
                         gam::inference::model::saved_lambdas_index_rebuilt_layout(
-                            &spec,
                             design.penalties.len(),
                             &fit,
                             "report measure-jet spectrum",
