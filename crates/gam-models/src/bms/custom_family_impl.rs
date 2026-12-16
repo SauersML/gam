@@ -365,7 +365,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
              outer_tol must be finite and non-negative"
         );
 
-        let flex_active = self.score_warp.is_some() || self.link_dev.is_some();
         let dense_available = self.outer_hyper_hessian_dense_available(specs);
         let hvp_available = self.outer_hyper_hessian_hvp_available(specs);
         // FLEX (`score_warp` / `link_dev`) advertises the EXACT matrix-free
@@ -378,16 +377,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         // outer optimizer geometry improves. When the HVP operator is not
         // available we still fall through to the gradient-only route below.
         if !dense_available && !hvp_available {
-            if log_exact_work(self.y.len()) {
-                log::debug!(
-                    "[BMS outer-derivative-policy] n={} p={} flex={} order=First reason=no-outer-hessian dense_available={} outer_hvp_available={}",
-                    self.y.len(),
-                    specs.iter().map(|spec| spec.design.ncols()).sum::<usize>(),
-                    flex_active,
-                    dense_available,
-                    hvp_available,
-                );
-            }
             return ExactOuterDerivativeOrder::First;
         }
 
@@ -397,31 +386,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
              inconsistent parameter block specs"
         );
         let order = ExactOuterDerivativeOrder::Second;
-        if log_exact_work(self.y.len()) {
-            let p_total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-            let inner_pcg_attempt =
-                crate::custom_family::JointHessianWork::row_pullback(self.y.len() as u64, p_total as u64)
-                    .pcg_attempt(p_total);
-            let workspace_available = self.inner_coefficient_hessian_hvp_available(specs);
-            let inner_route = if workspace_available {
-                "workspace"
-            } else {
-                "direct-dense"
-            };
-            log::debug!(
-                "[BMS outer-derivative-policy] n={} p={} flex={} order={:?} declared_hessian=analytic outer_hessian_requested={} outer_subsample={} inner_route={} inner_pcg_attempt={:?} dense_available={} outer_hvp_available={}",
-                self.y.len(),
-                p_total,
-                flex_active,
-                order,
-                options.use_outer_hessian,
-                options.outer_score_subsample.is_some(),
-                inner_route,
-                inner_pcg_attempt,
-                dense_available,
-                hvp_available,
-            );
-        }
         order
     }
 
@@ -527,22 +491,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 trace_s_pinv_sdot: Array1::zeros(theta_dim),
             }));
         }
-        let batched_started = std::time::Instant::now();
         let beta = Self::flatten_block_state_betas_for_specs(block_states, specs)?;
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS batched outer-gradient] start n={} p={} rho={} subsample_rows={} workspace={}",
-                self.y.len(),
-                total,
-                rho.len(),
-                options
-                    .outer_score_subsample
-                    .as_ref()
-                    .map_or(self.y.len(), |subsample| subsample.len()),
-                hessian_workspace.is_some()
-            );
-        }
-        let hessian_started = std::time::Instant::now();
         let mut h = if let Some(workspace) = hessian_workspace.as_ref() {
             // Outer batched-gradient assembly genuinely needs the dense
             // joint Hessian (it pulls back `H_β` against an explicit factor),
@@ -559,14 +508,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                     .to_string()
             })?
         };
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS batched outer-gradient] dense-hessian ready n={} p={} elapsed={:.3}s",
-                self.y.len(),
-                total,
-                hessian_started.elapsed().as_secs_f64()
-            );
-        }
         if h.nrows() != total || h.ncols() != total {
             return Err(format!(
                 "bernoulli marginal-slope batched gradient Hessian shape {}x{} != {total}x{total}",
@@ -575,7 +516,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             ));
         }
 
-        let penalty_started = std::time::Instant::now();
         let mut objective_theta = Array1::<f64>::zeros(theta_dim);
         let mut trace_s_pinv_sdot = Array1::<f64>::zeros(theta_dim);
         let mut penalty_cursor = 0usize;
@@ -627,32 +567,12 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             penalty_cursor += lambdas.len();
             penalty_logdet_blocks.push(pld);
         }
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS batched outer-gradient] penalty assembly/logdet done n={} p={} rho={} elapsed={:.3}s",
-                self.y.len(),
-                total,
-                rho.len(),
-                penalty_started.elapsed().as_secs_f64()
-            );
-        }
 
-        let spectral_started = std::time::Instant::now();
         let spectral =
             DenseSpectralOperator::from_symmetric_with_mode(&h, self.pseudo_logdet_mode())?;
         let factor = spectral.logdet_gradient_factor();
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS batched outer-gradient] spectral factor done n={} p={} rank={} elapsed={:.3}s",
-                self.y.len(),
-                total,
-                factor.ncols(),
-                spectral_started.elapsed().as_secs_f64()
-            );
-        }
         let mut trace_h_inv_hdot = Array1::<f64>::zeros(theta_dim);
         let mut directions = Array2::<f64>::zeros((total, theta_dim));
-        let direction_started = std::time::Instant::now();
         penalty_cursor = 0;
         for (block_idx, spec) in specs.iter().enumerate() {
             let (start, end) = ranges[block_idx];
@@ -672,10 +592,14 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             penalty_cursor += spec.penalties.len();
         }
 
+        let sampled_rows = options
+            .outer_score_subsample
+            .as_ref()
+            .map(|subsample| subsample.mask.as_slice());
         let psi_cache = if psi_dim == 0 {
             None
         } else {
-            Some(self.build_exact_eval_cache_with_options(block_states, Some(options))?)
+            Some(self.build_exact_eval_cache_on_rows(block_states, None, sampled_rows)?)
         };
         if let Some(cache) = psi_cache.as_ref() {
             let Some(axes) = self.psi_axes(derivative_blocks, psi_dim)? else {
@@ -717,19 +641,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                     penalty_logdet_blocks[block_idx].tau_gradient_component(&s_psi_local);
             }
         }
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS batched outer-gradient] direction solves done n={} p={} theta={} rho={} psi={} elapsed={:.3}s",
-                self.y.len(),
-                total,
-                theta_dim,
-                rho.len(),
-                psi_dim,
-                direction_started.elapsed().as_secs_f64()
-            );
-        }
 
-        let started = std::time::Instant::now();
         // The workspace's projected trace path is full-data only and
         // does not consult `options.outer_score_subsample`. When a
         // subsample is active (auto-derived above or explicitly
@@ -745,22 +657,17 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         let correction_traces = if let Some(traces) = workspace_traces {
             traces
         } else {
-            let owned_cache = if let Some(subsample) = options.outer_score_subsample.as_ref() {
-                self.build_exact_eval_cache_for_selected_context_rows(
-                    block_states,
-                    options,
-                    subsample.mask.as_slice(),
-                )?
-            } else if let Some(cache) = psi_cache {
-                cache
-            } else {
-                self.build_exact_eval_cache_with_options(block_states, Some(options))?
+            let cache = match psi_cache {
+                Some(cache) => cache,
+                None => {
+                    self.build_exact_eval_cache_on_rows(block_states, sampled_rows, sampled_rows)?
+                }
             };
             if options.outer_score_subsample.is_some() {
                 let weighted_rows = outer_weighted_rows(options, self.y.len());
                 self.batched_rho_correction_logdet_traces_for_rows(
                     block_states,
-                    &owned_cache,
+                    &cache,
                     factor,
                     &directions,
                     &weighted_rows,
@@ -768,25 +675,13 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             } else {
                 self.batched_rho_correction_logdet_traces_full_rows(
                     block_states,
-                    &owned_cache,
+                    &cache,
                     factor,
                     &directions,
                 )?
             }
         };
         trace_h_inv_hdot += &correction_traces;
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS batched outer-gradient] done n={} p={} theta={} rho={} psi={} trace_elapsed={:.3}s total_elapsed={:.3}s",
-                self.y.len(),
-                total,
-                theta_dim,
-                rho.len(),
-                psi_dim,
-                started.elapsed().as_secs_f64(),
-                batched_started.elapsed().as_secs_f64()
-            );
-        }
 
         Ok(Some(BatchedOuterGradientTerms {
             objective_theta,
@@ -850,7 +745,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let cache = build_row_kernel_cache(&kernel, &crate::row_kernel::RowSet::All)?;
             Self::row_kernel_joint_gradient(&kernel, &cache)
         } else if self.effective_flex_active(block_states)? {
-            let cache = self.build_exact_eval_cache_with_order(block_states)?;
+            let cache = self.build_exact_eval_cache(block_states)?;
             self.flex_joint_gradient(block_states, &cache)?
         } else {
             let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
@@ -2186,17 +2081,6 @@ impl BernoulliMarginalSlopeFamily {
                 slices.total
             ));
         }
-        let started = std::time::Instant::now();
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS rho-correction-trace] sampled start n={} rows={} p={} rank={} dirs={}",
-                self.y.len(),
-                weighted_rows.len(),
-                slices.total,
-                rank,
-                n_dirs
-            );
-        }
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
             weighted_rows.len(),
             |index_range| -> Result<Vec<f64>, String> {
@@ -2261,17 +2145,6 @@ impl BernoulliMarginalSlopeFamily {
             },
         )?
         .unwrap_or_else(|| vec![0.0; n_dirs]);
-        if log_exact_work(self.y.len()) {
-            log::debug!(
-                "[BMS rho-correction-trace] sampled done n={} rows={} p={} rank={} dirs={} elapsed={:.3}s",
-                self.y.len(),
-                weighted_rows.len(),
-                slices.total,
-                rank,
-                n_dirs,
-                started.elapsed().as_secs_f64()
-            );
-        }
         Ok(Array1::from_vec(traces))
     }
 
@@ -2303,19 +2176,6 @@ impl BernoulliMarginalSlopeFamily {
         let tail_pairs = Self::primary_tail_block_pairs(slices, primary);
         let tail_tail_gram = Self::primary_tail_tail_gram(primary.total, rank, factor, &tail_pairs);
         let n_chunks = n.div_ceil(rows_per_chunk);
-        let started = std::time::Instant::now();
-        let progress_step = (n_chunks / 10).max(1);
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS rho-correction-trace] full start n={} chunks={} rows_per_chunk={} p={} rank={} dirs={}",
-                n,
-                n_chunks,
-                rows_per_chunk,
-                slices.total,
-                rank,
-                n_dirs
-            );
-        }
         // The rows of each memory chunk fold over the deterministic pairwise tree,
         // whose base blocks run on Rayon workers: over chunk indices instead, a fit of
         // few chunks would run every row on one thread (#979). The association tree
@@ -2450,30 +2310,6 @@ impl BernoulliMarginalSlopeFamily {
             for (total, value) in traces.iter_mut().zip(chunk_acc.iter()) {
                 *total += *value;
             }
-            if log_exact_work(n) {
-                let done = chunk_idx + 1;
-                if done == n_chunks || done % progress_step == 0 {
-                    log::debug!(
-                        "[BMS rho-correction-trace] full progress chunks={}/{} rows={}/{} elapsed={:.3}s",
-                        done,
-                        n_chunks,
-                        end,
-                        n,
-                        started.elapsed().as_secs_f64()
-                    );
-                }
-            }
-        }
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS rho-correction-trace] full done n={} chunks={} p={} rank={} dirs={} elapsed={:.3}s",
-                n,
-                n_chunks,
-                slices.total,
-                rank,
-                n_dirs,
-                started.elapsed().as_secs_f64()
-            );
         }
         Ok(Array1::from_vec(traces))
     }

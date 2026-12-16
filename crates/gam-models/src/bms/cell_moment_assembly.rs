@@ -31,7 +31,7 @@ use crate::latent_anchor::{
 /// `ValueAndGradient` eval at the SAME ρ (hence the same converged β̂), and the
 /// line search re-probes ρ values that map back to an already-evaluated β̂; each
 /// such revisit reconstructs a fresh Hessian workspace which rebuilds this
-/// exact-cache from scratch (`build_exact_eval_cache_with_options` →
+/// exact-cache from scratch (`build_exact_eval_cache_on_rows` →
 /// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
 /// the bulk of biobank-fit wall-clock.
 ///
@@ -1189,7 +1189,11 @@ impl BernoulliMarginalSlopeFamily {
         {
             return Ok(cache);
         }
-        let mut cache = self.build_exact_eval_cache_with_options(block_states, Some(options))?;
+        let moment_rows = options
+            .outer_score_subsample
+            .as_ref()
+            .map(|subsample| subsample.mask.as_slice());
+        let mut cache = self.build_exact_eval_cache_on_rows(block_states, None, moment_rows)?;
         if want_primary_hessians {
             cache.row_primary_hessians =
                 self.build_row_primary_hessian_cache(block_states, &cache)?;
@@ -1567,7 +1571,6 @@ impl BernoulliMarginalSlopeFamily {
                     block_states[1].eta[row],
                     beta_h,
                     beta_w,
-                    None,
                 )?
                 .0;
             let slope = block_states[1].eta[row];
@@ -2323,295 +2326,6 @@ impl BernoulliMarginalSlopeFamily {
         Ok(a_rigid_pre_scale)
     }
 
-    /// Pre-seed cold (`NaN`) per-row intercept warm-start slots with the
-    /// closed-form rigid/affine seed for the current `(marginal_eta, slope)`
-    /// state, before the parallel root solves run. Slots already populated
-    /// from a prior PIRLS/outer iteration are preserved verbatim — only NaN
-    /// slots are CAS-installed. This avoids recomputing the seed inside every
-    /// `solve_row_intercept_base` call on cold cycle 0.
-    pub(super) fn preseed_intercept_warm_starts(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<(), String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(());
-        }
-        let Some(cache) = self.intercept_warm_starts.as_ref() else {
-            return Ok(());
-        };
-        let beta_w = self.link_beta(block_states)?;
-        let n = self.y.len();
-        if cache.len() != n {
-            return Ok(());
-        }
-        let marginal_eta = &block_states[0].eta;
-        let slope_eta = &block_states[1].eta;
-        let probit_scale = self.probit_frailty_scale();
-
-        // Per-row marginal link map and rigid pre-scale intercept.
-        let marginals: Vec<BernoulliMarginalLinkMap> = (0..n)
-            .into_par_iter()
-            .map(|row| self.marginal_link_map(marginal_eta[row]))
-            .collect::<Result<Vec<_>, _>>()?;
-        let a_pre_scale_vec: Array1<f64> = (0..n)
-            .map(|row| {
-                rigid_intercept_from_marginal(marginals[row].q, slope_eta[row], probit_scale)
-                    / probit_scale
-            })
-            .collect();
-
-        // Batched link-deviation evaluation at each row's pre-scale intercept.
-        //
-        // The closed-form intercept seed needs ℓ(a_pre_scale_i) and
-        // ℓ'(a_pre_scale_i) where
-        //
-        //   ℓ(η) = η + Φ_link_dev(η) · β_link
-        //
-        // is the row-i link deviation. After
-        // `install_compiled_flex_block_into_runtime`
-        // reparameterised the link-deviation runtime against the
-        // marginal+slope parametric anchor union, the per-row
-        // reparameterised basis is
-        //
-        //   Φ_new[i, :] = Φ_raw(η_i) − parametric_anchor[i, :] · M
-        //
-        // so ℓ depends on the row through both the raw basis evaluation
-        // and the row-specific subtraction. The basis derivative is
-        // unaffected: the subtraction is independent of η.
-        //
-        // Evaluating `link_dev.design()` on a single-row `eta0` vector
-        // would discard the row-specific subtraction (`design()`
-        // asserts that the runtime has no anchor residual exactly
-        // to prevent this silent miscompute). Instead, feed the
-        // full-length per-row `a_pre_scale_vec` through
-        // `design_at_training_with_residual` so the runtime applies the
-        // cached training-row parametric anchor matrix at the correct
-        // row for every evaluation. For runtimes without an
-        // anchor_residual the same call falls back to raw `design()`.
-        let (l_val_vec, l_d1_vec) = match (&self.link_dev, beta_w) {
-            (Some(runtime), Some(beta)) => {
-                let basis = runtime.design_at_training_with_residual(&a_pre_scale_vec)?;
-                let d1 = runtime.first_derivative_design(&a_pre_scale_vec)?;
-                (&a_pre_scale_vec + &basis.dot(beta), d1.dot(beta) + 1.0)
-            }
-            _ => (a_pre_scale_vec.clone(), Array1::ones(n)),
-        };
-
-        let seeds: Vec<f64> = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let a = a_pre_scale_vec[row];
-                let ell1 = l_d1_vec[row];
-                if ell1 > 0.0 {
-                    let ell0 = l_val_vec[row] - ell1 * a;
-                    let observed_slope = probit_scale * ell1 * slope_eta[row];
-                    (marginals[row].q * (1.0 + observed_slope * observed_slope).sqrt()
-                        / probit_scale
-                        - ell0)
-                        / ell1
-                } else {
-                    a
-                }
-            })
-            .collect();
-        // Resolve β_h once for the preseed sweep so each row's tag includes
-        // the joint β that the FLEX intercept root actually depends on.
-        let beta_h = self.score_beta(block_states)?;
-        let mut preseeded = 0usize;
-        let mut kept_warm = 0usize;
-        for (row, seed) in seeds.iter().enumerate() {
-            if !seed.is_finite() {
-                continue;
-            }
-            let beta_tag = hash_intercept_warm_start_key_flex(
-                marginal_eta[row],
-                slope_eta[row],
-                beta_h,
-                beta_w,
-            );
-            match cache.compare_exchange_unseeded(row, *seed, beta_tag) {
-                Ok(()) => preseeded += 1,
-                Err(prev_tag) => {
-                    if prev_tag == beta_tag {
-                        // A prior write at the same β already published a
-                        // value for this row; the cached intercept is reused
-                        // verbatim by the subsequent root solve.
-                        kept_warm += 1;
-                    }
-                }
-            }
-        }
-        log::debug!(
-            "[bernoulli intercept warm-start] preseeded={} (cold), kept_warm={} (carried over from previous PIRLS)",
-            preseeded,
-            kept_warm,
-        );
-        Ok(())
-    }
-
-    /// Row-subset variant of [`preseed_intercept_warm_starts`]: seeds only the
-    /// entries in `rows`, building intermediate vectors over all `n` training
-    /// rows only where the link-deviation runtime requires full-length input
-    /// (so correctness is identical to the full-`n` path for those rows).
-    ///
-    /// Used when `build_exact_eval_cache_with_options_and_context_rows` is
-    /// called with a non-`None` `context_rows` slice so that the warm-start
-    /// preseed does not pay O(n) work for a subsampled cache build.
-    pub(super) fn preseed_intercept_warm_starts_for_rows(
-        &self,
-        block_states: &[ParameterBlockState],
-        rows: &[usize],
-    ) -> Result<(), String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(());
-        }
-        let Some(cache) = self.intercept_warm_starts.as_ref() else {
-            return Ok(());
-        };
-        let beta_w = self.link_beta(block_states)?;
-        let n = self.y.len();
-        if cache.len() != n {
-            return Ok(());
-        }
-        let marginal_eta = &block_states[0].eta;
-        let slope_eta = &block_states[1].eta;
-        let probit_scale = self.probit_frailty_scale();
-
-        // Per-row marginal link map — computed only for the selected rows.
-        let marginals_for_rows: Vec<(usize, BernoulliMarginalLinkMap)> = rows
-            .iter()
-            .copied()
-            .filter(|&row| row < n)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|row| {
-                let m = self.marginal_link_map(marginal_eta[row])?;
-                Ok((row, m))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-
-        // Pre-scale intercept for selected rows.  We still need a full-length
-        // array for the link-deviation design call (the runtime's anchor
-        // residual is indexed by training-row position).  Fill non-selected
-        // positions with NaN — they are never read by the seed computation.
-        let mut a_pre_scale_vec: Array1<f64> = Array1::from_elem(n, f64::NAN);
-        for &(row, ref m) in &marginals_for_rows {
-            a_pre_scale_vec[row] =
-                rigid_intercept_from_marginal(m.q, slope_eta[row], probit_scale) / probit_scale;
-        }
-
-        // Batched link-deviation evaluation — must pass the full-length vector
-        // so the runtime's per-row anchor residual is applied at the correct
-        // positions.  NaN entries at non-selected rows propagate safely: we
-        // never read those positions below.
-        let (l_val_vec, l_d1_vec) = match (&self.link_dev, beta_w) {
-            (Some(runtime), Some(beta)) => {
-                let basis = runtime.design_at_training_with_residual(&a_pre_scale_vec)?;
-                let d1 = runtime.first_derivative_design(&a_pre_scale_vec)?;
-                (&a_pre_scale_vec + &basis.dot(beta), d1.dot(beta) + 1.0)
-            }
-            _ => (a_pre_scale_vec.clone(), Array1::ones(n)),
-        };
-
-        // Compute seeds and seed the cache only for the selected rows.
-        let seeds: Vec<(usize, f64)> = marginals_for_rows
-            .par_iter()
-            .map(|&(row, ref m)| {
-                let a = a_pre_scale_vec[row];
-                let ell1 = l_d1_vec[row];
-                let seed = if ell1 > 0.0 {
-                    let ell0 = l_val_vec[row] - ell1 * a;
-                    let observed_slope = probit_scale * ell1 * slope_eta[row];
-                    (m.q * (1.0 + observed_slope * observed_slope).sqrt() / probit_scale - ell0)
-                        / ell1
-                } else {
-                    a
-                };
-                (row, seed)
-            })
-            .collect();
-
-        let beta_h = self.score_beta(block_states)?;
-        let mut preseeded = 0usize;
-        let mut kept_warm = 0usize;
-        for (row, seed) in seeds {
-            if !seed.is_finite() {
-                continue;
-            }
-            let beta_tag = hash_intercept_warm_start_key_flex(
-                marginal_eta[row],
-                slope_eta[row],
-                beta_h,
-                beta_w,
-            );
-            match cache.compare_exchange_unseeded(row, seed, beta_tag) {
-                Ok(()) => preseeded += 1,
-                Err(prev_tag) => {
-                    if prev_tag == beta_tag {
-                        kept_warm += 1;
-                    }
-                }
-            }
-        }
-        log::debug!(
-            "[bernoulli intercept warm-start rows={}] preseeded={} (cold), kept_warm={} (carried over from previous PIRLS)",
-            rows.len(),
-            preseeded,
-            kept_warm,
-        );
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(super) struct BernoulliInterceptSolveStats {
-    pub(super) cached_short_circuit: AtomicUsize,
-    pub(super) closed_form_short_circuit: AtomicUsize,
-    pub(super) full_solver: AtomicUsize,
-    pub(super) seed_residual_le_1e12: AtomicUsize,
-    pub(super) seed_residual_le_1e10: AtomicUsize,
-    pub(super) seed_residual_le_1e8: AtomicUsize,
-    pub(super) seed_residual_le_resolution: AtomicUsize,
-    pub(super) seed_residual_gt_resolution: AtomicUsize,
-    pub(super) max_full_solver_iters: AtomicUsize,
-}
-
-impl BernoulliInterceptSolveStats {
-    pub(super) fn record_seed_residual(&self, residual: f64, resolution: f64) {
-        let abs = residual.abs();
-        // Work bound (#2469): these bin edges only choose which diagnostic counter
-        // to bump; the counters reach nothing but the intercept-seed log line.
-        const SEED_RESIDUAL_BIN_EDGES: [f64; 3] = [1e-12, 1e-10, 1e-8];
-        if abs <= SEED_RESIDUAL_BIN_EDGES[0] {
-            self.seed_residual_le_1e12.fetch_add(1, Ordering::Relaxed);
-        } else if abs <= SEED_RESIDUAL_BIN_EDGES[1] {
-            self.seed_residual_le_1e10.fetch_add(1, Ordering::Relaxed);
-        } else if abs <= SEED_RESIDUAL_BIN_EDGES[2] {
-            self.seed_residual_le_1e8.fetch_add(1, Ordering::Relaxed);
-        } else if abs.is_finite() && abs <= resolution {
-            self.seed_residual_le_resolution
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.seed_residual_gt_resolution
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn record_full_solver(&self, refine_iters: usize) {
-        self.full_solver.fetch_add(1, Ordering::Relaxed);
-        let mut current = self.max_full_solver_iters.load(Ordering::Relaxed);
-        while refine_iters > current {
-            match self.max_full_solver_iters.compare_exchange_weak(
-                current,
-                refine_iters,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(next) => current = next,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -4222,7 +3936,6 @@ mod empirical_flex_jet_oracle_tests {
             BernoulliMarginalSlopeRowExactContext {
                 intercept,
                 m_a: f_a,
-                intercept_fast_path: false,
             },
         )
     }

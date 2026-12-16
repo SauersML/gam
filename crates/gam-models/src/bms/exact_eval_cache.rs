@@ -5,11 +5,6 @@ use super::hessian_paths::{
 };
 use super::*;
 
-#[inline]
-pub(super) fn log_exact_work(n: usize) -> bool {
-    n >= EXACT_WORK_LOG_MIN_ROWS
-}
-
 /// Live cgroup-aware process-memory allowance, resampled on every call.
 ///
 /// This is the OOM guard's reading and only the OOM guard's: it feeds the
@@ -374,9 +369,10 @@ impl RowPrimaryEvalPin {
         neglog: Array1<f64>,
         grad: Array2<f64>,
         hess: Array2<f64>,
-        bytes: u64,
         lane: Option<Arc<gam_runtime::resource::SearchLaneBudget>>,
     ) -> Self {
+        let values = neglog.len() + grad.len() + hess.len();
+        let bytes = (values * std::mem::size_of::<f64>()) as u64;
         match lane.as_deref() {
             Some(lane) => lane.pinned_bytes().fetch_add(bytes, Ordering::AcqRel),
             None => bms_row_primary_hessian_pinned_bytes().fetch_add(bytes, Ordering::AcqRel),

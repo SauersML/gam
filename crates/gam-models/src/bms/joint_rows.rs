@@ -355,7 +355,7 @@ impl BernoulliMarginalSlopeFamily {
                 hessian: row_kernel_hessian_dense(&kernel, &cache, &RowSet::All)?,
             });
         }
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         self.flex_joint_gradient_hessian(block_states, &cache)
     }
 

@@ -597,7 +597,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         direction: Option<&Array1<f64>>,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let total = slices.total;
@@ -695,7 +695,7 @@ impl BernoulliMarginalSlopeFamily {
         first: &Array1<f64>,
         second: &Array1<f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let total = slices.total;
@@ -785,7 +785,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         axis: &PsiAxisSpec,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let flexible = self.effective_flex_active(block_states)?;
@@ -836,7 +836,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         axis: &PsiAxisSpec,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let total = slices.total;
@@ -942,7 +942,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         pair: &PsiPair,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let flexible = self.effective_flex_active(block_states)?;
@@ -1025,7 +1025,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         pair: &PsiPair,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let total = slices.total;
@@ -1208,7 +1208,7 @@ impl BernoulliMarginalSlopeFamily {
         axis: &PsiAxisSpec,
         direction: &Array1<f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let total = slices.total;
@@ -1376,7 +1376,7 @@ impl BernoulliMarginalSlopeFamily {
         if self.gaussian_frailty_sd.is_none() || self.effective_flex_active(block_states)? {
             return Ok(None);
         }
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
@@ -1462,7 +1462,7 @@ impl BernoulliMarginalSlopeFamily {
         if self.gaussian_frailty_sd.is_none() || self.effective_flex_active(block_states)? {
             return Ok(None);
         }
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let total = slices.total;
@@ -1944,7 +1944,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         order: ExpectedInformationOrder<'_>,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache_with_order(block_states)?;
+        let cache = self.build_exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         let primary = &cache.primary;
         let flexible = self.effective_flex_active(block_states)?;
@@ -2572,7 +2572,7 @@ mod expected_information_2922_tests {
             &|t| displaced(t).expected_jeffreys_information(&states).expect("displaced I"),
         ));
         // Positive control (i979 pin 1): the observed frailty-scale Hessian motion fails the same gate.
-        let cache = family.build_exact_eval_cache_with_order(&states).expect("exact eval cache");
+        let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
         let mut observed = BernoulliBlockHessianAccumulator::new(&cache.slices);
         for row in 0..family.y.len() {
             let (_, _, hessian) = family
@@ -2855,7 +2855,7 @@ mod expected_information_2922_tests {
     fn expected_information_direction_wrappers_keep_their_bits_2922() {
         let (family, beta, states_at) = six_row_fixture(false);
         let states = states_at(&beta);
-        let cache = family.build_exact_eval_cache_with_order(&states).expect("exact eval cache");
+        let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
         let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
         let first = Array1::from_vec(vec![0.6, -0.3]);
         let second = Array1::from_vec(vec![-0.2, 0.9]);
@@ -2999,7 +2999,7 @@ mod expected_information_2922_tests {
             }
         }
         let (family, states) = one_row_rigid_family(0.0, 40.0, 1.0, 1.0);
-        let cache = family.build_exact_eval_cache_with_order(&states).expect("exact eval cache");
+        let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
         let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
         assert!(
             family
@@ -3033,7 +3033,7 @@ mod expected_information_2922_tests {
             let slope = 36.0 + 0.002 * step as f64;
             for y in [1.0_f64, 0.0] {
                 let (family, states) = one_row_rigid_family(0.0, slope, 1.0, y);
-                let cache = family.build_exact_eval_cache_with_order(&states).expect("exact eval cache");
+                let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
                 let Some(state) = family
                     .expected_information_row_state(0, &states, &cache, false, &mut scratch)

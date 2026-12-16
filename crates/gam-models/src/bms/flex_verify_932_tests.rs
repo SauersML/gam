@@ -257,7 +257,6 @@ fn production_value(fx: &VFixture, p: &[f64]) -> f64 {
     let row_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept,
         m_a: 1.0,
-        intercept_fast_path: false,
     };
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(fx.primary.total);
     fx.family
@@ -288,14 +287,13 @@ fn production_grad_hess(fx: &VFixture, p: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
     } else {
         (None, Some(&beta))
     };
-    let (intercept, m_a, _) = fx
+    let (intercept, m_a) = fx
         .family
-        .solve_row_intercept_base(0, q, b, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, q, b, beta_h, beta_w)
         .expect("intercept solve");
     let row_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept,
         m_a,
-        intercept_fast_path: false,
     };
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
     let v = fx
@@ -435,9 +433,9 @@ fn run_production_gate_at(is_score_warp: bool, q0: f64, b0: f64, amplitude: f64)
         (None, Some(&beta))
     };
     let a_ind = vintercept(&fx, marginal.mu, b0, &beta, scale);
-    let (a_prod, _, _) = fx
+    let (a_prod, _) = fx
         .family
-        .solve_row_intercept_base(0, q0, b0, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, q0, b0, beta_h, beta_w)
         .expect("prod intercept");
     assert!(
         (a_ind - a_prod).abs() <= 1e-9 * a_prod.abs().max(1.0),
@@ -647,9 +645,9 @@ fn gradient_gap_across_the_right_end(runtime: DeviationRuntime) -> (f64, f64) {
     let link = fx.primary.w.clone().expect("the link fixture declares its block");
     let beta = fx.beta_dev.clone();
     let index_gap = |q: f64| -> f64 {
-        let (a, _, _) = fx
+        let (a, _) = fx
             .family
-            .solve_row_intercept_base(0, q, b0, None, Some(&beta), None)
+            .solve_row_intercept_base(0, q, b0, None, Some(&beta))
             .expect("intercept solve");
         a + b0 * top_node - right_end
     };

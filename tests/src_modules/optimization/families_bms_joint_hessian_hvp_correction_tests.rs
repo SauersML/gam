@@ -1112,7 +1112,6 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
                 host_pin.neglog().slice(s![rows.clone()]).to_owned(),
                 host_pin.grad().slice(s![rows.clone(), ..]).to_owned(),
                 host_pin.hess().slice(s![rows, ..]).to_owned(),
-                0,
                 None,
             ),
         });
@@ -2258,7 +2257,7 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
     }
 
     let cache = family
-        .build_exact_eval_cache_with_options(&states, Some(&opts))
+        .build_exact_eval_cache(&states)
         .expect("exact eval cache");
     let correction_traces = family
         .batched_rho_correction_logdet_traces_full_rows(

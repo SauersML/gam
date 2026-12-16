@@ -480,7 +480,6 @@ pub(super) struct BernoulliMarginalSlopeRowExactContext {
     /// `N = Φ(−|q|)` on a finite-law row (`latent_anchor::CalibrationUnit`,
     /// gam#3639), `P′` itself on the standard-normal cells route.
     pub(super) m_a: f64,
-    pub(super) intercept_fast_path: bool,
 }
 
 pub(super) struct BernoulliMarginalSlopeFlexRowScratch {

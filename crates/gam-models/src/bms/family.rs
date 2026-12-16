@@ -214,31 +214,6 @@ impl BernoulliInterceptWarmStartCache {
         }
     }
 
-    /// CAS-install `(value, beta_tag)` into a slot only if the tag slot is
-    /// still the "never written" sentinel (`0`). Returns `Ok(())` if the seed
-    /// was installed, `Err(prev_tag)` if some prior write already populated
-    /// the slot (in which case the caller should keep the existing entry).
-    #[inline]
-    pub(super) fn compare_exchange_unseeded(
-        &self,
-        row: usize,
-        value: f64,
-        beta_tag: u64,
-    ) -> Result<(), u64> {
-        let value_slot = self.intercept_value.get(row).ok_or(0u64)?;
-        let tag_slot = self.intercept_tag.get(row).ok_or(0u64)?;
-        match tag_slot.compare_exchange(0, beta_tag, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                // We own the tag; publish the value. A late reader that loads
-                // `tag == beta_tag` and then `value == NaN` will reject via
-                // `is_finite()` and fall back to the closed-form seed.
-                value_slot.store(value.to_bits(), Ordering::Relaxed);
-                Ok(())
-            }
-            Err(prev) => Err(prev),
-        }
-    }
-
     pub(super) fn predictor_seed(&self, row: usize, current_point: &[f64]) -> Option<f64> {
         let warm = self.predictors.get(row)?.lock().ok()?.as_ref().cloned()?;
         if warm.primary_point.len() != current_point.len()

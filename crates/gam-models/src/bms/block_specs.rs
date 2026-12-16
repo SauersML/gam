@@ -3791,13 +3791,12 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     )?;
                     joint.anchor.anchoring_residual(joint.alpha, joint.mu, law)?
                 } else {
-                    let (intercept, _, _) = certificate_family.solve_row_intercept_base(
+                    let (intercept, _) = certificate_family.solve_row_intercept_base(
                         row,
                         marginal_eta,
                         slope,
                         beta_h,
                         beta_w,
-                        None,
                     )?;
                     certificate_family.evaluate_empirical_grid_anchoring_residual(
                         intercept,
@@ -3951,8 +3950,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     })?;
                     (arms, own)
                 } else {
-                    let (intercept, _, _) = certificate_family
-                        .solve_row_intercept_base(row, marginal_eta, slope, beta_h, beta_w, None)
+                    let (intercept, _) = certificate_family
+                        .solve_row_intercept_base(row, marginal_eta, slope, beta_h, beta_w)
                         .map_err(|reason| moving_law_rule::MovingLawError::AnchorProgram { reason })?;
                     let anchor = |law: &moving_law_rule::MovingLawRowLaw| {
                         certificate_family.moving_law_anchor_log_probabilities(

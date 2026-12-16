@@ -1,6 +1,5 @@
 use super::cell_moment_assembly::{
-    BernoulliInterceptSolveStats, fill_link_basis_cell_coeff_gradient,
-    fill_score_basis_cell_coeff_jet,
+    fill_link_basis_cell_coeff_gradient, fill_score_basis_cell_coeff_jet,
 };
 use super::calibration_cells::{CalibrationSums, DirectedSums, IndexCoefficients};
 use super::exact_eval_cache::*;
@@ -9,9 +8,7 @@ use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::row_kernel::*;
 use super::*;
-use crate::latent_anchor::{
-    anchor_residual_resolution, smaller_tail_log_target, solve_log_tail_root,
-};
+use crate::latent_anchor::{smaller_tail_log_target, solve_log_tail_root};
 use gam_math::probability::normal_logcdf_derivatives;
 
 /// What the third and fourth contractions of a standard-normal FLEX row
@@ -139,8 +136,7 @@ impl BernoulliMarginalSlopeFamily {
         slope: f64,
         beta_h: Option<&Array1<f64>>,
         beta_w: Option<&Array1<f64>>,
-        stats: Option<&BernoulliInterceptSolveStats>,
-    ) -> Result<(f64, f64, bool), String> {
+    ) -> Result<(f64, f64), String> {
         let marginal = self.marginal_link_map(marginal_eta)?;
         let probit_scale = self.probit_frailty_scale();
         let exact_zero_deviation = Self::beta_linf(beta_h) == 0.0 && Self::beta_linf(beta_w) == 0.0;
@@ -149,42 +145,33 @@ impl BernoulliMarginalSlopeFamily {
             let rigid_abs_deriv =
                 rigid_prescale_intercept_derivative_abs(marginal.q, slope, probit_scale);
             self.cache_row_intercept(row, rigid_a, marginal_eta, slope, beta_h, beta_w);
-            return Ok((rigid_a, rigid_abs_deriv, true));
+            return Ok((rigid_a, rigid_abs_deriv));
         }
 
-        // Closed-form initial guess: rigid probit in pre-scale denested
-        // coordinates, `a₀ = q·√(1 + (s_f b)²) / s_f` with `s_f = 1/√(1+σ²)`,
-        // upgraded under a link deviation to the affine-link inversion
-        //   s_f·L(u) ≈ s_f·(ℓ₀ + ℓ₁·u)  ⟹  a = (q·√(1 + (s_f ℓ₁ b)²) / s_f − ℓ₀) / ℓ₁.
-        let a_closed_form = self.row_intercept_closed_form_seed(row, marginal, slope, beta_w)?;
-        // Prefer the predictor or the previous iterate's root: β moves little
-        // between consecutive inner iterations, so either sits a step or two
-        // from the new root. The cache slot is tagged with β_h and β_w, since
-        // under link deviation and score warp the root depends on the joint
-        // coefficient vector, not just `(marginal_eta, slope)`. The seed only
-        // decides where the solve starts; the root it returns does not depend
-        // on it.
-        let current_primary_point =
-            Self::intercept_primary_point(marginal_eta, slope, beta_h, beta_w);
-        let predictor_a = self
-            .intercept_warm_starts
-            .as_ref()
-            .and_then(|cache| cache.predictor_seed(row, &current_primary_point));
-        let flex_beta_tag = hash_intercept_warm_start_key_flex(marginal_eta, slope, beta_h, beta_w);
-        let cached_a = self
-            .intercept_warm_starts
-            .as_ref()
-            .and_then(|cache| cache.load_tagged(row, flex_beta_tag));
-        let warm = predictor_a.is_some() || cached_a.is_some();
-        let a_init = predictor_a.or(cached_a).unwrap_or(a_closed_form);
+        // The seed only decides where the solve starts; the root it returns does not
+        // depend on it. β moves little between consecutive inner iterations, so the
+        // predictor or the previous iterate's root sits a step or two from the new
+        // one. The cached root is tagged with β_h and β_w too, since it depends on the
+        // joint coefficient vector, not just `(marginal_eta, slope)`. A cold row
+        // starts at the closed form.
+        let warm_seed = self.intercept_warm_starts.as_ref().and_then(|cache| {
+            let point = Self::intercept_primary_point(marginal_eta, slope, beta_h, beta_w);
+            cache.predictor_seed(row, &point).or_else(|| {
+                let tag = hash_intercept_warm_start_key_flex(marginal_eta, slope, beta_h, beta_w);
+                cache.load_tagged(row, tag)
+            })
+        });
+        let a_init = match warm_seed {
+            Some(seed) => seed,
+            None => self.row_intercept_closed_form_seed(row, marginal, slope, beta_w)?,
+        };
 
         let survival_side = marginal.q >= 0.0;
         let log_target = smaller_tail_log_target(marginal.q);
         let grid = self.training_row_grid(row)?;
-        let mut seed_residual = None;
         let mut density = f64::NAN;
         let log_unit = if grid.is_some() { log_target } else { 0.0 };
-        let (a, evaluations) = solve_log_tail_root(
+        let (a, _) = solve_log_tail_root(
             a_init,
             survival_side,
             |a| {
@@ -206,10 +193,6 @@ impl BernoulliMarginalSlopeFamily {
                     )?,
                 };
                 let residual = tail.log_residual(survival_side, log_target)?;
-                seed_residual.get_or_insert((
-                    residual.value,
-                    anchor_residual_resolution(a, residual.first, residual.rounding),
-                ));
                 density = tail.density_in_unit(log_unit);
                 Ok(residual)
             },
@@ -226,37 +209,22 @@ impl BernoulliMarginalSlopeFamily {
                 marginal.q
             ));
         }
-        if let Some(stats) = stats {
-            if let Some((residual, resolution)) = seed_residual {
-                stats.record_seed_residual(residual, resolution);
-            }
-            if evaluations == 1 && warm {
-                stats.cached_short_circuit.fetch_add(1, Ordering::Relaxed);
-            } else if evaluations == 1 {
-                stats
-                    .closed_form_short_circuit
-                    .fetch_add(1, Ordering::Relaxed);
-            } else {
-                stats.record_full_solver(evaluations);
-            }
-        }
         self.cache_row_intercept(row, a, marginal_eta, slope, beta_h, beta_w);
-        Ok((a, density, false))
+        Ok((a, density))
     }
+
     pub(super) fn build_row_exact_context(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        stats: Option<&BernoulliInterceptSolveStats>,
     ) -> Result<BernoulliMarginalSlopeRowExactContext, String> {
         let marginal_eta = block_states[0].eta[row];
         let marginal = self.marginal_link_map(marginal_eta)?;
-        // The slope block now parameterizes the signed slope directly.
         let slope = block_states[1].eta[row];
         let beta_h = self.score_beta(block_states)?;
         let beta_w = self.link_beta(block_states)?;
-        let (intercept, m_a, intercept_fast_path) = if self.effective_flex_active(block_states)? {
-            self.solve_row_intercept_base(row, marginal_eta, slope, beta_h, beta_w, stats)?
+        let (intercept, m_a) = if self.effective_flex_active(block_states)? {
+            self.solve_row_intercept_base(row, marginal_eta, slope, beta_h, beta_w)?
         } else {
             let intercept = match self.training_row_grid(row)? {
                 None => {
@@ -270,13 +238,9 @@ impl BernoulliMarginalSlopeFamily {
                     &grid.weights,
                 )?,
             };
-            (intercept, f64::NAN, false)
+            (intercept, f64::NAN)
         };
-        Ok(BernoulliMarginalSlopeRowExactContext {
-            intercept,
-            m_a,
-            intercept_fast_path,
-        })
+        Ok(BernoulliMarginalSlopeRowExactContext { intercept, m_a })
     }
 
     /// Look up the pre-solved row context from the cache.
@@ -288,204 +252,59 @@ impl BernoulliMarginalSlopeFamily {
         &cache.row_contexts[row]
     }
 
-    pub(super) fn build_exact_eval_cache_with_order(
+    /// The exact state of every row at `block_states`.
+    pub(super) fn build_exact_eval_cache(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
-        self.build_exact_eval_cache_with_options(block_states, None)
+        self.build_exact_eval_cache_on_rows(block_states, None, None)
     }
 
-    pub(super) fn build_exact_eval_cache_with_options(
+    /// The exact row state at `block_states`, with the intercepts of `context_rows`
+    /// (`NaN` in the other rows) and the cell moments of `moment_rows`. `None` is
+    /// every row.
+    pub(super) fn build_exact_eval_cache_on_rows(
         &self,
         block_states: &[ParameterBlockState],
-        options: Option<&BlockwiseFitOptions>,
-    ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
-        self.build_exact_eval_cache_with_options_and_context_rows(block_states, options, None)
-    }
-
-    pub(super) fn build_exact_eval_cache_for_selected_context_rows(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-        context_rows: &[usize],
-    ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
-        self.build_exact_eval_cache_with_options_and_context_rows(
-            block_states,
-            Some(options),
-            Some(context_rows),
-        )
-    }
-
-    pub(super) fn build_exact_eval_cache_with_options_and_context_rows(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: Option<&BlockwiseFitOptions>,
         context_rows: Option<&[usize]>,
+        moment_rows: Option<&[usize]>,
     ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
         self.validate_exact_block_state_shapes(block_states)?;
         let slices = block_slices(self);
         let primary = primary_slices(&slices);
         let n = self.y.len();
-        let flex_active = self.effective_flex_active(block_states)?;
-        let selected_context_rows = context_rows.map(|rows| {
-            let mut selected = rows
-                .iter()
-                .copied()
-                .filter(|&row| row < n)
-                .collect::<Vec<_>>();
-            selected.sort_unstable();
-            selected.dedup();
-            selected
-        });
-        let context_row_count = selected_context_rows.as_ref().map_or(n, |rows| rows.len());
-        let started = std::time::Instant::now();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS exact-cache build n={n} context_rows={context_row_count} p={} flex={flex_active}",
+            "BMS exact-cache build n={n} context_rows={} p={}",
+            context_rows.map_or(n, <[usize]>::len),
             slices.total
         ));
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS exact-cache] build start n={} context_rows={} p={} flex={}",
-                n,
-                context_row_count,
-                slices.total,
-                flex_active
-            );
-        }
-        let preseed_started = std::time::Instant::now();
-        if let Some(rows) = selected_context_rows.as_deref() {
-            self.preseed_intercept_warm_starts_for_rows(block_states, rows)?;
-        } else {
-            self.preseed_intercept_warm_starts(block_states)?;
-        }
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS exact-cache] preseed done n={} context_rows={} elapsed={:.3}s",
-                n,
-                context_row_count,
-                preseed_started.elapsed().as_secs_f64()
-            );
-        }
-        if flex_active {
+        if self.effective_flex_active(block_states)? {
             exact_kernel::reset_tail_cell_moment_cache();
         }
-        let stats = BernoulliInterceptSolveStats::default();
-        let cell_cache_before = self.cell_moment_cache_stats.snapshot();
-        let context_started = std::time::Instant::now();
-        let progress_step = (context_row_count / 10).max(1);
-        let completed_rows = AtomicUsize::new(0);
-        let row_contexts = if let Some(selected_rows) = selected_context_rows.as_ref() {
-            let computed = selected_rows
-                .par_iter()
-                .copied()
-                .map(|row| {
-                    let ctx = self.build_row_exact_context(row, block_states, Some(&stats))?;
-                    if log_exact_work(n) {
-                        let done = completed_rows.fetch_add(1, Ordering::Relaxed) + 1;
-                        if done == context_row_count || done % progress_step == 0 {
-                            log::debug!(
-                                "[BMS exact-cache] row-context progress rows={}/{} elapsed={:.3}s",
-                                done,
-                                context_row_count,
-                                context_started.elapsed().as_secs_f64()
-                            );
-                        }
-                    }
-                    Ok((row, ctx))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let mut row_contexts = vec![
-                BernoulliMarginalSlopeRowExactContext {
+        let solve = |row: usize| self.build_row_exact_context(row, block_states);
+        let row_contexts = match context_rows {
+            None => (0..n)
+                .into_par_iter()
+                .map(solve)
+                .collect::<Result<Vec<_>, String>>()?,
+            Some(rows) => {
+                let solved = rows
+                    .par_iter()
+                    .map(|&row| Ok((row, solve(row)?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let unsolved = BernoulliMarginalSlopeRowExactContext {
                     intercept: f64::NAN,
                     m_a: f64::NAN,
-                    intercept_fast_path: false,
                 };
-                n
-            ];
-            for (row, ctx) in computed {
-                row_contexts[row] = ctx;
+                let mut contexts = vec![unsolved; n];
+                for (row, context) in solved {
+                    contexts[row] = context;
+                }
+                contexts
             }
-            row_contexts
-        } else {
-            (0..n)
-                .into_par_iter()
-                .map(|row| {
-                    let ctx = self.build_row_exact_context(row, block_states, Some(&stats))?;
-                    if log_exact_work(n) {
-                        let done = completed_rows.fetch_add(1, Ordering::Relaxed) + 1;
-                        if done == context_row_count || done % progress_step == 0 {
-                            log::debug!(
-                                "[BMS exact-cache] row-context progress rows={}/{} elapsed={:.3}s",
-                                done,
-                                context_row_count,
-                                context_started.elapsed().as_secs_f64()
-                            );
-                        }
-                    }
-                    Ok(ctx)
-                })
-                .collect::<Result<Vec<_>, String>>()?
         };
-        let fast_path_rows = row_contexts
-            .iter()
-            .filter(|ctx| ctx.intercept_fast_path)
-            .count();
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS exact-cache] row-context done rows={} fast_path_rows={} elapsed={:.3}s",
-                context_row_count,
-                fast_path_rows,
-                context_started.elapsed().as_secs_f64()
-            );
-        } else {
-            log::trace!(
-                "[BMS exact-cache] row-intercept zero-deviation fast path rows={}/{}",
-                fast_path_rows,
-                n
-            );
-        }
-        if flex_active {
-            log::debug!(
-                "bernoulli marginal-slope intercept seed short-circuit: cached={}, closed_form={}, full_solver={}, max_full_solver_iters={}, seed_residual_bins={{<=1e-12:{}, <=1e-10:{}, <=1e-8:{}, <=resolution:{}, >resolution:{}}}",
-                stats.cached_short_circuit.load(Ordering::Relaxed),
-                stats.closed_form_short_circuit.load(Ordering::Relaxed),
-                stats.full_solver.load(Ordering::Relaxed),
-                stats.max_full_solver_iters.load(Ordering::Relaxed),
-                stats.seed_residual_le_1e12.load(Ordering::Relaxed),
-                stats.seed_residual_le_1e10.load(Ordering::Relaxed),
-                stats.seed_residual_le_1e8.load(Ordering::Relaxed),
-                stats.seed_residual_le_resolution.load(Ordering::Relaxed),
-                stats.seed_residual_gt_resolution.load(Ordering::Relaxed),
-            );
-        }
-        if flex_active {
-            let (cell_hits, cell_misses, cell_hit_rate) = self
-                .cell_moment_cache_stats
-                .hit_rate_delta(cell_cache_before);
-            log::debug!(
-                "[BMS cell-moment LRU] cycle hits={} misses={} hit_rate={:.1}% entries={} resident_mib={:.1}/{:.1}",
-                cell_hits,
-                cell_misses,
-                100.0 * cell_hit_rate,
-                self.cell_moment_lru.len(),
-                self.cell_moment_lru.resident_bytes() as f64 / (1024.0 * 1024.0),
-                self.cell_moment_lru.max_bytes() as f64 / (1024.0 * 1024.0),
-            );
-            let tail_stats = exact_kernel::tail_cell_moment_cache_stats();
-            log::debug!(
-                "[BMS exact-cache] affine tail-cell memo: hits={} misses={} entries={} hit_rate={:.3}%",
-                tail_stats.hits,
-                tail_stats.misses,
-                tail_stats.entries,
-                100.0 * tail_stats.hit_rate(),
-            );
-        }
-        let row_cell_mask = options
-            .and_then(|opts| opts.outer_score_subsample.as_ref())
-            .map(|subsample| subsample.mask.as_slice());
-        let row_cell_started = std::time::Instant::now();
         let row_cell_moments =
-            self.build_row_cell_moments_bundle(block_states, &row_contexts, 9, row_cell_mask)?;
+            self.build_row_cell_moments_bundle(block_states, &row_contexts, 9, moment_rows)?;
         // #979 Stage C: when the dense bundle was refused (the large-n
         // regime), build the certified Chebyshev cell-moment family forest
         // instead — O(leaves × combos × m²) ladder evaluations once per β,
@@ -496,35 +315,6 @@ impl BernoulliMarginalSlopeFamily {
         } else {
             None
         };
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS exact-cache] row-cell phase done n={} selected_rows={} built={} forest={} elapsed={:.3}s",
-                n,
-                row_cell_mask.map_or(n, <[usize]>::len),
-                row_cell_moments.is_some(),
-                cell_family_forest.is_some(),
-                row_cell_started.elapsed().as_secs_f64()
-            );
-            // Ladder + forest observability (#979): does the progressive GL
-            // ladder certify early (win) or fall through to 384 (cost), and
-            // does the family forest actually cover rows or fall back to the
-            // ladder? Cumulative process-wide counters — the deltas across a
-            // fit reveal whether either mechanism earns its complexity.
-            let (ladder_hist, ladder_terminal) = exact_kernel::non_affine_ladder_cert_histogram();
-            let (forest_hits, forest_fallbacks) =
-                crate::cell_moment_family::forest_coverage_counts();
-            log::debug!(
-                "[BMS ladder/forest stats] ladder_cert_by_rung={ladder_hist:?} ladder_terminal_384={ladder_terminal} forest_covered_rows={forest_hits} forest_fallback_rows={forest_fallbacks}"
-            );
-            log::debug!(
-                "[BMS exact-cache] build done n={} context_rows={} p={} flex={} elapsed={:.3}s",
-                n,
-                context_row_count,
-                slices.total,
-                flex_active,
-                started.elapsed().as_secs_f64()
-            );
-        }
         drop(process_monitor_guard);
         Ok(BernoulliMarginalSlopeExactEvalCache {
             slices,
@@ -592,15 +382,11 @@ impl BernoulliMarginalSlopeFamily {
         if a_rows.iter().any(|v| !v.is_finite()) || b_rows.iter().any(|v| !v.is_finite()) {
             return Ok(None);
         }
-        let started = std::time::Instant::now();
-        let mut forest =
-            match CellFamilyForest::partition(&a_rows, &b_rows, &score_breaks, &link_breaks) {
-                Ok(forest) => forest,
-                Err(reason) => {
-                    log::trace!("[BMS cell-family-forest] partition skipped: {reason}");
-                    return Ok(None);
-                }
-            };
+        let Ok(mut forest) =
+            CellFamilyForest::partition(&a_rows, &b_rows, &score_breaks, &link_breaks)
+        else {
+            return Ok(None);
+        };
         // Demand pass: every row's interior finite cells, keyed by combo.
         // Tail (semi-infinite) cells keep their closed-form affine anchors —
         // interpolating them would be slower than the closed form.
@@ -632,13 +418,6 @@ impl BernoulliMarginalSlopeFamily {
                 Ok(left)
             })?;
         forest.build_families(demands);
-        log::debug!(
-            "[BMS cell-family-forest] built n={} leaves={} eligible={} elapsed={:.3}s",
-            n,
-            forest.total_leaves(),
-            forest.eligible_leaves(),
-            started.elapsed().as_secs_f64(),
-        );
         Ok(Some(forest))
     }
 
@@ -693,18 +472,9 @@ impl BernoulliMarginalSlopeFamily {
             );
             return Ok(None);
         }
-        let started = std::time::Instant::now();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS row-cell-moments n={n} selected_rows={selected_row_count} degree={max_degree}"
         ));
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-cell-moments] partition start n={} selected_rows={} degree={}",
-                n,
-                selected_row_count,
-                max_degree
-            );
-        }
         let partitions: Vec<(usize, Vec<exact_kernel::DenestedPartitionCell>)> = selected_rows
             .into_par_iter()
             .map(|row| {
@@ -722,15 +492,6 @@ impl BernoulliMarginalSlopeFamily {
             .iter()
             .map(|(_, cells)| cells.len())
             .sum::<usize>();
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-cell-moments] partition done n={} selected_rows={} cells={} elapsed={:.3}s",
-                n,
-                selected_n,
-                n_cells,
-                started.elapsed().as_secs_f64()
-            );
-        }
         let estimated_bytes =
             RowCellMomentsBundle::estimated_resident_bytes(n, n_cells, max_degree);
         if estimated_bytes > limit_bytes {
@@ -745,7 +506,6 @@ impl BernoulliMarginalSlopeFamily {
             );
             return Ok(None);
         }
-        let moment_started = std::time::Instant::now();
         let computed_rows = partitions
             .into_par_iter()
             .map(|(row, cells)| {
@@ -774,17 +534,6 @@ impl BernoulliMarginalSlopeFamily {
         let mut rows = vec![None; n];
         for (row, moments) in computed_rows {
             rows[row] = Some(moments);
-        }
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-cell-moments] precomputed n={} selected_rows={} cells={} degree={} estimated_bytes={} elapsed={:.3}s",
-                n,
-                selected_n,
-                n_cells,
-                max_degree,
-                estimated_bytes,
-                moment_started.elapsed().as_secs_f64()
-            );
         }
         drop(process_monitor_guard);
         Ok(Some(RowCellMomentsBundle {
@@ -834,7 +583,6 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(None);
         }
 
-        let started = std::time::Instant::now();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS row-cell-moments upgrade n={n} degree={}->{required_degree}",
             base.max_degree
@@ -864,18 +612,6 @@ impl BernoulliMarginalSlopeFamily {
                     .transpose()
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-cell-moments] upgraded n={} selected_rows={} cells={} from_degree={} degree={} estimated_bytes={} elapsed={:.3}s",
-                n,
-                base.selected_rows,
-                n_cells,
-                base.max_degree,
-                required_degree,
-                estimated_bytes,
-                started.elapsed().as_secs_f64()
-            );
-        }
         drop(process_monitor_guard);
         Ok(Some(RowCellMomentsBundle {
             max_degree: required_degree,
@@ -1558,14 +1294,8 @@ impl BernoulliMarginalSlopeFamily {
         // changing algorithms after selection would make both performance and
         // failure semantics data-dependent.
         if use_gpu || race.is_some() {
-            let backend = crate::bms::gpu::flex::BmsFlexGpuBackend::probe()
+            crate::bms::gpu::flex::BmsFlexGpuBackend::probe()
                 .map_err(|err| format!("BMS FLEX GPU backend probe failed: {err}"))?;
-            if log_exact_work(n) {
-                log::debug!(
-                    "[BMS row-primary-hessian-cache] gpu_backend_ready: {}",
-                    backend.describe()
-                );
-            }
         }
         // GPU selection is fail-closed: every backend error is returned to the
         // caller. The device kernel is selected only for a model it declares,
@@ -1621,7 +1351,6 @@ impl BernoulliMarginalSlopeFamily {
                 &gpu_decision,
             );
         }
-        let started = std::time::Instant::now();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS row-primary-hessian-device n={n} r={r} kernel={}",
             gpu_decision.kernel.as_str()
@@ -1630,26 +1359,10 @@ impl BernoulliMarginalSlopeFamily {
         if resident {
             let device_state =
                 self.build_row_primary_hessian_device_resident(block_states, cache)?;
-            if log_exact_work(n) {
-                log::debug!(
-                    "[BMS row-primary-hessian-cache] gpu_device_resident_ok rows={} r={} elapsed={:.3}s",
-                    n,
-                    r,
-                    started.elapsed().as_secs_f64()
-                );
-            }
             drop(process_monitor_guard);
             return Ok(RowPrimaryEvalCache::Device(device_state));
         }
         let outputs = self.build_row_primary_hessian_device_outputs(block_states, cache)?;
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-primary-hessian-cache] gpu_launch_ok rows={} r={} elapsed={:.3}s",
-                n,
-                r,
-                started.elapsed().as_secs_f64()
-            );
-        }
         let packed_neglog = Array1::<f64>::from_vec(outputs.neglog);
         let packed_grad = Array2::<f64>::from_shape_vec((n, r), outputs.grad)
             .map_err(|err| format!("bms_flex_row grad shape: {err}"))?;
@@ -1660,7 +1373,6 @@ impl BernoulliMarginalSlopeFamily {
             packed_neglog,
             packed_grad,
             packed_hess,
-            plan.bytes,
             self.search.as_ref().map(|member| Arc::clone(&member.lane)),
         )))
     }
@@ -1732,56 +1444,21 @@ impl BernoulliMarginalSlopeFamily {
                 && plan.bytes <= tiled_budget_bytes
                 && n > 0
             {
-                let started = std::time::Instant::now();
                 let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
                     "BMS row-primary-hessian-tiles n={n} r={r} bytes={} tile_rows={} global_budget={}",
                     plan.bytes, BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS, plan.global_pin_budget_bytes
                 ));
-                if log_exact_work(n) {
-                    log::debug!(
-                        "[BMS row-primary-hessian-cache] decision=tile need_bytes={} avail_bytes={} stable_capacity={} workspace_pinned={} single_cache_budget={} global_pin_budget={} tile_rows={} n={} r={} expected_reuse_passes={} reason={} gpu_policy={} gpu_selected={} gpu_reason={}",
-                        plan.bytes,
-                        plan.runtime_available_bytes,
-                        plan.stable_capacity_bytes,
-                        plan.workspace_pinned_bytes,
-                        plan.single_cache_budget_bytes,
-                        plan.global_pin_budget_bytes,
-                        BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS,
-                        n,
-                        r,
-                        plan.expected_reuse_passes,
-                        plan.reason.as_str(),
-                        gpu_decision.policy.as_str(),
-                        gpu_decision.use_gpu,
-                        gpu_decision.reason,
-                    );
-                }
-                let completed_rows = AtomicUsize::new(0);
-                let progress_step = (n / 10).max(1);
-                let mut tiles = Vec::with_capacity(n.div_ceil(BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS));
-                let mut row_start = 0usize;
-                while row_start < n {
-                    let row_end = (row_start + BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS).min(n);
-                    tiles.push(self.build_row_primary_hessian_tile(
-                        block_states,
-                        cache,
-                        row_start..row_end,
-                        &completed_rows,
-                        progress_step,
-                        started,
-                    )?);
-                    row_start = row_end;
-                }
-                if log_exact_work(n) {
-                    log::debug!(
-                        "[BMS row-primary-hessian-cache] tiled build done n={} r={} tiles={} bytes={} elapsed={:.3}s",
-                        n,
-                        r,
-                        tiles.len(),
-                        plan.bytes,
-                        started.elapsed().as_secs_f64()
-                    );
-                }
+                let tiles = (0..n)
+                    .step_by(BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS)
+                    .map(|row_start| {
+                        let row_end = (row_start + BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS).min(n);
+                        let rows = row_start..row_end;
+                        Ok(RowPrimaryEvalTile {
+                            row_start,
+                            rows: self.build_row_primary_hessian_pin(block_states, cache, rows)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 drop(process_monitor_guard);
                 return Ok(RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles::new(
                     n,
@@ -1790,109 +1467,15 @@ impl BernoulliMarginalSlopeFamily {
                     tiles,
                 )));
             }
-            if log_exact_work(n) {
-                log::debug!(
-                    "[BMS row-primary-hessian-cache] decision=stream need_bytes={} avail_bytes={} stable_capacity={} workspace_pinned={} single_cache_budget={} global_pin_budget={} n={} r={} expected_reuse_passes={} materialized_row_hessian_evals={} streamed_row_hessian_evals={} reason={} gpu_policy={} gpu_selected={} gpu_reason={}",
-                    plan.bytes,
-                    plan.runtime_available_bytes,
-                    plan.stable_capacity_bytes,
-                    plan.workspace_pinned_bytes,
-                    plan.single_cache_budget_bytes,
-                    plan.global_pin_budget_bytes,
-                    n,
-                    r,
-                    plan.expected_reuse_passes,
-                    plan.materialized_row_hessian_evals,
-                    plan.streamed_row_hessian_evals,
-                    plan.reason.as_str(),
-                    gpu_decision.policy.as_str(),
-                    gpu_decision.use_gpu,
-                    gpu_decision.reason,
-                );
-            }
             return Ok(RowPrimaryEvalCache::Empty);
         }
-        let started = std::time::Instant::now();
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS row-primary-hessian-cache n={n} r={r} bytes={} single_budget={} global_budget={}",
             plan.bytes, plan.single_cache_budget_bytes, plan.global_pin_budget_bytes
         ));
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-primary-hessian-cache] decision=materialize need_bytes={} avail_bytes={} stable_capacity={} workspace_pinned={} single_cache_budget={} global_pin_budget={} n={} r={} expected_reuse_passes={} materialized_row_hessian_evals={} streamed_row_hessian_evals={} reason={} gpu_policy={} gpu_selected={} gpu_reason={}",
-                plan.bytes,
-                plan.runtime_available_bytes,
-                plan.stable_capacity_bytes,
-                plan.workspace_pinned_bytes,
-                plan.single_cache_budget_bytes,
-                plan.global_pin_budget_bytes,
-                n,
-                r,
-                plan.expected_reuse_passes,
-                plan.materialized_row_hessian_evals,
-                plan.streamed_row_hessian_evals,
-                plan.reason.as_str(),
-                gpu_decision.policy.as_str(),
-                gpu_decision.use_gpu,
-                gpu_decision.reason,
-            );
-        }
-        let completed_rows = AtomicUsize::new(0);
-        let progress_step = (n / 10).max(1);
-        let rows = self.build_row_primary_hessian_pin(
-            block_states,
-            cache,
-            0..n,
-            &completed_rows,
-            progress_step,
-            started,
-            plan.bytes,
-        )?;
-        if log_exact_work(n) {
-            log::debug!(
-                "[BMS row-primary-hessian-cache] build done n={} r={} elapsed={:.3}s",
-                n,
-                r,
-                started.elapsed().as_secs_f64()
-            );
-        }
+        let rows = self.build_row_primary_hessian_pin(block_states, cache, 0..n)?;
         drop(process_monitor_guard);
         Ok(RowPrimaryEvalCache::Host(rows))
-    }
-
-    pub(crate) fn row_primary_eval_tile_bytes(rows: usize, r: usize) -> u64 {
-        let floats_per_row = (r as u64)
-            .saturating_mul(r as u64)
-            .saturating_add(r as u64)
-            .saturating_add(1);
-        (rows as u64)
-            .saturating_mul(floats_per_row)
-            .saturating_mul(std::mem::size_of::<f64>() as u64)
-    }
-
-    pub(crate) fn build_row_primary_hessian_tile(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        rows: std::ops::Range<usize>,
-        completed_rows: &AtomicUsize,
-        progress_step: usize,
-        started: std::time::Instant,
-    ) -> Result<RowPrimaryEvalTile, String> {
-        let tile_len = rows.end - rows.start;
-        let bytes = Self::row_primary_eval_tile_bytes(tile_len, cache.primary.total);
-        Ok(RowPrimaryEvalTile {
-            row_start: rows.start,
-            rows: self.build_row_primary_hessian_pin(
-                block_states,
-                cache,
-                rows,
-                completed_rows,
-                progress_step,
-                started,
-                bytes,
-            )?,
-        })
     }
 
     pub(crate) fn build_row_primary_hessian_pin(
@@ -1900,12 +1483,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
         rows: std::ops::Range<usize>,
-        completed_rows: &AtomicUsize,
-        progress_step: usize,
-        started: std::time::Instant,
-        bytes: u64,
     ) -> Result<RowPrimaryEvalPin, String> {
-        let n = self.y.len();
         let r = cache.primary.total;
         let tile_len = rows.end - rows.start;
         let mut packed_neglog = Array1::<f64>::zeros(tile_len);
@@ -1953,17 +1531,6 @@ impl BernoulliMarginalSlopeFamily {
                             true,
                             scratch,
                         )?;
-                        if log_exact_work(n) {
-                            let done = completed_rows.fetch_add(1, Ordering::Relaxed) + 1;
-                            if done == n || done % progress_step == 0 {
-                                log::debug!(
-                                    "[BMS row-primary-hessian-cache] progress rows={}/{} elapsed={:.3}s",
-                                    done,
-                                    n,
-                                    started.elapsed().as_secs_f64()
-                                );
-                            }
-                        }
                         *neglog_slot = neglog;
                         grad_slot.copy_from_slice(
                             scratch.grad.as_slice().expect("grad is contiguous"),
@@ -1979,16 +1546,8 @@ impl BernoulliMarginalSlopeFamily {
             packed_neglog,
             packed_grad,
             packed_hess,
-            bytes,
             self.search.as_ref().map(|member| Arc::clone(&member.lane)),
         ))
-    }
-
-    pub(super) fn build_exact_eval_cache(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<BernoulliMarginalSlopeExactEvalCache, String> {
-        self.build_exact_eval_cache_with_order(block_states)
     }
 
     pub(super) fn row_primary_direction_from_flat(

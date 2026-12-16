@@ -250,14 +250,13 @@ fn measure_branch(is_score_warp: bool) {
     };
 
     // ---- precompute OUTSIDE the measured region ----------------------
-    let (intercept, m_a, _) = fx
+    let (intercept, m_a) = fx
         .family
-        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w)
         .expect("intercept solve");
     let row_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept,
         m_a,
-        intercept_fast_path: false,
     };
     let grid = fx
         .family
@@ -335,14 +334,13 @@ fn measure_branch(is_score_warp: bool) {
     // ---- COLD row op (fresh scratch + intercept + first call) --------
     begin_thread_allocation_measurement();
     let cold_timer = std::time::Instant::now();
-    let (cold_intercept, cold_m_a, _) = fx
+    let (cold_intercept, cold_m_a) = fx
         .family
-        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, pt.q, pt.b, beta_h, beta_w)
         .expect("cold intercept solve");
     let cold_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept: cold_intercept,
         m_a: cold_m_a,
-        intercept_fast_path: false,
     };
     let mut cold_scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
     let cold_value = fx
