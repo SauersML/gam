@@ -156,7 +156,7 @@ Each finding has a kind (bug | gap | pyGAM-slop-to-avoid | already-better) and a
   - Compared with deleting those rows, lambda differs by about 0.01-1%. Predictions differ by up to 1e-4 (Gaussian) and 7e-4 (Poisson, on the mean scale).
   - `test_zero_weights_equal_row_deletion[gaussian]` fails at rtol=1e-4.
   - The likely cause is that basis centering and scaling use all rows. mgcv behaves similarly, so this is a design choice.
-- **Fix:** compute the identifiability centering and penalty normalisation from positive-weight rows, or document that w=0 rows still enter the basis construction. `tests/bug_hunt_gaussian_reml_zero_weight_rows_count_in_residual_dof_test.py` locks exact equivalence only for the low-level `gaussian_reml_fit`.
+- **Fix:** compute the identifiability centering and penalty normalisation from positive-weight rows, or document that w=0 rows still enter the basis construction. `tests/test_reml_solves.py` locks exact equivalence only for the low-level `gaussian_reml_fit`.
 - **Size:** S.
 
 ### F14. Solver chatter on stderr during successful fits [bug, low]
@@ -250,7 +250,7 @@ I checked each hole by grepping `tests/` for the behaviour; the relevant files a
 | pdep of a shape-constrained term obeys the shape | none | **Missing** (it holds today) |
 | pdep of factor / random-effect terms | `bug_hunt_partial_dependence_crashes_when_model_has_a_string_factor_test.py` covers only a smooth pdep with a factor elsewhere in the model | **Missing** (F4) |
 | Predict-time offset scaling (exposure doubling) | `bug_hunt_posterior_predictive_draws_drop_model_offset_test.py` uses a sizeable non-binary offset | **Missing:** no test with a zero or 0/1 offset at fit, which is how F9 slipped through |
-| Zero weights == row deletion, public formula path | `bug_hunt_gaussian_reml_zero_weight_rows_count_in_residual_dof_test.py` covers the low-level `gaussian_reml_fit` only | **Missing** for `gamfit.fit(weights=)` (F13) |
+| Zero weights == row deletion, public formula path | `test_reml_solves.py` covers the low-level `gaussian_reml_fit` only | **Missing** for `gamfit.fit(weights=)` (F13) |
 | Weights == duplication (Poisson), Gaussian rescale invariance | `weighted_gaussian_is_prior_weight_not_frequency_weight_test.py` | Covered |
 | Shape guarantees for posterior draws | `test_posterior_monotone_shape_constraint.py` covers increasing, decreasing and convex | **Concave draws missing.** Concave point estimates are covered (`test_python_api.py:2242-2315`) |
 | Fixed-factor contract (L-1 unpenalized columns, equal to group means) | `bug_hunt_categorical_reference_level_fit_invariance_test.py` checks only relabelling invariance, which a ridge also satisfies. Its docstring misdescribes the block | **Missing** (F1) |

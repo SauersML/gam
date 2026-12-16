@@ -560,7 +560,7 @@ def _refused_constant_response(record: dict[str, Any]) -> bool:
     regime can draw no events at all) and the fit refused it as an invalid
     configuration. There the maximum-likelihood mean sits on the boundary, so
     the typed refusal is the correct outcome, not a failure."""
-    if record.get("error_types", {}).get("fit") != "InvalidConfigurationError":
+    if record.get("error_types", {}).get("fit") != "FormulaError":
         return False
     label, design = str(record.get("family")), str(record.get("design", ""))
     if label not in CASE_BY_LABEL or not is_fuzz_design(design):

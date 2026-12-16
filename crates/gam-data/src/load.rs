@@ -58,13 +58,9 @@ pub fn load_dataset_projected(
 /// [`ColumnKindTag::Categorical`](crate::ColumnKindTag::Categorical) regardless of whether their labels parse as
 /// numbers.
 ///
-/// An untyped CSV/TSV/parquet-numeric frame cannot carry the dtype the typed
-/// Python frame stamps via [`CATEGORICAL_CELL_SENTINEL`](crate::CATEGORICAL_CELL_SENTINEL), so the value-based
-/// inferer would otherwise demote an integer/numeric-coded factor (e.g. a
-/// `group(region)` grouping coded `0,1,2,3`) to `Continuous` and fit a single
-/// numeric ramp instead of one centred factor level per code. That makes the
-/// CLI's design strictly lower-capacity than the Python `gamfit.fit` design for
-/// the same data, which generalizes worse on every seed.
+/// A CSV or TSV file has no column types, so the values alone would make a factor coded in
+/// numbers (`group(region)` with `0,1,2,3`) one numeric ramp instead of one level per code,
+/// and `gam` would fit another model than `gamfit.fit` does from a typed data frame.
 ///
 /// `categorical_roles` is keyed on the *formula role*, not on a value
 /// heuristic: a column is forced categorical only when the formula uses it in a
@@ -72,9 +68,7 @@ pub fn load_dataset_projected(
 /// random-effect terms, or a categorical/multinomial response). A bare `+ x`
 /// linear term and a smooth argument `s(x)` are deliberately NOT included — they
 /// stay value-inferred, so a genuinely continuous integer covariate like
-/// `s(age)` or `+ age` remains `Continuous`. This mirrors the Python sentinel
-/// outcome (`force_categorical`, the column-major inferer) while keying it on
-/// the role the user actually declared.
+/// `s(age)` or `+ age` remains `Continuous`.
 pub fn load_dataset_projected_with_categorical_roles(
     path: &Path,
     requested_columns: &[String],
