@@ -59,7 +59,7 @@ class TopologySelectionError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class RankedTopology:
-    """One candidate's converged fit and its evidence; the lowest score wins."""
+    """One candidate's converged fit and its evidence in nats; the lowest score wins."""
 
     name: str
     score: float
@@ -74,8 +74,8 @@ class RankedTopology:
 class TopologySelection:
     """What :func:`select_topology` found.
 
-    ``ranked`` is best first. ``warnings`` says when the REML, LAML and
-    Tierney-Kadane scores would order the candidates differently.
+    ``ranked`` is best first. ``warnings`` says when the REML and Tierney-Kadane
+    scores would order the candidates differently.
     """
 
     ranked: tuple[RankedTopology, ...]
@@ -92,8 +92,7 @@ def select_topology(
     formula: str,
     candidates: Sequence[str] | Mapping[str, str | Smooth] | None = None,
     *,
-    score: Literal["reml", "laml", "tk"] = "reml",
-    score_scale: Literal["per_observation", "raw"] = "per_observation",
+    score: Literal["reml", "tk"] = "reml",
     **fit_options: Any,
 ) -> TopologySelection:
     """Fit every candidate topology and rank their evidence.
@@ -118,8 +117,6 @@ def select_topology(
     score:
         ``"tk"`` adds the Tierney-Kadane null-space normalizer to the raw REML
         score, which matters when the candidates' null spaces differ in size.
-    score_scale:
-        ``"per_observation"`` or ``"raw"``.
     **fit_options:
         Options of :func:`gamfit.fit`, the same for every candidate.
 
@@ -144,7 +141,6 @@ def select_topology(
         formula,
         json.dumps(None if candidates is None else named),
         score,
-        score_scale,
         json.dumps(request),
     )
     failures = tuple(TopologyCandidateFailure(**failure) for failure in outcome["failures"])

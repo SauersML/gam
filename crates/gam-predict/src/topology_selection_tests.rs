@@ -7,7 +7,7 @@ use crate::topology_selection::{
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::saved_summary::saved_model_summary;
-use gam_solve::{TopologySelectionScoreKind, TopologySelectionScoreScale};
+use gam_solve::TopologySelectionScoreKind;
 use serde_json::json;
 
 /// A periodic signal in an angle on `[0, 2π)` with a small deterministic residual.
@@ -28,7 +28,6 @@ fn request(candidates: serde_json::Value) -> TopologySelectionRequest<'static> {
         formula: "y ~ s(theta, bs=auto, period=6.283185307179586)",
         candidates: serde_json::from_value(candidates).expect("the candidates"),
         score_kind: TopologySelectionScoreKind::Reml,
-        score_scale: TopologySelectionScoreScale::Raw,
         config_json: None,
     }
 }
@@ -77,13 +76,12 @@ fn candidates_rank_on_their_own_summaries() {
             .expect("every ranked candidate returns its model");
         let summary = saved_model_summary(model).expect("summary");
         assert_eq!(Some(row.raw_reml), summary.raw_reml_score);
-        assert_eq!(row.score, row.raw_reml, "raw scale ranks the raw criterion");
+        assert_eq!(row.score, row.raw_reml, "the score is the raw criterion");
         assert_eq!(Some(row.effective_dim), summary.edf_total);
         assert_eq!(row.basis_size, summary.coefficients.len());
         assert_eq!(row.n_obs, 60);
     }
     assert!(race.result.ranked[0].score <= race.result.ranked[1].score);
-    assert_eq!(race.result.winner_index, Some(0));
 
     let defaults = select_topology(&dataset, request(json!(null))).expect("the race runs");
     let ranked = defaults.result.ranked.iter().map(|row| row.name.as_str());

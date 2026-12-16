@@ -14,7 +14,7 @@ use gam_models::inference::saved_summary::saved_model_summary;
 use gam_solve::{
     TopologyCandidateEvidence, TopologyCandidateFailure, TopologyCandidateFailureStage,
     TopologyCandidateOutcome, TopologyCandidateSelectionResult, TopologySelectionScoreKind,
-    TopologySelectionScoreScale, select_topology_candidate_lifecycle,
+    select_topology_candidate_lifecycle,
 };
 use gam_terms::inference::formula_dsl::{column_reference, formula_text, parse_formula};
 use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
@@ -29,7 +29,6 @@ pub struct TopologySelectionRequest<'a> {
     /// columns of the `bs=auto` term.
     pub candidates: Option<Vec<(String, TopologyCandidate)>>,
     pub score_kind: TopologySelectionScoreKind,
-    pub score_scale: TopologySelectionScoreScale,
     /// The scalar fit request document every candidate is fitted with.
     pub config_json: Option<&'a str>,
 }
@@ -108,7 +107,6 @@ fn candidate_evidence(
     Ok(TopologyCandidateEvidence {
         name: name.to_string(),
         raw_reml,
-        laml: None,
         null_dim: summary.null_dim,
         null_space_logdet: summary.null_space_logdet,
         effective_dim,
@@ -198,11 +196,7 @@ pub fn select_topology(
             }
         }
     }
-    let result = select_topology_candidate_lifecycle(
-        outcomes,
-        request.score_kind,
-        request.score_scale,
-    )?;
+    let result = select_topology_candidate_lifecycle(outcomes, request.score_kind)?;
     Ok(TopologySelection {
         result,
         fits,

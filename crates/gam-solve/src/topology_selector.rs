@@ -564,7 +564,6 @@ pub struct TopologyAutoFailedCandidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopologySelectionScoreKind {
     Reml,
-    Laml,
     Tk,
 }
 
@@ -572,7 +571,6 @@ impl TopologySelectionScoreKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Reml => "reml",
-            Self::Laml => "laml",
             Self::Tk => "tk",
         }
     }
@@ -581,50 +579,15 @@ impl TopologySelectionScoreKind {
     pub fn from_name(name: &str) -> Result<Self, String> {
         match name {
             "reml" => Ok(Self::Reml),
-            "laml" => Ok(Self::Laml),
             "tk" => Ok(Self::Tk),
-            other => Err(format!("score must be one of: 'reml', 'laml', 'tk'; got {other:?}")),
-        }
-    }
-}
-
-/// Scale applied after the candidate's raw evidence cost is formed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopologySelectionScoreScale {
-    /// The candidate's evidence cost as computed, in nats.
-    Raw,
-    /// The same cost per observation row. The divisor is shared by every
-    /// candidate in one race, so it rescales the whole set and preserves the
-    /// order `Raw` gives; it is a reporting unit, not a different rule.
-    PerObservation,
-}
-
-impl TopologySelectionScoreScale {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::PerObservation => "per_observation",
-        }
-    }
-
-    /// The scale a request names, spelled as [`Self::as_str`] writes it. There is no
-    /// per-effective-dimension scale (#4556): dividing each candidate's evidence by its OWN
-    /// effective dimension lets a constant shared by the whole data set reverse the race.
-    pub fn from_name(name: &str) -> Result<Self, String> {
-        match name {
-            "raw" => Ok(Self::Raw),
-            "per_observation" => Ok(Self::PerObservation),
-            other => Err(format!(
-                "score_scale must be one of: 'per_observation', 'raw'; got {other:?}"
-            )),
+            other => Err(format!("score must be 'reml' or 'tk'; got {other:?}")),
         }
     }
 }
 
 /// Typed metadata extracted from one completed candidate fit.
 ///
-/// Optional fields are score-specific: LAML requires `laml`, and TK/LAML
-/// require `null_dim` (plus `null_space_logdet` when the
+/// TK requires `null_dim` (plus `null_space_logdet` when the
 /// null dimension is non-zero). The lifecycle selector validates only the
 /// requested headline score; unavailable secondary scores are omitted from the
 /// disagreement diagnostic instead of changing candidate eligibility.
@@ -632,7 +595,6 @@ impl TopologySelectionScoreScale {
 pub struct TopologyCandidateEvidence {
     pub name: String,
     pub raw_reml: f64,
-    pub laml: Option<f64>,
     pub null_dim: Option<f64>,
     pub null_space_logdet: Option<f64>,
     pub effective_dim: f64,
@@ -676,11 +638,10 @@ pub struct TopologyCandidateRanked {
     pub n_obs: usize,
 }
 
-/// Complete candidate lifecycle: survivors, failures, winner, and diagnostics.
+/// Complete candidate lifecycle: survivors, best first, failures and diagnostics.
 #[derive(Debug, Clone)]
 pub struct TopologyCandidateSelectionResult {
     pub ranked: Vec<TopologyCandidateRanked>,
-    pub winner_index: Option<usize>,
     pub failed: Vec<TopologyCandidateFailure>,
     pub warnings: Vec<String>,
 }
@@ -1108,7 +1069,7 @@ fn topology_tk_normalizer(
     Ok(-0.5 * null_dim.max(0.0) * TK_LOG_2PI + 0.5 * logdet)
 }
 
-fn topology_candidate_raw_score(
+fn topology_candidate_score(
     evidence: &TopologyCandidateEvidence,
     score_kind: TopologySelectionScoreKind,
 ) -> Result<f64, String> {
@@ -1127,61 +1088,20 @@ fn topology_candidate_raw_score(
             evidence.name, evidence.raw_reml
         ));
     }
-    match score_kind {
-        TopologySelectionScoreKind::Reml => Ok(evidence.raw_reml),
-        TopologySelectionScoreKind::Tk => Ok(evidence.raw_reml
-            + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?),
-        TopologySelectionScoreKind::Laml => {
-            let laml = evidence.laml.ok_or_else(|| {
-                format!(
-                    "candidate {:?} is missing LAML evidence metadata",
-                    evidence.name
-                )
-            })?;
-            if !laml.is_finite() {
-                return Err(format!(
-                    "candidate {:?} has non-finite LAML evidence {laml:?}",
-                    evidence.name
-                ));
-            }
-            Ok(laml + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?)
+    let score = match score_kind {
+        TopologySelectionScoreKind::Reml => evidence.raw_reml,
+        TopologySelectionScoreKind::Tk => {
+            evidence.raw_reml
+                + topology_tk_normalizer(evidence.null_dim, evidence.null_space_logdet)?
         }
-    }
-}
-
-fn scale_topology_candidate_score(
-    score: f64,
-    scale: TopologySelectionScoreScale,
-    evidence: &TopologyCandidateEvidence,
-) -> Result<f64, String> {
+    };
     if !score.is_finite() {
         return Err(format!(
             "candidate {:?} has non-finite selected evidence {score:?}",
             evidence.name
         ));
     }
-    match scale {
-        TopologySelectionScoreScale::Raw => Ok(score),
-        TopologySelectionScoreScale::PerObservation => {
-            if evidence.n_obs == 0 {
-                Err(format!(
-                    "candidate {:?} requires n_obs > 0 for per-observation scoring",
-                    evidence.name
-                ))
-            } else {
-                Ok(score / evidence.n_obs as f64)
-            }
-        }
-    }
-}
-
-fn topology_candidate_score(
-    evidence: &TopologyCandidateEvidence,
-    score_kind: TopologySelectionScoreKind,
-    score_scale: TopologySelectionScoreScale,
-) -> Result<f64, String> {
-    let raw = topology_candidate_raw_score(evidence, score_kind)?;
-    scale_topology_candidate_score(raw, score_scale, evidence)
+    Ok(score)
 }
 
 /// Resolve every declared candidate outcome through one evidence-validation,
@@ -1195,7 +1115,6 @@ fn topology_candidate_score(
 pub fn select_topology_candidate_lifecycle(
     outcomes: Vec<TopologyCandidateOutcome>,
     score_kind: TopologySelectionScoreKind,
-    score_scale: TopologySelectionScoreScale,
 ) -> Result<TopologyCandidateSelectionResult, String> {
     if outcomes.is_empty() {
         return Err("topology selection requires at least one candidate outcome".to_string());
@@ -1218,7 +1137,7 @@ pub fn select_topology_candidate_lifecycle(
         match outcome {
             TopologyCandidateOutcome::Failed(failure) => failed.push(failure),
             TopologyCandidateOutcome::Fitted(evidence) => {
-                match topology_candidate_score(&evidence, score_kind, score_scale) {
+                match topology_candidate_score(&evidence, score_kind) {
                     Ok(score) => {
                         ranked.push(PriorityCandidate::new(
                             TopologyCandidateRanked {
@@ -1252,30 +1171,22 @@ pub fn select_topology_candidate_lifecycle(
         .into_iter()
         .map(|candidate| candidate.item)
         .collect();
-    let warnings = topology_score_disagreement_warnings(&evidence_survivors, score_scale);
+    let warnings = topology_score_disagreement_warnings(&evidence_survivors);
     Ok(TopologyCandidateSelectionResult {
-        winner_index: (!ranked.is_empty()).then_some(0),
         ranked,
         failed,
         warnings,
     })
 }
 
-fn topology_score_disagreement_warnings(
-    evidence: &[TopologyCandidateEvidence],
-    score_scale: TopologySelectionScoreScale,
-) -> Vec<String> {
+fn topology_score_disagreement_warnings(evidence: &[TopologyCandidateEvidence]) -> Vec<String> {
     let mut orders = Vec::new();
-    for kind in [
-        TopologySelectionScoreKind::Reml,
-        TopologySelectionScoreKind::Laml,
-        TopologySelectionScoreKind::Tk,
-    ] {
+    for kind in [TopologySelectionScoreKind::Reml, TopologySelectionScoreKind::Tk] {
         let scored: Result<Vec<_>, _> = evidence
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                topology_candidate_score(row, kind, score_scale)
+                topology_candidate_score(row, kind)
                     .map(|score| PriorityCandidate::new(row.name.clone(), index, score, 0))
             })
             .collect();
@@ -1296,16 +1207,9 @@ fn topology_score_disagreement_warnings(
         .map(|(kind, order)| format!("{}: {}", kind.as_str(), order.join(", ")))
         .collect::<Vec<_>>()
         .join("; ");
-    if score_scale == TopologySelectionScoreScale::Raw {
-        vec![format!(
-            "Topology score rankings differ across score kinds ({detail}). REML, LAML and the Tierney-Kadane normalized evidence disagree when candidate null-space dimensions differ."
-        )]
-    } else {
-        vec![format!(
-            "Scaled topology score rankings still differ across score kinds under score_scale={:?} ({detail}). The Tierney-Kadane Laplace normalizer handles the known cross-basis evidence scale issue.",
-            score_scale.as_str()
-        )]
-    }
+    vec![format!(
+        "Topology score rankings differ across score kinds ({detail}). REML and the Tierney-Kadane normalized evidence disagree when candidate null-space dimensions differ."
+    )]
 }
 
 // ===========================================================================
@@ -2440,15 +2344,14 @@ mod tests {
     fn lifecycle_evidence(
         name: &str,
         raw_reml: f64,
-        laml: Option<f64>,
+        null_space_logdet: f64,
         effective_dim: f64,
     ) -> TopologyCandidateOutcome {
         TopologyCandidateOutcome::Fitted(TopologyCandidateEvidence {
             name: name.to_string(),
             raw_reml,
-            laml,
-            null_dim: Some(0.0),
-            null_space_logdet: None,
+            null_dim: Some(1.0),
+            null_space_logdet: Some(null_space_logdet),
             effective_dim,
             basis_size: 4,
             n_obs: 20,
@@ -2456,58 +2359,41 @@ mod tests {
     }
 
     #[test]
-    fn typed_lifecycle_owns_score_scaling_and_deterministic_winner() {
-        // Per-observation scaling divides every candidate by the SAME count, so
-        // it reports the raw ranking in per-row units: the lower raw cost wins
-        // and the scores are the raw costs over n_obs = 20.
+    fn the_lowest_score_wins_and_is_the_criterion_itself() {
         let result = select_topology_candidate_lifecycle(
             vec![
-                lifecycle_evidence("larger_raw", 5.0, Some(5.0), 10.0),
-                lifecycle_evidence("smaller_raw", 3.0, Some(3.0), 2.0),
+                lifecycle_evidence("larger", 5.0, 0.0, 10.0),
+                lifecycle_evidence("smaller", 3.0, 0.0, 2.0),
             ],
             TopologySelectionScoreKind::Reml,
-            TopologySelectionScoreScale::PerObservation,
         )
         .expect("typed lifecycle");
-        assert_eq!(result.winner_index, Some(0));
-        assert_eq!(result.ranked[0].name, "smaller_raw");
-        // One division of the raw cost by the shared row count: the same operation on the
-        // same operands, so the score is this quotient to the bit.
-        assert_eq!(result.ranked[0].score, 3.0 / 20.0);
-        assert_eq!(result.ranked[1].name, "larger_raw");
-        assert_eq!(result.ranked[1].score, 5.0 / 20.0);
+        assert_eq!(result.ranked[0].name, "smaller");
+        assert_eq!(result.ranked[0].score, 3.0);
+        assert_eq!(result.ranked[1].name, "larger");
+        assert_eq!(result.ranked[1].score, 5.0);
     }
 
     /// #4556: an evidence cost is a negative log density, fixed only up to an
     /// additive constant that belongs to the DATA (changing the unit the
-    /// response is measured in contributes exactly such a constant). Every
-    /// admissible scale must therefore leave the order of two candidates
-    /// unchanged when the same constant is added to both. The retired
-    /// per-effective-dimension scale failed exactly here: costs 1 and 3 at
-    /// effective dimensions 1 and 2 ranked the first candidate first
-    /// (1.0 vs 1.5), and adding 4 to both ranked the second first
-    /// (5.0 vs 3.5) — a change of measurement unit reversing a race.
+    /// response is measured in contributes exactly such a constant). The same
+    /// constant on every candidate must leave their order alone. Dividing each
+    /// cost by the candidate's own effective dimension failed here: costs 1 and
+    /// 3 at dimensions 1 and 2 ranked the first candidate first (1.0 vs 1.5),
+    /// and adding 4 to both ranked the second first (5.0 vs 3.5).
     #[test]
     fn a_common_unit_constant_cannot_reverse_the_ranking() {
-        for scale in [
-            TopologySelectionScoreScale::Raw,
-            TopologySelectionScoreScale::PerObservation,
-        ] {
+        for kind in [TopologySelectionScoreKind::Reml, TopologySelectionScoreKind::Tk] {
             for shift in [0.0, 4.0, -7.5, 1.0e6] {
                 let result = select_topology_candidate_lifecycle(
                     vec![
-                        lifecycle_evidence("thin", 1.0 + shift, None, 1.0),
-                        lifecycle_evidence("wide", 3.0 + shift, None, 2.0),
+                        lifecycle_evidence("thin", 1.0 + shift, 0.0, 1.0),
+                        lifecycle_evidence("wide", 3.0 + shift, 0.0, 2.0),
                     ],
-                    TopologySelectionScoreKind::Reml,
-                    scale,
+                    kind,
                 )
                 .expect("typed lifecycle");
-                assert_eq!(
-                    result.ranked[0].name, "thin",
-                    "scale {} reversed the ranking under the common shift {shift}",
-                    scale.as_str()
-                );
+                assert_eq!(result.ranked[0].name, "thin", "{} at shift {shift}", kind.as_str());
                 assert_eq!(result.ranked[1].name, "wide");
             }
         }
@@ -2523,11 +2409,10 @@ mod tests {
                     message: "dimension mismatch".to_string(),
                     evidence_at_failure: None,
                 }),
-                lifecycle_evidence("evidence_bad", f64::NAN, None, 2.0),
-                lifecycle_evidence("winner", 2.0, None, 2.0),
+                lifecycle_evidence("evidence_bad", f64::NAN, 0.0, 2.0),
+                lifecycle_evidence("winner", 2.0, 0.0, 2.0),
             ],
             TopologySelectionScoreKind::Reml,
-            TopologySelectionScoreScale::Raw,
         )
         .expect("candidate-local evidence failure");
         assert_eq!(result.ranked.len(), 1);
@@ -2544,38 +2429,33 @@ mod tests {
         assert!(result.failed[1].message.contains("non-finite REML"));
     }
 
-    /// The disagreement diagnostic compares only the evidence families the
-    /// selector can rank by (REML, LAML, Tierney-Kadane). A deviance-plus-
-    /// `log n` surrogate is not one of them and must not appear in the report.
+    /// A null space whose Gram determinant is large costs the first candidate more than its lead
+    /// in the raw criterion.
     #[test]
-    fn typed_lifecycle_disagreement_compares_only_evidence_families() {
+    fn a_race_says_when_the_two_scores_disagree() {
         let result = select_topology_candidate_lifecycle(
             vec![
-                lifecycle_evidence("reml_winner", 1.0, Some(9.0), 1.0),
-                lifecycle_evidence("laml_winner", 2.0, Some(3.0), 1.0),
+                lifecycle_evidence("reml_winner", 1.0, 6.0, 1.0),
+                lifecycle_evidence("tk_winner", 2.0, 0.0, 1.0),
             ],
             TopologySelectionScoreKind::Reml,
-            TopologySelectionScoreScale::Raw,
         )
         .expect("typed lifecycle");
         assert_eq!(result.ranked[0].name, "reml_winner");
         assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
         let warning = &result.warnings[0];
-        assert!(warning.contains("reml: reml_winner, laml_winner"), "{warning}");
-        assert!(warning.contains("laml: laml_winner, reml_winner"), "{warning}");
-        assert!(warning.contains("tk: reml_winner, laml_winner"), "{warning}");
-        assert!(!warning.to_ascii_lowercase().contains("bic"), "{warning}");
+        assert!(warning.contains("reml: reml_winner, tk_winner"), "{warning}");
+        assert!(warning.contains("tk: tk_winner, reml_winner"), "{warning}");
     }
 
     #[test]
     fn typed_lifecycle_rejects_duplicate_terminal_outcomes() {
         let error = select_topology_candidate_lifecycle(
             vec![
-                lifecycle_evidence("circle", 1.0, None, 1.0),
-                lifecycle_evidence("circle", 2.0, None, 1.0),
+                lifecycle_evidence("circle", 1.0, 0.0, 1.0),
+                lifecycle_evidence("circle", 2.0, 0.0, 1.0),
             ],
             TopologySelectionScoreKind::Reml,
-            TopologySelectionScoreScale::Raw,
         )
         .expect_err("duplicate candidate must be structural error");
         assert!(error.contains("duplicate topology candidate"));

@@ -63,7 +63,7 @@ pub use topology_selector::{
     TopologyAutoSelectorResult, TopologyCandidateEvidence, TopologyCandidateFailure,
     TopologyCandidateFailureStage, TopologyCandidateOutcome, TopologyCandidateRanked,
     TopologyCandidateSelectionResult, TopologyRaceParallelCandidate, TopologySelectionScoreKind,
-    TopologySelectionScoreScale, adjudicate_predictive_race,
+    adjudicate_predictive_race,
     deterministic_cv_folds_seeded, fit_free_cluster_rung,
     fit_ring_of_clusters_rung, run_topology_race_parallel,
     select_topology_candidate_lifecycle, select_topology_with_fit, tk_normalized_score,

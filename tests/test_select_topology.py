@@ -92,12 +92,8 @@ def test_a_race_needs_a_term_to_fill() -> None:
 
 
 def test_only_comparable_scores_are_offered() -> None:
-    # BIC is no evidence, and dividing by a candidate's own effective dimension lets a
-    # shared constant reverse the race (#4556).
-    with pytest.raises(ValueError, match="score must be one of: 'reml', 'laml', 'tk'"):
+    with pytest.raises(ValueError, match="score must be 'reml' or 'tk'"):
         select_topology(_ring(), "y", score="bic")
-    with pytest.raises(ValueError, match="score_scale must be one of"):
-        select_topology(_ring(), "y", score_scale="per_effective_dim")
 
 
 def test_a_stack_favours_the_model_that_predicts_the_held_out_rows() -> None:

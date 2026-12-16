@@ -19,6 +19,8 @@
     Candidates are `"euclidean"`, `"circle"`, `"sphere"`, `"torus"` and `"cylinder"`, or a mapping
     from names to those or to smooths. The constructors in `gamfit.topology` and
     `TopologyAutoSelector` are gone. The result holds `ranked` models, `winner` and `failures`.
+    Scores are in nats: `score_scale=` divided all of them by the same number of rows, and
+    `score="laml"` refused every candidate, so both are gone.
   - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
     and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
     `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.

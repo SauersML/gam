@@ -692,7 +692,6 @@ fn select_topology_table(
     formula: String,
     candidates_json: &str,
     score_kind: &str,
-    score_scale: &str,
     config_json: String,
 ) -> PyResult<Py<PyDict>> {
     use gam_predict::topology_selection::{TopologySelectionRequest, select_topology};
@@ -701,8 +700,6 @@ fn select_topology_table(
         .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
     let score_kind =
         gam::solver::TopologySelectionScoreKind::from_name(score_kind).map_err(py_value_error)?;
-    let score_scale =
-        gam::solver::TopologySelectionScoreScale::from_name(score_scale).map_err(py_value_error)?;
     let (result, models, errors) = detach_py_result(py, "select_topology_table", move || {
         let selection = select_topology(
             dataset,
@@ -710,7 +707,6 @@ fn select_topology_table(
                 formula: &formula,
                 candidates,
                 score_kind,
-                score_scale,
                 config_json: Some(&config_json),
             },
         )?;
