@@ -96,7 +96,7 @@
 //! profile's own bar instead of an invented one.
 
 use super::*;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::compensated_sum::CompensatedSum;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};

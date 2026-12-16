@@ -8,7 +8,7 @@ use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
 use gam_linalg::decompose::pseudo_inverse_solve;
 use gam_linalg::roundoff::resolved_singular_count;
 use gam_linalg::utils::{StableSolver, array_is_finite};
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::compensated_sum::CompensatedSum;
 use gam_problem::{
     ConstraintRowId, ConstraintSet, KhatriRaoConeConstraints, LinearInequalityConstraints,
 };

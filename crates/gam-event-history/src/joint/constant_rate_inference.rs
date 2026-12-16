@@ -22,7 +22,7 @@
 use super::law::{JointHistory, invalid, numerical};
 use super::model::JointForecast;
 use crate::{EventHistoryError, MarkKind};
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::compensated_sum::CompensatedSum;
 use gam_math::special::{gauss_legendre, logaddexp, logistic, softplus};
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};

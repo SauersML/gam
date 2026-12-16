@@ -1,5 +1,6 @@
 pub mod bivariate_normal;
 pub mod categorical;
+pub mod compensated_sum;
 // The generic variance-function × inverse-link exponential-dispersion row
 // kernel (families.md F2/F3).
 pub mod edm_row;
@@ -41,4 +42,3 @@ mod jet_gamma_oracle_tests;
 mod jet_poisson_oracle_tests;
 pub mod quantile;
 mod double_double;
-pub mod sparse_grid;

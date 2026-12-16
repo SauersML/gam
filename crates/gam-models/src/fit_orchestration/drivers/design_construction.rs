@@ -2652,7 +2652,7 @@ fn trace_of_factored_product(
             .mapv_inplace(|v| v * scale);
     }
     let scaled = penalty_root.dot(&covariance_factor);
-    let mut trace = gam_math::sparse_grid::CompensatedSum::default();
+    let mut trace = gam_math::compensated_sum::CompensatedSum::default();
     for value in scaled.iter() {
         let term = value * value;
         if !term.is_finite() {
@@ -2747,7 +2747,7 @@ fn exact_bounded_edf(
     let mut edf_by_block = Vec::with_capacity(penalties.len());
     // Raw per-block penalty trace tr_kk = λ_kk·tr(H⁻¹S_kk) (issue #1219).
     let mut penalty_block_trace = Vec::with_capacity(penalties.len());
-    let mut trace_sum = gam_math::sparse_grid::CompensatedSum::default();
+    let mut trace_sum = gam_math::compensated_sum::CompensatedSum::default();
 
     for (k, ps) in penalties.iter().enumerate() {
         let lambda_k = lambdas[k];

@@ -5,7 +5,7 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatRef, Par, Side};
 use gam_linalg::faer_ndarray::{FaerLinalgError, FaerQr, FaerSvd};
 use gam_linalg::matrix::symmetrize_in_place;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::compensated_sum::CompensatedSum;
 use ndarray::{ArcArray2, Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::{BTreeMap, HashSet};

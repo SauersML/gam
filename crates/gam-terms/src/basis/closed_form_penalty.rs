@@ -6,7 +6,7 @@
 //! `super::` references resolve to the parent `basis` module's Duchon
 //! partial-fraction helpers.
 
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::compensated_sum::CompensatedSum;
 use gam_math::special::binomial_coefficient_f64 as binomial_f64;
 use statrs::function::gamma::{gamma as gamma_fn, ln_gamma};
 use std::sync::OnceLock;

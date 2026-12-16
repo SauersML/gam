@@ -1278,7 +1278,7 @@ fn hybrid_partial_fraction_value(d: usize, a: usize, b: usize, kappa: f64, r: f6
     let kappa_sq = kappa * kappa;
 
     // A_j = (-1)^{a-j} · C(a+b-j-1, a-j) · κ^{-2(a+b-j)}, j = 1..a
-    let mut sum = gam_math::sparse_grid::CompensatedSum::default();
+    let mut sum = gam_math::compensated_sum::CompensatedSum::default();
     for j in 1..=a {
         let sign = if (a - j).is_multiple_of(2) { 1.0 } else { -1.0 };
         let binom = gam_math::special::binomial_coefficient_f64(a + b - j - 1, a - j);
