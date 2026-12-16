@@ -1,0 +1,164 @@
+//! `shape=` smooths of one covariate: the fit succeeds, has the shape, and still
+//! follows the data (#509, #1191, #1786, #2601, #2705).
+
+use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum};
+use gam::test_support::rng::{Distributions, TestRng};
+use gam::{FitConfig, StandardFitResult, init_parallelism};
+use std::f64::consts::PI;
+
+const SHAPES: [&str; 4] = ["monotone_increasing", "monotone_decreasing", "convex", "concave"];
+
+/// Fit `y ~ s(x, <options>)`; also the linear predictor on `points` even points.
+fn fit(
+    [x, y]: &[Vec<f64>; 2],
+    options: &str,
+    config: &FitConfig,
+    points: usize,
+) -> (StandardFitResult, Vec<f64>) {
+    init_parallelism();
+    let formula = format!("y ~ s(x{options})");
+    let fit = fit_standard(&formula, &dataset(&[("x", x), ("y", y)]), config);
+    let curve = eta_at(&fit, 2, &[(0, &grid(points))]);
+    assert!(curve.iter().all(|value| value.is_finite()), "`{formula}` is not finite");
+    (fit, curve)
+}
+
+fn curve(data: &[Vec<f64>; 2], options: &str, config: &FitConfig, points: usize) -> Vec<f64> {
+    fit(data, options, config, points).1
+}
+
+fn range(curve: &[f64]) -> f64 {
+    curve.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - curve.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+/// The shape holds up to rounding at the given scale of the curve.
+fn assert_shape(shape: &str, curve: &[f64], scale: f64) {
+    let (order, sign, slack) = match shape {
+        "monotone_increasing" => (1, 1.0, 1e-6),
+        "monotone_decreasing" => (1, -1.0, 1e-6),
+        "convex" => (2, 1.0, 1e-5),
+        "concave" => (2, -1.0, 1e-5),
+        _ => panic!("unknown shape {shape}"),
+    };
+    for w in curve.windows(order + 1) {
+        let difference = if order == 1 { w[1] - w[0] } else { w[2] - 2.0 * w[1] + w[0] };
+        assert!(sign * difference >= -slack * scale.max(1.0), "{shape}: difference {difference:e}");
+    }
+}
+
+/// The free fit goes up and down by its whole range. A monotone fit has to stay up
+/// at the edge where the free one is down; a constraint that is dropped does not.
+#[test]
+fn monotone_shapes_bind_on_a_hump() {
+    let data = noisy_curve(400, 11, 0.05, |x| (PI * x).sin());
+    let gaussian = FitConfig::default();
+    let free = curve(&data, ", k=12", &gaussian, 101);
+    let size = range(&free);
+    assert!(size > 0.5, "the free fit has range {size}");
+    for (shape, sign, edge) in [("monotone_increasing", 1.0, 100), ("monotone_decreasing", -1.0, 0)] {
+        let against: f64 = free.windows(2).map(|w| (sign * (w[0] - w[1])).max(0.0)).sum();
+        assert!(against > 0.5 * size, "the free fit is already {shape}");
+        let fit = curve(&data, &format!(", k=12, shape={shape}"), &gaussian, 101);
+        assert_shape(shape, &fit, size);
+        assert!(range(&fit) > 0.5, "{shape}: flat, range {}", range(&fit));
+        let gap = fit[edge] - free[edge];
+        assert!(gap > 0.25 * size, "{shape} did not bind: gap {gap} at the edge");
+    }
+}
+
+/// `x²` already has the shape, so the constrained fit is as close to it as the
+/// free one. The level belongs to the intercept and is left out.
+#[test]
+fn a_shape_the_data_have_costs_no_accuracy() {
+    for (seed, shape) in [(3, "monotone_increasing"), (7, "convex")] {
+        let data = noisy_curve(400, seed, 0.05, |x| x * x);
+        let error = |curve: &[f64]| {
+            let gaps: Vec<f64> = grid(101).iter().zip(curve).map(|(x, y)| y - x * x).collect();
+            let level = gaps.iter().sum::<f64>() / 101.0;
+            (gaps.iter().map(|gap| (gap - level).powi(2)).sum::<f64>() / 101.0).sqrt()
+        };
+        let gaussian = FitConfig::default();
+        let free = curve(&data, ", k=12", &gaussian, 101);
+        let fit = curve(&data, &format!(", k=12, shape={shape}"), &gaussian, 101);
+        assert_shape(shape, &fit, range(&free));
+        let (free, fit) = (error(&free), error(&fit));
+        assert!(free < 0.05, "the free fit misses by {free}");
+        assert!(fit <= 1.10 * free, "{shape}: misses by {fit}, the free fit by {free}");
+    }
+}
+
+/// These fits once stopped at a leave-one-out score that was not finite (#1191), at the
+/// moments of the constrained posterior and in the correction for the smoothing
+/// parameters (#2601), and they published negative variances (#2705).
+#[test]
+fn every_shape_fits_rising_data_with_the_default_basis() {
+    let gaussian = FitConfig::default();
+    let mut corrected = 0;
+    for data in [
+        noisy_curve(400, 11, 0.05, f64::sqrt),
+        noisy_curve(300, 5, 0.1, |x| 2.0 * x),
+    ] {
+        let size = range(&curve(&data, "", &gaussian, 201));
+        assert!(size > 0.5, "the free fit has range {size}");
+        for shape in SHAPES {
+            let (fit, curve) = fit(&data, &format!(", shape={shape}"), &gaussian, 201);
+            assert_shape(shape, &curve, size);
+            let (flat, own) = (shape == "monotone_decreasing", range(&curve));
+            assert!(flat || own > 0.5 * size, "{shape}: range {own}, free {size}");
+            let fit = &fit.fit;
+            corrected += usize::from(fit.covariance_corrected.is_some());
+            let conditional = fit.covariance_conditional.as_ref().expect("a covariance");
+            for covariance in [Some(conditional), fit.covariance_corrected.as_ref()].into_iter().flatten() {
+                assert!(covariance.diag().iter().all(|&v| v >= 0.0), "{shape}: a negative variance");
+                let scale = covariance.iter().fold(1.0_f64, |a, v| a.max(v.abs()));
+                let rounding = 64.0 * covariance.nrows() as f64 * f64::EPSILON * scale;
+                let (least, _) = spectrum(covariance);
+                assert!(least >= -rounding, "{shape}: a covariance has the eigenvalue {least:e}");
+            }
+        }
+    }
+    assert!(corrected > 0, "no fit has a covariance corrected for the smoothing parameters");
+}
+
+/// Many zero counts take the working weights of a log link to nothing. The fit then
+/// stopped at coefficients that broke the constraint and returned them. The problem
+/// has a finite optimum, so a refusal is no better. The Gaussian fits show that the
+/// constraint itself is right.
+#[test]
+fn low_counts_keep_the_shape_1786() {
+    let counts = |n: usize, log_mean: fn(f64) -> f64| {
+        let mut rng = TestRng::new(0);
+        let x = grid(n);
+        let y: Vec<f64> = x.iter().map(|&x| rng.poisson(log_mean(x).exp()) as f64).collect();
+        assert!(y.iter().filter(|&&y| y == 0.0).count() >= 20, "too few zero counts");
+        [x, y]
+    };
+    let rising = counts(200, |x| -1.0 + 2.0 * x);
+    let hump = counts(120, |x| -3.0 + 3.0 * (PI * x).sin());
+    for (data, basis, family) in [
+        (&rising, "", "poisson"),
+        (&rising, "", "gaussian"),
+        (&rising, ", k=10", "poisson"),
+        (&rising, ", k=10", "gaussian"),
+        (&hump, ", k=15", "poisson"),
+    ] {
+        let options = format!("{basis}, shape=monotone_increasing");
+        let fit = curve(data, &options, &config(family), 600);
+        assert_shape("monotone_increasing", &fit, range(&fit));
+    }
+}
+
+/// The store of earlier fits is there for speed. The concave constraint binds hard
+/// here, and a fit that started from the store ended elsewhere than one without.
+#[test]
+fn a_warm_start_does_not_change_a_concave_fit() {
+    let folder = tempfile::tempdir().expect("tempdir");
+    let config = FitConfig::default().with_persistent_warm_start_root(folder.path().join("warm"));
+    let x = grid(800);
+    let y = x.iter().map(|x| (3.0 * PI * x).sin()).collect();
+    let data = [x, y];
+    let [cold, warm] = [(); 2].map(|()| curve(&data, ", k=12, shape=concave", &config, 401));
+    let gap = cold.iter().zip(&warm).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(gap <= 2e-3, "the second fit differs by {gap}");
+}

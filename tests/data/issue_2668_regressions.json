@@ -46,7 +46,7 @@
   },
   {
     "original": "misc::monotone_shape_binding_constraint::monotone_increasing_shape_binds_on_non_monotone_data",
-    "test": "monotone_increasing_shape_binds_on_non_monotone_data",
+    "test": "monotone_shapes_bind_on_a_hump",
     "harness": "suite"
   },
   {
@@ -56,7 +56,7 @@
   },
   {
     "original": "misc::shape_constrained_alo_seed_validation_aborts_1191::shape_constrained_smooths_fit_without_alo_seed_validation_abort",
-    "test": "shape_constrained_smooths_fit_without_alo_seed_validation_abort",
+    "test": "every_shape_fits_rising_data_with_the_default_basis",
     "harness": "suite"
   },
   {

@@ -10,12 +10,40 @@ use gam::data::EncodedDataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::cli_harness::run_or_panic;
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
 };
+use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::{Array2, ArrayView1};
 use std::path::Path;
 use std::process::Command;
+
+/// `n` even points from 0 to 1.
+pub(crate) fn grid(n: usize) -> Vec<f64> {
+    (0..n).map(|i| i as f64 / (n - 1) as f64).collect()
+}
+
+/// `n` sorted uniform points and `truth` there plus normal noise of size `sd`.
+pub(crate) fn noisy_curve(
+    n: usize,
+    seed: u64,
+    sd: f64,
+    truth: impl Fn(f64) -> f64,
+) -> [Vec<f64>; 2] {
+    let mut rng = TestRng::new(seed);
+    let mut x: Vec<f64> = (0..n).map(|_| rng.unit()).collect();
+    x.sort_by(f64::total_cmp);
+    let y = x.iter().map(|&x| truth(x) + sd * rng.normal()).collect();
+    [x, y]
+}
+
+/// The least and the greatest eigenvalue of a symmetric matrix.
+#[track_caller]
+pub(crate) fn spectrum(matrix: &Array2<f64>) -> (f64, f64) {
+    let (values, _) = matrix.eigh(faer::Side::Lower).expect("eigenvalues");
+    values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
+}
 
 /// The default configuration with `family` named.
 pub(crate) fn config(family: &str) -> FitConfig {

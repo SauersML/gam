@@ -54,7 +54,6 @@ fn init() {
 use gam::test_support::rng::TestRng;
 
 #[inline]
-#[inline]
 fn next_gamma_alpha_ge_one(rng: &mut TestRng, alpha: f64, scale: f64) -> f64 {
     assert!(alpha >= 1.0);
     let d = alpha - 1.0 / 3.0;

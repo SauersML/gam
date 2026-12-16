@@ -70,10 +70,6 @@ pub(crate) fn interior_row(rng: &mut CalibrationRng, n: usize) -> usize {
     n / 10 + pick(rng, n - 2 * (n / 10))
 }
 
-pub(crate) fn grid(n: usize) -> Vec<f64> {
-    (0..n).map(|i| i as f64 / (n - 1) as f64).collect()
-}
-
 /// A random sine, slow enough on [0, 1] for a penalized smooth to follow.
 pub(crate) fn wave(
     rng: &mut CalibrationRng,

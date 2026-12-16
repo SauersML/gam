@@ -49,8 +49,6 @@ fn init() {
 
 use gam::test_support::rng::TestRng;
 
-#[inline]
-#[inline]
 /// Standard Weibull(shape) variate: `(-ln U)^(1/shape)`. Matches numpy's
 /// `Generator.weibull(a)`, which is what the Python fixture draws.
 #[inline]

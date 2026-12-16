@@ -2,10 +2,10 @@
 //! observation (#1870, #1871, #1875, #1878, #1891).
 
 use crate::common::coverage::{
-    Interval, LEVELS, assert_coverage, grid, interior_row, pick, smooth, wave,
+    Interval, LEVELS, assert_coverage, interior_row, pick, smooth, wave,
 };
 use crate::common::{
-    cli_fit, cli_predict, config, dataset, fit_standard, read_column, write_csv,
+    cli_fit, cli_predict, config, dataset, fit_standard, grid, read_column, write_csv,
 };
 use csv::StringRecord;
 use gam::families::multinomial::{

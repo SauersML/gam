@@ -51,12 +51,8 @@ const N: usize = 5_000;
 /// columns = 14 raw columns — identical to production.
 const CENTERS: usize = 10;
 
-// ── PRNG ──────────────────────────────────────────────────────────────────────
-
 use gam::test_support::rng::TestRng;
 
-#[inline]
-#[inline]
 // ── synthetic dataset ─────────────────────────────────────────────────────────
 
 /// Build a survival dataset that mirrors the large-scale shape:

@@ -1,8 +1,8 @@
 //! Coverage of the survival probabilities a prediction reports with an
 //! uncertainty (#1869, #1870, #1871, #1891).
 
-use crate::common::coverage::{Interval, LEVELS, assert_coverage, between, grid, interior_row, smooth};
-use crate::common::{cli_fit, cli_predict, dataset, read_column, write_csv};
+use crate::common::coverage::{Interval, LEVELS, assert_coverage, between, interior_row, smooth};
+use crate::common::{cli_fit, cli_predict, dataset, grid, read_column, write_csv};
 use gam::families::survival::predict::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,

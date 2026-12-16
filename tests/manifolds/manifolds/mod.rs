@@ -28,6 +28,5 @@ mod bug_hunt_2351_constant_curvature_translation_sensitive;
 mod bug_hunt_sphere_frechet_mean_not_minimizer_on_great_circle;
 mod bug_hunt_sphere_sobolev_general_rotation_invariant;
 mod owed_1404;
-mod owed_1422;
+mod duchon_penalties_are_positive_semidefinite;
 mod owed_1423;
-mod owed_1424;
