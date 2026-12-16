@@ -66,6 +66,27 @@ pub(crate) fn joint_rho_resolvability_domain(
     (lower, upper)
 }
 
+/// [`joint_rho_resolvability_domain`] for a search that starts from `incumbent`. The ridge of a
+/// very steep linear term keeps the room it had there
+/// ([`lower_past_energy`](gam_solve::estimate::rho_domain::lower_past_energy)).
+fn joint_rho_domain_around(
+    incumbent: &UnifiedFitResult,
+    design: &DesignMatrix,
+    penalties: &[gam_terms::smooth::BlockwisePenalty],
+    rho_dim: usize,
+) -> (Array1<f64>, Array1<f64>) {
+    let (mut lower, upper) = joint_rho_resolvability_domain(design, penalties, rho_dim);
+    // A family without one dispersion has no variance that an energy could be added to.
+    if let Ok(variance) = incumbent.dispersion_phi() {
+        for (edge, penalty) in lower.iter_mut().zip(penalties) {
+            let beta = incumbent.beta.slice(s![penalty.col_range.clone()]);
+            let energy = beta.dot(&penalty.local.dot(&beta));
+            *edge = gam_solve::estimate::rho_domain::lower_past_energy(*edge, variance, energy);
+        }
+    }
+    (lower, upper)
+}
+
 /// The ρ domain of an exact-joint search over a custom family's blocks realized
 /// at the seed: the #2812 law `fit_custom_family` applies to those same blocks
 /// ([`per_block_resolvability_rho_domain`](crate::custom_family::per_block_resolvability_rho_domain)),
@@ -575,7 +596,7 @@ fn exact_joint_spatial_seed(
     // where its search stopped (#2954).
     let rho_seed = best.fit.search_seed_log_lambdas();
     let (rho_lower, rho_upper) =
-        joint_rho_resolvability_domain(&best.design.design, &best.design.penalties, rho_dim);
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim);
     let setup = ExactJointHyperSetup::new(
         rho_seed,
         rho_lower,
@@ -5064,13 +5085,10 @@ fn try_exact_joint_latent_coord_optimization(
     // incumbent's own design and penalties (#2812), the domain every other
     // exact-joint route derives, and the incumbent's seed is projected into it
     // (#4265).
+    let rho_seed = theta0.slice(s![..rho_dim]).to_owned();
     let (rho_lower, rho_upper) =
-        joint_rho_resolvability_domain(&best.design.design, &best.design.penalties, rho_dim);
-    let rho_seed = ExactJointHyperSetup::project_rho_seed(
-        theta0.slice(s![..rho_dim]).to_owned(),
-        &rho_lower,
-        &rho_upper,
-    );
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim);
+    let rho_seed = ExactJointHyperSetup::project_rho_seed(rho_seed, &rho_lower, &rho_upper);
     theta0.slice_mut(s![..rho_dim]).assign(&rho_seed);
     lower.slice_mut(s![..rho_dim]).assign(&rho_lower);
     upper.slice_mut(s![..rho_dim]).assign(&rho_upper);

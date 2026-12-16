@@ -81,52 +81,6 @@ impl GamlssLambdaLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct GamlssBetaLayout {
-    pub(crate) pt: usize,
-    pub(crate) pls: usize,
-    pub(crate) pw: usize,
-}
-
-impl GamlssBetaLayout {
-    pub(crate) fn withwiggle(pt: usize, pls: usize, pw: usize) -> Self {
-        Self { pt, pls, pw }
-    }
-
-    pub(crate) fn total(self) -> usize {
-        self.pt + self.pls + self.pw
-    }
-
-    pub(crate) fn split_three(
-        self,
-        flat: &Array1<f64>,
-        context: &str,
-    ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-        if flat.len() != self.total() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "{context} length mismatch: got {}, expected {}",
-                    flat.len(),
-                    self.total()
-                ),
-            }
-            .into());
-        }
-        Ok((
-            flat.slice(s![0..self.pt]).to_owned(),
-            flat.slice(s![self.pt..self.pt + self.pls]).to_owned(),
-            flat.slice(s![self.pt + self.pls..self.total()]).to_owned(),
-        ))
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct FamilyMetadata {
-    pub name: &'static str,
-    pub parameternames: &'static [&'static str],
-    pub parameter_links: &'static [ParameterLink],
-}
-
 pub(crate) const DEFAULT_GAUGE_PRIORITY: u8 = 100;
 
 pub(crate) const LINK_WIGGLE_GAUGE_PRIORITY: u8 = 80;
@@ -1358,9 +1312,8 @@ mod binomial_mean_wiggle_saved_frame_tests {
 ///     [X B⊥]ᵀ diag(m₂) [X B⊥] + penalties,      m₂ = ∂²(−ℓ)/∂q²
 /// ```
 ///
-/// — see [`BinomialMeanWiggleFamily::bmw_static_hessian_operator`], whose
-/// frozen arm has `dq_dq0 = 1` and `basis_d1 = 0`, collapsing its four row
-/// coefficients to `m₂` in every block. Its cross block is `Xᵀ diag(m₂) B⊥`,
+/// — see [`MeanWiggleRow`], which the frozen arm gives slope one and no further
+/// Taylor coefficient, leaving `m₂` in every block. Its cross block is `Xᵀ diag(m₂) B⊥`,
 /// and `W = diag(m₂)` makes that **zero by construction**. The two blocks are
 /// then exactly decoupled in the curvature the solve reads, which is what
 /// de-aliasing was for.
@@ -2428,8 +2381,8 @@ pub(crate) fn fit_binomial_mean_wiggle(
         let b_full = family.wiggle_design(frozen.view())?;
         let mut curvature = Array1::<f64>::zeros(n);
         for row in 0..n {
-            let (_, m2, _) =
-                family.neglog_q_derivatives(family.y[row], family.weights[row], working_q[row])?;
+            let (y, weight) = (family.y[row], family.weights[row]);
+            let [_, m2, ..] = family.loss_derivatives(y, weight, working_q[row], false)?;
             curvature[row] = if m2.is_finite() && m2 > 0.0 { m2 } else { 0.0 };
         }
         let (alias, bda) = dealias_warp_against_mean_block(&x_dense, &b_full, &curvature)?;
@@ -4425,7 +4378,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     //
     // Spatial log-kappa coordinates are ψ (design-moving) dimensions because
     // they rebuild the spatial basis and penalties at each outer proposal.
-    let analytic_outer_hessian_available = true;
     let problem = gam_solve::rho_optimizer::OuterProblem::new(theta_dim)
         .with_problem_size(
             y.len(),
@@ -4436,11 +4388,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         // encodings, so the statistical resolution counts Σw, not rows (#3192).
         .with_information_count(weights.sum())
         .with_gradient(Derivative::Analytic)
-        .with_hessian(if analytic_outer_hessian_available {
-            DeclaredHessianForm::Either
-        } else {
-            DeclaredHessianForm::Unavailable
-        })
+        .with_hessian(DeclaredHessianForm::Either)
         // #2359: the family gradient consumes derivatives through order three;
         // reserve its order-four Hessian for the terminal mint certificate.
         .with_prefer_gradient_only(true)
@@ -4474,8 +4422,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
                 inner_beta_hint: None,
             });
         }
-        let need_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian)
-            && analytic_outer_hessian_available;
+        let need_hessian = matches!(order, OuterEvalOrder::ValueGradientHessian);
         // The evaluator's contract is "produce the criterion at THIS theta",
         // so its refusals are per-theta refusals. `InvalidInput` says the
         // opposite to `is_trial_point_infeasible`, and the outer boundary then
@@ -4531,15 +4478,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             Ok(eval.objective)
         },
         |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            eval_outer(
-                state,
-                theta,
-                if analytic_outer_hessian_available {
-                    OuterEvalOrder::ValueGradientHessian
-                } else {
-                    OuterEvalOrder::ValueAndGradient
-                },
-            )
+            eval_outer(state, theta, OuterEvalOrder::ValueGradientHessian)
         },
         |state: &mut MeanWiggleOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
             eval_outer(state, theta, order)

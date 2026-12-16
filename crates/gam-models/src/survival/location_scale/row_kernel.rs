@@ -6253,7 +6253,7 @@ mod index_derivative_lowering_tests {
 }
 
 #[cfg(test)]
-mod patterned_order2_perf_tests {
+mod row_order2_perf_tests {
     /// MOVED here from the crate body by the ban rule: `#[cfg(test)]` on a
     /// bare `fn` under `src/` is a dead_code-lint escape hatch and aborts the ROOT
     /// build.rs, which fails EVERY root-crate target. Its only caller is `hand_fused`
@@ -6605,53 +6605,6 @@ mod patterned_order2_perf_tests {
     use gam_math::jet_scalar::Order2;
     use gam_math::nested_dual::JetField;
 
-    /// The exact structural Hessian support of [`sls_row_nll`]. The likelihood is a
-    /// sum of three univariate outer functions of:
-    ///
-    /// - `u0`, depending on primaries `{0,4,7}`;
-    /// - `u1`, depending on `{1,3,6}`;
-    /// - `g`, depending on `{1,2,3,5,8}`, plus the linear `eta_ls_exit` term.
-    ///
-    /// Their symmetric pair union contains 24 channels. This pattern is an
-    /// execution schedule for the same generic row expression, not a derivative
-    /// formula.
-    #[derive(Clone, Copy, Debug)]
-    struct SlsHessianPattern;
-
-    const SLS_HESSIAN_PAIRS: [(usize, usize); 24] = [
-        (0, 0),
-        (0, 4),
-        (0, 7),
-        (1, 1),
-        (1, 2),
-        (1, 3),
-        (1, 5),
-        (1, 6),
-        (1, 8),
-        (2, 2),
-        (2, 3),
-        (2, 5),
-        (2, 8),
-        (3, 3),
-        (3, 5),
-        (3, 6),
-        (3, 8),
-        (4, 4),
-        (4, 7),
-        (5, 5),
-        (5, 8),
-        (6, 6),
-        (7, 7),
-        (8, 8),
-    ];
-
-    impl gam_math::jet_scalar::HessianPattern<SLS_ROW_K, 24> for SlsHessianPattern {
-        const PAIRS: [(usize, usize); 24] = SLS_HESSIAN_PAIRS;
-        const PAIR_BITS: [[u128; SLS_ROW_K]; SLS_ROW_K] =
-            gam_math::jet_scalar::hessian_pair_bits(Self::PAIRS);
-    }
-
-    type SlsOrder2 = gam_math::jet_scalar::PatternedOrder2<SlsHessianPattern, SLS_ROW_K, 24>;
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     /// A censored FAR-TAIL row whose `u1` coefficient stack is EXACTLY zero
@@ -6930,41 +6883,6 @@ mod patterned_order2_perf_tests {
         }
     }
 
-    fn patterned(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        let vars: [SlsOrder2; SLS_ROW_K] =
-            std::array::from_fn(|axis| SlsOrder2::variable(p[axis], axis));
-        let out = sls_row_nll(&vars, kernel).expect("patterned row NLL");
-        (out.value(), out.g(), out.h())
-    }
-
-    /// Same generic row program as [`patterned`], with literal identity seeds.
-    /// This exposes every structural dependency mask as a compile-time constant
-    /// after inlining, instead of asking LLVM to unroll `array::from_fn` before
-    /// sparse-jet propagation. It is kept as a separate benchmark variant until
-    /// the generated code and release timing establish whether that distinction
-    /// matters on the production compiler profile.
-    fn patterned_literal_seeds(
-        p: &[f64; SLS_ROW_K],
-        kernel: &SurvivalExactRowKernel,
-    ) -> (f64, [f64; 9], [[f64; 9]; 9]) {
-        let vars: [SlsOrder2; SLS_ROW_K] = [
-            SlsOrder2::variable(p[0], 0),
-            SlsOrder2::variable(p[1], 1),
-            SlsOrder2::variable(p[2], 2),
-            SlsOrder2::variable(p[3], 3),
-            SlsOrder2::variable(p[4], 4),
-            SlsOrder2::variable(p[5], 5),
-            SlsOrder2::variable(p[6], 6),
-            SlsOrder2::variable(p[7], 7),
-            SlsOrder2::variable(p[8], 8),
-        ];
-        let out = sls_row_nll(&vars, kernel).expect("literal-seeded patterned row NLL");
-        (out.value(), out.g(), out.h())
-    }
-
     fn compiled(
         p: &[f64; SLS_ROW_K],
         kernel: &SurvivalExactRowKernel,
@@ -7098,8 +7016,6 @@ mod patterned_order2_perf_tests {
     fn release_measure_sls_compiled_vs_strongest_hand_932() {
         let (p, kernel) = fixture();
         let want = dense(&p, &kernel);
-        let got = patterned(&p, &kernel);
-        let literal_seed_result = patterned_literal_seeds(&p, &kernel);
         let compiled_result = compiled(&p, &kernel);
         let generated_full_result = sls_row_vgh_generated(&p, &kernel);
         let hand_result = hand(&p, &kernel);
@@ -7111,19 +7027,11 @@ mod patterned_order2_perf_tests {
                 "{label}: {a:+.16e} vs {b:+.16e}"
             );
         };
-        close(got.0, want.0, "value");
-        close(literal_seed_result.0, want.0, "literal-seed value");
         close(compiled_result.0, want.0, "compiled value");
         close(generated_full_result.0, want.0, "generated-full value");
         close(hand_result.0, want.0, "hand value");
         close(hand_fused_result.0, want.0, "fused-hand value");
         for i in 0..SLS_ROW_K {
-            close(got.1[i], want.1[i], &format!("gradient[{i}]"));
-            close(
-                literal_seed_result.1[i],
-                want.1[i],
-                &format!("literal-seed gradient[{i}]"),
-            );
             close(
                 compiled_result.1[i],
                 want.1[i],
@@ -7141,12 +7049,6 @@ mod patterned_order2_perf_tests {
                 &format!("fused-hand gradient[{i}]"),
             );
             for j in 0..SLS_ROW_K {
-                close(got.2[i][j], want.2[i][j], &format!("Hessian[{i},{j}]"));
-                close(
-                    literal_seed_result.2[i][j],
-                    want.2[i][j],
-                    &format!("literal-seed Hessian[{i},{j}]"),
-                );
                 close(
                     compiled_result.2[i][j],
                     want.2[i][j],

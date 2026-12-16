@@ -437,10 +437,13 @@
   held only the error of the population part, so more groups made it narrower and worse, and under
   a curved link the prediction was the value of an average group instead of the average over
   groups. The effect is now `N(0, σ_b²)` with the fitted variance between groups, the law
-  `extend_with_group` gives a level that is added by hand. Standard models only; docs/formulas.md
-  names the cases that still leave the variance out. The variance that measure-jet terms add away from their data now reaches the
-  mean under a curved link too, not only the interval. A fit with such a term and a shape
-  constraint refused every interval; it now gives one without that variance.
+  `extend_with_group` gives a level that is added by hand. In simulated Gaussian data a 95 %
+  interval covers the mean of 91 % of new groups after 20 groups of 10 rows, and of 94 to 95 %
+  with random slopes after 40 groups of 15 rows. Standard models only; docs/formulas.md names the
+  cases that still leave the variance out.
+  The variance that measure-jet terms add away from their data now reaches the mean under a curved
+  link too, not only the interval. A fit with such a term and a shape constraint refused every
+  interval; it now gives one without that variance.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
@@ -489,14 +492,18 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **A smooth beside a very steep linear term keeps its shape.** A linear term has a penalty by
+  default. With a trend about 10,000 times the noise or more, the search stopped before that penalty
+  was weak enough, its remainder counted as noise, and `s(z)` in `y ~ x + s(z)` came out too smooth
+  or flat, without a warning. The search now goes on until the penalty no longer counts.
+
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
   smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
-  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
-  with a trend about 10,000 times the noise or more still does, because the search for its own
-  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
-  factor or random effect do count, so very small detail beside them can be lost.
+  left out of that measure, so a large one no longer flattens the smooth beside it. A steep trend
+  inside `s(x)` and large differences between the levels of a factor or random effect do count, so
+  very small detail beside them can be lost.
 
 - **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
   correction for a skewed posterior splits its integral into cells, and may put a border so close to
@@ -529,11 +536,6 @@
 - **`matern(x1, x2, x3)` fits past about 20,000 rows.** It was refused with "Indefinite penalty
   matrix". The symmetric eigensolver lost accuracy on matrices with small entries and returned a
   negative eigenvalue for a positive definite penalty. Every matrix is now decomposed at unit scale.
-
-- **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
-  correction for a skewed posterior splits its integral into cells, and may put a border so close to
-  zero that one minus it rounds to one. A check then rejected the split that the same rule had just
-  chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
@@ -3703,15 +3705,6 @@ one gate since 2026-09-08; the prefix is now the `$MSI_HOME` placeholder.
   producer records the resolved binomial likelihood and dispersion. Standard
   payload assembly rejects missing family metadata instead of substituting
   Gaussian identity.
-- **The composed-warp degree floor is the measured `C¹` degree, 4 (#2695).**
-  The floor had been raised to 5 on the reading that `∇Φ` consumes a
-  piecewise-constant `I⁗` at degree 4. Its own non-vacuity arm refused on MSI:
-  driving the production Jeffreys gradient across an event-row knot crossing,
-  the gap shrinks 99.5× for a 100× smaller straddle at degree 4 (and ≈100× at
-  5 and 6) and only 1.02× at degree 3. The required continuous basis order is
-  therefore 3, the floor is degree 4 again, the negative control measures
-  degree 3, and the ladder that produced the table (`knot_ladder_2695`) ships
-  as a fixture that prints it on every run.
 - **REML and constrained solves** (#2668, #2830, #2831, #2834, #2835, #2840,
   #2863). The final constrained face is certified after refinement; terminal
   inner accuracy is preserved and unfinished trials are classified rather than
