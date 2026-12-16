@@ -44,8 +44,24 @@ fn certify_row_summed_quadratic_2954(
     Result<OuterCriterionCertificate, EstimationError>,
     Array1<f64>,
 ) {
+    certify_beside_a_parent_2954(n_obs, theta, publishes_parts, criterion_falls, None)
+}
+
+/// The same, in a search that was offered `parent`, the certified point of an earlier fit.
+fn certify_beside_a_parent_2954(
+    n_obs: usize,
+    theta: f64,
+    publishes_parts: bool,
+    criterion_falls: bool,
+    parent: Option<f64>,
+) -> (
+    Result<OuterCriterionCertificate, EstimationError>,
+    Array1<f64>,
+) {
     let n = n_obs as f64;
     let config = OuterConfig {
+        initial_rho: parent.map(|rho| array![rho]),
+        initial_rho_is_prior_terminal_certificate: parent.is_some(),
         tolerance: OUTER_TOL_2954,
         problem_size: crate::rho_optimizer::OuterProblemSize {
             n_obs: Some(n_obs),
@@ -157,6 +173,44 @@ fn a_resolvable_decrement_is_not_published_at_any_size_the_scaled_band_admitted_
             "n={n_obs}"
         );
     }
+}
+
+/// `ρ = ±3e-4` at 2,000 rows leaves `λ̂² = n·ρ² = 1.8e-4`, inside `τ_stat = 2.5e-4`, so both
+/// points certify where the search stopped. One Newton step reaches the minimum they share,
+/// and both publish it: a fit does not depend on the side its search came from.
+#[test]
+fn a_certified_point_takes_the_newton_step_it_still_has() {
+    for theta in [3.0e-4, -3.0e-4] {
+        let (outcome, published) = certify_row_summed_quadratic_2954(2_000, theta, true, true);
+        let certificate = outcome.expect("the point certifies where it was handed over");
+        assert_eq!(published[0].abs(), 0.0, "from {theta:e}: published {:e}", published[0]);
+        let polish = certificate.newton_polish.expect("the certificate records the step");
+        assert_eq!(polish.decreases.len(), 1, "{polish:?}");
+    }
+}
+
+/// A resumed fit keeps the parent's certified point bit by bit (#3002). A search that was
+/// offered the parent's point but ended elsewhere takes the step like any other.
+#[test]
+fn only_the_parents_own_point_keeps_the_step_it_still_has() {
+    let (outcome, kept) = certify_beside_a_parent_2954(2_000, 3.0e-4, true, true, Some(3.0e-4));
+    outcome.expect("the parent's point certifies");
+    assert_eq!(kept[0].to_bits(), 3.0e-4_f64.to_bits());
+    let (outcome, moved) = certify_beside_a_parent_2954(2_000, 3.0e-4, true, true, Some(2.0e-4));
+    outcome.expect("the search's own point certifies");
+    assert_eq!(moved[0].abs(), 0.0, "published {:e}", moved[0]);
+}
+
+/// The same certified point with a criterion that rises along its Newton step. The point is
+/// certified already, so the step is not taken and the point is not refused.
+#[test]
+fn a_certified_point_stays_when_its_newton_step_raises_the_criterion() {
+    const RISING: fn(f64) -> [f64; 3] = |rho| [0.6 + 0.5 * (rho - 3.0e-4).powi(2), rho, 1.0];
+    let (outcome, published) =
+        certify_scripted_2954(2_000, 3.0e-4, (-20.0, 20.0), None, RISING, None);
+    let certificate = outcome.expect("the certified point stays certified");
+    assert_eq!(published[0].to_bits(), 3.0e-4_f64.to_bits());
+    assert!(certificate.newton_polish.is_none(), "{:?}", certificate.newton_polish);
 }
 
 /// At 2,000,000 rows the same `ρ = 5e-4` is still admitted by the removed n-anchored band
