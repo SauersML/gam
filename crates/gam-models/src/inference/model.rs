@@ -61,9 +61,11 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// has no exact spline scan any more. 44 records where the posterior of a
 /// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
 /// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision.
-/// 46 gives a multiscale measure-jet smooth its affine head, so its saved
-/// transform has rows for the head below those of the centers.
+/// coefficients and the sparse posterior precision. 46 stores no mixture of
+/// truncated laws: a constrained fit's smoothing-corrected law is one Gaussian of
+/// covariance `Σ + C`, truncated once. It also gives a multiscale measure-jet
+/// smooth its affine head, so its saved transform has rows for the head below
+/// those of the centers.
 pub const MODEL_PAYLOAD_VERSION: u32 = 46;
 
 /// Exact topology required to replay a saved survival location-scale fit.

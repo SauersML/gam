@@ -674,10 +674,10 @@ fn sample_standard(
 /// posterior `summary()` and `predict(se=True)` publish for every family.
 ///
 /// The draws target `π(β | ρ̂, y)`, whose Laplace covariance is the published
-/// conditional `Vb`. The published corrected `V_c` integrates
-/// over `ρ` — first-order `Vb + J V_ρ Jᵀ`, or the sigma-point cubature
-/// `E_ρ[φH⁻¹] + Cov_ρ[β̂(ρ)]`, which can sit below `Vb` in directions where
-/// the curvature grows with `λ`. Every draw is mapped through the linear
+/// conditional `Vb`. The published corrected `V_c` integrates over `ρ`, to first
+/// order `Vb + J V_ρ Jᵀ` or as an average over each smoothing parameter, which can
+/// sit below `Vb` in directions where the curvature grows with `λ`. Every draw is
+/// mapped through the linear
 /// optimal-transport map between the two Gaussians,
 ///
 /// ```text
