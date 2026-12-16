@@ -31,8 +31,11 @@ pub struct WorkingData<'a> {
 
 /// The internal knots `basis` needs for `data`, at least those it has: the
 /// smallest size of its nested chain, up to `limit`, from which every step up
-/// to the size of best evidence moves the curve by at most `negligible` of its
-/// posterior variance.
+/// to the size of best evidence moves the curve `f` by less than the noise of
+/// one observation, `Σ w(Δf)² ≤ φ`. The best test between two such curves on as
+/// many rows shifts by less than its own standard deviation, so these data
+/// cannot tell them apart. It is also less than one of the degrees of freedom
+/// whose noise the curve carries.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
 /// sized open B-spline of one column under `∫(f″)²`.
@@ -41,7 +44,6 @@ pub fn needed_internal_knots(
     values: ArrayView2<'_, f64>,
     limit: usize,
     data: &WorkingData<'_>,
-    negligible: f64,
 ) -> Result<Option<usize>, BasisError> {
     let SmoothBasisSpec::BSpline1D { feature_col, spec } = basis else {
         return Ok(None);
@@ -79,7 +81,7 @@ pub fn needed_internal_knots(
             let moved = curve - previous;
             (&moved * &moved * data.weights).sum()
         });
-        if step > negligible * point.scale * (point.beta.len() as f64 - point.penalized) {
+        if step > point.scale {
             run_start = size;
         }
         if point.value < best {
@@ -558,7 +560,7 @@ mod tests {
                 WorkingData { response: response.view(), weights: weights.view(), scale: None };
             let values = x.view().insert_axis(Axis(1));
             let needed =
-                needed_internal_knots(&basis, values, 700, &data, 0.02).expect("a valid basis");
+                needed_internal_knots(&basis, values, 700, &data).expect("a valid basis");
             assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
         }
     }

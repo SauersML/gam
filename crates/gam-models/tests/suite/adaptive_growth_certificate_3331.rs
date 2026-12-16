@@ -132,18 +132,16 @@ fn growth_ends_where_the_next_size_is_the_same_curve() {
     let curve = |fit: &StandardFitResult| fit.design.design.apply(&fit.fit.beta);
     let moved = |other: &StandardFitResult| {
         let (from, to) = (curve(&grown), curve(other));
-        let sum: f64 = from
-            .iter()
+        from.iter()
             .zip(&to)
             .map(|(from, to)| (to - from).powi(2) * 0.25 / (0.5 * to).cosh().powi(2))
-            .sum();
-        sum / other.fit.edf_total().expect("degrees of freedom")
+            .sum::<f64>()
     };
     let same = moved(&sized(columns));
-    assert!(same < 1e-6, "a request for {columns} columns is another curve: {same:e}");
+    assert!(same < 1e-5, "a request for {columns} columns is another curve: {same:e}");
     // The chain takes k internal knots to 2k + 1.
     let next = moved(&sized(2 * columns - 2));
-    assert!(next < 0.02, "growth ended at {columns} columns, {next} short of the next size");
+    assert!(next < 1.0, "growth ended at {columns} columns, {next} short of the next size");
     assert!(columns < 100, "growth went on to {columns} columns");
 }
 
