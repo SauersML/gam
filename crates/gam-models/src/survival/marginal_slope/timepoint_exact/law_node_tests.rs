@@ -365,7 +365,6 @@ fn anchored_flex_row_matches_finite_differences_2948() {
                     theta[primary.g],
                     Some(&bh),
                     Some(&bw),
-                    0.0,
                 )
                 .expect("row value")
         };

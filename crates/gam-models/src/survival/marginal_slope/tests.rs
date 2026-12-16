@@ -7461,16 +7461,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     };
     let neglog = |q1: f64| -> f64 {
         family
-            .row_neglog_flex_value_from_parts(
-                0,
-                q0v,
-                q1,
-                qd1v,
-                gv,
-                Some(&beta_h),
-                Some(&beta_w),
-                0.0,
-            )
+            .row_neglog_flex_value_from_parts(0, q0v, q1, qd1v, gv, Some(&beta_h), Some(&beta_w))
             .expect("row neglog")
     };
 

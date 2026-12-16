@@ -540,12 +540,7 @@ fn analytic_terms(axis: PsiAxis, frame: SlopeFrame) -> (f64, Array1<f64>, Array2
             .expect("analytic baseline ψ terms")
             .expect("a nonlinear baseline chart publishes ψ terms"),
         design_axis => {
-            let layout = CustomFamilyHyperLayout::new(
-                derivative_blocks(design_axis),
-                Vec::new(),
-                Array1::zeros(1),
-            )
-            .expect("one design ψ axis");
+            let layout = hyper_layout(design_axis);
             family
                 .psi_workspace_at(&states, layout.design_derivative_blocks(), &BlockwiseFitOptions::default())
                 .first_order_terms(0)
