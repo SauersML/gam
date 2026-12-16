@@ -2411,9 +2411,16 @@ fn finish_adaptive_spatial_fit(
                 }
                 continue;
             }
-            let improves = fit_criterion_bounds(candidate_standard)?
-                .is_some_and(|candidate| candidate.ceiling < current_bounds.floor);
-            log_refinements(&attempt, if improves { "certified better" } else { "not better" });
+            let ceiling = fit_criterion_bounds(candidate_standard)?.map(|bounds| bounds.ceiling);
+            let improves = ceiling.is_some_and(|ceiling| ceiling < current_bounds.floor);
+            let verdict = format!(
+                "{} -> {} columns, criterion at least {} -> at most {ceiling:?}: {}",
+                current_standard.design.design.ncols(),
+                candidate_standard.design.design.ncols(),
+                current_bounds.floor,
+                if improves { "certified better" } else { "not better" },
+            );
+            log_refinements(&attempt, &verdict);
             if improves {
                 accepted = Some((candidate_config, candidate));
                 break;
@@ -2445,7 +2452,7 @@ fn may_lack_fit(
 
 fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
     for AdaptiveRefinement { term_name, current, proposed, .. } in attempt {
-        log::debug!("[growth] '{term_name}' {current} -> {proposed}: {verdict}");
+        log::debug!("[growth] '{term_name}' {current} -> {proposed}, {verdict}");
     }
 }
 

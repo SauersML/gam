@@ -104,9 +104,9 @@ fn poisson_integer_weights_fit_the_replicated_rows() {
 
 const TENSOR_NOISE_SD: f64 = 0.1;
 
-/// The error of the default `te(x0, x1)` fitted to `n` rows of `x0·sin(x1)`, with a line that
-/// says what the fit ended on.
-fn line_times_sine_error(n: usize, seed: u64) -> (f64, String) {
+/// The error and the number of coefficients of the default `te(x0, x1)` fitted to `n` rows of
+/// `x0·sin(x1)`, with a line that says what the fit ended on.
+fn line_times_sine_error(n: usize, seed: u64) -> (f64, usize, String) {
     let mut rng = StdRng::seed_from_u64(seed);
     let ux = Uniform::new(-5.0, 5.0).unwrap();
     let noise = Normal::new(0.0, TENSOR_NOISE_SD).unwrap();
@@ -149,15 +149,17 @@ fn line_times_sine_error(n: usize, seed: u64) -> (f64, String) {
         certificate.criterion_error, certificate.stationarity, outcome.inference_notes.advisories
     );
     println!("{ended_on}");
-    (rmse, ended_on)
+    (rmse, width, ended_on)
 }
 
 /// A resolved surface estimates the mean far more precisely than one observation's noise; a
-/// saturated basis leaves bias of the signal's order.
+/// saturated basis leaves bias of the signal's order. The surface is a line in `x0`, so only
+/// `x1` gets a finer basis: both margins at 16 intervals would take 289 coefficients.
 #[test]
 fn default_tensor_grows_until_it_resolves_the_interaction() {
-    let (rmse, ended_on) = line_times_sine_error(3000, 0);
+    let (rmse, width, ended_on) = line_times_sine_error(3000, 0);
     assert!(rmse < 0.5 * TENSOR_NOISE_SD, "{ended_on}");
+    assert!(width < 150, "{ended_on}");
 }
 
 /// The surface is a line in `x0`, so the criterion is best with an infinite penalty on the bends
@@ -167,8 +169,8 @@ fn default_tensor_grows_until_it_resolves_the_interaction() {
 fn a_default_tensor_grows_past_a_penalty_at_its_limit() {
     let coarse: Vec<String> = (0..16)
         .map(|seed| line_times_sine_error(800, seed))
-        .filter(|(rmse, _)| *rmse >= 0.5 * TENSOR_NOISE_SD)
-        .map(|(_, ended_on)| ended_on)
+        .filter(|(rmse, width, _)| *rmse >= 0.5 * TENSOR_NOISE_SD || *width >= 150)
+        .map(|(.., ended_on)| ended_on)
         .collect();
     assert!(coarse.is_empty(), "{}", coarse.join("\n"));
 }
