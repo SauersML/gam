@@ -18,7 +18,8 @@ Supported geometries:
 | `"grassmann(k=...)"` | k-dimensional subspaces | Grassmann log map at the intrinsic mean; `n` is inferred from the column count unless supplied |
 | `"stiefel(k=...)"` | orthonormal k-frames | Stiefel tangent chart; `n` is inferred from the column count unless supplied |
 | `"poincare"` / `"poincare(curvature=-0.5)"` | hyperbolic ball with fixed negative curvature | Poincare log map; default curvature is `-1.0` |
-| `"constant_curvature"` | learned constant-curvature family | REML/evidence estimates curvature and reports the spherical / flat / hyperbolic verdict |
+| `"constant_curvature(kappa=-1)"` | space of constant curvature, of any sign | stereographic chart around the mean |
+| `"constant_curvature"` | the same with the curvature estimated, for a formula without terms | reports the spherical / flat / hyperbolic verdict |
 
 For simplex responses, the base point is the Aitchison Fréchet mean
 (the closed componentwise geometric mean). For spherical responses, the
@@ -57,8 +58,10 @@ you pass an explicit `fisher_rao_w=` residual metric. For a reference-free
 simplex fit, prefer the default CLR representation (or ILR): both are already
 Aitchison-isometric (`G = I`), so the fit is invariant to the coordinate choice.
 
-`response_geometry="constant_curvature"` first estimates `kappa_hat` from the
-responses, then fits and predicts on `constant_curvature(dim=D,kappa=kappa_hat)`.
+`response_geometry="constant_curvature"` with the formula `y ~ 1` estimates
+`kappa_hat` from the spread of the responses, then fits and predicts on
+`constant_curvature(dim=D,kappa=kappa_hat)`. With predictors that spread is not
+noise alone, so such a fit asks for the curvature by name.
 `model.summary()["curvature"]` carries `kappa_hat`, the profile CI, the
 flatness LR test, and the verdict — plus the two PROVENANCE fields that decide
 how much of it you may read:
