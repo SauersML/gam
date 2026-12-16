@@ -28,8 +28,11 @@
   transformation or Weibull fit: the likelihood read zero columns for it, while prediction read
   the real ones. A saved model of these two kinds that carries one is refused when it is loaded. A
   transformation fit already has a penalized monotone spline in log time beside its
-  `baseline_target`, and so has a location-scale fit with a smooth `noise_formula`; a Weibull fit
-  that needs more than a Weibull baseline is `survival_likelihood="transformation"`.
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. In a location-scale fit the term did act: with a constant
+  scale it was the only way to estimate the time warp. But the saved model kept none of the term's
+  knots. That model is no longer offered: a location-scale fit estimates its warp when a
+  `noise_formula` lets the scale vary, and with a constant scale the warp is fixed at log time.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had

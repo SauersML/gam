@@ -152,8 +152,9 @@ It accepts the same options as `linkwiggle(...)`: `internal_knots`,
 The other likelihoods refuse it. A `"transformation"` fit already carries a
 penalized monotone spline in log time beside its `baseline_target`, and is
 also the fit to use when a `"weibull"` baseline is too stiff. A
-`"location-scale"` fit with a smooth `noise_formula` estimates such a spline as
-its time warp.
+`"location-scale"` fit estimates such a spline as its time warp when a
+`noise_formula` lets the scale vary. With a constant scale the warp is fixed at
+log time.
 
 ## Left truncation and the baseline time anchor
 

@@ -183,7 +183,7 @@ fn refuse_what_the_likelihood_does_not_read(
             "; for a baseline that departs from a Weibull use survival_likelihood='transformation'"
         }
         LocationScale => {
-            "; with a smooth noise_formula its time warp already is a penalized monotone spline"
+            "; to estimate its time warp, as a penalized monotone spline, let the scale vary with noise_formula"
         }
         _ => "",
     };
@@ -651,7 +651,7 @@ impl<'a> SurvivalModel<'a, '_> {
                     "survival location-scale: baseline_target='{}' has no parameter in this \
                      likelihood. With a constant scale the fit replaces its time warp with \
                      -log t on the location channel and reads no time offset. Drop the target, \
-                     or fit a smooth scale (noise_formula) so a warp is estimated",
+                     or let the scale vary (noise_formula) so a warp is estimated",
                     survival_baseline_targetname(target)
                 ),
             });

@@ -2921,8 +2921,8 @@ fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     for (likelihood, noise, instead) in [
         ("transformation", None, "already carries a penalized monotone spline"),
         ("weibull", None, "use survival_likelihood='transformation'"),
-        ("location-scale", None, "already is a penalized monotone spline"),
-        ("location-scale", Some("x"), "already is a penalized monotone spline"),
+        ("location-scale", None, "let the scale vary with noise_formula"),
+        ("location-scale", Some("x"), "let the scale vary with noise_formula"),
     ] {
         let err =
             request(likelihood, noise, None).expect_err("a term the fit does not read is refused");
