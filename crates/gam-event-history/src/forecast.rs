@@ -174,6 +174,19 @@ pub struct HistoryForecastRequest<'a> {
     pub future: &'a [FutureSegment],
 }
 
+impl<'a> ForecastRequest<'a> {
+    /// The same request with the training cohort's covariate rows.
+    fn on(&self, cohort: &'a EventHistoryCohort) -> HistoryForecastRequest<'a> {
+        HistoryForecastRequest {
+            history: self.history,
+            covariates: cohort.covariates.view(),
+            horizons: self.horizons,
+            future: self.future,
+            stratum: self.stratum,
+        }
+    }
+}
+
 /// A forecast: per horizon, the probability that no terminal event has
 /// fired, and the expected count of every mark (its cumulative incidence
 /// when terminal, its first-occurrence probability when once-only), each
@@ -939,16 +952,7 @@ pub fn forecast(
     cohort: &EventHistoryCohort,
     request: &ForecastRequest<'_>,
 ) -> Result<Forecast, EventHistoryError> {
-    let model = fit.prediction_model(cohort)?;
-    forecast_on_table(
-        &model,
-        &model.fitted,
-        cohort.covariates.view(),
-        request.history,
-        request.stratum,
-        request.horizons,
-        request.future,
-    )
+    forecast_history(fit, cohort, &request.on(cohort))
 }
 
 /// Forecast any history beyond its exit: a subject that was not in the
@@ -964,7 +968,8 @@ pub fn forecast_history(
     cohort: &EventHistoryCohort,
     request: &HistoryForecastRequest<'_>,
 ) -> Result<Forecast, EventHistoryError> {
-    history_forecast(&fit.prediction_model(cohort)?, request)
+    let model = fit.prediction_model(cohort)?;
+    history_on_state(&model, &model.fitted, request)
 }
 
 /// [`forecast_history`] from a saved predictor: the same window, the same
@@ -975,43 +980,26 @@ pub fn predictor_forecast_history(
     predictor: &EventHistoryPredictor,
     request: &HistoryForecastRequest<'_>,
 ) -> Result<Forecast, EventHistoryError> {
-    history_forecast(&predictor.model(), request)
+    let model = predictor.model();
+    history_on_state(&model, &model.fitted, request)
 }
 
-/// A history forecast at whatever model lends it.
-fn history_forecast(
+/// [`forecast_history`] at one global parameter state.
+fn history_on_state(
     model: &PredictionModel<'_>,
+    state: &ParameterState,
     request: &HistoryForecastRequest<'_>,
 ) -> Result<Forecast, EventHistoryError> {
-    if request.covariates.ncols() != model.covariate_names.len() {
+    let HistoryForecastRequest { history, covariates: table, horizons, future, stratum } = *request;
+    if table.ncols() != model.covariate_names.len() {
         return Err(EventHistoryError::InvalidInput {
             reason: format!(
                 "the history's covariate rows have {} columns, the model's schema {}",
-                request.covariates.ncols(),
+                table.ncols(),
                 model.covariate_names.len()
             ),
         });
     }
-    forecast_on_table(
-        model,
-        &model.fitted,
-        request.covariates,
-        request.history,
-        request.stratum,
-        request.horizons,
-        request.future,
-    )
-}
-
-fn forecast_on_table(
-    model: &PredictionModel<'_>,
-    state: &ParameterState,
-    table: ArrayView2<'_, f64>,
-    history: &SubjectHistory,
-    stratum: usize,
-    horizons: &[f64],
-    future: &[FutureSegment],
-) -> Result<Forecast, EventHistoryError> {
     let marks = model.marks;
     let kinds = model.mark_kinds;
     state.risk_set_normaliser_at(marks, stratum, history.entry)?;
@@ -1157,18 +1145,7 @@ pub fn posterior_predictive_forecast(
     cohort: &EventHistoryCohort,
     request: &ForecastRequest<'_>,
 ) -> Result<PosteriorPredictiveForecast, EventHistoryError> {
-    let model = fit.prediction_model(cohort)?;
-    posterior_predictive(&model, request.horizons, |coefficients| {
-        forecast_on_table(
-            &model,
-            &ParameterState::at(&model, coefficients)?,
-            cohort.covariates.view(),
-            request.history,
-            request.stratum,
-            request.horizons,
-            request.future,
-        )
-    })
+    posterior_predictive_forecast_history(fit, cohort, &request.on(cohort))
 }
 
 /// [`forecast_history`] averaged over the fit's posterior of the global
@@ -1192,30 +1169,13 @@ pub fn predictor_posterior_predictive_forecast_history(
     averaged_history_forecast(&predictor.model(), request)
 }
 
-/// An averaged history forecast at whatever model lends it.
+/// [`history_on_state`] averaged over the posterior of whatever model lends it.
 fn averaged_history_forecast(
     model: &PredictionModel<'_>,
     request: &HistoryForecastRequest<'_>,
 ) -> Result<PosteriorPredictiveForecast, EventHistoryError> {
-    if request.covariates.ncols() != model.covariate_names.len() {
-        return Err(EventHistoryError::InvalidInput {
-            reason: format!(
-                "the history's covariate rows have {} columns, the model's schema {}",
-                request.covariates.ncols(),
-                model.covariate_names.len()
-            ),
-        });
-    }
     posterior_predictive(model, request.horizons, |coefficients| {
-        forecast_on_table(
-            model,
-            &ParameterState::at(model, coefficients)?,
-            request.covariates,
-            request.history,
-            request.stratum,
-            request.horizons,
-            request.future,
-        )
+        history_on_state(model, &ParameterState::at(model, coefficients)?, request)
     })
 }
 
