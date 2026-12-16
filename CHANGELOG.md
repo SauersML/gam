@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`precision_hyperpriors` no longer changes which model is fitted.** A prior on any term made the
+  fit skip the search for the length scales of its spatial smooths and for the curvature of `curv()`,
+  and fit a `bounded()` coefficient without its bounds. With a flexible link the prior itself was
+  ignored. Length scales are now searched as in every other fit. `bounded()`, a flexible link and a
+  `curv()` that estimates its geometry are refused together with a prior.
+
 - **The effects of an interaction share one ridge, and no level of a factor is a reference.** In
   `y ~ x*g` every level of `g` but the first had a slope with its own smoothing parameter, measured
   from the slope of the first level, so the fit depended on how the levels were named. The slopes are
