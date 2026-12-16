@@ -334,30 +334,8 @@ pub(crate) fn prepare_survival_location_scale_model(
             },
         )?,
         initial_beta: time_prepared.initial_beta.clone(),
-        // Canonical-gauge ownership for the location-scale joint design.
-        //
-        // The three coupled blocks (`time_transform`, `threshold`,
-        // `log_sigma`) each contribute a constant / intercept-like direction
-        // into the flat n-row joint design the pre-fit identifiability audit
-        // RRQRs (`identifiability::audit::audit_identifiability`).
-        // Those constant directions are mutually aliased (e.g. for a single
-        // linear covariate the `time_transform[0] ~ threshold[0]` overlap is
-        // ≈ 0.98), so the joint design is genuinely rank-deficient by exactly
-        // the number of surplus constants. The audit can only *attribute and
-        // drop* a redundant joint column to a strictly lower-priority block;
-        // with the previous uniform `gauge_priority: 100` the surplus
-        // direction was un-attributable and the audit escalated to
-        // `fatal = true`, refusing every well-posed fit (issue #366).
-        //
-        // Assigning strictly descending priorities makes the surplus
-        // constant deterministically attributable: `time_transform` owns the
-        // shared constant (it carries the structural monotone baseline that
-        // anchors the whole location-scale parameterisation), and any aliased
-        // column is dropped from the lower-priority `threshold` / `log_sigma`
-        // / `linkwiggle` blocks. This is the exact gauge-ownership contract
-        // documented by `identifiability::canonical::
-        // canonical_five_block_gauge_ownership_succeeds_with_attribution` and
-        // already used by survival marginal-slope (time=200 highest).
+        // Of columns that repeat each other across the time, threshold and log-σ blocks,
+        // the audit drops the one of the lower priority, so the priorities differ (#366).
         gauge_priority: 200,
         jacobian_callback: None,
         stacked_design: Some(time_solver_design),
@@ -366,48 +344,33 @@ pub(crate) fn prepare_survival_location_scale_model(
 
     let threshold_prep = prepare_cov_block_kind(&spec.threshold_block)?;
     let threshold_full_ncols = threshold_prep.design_exit.ncols();
-    let time_reduced_to_parametric = time_block_reduces_to_parametric(
-        &spec.time_block.penalties,
-        spec.time_block.design_exit.ncols(),
-        survival_constant_scale(spec),
-        protected_timewiggle_cols,
-        &spec.time_block.design_exit.to_dense(),
-        log_time_exit.view(),
-    );
-    let threshold_fixed_cols = if time_reduced_to_parametric {
-        if time_prepared.pinned_free_row_constant {
-            // Reduced + unit-log-t warp PINNED (issue #892): the single surviving
-            // free time column `z_c` is ROW-CONSTANT — it now carries the
-            // location level. Keeping the threshold intercept too would put TWO
-            // constant columns into the direct-MLE joint design, making the
-            // Hessian PSD and rank-deficient by 1; the damped Newton then stalls
-            // along the alias and leaves the lowest-leverage coefficient (e.g. an
-            // x0:x1 interaction) stuck at its cold-start 0. Drop the LEADING
-            // threshold intercept(s) so the location level is owned solely by the
-            // pinned time constant `z_c`. The threshold then contributes only its
-            // genuine covariate slopes; finalize pads the dropped intercept slot
-            // with 0 (intercept-invariant for the g-contrast and the surface
-            // anchor). Use the same leading-intercept inference the flexible path
-            // uses (returns 0 for an intercept-free threshold design), so this is
-            // robust to designs that carry no constant column to alias.
-            infer_non_intercept_start_design(&threshold_prep.design_exit, &spec.weights)?
-                .min(threshold_full_ncols)
-        } else {
-            // Reduced but pin did NOT fire (both-columns-free fallback): the
-            // reduced I-spline columns are strictly monotone in t and span no
-            // constant-in-t direction, so the time block carries no location
-            // intercept the gauge contract would attribute to it. Keep the
-            // threshold (location) intercept here — it is the free location level
-            // b0, NOT aliased with any time-warp constant (there is none). The
-            // constant log-σ is the coordinate aliased with this level's scale, and
-            // `log_sigma_fixed_cols` below fixes it instead.
-            // Dropping it (#736) left the raw covariate column to double as both
-            // level and slope, pinning the covariate to a wrong-signed value.
-            0
+    // The location's intercept is the model's level. The time columns are zero at the anchor
+    // and their coefficients are nonnegative, so they cannot supply one: without the
+    // intercept `h(t) ≥ 0` holds the survival of a row with a zero location at or below one
+    // half from the anchor on. The intercept is repeated, and dropped, only where another
+    // free coordinate shifts `h` by a constant: the pinned log-time warp's one column (#892)
+    // or a learned baseline whose tangents span the constant. Scaling the hazard does that,
+    // through one coordinate for a Weibull or Gompertz baseline and through both rates
+    // together for a Gompertz–Makeham one.
+    let level_is_owned = match spec.baseline_theta_tangents.as_ref() {
+        Some(tangents) if !time_prepared.pinned_free_row_constant => {
+            let rows: Vec<usize> = (0..n).filter(|&row| spec.weights[row] > 0.0).collect();
+            let tangents = tangents.exit.select(Axis(0), &rows);
+            let level = Array2::<f64>::ones((rows.len(), 1));
+            let rank = |design: &Array2<f64>| {
+                gam_linalg::faer_ndarray::rrqr_with_permutation(design)
+                    .map(|qr| qr.rank)
+                    .map_err(|error| format!("rank of the baseline tangents: {error}"))
+            };
+            rank(&ndarray::concatenate![Axis(1), tangents, level])? == rank(&tangents)?
         }
-    } else {
+        _ => time_prepared.pinned_free_row_constant,
+    };
+    let threshold_fixed_cols = if level_is_owned {
         infer_non_intercept_start_design(&threshold_prep.design_exit, &spec.weights)?
             .min(threshold_full_ncols)
+    } else {
+        0
     };
     let threshold_design = design_column_tail(
         &threshold_prep.design_exit,
@@ -653,10 +616,6 @@ pub(crate) fn prepare_survival_location_scale_model(
         nullspace_dims: threshold_nullspace_dims.clone(),
         initial_log_lambdas: threshold_initial_log_lambdas,
         initial_beta: threshold_initial_beta,
-        // Lower than `time_transform` (200): the location-channel covariate
-        // block yields the shared constant direction to the time baseline.
-        // See the canonical-gauge ownership note on the `time_transform`
-        // spec above (issue #366).
         gauge_priority: 150,
         jacobian_callback: None,
         stacked_design: threshold_stacked_design,
@@ -697,10 +656,6 @@ pub(crate) fn prepare_survival_location_scale_model(
         nullspace_dims: log_sigma_nullspace_dims.clone(),
         initial_log_lambdas: log_sigma_initial_log_lambdas,
         initial_beta: log_sigma_initial_beta,
-        // Below `time_transform` (200) and `threshold` (150): the scale
-        // channel yields the shared constant direction to the location
-        // blocks. See the canonical-gauge ownership note on the
-        // `time_transform` spec above (issue #366).
         gauge_priority: 120,
         jacobian_callback: None,
         stacked_design: log_sigma_stacked_design,
@@ -730,10 +685,6 @@ pub(crate) fn prepare_survival_location_scale_model(
             nullspace_dims: w.nullspace_dims.clone(),
             initial_log_lambdas: initial_log_lambdas(&w.penalties, w.initial_log_lambdas.clone())?,
             initial_beta: w.initial_beta.clone(),
-            // Lowest of the four location-scale blocks: the optional
-            // link-wiggle correction yields the shared constant direction to
-            // every structural block above it. See the canonical-gauge
-            // ownership note on the `time_transform` spec above (issue #366).
             gauge_priority: 80,
             jacobian_callback: None,
             stacked_design: None,
