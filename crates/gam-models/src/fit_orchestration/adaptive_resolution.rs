@@ -67,10 +67,10 @@ pub(super) fn fit_at_certified_resolution(
         let nests = first.adaptive_bases.iter().map(|basis| basis.as_ref().is_some_and(can_nest));
         nests.map(|nests| if nests { usize::MAX } else { 0 }).collect()
     });
-    let mut declined: Vec<String> = Vec::new();
+    let mut notes = FitNotes::default();
     let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
     while let Some(larger) =
-        certified_refinement(formula, data, &config, &current, &mut open, &mut declined)?
+        certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?
     {
         smaller.push((config, current));
         (config, current) = larger;
@@ -80,14 +80,15 @@ pub(super) fn fit_at_certified_resolution(
             Ok(mut fitted) => {
                 // Advisories, because the basis returned is smaller than the
                 // one the loop proposed.
-                fitted.inference_notes.advisories.append(&mut declined);
+                fitted.inference_notes.advisories.append(&mut notes.advisories);
+                fitted.inference_notes.informational.append(&mut notes.informational);
                 return Ok(fitted);
             }
             Err(error) => {
                 let Some(previous) = smaller.pop() else {
                     return Err(error);
                 };
-                declined.push(format!(
+                notes.advisories.push(format!(
                     "Adaptive resolution: returned a smaller basis than the evidence chose, \
                      because the complete fit there did not converge. That fit reported: {error}"
                 ));
@@ -127,7 +128,7 @@ fn certified_refinement(
     config: &FitConfig,
     current: &FormulaFitResult,
     open: &mut [usize],
-    declined: &mut Vec<String>,
+    notes: &mut FitNotes,
 ) -> Result<Option<(FitConfig, FormulaFitResult)>, WorkflowError> {
     let Some(current_standard) = standard_result(current) else {
         return Ok(None);
@@ -152,7 +153,8 @@ fn certified_refinement(
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
 
-    let mut refinements = adaptive_refinements(current_standard, data, open, declined)?;
+    let mut refinements =
+        adaptive_refinements(current_standard, data, open, &mut notes.informational)?;
     while !refinements.is_empty() {
         let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
         let joint = joint_refinement_prefix(&refinements, spare_rank);
@@ -184,7 +186,8 @@ fn certified_refinement(
             let candidate = match fit_once(formula, data, &candidate_config) {
                 Ok(candidate) => candidate,
                 Err(error) => {
-                    declined.push(refinement_declined_note(&attempt, &error.to_string()));
+                    let note = refinement_declined_note(&attempt, &error.to_string());
+                    notes.advisories.push(note);
                     for refinement in &attempt {
                         log::debug!(
                             "[growth] '{}' {} -> {}: the refit failed, certified false",
@@ -238,7 +241,8 @@ fn certified_refinement(
                 open[single.term_index] = single.sizes_left();
             }
         }
-        refinements = adaptive_refinements(current_standard, data, open, declined)?;
+        refinements =
+            adaptive_refinements(current_standard, data, open, &mut notes.informational)?;
     }
     Ok(None)
 }
@@ -559,15 +563,19 @@ fn standard_result(outcome: &FormulaFitResult) -> Option<&StandardFitResult> {
 /// data, and the REML surface is flat along directions the data never see), and
 /// its dense `p × p` Hessian has to fit this machine's memory.
 fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
-    let bytes = ResourcePolicy::default_library().max_single_materialization_bytes;
-    let widest = (bytes / size_of::<f64>()).isqrt();
     let identified = data.values.nrows().saturating_sub(1);
-    identified.min(widest).saturating_sub(result.design.design.ncols())
+    identified.min(widest_dense_hessian()).saturating_sub(result.design.design.ncols())
+}
+
+fn widest_dense_hessian() -> usize {
+    let bytes = ResourcePolicy::default_library().max_single_materialization_bytes;
+    (bytes / size_of::<f64>()).isqrt()
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order. A term with no identifiable next level is
-/// closed. `notes` says where this machine's memory ends the sizes compared.
+/// closed. `notes` is left saying where this machine's memory ended the sizes
+/// compared.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
@@ -592,6 +600,8 @@ fn adaptive_refinements(
     }
     let values = data.values.view();
     let spare_rank = spare_design_rank(result, data);
+    let memory_binds = widest_dense_hessian() + 1 < data.values.nrows();
+    notes.clear();
     let mut refinements = Vec::new();
     for (term_index, basis) in result.adaptive_bases.iter().enumerate() {
         let Some(basis) = basis.as_ref().filter(|_| open[term_index] > 0) else {
@@ -608,6 +618,12 @@ fn adaptive_refinements(
             .ok_or_else(|| invariant("lost its adaptive provenance"))?;
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
             .ok_or_else(|| invariant("references covariates the data does not carry"))?;
+        let compared_up_to = match (&current, &support) {
+            (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
+                Some(now + spare_rank).filter(|limit| memory_binds && limit < most)
+            }
+            _ => None,
+        };
         let support = match support {
             AdaptiveResolution::InternalKnots(most) => {
                 AdaptiveResolution::InternalKnots(most.min(open[term_index] - 1))
@@ -636,10 +652,8 @@ fn adaptive_refinements(
         if let Some(proposed) = needed_resolution(result, basis, term_index, data, &limit)? {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
-            let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
-            let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
             if proposed.exceeds(&current) {
-                let added_width = added(&proposed);
+                let added_width = width(&proposed).saturating_sub(width(&current));
                 refinements.push(AdaptiveRefinement {
                     term_index,
                     term_name: term_name.clone(),
@@ -647,17 +661,13 @@ fn adaptive_refinements(
                     proposed,
                     added_width,
                 });
-            } else if next.exceeds(&current)
-                && added(&next) > spare_rank
-                && result.design.design.ncols() + added(&next) < data.values.nrows()
-            {
-                let note = format!(
-                    "Adaptive resolution: '{term_name}' stays at {current}. Larger sizes were not \
-                     compared, because their dense matrix would exceed this machine's memory limit."
-                );
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
+            }
+            if let Some(limit) = compared_up_to {
+                notes.push(format!(
+                    "Adaptive resolution: '{term_name}' was compared at sizes up to {limit} \
+                     internal knots. The dense matrix of a larger one would exceed this \
+                     machine's memory limit."
+                ));
             }
             continue;
         }
