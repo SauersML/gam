@@ -5189,4 +5189,87 @@ fn incremental_realizer_replays_raw_duchon_spec_in_emitted_chart_2433() {
         "κ replay must preserve the authoritative emitted penalty topology",
     );
 }
+
+/// The solver takes a penalty's rank and root from its energy factor, so every block of a
+/// collection has to carry the factor of its own matrix: in the first build, and again after the
+/// search has moved the length scale.
+#[test]
+fn a_block_carries_the_factor_of_its_own_matrix_at_every_length_scale() {
+    let mut rng = StdRng::seed_from_u64(1376);
+    let data = Array2::<f64>::from_shape_fn((180, 2), |_| rng.random_range(-1.0..1.0));
+    let spec = TermCollectionSpec {
+        linear_terms: vec![],
+        random_effect_terms: vec![],
+        smooth_terms: vec![SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "surface".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0, 1],
+                spec: MaternBasisSpec {
+                    periodic: None,
+                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 30 },
+                    length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
+                    nu: MaternNu::FiveHalves,
+                    include_intercept: false,
+                    double_penalty: false,
+                    identifiability: MaternIdentifiability::CenterSumToZero,
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
+            shape: ShapeConstraint::None.into(),
+            joint_null_rotation: None,
+        }],
+        level: Default::default(),
+    };
+    let factor_matches_matrix = |design: &TermCollectionDesign, at: &str| {
+        for (index, block) in design.penalties.iter().enumerate() {
+            let Some(gam_terms::smooth::PenaltyStructureHint::EnergyFactor(factor)) =
+                &block.structure_hint
+            else {
+                panic!("{at}: penalty {index} came without its energy factor");
+            };
+            let largest = |m: &Array2<f64>| m.iter().fold(0.0_f64, |top, v| top.max(v.abs()));
+            let rounding = factor.nrows().max(factor.ncols()) as f64 * f64::EPSILON;
+            let gap = largest(&(factor.t().dot(factor) - &block.local));
+            assert!(
+                gap <= rounding * largest(&block.local),
+                "{at}: penalty {index} and its factor differ by {gap:e}"
+            );
+        }
+    };
+    let design = build_term_collection_design(data.view(), &spec).expect("first build");
+    assert!(design.penalties.len() >= 3, "the three operator penalties of a Matérn smooth");
+    factor_matches_matrix(&design, "first build");
+    let ranks = gam_terms::construction::penalty_structural_ranks_at_rounding_band(
+        &design.penalties.iter().map(PenaltySpec::from_blockwise_ref).collect::<Vec<_>>(),
+        design.design.ncols(),
+        "first build",
+    )
+    .expect("ranks of the first build");
+
+    let mut realizer =
+        FrozenTermCollectionIncrementalRealizer::new(data.view(), spec, design.clone())
+            .expect("realizer");
+    let spatial_terms = spatial_length_scale_term_indices(realizer.spec());
+    for log_kappa in [-1.0, 0.5, 1.5] {
+        let at = format!("log kappa {log_kappa}");
+        realizer
+            .apply_log_kappa(
+                &SpatialLogKappaCoords::new_with_dims(array![log_kappa], vec![1]),
+                &spatial_terms,
+            )
+            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+        let moved = realizer.design();
+        factor_matches_matrix(moved, &at);
+        gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
+            &moved.penalties.iter().map(PenaltySpec::from_blockwise_ref).collect::<Vec<_>>(),
+            &moved.nullspace_dims,
+            &ranks,
+            moved.design.ncols(),
+            &at,
+        )
+        .unwrap_or_else(|error| panic!("{at}: a rank of the first build is refused: {error}"));
+    }
+}
 }
