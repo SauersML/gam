@@ -293,7 +293,9 @@ struct CriterionBounds {
 /// The Newton decrement bounds how far the minimum lies below the value. A
 /// smoothing parameter that ends at an edge of its range gets none, and an edge
 /// is where a basis too small for the signal sends it (#3993). The criterion
-/// settles exponentially there, so its slope is the distance left.
+/// settles exponentially there, so its slope is the distance left. At an inner
+/// point without a decrement the slope is no bound: what lies below this floor is
+/// then better than the fit in hand, which may not be the best of its basis.
 fn criterion_bounds(
     value: f64,
     certificate: &OuterCriterionCertificate,
