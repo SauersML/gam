@@ -46,5 +46,5 @@ def test_a_missing_column_is_named_even_beside_a_column_no_fit_can_read() -> Non
     with pytest.raises(gamfit.errors.ColumnNotFoundError) as exc_info:
         gamfit.fit(table, "y ~ s(sped)")
     assert exc_info.value.column == "sped"
-    assert exc_info.value.available == ["speed", "when", "y"]
+    assert exc_info.value.available == ["speed", "y", "when"]
     assert "speed" in exc_info.value.similar
