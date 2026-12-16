@@ -78,6 +78,16 @@ pub(crate) fn probe_refused_checkpoint(
             };
             let (gp, gm) = (slope(obj, &plus), slope(obj, &minus));
             let column = (&gp - &gm) / (2.0 * h);
+            if h == 1.0e-2
+                && let Some(hess) = hessian.as_ref()
+            {
+                for row in 0..n {
+                    let (analytic, measured) = (hess[[row, k]], column[row]);
+                    if (analytic - measured).abs() > 1.0e-2 * (analytic.abs() + measured.abs()) + 1.0e-4 {
+                        eprintln!("[PROBE] ENTRY H[{row},{k}] analytic={analytic:.6e} difference={measured:.6e}");
+                    }
+                }
+            }
             let miss = hessian.as_ref().map_or(f64::NAN, |hess| {
                 (&column - &hess.column(k)).iter().fold(0.0_f64, |a, v| a.max(v.abs()))
             });
