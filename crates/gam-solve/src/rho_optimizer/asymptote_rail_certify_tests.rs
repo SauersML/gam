@@ -810,7 +810,7 @@ fn asymptote_rail_requires_psd_interior_sub_block() {
         minted.expect("PSD interior + confirmed tail must mint");
     assert!(interior_norm <= 1.0e-6);
     assert!(
-        effective_bound.value() >= interior_norm,
+        effective_bound.bound >= interior_norm,
         "the admitting bound must cover the interior norm"
     );
     assert_eq!(rails.len(), 1);

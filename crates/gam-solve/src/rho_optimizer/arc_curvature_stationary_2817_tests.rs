@@ -1425,7 +1425,7 @@ fn crawl_3018(count: usize) -> Vec<(f64, Array1<f64>)> {
 /// Drive the ARC bridge over `schedule` at one point, `opt` accepting every
 /// trial, on a route that declares its problem size. With `inner_mode`, each
 /// evaluation publishes that inner residual, so its value's resolution is the
-/// band it forms ([`sample_resolution`]); without it, the evaluation publishes
+/// band it forms ([`CostStallGuard::value_resolution`]); without it, the evaluation publishes
 /// nothing and the resolution is the value's own rounding `γ₁|V|` (#3287).
 fn drive_arc_crawl_3018(
     schedule: Vec<(f64, Array1<f64>)>,
