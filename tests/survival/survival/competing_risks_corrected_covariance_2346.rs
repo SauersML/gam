@@ -139,6 +139,10 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
                  rho dimension {rho_dimension}",
             );
         }
+        other => panic!(
+            "#2346: expected FirstOrderIdentifiedSubspace provenance, got {other:?} — \
+             a named approximation must not be reported as the exact first-order channel"
+        ),
     }
 
     // (2) Shape: the corrected matrix lives on the SAME stacked coefficient

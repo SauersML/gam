@@ -418,9 +418,6 @@ fn binomial_logit_first_outer_line_search_ladder_1575() {
     let value_at = |state: &RemlState<'_>, rho: &Array1<f64>| -> (Option<f64>, String) {
         match state.compute_outer_eval_with_order(rho, crate::rho_optimizer::OuterEvalOrder::Value) {
             Ok(eval) if eval.cost.is_finite() => (Some(eval.cost), format!("{:.12e}", eval.cost)),
-            Ok(eval) if eval.cost == f64::INFINITY => {
-                (None, "INFEASIBLE (+inf cost)".to_string())
-            }
             Ok(eval) => (None, format!("NON-FINITE cost {}", eval.cost)),
             Err(err) => (None, format!("ERR {err}")),
         }
@@ -1175,15 +1172,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
         )
         .expect("the fitted Hessian decomposes");
         let design = gam_linalg::matrix::DesignMatrix::from(x);
-        let fisher_weights_at = |eta: &Array1<f64>| {
-            crate::pirls::fisher_working_weights(
-                y.view(),
-                eta,
-                weights.view(),
-                &pirls.likelihood,
-                &InverseLink::Standard(StandardLink::Logit),
-            )
-        };
         let coordinates = fit.lambdas.len();
         let outer_hessian = Array2::<f64>::eye(coordinates);
         let rho = fit.lambdas.mapv(f64::ln);
@@ -1194,7 +1182,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
             &spectrum,
             &fit.lambdas,
             &design,
-            fisher_weights_at,
             super::identified_hessian::OuterCertificatePoint {
                 hessian_rho: &outer_hessian,
                 gradient: &Array1::<f64>::zeros(coordinates),
@@ -1245,7 +1232,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
             &spectrum,
             &fit.lambdas,
             &design,
-            fisher_weights_at,
             super::identified_hessian::OuterCertificatePoint {
                 hessian_rho: &reaching_hessian,
                 gradient: &reaching_gradient,
@@ -1272,7 +1258,6 @@ fn a_fits_identified_rank_refuses_over_a_step_that_reaches_its_band_2901() {
             &spectrum,
             &fit.lambdas,
             &design,
-            fisher_weights_at,
             super::identified_hessian::OuterCertificatePoint {
                 hessian_rho: &reaching_hessian,
                 gradient: &reaching_gradient,

@@ -99,7 +99,7 @@ use penalty::{WorkingCoordinateDesign, WorkingReparamTransform};
 
 use pls_solver::solve_penalized_least_squares_implicit;
 
-pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows};
+pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows, GaussianReferenceFit};
 pub use sparse_system::{SparsePenalizedSystem, assemble_and_factor_sparse_penalized_system};
 
 pub use reweight::{
@@ -122,7 +122,7 @@ pub use state::{
 use loop_driver::assert_symmetric_tol;
 
 pub(crate) use loop_driver::fit_model_for_fixed_rho_configured;
-pub(crate) use start::{fisher_working_weights, start_coefficients, start_working_weights};
+pub(crate) use start::{start_coefficients, start_working_weights};
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,

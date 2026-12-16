@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
+  start for all causes, where the marginal likelihood can have no value, and were then refused.
+
+- **Survival marginal-slope fits are refused as "not identified" on the fitted model only.** The check
+  also refused smoothing parameters that the search only passed through, most often its first point,
+  so fits whose optimum passes the check easily were never reached. Of 40 simulated fits with two
+  event types and 300 or 3,000 people, 2 were accepted before and 12 are now. Most of the others
+  stop before their search begins.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -287,9 +296,6 @@
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
-  In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
-
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
@@ -307,9 +313,28 @@
 - **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
   response to its last digits, the search for the smoothing parameters kept gaining from digits that
   are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
-  penalized terms have to explain now counts as an exact fit. An offset is left out of that measure,
-  so a large one no longer flattens the smooth beside it. A steep trend does count, inside `s(x)` or
-  as a linear term, which has a penalty by default, so very small detail beside it can be lost.
+  smooths have to explain now counts as an exact fit. An offset and the trend of a linear term are
+  left out of that measure, so a large offset no longer flattens the smooth beside it. A linear term
+  with a trend about 10,000 times the noise or more still does, because the search for its own
+  penalty ends too early. A steep trend inside `s(x)` and large differences between the levels of a
+  factor or random effect do count, so very small detail beside them can be lost.
+
+- **A fit is no longer refused with "composite partition breakpoints are not strictly increasing".** The
+  correction for a skewed posterior splits its integral into cells, and may put a border so close to
+  zero that one minus it rounds to one. A check then rejected the split that the same rule had just
+  chosen, and the fit ended with an error. A binomial fit with a cauchit link did so.
+
+- **A logit or Poisson fit is no longer refused because a row's weight might pass zero** (gam#3113).
+  At its end a fit has to show that the model keeps its rank over the last uncertainty in the
+  smoothing parameters. That check let each row's curvature weight move along a straight line, and a
+  long step took it below zero, which no logit or Poisson weight can reach. The check now moves the
+  logarithm of the weight.
+
+- **Fits with many zeros or a flexible link are no longer refused for one distant integration node.**
+  The correction for a skewed posterior looks at points far from the best fit. At a linear predictor
+  beyond 700, a log link had no curvature there, and a beta-logistic or sinh-arcsinh link divided by
+  a probability that had become zero, so Tweedie and beta-logistic fits ended with an error. The
+  curvature now comes from formulas that hold at any distance.
 
 - **A constrained fit is no longer refused because its likelihood curves the wrong way across a
   binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
@@ -336,6 +361,29 @@
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
+  800 rows could end after 200 iterations without its certificate. When the signs of the residuals
+  cycle, a row's weight now always moves toward the side its residual asks for; it could step back
+  and forth between two weights for ever. Each search for the smoothing parameters then also starts
+  from the last one's result. Fits that do not cycle are unchanged.
+
+- **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
+  fitted on and the refit compared the whole table with them, so the same data counted as other
+  data and the search ran again.
+
+- **A constrained term is refused where the fit does not enforce it.** `shape=`,
+  `linear(x, min=, max=)`, `nonnegative()`, `nonpositive()` and `bounded()` hold in the standard
+  fit only. Location-scale, transformation-normal, marginal-slope, survival, latent, link-wiggle,
+  multinomial, event-history and response-geometry fits accepted the term and fitted it as if it
+  were free. They now name it.
+
+- **`timewiggle(...)` is refused in transformation and Weibull survival fits.** It never moved
+  these fits: the likelihood read zero columns for it, while prediction read the real ones. Leave
+  it out. A transformation fit already has a penalized monotone spline in log time beside its
+  `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
+  `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
+  A saved model of these kinds that carries one is refused when it is loaded.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
@@ -374,6 +422,19 @@
   of its smooth block. The curve therefore held the intercept and missed the last basis functions.
   A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
   fixed parts the model does not hold apart, the report says that it draws no curves.
+
+- **A survival marginal-slope model with a score warp or a link deviation predicts the function it
+  was fitted with.** Prediction subtracted a projection of the flexible block onto the other blocks
+  that the likelihood never used. Such models have to be fitted again.
+
+- **A survival marginal-slope fit that withholds its covariance still predicts.** Prediction refused
+  even the point, with an error that did not name the reason. The point now integrates the
+  covariance given the first stage, and an interval is refused with the fit's own reason. Fewer fits
+  withhold it: one whose score was calibrated on the covariates and whose latent law was compressed
+  from the calibrated score has its corrected covariance, and its intervals, again.
+
+- **A time wiggle beside a slope for each score is refused by name in a survival marginal-slope
+  model.** Its coefficients got no gradient there, so a fit could not have used them.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
