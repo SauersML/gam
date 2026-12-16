@@ -22,6 +22,10 @@ pub(crate) fn probe_refused_checkpoint(
         obj.eval_cost(at).unwrap_or(f64::NAN)
     };
     let v0 = value_at(obj, &x);
+    let rank_of = |obj: &dyn OuterObjective| -> String {
+        obj.criterion_rank().map_or_else(|| "none".to_string(), |rank| rank.to_string())
+    };
+    let rank0 = rank_of(obj);
     if reset {
         obj.reset();
     }
@@ -35,7 +39,7 @@ pub(crate) fn probe_refused_checkpoint(
     let g = eval.gradient.clone();
     let hessian = eval.hessian.materialize_dense().ok().flatten();
     eprintln!(
-        "[PROBE] {context}: n={n} V(value lane)={v0:.12e} V(derivative lane)={:.12e} difference={:.3e} reset={reset}",
+        "[PROBE] {context}: n={n} V(value lane)={v0:.12e} V(derivative lane)={:.12e} difference={:.3e} reset={reset} rank={rank0}",
         eval.cost,
         eval.cost - v0
     );
@@ -57,7 +61,10 @@ pub(crate) fn probe_refused_checkpoint(
             plus[k] += h;
             let mut minus = x.clone();
             minus[k] -= h;
-            let (vp, vm) = (value_at(obj, &plus), value_at(obj, &minus));
+            let vp = value_at(obj, &plus);
+            let rank_plus = rank_of(obj);
+            let vm = value_at(obj, &minus);
+            let rank_minus = rank_of(obj);
             let slope = |obj: &mut dyn OuterObjective, at: &Array1<f64>| -> Array1<f64> {
                 if reset {
                     obj.reset();
@@ -71,7 +78,7 @@ pub(crate) fn probe_refused_checkpoint(
                 (&column - &hess.column(k)).iter().fold(0.0_f64, |a, v| a.max(v.abs()))
             });
             eprintln!(
-                "[PROBE]   h={h:.0e} dV+={:.6e} dV-={:.6e} central={:.6e} g+={:.6e} g-={:.6e} dg/2h={:.6e} max|H col miss|={miss:.3e}",
+                "[PROBE]   h={h:.0e} dV+={:.6e} dV-={:.6e} central={:.6e} g+={:.6e} g-={:.6e} dg/2h={:.6e} max|H col miss|={miss:.3e} rank+={rank_plus} rank-={rank_minus}",
                 vp - v0,
                 vm - v0,
                 (vp - vm) / (2.0 * h),
@@ -90,9 +97,10 @@ pub(crate) fn probe_refused_checkpoint(
                 at[k] = at[k].clamp(lower[k], upper[k]);
             }
             let predicted = g.dot(&(&at - &x));
+            let measured = value_at(obj, &at) - v0;
             eprintln!(
-                "[PROBE] steepest descent t={t:.0e} predicted={predicted:.6e} measured={:.6e}",
-                value_at(obj, &at) - v0
+                "[PROBE] steepest descent t={t:.0e} predicted={predicted:.6e} measured={measured:.6e} rank={}",
+                rank_of(obj)
             );
         }
     }
