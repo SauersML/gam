@@ -94,21 +94,23 @@ fn matern_smooths_with_an_extreme_range_do_what_their_basis_can() {
 }
 
 /// On most draws like these a redundant penalty got an infinite weight (#1379), or the search
-/// for the range ended where the kernel is flat (#1357).
+/// for the range ended where the kernel is flat (#1357). On one draw in five the Duchon spline
+/// was the mean (#1355).
 #[test]
-fn matern_smooths_recover_the_truth_on_every_draw() {
+fn radial_smooths_recover_the_truth_on_every_draw() {
     let wave: Truth = |x| (TAU * x[0]).sin();
     let surface: Truth = |x| {
         let [a, b] = [2.0 * x[0] - 1.0, 2.0 * x[1] - 1.0];
         (2.0 * a).sin() + (1.5 * b).cos() + 0.5 * a * b
     };
     let mut rng = TestRng::new(1357);
-    for (formula, d, n, truth) in [
-        ("y ~ matern(x)", 1, 200, wave),
-        ("y ~ matern(x, z)", 2, 150, surface),
-        ("y ~ matern(x, z)", 2, 400, surface),
+    for (formula, d, n, draws, truth) in [
+        ("y ~ matern(x)", 1, 200, 5, wave),
+        ("y ~ matern(x, z)", 2, 150, 5, surface),
+        ("y ~ matern(x, z)", 2, 400, 5, surface),
+        ("y ~ duchon(x, z)", 2, 300, 10, surface),
     ] {
-        for (draw, rows) in cube(5 * n, d).chunks(n).enumerate() {
+        for (draw, rows) in cube(draws * n, d).chunks(n).enumerate() {
             let [x, z] = [0, d - 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
             let signal: Vec<f64> = rows.iter().map(|row| truth(row)).collect();
             let y: Vec<f64> = signal.iter().map(|mean| mean + 0.1 * rng.normal()).collect();
@@ -149,13 +151,34 @@ fn smooths_of_two_covariates_recover_the_truth() {
         ("y ~ s(x) + s(z) + ti(x, z)", parts),
     ];
     assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
-    let cases: [(&str, Truth); 3] = [
+    let cases: [(&str, Truth); 5] = [
         ("y ~ matern(x, z)", slope),
+        ("y ~ matern(x, z, nu=3/2)", slope),
+        ("y ~ matern(x, z, nu=7/2)", slope),
         ("y ~ tps(x, z)", slope),
         // Without any option this was once an unknown kind of smooth (#154).
         ("y ~ te(x, z)", slope),
     ];
     assert_recovery(&["x", "z"], &cube(400, 2), &lattice(12), 0.4, &cases);
+}
+
+/// The search for the curvature once ended at a covariance that is not a number (#2162).
+#[test]
+fn smooths_of_noise_in_the_plane_are_nearly_flat() {
+    let rows = cube(400, 2);
+    let mut rng = TestRng::new(2162);
+    let [x, z] = [0, 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
+    let y: Vec<f64> = (0..400).map(|_| rng.normal()).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+    for term in ["curv", "mjs", "te", "duchon", "matern", "tps"] {
+        let fit = fit_standard(&format!("y ~ {term}(x, z)"), &data, &config("gaussian"));
+        let size = rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), &[0.0; 400]);
+        eprintln!("{term}: {size:.3}");
+        // As large as 25 free coefficients would make it.
+        assert!(size < 0.25, "{term} of noise has the size {size}");
+        let covariance = fit.fit.beta_covariance().expect("a covariance");
+        assert!(covariance.iter().all(|value| value.is_finite()), "{term}: the covariance");
+    }
 }
 
 /// The covariates are the cosine and the sine of an angle. A narrow rise in one place asks

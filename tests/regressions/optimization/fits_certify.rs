@@ -1,7 +1,7 @@
 //! Ordinary models that the outer search once refused. A fit is only returned with a
 //! certified optimum, so most cases ask for no more than a fit.
 
-use crate::common::{config, dataset, fit_standard, numbers, table};
+use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
 use gam::{StandardFitResult, load_csvwith_inferred_schema};
@@ -122,6 +122,25 @@ fn rare_events_certify_with_a_corrected_covariance() {
             assert!(covariance.iter().all(|value| value.is_finite()), "`{formula}` {seed}");
         }
     }
+}
+
+/// The response goes up and down with each step of both covariates, so all four penalties grow
+/// without a limit. The correction for them once looked along directions that leave the range of
+/// the search on both sides, and failed.
+#[test]
+fn two_smooths_without_a_signal_certify_with_a_corrected_covariance() {
+    let x = grid(200);
+    let z: Vec<f64> = (0..200).map(|i| x[73 * i % 200]).collect();
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &[1.0, -1.0].repeat(100))]);
+    let fit = certifies("y ~ s(x) + s(z)", &data, "gaussian");
+    let edf = fit.fit.edf_total().expect("the degrees of freedom");
+    eprintln!("{edf} degrees of freedom, gradient {:?}", fit.fit.outer_gradient_norm);
+    assert!((edf - 1.0).abs() < 0.1, "{edf} degrees of freedom");
+    for value in fit.design.design.dot(&fit.fit.beta) {
+        assert!(value.abs() < 0.01, "{value} is not the mean, which is 0");
+    }
+    let covariance = fit.fit.beta_covariance_corrected().expect("a corrected covariance");
+    assert!(covariance.iter().all(|value| value.is_finite()));
 }
 
 /// `n` uniform points and `respond` at each, which draws after all points are drawn.

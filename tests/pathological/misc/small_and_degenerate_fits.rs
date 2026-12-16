@@ -1,8 +1,9 @@
 //! Fits of a few rows, and of data that break one assumption each. A refusal is a good
 //! answer to most of them; a panic or a number that is not finite never is.
 
-use crate::common::{config, dataset, eta_at, fit_standard, numbers, table};
+use crate::common::{config, dataset, eta_at, fit_standard, grid, numbers, table};
 use gam::families::fit_orchestration::WorkflowError;
+use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
 use gam::{FitResult, StandardFitResult, fit_from_formula};
 use std::f64::consts::TAU;
@@ -132,8 +133,27 @@ fn small_fits_are_finite_and_repeatable() {
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
 }
 
+/// Twenty functions of 12 rows, and a product of two default bases on 15.
+#[test]
+fn a_basis_larger_than_the_data_recovers_the_truth() {
+    let mut rng = TestRng::new(2);
+    let x = grid(12);
+    let wave: Vec<f64> = x.iter().map(|x| (6.0 * x).sin()).collect();
+    let [a, b] = [0, 1].map(|_| (0..15).map(|_| rng.unit()).collect::<Vec<f64>>());
+    let plane: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
+    for (terms, x, z, truth) in [("s(x, k=20)", &x, &x, &wave), ("te(x, z)", &a, &b, &plane)] {
+        let y: Vec<f64> = truth.iter().map(|truth| truth + 0.1 * rng.normal()).collect();
+        let data = dataset(&[("x", x), ("z", z), ("y", &y)]);
+        let fit = fit_standard(&format!("y ~ {terms}"), &data, &config("gaussian"));
+        let error = rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), truth);
+        assert!(error < 0.15, "{terms}: the error is {error}");
+        let edf = fit.fit.edf_total().expect("the degrees of freedom");
+        assert!(edf < y.len() as f64 - 0.5, "{terms}: {edf} for {} rows", y.len());
+    }
+}
+
 /// A cubic regression spline has one function per value, and was refused if it was asked for
-/// more functions than there are values (#1541, #1542).
+/// more functions than there are values (#1541, #1542). The default basis was once larger.
 #[test]
 fn smooths_over_few_values_recover_the_mean_at_each() {
     let mut rng = TestRng::new(1541);
@@ -170,6 +190,8 @@ fn smooths_over_few_values_recover_the_mean_at_each() {
         let fitted = fit.design.design.dot(&fit.fit.beta);
         let miss = (0..900).fold(0.0, |worst: f64, i| worst.max((fitted[i] - truth(i)).abs()));
         eprintln!("{formula}: {miss:.3}");
+        let columns = fit.design.design.ncols();
+        assert!(formula.contains('g') || columns <= 3, "{formula} has {columns} columns");
         assert!(miss < 0.12, "{formula} misses a mean by {miss}");
     }
 }

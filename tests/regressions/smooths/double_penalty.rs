@@ -1,9 +1,10 @@
 //! `s(x)` has a second penalty, on the line that its first one leaves free. It has to remove
 //! what the data do not support, and to leave the rest as it is.
 
-use crate::common::{config, dataset, fit_standard};
+use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use gam::matrix::LinearOperator;
 use gam::test_support::reference::{RESOLUTION_TAIL, rmse, student_t_upper_quantile};
+use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitResult, StandardFitResult, fit_from_formula};
 use gam_solve::estimate::{SummaryBlockOffset, smooth_term_summary_rows};
 use ndarray::Axis;
@@ -170,6 +171,43 @@ fn a_line_is_fitted_as_without_the_second_penalty_1266() {
             assert!(apart <= 1.0, "seed {seed}: {apart} deviations between the fits at {x}");
         }
     }
+}
+
+/// A thin plate once spent five degrees of freedom on a line (#1271).
+#[test]
+fn a_thin_plate_without_the_second_penalty_fits_a_line_by_a_line_1271() {
+    let x = grid(800);
+    let edfs = [0, 1, 2, 3, 4].map(|seed| {
+        let mut rng = TestRng::new(seed);
+        let y: Vec<f64> = x.iter().map(|x| 2.0 + 3.0 * x + 0.15 * rng.normal()).collect();
+        let formula = "y ~ s(x, k=20, bs=tps, double_penalty=false)";
+        let fit = fit_standard(formula, &dataset(&[("x", &x), ("y", &y)]), &config("gaussian"));
+        fit.fit.edf_total().expect("the degrees of freedom")
+    });
+    assert!(mean(&edfs) <= 3.0, "a line has {edfs:?} degrees of freedom");
+}
+
+/// The ends of the wave are equal, so it has no mean slope to charge. The second penalty was
+/// once on a line through the whole curve, and made the error a quarter larger.
+#[test]
+fn a_wave_between_equal_ends_keeps_its_height() {
+    let at = grid(101);
+    let rate = |x: f64| (1.5 * (2.0 * TAU * x).sin() - 1.5).exp();
+    let mut squares = [0.0; 2];
+    for seed in 0..5 {
+        let mut rng = TestRng::new(seed);
+        let x: Vec<f64> = (0..500).map(|_| rng.unit()).collect();
+        let y: Vec<f64> = x.iter().map(|&x| rng.poisson(rate(x)) as f64).collect();
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        for (sum, term) in squares.iter_mut().zip(["s(x)", "s(x, double_penalty=false)"]) {
+            let fit = fit_standard(&format!("y ~ {term}"), &data, &config("poisson"));
+            let found = eta_at(&fit, 2, &[(0, &at)]);
+            let missed = found.iter().zip(&at).map(|(eta, &x)| (eta.exp() - rate(x)).powi(2));
+            *sum += missed.sum::<f64>();
+        }
+    }
+    eprintln!("the squared errors with and without the second penalty: {squares:?}");
+    assert!(squares[0] < 1.1 * squares[1], "{squares:?}");
 }
 
 /// The ranks of the values, as even points from 0 to 1.
