@@ -164,10 +164,6 @@ impl Fingerprinter {
         self.h.update(data);
     }
 
-    pub fn write_u8(&mut self, value: u8) {
-        self.h.update([value]);
-    }
-
     pub fn write_bool(&mut self, value: bool) {
         self.h.update([u8::from(value)]);
     }

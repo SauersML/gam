@@ -566,7 +566,7 @@ pub fn parse_survival_inverse_link(
             .map_err(|e| format!("invalid survival {name} link state: {e}"));
         }
     }
-    let choice = parse_link_choice(input.link, false).map_err(|err| {
+    let choice = parse_link_choice(input.link).map_err(|err| {
         let err = err.to_string();
         if let Some(raw) = input.link {
             let name = raw.trim().to_ascii_lowercase();
@@ -2113,45 +2113,8 @@ pub fn resolved_survival_time_basis_config_from_build(
 // `center_survival_time_designs_at_anchor` subtracts the time-basis row at the
 // anchor from every entry/exit design row, so the anchor sets the origin of the
 // baseline-hazard reparameterization. WHICH time to anchor at is a function of
-// exactly three things — the likelihood mode, the entry/exit data, and an
-// optional caller override — so it is decided in exactly one place,
+// the likelihood mode and the entry/exit data, decided in one place,
 // [`resolve_survival_time_anchor_for_mode`], which every front end calls.
-//
-// It used to be decided in two. `materialize_survival` (the engine path behind
-// `fit_from_formula` and the Python FFI) promoted the robust anchor for any
-// left-truncated dataset and hardcoded the override to `None`; `gam-cli`'s
-// survival path promoted it only for marginal-slope and owned the
-// `--survival-time-anchor` override. Three consequences, all of them #2631:
-//
-//   1. The same formula, data and config produced a DIFFERENT fit depending on
-//      which front end ran it — a left-truncated location-scale (or latent)
-//      model centered at the robust median exit under `fit_from_formula` and at
-//      the earliest entry under the CLI.
-//   2. Because the override lived only in the CLI copy, and the CLI's own
-//      default (transformation / Weibull) route delegates to the engine copy,
-//      `--survival-time-anchor` was SILENTLY IGNORED on the default route.
-//   3. `FitRequestConfigDocument` — the "complete scientific model
-//      configuration" that `--survival-time-anchor` declares a conflict with —
-//      had no field for the anchor at all, so a fit-request document could not
-//      express what the flag it excludes expresses.
-//
-// A rule that lives in two places is a rule that disagrees with itself. The
-// anchor is model configuration, not front-end transport, so the override now
-// travels on `FitConfig` and the rule below is the only thing that reads it.
-
-/// Validate a caller-supplied survival time-anchor override.
-///
-/// Honored verbatim by every likelihood mode (subject to the `SURVIVAL_TIME_FLOOR`
-/// clamp that keeps `log(anchor)` finite), because a caller who names the anchor
-/// is overriding the conditioning heuristic on purpose.
-pub(crate) fn validate_survival_time_anchor_override(time_anchor: f64) -> Result<f64, String> {
-    if !time_anchor.is_finite() || time_anchor < 0.0 {
-        return Err(format!(
-            "survival time anchor must be finite and non-negative, got {time_anchor}"
-        ));
-    }
-    Ok(time_anchor.max(SURVIVAL_TIME_FLOOR))
-}
 
 /// Earliest-entry anchor — the default for data that is NOT left-truncated.
 ///
@@ -2230,7 +2193,6 @@ pub(crate) fn survival_data_is_left_truncated(age_entry: &Array1<f64>) -> bool {
 /// **The** survival time-basis anchor rule. Every front end calls this and
 /// nothing else.
 ///
-/// * An explicit `time_anchor` wins, in every mode.
 /// * Marginal-slope always takes the robust interior anchor: its `γ = 0`
 ///   monotone-cone seed is where #751 was measured, and the fix was applied
 ///   there unconditionally.
@@ -2248,11 +2210,7 @@ pub fn resolve_survival_time_anchor_for_mode(
     survival_mode: SurvivalLikelihoodMode,
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
-    time_anchor: Option<f64>,
 ) -> Result<f64, String> {
-    if let Some(explicit) = time_anchor {
-        return validate_survival_time_anchor_override(explicit);
-    }
     if survival_mode == SurvivalLikelihoodMode::MarginalSlope
         || survival_data_is_left_truncated(age_entry)
     {
@@ -5162,7 +5120,7 @@ mod tests {
         SurvivalLikelihoodMode::LatentBinary,
     ];
 
-    use super::{SURVIVAL_TIME_FLOOR,SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode, SurvivalMarginalSlopeFrozenOffsetChart, SurvivalTimeBasisConfig, baseline_chain_rule_gradient, baseline_offset_theta_partials, build_survival_marginal_slope_baseline_geometry, build_survival_marginal_slope_baseline_offsets, build_survival_time_basis, build_survival_timewiggle_from_baseline, evaluate_survival_baseline, evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta, gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative, gompertz_first_shape_series_switch, gompertz_offset_shape_series_switch, gompertz_second_shape_series_switch, gompertz_shape_derivatives, gompertz_hazard_components, marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode, survival_baseline_config_from_theta, survival_baseline_theta_from_config, survival_data_is_left_truncated, survival_earliest_entry_time_anchor, survival_robust_interior_time_anchor, validate_survival_time_anchor_override};
+    use super::{SURVIVAL_TIME_FLOOR,SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode, SurvivalMarginalSlopeFrozenOffsetChart, SurvivalTimeBasisConfig, baseline_chain_rule_gradient, baseline_offset_theta_partials, build_survival_marginal_slope_baseline_geometry, build_survival_marginal_slope_baseline_offsets, build_survival_time_basis, build_survival_timewiggle_from_baseline, evaluate_survival_baseline, evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta, gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative, gompertz_first_shape_series_switch, gompertz_offset_shape_series_switch, gompertz_second_shape_series_switch, gompertz_shape_derivatives, gompertz_hazard_components, marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode, survival_baseline_config_from_theta, survival_baseline_theta_from_config, survival_data_is_left_truncated, survival_earliest_entry_time_anchor, survival_robust_interior_time_anchor};
     use super::optimize_survival_baseline_config;
     use super::{
         center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
@@ -5330,7 +5288,6 @@ mod tests {
             SurvivalLikelihoodMode::MarginalSlope,
             &age_entry,
             &age_exit,
-            None,
         )
         .expect("resolve marginal-slope default time anchor");
 
@@ -5339,24 +5296,6 @@ mod tests {
             (anchor - 19.0).abs() <= 1e-12,
             "marginal-slope default anchor should be median exit, got {anchor}"
         );
-    }
-
-    /// An explicit anchor is the caller overriding the conditioning heuristic on
-    /// purpose, so it wins in every mode — including the modes whose default
-    /// would have been the median exit.
-    #[test]
-    fn explicit_time_anchor_wins_in_every_mode() {
-        let age_entry = array![9.0, 1.0, 4.0, 6.0];
-        let age_exit = array![20.0, 12.0, 18.0, 30.0];
-        for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let anchor =
-                resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, Some(7.5))
-                    .expect("resolve explicit time anchor");
-            assert!(
-                (anchor - 7.5).abs() <= 1e-12,
-                "explicit anchor must round-trip for {mode:?}, got {anchor}"
-            );
-        }
     }
 
     /// Ordinary right-censored data (`entry == 0`) keeps the earliest-entry
@@ -5370,7 +5309,7 @@ mod tests {
             if mode == SurvivalLikelihoodMode::MarginalSlope {
                 continue;
             }
-            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, None)
+            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit)
                 .expect("resolve right-censored time anchor");
             assert!(
                 (anchor - SURVIVAL_TIME_FLOOR).abs() <= 1e-18,
@@ -5390,7 +5329,7 @@ mod tests {
         let age_exit = array![20.0, 12.0, 18.0, 30.0];
         assert!(survival_data_is_left_truncated(&age_entry));
         for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, None)
+            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit)
                 .expect("resolve left-truncated time anchor");
             assert!(
                 (anchor - 19.0).abs() <= 1e-12,
@@ -5416,7 +5355,7 @@ mod tests {
             "a cohort with some rows entering at positive delayed-entry times is left-truncated"
         );
         for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit, None)
+            let anchor = resolve_survival_time_anchor_for_mode(mode, &age_entry, &age_exit)
                 .expect("resolve staggered-entry time anchor");
             assert!(
                 (anchor - 19.0).abs() <= 1e-12,
@@ -5672,32 +5611,6 @@ mod tests {
         assert!(
             seen.iter().all(|&hit| hit),
             "SURVIVAL_LIKELIHOOD_MODES is missing a variant: {seen:?}"
-        );
-    }
-
-    /// A caller-supplied anchor is validated once, in one place, so every front
-    /// end refuses the same values with the same message.
-    #[test]
-    fn time_anchor_override_rejects_non_finite_and_negative_values() {
-        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(
-                validate_survival_time_anchor_override(bad).is_err(),
-                "override {bad} must be refused"
-            );
-            assert!(
-                resolve_survival_time_anchor_for_mode(
-                    SurvivalLikelihoodMode::Transformation,
-                    &array![0.0, 1.0],
-                    &array![5.0, 6.0],
-                    Some(bad),
-                )
-                .is_err(),
-                "the rule must refuse override {bad}"
-            );
-        }
-        assert_eq!(
-            validate_survival_time_anchor_override(0.0).expect("zero is a legal anchor"),
-            SURVIVAL_TIME_FLOOR
         );
     }
 

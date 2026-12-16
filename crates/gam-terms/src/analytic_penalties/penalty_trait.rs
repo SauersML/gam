@@ -7,9 +7,7 @@ pub(crate) use gam_problem::{LOG_STRENGTH_MAX, LOG_STRENGTH_MIN, checked_exp_log
 // ---------------------------------------------------------------------------
 
 /// Whether a penalty's target is a slice of `β` (decoder coefficients), a
-/// slice of extension coordinates (per-observation latent field, e.g.
-/// `LatentCoordValues`),
-/// or a slice of `ρ` (a hyperparameter sub-block — rare, used by hyperpriors
+/// slice of extension coordinates (per-observation latent field), or a slice of `ρ` (a hyperparameter sub-block — rare, used by hyperpriors
 /// that we don't yet ship analytically).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PenaltyTier {
@@ -41,8 +39,8 @@ pub enum RhoCoordinateKind {
 /// Reference for the column / coordinate range a penalty operates over.
 ///
 /// Mirrors `BlockwisePenalty::col_range` for the β tier and is the natural
-/// per-observation flat index for the extension-coordinate tier (matching the
-/// `LatentCoordValues` row-major flat layout: `n * d + a`).
+/// per-observation flat index for the extension-coordinate tier (row-major:
+/// `n * d + a`).
 #[derive(Debug, Clone)]
 pub struct PsiSlice {
     /// Inclusive-start, exclusive-end flat range into the underlying ext-coordinate vector.

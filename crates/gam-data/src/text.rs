@@ -3,7 +3,8 @@
 use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::{DataError, not_binary};
 use crate::table::{
-    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, is_binary_value,
+    ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, check_names,
+    is_binary_value,
 };
 use csv::StringRecord;
 use rayon::prelude::*;
@@ -214,12 +215,8 @@ fn encode_records(
             reason: "table data cannot be empty".to_string(),
         });
     }
+    check_names(&headers)?;
     let width = headers.len();
-    if width == 0 {
-        return Err(DataError::EmptyInput {
-            reason: "table data must have at least one header column".to_string(),
-        });
-    }
     if let Some((i, record)) = records.iter().enumerate().find(|(_, r)| r.len() != width) {
         return Err(DataError::SchemaMismatch {
             reason: format!(

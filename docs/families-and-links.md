@@ -121,14 +121,16 @@ fit(rng.beta(20 * risk, 20 * (1 - risk)), family="beta")
 ### Transformation-normal
 
 This models the whole distribution of the response, whatever its shape, so
-quantiles come from one model and never cross. `predict` returns the mean. For
-quantiles, draw responses from the model. It is slower to fit than the others, so
-this example uses 200 rows and a straight line.
+quantiles come from one model and never cross. `predict` returns the mean, and the
+limits for a new observation if you ask for them; there is no interval for the mean.
+For other quantiles, draw responses from the model. It is slower to fit than the
+others, so this example uses 200 rows and a straight line.
 
 ```python
 skewed = pd.DataFrame({"x": x, "y": 2 * x + rng.gamma(2, 0.3, n)}).head(200)
 model = gamfit.fit(skewed, "y ~ x", family="transformation-normal")
 print(model.predict(new))
+print(model.predict(new, interval=0.9, observation_interval=True))
 print(np.quantile(model.sample_replicates(new, 2000), [0.05, 0.5, 0.95], axis=0))   # one column per row of new
 ```
 

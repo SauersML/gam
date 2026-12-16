@@ -1,26 +1,21 @@
-//! Deployment-time model surgery: extending a fitted model with a new
-//! random-effect group level without a refit.
-//!
-//! This capability used to live entirely inside the PyO3 boundary crate, which
-//! made it reachable from Python only. SPEC rule 9 (CLI / Python / Rust
-//! parity) requires one source of truth, so the typed request and the whole
-//! mutation live here next to [`FittedModel`]; the FFI layer is now a thin
-//! JSON adapter over [`FittedModel::extend_with_group`].
+//! Extending a fitted model with new levels of a random effect, without a refit.
 
 use crate::inference::model::{
     ColumnKindTag, FittedModel, FittedModelPayload, PredictModelClass, SavedDeploymentExtension,
-    SchemaColumn,
+    SchemaColumn, saved_lambdas_index_rebuilt_layout,
 };
+use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
-use ndarray::{Array1, Array2};
+use gam_solve::model_types::PosteriorCenter;
+use gam_terms::smooth::{
+    FactorSmoothFlavour, SmoothBasisSpec, build_term_collection_design,
+    factor_smooth_marginal_center,
+};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// A request to extend a fitted model with one or more new group levels.
-///
-/// The field set is the on-wire contract the Python `extend_with_group` API
-/// already spoke; it is plain serde over core types, so the CLI and Rust
-/// library callers can build it directly instead of round-tripping JSON.
+/// The new levels of one group.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendGroupRequest {
@@ -67,7 +62,7 @@ impl FittedModel {
         if !matches!(self.predict_model_class(), PredictModelClass::Standard) {
             return Err(format!(
                 "extend_with_group currently supports standard GAM models only; got '{}'",
-                self.predict_model_class().name()
+                prediction_model_class_label(self)
             ));
         }
         if self.has_link_wiggle() {
@@ -131,6 +126,127 @@ impl FittedModel {
         self.validate_numeric_finiteness()?;
         Ok(())
     }
+
+    /// The variance of `η` that the rows of `data` carry beyond that of the coefficients, `None`
+    /// where no row does: what the measure-jet terms cannot know away from their support, and the
+    /// effects of a `group(g)` or `s(x, g, bs="re")` level that training never saw. Such an effect
+    /// is a draw `N(0, σ_b²)` from the fitted variance between groups, as
+    /// [`FittedModel::extend_with_group`] has it.
+    ///
+    /// `data` are the raw rows: clipped to the training ranges they no longer show how far out they
+    /// lie. A model that is not `Standard`, bends its link or obeys inequality constraints gets
+    /// `None` whatever its rows: its predictor adds no variance to its law, so its bands leave this
+    /// one out.
+    pub fn extrapolation_variance(
+        &self,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let geometry = self.fit_result.as_ref().and_then(|fit| fit.geometry.as_ref());
+        if self.predict_model_class() != PredictModelClass::Standard
+            || self.has_link_wiggle()
+            || geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some())
+        {
+            return Ok(None);
+        }
+        let jets = self.measure_jet_extrapolation_variance(data, col_map)?;
+        let groups = self.unseen_group_variance(data, col_map)?;
+        Ok(match (jets, groups) {
+            (Some(jets), Some(groups)) => Some(jets + groups),
+            (jets, groups) => jets.or(groups),
+        })
+    }
+
+    fn unseen_group_variance(
+        &self,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let (Some(saved), Some(fit)) = (&self.resolved_termspec, &self.fit_result) else {
+            return Ok(None);
+        };
+        let by_group = |basis: &SmoothBasisSpec| matches!(basis, SmoothBasisSpec::FactorSmooth { .. });
+        if !saved.random_effect_terms.iter().any(|term| term.lenient_unseen)
+            && !saved.smooth_terms.iter().any(|term| by_group(&term.basis))
+        {
+            return Ok(None);
+        }
+        let spec = crate::survival::predict::resolve_termspec_for_prediction(
+            &self.resolved_termspec,
+            self.training_headers.as_ref(),
+            col_map,
+            "resolved_termspec",
+        )
+        .map_err(|error| format!("variance of an unseen group: {error}"))?;
+        let mut total: Option<Array1<f64>> = None;
+        for (index, term) in spec.random_effect_terms.iter().enumerate() {
+            let (true, Some(frozen)) = (term.lenient_unseen, &term.frozen_levels) else {
+                continue;
+            };
+            let added = self
+                .deployment_extensions
+                .iter()
+                .filter(|extension| extension.term == term.name)
+                .map(|extension| extension.level_bits);
+            let known = frozen.iter().copied().chain(added);
+            let unseen = rows_outside(data.column(term.feature_col), known);
+            if unseen.is_empty() {
+                continue;
+            }
+            let penalty = spec.random_effect_penalty_index(index);
+            let variance = fitted_level_variance(fit, penalty, &term.name)?;
+            let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
+            for row in unseen {
+                total[row] += variance;
+            }
+        }
+        for (index, term) in spec.smooth_terms.iter().enumerate() {
+            let SmoothBasisSpec::FactorSmooth { spec: slopes } = &term.basis else {
+                continue;
+            };
+            let (FactorSmoothFlavour::Re, Some(frozen)) =
+                (&slopes.flavour, &slopes.group_frozen_levels)
+            else {
+                continue;
+            };
+            let unseen = rows_outside(data.column(slopes.group_col), frozen.iter().copied());
+            if unseen.is_empty() {
+                continue;
+            }
+            // A level's columns are `[1, x - c]` with one ridge each. One row replays the scales of
+            // the ridges.
+            let context = "variance of an unseen group";
+            let design = build_term_collection_design(data.slice(s![0..1, ..]), &spec)
+                .map_err(|error| format!("{context}: {error}"))?;
+            saved_lambdas_index_rebuilt_layout(design.penalties.len(), fit, context)
+                .map_err(|error| error.to_string())?;
+            let center = factor_smooth_marginal_center(&design.smooth.terms[index].metadata);
+            let mut variances = [0.0; 2];
+            for info in &design.penaltyinfo {
+                if info.termname.as_ref() == Some(&term.name) {
+                    variances[info.penalty.original_index] = info.penalty.normalization_scale
+                        * fitted_level_variance(fit, info.global_index, &term.name)?;
+                }
+            }
+            let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
+            for row in unseen {
+                let x = data[[row, slopes.continuous_cols[0]]] - center;
+                total[row] += variances[0] + x * x * variances[1];
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// The rows of a grouping column that hold none of the `levels`, given by their bits.
+fn rows_outside(column: ArrayView1<'_, f64>, levels: impl Iterator<Item = u64>) -> Vec<usize> {
+    let known: HashSet<u64> = levels
+        .map(|bits| gam_data::canonical_level_bits(f64::from_bits(bits)))
+        .collect();
+    let rows = column.iter().enumerate();
+    rows.filter(|(_, level)| !known.contains(&gam_data::canonical_level_bits(**level)))
+        .map(|(row, _)| row)
+        .collect()
 }
 
 fn extend_model_with_random_effect_level(
@@ -346,7 +462,7 @@ fn extension_prior_parameters(
     Ok((mean, variance))
 }
 
-/// The default prior variance of an unseen random-effect level: the fitted
+/// The variance of a random-effect level that training never saw: the fitted
 /// variance component `σ_b²` of the term's ridge, in the same units as the
 /// reported coefficient covariance `Vb = scale · H⁻¹`.
 ///
@@ -359,7 +475,9 @@ fn extension_prior_parameters(
 /// NB, fixed-scale Gaussian, Poisson, Binomial). The response-level
 /// `dispersion_phi()` is a different quantity (`1/shape` for Gamma) and would
 /// scale these families' prior by `φ` a second time.
-fn default_unseen_level_prior_variance(
+///
+/// Groups that do not differ have `λ → ∞` and the variance 0.
+fn fitted_level_variance(
     fit: &UnifiedFitResult,
     penalty_index: usize,
     term_name: &str,
@@ -368,15 +486,30 @@ fn default_unseen_level_prior_variance(
         .lambdas
         .get(penalty_index)
         .copied()
-        .filter(|lambda| lambda.is_finite() && *lambda > 0.0)
-        .ok_or_else(|| {
-            format!("extend_with_group term '{term_name}' has no finite positive prior lambda")
-        })?;
+        .filter(|lambda| *lambda > 0.0)
+        .ok_or_else(|| format!("group term '{term_name}' has no positive prior lambda"))?;
     let variance = extension_covariance_scale(fit)? / lambda;
-    if !(variance.is_finite() && variance > 0.0) {
-        return Err(format!("extend_with_group term '{term_name}' prior variance is not finite and positive ({variance})"));
+    if !variance.is_finite() {
+        return Err(format!("group term '{term_name}' has no finite variance ({variance})"));
     }
     Ok(variance)
+}
+
+/// The default prior variance of a level added by hand, [`fitted_level_variance`]. The extended fit
+/// holds its inverse, so it has to be positive.
+fn default_unseen_level_prior_variance(
+    fit: &UnifiedFitResult,
+    penalty_index: usize,
+    term_name: &str,
+) -> Result<f64, String> {
+    let variance = fitted_level_variance(fit, penalty_index, term_name)?;
+    if variance > 0.0 {
+        return Ok(variance);
+    }
+    Err(format!(
+        "extend_with_group term '{term_name}': the fitted groups do not differ, so a new level has \
+         no variance; give it a prior"
+    ))
 }
 
 /// `scale` in `Vb = scale · H⁻¹` for a saved fit, required finite and
@@ -449,6 +582,9 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
+    if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
+        *shift = insert_array1(shift, index, 0.0);
+    }
     let block_idx = fit
         .blocks
         .iter()
@@ -702,14 +838,13 @@ mod unseen_level_prior_scale_tests {
             constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
+                posterior_center: Default::default(),
                 null_space_logdet: None,
                 null_space_dim: None,
                 survival_link_wiggle_knots: None,
                 survival_link_wiggle_degree: None,
                 criterion_certificate: None,
                 lower_face_probe: None,
-                rho_posterior: Default::default(),
-                rho_posterior_escalation: None,
                 rho_covariance: None,
                 joint_log_lambdas: None,
                 firth_bias_reduction: false,
@@ -790,6 +925,7 @@ mod unseen_level_prior_scale_tests {
             1e200,
         );
         assert!(default_unseen_level_prior_variance(&gaussian, 0, "g").is_err());
+        assert_eq!(fitted_level_variance(&gaussian, 0, "g"), Ok(0.0));
         assert!(unscaled_prior_precision(&gaussian, f64::MAX).is_err());
     }
 
