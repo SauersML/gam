@@ -5,7 +5,8 @@ use crate::common::coverage::{
     Interval, LEVELS, assert_coverage, interior_row, pick, smooth, wave,
 };
 use crate::common::{
-    cli_fit, cli_predict, config, dataset, design_at, fit_standard, grid, read_column, write_csv,
+    cli_fit, cli_predict, config, dataset, design_at, fit_standard, grid, read_column, saved,
+    write_csv,
 };
 use csv::StringRecord;
 use gam::families::multinomial::{
@@ -17,11 +18,12 @@ use gam::test_support::calibration::{CalibrationRng, standard_normal_quantile};
 use gam::test_support::rng::Distributions;
 use gam::{FitConfig, StandardFitResult, encode_recordswith_inferred_schema};
 use gam_math::special::logistic;
+use gam_predict::partial_effect::{PartialDependenceGrid, partial_effect};
 use gam_predict::{
     InferenceCovarianceMode, PredictUncertaintyOptions, PredictUncertaintyResult,
     predict_gamwith_uncertainty,
 };
-use ndarray::Array1;
+use ndarray::{Array1, array};
 use std::f64::consts::TAU;
 use std::ops::Range;
 
@@ -132,6 +134,41 @@ fn gaussian_mean_band_covers_truth_under_both_covariance_modes() {
 fn gaussian_predictive_interval_covers_new_observation_at_nominal() {
     let mode = InferenceCovarianceMode::SmoothingCorrected;
     assert_gaussian_coverage(0x1891_9E_D1_C7_10, 0x1891_DE_517_B1, mode, Target::NewObservation);
+}
+
+/// The band of one of two terms, on the scale of the linear predictor. The term is the curve
+/// less its mean over the rows.
+#[test]
+fn the_band_of_a_term_covers_its_curve() {
+    for (family, seed) in [("gaussian", 0x1891_7E_21), ("binomial", 0x1891_7E_22)] {
+        let mut design = CalibrationRng::new(0x1891_DE_7E);
+        let mut column = || -> Vec<f64> { (0..250).map(|_| design.unit()).collect() };
+        let (x1, x2) = (column(), column());
+        let interior: Vec<f64> =
+            x1.iter().copied().filter(|x| (0.1..0.9).contains(x)).collect();
+        assert_coverage(&format!("a term, {family}"), seed, 120, |rng| {
+            let first = wave(rng, 0.7..1.6, 0.6..1.4);
+            let second = wave(rng, 0.7..1.6, 0.6..1.4);
+            let mut respond = |eta: f64| match family {
+                "binomial" => bernoulli(logistic(eta), rng),
+                _ => eta + rng.normal(),
+            };
+            let y: Vec<f64> =
+                x1.iter().zip(&x2).map(|(&a, &b)| respond(first(a) + second(b))).collect();
+            let data = dataset(&[("x1", &x1), ("x2", &x2), ("y", &y)]);
+            let model = saved("y ~ s(x1) + s(x2)", &data, &config(family));
+            let place = interior[pick(rng, interior.len())];
+            let mean = x1.iter().map(|&x| first(x)).sum::<f64>() / x1.len() as f64;
+            let interval = |&claim: &f64| {
+                let grid = PartialDependenceGrid::Explicit(array![[place]]);
+                let effect = partial_effect(&model, "s(x1)", grid, claim).expect("a band");
+                let mode = effect.covariance_source;
+                assert!(matches!(mode, InferenceCovarianceMode::SmoothingCorrected), "{mode:?}");
+                Interval { lower: effect.bands.lower[0], upper: effect.bands.upper[0], claim }
+            };
+            (first(place) - mean, LEVELS.iter().map(interval).collect())
+        });
+    }
 }
 
 /// `y ~ s(x)` on a grid, with a mean `inverse_link(eta(x))`.

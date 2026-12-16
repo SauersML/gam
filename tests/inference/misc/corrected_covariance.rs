@@ -34,6 +34,34 @@ fn bounded_fit_publishes_smoothing_corrected_covariance_2903() {
     }
 }
 
+/// Ten smooths with 20 penalties, a third of them on functions that are not there. One such
+/// penalty at its bound once took the correction away from all others.
+#[test]
+fn ten_smooths_have_a_correction_for_all_their_penalties() {
+    let truth = |term: usize, x: f64| match term % 4 {
+        0 => (2.5 * x + 0.2 * term as f64).sin(),
+        1 => 0.6 * x,
+        2 => 0.8 * (-4.0 * (x - 0.1 * (term % 3) as f64).powi(2)).exp() - 0.35,
+        _ => 0.0,
+    };
+    let names: Vec<String> = (0..10).map(|term| format!("x{term}")).collect();
+    let smooths: Vec<String> = names.iter().map(|name| format!("s({name}, k=10)")).collect();
+    for seed in 0..4 {
+        let mut rng = TestRng::new(seed);
+        let x: Vec<Vec<f64>> =
+            names.iter().map(|_| (0..300).map(|_| 2.0 * rng.unit() - 1.0).collect()).collect();
+        let mean = |row: usize| (0..10).map(|term| truth(term, x[term][row])).sum::<f64>();
+        let y: Vec<f64> = (0..300).map(|row| mean(row) + 0.6 * rng.normal()).collect();
+        let mut columns: Vec<(&str, &[f64])> =
+            names.iter().zip(&x).map(|(name, x)| (name.as_str(), x.as_slice())).collect();
+        columns.push(("y", &y));
+        let formula = format!("y ~ {}", smooths.join(" + "));
+        let fit = fit_standard(&formula, &dataset(&columns), &config("gaussian")).fit;
+        assert_eq!(fit.lambdas.len(), 20);
+        assert_corrected(&fit);
+    }
+}
+
 /// From 256 coefficients on the criterion factors a sparse Hessian. The correction once got an
 /// empty matrix in its place, and the process ended (#819).
 #[test]

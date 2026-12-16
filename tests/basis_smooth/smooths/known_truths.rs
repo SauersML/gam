@@ -2,7 +2,9 @@
 //! the size of its basis.
 
 use crate::common::recovery::{Truth, assert_best_fit, assert_recovery};
-use crate::common::{config, dataset, eta_at, fit_standard, grid, refusal, term_spec};
+use crate::common::{
+    config, dataset, eta_at, fit_standard, grid, numbers, refusal, table, term_spec,
+};
 use gam::basis::DuchonNullspaceOrder;
 use gam::data::EncodedDataset;
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
@@ -40,6 +42,62 @@ fn probes() -> Vec<Vec<f64>> {
 }
 
 const TWO_WAVES: Truth = |x| (2.0 * TAU * x[0]).sin();
+
+#[test]
+fn a_mean_and_a_line_without_a_penalty_are_least_squares() {
+    let mut rng = TestRng::new(50);
+    let x: Vec<f64> = (0..150).map(|_| 2.0 + 56.0 * rng.unit()).collect();
+    let y: Vec<f64> = x.iter().map(|x| 5.0 + 0.3 * x + 5.0 * rng.normal()).collect();
+    let average = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    let (center, level) = (average(&x), average(&y));
+    let along = |values: &[f64]| -> f64 {
+        x.iter().zip(values).map(|(x, value)| (x - center) * value).sum()
+    };
+    let slope = along(&y) / along(&x);
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    for (formula, slope) in [("y ~ 1", 0.0), ("y ~ linear(x, double_penalty=false)", slope)] {
+        let fit = fit_standard(formula, &data, &config("gaussian"));
+        for (x, fitted) in x.iter().zip(fit.design.design.dot(&fit.fit.beta)) {
+            let expected = level + slope * (x - center);
+            assert!((fitted - expected).abs() < 1e-9 * level, "{formula}: {fitted}, {expected}");
+        }
+    }
+}
+
+/// The means of the levels move towards the mean of all rows, by the share of the noise in the
+/// variance between them. They meet there when that variance is no larger than the noise makes
+/// it.
+#[test]
+fn the_means_of_levels_are_shrunk_by_the_share_of_the_noise() {
+    const LEVELS: usize = 5;
+    const ROWS: usize = 40;
+    for (seed, step) in [(90, 0.0), (91, 0.0), (92, 0.0), (93, 0.3), (94, 3.0), (95, 30.0)] {
+        let mut rng = TestRng::new(seed);
+        let rows = 0..LEVELS * ROWS;
+        let y: Vec<f64> =
+            rows.clone().map(|i| step * (i % LEVELS) as f64 + rng.normal()).collect();
+        let mean_of = |level| y.iter().skip(level).step_by(LEVELS).sum::<f64>() / ROWS as f64;
+        let means: Vec<f64> = (0..LEVELS).map(mean_of).collect();
+        let center = means.iter().sum::<f64>() / LEVELS as f64;
+        let inside: f64 = y.iter().zip(means.iter().cycle()).map(|(y, m)| (y - m).powi(2)).sum();
+        let between: f64 = means.iter().map(|m| (m - center).powi(2)).sum();
+        let noise = inside / (LEVELS * (ROWS - 1)) as f64;
+        let kept = (1.0 - noise * (LEVELS - 1) as f64 / (ROWS as f64 * between)).max(0.0);
+        let names = rows.map(|i| format!("level{}", i % LEVELS)).collect();
+        let data = table(&[("g", names), ("y", numbers(&y))]);
+        for term in ["group(g)", "factor(g)", "s(g, bs=re)"] {
+            let fit = fit_standard(&format!("y ~ {term}"), &data, &config("gaussian"));
+            let fitted = fit.design.design.dot(&fit.fit.beta);
+            for (fitted, mean) in fitted.iter().zip(&means) {
+                let expected = center + kept * (mean - center);
+                assert!(
+                    (fitted - expected).abs() < 2e-3 * between.sqrt(),
+                    "{term}, seed {seed}: {fitted} for the mean {mean}, not {expected}"
+                );
+            }
+        }
+    }
+}
 
 /// Two or three functions are a line or a parabola, not an error (#1130).
 #[test]

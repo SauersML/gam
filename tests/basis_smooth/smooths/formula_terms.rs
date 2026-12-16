@@ -118,6 +118,16 @@ fn each_margin_has_the_basis_that_was_asked_for() {
     for pair in [["cyclic", "cyclic"], ["cyclic", "ps"], ["ps", "cr"], ["cr", "cyclic"]] {
         assert_eq!(kinds(&format!("'{}','{}'", pair[0], pair[1])), pair);
     }
+    let [one, both] = ["k=[5]", "k=5"].map(|k| basis(&format!("y ~ te(x, x2, {k})")));
+    assert_eq!(format!("{one:?}"), format!("{both:?}"));
+}
+
+#[test]
+fn a_missing_column_is_named() {
+    for terms in ["nope", "s(nope)", "s(x, by=nope)", "te(x, nope)", "group(nope)"] {
+        let error = term_spec(&format!("y ~ {terms}"), &data()).err();
+        assert!(error.as_ref().is_some_and(|error| error.contains("nope")), "{terms}: {error:?}");
+    }
 }
 
 /// `by=` a factor makes one smooth per level and one random effect for the levels;

@@ -1,6 +1,7 @@
 //! Ordinary models that the outer search once refused. A fit is only returned with a
 //! certified optimum, so most cases ask for no more than a fit.
 
+use crate::common::covariance::assert_corrected;
 use crate::common::{config, dataset, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
@@ -117,9 +118,7 @@ fn rare_events_certify_with_a_corrected_covariance() {
     {
         for &seed in seeds {
             eprintln!("seed {seed}");
-            let fit = certifies(formula, &defaults(seed), "binomial-logit");
-            let covariance = fit.fit.beta_covariance_corrected().expect("a corrected covariance");
-            assert!(covariance.iter().all(|value| value.is_finite()), "`{formula}` {seed}");
+            assert_corrected(&certifies(formula, &defaults(seed), "binomial-logit").fit);
         }
     }
 }
