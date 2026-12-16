@@ -1296,7 +1296,6 @@ pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
     );
 
     let options = BlockwiseFitOptions {
-        use_remlobjective: true,
         use_outer_hessian: true,
         ..BlockwiseFitOptions::default()
     };

@@ -73,7 +73,6 @@ mod n_block_realization_refusal_2953_tests {
             &joint_setup,
             true,
             true,
-            true,
             Some(signals.clone()),
             gam_problem::custom_family::OuterDerivativePolicy {
                 capability: gam_problem::ExactOuterDerivativeOrder::Second,
@@ -106,7 +105,6 @@ mod n_block_realization_refusal_2953_tests {
                     mode: followed,
                 })
             },
-            |_, _, _| Err(ExactJointRefusal::Reason("no fixed-point step".to_string())),
             |_: &Array1<f64>| Ok(gam_solve::rho_optimizer::SeedOutcome::NoSlot),
         )
         .unwrap_or_else(|error| panic!("the quadratic has a minimum: {error:?}"));
