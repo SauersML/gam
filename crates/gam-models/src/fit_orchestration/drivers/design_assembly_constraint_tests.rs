@@ -22,7 +22,6 @@ mod design_assembly_constraint_tests {
     // explicit `gam_terms::basis` import), so re-listing them here would collide
     // (E0252); every other name is pulled in explicitly.
     use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, SphericalSplineBasisSpec, ThinPlateBasisSpec, build_bspline_basis_1d};
-    use gam_model_api::OuterEvalOrder;
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
