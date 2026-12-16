@@ -152,7 +152,7 @@ pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.
 pub use gam_predict as predict;
 pub use gam_problem::types;
-pub use gam_runtime::{parallel, resource, warm_start};
+pub use gam_runtime::{parallel, resource};
 pub use gam_solve::{model_types, psis};
 /// Estimation: PIRLS, REML/LAML and the outer optimizer, plus the formula-level
 /// fit orchestration that sits above them.

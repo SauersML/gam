@@ -31,11 +31,11 @@ pub fn fit_input_fingerprint(
     request.warm_start = None;
     request.training_table_kind = String::new();
     request.resource_policy = None;
-    let mut fingerprint = gam_runtime::warm_start::Fingerprinter::new();
+    let mut fingerprint = gam_runtime::fingerprint::Fingerprinter::new();
     fingerprint.write_str(&formula.split_whitespace().collect::<String>());
     fingerprint.write_str(&format!("{:?}", dataset.headers));
     fingerprint.write_str(&format!("{:?}", dataset.schema));
-    fingerprint.write_f64_array2(&dataset.values);
+    fingerprint.write_f64_array2(dataset.values.view());
     fingerprint.write_str(&format!("{request:?}"));
     // A frozen CTN's `Debug` names only its formula; the transform it froze is an
     // input of every criterion the chain optimizes.
