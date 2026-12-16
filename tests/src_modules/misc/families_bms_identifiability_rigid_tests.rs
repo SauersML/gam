@@ -3362,9 +3362,17 @@ fn observed_denested_partials_include_third_a_derivative_for_piecewise_cubic_lin
     let a = 0.35;
     let b = 0.6;
     let row = 1usize;
-    let obs = family
-        .observed_denested_cell_partials(row, a, b, None, Some(&beta_w))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "observed denested partials", e));
+    let obs = shared_observed_denested_cell_partials(
+        z[row],
+        a,
+        b,
+        None,
+        None,
+        family.link_dev.as_ref(),
+        Some(&beta_w),
+        family.probit_frailty_scale(),
+    )
+    .unwrap_or_else(|e| panic!("{} failed: {:?}", "observed denested partials", e));
     let u_obs = a + b * z[row];
     let link_span = link_prepared
         .runtime

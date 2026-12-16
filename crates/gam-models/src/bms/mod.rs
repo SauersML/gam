@@ -16,10 +16,8 @@ use crate::fit_orchestration::drivers::{
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    ObservedDenestedCellPartials,
     build_denested_partition_cells as shared_denested_partition_cells,
     eval_coeff4_at, first_parameter_directional_order2_terms, first_parameter_order2_terms,
-    observed_denested_calibration_newton_coefficients as shared_observed_denested_calibration_newton_coefficients,
     observed_denested_cell_partials as shared_observed_denested_cell_partials,
     outer_weighted_rows, parameter_block_specs_match_rows, probit_frailty_scale,
     psi_derivative_location, scale_coeff4, second_parameter_order2_terms,
@@ -4459,6 +4457,7 @@ mod stacked_first_stage_sandwich_2484_tests {
 pub(crate) mod cell_moment_assembly;
 pub(crate) mod custom_family_impl;
 pub(crate) mod empirical_measure_sensitivity;
+mod flex_index;
 mod flex_row;
 mod joint_rows;
 pub(crate) mod psi_rows;

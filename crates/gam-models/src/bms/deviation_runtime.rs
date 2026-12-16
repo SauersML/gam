@@ -975,16 +975,6 @@ impl DeviationRuntime {
         self.compose_anchor_orthogonalisation(&compiled.t_lw, Some(installed))
     }
 
-    /// Cached parametric-anchor matrix at training rows, installed by
-    /// `install_compiled_flex_block_into_runtime` when the
-    /// runtime is reparameterised against the parametric anchor union.
-    /// Used by per-row link-deviation evaluators that need the row's
-    /// anchor slice to apply `design_with_anchor_rows` correctly. Returns
-    /// `None` for runtimes that have not been reparameterised.
-    pub(crate) fn anchor_rows_at_training(&self) -> Option<&Array2<f64>> {
-        self.anchor_rows_at_training.as_ref()
-    }
-
     /// Evaluate `design(values) - anchor_rows · M` where `anchor_rows` is
     /// the n × d parametric-anchor matrix at the same rows as `values`.
     /// Mandatory when an installed flex block is present; for runtimes

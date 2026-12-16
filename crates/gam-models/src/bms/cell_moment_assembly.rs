@@ -1,7 +1,7 @@
 use super::exact_eval_cache::*;
 
 use super::family::*;
-
+use super::flex_index::FlexIndex;
 use super::flex_row_program::{
     BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
@@ -18,7 +18,7 @@ use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
     AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_derivatives_in_slot,
     anchor_taylor_in_slot, linear_cell_tail_is_representable, smaller_tail_log_target,
-    solve_anchor, solve_log_tail_root, sum_calibration_tail, sum_denested_cells_in_log_space,
+    solve_anchor, solve_log_tail_root, sum_denested_cells_in_log_space,
 };
 
 /// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
@@ -750,44 +750,26 @@ impl BernoulliMarginalSlopeFamily {
         // is frozen there; derivative channels below come only from the
         // canonical jet expression.
         let marginal = self.marginal_link_map(q)?;
+        let flex = self.flex_index(beta_h, beta_w)?;
         let survival_side = marginal.q >= 0.0;
         let log_target = smaller_tail_log_target(marginal.q);
         let (intercept_root, _) = solve_log_tail_root(
             intercept_seed,
             survival_side,
             |a| {
-                self.evaluate_empirical_grid_calibration_tail(
-                    a,
-                    slope,
-                    beta_h,
-                    beta_w,
-                    grid,
-                    survival_side,
-                )?
-                .log_residual(survival_side, log_target)
+                flex.grid_tail(a, slope, grid, survival_side)
+                    .log_residual(survival_side, log_target)
             },
             "empirical BMS intercept",
             || format!("row {row}, q={}, b={slope}", marginal.q),
         )?;
-        // The node programs below read the root's `η` from this evaluation
-        // instead of re-evaluating both spans of every node there.
-        //
         // The constraint is written in the unit `N = Φ(−|q|)` (gam#3639): the
         // same equation divided by a constant, so the root and every implicit
         // derivative are unchanged, while `F_a = P′/N` and each node's stack
         // stay of order `|q|` where `P′` and `φ(η)` themselves underflow.
         let unit = CalibrationUnit::new(marginal.q);
-        let mut root_etas = Vec::with_capacity(grid.nodes.len());
-        let f_a = self
-            .evaluate_empirical_grid_calibration_tail_recording(
-                intercept_root,
-                slope,
-                beta_h,
-                beta_w,
-                grid,
-                survival_side,
-                Some(&mut root_etas),
-            )?
+        let f_a = flex
+            .grid_tail(intercept_root, slope, grid, survival_side)
             .density_in_unit(unit.log_unit());
         if !(f_a.is_finite() && f_a > 0.0) {
             return Err(format!(
@@ -796,10 +778,10 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         let mut calibration = Vec::with_capacity(grid.nodes.len());
-        for ((node, weight), &eta) in grid.pairs().zip(&root_etas) {
+        for (node, weight) in grid.pairs() {
             let index =
                 self.compile_empirical_bms_index_program(primary, intercept_root, slope, node)?;
-            let cdf_stack = unit.cdf_stack(eta);
+            let cdf_stack = unit.cdf_stack(flex.at(intercept_root, slope, node)[0]);
             calibration.push(BmsFlexCalibrationProgramNode {
                 index,
                 weight,
@@ -809,15 +791,8 @@ impl BernoulliMarginalSlopeFamily {
 
         let observed =
             self.compile_empirical_bms_index_program(primary, intercept_root, slope, self.z[row])?;
-        let obs = self.observed_denested_cell_partials_at_z(
-            self.z[row],
-            intercept_root,
-            slope,
-            beta_h,
-            beta_w,
-        )?;
         let observed_sign = 2.0 * self.y[row] - 1.0;
-        let signed = observed_sign * eval_coeff4_at(&obs.coeff, self.z[row]);
+        let signed = observed_sign * flex.at(intercept_root, slope, self.z[row])[0];
         let observed_neglog_stack = unary_derivatives_neglog_phi(signed, self.weights[row]);
         if !observed_neglog_stack[0].is_finite() {
             return Err(format!(
@@ -1368,6 +1343,7 @@ impl BernoulliMarginalSlopeFamily {
         }
         let beta_h = self.score_beta(block_states)?;
         let beta_w = self.link_beta(block_states)?;
+        let index = self.flex_index(beta_h, beta_w)?;
         let row_ll = |row: usize| -> Result<f64, String> {
             let intercept = self
                 .solve_row_intercept_base(
@@ -1378,11 +1354,8 @@ impl BernoulliMarginalSlopeFamily {
                     beta_w,
                 )?
                 .0;
-            let slope = block_states[1].eta[row];
-            let obs =
-                self.observed_denested_cell_partials(row, intercept, slope, beta_h, beta_w)?;
-            let s_i = eval_coeff4_at(&obs.coeff, self.z[row]);
-            let signed = (2.0 * self.y[row] - 1.0) * s_i;
+            let [eta, ..] = index.at(intercept, block_states[1].eta[row], self.z[row]);
+            let signed = (2.0 * self.y[row] - 1.0) * eta;
             let (log_cdf, _) = signed_probit_logcdf_and_mills_ratio(signed);
             Ok(self.weights[row] * log_cdf)
         };
@@ -1816,81 +1789,6 @@ impl BernoulliMarginalSlopeFamily {
         )
     }
 
-    /// The row calibration `P(a) = Σ_k w_k Φ(η(a, u_k))` under the finite law
-    /// `grid`, read on its smaller tail: `T = Σ_k w_k Φ(∓η_k)` with
-    /// `P′ = Σ w φ(η)·η_a` and `P″ = Σ w φ(η)·(η_aa − η·η_a²)`, summed by
-    /// [`sum_calibration_tail`]: linearly above its floor, by log-sum-exp
-    /// below it, so the tail keeps its log and ratios past `|q| ≈ 37.5`
-    /// (gam#3639).
-    pub(super) fn evaluate_empirical_grid_calibration_tail(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        grid: &EmpiricalZGrid,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, String> {
-        self.evaluate_empirical_grid_calibration_tail_recording(
-            a,
-            slope,
-            beta_h,
-            beta_w,
-            grid,
-            survival_side,
-            None,
-        )
-    }
-
-    /// [`Self::evaluate_empirical_grid_calibration_tail`], also appending every grid
-    /// node's observed index `η` to `node_etas` in node order when one is given.
-    fn evaluate_empirical_grid_calibration_tail_recording(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        grid: &EmpiricalZGrid,
-        survival_side: bool,
-        mut node_etas: Option<&mut Vec<f64>>,
-    ) -> Result<CalibrationTail, String> {
-        let scale = self.probit_frailty_scale();
-        // A log-space pass revisits the nodes; it records over the linear pass.
-        let recorded_from = node_etas.as_deref().map_or(0, Vec::len);
-        sum_calibration_tail(survival_side, grid.nodes.len(), |sum| {
-            if let Some(etas) = node_etas.as_deref_mut() {
-                etas.truncate(recorded_from);
-            }
-            for (node, weight) in grid.pairs() {
-                // A Newton step reads only `coeff`, `dc_da` and `dc_daa`; the helper
-                // builds those bit-identically to the full observed partials and skips
-                // the rest.
-                let (coeff, dc_da, dc_daa) =
-                    shared_observed_denested_calibration_newton_coefficients(
-                        node,
-                        a,
-                        slope,
-                        self.score_warp.as_ref(),
-                        beta_h,
-                        self.link_dev.as_ref(),
-                        beta_w,
-                        scale,
-                    )?;
-                let eta = eval_coeff4_at(&coeff, node);
-                if let Some(etas) = node_etas.as_deref_mut() {
-                    etas.push(eta);
-                }
-                sum.push(
-                    weight,
-                    eta,
-                    eval_coeff4_at(&dc_da, node),
-                    eval_coeff4_at(&dc_daa, node),
-                );
-            }
-            Ok(())
-        })
-    }
-
     /// The moving-law certificate's `(ln P, ln(1 − P))` of the row's anchor at
     /// intercept `a` under one arm's law of the score (gam#2926, gam#4028):
     /// `P = E[Φ(η(U))]` for `η` the de-nested index, `Σ_k w_k Φ(η(u_k))` on a
@@ -1906,13 +1804,11 @@ impl BernoulliMarginalSlopeFamily {
         law: &super::moving_law_rule::MovingLawRowLaw,
     ) -> Result<(f64, f64), super::moving_law_rule::MovingLawError> {
         use super::moving_law_rule::MovingLawError;
+        let index = self
+            .flex_index(beta_h, beta_w)
+            .map_err(|reason| MovingLawError::AnchorProgram { reason })?;
         law.denested_anchor_log_probabilities(
-            |node| {
-                let obs = self
-                    .observed_denested_cell_partials_at_z(node, a, slope, beta_h, beta_w)
-                    .map_err(|reason| MovingLawError::AnchorProgram { reason })?;
-                Ok(eval_coeff4_at(&obs.coeff, node))
-            },
+            |node| Ok(index.at(a, slope, node)[0]),
             || {
                 Ok(self
                     .denested_partition_cells(a, slope, beta_h, beta_w)
@@ -1938,11 +1834,11 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<(f64, f64, f64, Vec<f64>), String> {
         let marginal = self.marginal_link_map(marginal_eta)?;
+        let index = self.flex_index(beta_h, beta_w)?;
         let mut probabilities = Vec::with_capacity(grid.nodes.len());
         let mut mean = 0.0;
         for (node, weight) in grid.pairs() {
-            let obs = self.observed_denested_cell_partials_at_z(node, a, slope, beta_h, beta_w)?;
-            let probability = normal_cdf(eval_coeff4_at(&obs.coeff, node));
+            let probability = normal_cdf(index.at(a, slope, node)[0]);
             mean += weight * probability;
             probabilities.push(probability);
         }
@@ -2000,81 +1896,31 @@ impl BernoulliMarginalSlopeFamily {
         Ok(())
     }
 
-    /// Single-row link-deviation value and first derivative at `eta0`,
-    /// honouring any cross-block anchor residual on `link_dev`.
-    ///
-    /// The closed-form intercept seed `row_intercept_closed_form_seed` is
-    /// called once per training row from `solve_row_intercept_base`; each
-    /// call needs `ℓ(η_a) = η_a + Φ(η_a) · β` evaluated at the row's pre-
-    /// scale rigid intercept `a_rigid_pre_scale`. When the link-deviation
-    /// runtime has been reparameterised against the marginal+slope
-    /// parametric anchor, the per-row reparameterised basis is
-    ///
-    ///   Φ_new[row, :] = Φ_raw(η_a) − parametric_anchor[row, :] · M
-    ///
-    /// so the design value at `(row, η_a)` is the raw basis minus a row-
-    /// specific subtraction. `runtime.design()` returns the raw basis
-    /// only and `assert`s in this configuration so callers don't
-    /// silently miscompute; instead route through `design_with_anchor_rows`
-    /// with the runtime's cached training-row anchor sliced to a single
-    /// row. The derivative path is unaffected — the subtraction is
-    /// constant in `η`, so its derivative is identically zero.
-    pub(super) fn link_terms_value_d1_at_row(
-        &self,
-        row: usize,
-        eta0: f64,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<(f64, f64), String> {
-        let (Some(runtime), Some(beta)) = (&self.link_dev, beta_w) else {
-            return Ok((eta0, 1.0));
-        };
-        let values = Array1::from_vec(vec![eta0]);
-        let basis = if let Some(anchor_rows) = runtime.anchor_rows_at_training() {
-            if row >= anchor_rows.nrows() {
-                return Err(format!(
-                    "link_terms_value_d1_at_row: row {row} out of bounds for {} cached training anchor rows",
-                    anchor_rows.nrows()
-                ));
-            }
-            let anchor_view = anchor_rows.slice(ndarray::s![row..row + 1, ..]);
-            runtime.design_with_anchor_rows(&values, anchor_view)?
-        } else {
-            runtime.design(&values)?
-        };
-        let d1 = runtime.first_derivative_design(&values)?;
-        Ok((eta0 + basis.row(0).dot(beta), d1.row(0).dot(beta) + 1.0))
-    }
-
+    /// Where a cold row's intercept solve starts: the rigid root, corrected along the
+    /// link's tangent there.
     pub(super) fn row_intercept_closed_form_seed(
         &self,
-        row: usize,
         marginal: BernoulliMarginalLinkMap,
         slope: f64,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<f64, String> {
+        index: &FlexIndex<'_>,
+    ) -> f64 {
         let probit_scale = self.probit_frailty_scale();
-        let a_rigid_pre_scale =
-            rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
-        if beta_w.is_some() {
-            let (l_val, l_d1) = self.link_terms_value_d1_at_row(row, a_rigid_pre_scale, beta_w)?;
-            // The affine inversion divides by ℓ₁ = 1 + w′(a), which the deviation's
-            // structural monotonicity constraints keep positive. Where it is not
-            // positive, or the quotient is not representable, the rigid seed stands.
-            if l_d1 > 0.0 {
-                let ell0 = l_val - l_d1 * a_rigid_pre_scale;
-                let observed_slope = probit_scale * l_d1 * slope;
-                let seed = (marginal.q * (1.0 + observed_slope * observed_slope).sqrt()
-                    / probit_scale
-                    - ell0)
-                    / l_d1;
-                if seed.is_finite() {
-                    return Ok(seed);
-                }
+        let rigid = rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
+        let [value, first, _] = index.link(rigid);
+        // The affine inversion divides by `1 + w′`, which the deviation's structural
+        // monotonicity constraints keep positive. Where it is not positive, or the
+        // quotient is not representable, the rigid seed stands.
+        let link_slope = 1.0 + first;
+        if link_slope > 0.0 {
+            let offset = value - first * rigid;
+            let observed_slope = probit_scale * link_slope * slope;
+            let seed = (marginal.q * observed_slope.hypot(1.0) / probit_scale - offset) / link_slope;
+            if seed.is_finite() {
+                return seed;
             }
         }
-        Ok(a_rigid_pre_scale)
+        rigid
     }
-
 }
 
 #[cfg(test)]
@@ -3927,192 +3773,45 @@ mod empirical_flex_jet_oracle_tests {
         }
     }
 
-    /// gnomon#2337: the empirical calibration tail evaluator builds only the three
-    /// observed channels it sums, and the row plan reads the root's node index `η`
-    /// recorded by that evaluator instead of re-evaluating both spans of every node there.
-    /// Both must match the full observed-partials route bit for bit: the evaluator at three
-    /// intercepts on both tails, and the plan's root, `1/F_a` and order-two row jet against
-    /// a plan assembled from full partials at the root the same log-tail solve returns
-    /// from the same seed (gam#3333).
+    /// The index and its intercept derivatives, read off the deviations' curves,
+    /// against the cubic-cell partials, inside and outside the support.
     #[test]
-    fn empirical_calibration_newton_reuse_matches_full_partials_bitwise_2337() {
+    fn flex_index_matches_the_cubic_cell_partials_2337() {
+        use crate::marginal_slope_shared::observed_denested_cell_partials;
         for is_score_warp in [true, false] {
             let fx = make_fixture(is_score_warp);
-            let r = fx.primary.total;
-            let dev_range = if is_score_warp {
-                fx.primary.h.clone().unwrap()
-            } else {
-                fx.primary.w.clone().unwrap()
-            };
-            let mut p0 = vec![0.0; r];
-            p0[fx.primary.q] = 0.2;
-            p0[fx.primary.slope] = 0.35;
-            for (k, i) in dev_range.clone().enumerate() {
-                p0[i] = fx.beta_dev[k];
-            }
-            let (q, b) = (p0[fx.primary.q], p0[fx.primary.slope]);
-            let beta: Array1<f64> = Array1::from_iter(dev_range.map(|i| p0[i]));
+            let beta = Array1::from_iter(fx.beta_dev.iter().copied());
             let (beta_h, beta_w) = if is_score_warp {
                 (Some(&beta), None)
             } else {
                 (None, Some(&beta))
             };
-            let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
-            // The tail evaluator through the full observed partials.
-            let full_tail = |a: f64, survival_side: bool| -> CalibrationTail {
-                let mut tail = 0.0;
-                let mut density = 0.0;
-                let mut density_slope = 0.0;
-                for (node, weight) in fx.grid.pairs() {
-                    let obs = fx
-                        .family
-                        .observed_denested_cell_partials_at_z(node, a, b, beta_h, beta_w)
-                        .expect("full observed partials");
-                    let eta = eval_coeff4_at(&obs.coeff, node);
-                    let eta_a = eval_coeff4_at(&obs.dc_da, node);
-                    let eta_aa = eval_coeff4_at(&obs.dc_daa, node);
-                    let pdf = normal_pdf(eta);
-                    tail += weight * normal_cdf(if survival_side { -eta } else { eta });
-                    density += weight * pdf * eta_a;
-                    density_slope += weight * pdf * (eta_aa - eta * eta_a * eta_a);
-                }
-                CalibrationTail::from_linear(
-                    tail,
-                    density,
-                    Some(density_slope),
-                    fx.grid.nodes.len(),
-                    0.0,
-                )
-            };
-            let bits = |t: CalibrationTail| {
-                [
-                    t.log_tail.to_bits(),
-                    t.density_ratio.to_bits(),
-                    t.density_slope_ratio.map(f64::to_bits).unwrap_or(u64::MAX),
-                    t.summands as u64,
-                ]
-            };
-
-            let plan = compiled_flex_fixture_program(&fx, &p0);
-            for a in [
-                plan.intercept_root - 0.3,
-                plan.intercept_root,
-                plan.intercept_root + 0.3,
-            ] {
-                for survival_side in [true, false] {
-                    let trimmed = fx
-                        .family
-                        .evaluate_empirical_grid_calibration_tail(
-                            a,
-                            b,
-                            beta_h,
-                            beta_w,
-                            &fx.grid,
-                            survival_side,
-                        )
-                        .expect("trimmed calibration tail evaluation");
-                    assert_eq!(
-                        bits(trimmed),
-                        bits(full_tail(a, survival_side)),
-                        "kind={is_score_warp} a={a} survival={survival_side}: calibration tail terms"
-                    );
+            let family = &fx.family;
+            let index = family.flex_index(beta_h, beta_w).expect("flex index");
+            let b = 0.35;
+            for a in [-4.0, -0.3, 0.2, 4.0] {
+                for &z in fx.grid.nodes.iter().chain(&[-6.0, 6.0]) {
+                    let partials = observed_denested_cell_partials(
+                        z,
+                        a,
+                        b,
+                        family.score_warp.as_ref(),
+                        beta_h,
+                        family.link_dev.as_ref(),
+                        beta_w,
+                        family.probit_frailty_scale(),
+                    )
+                    .expect("cubic-cell partials");
+                    let expected = [partials.coeff, partials.dc_da, partials.dc_daa]
+                        .map(|coefficients| eval_coeff4_at(&coefficients, z));
+                    for (value, expected) in index.at(a, b, z).into_iter().zip(expected) {
+                        assert!(
+                            (value - expected).abs() <= 1e-11 * (1.0 + expected.abs()),
+                            "kind={is_score_warp} a={a} z={z}: {value:e} vs {expected:e}"
+                        );
+                    }
                 }
             }
-
-            // The root solve and node programs on full partials, from the same seed
-            // `compiled_flex_fixture_program` passes.
-            let scale = fx.family.probit_frailty_scale();
-            let seed_marginal = bernoulli_marginal_link_map(
-                &InverseLink::Standard(gam_problem::StandardLink::Probit),
-                q,
-            )
-            .expect("link map");
-            let survival_side = marginal.q >= 0.0;
-            let log_target = smaller_tail_log_target(marginal.q);
-            let (root, _) = solve_log_tail_root(
-                witness_intercept(&fx, seed_marginal.mu, b, &beta, scale),
-                survival_side,
-                |a| full_tail(a, survival_side).log_residual(survival_side, log_target),
-                "reference empirical BMS intercept",
-                String::new,
-            )
-            .expect("reference log-tail root");
-            // The row program writes its constraint in the unit `N = Φ(−|q|)`
-            // (gam#3639): `F_a = P′/N`, node stacks `(∓Φ(∓η), φ(η)·…)/N`.
-            let unit = CalibrationUnit::new(marginal.q);
-            let f_a = full_tail(root, survival_side).density_in_unit(unit.log_unit());
-            assert_eq!(
-                plan.intercept_root.to_bits(),
-                root.to_bits(),
-                "kind={is_score_warp}: calibration root"
-            );
-            assert_eq!(
-                plan.inv_f_a.to_bits(),
-                (1.0 / f_a).to_bits(),
-                "kind={is_score_warp}: 1/F_a at the root"
-            );
-            let calibration = fx
-                .grid
-                .pairs()
-                .map(|(node, weight)| {
-                    let index = fx
-                        .family
-                        .compile_empirical_bms_index_program(&fx.primary, root, b, node)
-                        .expect("node index program");
-                    let obs = fx
-                        .family
-                        .observed_denested_cell_partials_at_z(node, root, b, beta_h, beta_w)
-                        .expect("full observed partials at the root");
-                    let eta = eval_coeff4_at(&obs.coeff, node);
-                    let cdf_stack = unit.cdf_stack(eta);
-                    BmsFlexCalibrationProgramNode {
-                        index,
-                        weight,
-                        cdf_stack,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let z_obs = fx.family.z[0];
-            let observed = fx
-                .family
-                .compile_empirical_bms_index_program(&fx.primary, root, b, z_obs)
-                .expect("observed index program");
-            let obs = fx
-                .family
-                .observed_denested_cell_partials_at_z(z_obs, root, b, beta_h, beta_w)
-                .expect("observed partials at the root");
-            let observed_sign = 2.0 * fx.family.y[0] - 1.0;
-            let signed = observed_sign * eval_coeff4_at(&obs.coeff, z_obs);
-            let reference = BmsFlexRowProgram {
-                primary: fx.primary.clone(),
-                intercept_root: root,
-                inv_f_a: 1.0 / f_a,
-                scale,
-                mu_stack: unit.marginal_stack(),
-                calibration,
-                observed,
-                observed_sign,
-                observed_neglog_stack: unary_derivatives_neglog_phi(signed, fx.family.weights[0]),
-            };
-            let order_two_bits = |program: &BmsFlexRowProgram| -> Vec<u64> {
-                let arena = DynamicJetArena::new();
-                let vars = arena.alloc_slice_fill_with(r, |axis| {
-                    gam_math::jet_scalar::DynamicOrder2::variable(p0[axis], axis, r, &arena)
-                });
-                let jet = program
-                    .evaluate(vars, 2, &arena)
-                    .expect("order-two row jet");
-                std::iter::once(jet.value())
-                    .chain(jet.g().iter().copied())
-                    .chain(jet.h().iter().copied())
-                    .map(f64::to_bits)
-                    .collect()
-            };
-            assert_eq!(
-                order_two_bits(&plan),
-                order_two_bits(&reference),
-                "kind={is_score_warp}: order-two row jet"
-            );
         }
     }
 
@@ -4175,10 +3874,10 @@ mod empirical_flex_jet_oracle_tests {
                         cells.log_tail,
                         cells.tail_rounding_ratio
                     );
-                    let grid = fx
-                        .family
-                        .evaluate_empirical_grid_calibration_tail(a, 0.35, beta_h, beta_w, &fx.grid, side)
-                        .expect("grid calibration tail");
+                    let grid = fx.family
+                        .flex_index(beta_h, beta_w)
+                        .expect("flex index")
+                        .grid_tail(a, 0.35, &fx.grid, side);
                     assert_eq!(grid.tail_rounding_ratio, 0.0);
                 }
             }
@@ -4375,8 +4074,9 @@ mod empirical_flex_jet_oracle_tests {
             for a in [-1.3, 0.0, 0.8] {
                 let grid_tail = |side| {
                     fx.family
-                        .evaluate_empirical_grid_calibration_tail(a, b, beta_h, beta_w, &fx.grid, side)
-                        .expect("grid calibration tail")
+                        .flex_index(beta_h, beta_w)
+                        .expect("flex index")
+                        .grid_tail(a, b, &fx.grid, side)
                 };
                 let cell_tail = |side| {
                     fx.family
@@ -4411,29 +4111,23 @@ mod empirical_flex_jet_oracle_tests {
                 }
             }
 
+            let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
             let solve = |q: f64, seed: f64| -> (f64, CalibrationTail) {
                 let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
                 let survival_side = marginal.q >= 0.0;
                 let log_target = smaller_tail_log_target(marginal.q);
                 let tail = |a: f64| {
-                    fx.family.evaluate_empirical_grid_calibration_tail(
-                        a,
-                        b,
-                        beta_h,
-                        beta_w,
-                        &fx.grid,
-                        survival_side,
-                    )
+                    index.grid_tail(a, b, &fx.grid, survival_side)
                 };
                 let (root, _) = solve_log_tail_root(
                     seed,
                     survival_side,
-                    |a| tail(a)?.log_residual(survival_side, log_target),
+                    |a| tail(a).log_residual(survival_side, log_target),
                     "deep-tail BMS intercept",
                     || format!("q={q}"),
                 )
                 .expect("deep-tail root");
-                (root, tail(root).expect("tail at the root"))
+                (root, tail(root))
             };
 
             let q = 7.66;
@@ -4522,21 +4216,12 @@ mod empirical_flex_jet_oracle_tests {
                             &fx.grid,
                         )
                         .expect("empirical flex plan where node densities underflow");
+                    let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
                     let linear_jacobian: f64 = fx
                         .grid
                         .pairs()
                         .map(|(node, weight)| {
-                            let obs = fx
-                                .family
-                                .observed_denested_cell_partials_at_z(
-                                    node,
-                                    plan.intercept_root,
-                                    b,
-                                    beta_h,
-                                    beta_w,
-                                )
-                                .expect("observed partials at the root");
-                            weight * normal_pdf(eval_coeff4_at(&obs.coeff, node))
+                            weight * normal_pdf(index.at(plan.intercept_root, b, node)[0])
                         })
                         .sum();
                     (plan, linear_jacobian)

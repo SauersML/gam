@@ -290,21 +290,15 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<f64, String> {
-        let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
+        let index = self.flex_index(self.score_beta(block_states)?, self.link_beta(block_states)?)?;
         fold_rows(
             self.y.len(),
             1,
             || 0.0,
             |rows, log_likelihood| {
                 for row in rows {
-                    let observed = self.observed_denested_cell_partials(
-                        row,
-                        Self::row_ctx(cache, row).intercept,
-                        block_states[1].eta[row],
-                        beta_h,
-                        beta_w,
-                    )?;
-                    let eta = eval_coeff4_at(&observed.coeff, self.z[row]);
+                    let intercept = Self::row_ctx(cache, row).intercept;
+                    let [eta, ..] = index.at(intercept, block_states[1].eta[row], self.z[row]);
                     let (log_cdf, _) =
                         signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
                     *log_likelihood += self.weights[row] * log_cdf;

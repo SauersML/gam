@@ -113,6 +113,7 @@ impl BernoulliMarginalSlopeFamily {
         // one. The cached root is tagged with β_h and β_w too, since it depends on the
         // joint coefficient vector, not just `(marginal_eta, slope)`. A cold row
         // starts at the closed form.
+        let index = self.flex_index(beta_h, beta_w)?;
         let warm_seed = self.intercept_warm_starts.as_ref().and_then(|cache| {
             let point = Self::intercept_primary_point(marginal_eta, slope, beta_h, beta_w);
             cache.predictor_seed(row, &point).or_else(|| {
@@ -122,7 +123,7 @@ impl BernoulliMarginalSlopeFamily {
         });
         let a_init = match warm_seed {
             Some(seed) => seed,
-            None => self.row_intercept_closed_form_seed(row, marginal, slope, beta_w)?,
+            None => self.row_intercept_closed_form_seed(marginal, slope, &index),
         };
 
         let survival_side = marginal.q >= 0.0;
@@ -142,14 +143,7 @@ impl BernoulliMarginalSlopeFamily {
                         beta_w,
                         survival_side,
                     )?,
-                    Some(grid) => self.evaluate_empirical_grid_calibration_tail(
-                        a,
-                        slope,
-                        beta_h,
-                        beta_w,
-                        grid,
-                        survival_side,
-                    )?,
+                    Some(grid) => index.grid_tail(a, slope, grid, survival_side),
                 };
                 let residual = tail.log_residual(survival_side, log_target)?;
                 density = tail.density_in_unit(log_unit);
@@ -930,7 +924,16 @@ impl BernoulliMarginalSlopeFamily {
             // ── Observed-point pre-evaluation (mirrors CPU lines 9265–9314).
             let z_obs = self.z[row];
             let u_obs = a + b * z_obs;
-            let obs = self.observed_denested_cell_partials(row, a, b, beta_h, beta_w)?;
+            let obs = shared_observed_denested_cell_partials(
+                z_obs,
+                a,
+                b,
+                self.score_warp.as_ref(),
+                beta_h,
+                self.link_dev.as_ref(),
+                beta_w,
+                scale,
+            )?;
             let chi_obs = eval_coeff4_at(&obs.dc_da, z_obs);
             let xi_obs = eval_coeff4_at(&obs.dc_daa, z_obs);
             // #415: the observed predictor VALUE (degree-0 term), mirroring the
@@ -1619,46 +1622,6 @@ impl BernoulliMarginalSlopeFamily {
                 Ok(())
             })?;
         Ok(out)
-    }
-
-    pub(super) fn observed_denested_cell_partials(
-        &self,
-        row: usize,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<ObservedDenestedCellPartials, String> {
-        shared_observed_denested_cell_partials(
-            self.z[row],
-            a,
-            b,
-            self.score_warp.as_ref(),
-            beta_h,
-            self.link_dev.as_ref(),
-            beta_w,
-            self.probit_frailty_scale(),
-        )
-    }
-
-    pub(super) fn observed_denested_cell_partials_at_z(
-        &self,
-        z_value: f64,
-        a: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-    ) -> Result<ObservedDenestedCellPartials, String> {
-        shared_observed_denested_cell_partials(
-            z_value,
-            a,
-            b,
-            self.score_warp.as_ref(),
-            beta_h,
-            self.link_dev.as_ref(),
-            beta_w,
-            self.probit_frailty_scale(),
-        )
     }
 
     /// `T3[b, ·, ·]` of row `row` for the marginal (0) and the slope (1) primary `b`,

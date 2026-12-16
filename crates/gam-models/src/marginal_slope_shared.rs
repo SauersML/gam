@@ -7,7 +7,6 @@ use crate::outer_subsample::WeightedOuterRow;
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 use gam_math::nested_dual::JetField;
 use ndarray::{Array1, Array2, Axis};
-use std::ops::Range;
 use std::sync::Arc;
 
 /// Canonical inner-cache `beta_seed` validator passed to the generic
@@ -301,22 +300,6 @@ pub(crate) fn observed_denested_cell_partials(
     beta_w: Option<&Array1<f64>>,
     scale: f64,
 ) -> Result<ObservedDenestedCellPartials, String> {
-    let (score_span, link_span) =
-        observed_denested_spans(z_obs, a, b, score_warp, beta_h, link_dev, beta_w)?;
-    Ok(ObservedDenestedCellPartials::on_spans(score_span, link_span, a, b, scale))
-}
-
-/// The observed score-warp span at `z_obs` and link-deviation span at `a + b·z_obs`,
-/// with the zero cubic standing in for an absent deviation.
-fn observed_denested_spans(
-    z_obs: f64,
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-) -> Result<(LocalSpanCubic, LocalSpanCubic), String> {
     let u_obs = a + b * z_obs;
     let score_span_obs = if let (Some(runtime), Some(beta_h)) = (score_warp, beta_h) {
         runtime.local_cubic_at(beta_h.view(), z_obs)?
@@ -328,37 +311,7 @@ fn observed_denested_spans(
     } else {
         zero_local_span_cubic()
     };
-    Ok((score_span_obs, link_span_obs))
-}
-
-/// `(coeff, dc_da, dc_daa)` of [`observed_denested_cell_partials`], the three channels a
-/// calibration Newton step reads, from the same spans and kernels and so bit-identical
-/// to those fields, without the slope and third partials that step discards.
-pub(crate) fn observed_denested_calibration_newton_coefficients(
-    z_obs: f64,
-    a: f64,
-    b: f64,
-    score_warp: Option<&crate::bms::DeviationRuntime>,
-    beta_h: Option<&Array1<f64>>,
-    link_dev: Option<&crate::bms::DeviationRuntime>,
-    beta_w: Option<&Array1<f64>>,
-    scale: f64,
-) -> Result<([f64; 4], [f64; 4], [f64; 4]), String> {
-    let (score_span_obs, link_span_obs) =
-        observed_denested_spans(z_obs, a, b, score_warp, beta_h, link_dev, beta_w)?;
-    let coeff = scale_coeff4(
-        cubic_cell_kernel::denested_cell_coefficients(score_span_obs, link_span_obs, a, b),
-        scale,
-    );
-    let (dc_da_raw, _) =
-        cubic_cell_kernel::denested_cell_coefficient_partials(score_span_obs, link_span_obs, a, b);
-    let (dc_daa_raw, _, _) =
-        cubic_cell_kernel::denested_cell_second_partials(score_span_obs, link_span_obs, a, b);
-    Ok((
-        coeff,
-        scale_coeff4(dc_da_raw, scale),
-        scale_coeff4(dc_daa_raw, scale),
-    ))
+    Ok(ObservedDenestedCellPartials::on_spans(score_span_obs, link_span_obs, a, b, scale))
 }
 
 pub(crate) fn add_two_surface_psi_outer(

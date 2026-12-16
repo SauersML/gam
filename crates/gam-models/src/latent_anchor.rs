@@ -895,21 +895,20 @@ impl CalibrationTailSum {
 /// [`LINEAR_RESIDUAL_FLOOR`] or leaves the finite range, `visit` runs once more
 /// into a log-space sum — the same rule and floor the declared-law anchor uses
 /// ([`anchor_log_residual`]), so the two forms agree to rounding wherever both
-/// are finite and the log form alone serves the deep tail. A `visit` that
-/// records per-node values must start its record afresh on each call.
-pub(crate) fn sum_calibration_tail<E>(
+/// are finite and the log form alone serves the deep tail.
+pub(crate) fn sum_calibration_tail(
     survival_side: bool,
     summands: usize,
-    mut visit: impl FnMut(&mut CalibrationTailSum) -> Result<(), E>,
-) -> Result<CalibrationTail, E> {
+    mut visit: impl FnMut(&mut CalibrationTailSum),
+) -> CalibrationTail {
     let mut linear = CalibrationTailSum::new(survival_side, false);
-    visit(&mut linear)?;
+    visit(&mut linear);
     if linear.tail.is_finite() && linear.tail >= LINEAR_RESIDUAL_FLOOR {
-        return Ok(linear.finish(summands));
+        return linear.finish(summands);
     }
     let mut log_space = CalibrationTailSum::new(survival_side, true);
-    visit(&mut log_space)?;
-    Ok(log_space.finish(summands))
+    visit(&mut log_space);
+    log_space.finish(summands)
 }
 
 /// Whether a de-nested cells calibration tail summed in linear probability
