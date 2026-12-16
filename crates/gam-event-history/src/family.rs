@@ -3081,6 +3081,13 @@ impl ProfileSampler {
     /// `first_step`), until under the prior precision `prior` its tail is
     /// [`resolved_profile_depth`] under its peak.
     ///
+    /// Between samples the profile is a Hermite cubic, off by `g⁗h⁴/384` across a
+    /// step `h`. After a step `p` the last cubic misses the next sample, `h` further
+    /// on, by `m = g⁗(h + p)²h²/24`, so across `2h` the error is `m (h/(h + p))²`. The
+    /// step doubles, up to four times the first, where that error times the integrand's
+    /// fall from its peak moves the log evidence by less than a shift of the fit's
+    /// tolerance in posterior sd does, and halves where the last one was too long.
+    ///
     /// Every sample must be evaluated successfully; a failed tail is an
     /// unresolved proposal, never an invented continuation.
     fn extend(
@@ -3094,9 +3101,18 @@ impl ProfileSampler {
             [.., before, last] => last - before,
             _ => first_step,
         };
+        let shortest = profile.points.get(1).copied().unwrap_or(first_step);
+        let mut longest = 4.0 * shortest;
+        let negligible = 0.5 * self.family.quadrature_tolerance().powi(2);
         loop {
-            let t = profile.points[profile.points.len() - 1] + step;
+            let samples = profile.points.len();
+            let last = profile.points[samples - 1];
+            let t = last + step;
             let (value, slope) = self.gain(direction, t)?;
+            let missed = (samples > 1).then(|| {
+                let share = step / (t - profile.points[samples - 2]);
+                (value - profile.continued(t)).abs() * share * share
+            });
             profile.points.push(t);
             profile.values.push(value);
             profile.slopes.push(slope);
@@ -3105,11 +3121,18 @@ impl ProfileSampler {
             // far enough under its peak — whether or not the likelihood itself
             // has turned down: a likelihood rising toward a finite limit still
             // has a negligible penalised tail.
-            if slope < prior * t && profile.tail_depth(prior) > resolved_profile_depth() {
+            let depth = profile.tail_depth(prior);
+            if slope < prior * t && depth > resolved_profile_depth() {
                 return Ok(());
             }
-            if profile.points.len() % 128 == 0 {
-                step *= 2.0;
+            if samples % 32 == 0 {
+                longest *= 2.0;
+            }
+            let doubled = missed.map_or(f64::INFINITY, |missed| missed * (-depth).exp());
+            if doubled <= negligible {
+                step = (2.0 * step).min(longest);
+            } else if doubled > 16.0 * negligible {
+                step = (0.5 * step).max(shortest);
             }
         }
     }
