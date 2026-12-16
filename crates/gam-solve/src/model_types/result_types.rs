@@ -934,19 +934,6 @@ impl OuterStationarityCertificate {
         }
     }
 
-    /// A stable label for which stationarity equation certified this point.
-    ///
-    /// Each variant has its own label, so an `AsymptoteRail` certificate is
-    /// never reported as an analytic gradient in the evidence map a reader
-    /// consults to find out which route ran.
-    pub(crate) fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AnalyticGradient { .. } => "analytic_gradient",
-            Self::FixedPoint { .. } => "fixed_point",
-            Self::AsymptoteRail { .. } => "asymptote_rail",
-        }
-    }
-
     /// The certified asymptote rails, when this is an `AsymptoteRail`.
     pub fn rails(&self) -> &[RailCoordinate] {
         match self {
@@ -1989,10 +1976,6 @@ pub struct FitOptions {
     pub sas_link: Option<SasLinkSpec>,
     pub optimize_sas: bool,
     pub compute_inference: bool,
-    /// Internal lifecycle knob for fits whose result will be immediately
-    /// superseded. Keeps ordinary inference work but skips the live-objective
-    /// rho posterior adequacy diagnostic/escalation until the returned model is known.
-    pub skip_rho_posterior_inference: bool,
     pub max_iter: usize,
     pub tol: f64,
     pub nullspace_dims: Vec<usize>,
@@ -2003,11 +1986,8 @@ pub struct FitOptions {
     /// evaluator so baseline fits, spatial hyperparameter evaluations, outer
     /// line searches, final refits, and inference all optimize the same target.
     pub firth_bias_reduction: bool,
-    /// Fixed prior on smoothing parameters for explicit joint HMC sampling
-    /// flows.
-    ///
-    /// This prior is part of the sampled target itself, unlike `rho_mode`,
-    /// which is only used to initialize chains near the REML solution.
+    /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
+    /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Explicit cross-process warm-start capability. `None` is disk-silent;
     /// `Some` carries one lazy/opened caller-configured store through every
@@ -2030,7 +2010,6 @@ impl Default for FitOptions {
             sas_link: None,
             optimize_sas: false,
             compute_inference: true,
-            skip_rho_posterior_inference: false,
             max_iter: 100,
             tol: 1e-6,
             nullspace_dims: Vec::new(),
@@ -2438,9 +2417,7 @@ mod shipped_criterion_identity_tests {
              lambda -> infinity tail on one of the first 8 coordinates. The shipped deterministic \
              criterion is then REML + a rho-prior (MAP in rho), which SPEC forbids, and no \
              lambda = infinity face exists for any rail certificate to prove. A caller that \
-             wants a prior passes one explicitly; joint HMC gets a proper prior from \
-             rho_prior_distribution_correction, which fills unset coordinates without touching the \
-             criterion."
+             wants a prior passes one explicitly."
         );
     }
 }
@@ -2671,12 +2648,28 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
+/// Where the posterior of the coefficients is centred. The published coefficients are the mode of a
+/// fit without inequality constraints, and under a curved link the mode of a skewed posterior is
+/// not its mean.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum PosteriorCenter {
+    /// At the published coefficients.
+    #[default]
+    AtCoefficients,
+    /// This far from the published coefficients.
+    Shifted(Array1<f64>),
+    /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
+    NotFound(String),
+}
+
 /// Post-fit artifacts needed by downstream diagnostics/inference without
 /// re-running PIRLS.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct FitArtifacts {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub pirls: Option<crate::pirls::PirlsResult>,
+    /// Read through [`UnifiedFitResult::posterior_shift`].
+    pub posterior_center: PosteriorCenter,
     #[serde(default)]
     pub null_space_logdet: Option<f64>,
     #[serde(default)]
@@ -2714,22 +2707,6 @@ pub struct FitArtifacts {
     /// published. `None` on every other route, and on a model that predates it.
     #[serde(default)]
     pub lower_face_probe: Option<FaceProbe>,
-    /// What the Tier-0 marginal-smoothing (`ρ`-uncertainty) PSIS adequacy seam
-    /// concluded (#938, #2627): the Pareto-`k̂` grade that says whether the
-    /// plug-in + first-order `V_ρ` correction is adequate, or the typed reason it
-    /// was not formed or was refused. Computed against the live REML objective at
-    /// the converged `ρ̂` (see `RemlState::rho_posterior_inference`); a route that
-    /// never passes that seam carries `NotComputed(NotFormedOnThisRoute)`, and a
-    /// fit run without inference `NotComputed(InferenceNotRequested)`. It persists
-    /// with the fit, so a reloaded model carries the same outcome.
-    pub rho_posterior: gam_problem::rho_posterior::RhoPosteriorOutcome,
-    /// Escalation outcome (#938) when the Tier-0 grade read `Escalate`:
-    /// the Tier-1 quadrature mixture or the Tier-2 NUTS draws (whichever tier
-    /// needs fewer criterion evaluations), or an honest `Unavailable` report.
-    /// `None` whenever the grade did not escalate (or was not formed). Computed at the same
-    /// live-objective seam as the grade; re-derivable, not serialized.
-    #[serde(default, skip_serializing, skip_deserializing)]
-    pub rho_posterior_escalation: Option<gam_problem::rho_posterior::RhoPosteriorEscalation>,
     /// Regularized inverse REML/LAML outer Hessian over `rho = log(lambda)`,
     /// aligned with [`UnifiedFitResult::lambdas`]. This is the narrow #740
     /// handoff consumed by estimated-lambda Lawley LR corrections; it is
@@ -3039,6 +3016,7 @@ impl std::fmt::Debug for FitArtifacts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FitArtifacts")
             .field("pirls", &self.pirls.as_ref().map(|_| "..."))
+            .field("posterior_center", &self.posterior_center)
             .field("null_space_logdet", &self.null_space_logdet)
             .field("null_space_dim", &self.null_space_dim)
             .field("null_deviance", &self.null_deviance)
@@ -3056,8 +3034,6 @@ impl std::fmt::Debug for FitArtifacts {
             )
             .field("criterion_certificate", &self.criterion_certificate)
             .field("lower_face_probe", &self.lower_face_probe)
-            .field("rho_posterior", &self.rho_posterior)
-            .field("rho_posterior_escalation", &self.rho_posterior_escalation)
             .field(
                 "rho_covariance",
                 &self.rho_covariance.as_ref().map(|m| m.dim()),
@@ -6004,6 +5980,18 @@ impl UnifiedFitResult {
         Ok(())
     }
 
+    /// The centre of the posterior less the published coefficients, `None` where they are the
+    /// centre. A fit whose posterior has no centre refuses, with the reason.
+    pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
+        match &self.artifacts.posterior_center {
+            PosteriorCenter::AtCoefficients => Ok(None),
+            PosteriorCenter::Shifted(shift) => Ok(Some(shift)),
+            PosteriorCenter::NotFound(reason) => {
+                Err(EstimationError::InvalidInput(reason.clone()))
+            }
+        }
+    }
+
     pub fn try_from_parts(parts: UnifiedFitResultParts) -> Result<Self, EstimationError> {
         let convergence = FitConvergenceEvidence::try_from_parts(&parts)?;
         let UnifiedFitResultParts {
@@ -6082,6 +6070,16 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
+        if let PosteriorCenter::Shifted(shift) = &artifacts.posterior_center {
+            validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
+            if shift.len() != beta.len() {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
+                    shift.len(),
+                    beta.len()
+                );
+            }
+        }
         let block_lambdas = flatten_block_lambdas(&blocks);
         if block_lambdas != lambdas {
             bail_fit_result_invariant!("UnifiedFitResult top-level lambdas must match block lambdas concatenated in block order"
@@ -6981,6 +6979,9 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
+        if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
+            *shift = frame.t_full.dot(shift);
+        }
         lifted.covariance_conditional = self
             .covariance_conditional
             .as_ref()

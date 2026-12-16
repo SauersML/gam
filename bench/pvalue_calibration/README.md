@@ -30,12 +30,12 @@ variance.
 
 ## Setup
 
-This harness uses the pyGAM pin of `bench/pygam_compare`. pyGAM is a
+pyGAM is a
 **bench-only** dependency.
 
 ```bash
 maturin develop --release                          # or pip install a built wheel
-pip install -r bench/pygam_compare/requirements.txt
+pip install -r bench/requirements.txt
 ```
 
 ## Running a plan
@@ -88,7 +88,7 @@ records to disk as they arrive.
 
 ## What one rep measures
 
-The worker subprocess runner is `bench/pygam_compare`'s `police`. It gives the
+The worker subprocess runner is `police` in `bench/isolated.py`. It gives the
 same pinned one-thread env (`RAYON_NUM_THREADS=1` and the BLAS equivalents),
 the same process-tree RSS and wall-time polling, and the same scratch working
 directory, so the installed wheel is imported instead of the source tree's

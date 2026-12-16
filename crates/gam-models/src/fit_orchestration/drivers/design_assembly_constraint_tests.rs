@@ -47,22 +47,6 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
     }
 }
 
-#[test]
-fn superseded_fit_options_skip_only_rho_posterior_inference() {
-    let options = FitOptions {
-        compute_inference: true,
-        max_iter: 17,
-        ..FitOptions::default()
-    };
-
-    let superseded = superseded_fit_options(&options);
-
-    assert!(superseded.compute_inference);
-    assert!(superseded.skip_rho_posterior_inference);
-    assert_eq!(superseded.max_iter, 17);
-    assert!(!options.skip_rho_posterior_inference);
-}
-
 fn structural_shape_hex(spec: &TermCollectionSpec) -> String {
     let mut h = gam_runtime::warm_start::Fingerprinter::new();
     spec.write_structural_shape_hash(&mut h);
@@ -2294,7 +2278,6 @@ pub(super) fn run_two_block_exact_joint_optimize(
         &joint_setup,
         true,
         true,
-        false,
         None,
         policy,
         |theta, specs, designs, _| {
@@ -2321,23 +2304,6 @@ pub(super) fn run_two_block_exact_joint_optimize(
                     )))
                 } else {
                     gam_problem::HessianValue::Unavailable
-                },
-                mode: (),
-            })
-        },
-        |theta, specs, designs| {
-            assert_eq!(theta.len(), theta_dim);
-            assert_eq!(specs.len(), 2);
-            assert!(!designs.is_empty());
-            Ok(ExactJointEfsEvaluation {
-                evaluation: gam_problem::EfsEval {
-                    cost: 0.0,
-                    steps: vec![0.0; theta_dim],
-                    beta: None,
-                    psi_gradient: None,
-                    psi_indices: None,
-                    inner_hessian_scale: None,
-                    consecutive_restored_incumbents: None,
                 },
                 mode: (),
             })

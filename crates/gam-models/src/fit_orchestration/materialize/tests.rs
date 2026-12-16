@@ -417,19 +417,18 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
     let small = fit_at(small_rows);
     let large = fit_at(large_rows);
 
-    // Two smooths, so the single-smooth spline-scan path is not taken and the
-    // payload is the standard one that carries the conformal penalty.
     let conformal = large
         .get("full_conformal")
         .and_then(serde_json::Value::as_object)
         .expect("an eligible gaussian fit persists its exact full-conformal penalty");
-    // The field holds the p × p frozen penalty and the fit's smoothing-parameter
-    // count (a scalar, gam#3296), and nothing else: no labeled rows.
+    // The field holds the p × p frozen penalty, the fit's smoothing-parameter
+    // count (a scalar, gam#3296) and no component blocks: no labeled rows.
     assert_eq!(
         conformal.keys().collect::<Vec<_>>(),
-        vec!["penalty_count", "s_lambda"],
+        vec!["components", "penalty_count", "s_lambda"],
         "the exact full-conformal field must persist only the frozen penalty and its count"
     );
+    assert_eq!(conformal["components"], serde_json::json!([]));
     assert_eq!(
         conformal.get("penalty_count").and_then(serde_json::Value::as_u64),
         Some(4),
@@ -448,53 +447,6 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
         longest_array(&large),
         "the longest array in the saved payload must not depend on the training rows"
     );
-
-    // A v28 payload of the same fit carried the per-row data this version no
-    // longer writes: the conformal training `x` and `y`, and the working PIRLS
-    // geometry under every fit geometry. It must still load.
-    fn insert_working_geometry(value: &mut serde_json::Value, rows: usize) -> usize {
-        match value {
-            serde_json::Value::Object(fields) => {
-                let mut inserted = 0;
-                if fields.contains_key("coefficient_gauge") && fields.contains_key("penalized_hessian")
-                {
-                    fields.insert(
-                        "working".to_string(),
-                        serde_json::json!({
-                            "weights": vec![1.0; rows],
-                            "working_response": vec![0.5; rows],
-                        }),
-                    );
-                    inserted += 1;
-                }
-                inserted + fields.values_mut().map(|v| insert_working_geometry(v, rows)).sum::<usize>()
-            }
-            serde_json::Value::Array(items) => {
-                items.iter_mut().map(|v| insert_working_geometry(v, rows)).sum()
-            }
-            _ => 0,
-        }
-    }
-    let rows = large_rows as usize;
-    let mut legacy = large.clone();
-    legacy["version"] = serde_json::json!(28);
-    let p = conformal["s_lambda"]["dim"][0].as_u64().expect("s_lambda dim") as usize;
-    legacy["full_conformal"]["x"] = serde_json::to_value(Array2::<f64>::zeros((rows, p))).expect("x");
-    legacy["full_conformal"]["y"] = serde_json::to_value(ndarray::Array1::<f64>::zeros(rows)).expect("y");
-    assert!(
-        insert_working_geometry(&mut legacy, rows) > 0,
-        "the fit payload must carry a fit geometry to plant the v28 working rows in"
-    );
-    let loaded: crate::inference::model::FittedModelPayload =
-        serde_json::from_value(legacy).expect("a v28 standard payload with training rows must load");
-    let penalty = loaded
-        .full_conformal
-        .as_ref()
-        .expect("the v28 conformal field loads as the frozen penalty");
-    assert_eq!(penalty.p(), p);
-    crate::inference::model::FittedModel::from_payload(loaded)
-        .validate_for_persistence()
-        .expect("a loaded v28 standard payload passes the saved-model gate");
 }
 
 #[test]
@@ -3289,7 +3241,8 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
         sigma_floor,
     };
     let mut rescaled = wrap(fit.clone());
-    let mut composed = wrap(fit);
+    let mut composed = wrap(fit.clone());
+    let mut constrained = wrap(fit);
     rescale_gaussian_location_scale_to_raw_with_units(
         &mut rescaled,
         s,
@@ -3438,6 +3391,31 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
             );
         }
     }
+
+    // A constrained posterior is stated on the active coordinates, so the choice between the
+    // two representations must keep its mode the preimage of the saved coefficients.
+    let geometry = constrained.fit.fit.geometry.as_mut().expect("saved geometry");
+    let mode = constrained.fit.fit.beta.clone();
+    let floor = gam_problem::LinearInequalityConstraints::new(Array2::eye(p), &mode - 1.0)
+        .expect("one floor per coefficient");
+    geometry.constrained_posterior = Some(
+        gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
+            floor,
+            mode.clone(),
+            mode,
+            None,
+        ),
+    );
+    rescale_gaussian_location_scale_to_raw(&mut constrained, s, &raw_offsets)
+        .expect("the remap of a constrained fit");
+    let geometry = constrained.fit.fit.geometry.as_ref().expect("remapped geometry");
+    let posterior = geometry.constrained_posterior.as_ref().expect("remapped posterior");
+    assert_eq!(
+        geometry.coefficient_gauge.t_full.dot(&posterior.mode)
+            + &geometry.coefficient_gauge.affine_shift,
+        constrained.fit.fit.beta,
+        "the constrained mode must lift to the saved coefficients"
+    );
 }
 
 #[test]
@@ -3873,9 +3851,8 @@ fn monotone_parity_dataset() -> Dataset {
 /// with the CLI's request-specific inputs and asserts the resulting options are
 /// byte-for-byte identical (Debug form, since `FitOptions` is not `PartialEq`)
 /// to the options `materialize` actually puts on the `StandardFitRequest`.
-/// Before #1196 the CLI used `tol: 1e-6` / `skip_rho_posterior_inference:
-/// false` while the formula path used `1e-10`/`true`, so this would have
-/// diverged — the exact class of defect #1191 exposed.
+/// Before #1196 the CLI used `tol: 1e-6` while the formula path used `1e-10`,
+/// so this would have diverged — the exact class of defect #1191 exposed.
 #[test]
 fn issue_1196_cli_and_formula_standard_fit_options_match() {
     let data = monotone_parity_dataset();
@@ -3905,12 +3882,8 @@ fn issue_1196_cli_and_formula_standard_fit_options_match() {
         "CLI and formula entry points must build identical standard FitOptions (#1196)"
     );
 
-    // The policy fields that diverged pre-#1196 are now the single-sourced
-    // canonical values for BOTH paths.
-    assert!(
-        request.options.skip_rho_posterior_inference,
-        "canonical formula/CLI policy skips the live-rho posterior path"
-    );
+    // The tolerance that diverged pre-#1196 is now the single-sourced canonical
+    // value for BOTH paths.
     assert_eq!(
         request.options.tol, 1e-10,
         "canonical outer-REML tolerance is the gam#893 value, not the stale CLI 1e-6"

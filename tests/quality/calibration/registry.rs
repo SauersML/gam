@@ -228,18 +228,6 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             audited_by: "full_conformal_predict_route_quality",
         },
         // ---- Frequentist test p-values (type-I size curves) ---------------
-        // Skovgaard r*: first-order, corrected, corrected-empirical p-values
-        // (skovgaard.rs:132/134/143). #1872 (post-selection LR anti-conservative)
-        // is the corrected p-value's size under selection.
-        CalibrationTarget {
-            name: "skovgaard_lr_pvalue",
-            kind: SurfaceKind::TestPValue,
-            mode: AuditMode::TestSizeCurve,
-            guards: &[1872, 939],
-            audited_by: "sbc_skovgaard_rstar_size_curve \
-                         (skovgaard_rstar_corrected_pvalue_is_not_oversized_under_the_null) \
-                         + bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test",
-        },
         // Summary smooth-term p-value (the variance-component score test) +
         // Bartlett/Lawley LR correction (#1873). The family sweep gates the
         // null p-value's uniformity per response family (IRLS weights, scale
@@ -248,7 +236,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             name: "wood_smooth_test_pvalue",
             kind: SurfaceKind::TestPValue,
             mode: AuditMode::TestSizeCurve,
-            guards: &[1873],
+            guards: &[1872, 1873],
             audited_by: "bug_hunt_smooth_significance_ref_df_floor_and_null_fpr_test \
                          + sbc_wood_smooth_test_family_size_curve",
         },
@@ -268,19 +256,18 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
                          + multinomial_class_row_is_calibrated_when_only_another_class_moves \
                          + multinomial_joint_row_is_invariant_to_the_reference_class)",
         },
-        // ---- Posterior surfaces ------------------------------------------
-        // The ρ-posterior (smoothing-hyperparameter) adequacy diagnostic is a posterior
-        // surface; SBC rank uniformity is its ideal audit. Today it is gated by
-        // its consumed form — the ρ-quadrature MIXTURE must move a truth-known
-        // smooth band's coverage toward nominal (the #938 tier-1 gate) — which
-        // is why the mode is CoverageSweep, not SBC. A bespoke ρ|data SBC
-        // rank-uniformity gate is the noted stronger form (see report).
+        // ---- Posterior draws ---------------------------------------------
+        // The GLM sampler behind `sample()`: coefficients drawn from their prior and
+        // responses from the model, so the true value's rank among the draws is
+        // uniform. The two designs are the ones a Laplace-guided sampler finds hardest.
         CalibrationTarget {
-            name: "rho_posterior_adequacy",
+            name: "glm_posterior_draws",
             kind: SurfaceKind::PosteriorSample,
-            mode: AuditMode::CoverageSweep,
-            guards: &[1810, 938],
-            audited_by: "perf_scale::sae::rho_posterior_tier1_sae_coverage",
+            mode: AuditMode::RankUniformity,
+            guards: &[3380],
+            audited_by: "gam-inference glm_posterior::calibration_tests \
+                         (draws_for_nearly_separated_logits_are_calibrated \
+                         + draws_for_sparse_counts_in_few_groups_are_calibrated)",
         },
         // ---- Multinomial mean-probability prediction interval -------------
         // A completeness sweep of the library's public payload structs (#1891

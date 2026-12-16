@@ -32,9 +32,7 @@ def _gaussian_model():
 
 
 def _logit_model():
-    # Unit-weight Bernoulli-logit GAM: this auto-selects the Pólya-Gamma Gibbs
-    # sampler in the Rust core, NOT the general-mcmc NUTS engine. The original
-    # #399 fix left this path unguarded.
+    # Sampled by HMC, where the Gaussian model draws from its closed form.
     rng = np.random.default_rng(0)
     xs = np.linspace(-2.0, 2.0, 60)
     p = 1.0 / (1.0 + np.exp(-(0.5 + 1.3 * xs)))

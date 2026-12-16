@@ -1,24 +1,9 @@
-//! PIRLS gating tests — issue #273.
+//! Contracts of the P-IRLS solve at fixed smoothing parameters (issue #273).
 //!
-//! Eight tests that document the correctness contracts the PIRLS loop
-//! must satisfy before it can be enabled on any user-facing default.
-//!
-//! Seven of the eight assert a mathematical invariant of the PIRLS loop against
+//! Each test asserts a mathematical invariant of `fit_model_for_fixed_rho` against
 //! an INDEPENDENT oracle — the closed-form OLS solution, a gradient-stationarity
 //! residual, the offset identity, a penalized-deviance ordering, the `Qs` basis
 //! semantics, the stabilized Hessian's PSD-ness, and the status/weight domain.
-//! None of them names a device entry point: each drives the unified
-//! `fit_model_for_fixed_rho` path, which routes to CUDA on a device host and to
-//! the host implementation otherwise. The invariant is what the GPU lane must
-//! preserve, so it has to hold on BOTH routes — and gating it behind
-//! `cuda_selected()` meant it was verified on NEITHER, since every CI runner is
-//! CPU-only and the gate turned each test into a zero-assertion pass (#2422).
-//! They therefore run unconditionally.
-//!
-//! `gpu_pirls_gating_8_benchmark_baseline_uses_cpu_oracle` keeps its
-//! `gpu_gate(..)` guard, and must: it compares two routed fits against each
-//! other, so on a CPU-only host both sides are the same code and the comparison
-//! is vacuous rather than merely unexercised.
 //!
 //! Every test:
 //!   - Is deterministic via seeded RNG.
