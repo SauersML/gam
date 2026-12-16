@@ -55,7 +55,7 @@ impl RequestFacts {
         match request {
             FitRequest::Standard(request) => {
                 if let Some(smooth) = request.spec.smooth_terms.first() {
-                    facts.smooth_columns = smooth.basis.structural_feature_cols();
+                    facts.smooth_columns = gam_terms::smooth::smooth_term_feature_cols(smooth);
                 }
             }
             FitRequest::BinomialLocationScale(request) => {

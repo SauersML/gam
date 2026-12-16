@@ -15,6 +15,9 @@
 - **The benchmark runner reads every timing record of a length-scale search.** Single-block searches wrote
   the trial's coordinates in front of the elapsed time, where the runner's pattern did not allow
   them, so it dropped those records. Both searches now write one record format, and one summary.
+- **`GAMRegressor` and `GAMClassifier` take every argument of `gamfit.fit`, in `options`.** It replaces
+  `config`, which refused `link`, `noise_formula`, `firth` and every other setting that has a keyword
+  in `gamfit.fit`, and the estimators had no such keyword. Write `options={"link": "probit"}`.
 
 - **Errors, warnings and the command-line help say what is wrong and what to do.** They name the
   column, the row or the option at fault. A missing column gives the same message from the data

@@ -110,7 +110,7 @@ def test_a_flexible_link_beside_a_smooth() -> None:
     offset = 0.2 * np.sin(1.3 * x)
     share = 1.0 / (1.0 + np.exp(-(0.5 + 1.5 * x + offset)))
     data = {"y": (rng.uniform(size=500) < share).astype(float), "x": x, "offset": offset}
-    model = gamfit.fit(data, "y ~ s(x)", family="binomial", offset="offset", flexible_link=True)
+    model = gamfit.fit(data, "y ~ s(x)", family="binomial", offset="offset", link="flexible(logit)")
     _check(model, data, offset, "link_wiggle_joint")
 
 
