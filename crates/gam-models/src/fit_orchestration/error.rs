@@ -114,6 +114,7 @@ pub enum WorkflowError {
     /// Formula parsing / term-resolution failed before materialization; the
     /// source retains the parser-layer category and argument context.
     FormulaDsl {
+        context: &'static str,
         source: gam_terms::inference::formula_dsl::FormulaDslError,
     },
     /// A formula referenced a column that does not exist in the input data.
@@ -176,7 +177,7 @@ impl std::fmt::Display for WorkflowError {
                 "smooth term '{term}' remains under-resolved at {current_resolution}; its \
                  refinement to {attempted_resolution} was not certified ({reason})"
             ),
-            WorkflowError::FormulaDsl { source } => write!(f, "{source}"),
+            WorkflowError::FormulaDsl { context, source } => write!(f, "{context}: {source}"),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
             // Reconstruct the display text from the structured payload so
             // CLI / `to_string()` consumers see the same prose the legacy
@@ -1333,6 +1334,7 @@ impl From<crate::survival::lognormal_kernel::LognormalKernelError> for WorkflowE
 impl From<gam_terms::inference::formula_dsl::FormulaDslError> for WorkflowError {
     fn from(err: gam_terms::inference::formula_dsl::FormulaDslError) -> Self {
         Self::FormulaDsl {
+            context: "workflow formula materialization",
             source: err,
         }
     }

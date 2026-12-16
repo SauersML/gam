@@ -1,4 +1,5 @@
-//! gam#1561: the Weibull target of the transformation likelihood is a direct summand of the
+//! gam#1561 (docs/convergence_theory/transformation-survival.md Thm 5.1): the
+//! Weibull target of the transformation likelihood is a direct summand of the
 //! monotone I-spline time block, so its `(log λ, log k)` search had no θ to find.
 //!
 //! The target enters as the offset `k·(log t − log λ)`. The I-spline block on

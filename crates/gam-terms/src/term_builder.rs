@@ -4649,8 +4649,7 @@ pub(crate) fn build_smooth_basis(
             ) {
                 Some(canonical) => crate::removed_spellings::smooth_type_error(other, canonical),
                 None => TermBuilderError::unsupported_feature(format!(
-                    "unsupported smooth type '{other}'; use one of ps, cr, cyclic, tps, te, \
-                     sphere, matern, duchon, curv, mjs, pca, fs, sz or re"
+                    "unsupported smooth type '{other}'"
                 ))
                 .to_string(),
             },

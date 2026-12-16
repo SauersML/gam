@@ -703,10 +703,9 @@ pub enum EstimationError {
     },
 
     #[error(
-        "Pre-fit rank deficiency: some unpenalized terms carry the same information, so their coefficients \
-        are not determined (rank {rank} < {num_unpenalized_columns} columns; min eigenvalue {min_eigenvalue:.3e}, \
-        tolerance {tolerance:.3e}, design columns {column_indices:?}). Look for a column that is constant, a copy \
-        or a sum of others, and remove one of them."
+        "Pre-fit rank deficiency detected in the realized unpenalized design: rank {rank} < {num_unpenalized_columns} \
+        unpenalized columns (min eigenvalue {min_eigenvalue:.3e}, tolerance {tolerance:.3e}, columns {column_indices:?}). \
+        Remove/reparameterize the aliased columns or add an explicit penalty/constraint before fitting."
     )]
     PrefitRankDeficientDesignDetected {
         rank: usize,

@@ -2915,7 +2915,7 @@ where
         && options.confidence_level < 1.0)
     {
         return Err(EstimationError::InvalidInput(format!(
-            "the interval level must be between 0 and 1, such as 0.95; got {}",
+            "confidence_level must be in (0,1), got {}",
             options.confidence_level
         )));
     }

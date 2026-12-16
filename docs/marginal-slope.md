@@ -69,22 +69,23 @@ polygenic scores shift with ancestry. Let gamfit standardize it first. Pass
 `transformation_normal_stage1` instead of `z_column`:
 
 ```python
-data["raw_score"] = 0.05 * (data.age - 55) + np.exp(0.3 * data.score)
-data["family"] = np.arange(n) // 2
+cohort = data.head(300).copy()
+cohort["raw_score"] = 0.05 * (cohort.age - 55) + cohort.score
+cohort["family"] = np.arange(300) // 2
 
 model = gamfit.fit(
-    data,
+    cohort,
     "case ~ s(age)",
     family="bernoulli-marginal-slope",
     slope_formula="s(age)",
     transformation_normal_stage1=gamfit.CtnStage1(
         response="raw_score",
-        covariates="s(age)",
+        covariates="age",
         group_column="family",               # relatives stay in the same fold
         folds=2,
     ),
 )
-print(model.transformation_score(data.head(3)))   # the standardized score
+print(model.transformation_score(cohort.head(3)))   # the standardized score
 ```
 
 The standardization is fitted on other folds than the rows it is applied to. It is

@@ -28,4 +28,5 @@ python examples/gaussian.py
 | [`smooths.py`](smooths.py) | One example of each main smooth |
 
 The other files here cover lower-level parts of the library: latent coordinates,
-custom penalties, streaming bases and GPU timing.
+custom penalties, streaming bases and GPU timing. Some of them do not run at the
+moment.
