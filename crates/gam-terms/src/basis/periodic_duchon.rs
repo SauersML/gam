@@ -1136,7 +1136,16 @@ pub(crate) fn build_periodic_duchon_basis_1d(
             length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
             periodic: Some(vec![Some(period)]),
             power: spec.power,
-            nullspace_order: effective_nullspace_order,
+            // The order the kernel was built with, because a frozen spec takes its
+            // order from here. The Bernoulli kernel reads the requested order, so
+            // recording the constraint's `Zero` for it made every replay evaluate
+            // `B_2` under coefficients fitted on `B_{2m}`. The hybrid kernel reads
+            // the constraint order.
+            nullspace_order: if hybrid_length_scale.is_some() {
+                effective_nullspace_order
+            } else {
+                spec.nullspace_order
+            },
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: None,
