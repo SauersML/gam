@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn truncated_kernel_matrix_is_the_series_at_every_pair() {
         let points = array![
-            [12.5, -34.0],
+            [12.5_f64, -34.0],
             [12.5 + 1.0e-8, -34.0],
             [40.0, 10.0],
             [-30.0, 100.0],
