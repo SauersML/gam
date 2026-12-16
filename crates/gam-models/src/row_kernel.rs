@@ -433,7 +433,7 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
     /// into the dense `p×p` accumulator. For the rigid marginal-slope kernel
     /// that is `n·p²` scalar work that never reaches a BLAS-3 kernel; it is the
     /// base-Hessian leg of the post-gradient-reload Jeffreys/Firth residual
-    /// term (`custom_family_joint_jeffreys_term` first materializes the
+    /// term (which first materializes the
     /// observed joint Hessian, then its directional derivatives). A kernel whose
     /// pullback is a pure design-row Gram can instead gather the per-row
     /// contraction weights and close each row chunk with `Xᵀ diag(w) X`

@@ -299,7 +299,14 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     )?;
     let ranges = block_param_ranges(specs);
     let mode = ModeCurvature::at(family, &inner, specs, options)?;
-    let jeffreys = OuterJeffreys::at(family, &inner.block_states, specs, &ranges)?;
+    let jeffreys = match inner.jeffreys.take() {
+        Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
+        // The mode was priced before, and that evaluation took the term.
+        None if inner.certified_curvature()?.jeffreys.is_some() => {
+            OuterJeffreys::at(family, &inner.block_states, specs, &ranges)?
+        }
+        None => None,
+    };
     // A family that contracts every gradient trace in one pass over its rows supplies the
     // whole gradient, where it differentiates the same objective: no prior on ρ, no
     // Jeffreys curvature, and a mode at its own KKT tolerance. Its terms are the envelope's;
@@ -313,9 +320,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
     let batched_gradient = if eval_mode != EvalMode::ValueOnly
         && matches!(rho_prior, gam_problem::RhoPrior::Flat)
         && at_kkt_tolerance
-        && batched_outer_gradient_contract_allows_override(
-            jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature),
-        ) {
+        && jeffreys.is_none()
+    {
         family
             .batched_outer_gradient_terms(
                 &mode.states,
@@ -375,7 +381,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                 .transpose()?,
             jeffreys
                 .as_ref()
-                .and_then(|jeffreys| jeffreys.calculus.as_ref()),
+                .map(|jeffreys| &jeffreys.calculus),
             completion_priced,
             assembly_mode,
         )?)

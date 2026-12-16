@@ -371,14 +371,12 @@ pub(crate) fn joint_outer_evaluate(
         matrix
     };
     let curvature = jeffreys.as_ref().map(|jeffreys| &jeffreys.curvature);
-    let complete_curvature = jeffreys.as_ref().and_then(|jeffreys| {
-        let completion = jeffreys.completion.as_ref()?;
-        Some(&jeffreys.curvature + completion)
-    });
     let hessian_op = assembled_joint_operator(with_jeffreys(curvature), pseudo_logdet_mode)?;
-    let mode_response_op = complete_curvature
+    let mode_response_op = jeffreys
         .as_ref()
-        .map(|curvature| assembled_joint_operator(with_jeffreys(Some(curvature)), pseudo_logdet_mode))
+        .map(|jeffreys| {
+            assembled_joint_operator(with_jeffreys(Some(&jeffreys.complete)), pseudo_logdet_mode)
+        })
         .transpose()?;
 
     let projected = criterion_is_projected(
@@ -390,7 +388,7 @@ pub(crate) fn joint_outer_evaluate(
     );
     let kernel = if projected {
         let priced = match jeffreys.as_ref() {
-            Some(jeffreys) if jeffreys.completion_priced => complete_curvature.as_ref(),
+            Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
             _ => curvature,
         };
         projected_kernel(inner, with_jeffreys(priced), &penalty, hessian_op.as_ref())?
@@ -401,15 +399,12 @@ pub(crate) fn joint_outer_evaluate(
     let criterion_rank =
         projected.then(|| kernel.as_ref().map_or(0, |kernel| kernel.h_proj_inverse.nrows()));
 
-    let provider: Box<dyn HessianDerivativeProvider> = match jeffreys
-        .as_ref()
-        .and_then(|jeffreys| Some((jeffreys.drifts.clone()?, jeffreys.completion_priced)))
-    {
-        Some((jeffreys_drifts, completion_priced)) => Box::new(JeffreysAwareJointDerivatives {
+    let provider: Box<dyn HessianDerivativeProvider> = match jeffreys.as_ref() {
+        Some(jeffreys) => Box::new(JeffreysAwareJointDerivatives {
             inner: Box::new(drifts),
             jeffreys: CriterionJeffreysDrifts {
-                drifts: jeffreys_drifts,
-                completion_priced,
+                drifts: Arc::clone(&jeffreys.drifts),
+                completion_priced: jeffreys.completion_priced,
                 scale,
             },
             p: total,
@@ -1103,6 +1098,9 @@ pub struct BlockwiseInnerResult {
     pub(crate) gradient: Array1<f64>,
     /// `Some` for a certified mode.
     pub(crate) curvature: Option<CertifiedCurvature>,
+    /// The Jeffreys term at a certified mode where it acts. The outer criterion takes it out:
+    /// its rows hold `p·m²` numbers, which no other reader of a mode needs.
+    pub(crate) jeffreys: Option<JeffreysTerm>,
     pub log_likelihood: f64,
     pub penalty_value: f64,
     /// The objective the solve minimized, at `block_states`.

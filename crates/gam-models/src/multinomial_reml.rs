@@ -7317,9 +7317,8 @@ mod tests {
     /// `MultinomialFamily` is a `CustomFamily`, so the formula REML entry
     /// (`fit_penalized_multinomial_formula` → `fit_custom_family_with_rho_prior`)
     /// can fold the term `Φ = ½ log|Z_Jᵀ H Z_J|` into the coupled joint Newton
-    /// solve through `build_joint_jeffreys_subspace` +
-    /// `custom_family_joint_jeffreys_term`. Those wrappers are private to
-    /// `custom_family.rs`, but they do exactly two things this test reproduces
+    /// solve through `build_joint_jeffreys_subspace` + `JeffreysInformation`. Those are
+    /// private to the custom-family crate, but they do exactly two things this test reproduces
     /// verbatim against the multinomial family's own exact joint Hessian and
     /// analytic directional derivative:
     ///   1. build the full-span basis `Z_J = I` (one identity per block,
@@ -7394,7 +7393,7 @@ mod tests {
         let states = states_at_betas(&family, &betas);
 
         // Family's EXACT coupled joint Hessian at the separating iterate — the
-        // same payload `custom_family_joint_jeffreys_term` pulls.
+        // information the solve's Jeffreys term reads.
         let h_joint = family
             .exact_newton_joint_hessian(&states)
             .expect("joint Hessian eval")
@@ -7432,8 +7431,7 @@ mod tests {
         }
 
         // Evaluate the universal Jeffreys term against the family's analytic
-        // directional derivative — the identical closure
-        // `custom_family_joint_jeffreys_term` constructs.
+        // directional derivative.
         let (phi, grad_phi, hphi) =
             joint_jeffreys_term(h_joint.view(), z_joint.view(), |direction: &Array1<f64>| {
                 family.exact_newton_joint_hessian_directional_derivative(&states, direction)

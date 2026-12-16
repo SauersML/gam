@@ -2838,8 +2838,7 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
 
     /// Every canonical axis's Hessian derivative, served from this workspace's own exact cache.
     ///
-    /// Without it, `custom_family_joint_jeffreys_term_from_workspace` declines. Each Jeffreys
-    /// term then re-forms the information and its axes through the family, which for a flex
+    /// Without it, each Jeffreys term forms its axes through the family, which for a flex
     /// fit rebuilds the exact cache at a β this workspace already holds (#979). The rigid path
     /// declines: its family route is one batched row-kernel pass and builds no flex cache. The
     /// family hook's trust gate refuses only an untrusted layout whose joint Hessian is

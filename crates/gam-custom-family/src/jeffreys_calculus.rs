@@ -48,7 +48,7 @@ pub(crate) trait JeffreysDrifts: Send + Sync {
     fn completion_action_is_supplied(&self) -> bool;
 }
 
-/// The Jeffreys term of the outer criterion at one mode, from one information matrix.
+/// The Jeffreys term of the outer criterion at one mode, while its conditioning gate lets it act.
 ///
 /// `H_Φ` depends on ρ only through the mode, so the gradient of `½ log|H + S_λ + H_Φ|` carries
 /// `½ tr[(·)⁻¹ D H_Φ[β̇]]` beside the likelihood's drift. `H + S_λ + H_Φ + C` is the Hessian of
@@ -58,17 +58,13 @@ pub(crate) trait JeffreysDrifts: Send + Sync {
 pub struct OuterJeffreys<F> {
     pub value: f64,
     pub curvature: Array2<f64>,
-    /// `C`, or `None` while the conditioning gate holds the term at zero.
-    pub completion: Option<Array2<f64>>,
-    /// `Some` with `completion`.
-    pub calculus: Option<Arc<JeffreysCalculus<F>>>,
+    /// `C`.
+    pub completion: Array2<f64>,
+    pub calculus: Arc<JeffreysCalculus<F>>,
 }
 
 impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
-    /// `None` when the family has no Jeffreys term or no exact information.
-    ///
-    /// The completion is formed at every derivative order, so value screening and derivatives
-    /// price one objective (#2460).
+    /// `None` where the family has no Jeffreys term, or its gate holds it at zero.
     pub fn at(
         family: &F,
         states: &[ParameterBlockState],
@@ -78,88 +74,61 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
         if !family.joint_jeffreys_term_required() {
             return Ok(None);
         }
-        let total = ranges.last().map_or(0, |(_, end)| *end);
-        let Some(basis) = build_joint_jeffreys_subspace(family, specs, ranges)?
-            .filter(|basis| total > 0 && basis.ncols() > 0)
-        else {
+        let Some(basis) = build_joint_jeffreys_subspace(family, specs, ranges)? else {
             return Ok(None);
         };
-        let Some(information) = family
-            .joint_jeffreys_information_with_specs(states, specs)?
-            .filter(|information| information.dim() == (total, total))
-        else {
+        let Some(information) = JeffreysInformation::at(family, states, specs, &basis)? else {
             return Ok(None);
         };
-        let band = family.joint_jeffreys_information_assembly_band_with_specs(states, specs)?;
-        let plan = JointJeffreysPlan::prepare_with_assembly_band(
-            information.view(),
-            basis.view(),
-            band.as_ref().map(|band| band.view()),
-        )?;
-        if !plan.is_active() {
-            return Ok(Some(Self {
-                value: 0.0,
-                curvature: Array2::zeros((total, total)),
-                completion: None,
-                calculus: None,
-            }));
-        }
-        let eigenbasis = plan.ambient_eigenbasis();
-        let rows = jeffreys_first_rotated_rows(family, states, specs, eigenbasis.view())?;
-        let motion = if plan.hessian_motion_active() {
-            Some(plan.hessian_motion_from_rotated_rows(&rows)?)
-        } else {
-            None
-        };
-        let completion = jeffreys_completion_on_plan(
-            family,
-            states,
-            specs,
-            &information,
-            &basis,
-            &plan,
-            motion.as_ref(),
-        )?;
+        information
+            .into_term(family, states, specs, &basis, None)?
+            .map(|term| Self::new(family, states, specs, term))
+            .transpose()
+    }
+
+    /// From the term the coefficient solve certified its mode with.
+    pub(crate) fn new(
+        family: &F,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        term: JeffreysTerm,
+    ) -> Result<Self, CustomFamilyError> {
+        let JeffreysTerm { plan, strength, rows, term, completion } = term;
         let base = JeffreysHphiDriftBase::prepare_with_plan_rotated_rows(plan.clone(), rows)?
             .ok_or_else(|| missing("first information derivatives"))?;
-        let strength = family.joint_jeffreys_term_strength();
-        Ok(Some(Self {
-            value: plan.value() * strength,
-            curvature: base.curvature() * strength,
-            completion: Some(completion),
-            calculus: Some(Arc::new(JeffreysCalculus {
+        Ok(Self {
+            value: term.value,
+            curvature: term.curvature,
+            completion,
+            calculus: Arc::new(JeffreysCalculus {
                 family: family.clone(),
                 states: states.to_vec(),
                 specs: specs.to_vec(),
                 strength,
-                total,
+                total: plan.coefficient_dim(),
                 plan,
                 base,
                 trace_snapshot: OnceLock::new(),
                 kept: Mutex::new(Vec::new()),
                 psi: OnceLock::new(),
                 psi_second: OnceLock::new(),
-            })),
-        }))
+            }),
+        })
     }
 
-    /// Whether the criterion can carry the completion: it exists here, and the family supplies
-    /// its derivatives.
+    /// Whether the family supplies the completion's derivatives, which a criterion that prices
+    /// it reads.
     pub(crate) fn completion_is_differentiable(&self) -> bool {
-        self.calculus.as_ref().is_some_and(|calculus| {
-            calculus.family.jeffreys_completion_outer_derivatives().is_some()
-        })
+        self.calculus.family.jeffreys_completion_outer_derivatives().is_some()
     }
 
     pub(crate) fn into_criterion(self, completion_priced: bool) -> JeffreysCriterion {
         JeffreysCriterion {
             value: self.value,
+            complete: &self.curvature + &self.completion,
             curvature: self.curvature,
-            completion: self.completion,
             completion_priced,
-            drifts: self
-                .calculus
-                .map(|calculus| calculus as Arc<dyn JeffreysDrifts>),
+            drifts: self.calculus,
         }
     }
 }
@@ -167,11 +136,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
 /// The Jeffreys term as one evaluation of the criterion prices it.
 pub(crate) struct JeffreysCriterion {
     pub(crate) value: f64,
+    /// `H_Φ`.
     pub(crate) curvature: Array2<f64>,
-    pub(crate) completion: Option<Array2<f64>>,
+    /// `H_Φ + C`.
+    pub(crate) complete: Array2<f64>,
     pub(crate) completion_priced: bool,
-    /// `Some` while the term is active.
-    pub(crate) drifts: Option<Arc<dyn JeffreysDrifts>>,
+    pub(crate) drifts: Arc<dyn JeffreysDrifts>,
 }
 
 /// `∂_s` of `Φ`, of `∂_βΦ` and of the criterion's Jeffreys curvature at fixed β, for a ψ axis or
@@ -272,19 +242,29 @@ fn missing(derivative: &str) -> CustomFamilyError {
 }
 
 /// `{Uᵀ D I[e_a] U}` as rows in the information's eigenbasis. A family that forms them itself
-/// builds no `p × p` axis matrix (#1082).
+/// builds no `p × p` axis matrix (#1082); a workspace at these states has its rows cached.
 pub(crate) fn jeffreys_first_rotated_rows<F: CustomFamily + Sync>(
     family: &F,
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     basis: ndarray::ArrayView2<'_, f64>,
+    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
 ) -> Result<Array2<f64>, CustomFamilyError> {
     if let Some(rotated) = family.jeffreys_rotated_first_derivative() {
         return Ok(rotated.first_directional_rotated_all_axes(states, specs, basis)?);
     }
-    let axes = family
-        .joint_jeffreys_information_directional_derivative_all_axes_with_specs(states, specs)?
-        .ok_or_else(|| missing("first information derivatives"))?;
+    let cached = match workspace {
+        Some(workspace) if family.joint_jeffreys_information_matches_observed_hessian() => {
+            workspace.directional_derivative_all_axes()?
+        }
+        _ => None,
+    };
+    let axes = match cached {
+        Some(axes) => Some(axes),
+        None => family
+            .joint_jeffreys_information_directional_derivative_all_axes_with_specs(states, specs)?,
+    };
+    let axes = axes.ok_or_else(|| missing("first information derivatives"))?;
     Ok(jeffreys_rotated_axis_rows(&axes, basis)?)
 }
 

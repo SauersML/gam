@@ -145,56 +145,18 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     Ok(Some(z_joint))
 }
 
-/// Conditioning pre-check: can the always-on Jeffreys term be PROVABLY skipped
-/// at this working point, before the `custom_family_joint_jeffreys_*` formation?
+/// Whether the Hessian at an iterate proves that the conditioning gate holds the Jeffreys term
+/// at zero there, for a family whose Jeffreys information is that Hessian. Another information
+/// (gam#1020) has another spectrum.
 ///
-/// On the FULL span (`Z_J = I`) the reduced information is `H_id = H`, so the
-/// conditioning gate only needs `H`'s extreme eigenvalues. They are first bounded
-/// conservatively from a few Hessian-vector products against the SAME
-/// `joint_hessian_source` operator the inner Newton already built (matrix-free on
-/// the large-`p` path, dense otherwise). When the bounds clear both gates with a
-/// safe margin (see `jeffreys_term_skippable_via_matvec`), the exact gate is
-/// CERTAIN to return the zero term, so the caller skips the dense `H`
-/// materialization, the `Z_JᵀHZ_J` build, the eigendecomposition, the `∇Φ`/`H_Φ`
-/// assembly, and the Q1 outer drift entirely — returning the EXACT-ZERO term,
-/// byte-identical to the gated-off dense path.
-///
-/// When the bounds do not certify, `H` is formed once (a clone for the dense
-/// source, `total_p` products for the operator) and its exact spectrum decides,
-/// so a well-conditioned cycle the bounds' margin refuses still skips the
-/// formation and all-axes sweep a non-skipped cycle pays (#1389). No joint
-/// dimension selects between the two (#2900): a `false` from both flows to the
-/// exact formation, which forms and eigendecomposes the same information anyway.
-///
-/// Matrix-free preservation: the bounds issue only `O(p·k)` (`k≤12`) matvecs
-/// through `source` and form nothing dense at `p`-scale; on a well-conditioned
-/// large-`p` matrix-free fit (the common case) they certify and NOTHING dense is
-/// ever built.
+/// Products with `H` bound its extreme eigenvalues first, so a well-conditioned fit on a
+/// matrix-free source forms nothing dense. Where the bounds decide nothing, `H` is formed and
+/// its own spectrum decides (#1389). `false` proves nothing, and the term is then formed.
 pub(crate) fn jeffreys_term_skippable_for_source(
     source: &JointHessianSource,
     total_p: usize,
 ) -> Result<bool, CustomFamilyError> {
-    // Matrix-free Hessian-vector product against the OBSERVED joint information.
-    // For families whose Jeffreys information IS the observed Hessian (the trait
-    // default), `joint_jeffreys_term`'s reduced information is `Z_JᵀHZ_J` with
-    // `Z_J = I`, i.e. exactly the UNRIDGED likelihood joint Hessian `H` that
-    // `exact_newton_joint_hessian_with_specs` materializes; the `Operator::apply`
-    // / `Dense` here is that SAME `H` (the workspace's `hessian_matvec`, which the
-    // dense source also reconstructs). So the pre-check estimates the spectrum of
-    // precisely the matrix the dense path eigendecomposes — the skip decision and
-    // the exact gate are consistent by construction, with no ridge discrepancy
-    // (the solver's separate ridged solve operator is not involved here).
-    //
-    // EXPECTED-INFORMATION CAVEAT (gam#1020): when the family overrides
-    // `joint_jeffreys_information_with_specs` with the expected Fisher
-    // information, the gate eigendecomposes a DIFFERENT matrix than this matvec
-    // probes, and the certificate does not transfer (observed information grows
-    // on saturated misclassified rows where the expected information decays).
-    // Callers must gate this pre-check on
-    // `family.joint_jeffreys_information_matches_observed_hessian()`.
-    // Display boundary (gam#2689): the gam-solve pre-check is declared over
-    // `Result<_, String>`, so the typed operator error is rendered here rather
-    // than by a silent blanket `From`.
+    // `gam-solve` states the pre-check over rendered errors (gam#2689).
     let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
         match source {
             JointHessianSource::Dense(matrix) => Ok(matrix.dot(v)),
@@ -203,11 +165,7 @@ pub(crate) fn jeffreys_term_skippable_for_source(
             }
         }
     };
-    // The exact spectrum's `H`, built as the dense Newton step builds it: a clone
-    // for the dense source, and for the operator the workspace's structural dense
-    // build or one batched multi-RHS sweep, never `total_p` single products that
-    // each re-walk every row. A formation the dense budget or a non-finite entry
-    // refuses cannot certify, so the exact term runs.
+    // A formation the dense budget or a non-finite entry refuses decides nothing.
     let dense = || -> Result<Option<Array2<f64>>, String> {
         crate::joint_newton::materialize_joint_hessian_source(
             source,
@@ -221,212 +179,121 @@ pub(crate) fn jeffreys_term_skippable_for_source(
         .map_err(CustomFamilyError::trial_point)
 }
 
-/// The Jeffreys objective contribution at one working point together with the
-/// rounding one evaluation of it carries (gam#2718). The trust-region ratio
-/// test compares two of these; the second field is what lets the solve's
-/// objective-resolution ceiling admit a discrepancy the log-determinant's own
-/// arithmetic produced instead of refusing it as model error.
+/// `strength · Φ` at one coefficient vector, and the rounding one evaluation of it carries
+/// (gam#2718), which the solve's objective-resolution ceiling admits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct JointJeffreysValue {
-    /// `strength · Φ`, the value folded into the inner objective.
     pub(crate) phi: f64,
-    /// `strength · ` the plan's `value_roundoff_bound`.
     pub(crate) roundoff: f64,
 }
 
-/// Evaluate ONLY the Jeffreys objective value `Phi = 1/2 log|Z_J^T H Z_J|` at
-/// the current working point, with its round-off bound. Cheaper than the full
-/// term (no directional derivatives), used to keep the trust-region
-/// accept/reject objective consistent with the Jeffreys-modified Newton step.
-/// Returns a zero value when there is no coefficient system or the family
-/// exposes no exact joint Hessian (the term is inapplicable).
-///
-/// A point where the family CANNOT form its information (an infeasible trial
-/// point — on the survival marginal-slope families a row whose transformed
-/// time derivative is not positive — or a reduced spectrum the eigensolver
-/// refuses) is an error, not a zero: the objective `−ℓ + ½βᵀSβ − Φ` does not
-/// exist there. Returning `0.0` instead evaluated a DIFFERENT objective at that
-/// trial point, off from the incumbent's by `|Φ|`, and the #2765 replays show
-/// that arm firing thousands of times per solve. The trial loop routes this
-/// error through the same refusal a likelihood failure takes.
-pub(crate) fn custom_family_joint_jeffreys_value<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    ranges: &[(usize, usize)],
-    z_joint: &Array2<f64>,
-) -> Result<JointJeffreysValue, CustomFamilyError> {
-    let total_p = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    if total_p == 0 || z_joint.ncols() == 0 {
-        return Ok(JointJeffreysValue::default());
-    }
-    let h_joint = match family.joint_jeffreys_information_with_specs(states, specs)? {
-        None => return Ok(JointJeffreysValue::default()),
-        Some(h) if h.nrows() == total_p && h.ncols() == total_p => h,
-        Some(h) => {
-            return Err(CustomFamilyError::trial_point(format!(
-                "joint Jeffreys information has shape {:?}, expected ({total_p},{total_p})",
-                h.dim()
-            )));
-        }
-    };
-    let assembly_band = family.joint_jeffreys_information_assembly_band_with_specs(states, specs)?;
-    let plan =
-        gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare_with_assembly_band(
-            h_joint.view(),
-            z_joint.view(),
-            assembly_band.as_ref().map(|band| band.view()),
-        )
-        .map_err(|error| {
-            CustomFamilyError::trial_point(format!(
-                "Jeffreys value unavailable at this point: {error}"
-            ))
-        })?;
-    let strength = family.joint_jeffreys_term_strength();
-    Ok(JointJeffreysValue {
-        phi: plan.value() * strength,
-        roundoff: plan.value_roundoff_bound() * strength.abs(),
-    })
-}
-
-/// The Jeffreys term with its score's rounding band ([`JointJeffreysTerm::score_rounding_band`]),
-/// both from one spectrum, so a certificate settles the score against its own rounding (#3345).
-/// `None` where the family states no exact joint Hessian.
-pub(crate) fn custom_family_joint_jeffreys_term_with_score_band<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    ranges: &[(usize, usize)],
-    z_joint: &Array2<f64>,
-) -> Result<Option<JointJeffreysTerm>, CustomFamilyError> {
-    let total_p = ranges.last().map(|(_, e)| *e).unwrap_or(0);
-    if total_p == 0 || z_joint.ncols() == 0 {
-        return Ok(None);
-    }
-    let h_joint = match family.joint_jeffreys_information_with_specs(states, specs)? {
-        Some(h) => h,
-        None => return Ok(None),
-    };
-    if h_joint.nrows() != total_p || h_joint.ncols() != total_p {
-        return Ok(None);
-    }
-    custom_family_joint_jeffreys_term_from_information(family, states, specs, &h_joint, z_joint)
-        .map(Some)
-}
-
-fn custom_family_joint_jeffreys_term_from_information<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    h_joint: &Array2<f64>,
-    z_joint: &Array2<f64>,
-) -> Result<JointJeffreysTerm, CustomFamilyError> {
-    // The reduced information and its conditioning gate are authoritative and
-    // are prepared before either lazy provider can run.  A gated-off term therefore
-    // performs ZERO all-axes builds.  When active, a family that forms the rotated
-    // rows supplies them and no `p × p` axis matrix is built (#1082); otherwise the
-    // dense provider is called once and returns the canonical `{Hdot[e_a]}` batch.
-    let assembly_band = family.joint_jeffreys_information_assembly_band_with_specs(states, specs)?;
-    let term = gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_term_batched_rotated(
-        h_joint.view(),
-        z_joint.view(),
-        assembly_band.as_ref().map(|band| band.view()),
-        |basis| {
-            family
-                .jeffreys_rotated_first_derivative()
-                .map(|rotated| rotated.first_directional_rotated_all_axes(states, specs, basis))
-                .transpose()
-        },
-        || {
-            family.joint_jeffreys_information_directional_derivative_all_axes_with_specs(
-                states, specs,
-            )
-        },
-    )?;
-    Ok(term.scaled(family.joint_jeffreys_term_strength()))
-}
-
-/// Evaluate the accepted-mode Jeffreys term (with its score rounding band) directly
-/// from the exact Newton workspace that was built at that same beta.
-///
-/// The generic family route reconstructs an information source and its
-/// all-axes derivatives from `(family, states)`. After an accepted fused trial,
-/// however, the retained workspace already owns the authoritative current-beta
-/// row cache and Hessian. Using it avoids a second cache/Hessian construction
-/// and lets row-kernel workspaces dispatch their build-once all-axes hook.
-/// `None` is a typed capability result: the caller may use the family route
-/// only when the concrete workspace does not expose a batched derivative.
-/// `assembly_band` is the family's bound on the rounding of the information at this
-/// beta ([`CustomFamily::joint_jeffreys_information_assembly_band_with_specs`]).
-pub(crate) fn custom_family_joint_jeffreys_term_from_workspace(
-    workspace: &dyn ExactNewtonJointHessianWorkspace,
-    total_p: usize,
-    z_joint: &Array2<f64>,
+/// The information at one coefficient vector and its spectrum, which every part of the
+/// Jeffreys term there reads.
+pub(crate) struct JeffreysInformation {
+    pub(crate) matrix: Array2<f64>,
+    plan: JointJeffreysPlan,
     strength: f64,
-    assembly_band: Option<&Array2<f64>>,
-) -> Result<Option<JointJeffreysTerm>, CustomFamilyError> {
-    if total_p == 0 || z_joint.ncols() == 0 {
-        return Ok(None);
-    }
-    let Some(h_joint) = workspace.hessian_dense_forced()? else {
-        return Ok(None);
-    };
-    if h_joint.dim() != (total_p, total_p) {
-        return Err(CustomFamilyError::trial_point(format!(
-            "accepted workspace Jeffreys Hessian shape {:?}, expected ({total_p}, {total_p})",
-            h_joint.dim(),
-        )));
-    }
-    let Some(directional_derivatives) = workspace.directional_derivative_all_axes()? else {
-        return Ok(None);
-    };
-    if directional_derivatives.len() != total_p {
-        return Err(CustomFamilyError::trial_point(format!(
-            "accepted workspace Jeffreys derivative count {}, expected {total_p}",
-            directional_derivatives.len(),
-        )));
-    }
-    gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_term_batched(
-        h_joint.view(),
-        z_joint.view(),
-        assembly_band.map(|band| band.view()),
-        || Ok(Some(directional_derivatives)),
-    )
-    .map_err(CustomFamilyError::trial_point)
-    .map(|term| Some(term.scaled(strength)))
 }
 
-/// The exact second-order Jeffreys completion `−½·G·⟨Z_J K Z_Jᵀ, H''⟩` plus the gate and floor
-/// motion, at one information snapshot. `None` while the reduced-information plan is inactive:
-/// `Φ` is flat there and the completion vanishes.
-pub(crate) fn custom_family_joint_jeffreys_second_order_completion<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    information: &Array2<f64>,
-    basis: &Array2<f64>,
-) -> Result<Option<Array2<f64>>, CustomFamilyError> {
-    let plan = JointJeffreysPlan::prepare(information.view(), basis.view())?;
-    if !plan.is_active() {
-        return Ok(None);
+/// The Jeffreys term with its coefficient derivatives, from one information matrix and one
+/// sweep over its coefficient axes. Every part carries the family's strength.
+#[derive(Clone)]
+pub(crate) struct JeffreysTerm {
+    pub(crate) plan: JointJeffreysPlan,
+    pub(crate) strength: f64,
+    /// `{Uᵀ D I[e_a] U}` in the information's eigenbasis.
+    pub(crate) rows: Array2<f64>,
+    /// The value, the score and `H_Φ`, the divided-difference part of `−∇²Φ`.
+    pub(crate) term: JointJeffreysTerm,
+    /// The rest of `−∇²Φ`.
+    pub(crate) completion: Array2<f64>,
+}
+
+impl JeffreysInformation {
+    /// `None` where the family states no information.
+    ///
+    /// A point where the family cannot form it is an error and not `Φ = 0`: `−ℓ + ½βᵀSβ − Φ`
+    /// does not exist there, and zero would compare another objective with the incumbent's
+    /// (#2765). A trial step takes the error as it takes a refused likelihood.
+    pub(crate) fn at<F: CustomFamily + ?Sized>(
+        family: &F,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: &Array2<f64>,
+    ) -> Result<Option<Self>, CustomFamilyError> {
+        family
+            .joint_jeffreys_information_with_specs(states, specs)?
+            .map(|matrix| Self::of(matrix, family, states, specs, basis))
+            .transpose()
     }
-    let motion = if plan.hessian_motion_active() {
-        let eigenbasis = plan.ambient_eigenbasis();
-        let rows = jeffreys_first_rotated_rows(family, states, specs, eigenbasis.view())?;
-        Some(plan.hessian_motion_from_rotated_rows(&rows)?)
-    } else {
-        None
-    };
-    jeffreys_completion_on_plan(family, states, specs, information, basis, &plan, motion.as_ref())
-        .map(Some)
+
+    pub(crate) fn of<F: CustomFamily + ?Sized>(
+        matrix: Array2<f64>,
+        family: &F,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: &Array2<f64>,
+    ) -> Result<Self, CustomFamilyError> {
+        let matrix = symmetrized_square_matrix(matrix, basis.nrows(), "joint Jeffreys information")?;
+        let band = family.joint_jeffreys_information_assembly_band_with_specs(states, specs)?;
+        let plan = JointJeffreysPlan::prepare_with_assembly_band(
+            matrix.view(),
+            basis.view(),
+            band.as_ref().map(|band| band.view()),
+        )?;
+        Ok(Self { matrix, plan, strength: family.joint_jeffreys_term_strength() })
+    }
+
+    /// Whether the conditioning gate lets the term act here.
+    pub(crate) fn is_active(&self) -> bool {
+        self.plan.is_active()
+    }
+
+    pub(crate) fn value(&self) -> JointJeffreysValue {
+        JointJeffreysValue {
+            phi: self.plan.value() * self.strength,
+            roundoff: self.plan.value_roundoff_bound() * self.strength.abs(),
+        }
+    }
+
+    /// `None` where the gate holds the term at zero. `workspace` is the full-data workspace at
+    /// `states`, whose rows it may read.
+    pub(crate) fn into_term<F: CustomFamily + Clone + Send + Sync + 'static>(
+        self,
+        family: &F,
+        states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: &Array2<f64>,
+        workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
+    ) -> Result<Option<JeffreysTerm>, CustomFamilyError> {
+        let Self { matrix, plan, strength } = self;
+        if !plan.is_active() {
+            return Ok(None);
+        }
+        let rows = jeffreys_first_rotated_rows(
+            family,
+            states,
+            specs,
+            plan.ambient_eigenbasis().view(),
+            workspace,
+        )?;
+        let motion = if plan.hessian_motion_active() {
+            Some(plan.hessian_motion_from_rotated_rows(&rows)?)
+        } else {
+            None
+        };
+        let completion = jeffreys_completion_on_plan(
+            family,
+            states,
+            specs,
+            &matrix,
+            basis,
+            &plan,
+            motion.as_ref(),
+        )?;
+        let term = plan.term_from_rotated_rows(&rows)?.scaled(strength);
+        Ok(Some(JeffreysTerm { plan, strength, rows, term, completion }))
+    }
 }
 
 /// The completion of an active term, from the spectrum its value gates and floors on.
@@ -532,13 +399,4 @@ pub(crate) fn jeffreys_completion_on_plan<F: CustomFamily + Clone + Send + Sync 
         completion *= strength;
     }
     Ok(completion)
-}
-
-pub(crate) fn batched_outer_gradient_contract_allows_override(
-    robust_jeffreys_hphi: Option<&Array2<f64>>,
-) -> bool {
-    match robust_jeffreys_hphi {
-        None => true,
-        Some(hphi) => hphi.iter().all(|value| *value == 0.0),
-    }
 }

@@ -66,53 +66,6 @@ pub(crate) fn fused_first_attempt_log_likelihood<
     }
 }
 
-/// The exact Jeffreys second-order remainder at one coefficient vector.
-///
-/// Once `H_Φ` is active, omitting this term changes the Hessian of the inner
-/// objective. Returned-mode certification therefore requires an exact
-/// completion: a fused contracted implementation when the family supplies one,
-/// otherwise the mathematically identical pairwise directional assembly. An
-/// unavailable completion is a derivative-contract error, never permission to
-/// certify a different objective.
-fn exact_joint_jeffreys_completion_at<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    z_joint: &Array2<f64>,
-    total_p: usize,
-    context: &str,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    let h_information = family
-        .joint_jeffreys_information_with_specs(states, specs)?
-        .ok_or_else(|| {
-            CustomFamilyError::trial_point(format!(
-                "{context}: active Jeffreys term has no information matrix"
-            ))
-        })?;
-    if h_information.dim() != (total_p, total_p) {
-        return Err(CustomFamilyError::trial_point(format!(
-            "{context}: Jeffreys information shape {:?}, expected ({total_p}, {total_p})",
-            h_information.dim(),
-        )));
-    }
-    // An inactive plan has a vanishing completion.
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        family,
-        states,
-        specs,
-        &h_information,
-        z_joint,
-    )?
-    .unwrap_or_else(|| Array2::zeros((total_p, total_p)));
-    if completion.dim() != (total_p, total_p) || completion.iter().any(|value| !value.is_finite()) {
-        return Err(CustomFamilyError::trial_point(format!(
-            "{context}: Jeffreys completion is non-finite or has shape {:?}, expected ({total_p}, {total_p})",
-            completion.dim(),
-        )));
-    }
-    Ok(completion)
-}
-
 /// Seat every constrained block's starting β inside the constraint set THIS
 /// evaluation declares, before anything evaluates the family there (#2714).
 ///

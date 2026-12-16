@@ -18,7 +18,7 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
     second_order: bool,
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
     let jeffreys = OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))?
-        .and_then(|jeffreys| jeffreys.calculus);
+        .map(|jeffreys| jeffreys.calculus);
     PsiCalculus::with_workspace(
         family,
         states,
@@ -258,26 +258,6 @@ pub(crate) fn blockwise_fit_from_parts_accepts_stacked_solver_eta_with_canonical
             .weights
             .len(),
         2,
-    );
-}
-
-#[test]
-pub(crate) fn batched_outer_gradient_override_rejected_when_jeffreys_curvature_is_active() {
-    assert!(
-        batched_outer_gradient_contract_allows_override(None),
-        "released objective without robust Jeffreys curvature may use a family-owned batched gradient"
-    );
-
-    let zero_hphi = Array2::<f64>::zeros((2, 2));
-    assert!(
-        batched_outer_gradient_contract_allows_override(Some(&zero_hphi)),
-        "a gated zero Jeffreys curvature leaves the batched gradient contract unchanged"
-    );
-
-    let active_hphi = array![[0.0, 0.0], [0.0, 1.0e-6]];
-    assert!(
-        !batched_outer_gradient_contract_allows_override(Some(&active_hphi)),
-        "nonzero H_phi changes the logdet operator and needs the unified H_phi-aware gradient"
     );
 }
 
@@ -4474,10 +4454,9 @@ fn outer_jeffreys_geometry_is_derivative_order_invariant() {
     let states = vec![jeffreys_seam_state(array![0.0])];
     let ranges = block_param_ranges(&specs);
 
-    let jeffreys = OuterJeffreys::at(&family, &states, &specs, &ranges)
+    OuterJeffreys::at(&family, &states, &specs, &ranges)
         .expect("Jeffreys term")
         .expect("active Jeffreys term");
-    assert!(jeffreys.completion.is_some() && jeffreys.calculus.is_some());
     assert_eq!(
         (
             information_calls.load(Ordering::Relaxed),
@@ -4620,6 +4599,24 @@ pub(crate) fn joint_jeffreys_information_defaults_delegate_to_observed_hessian()
     assert!(family.joint_jeffreys_information_matches_observed_hessian());
 }
 
+/// The completion at one information matrix, over the full span and under a settled gate.
+fn completion_of<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+    information: &Array2<f64>,
+) -> Array2<f64> {
+    let basis = Array2::<f64>::eye(information.nrows());
+    let plan = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
+        information.view(),
+        basis.view(),
+    )
+    .expect("the information's spectrum");
+    assert!(plan.is_active() && !plan.hessian_motion_active());
+    jeffreys_completion_on_plan(family, states, specs, information, &basis, &plan, None)
+        .expect("completion")
+}
+
 /// gam#1020: family supplying the contracted trace Hessian. The pairwise
 /// second-directional path returns wildly different values so the test
 /// detects which path the completion dispatched to.
@@ -4687,16 +4684,7 @@ pub(crate) fn jeffreys_second_order_completion_prefers_contracted_hook() {
     // λ_min = 1e-4 is far below the absolute conditioning gate, so the
     // gate weight is exactly 1 and the completion is −½ · contracted.
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
-    let z_joint = Array2::<f64>::eye(2);
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        &family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("completion")
-    .expect("completion present");
+    let completion = completion_of(&family, &states, &specs, &h_joint);
     let expected = -3.5 * Array2::<f64>::eye(2);
     for i in 0..2 {
         for j in 0..2 {
@@ -4710,15 +4698,7 @@ pub(crate) fn jeffreys_second_order_completion_prefers_contracted_hook() {
     }
 
     let half_family = ContractedJeffreysSeamFamily { strength: 0.5 };
-    let half_completion = custom_family_joint_jeffreys_second_order_completion(
-        &half_family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("half-strength completion")
-    .expect("half-strength completion present");
+    let half_completion = completion_of(&half_family, &states, &specs, &h_joint);
     assert_eq!(
         half_completion,
         0.5 * &completion,
@@ -4743,7 +4723,7 @@ impl CustomFamily for PairwiseJeffreysSeamFamily {
     // Without this the family never opts into the Jeffreys term, so
     // `joint_jeffreys_term_strength()` returns 0.0 (its default is
     // `if joint_jeffreys_term_required() { 1.0 } else { 0.0 }`) and
-    // `custom_family_joint_jeffreys_second_order_completion` multiplies the
+    // `jeffreys_completion_on_plan` multiplies the
     // assembled completion by zero on the way out. The test then compared
     // `0 x pairwise` = -0.0 against the UNSCALED direct pairwise route
     // (-10001.5 on the diagonal) and additionally demanded the completion be
@@ -4790,15 +4770,7 @@ pub(crate) fn jeffreys_second_order_completion_exact_pairwise_when_hook_absent()
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
     let z_joint = Array2::<f64>::eye(2);
 
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        &family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("completion")
-    .expect("completion present");
+    let completion = completion_of(&family, &states, &specs, &h_joint);
     let direct =
         gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
             h_joint.view(),
@@ -4923,15 +4895,7 @@ pub(crate) fn jeffreys_second_order_completion_exact_contracts_span_directions_2
     let h_joint = array![[1.0e-4, 0.0], [0.0, 1.0]];
     let z_joint = Array2::<f64>::eye(2);
 
-    let completion = custom_family_joint_jeffreys_second_order_completion(
-        &family,
-        &states,
-        &specs,
-        &h_joint,
-        &z_joint,
-    )
-    .expect("completion")
-    .expect("completion present");
+    let completion = completion_of(&family, &states, &specs, &h_joint);
     let pairwise =
         gam_solve::estimate::reml::jeffreys_subspace::joint_jeffreys_second_order_completion(
             h_joint.view(),
@@ -7872,12 +7836,13 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
 
     let family = RefusingJeffreysInformationFamily;
     let specs = vec![jeffreys_seam_spec(2)];
-    let ranges = block_param_ranges(&specs);
     let z_joint = Array2::<f64>::eye(2);
 
     let feasible = vec![jeffreys_seam_state(array![0.7, -0.4])];
-    let value = custom_family_joint_jeffreys_value(&family, &feasible, &specs, &ranges, &z_joint)
-        .expect("a feasible point has a Jeffreys value");
+    let value = JeffreysInformation::at(&family, &feasible, &specs, &z_joint)
+        .expect("a feasible point has a Jeffreys value")
+        .expect("the family states its information")
+        .value();
     assert!(
         value.phi.is_finite() && value.phi != 0.0,
         "phi={}",
@@ -7886,8 +7851,9 @@ fn the_jeffreys_value_refuses_a_point_whose_information_is_unavailable_2765() {
     assert!(value.roundoff > 0.0, "roundoff={}", value.roundoff);
 
     let infeasible = vec![jeffreys_seam_state(array![-0.7, -0.4])];
-    let error = custom_family_joint_jeffreys_value(&family, &infeasible, &specs, &ranges, &z_joint)
-        .expect_err("an unavailable information is a refusal of the point, not Φ = 0");
+    let error = JeffreysInformation::at(&family, &infeasible, &specs, &z_joint)
+        .err()
+        .expect("an unavailable information is a refusal of the point, not Φ = 0");
     assert!(
         error
             .to_string()
@@ -7903,8 +7869,8 @@ fn active_jeffreys_calculus<F: CustomFamily + Clone + Send + Sync + 'static>(
 ) -> Arc<JeffreysCalculus<F>> {
     OuterJeffreys::at(family, states, specs, &block_param_ranges(specs))
         .expect("Jeffreys term")
-        .and_then(|jeffreys| jeffreys.calculus)
         .expect("an active Jeffreys term")
+        .calculus
 }
 
 /// `D_β H_Φ[δ]` must match a Richardson-certified central difference of the
@@ -8525,7 +8491,7 @@ pub(crate) fn fold_third_derivative_prices_the_moving_jeffreys_completion_2765()
             .exact_newton_joint_hessian_with_specs(states, &specs)
             .ok()??;
         let jeffreys = OuterJeffreys::at(&family, states, &specs, &ranges).ok()??;
-        Some(&information + &jeffreys.curvature + &jeffreys.completion?)
+        Some(&information + &jeffreys.curvature + &jeffreys.completion)
     };
     let candidates = [
         array![0.4, -0.3],

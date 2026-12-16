@@ -2888,29 +2888,11 @@ where
     })
 }
 
-/// [`joint_jeffreys_term_batched`] from a provider of the axes already rotated into the
-/// plan's eigenbasis `U = Z_J V`: row `k` of `rotated_axes(U)` is `vec(sym(Uᵀ Hdot[e_k] U))`,
-/// so no `p × p` axis matrix is formed (#1082). When the provider declines, `hessian_axes`
-/// supplies the dense batch and the term is exactly [`joint_jeffreys_term_batched`]'s.
-pub fn joint_jeffreys_term_batched_rotated<RotatedFn, AxesFn>(
-    h_joint: ArrayView2<'_, f64>,
-    z_j: ArrayView2<'_, f64>,
-    assembly_band: Option<ArrayView2<'_, f64>>,
-    rotated_axes: RotatedFn,
-    hessian_axes: AxesFn,
-) -> Result<JointJeffreysTerm, String>
-where
-    RotatedFn: FnOnce(ArrayView2<'_, f64>) -> Result<Option<Array2<f64>>, String>,
-    AxesFn: FnOnce() -> Result<Option<Vec<Array2<f64>>>, String>,
-{
-    let plan = JointJeffreysPlan::prepare_with_assembly_band(h_joint, z_j, assembly_band)?;
-    joint_jeffreys_term_from_reduced_axes(plan, |z_j, evecs| {
-        let p = z_j.nrows();
-        let m = evecs.ncols();
-        let basis = z_j.dot(evecs);
-        let Some(rows) = rotated_axes(basis.view())? else {
-            return reduce_dense_jeffreys_axes(z_j, evecs, hessian_axes);
-        };
+impl JointJeffreysPlan {
+    /// The term from the axes rotated into the plan's eigenbasis `U = Z_J V`: row `k` of `rows`
+    /// is `vec(sym(Uᵀ Hdot[e_k] U))`, so no `p × p` axis matrix is formed (#1082).
+    pub fn term_from_rotated_rows(&self, rows: &Array2<f64>) -> Result<JointJeffreysTerm, String> {
+        let (p, m) = (self.coefficient_dim(), self.reduced_dim);
         if rows.dim() != (p, m * m) {
             return Err(format!(
                 "joint_jeffreys_term: rotated axis rows have shape {:?}, expected ({p}, {})",
@@ -2918,16 +2900,16 @@ where
                 m * m
             ));
         }
-        Ok(Some(
-            rows.outer_iter()
-                .map(|row| {
-                    row.to_owned()
-                        .into_shape_with_order((m, m))
-                        .expect("each rotated axis row holds one m x m block")
-                })
-                .collect(),
-        ))
-    })
+        let reduced = rows
+            .outer_iter()
+            .map(|row| {
+                row.to_owned()
+                    .into_shape_with_order((m, m))
+                    .expect("each rotated axis row holds one m x m block")
+            })
+            .collect();
+        joint_jeffreys_term_from_reduced_axes(self.clone(), |_, _| Ok(Some(reduced)))
+    }
 }
 
 /// `Ṽ_k = Vᵀ (Z_Jᵀ Hdot[e_k] Z_J) V` for every canonical axis from the dense batch, or
@@ -5945,10 +5927,9 @@ mod tests {
     }
 
     /// #1082: the Jeffreys term and the drift base from rotated axis rows, over the full span
-    /// and over a Jeffreys span narrower than the coefficient space. A declining provider
-    /// leaves the term bitwise equal to the dense entry; rows that are the dense axes rotated
-    /// into the plan's eigenbasis reproduce the dense term to rounding and the dense drift
-    /// base bitwise.
+    /// and over a Jeffreys span narrower than the coefficient space. Rows that are the dense
+    /// axes rotated into the plan's eigenbasis reproduce the dense term to rounding and the
+    /// dense drift base bitwise.
     #[test]
     fn jeffreys_term_and_drift_base_from_rotated_rows_match_the_dense_axes_1082() {
         let p = 4usize;
@@ -5989,34 +5970,13 @@ mod tests {
             let dense = joint_jeffreys_term_batched(h0.view(), z.view(), None, || Ok(Some(hdots.clone())))
                 .map(JointJeffreysTerm::into_triple)
                 .expect("dense Jeffreys term");
-            let declined = joint_jeffreys_term_batched_rotated(
-                h0.view(),
-                z.view(),
-                None,
-                |_| Ok(None),
-                || Ok(Some(hdots.clone())),
-            )
-            .map(JointJeffreysTerm::into_triple)
-            .expect("declined rotated Jeffreys term");
-            assert_eq!(dense.0.to_bits(), declined.0.to_bits(), "span width {width}: declined value");
-            assert!(
-                bitwise(dense.1.as_slice().expect("gradient"), declined.1.as_slice().expect("gradient")),
-                "span width {width}: a declining provider must leave the gradient bitwise unchanged"
-            );
-            assert!(
-                bitwise(dense.2.as_slice().expect("curvature"), declined.2.as_slice().expect("curvature")),
-                "span width {width}: a declining provider must leave the curvature bitwise unchanged"
-            );
-
-            let rotated = joint_jeffreys_term_batched_rotated(
-                h0.view(),
-                z.view(),
-                None,
-                |basis| gam_model_api::jeffreys_rotated_axis_rows(&hdots, basis).map(Some),
-                || Err("the dense provider must not run when rows are supplied".to_string()),
-            )
-            .map(JointJeffreysTerm::into_triple)
-            .expect("rotated Jeffreys term");
+            let plan = JointJeffreysPlan::prepare(h0.view(), z.view()).expect("Jeffreys plan");
+            let from_rows = |axes: &[Array2<f64>]| {
+                gam_model_api::jeffreys_rotated_axis_rows(axes, plan.ambient_eigenbasis().view())
+                    .and_then(|rows| plan.term_from_rotated_rows(&rows))
+                    .map(JointJeffreysTerm::into_triple)
+            };
+            let rotated = from_rows(&hdots).expect("rotated Jeffreys term");
             let gradient = dense.1.as_slice().expect("gradient");
             let curvature = dense.2.as_slice().expect("curvature");
             let scale = max_abs(gradient).max(max_abs(curvature));
@@ -6034,15 +5994,7 @@ mod tests {
                 "span width {width}: rotated rows differ from the dense axes (gradient {gradient_gap:e}, \
                  curvature {curvature_gap:e}, bar {tolerance:e})"
             );
-            let wrong = joint_jeffreys_term_batched_rotated(
-                h0.view(),
-                z.view(),
-                None,
-                |basis| gam_model_api::jeffreys_rotated_axis_rows(&other, basis).map(Some),
-                || Ok(None),
-            )
-            .map(JointJeffreysTerm::into_triple)
-            .expect("rotated Jeffreys term of other axes");
+            let wrong = from_rows(&other).expect("rotated Jeffreys term of other axes");
             let wrong_gap = max_gap(curvature, wrong.2.as_slice().expect("curvature"));
             assert!(
                 wrong_gap > 1e3 * tolerance,
@@ -6050,7 +6002,6 @@ mod tests {
                  bar {tolerance:e})"
             );
 
-            let plan = JointJeffreysPlan::prepare(h0.view(), z.view()).expect("Jeffreys plan");
             let rows = gam_model_api::jeffreys_rotated_axis_rows(&hdots, plan.ambient_eigenbasis().view())
                 .expect("rotated dense axes");
             let dense_base = JeffreysHphiDriftBase::prepare_with_plan_axes(plan.clone(), hdots.clone())

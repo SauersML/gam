@@ -124,6 +124,7 @@ pub(crate) fn certified_mode(
         working: None,
         gradient,
         curvature: Some(CertifiedCurvature { likelihood, jeffreys: None }),
+        jeffreys: None,
         log_likelihood: 0.0,
         penalty_value,
         objective: PenalizedObjective::default(),
