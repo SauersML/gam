@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **`gam diagnose` reads the right curvature under a link that is not canonical.** The leverage of a row
+  of a probit, cloglog or gamma-log fit took the expected curvature of the row and the inverse of a
+  Hessian made of observed ones, so the leverages did not add up to the effective degrees of freedom
+  and the leave-one-out predictor was off. A single-index fit is now the one-coordinate case of the
+  code the other models use. It no longer multiplies the design by a matrix with a column for every
+  row, so its time grows with the number of rows and not with its square.
+
 - **`gam predict` and `Model.predict` are one function** (`gam_predict::predict_table`), so they
   return the same columns in the same order. It predicts in parallel row chunks, and its memory beyond
   the table and the answer does not grow with the number of rows. What changes:

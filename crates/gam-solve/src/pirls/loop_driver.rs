@@ -655,32 +655,30 @@ pub(crate) fn start_working_weights(
         config.link_kind.sas_state(),
     );
     let eta = x.matrixvectormultiply(&beta) + &offset;
-    let n = eta.len();
-    let mut mu = Array1::<f64>::zeros(n);
-    let mut weights = Array1::<f64>::zeros(n);
-    let mut z = Array1::<f64>::zeros(n);
-    match &config.link_kind {
-        InverseLink::Standard(_) => config.likelihood.irls_update(
-            y,
-            &eta,
-            priorweights,
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )?,
-        link => update_glmvectors(
-            y,
-            &eta,
-            link,
-            priorweights,
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )?,
+    Ok(working_rows(y, &eta, priorweights, &config.likelihood, &config.link_kind)?.0)
+}
+
+/// The Fisher working weights and the working response at the linear predictor `eta`. The score
+/// of a row is its weight times what its response differs from `eta`.
+pub(crate) fn working_rows(
+    y: ArrayView1<'_, f64>,
+    eta: &Array1<f64>,
+    priorweights: ArrayView1<'_, f64>,
+    likelihood: &GlmLikelihoodSpec,
+    inverse_link: &InverseLink,
+) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
+    let mut mu = Array1::<f64>::zeros(eta.len());
+    let mut weights = mu.clone();
+    let mut z = mu.clone();
+    match inverse_link {
+        InverseLink::Standard(_) => {
+            likelihood.irls_update(y, eta, priorweights, &mut mu, &mut weights, &mut z, None)?
+        }
+        link => {
+            update_glmvectors(y, eta, link, priorweights, &mut mu, &mut weights, &mut z, None)?
+        }
     }
-    Ok(weights)
+    Ok((weights, z))
 }
 
 pub(super) fn solve_intercept_for_prevalence(

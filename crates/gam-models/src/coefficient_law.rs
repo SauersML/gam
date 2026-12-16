@@ -41,7 +41,7 @@ use crate::survival::predict::PosteriorMoment;
 /// For a band end of tail level `p` it is the replicate standard error of the level the end
 /// attains, as a fraction of `sqrt(p(1 − p))`; at 95% that is a tail of 2.5% ± 0.16%. A hundredth
 /// of the reported uncertainty is below what the uncertainty itself resolves.
-const RELATIVE_ACCURACY: f64 = 1e-2;
+pub(crate) const RELATIVE_ACCURACY: f64 = 1e-2;
 
 /// Nodes per replicate lattice of the first pass, over all components: a starting point that the
 /// certificate doubles from.
