@@ -1,11 +1,17 @@
+use csv::StringRecord;
 use gam::inference::data::EncodedDataset;
 use gam::inference::formula_dsl::{ParsedTerm, parse_formula};
 use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam::matrix::LinearOperator;
 use gam::smooth::{
     BySmoothKind, FactorSmoothFlavour, SmoothBasisSpec, build_term_collection_design,
 };
 use gam::term_builder::build_termspec;
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use ndarray::Array2;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution, Normal, Poisson, Uniform};
 
 fn ds() -> EncodedDataset {
     let n = 24;
@@ -152,4 +158,51 @@ fn factor_by_smooth_defers_level_offsets_to_explicit_random_intercept() {
         1,
         "the explicit group(fac) term should own the factor offsets; factor-by smooths must not add a second factor block"
     );
+}
+
+/// `s(x, g, bs=sz)` has one curvature penalty for every level of `g`. Beside a linear `x` its
+/// null-space ridge is rebuilt, and the rebuild read one of them: that of the first level.
+#[test]
+fn a_sum_to_zero_smooth_beside_a_line_ignores_the_names_of_the_levels() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let uniform = Uniform::new(0.0, 1.0).unwrap();
+    let noise = Normal::new(0.0, 0.4).unwrap();
+    let rows: Vec<(f64, usize, f64, f64)> = (0..360)
+        .map(|i| {
+            let level = [170, 290, 355].iter().filter(|&&end| i >= end).count();
+            let x: f64 = uniform.sample(&mut rng);
+            let eta = (std::f64::consts::TAU * x).sin()
+                + [0.0, 0.8, -0.6, 0.3][level]
+                + [0.5, -0.7, 1.1, 0.2][level] * x;
+            let count = Poisson::new((0.5 + 0.5 * eta).exp()).unwrap().sample(&mut rng);
+            (x, level, eta + noise.sample(&mut rng), count)
+        })
+        .collect();
+    let mut moved = Vec::new();
+    for (family, response) in [("gaussian", "y"), ("poisson", "count")] {
+        let predictor = |names: [&str; 4]| {
+            let headers = ["x", "g", "y", "count"].map(String::from).to_vec();
+            let records = rows
+                .iter()
+                .map(|&(x, level, y, count)| {
+                    let name = names[level].to_string();
+                    StringRecord::from(vec![x.to_string(), name, y.to_string(), count.to_string()])
+                })
+                .collect();
+            let data = encode_recordswith_inferred_schema(headers, records).expect("encode");
+            let config =
+                FitConfig { family: Some(family.to_string()), ..FitConfig::default() };
+            let formula = format!("{response} ~ s(x, g, bs=sz) + x");
+            match fit_from_formula(&formula, &data, &config).expect("fit") {
+                FitResult::Standard(fit) => fit.design.design.apply(&fit.fit.beta),
+                _ => panic!("expected a standard fit"),
+            }
+        };
+        let named = predictor(["a", "b", "c", "d"]);
+        let difference = &named - &predictor(["d", "c", "b", "a"]);
+        let largest = difference.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+        moved.push((family, largest / named.std(0.0)));
+    }
+    println!("largest change over the spread of the predictor: {moved:?}");
+    assert!(moved.iter().all(|(_, change)| *change < 0.01), "{moved:?}");
 }

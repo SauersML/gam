@@ -62,7 +62,8 @@ pub enum CustomFamilyHyperAxis {
 /// mixed-beta dispatch use the same coordinate identity.
 #[derive(Clone)]
 pub struct CustomFamilyHyperLayout {
-    design_derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>>,
+    /// Shared by the clones of a layout, which a ψ workspace keeps.
+    design_derivative_blocks: Arc<[Vec<CustomFamilyBlockPsiDerivative>]>,
     family_axes: Vec<usize>,
     values: Array1<f64>,
     design_axis_count: usize,
@@ -117,7 +118,7 @@ impl CustomFamilyHyperLayout {
             ));
         }
         Ok(Self {
-            design_derivative_blocks,
+            design_derivative_blocks: design_derivative_blocks.into(),
             family_axes,
             values,
             design_axis_count,

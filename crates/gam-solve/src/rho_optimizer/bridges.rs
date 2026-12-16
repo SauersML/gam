@@ -625,28 +625,6 @@ impl CostStallGuard {
         self.verdict(verdict)
     }
 
-    /// Publish the current finite probe as a constrained-stationary point
-    /// ([`opt::StallMonitor::observe_constrained_stationary`]).
-    ///
-    /// ARC can evaluate a bound-pinned separation probe whose raw gradient still
-    /// points out of the feasible box; that point already satisfies the
-    /// constrained KKT condition. `sample.grad_norm` MUST be the bound-PROJECTED
-    /// gradient norm at the probe, so the claim certifies only a probe stationary
-    /// in its feasible subspace (#1426). A probe that resolvably regresses the
-    /// incumbent — the over-smoothing collapse corner of a multi-penalty RKHS
-    /// smooth (#1355) — is folded as an ordinary sample, so the better incumbent
-    /// is kept.
-    pub(crate) fn observe_constrained_stationary(
-        &mut self,
-        sample: StallSample<'_>,
-        predicted_decrease: f64,
-    ) -> CostStallVerdict {
-        let verdict = self
-            .monitor
-            .observe_constrained_stationary(sample, predicted_decrease);
-        self.verdict(verdict)
-    }
-
     /// A finite analytic second-order sample must reach ARC's synchronized
     /// projected-gradient + reduced-Hessian convergence gate. The generic
     /// cost-stall guard may still track the best feasible iterate, but it cannot
@@ -1785,22 +1763,6 @@ impl OuterSecondOrderBridge<'_> {
             evidence,
         } = trial;
         let (cost, hessian_psd, inner_converged) = (*cost, *hessian_psd, *inner_converged);
-        let stall_sample = |grad_norm| StallSample {
-            point: x,
-            value: cost,
-            resolution: *resolution,
-            grad_norm,
-            trusted: inner_converged,
-            curvature_psd: hessian_psd,
-        };
-        let bounds = self.cost_stall_bounds.clone();
-        let separation_bound_stationary = {
-            let Some(guard) = self.cost_stall.as_ref() else {
-                return None;
-            };
-            lower_bound_outward_active_count(x, gradient, bounds.as_ref(), guard.stationarity_band())
-                >= LOWER_BOUND_SEPARATION_ACTIVE_MIN
-        };
         // #1426: `inner_converged` is the inner-PIRLS convergence flag for the
         // solve behind this trial, snapshotted when it was evaluated (see the
         // matching read in the first-order bridge). A non-converged inner solve
@@ -1816,27 +1778,17 @@ impl OuterSecondOrderBridge<'_> {
         let step_resolution = guard.best_resolution() + *resolution;
         guard.stage_sample_curvature(curvature.clone());
         // Rail-relaxed box (#2412) — see the first-order bridge's matching
-        // read. `separation_bound_stationary` above deliberately keeps the raw
-        // box: it counts coordinates pinned at the LOWER bound for the
-        // λ→0 separation fast-path (#1082/#1237), which is a different question
-        // from whether a residual is stationary.
-        let projected_g_norm = rail_projected_gradient_norm(x, gradient, bounds.as_ref());
-        let verdict = if separation_bound_stationary {
-            // #1426: certify the constrained-stationary fast-path with the REAL
-            // bound-projected gradient norm, not a hardcoded 0.0. The projection
-            // (`projected_gradient_norm`) already zeros the out-of-bounds pull on
-            // the railed separation axes, so a genuine λ→0 separation
-            // (#1082/#1237) still presents ‖g_proj‖ ≈ 0 and is certified
-            // converged exactly as before. But a flat-valley OVERFIT that merely
-            // *looks* separated on a couple of railed axes while retaining a large
-            // INTERIOR (feasible-descent) gradient component — the Gamma/log λ→0
-            // ridge of #1426 — keeps that interior mass in ‖g_proj‖, so
-            // the stall monitor honestly returns FlatValleyStall / converged=false
-            // instead of shipping the overfit silently behind a fake zero.
-            guard.observe_constrained_stationary(stall_sample(projected_g_norm), predicted_decrease)
-        } else {
-            guard.observe(stall_sample(projected_g_norm), predicted_decrease)
+        // read.
+        let grad_norm = rail_projected_gradient_norm(x, gradient, self.cost_stall_bounds.as_ref());
+        let sample = StallSample {
+            point: x,
+            value: cost,
+            resolution: *resolution,
+            grad_norm,
+            trusted: inner_converged,
+            curvature_psd: hessian_psd,
         };
+        let verdict = guard.observe(sample, predicted_decrease);
         let stalled = !matches!(verdict, CostStallVerdict::Continue);
         match verdict {
             CostStallVerdict::Continue => {}
@@ -3627,47 +3579,6 @@ mod resolvable_curvature_1082_tests;
 #[cfg(test)]
 #[path = "cost_stall_claim_valley_2817_tests.rs"]
 mod cost_stall_claim_valley_2817_tests;
-
-pub(crate) const LOWER_BOUND_SEPARATION_ACTIVE_MIN: usize = 2;
-
-/// Count log-precision axes pinned at their lower box bound while the raw
-/// gradient still points farther out of bounds. On near-separable softmax fits,
-/// those λ→0 axes can keep lowering the raw REML score even though the move is
-/// infeasible; once several such axes are active, repeated ARC trials there are
-/// constrained-stationary separation probes, not useful descent.
-///
-/// Sign convention (mirrors the KKT split in [`projected_gradient_norm`], fixed
-/// in a14b712 for the #1074/#1082 railing class): the optimizer MINIMIZES the
-/// cost and `gradient` is ∂cost/∂ρ, so at an active lower bound the descent step
-/// `-g_i` exits the box exactly when `g_i > 0` — a POSITIVE gradient is the
-/// infeasible outward/separation pull this counts. A NEGATIVE `g_i` is feasible
-/// interior descent (kept by `projected_gradient_norm`'s `g_i.min(0.0)`) and is
-/// NOT outward, so it must NOT be counted; doing so (the prior `< -outward_floor`
-/// inversion) certified railed/under-fit axes that still had real descent as
-/// separation-stationary.
-#[inline]
-pub(crate) fn lower_bound_outward_active_count(
-    x: &Array1<f64>,
-    gradient: &Array1<f64>,
-    bounds: Option<&(Array1<f64>, Array1<f64>)>,
-    stationarity_band: f64,
-) -> usize {
-    let Some((lower, _upper)) = bounds else {
-        return 0;
-    };
-    let tol = 1.0e-10;
-    // An outward pull no larger than the band the certificate judges the point
-    // by is indistinguishable from stationarity, so only a pull above it counts
-    // (#2817: the fixed 1e-3 floor this used to impose had no derivation).
-    let outward_floor = stationarity_band;
-    (0..x.len().min(gradient.len()).min(lower.len()))
-        .filter(|&i| x[i] <= lower[i] + tol && gradient[i] > outward_floor)
-        .count()
-}
-
-#[cfg(test)]
-#[path = "lower_bound_outward_tests.rs"]
-mod lower_bound_outward_tests;
 
 #[inline]
 pub(crate) fn project_to_bounds(
