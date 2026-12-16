@@ -5164,13 +5164,6 @@ fn collect_scannable_files(root: &Path, dir: &Path, files: &mut Vec<ScannedFile>
     for entry in read.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
-        if path
-            .strip_prefix(root)
-            .ok()
-            .is_some_and(|rel| rel.starts_with("bench/runtime/pydeps"))
-        {
-            continue;
-        }
         if (name.starts_with('.') && name != ".github")
             || name == "target"
             || name.starts_with("target-")
