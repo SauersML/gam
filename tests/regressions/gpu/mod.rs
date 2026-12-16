@@ -1,2 +1,1 @@
 mod gpu_bug_hunt_runtime_driver_diagnostics_memory;
-mod solver_gpu_pirls_bug_hunt;

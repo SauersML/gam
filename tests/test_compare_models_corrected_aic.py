@@ -15,6 +15,7 @@ serialized result.
 
 from __future__ import annotations
 
+import re
 import json
 import math
 import os
@@ -147,14 +148,13 @@ def test_compare_models_refuses_a_fit_without_corrected_aic() -> None:
     x = rng.uniform(0.0, 1.0, n)
     data = {"x": x, "y": np.sin(2.0 * np.pi * x) + rng.normal(0.0, 0.3, n)}
     dense = gamfit.fit(data, "y ~ s(x)")
-    scan = gamfit.fit(
-        data, 'y ~ s(x, bs="ps", degree=3, penalty_order=2, double_penalty=False)'
-    )
-    reason = scan.summary().aic_corrected_unavailable
-    assert reason is not None and scan.summary().aic_corrected is None
-    # Never a fallback to the conditional AIC: the refusal carries the reason.
-    with pytest.raises(ValueError, match="spline-scan"):
-        gamfit.compare_models([dense, scan], names=["dense", "scan"])
+    two_predictors = gamfit.fit(data, "y ~ s(x)", noise_formula="s(x)")
+    summary = two_predictors.summary()
+    reason = summary.aic_corrected_unavailable
+    assert reason is not None and summary.aic_corrected is None
+    # Never a fallback: the refusal carries the reason.
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        gamfit.compare_models([dense, two_predictors], names=["dense", "two"])
 
 
 def test_compare_models_takes_models_not_summary_mappings() -> None:

@@ -1,5 +1,3 @@
-use ndarray::Array1;
-
 #[derive(Clone, Debug)]
 pub struct TransformationNormalConfig {
     /// B-spline degree for the response-direction deviation basis (default 3).
@@ -12,27 +10,6 @@ pub struct TransformationNormalConfig {
     pub response_extra_penalty_orders: Vec<usize>,
     /// Whether to add a global identity (ridge) penalty (default true).
     pub double_penalty: bool,
-    /// When true, `response_num_internal_knots` is treated as an already-resolved
-    /// effective value: `fit_transformation_normal` uses it verbatim instead of
-    /// re-running `effective_response_num_internal_knots`. This is required by the
-    /// cross-fit Stage-1 calibration, which pins the knot count once at the
-    /// smallest fold complement so `p_resp` (and hence `p₁ = p_resp · p_cov`)
-    /// is fold-invariant; the data-driven complexity cap would otherwise round
-    /// to different counts on each fold's response subsample (workflow.rs §3).
-    pub response_num_internal_knots_pinned: bool,
-    /// A pre-resolved response knot vector, used verbatim by
-    /// `build_response_basis` instead of regenerating one from this fit's own
-    /// response. The knot vector fixes the response-basis chart and the
-    /// boundary anchors of its affine tails, so it is a shared object whenever
-    /// several CTN fits must produce comparable scores.
-    ///
-    /// The cross-fit Stage-1 calibration is that case and it is why this exists
-    /// (gam#2680): it refits the CTN on each fold complement and scores the
-    /// held-out rows. Re-resolving the response knots on each complement would
-    /// express those `K` transforms in `K` different spline charts and anchor
-    /// their affine tails at `K` different points. `None` means "resolve it from
-    /// this fit's own response", which is right for every single-fit path.
-    pub response_knots_pinned: Option<Array1<f64>>,
 }
 
 impl Default for TransformationNormalConfig {
@@ -43,8 +20,6 @@ impl Default for TransformationNormalConfig {
             response_penalty_order: 2,
             response_extra_penalty_orders: vec![1],
             double_penalty: true,
-            response_num_internal_knots_pinned: false,
-            response_knots_pinned: None,
         }
     }
 }
@@ -63,15 +38,6 @@ pub(crate) const LARGE_SAMPLE_TRANSFORMATION_TENSOR_WIDTH: usize = 320;
 /// projections on the standard-normal scale.
 pub(crate) const STANDARD_NORMAL_MEAN_LOG_ABS: f64 = -0.635_181_422_730_739_1;
 
-/// Strict-feasibility margin for `h' > 0` on the monotonicity grid. Used
-/// both by the fit-time fraction-to-boundary line search (so accepted β
-/// keeps `h'(grid) ≥ EPS`) and by the predict-time monotonicity check
-/// in `inference::predict_input` (which rejects predictions whose minimum
-/// `h'` on the response grid drops below this threshold). Keeping these
-/// in sync prevents the predict path from rejecting fits that the
-/// optimizer accepted as feasible — and vice versa.
-pub const TRANSFORMATION_MONOTONICITY_EPS: f64 = 1.0e-8;
-
 /// Absolute bound for feasible transformation scores on the standard-normal
 /// scale. The CTN likelihood targets `h(Y|x) ~ N(0,1)`; accepting exact-Newton
 /// iterates with finite positive `h'` but astronomical `|h|` lets curvature
@@ -80,23 +46,6 @@ pub const TRANSFORMATION_MONOTONICITY_EPS: f64 = 1.0e-8;
 /// land outside practically observable normal quantiles before the line search
 /// moves them back into the likelihood's high-density region.
 pub(crate) const TRANSFORMATION_NORMAL_H_ABS_MAX: f64 = 1.0e6;
-
-/// Number of dense-spectral factor columns processed per exact ψψ HVP row pass.
-/// At large-scale CTN dimensions p≈800, this keeps the per-worker accumulator well
-/// under 1 MiB while reducing repeated SCOP row-invariant work by 32× relative
-/// to one-column HVP dispatch.
-pub(crate) const SCOP_PSI_PSI_HVP_TILE_COLS: usize = 32;
-
-/// Exact dense SCOP coefficient Hessian cache limit for the inner `H·v` path.
-///
-/// The large-scale CTN calibration fit has many rows but a moderate coefficient
-/// dimension (for example n=20k, p=264). In that regime repeated PCG products
-/// against the same Hessian should pay the row-streaming chain rule once, then
-/// serve subsequent products as dense BLAS matvecs. Keep the cache restricted to
-/// genuinely moderate p so wide CTN fits remain row-streamed.
-pub(crate) const SCOP_HESSIAN_HVP_DENSE_CACHE_MAX_DIM: usize = 384;
-
-pub(crate) const SCOP_HESSIAN_HVP_DENSE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Ridge stabilization floor for the penalized least-squares projections that
 /// produce the default warm-start location and log-scale coefficients. These

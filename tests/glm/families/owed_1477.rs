@@ -76,15 +76,7 @@ fn recover(family: &str, smooth: &str, seed: u64) -> Recovery {
             eta_at(&fit, 2, &[(0, &grid)]),
             (smooth == DOUBLE).then(|| constrained_penalties(&data, &fit.resolvedspec)),
         ),
-        // The Gaussian single-penalty cubic smooth is the shape the state-space
-        // scan solves exactly (#1030). The scan has no null-space ridge, so a
-        // double-penalty fit must never arrive here.
-        Ok(FitResult::SplineScan(scan)) => {
-            assert_eq!(smooth, SINGLE, "the spline scan would drop the null-space ridge");
-            let mean = |&x: &f64| scan.predict(x).expect("spline-scan prediction").0;
-            (scan.edf(), grid.iter().map(mean).collect(), None)
-        }
-        Ok(_) => panic!("`{formula}` ({family}) returned neither a standard fit nor a scan"),
+        Ok(_) => panic!("`{formula}` ({family}) returned another kind of fit"),
         Err(error) => panic!("`{formula}` ({family}) failed on seed {seed}: {error:?}"),
     };
     let mean: Vec<f64> = match family {

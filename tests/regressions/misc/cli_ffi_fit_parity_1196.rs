@@ -40,10 +40,6 @@ fn cli_and_ffi_standard_fit_paths_are_identical_by_construction() {
             ),
             "`{formula}` does not use the shared options"
         );
-        if shape.is_empty() {
-            // The exact spline scan takes this one, and its coefficients are of another kind.
-            continue;
-        }
         let payload = fit_formula_to_payload(formula.clone(), &data, &config)
             .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
         let python = &payload.fit_result.as_ref().expect("the payload has a fit").beta;

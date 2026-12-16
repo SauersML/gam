@@ -17,20 +17,19 @@ use rand_distr::{Distribution, Normal, Poisson, Uniform};
 use std::f64::consts::{FRAC_PI_3, TAU};
 use std::path::Path;
 
-/// A fitted curve and, unless an exact solver made it, its fit.
+/// A fitted curve and its fit.
 struct Curve {
     values: Vec<f64>,
-    fit: Option<StandardFitResult>,
+    fit: StandardFitResult,
 }
 
 impl Curve {
-    #[track_caller]
     fn fit(&self) -> &UnifiedFitResult {
-        &self.fit.as_ref().expect("a standard fit").fit
+        &self.fit.fit
     }
 
-    fn edf(&self) -> Option<f64> {
-        self.fit.as_ref().map(|fit| fit.fit.edf_total().expect("degrees of freedom"))
+    fn edf(&self) -> f64 {
+        self.fit().edf_total().expect("degrees of freedom")
     }
 }
 
@@ -40,18 +39,9 @@ fn curve(terms: &str, covariates: &[Vec<f64>], y: &[f64], probes: &[Vec<f64>]) -
     let mut columns: Vec<(&str, &[f64])> =
         ["x", "z"].into_iter().zip(covariates.iter().map(Vec::as_slice)).collect();
     columns.push(("y", y));
-    match fit_from_formula(&format!("y ~ {terms}"), &dataset(&columns), &config("gaussian")) {
-        Ok(FitResult::Standard(fit)) => {
-            let at: Vec<(usize, &[f64])> = probes.iter().map(Vec::as_slice).enumerate().collect();
-            Curve { values: eta_at(&fit, columns.len(), &at), fit: Some(fit) }
-        }
-        Ok(FitResult::SplineScan(scan)) => {
-            let predict = |&x: &f64| scan.predict(x).expect("a prediction").0;
-            Curve { values: probes[0].iter().map(predict).collect(), fit: None }
-        }
-        Ok(_) => panic!("`{terms}` returned another kind of fit"),
-        Err(error) => panic!("`{terms}` failed: {error:?}"),
-    }
+    let fit = fit_standard(&format!("y ~ {terms}"), &dataset(&columns), &config("gaussian"));
+    let at: Vec<(usize, &[f64])> = probes.iter().map(Vec::as_slice).enumerate().collect();
+    Curve { values: eta_at(&fit, columns.len(), &at), fit }
 }
 
 /// Require two curves that differ by at most `gap` and `edf` degrees of freedom.
@@ -64,10 +54,9 @@ fn assert_same(what: &str, one: &Curve, other: &Curve, [gap, edf]: [f64; 2]) {
     let differences = one.values.iter().zip(&other.values).map(|(a, b)| (a - b).abs());
     let found = [
         differences.fold(0.0, f64::max),
-        one.edf().zip(other.edf()).map_or(0.0, |(a, b)| (a - b).abs()),
+        (one.edf() - other.edf()).abs(),
     ];
     eprintln!("{what}: the curves differ by {:.1e}, the edf by {:.1e}", found[0], found[1]);
-    assert_eq!(one.fit.is_some(), other.fit.is_some(), "{what}: two kinds of fit");
     assert!(found[0] <= gap && found[1] <= edf, "{what}: {found:?} is over {:?}", [gap, edf]);
 }
 
@@ -190,11 +179,10 @@ fn a_radial_smooth_does_not_depend_on_the_origin_and_the_axes() {
 #[track_caller]
 fn assert_the_variances_add_up(what: &str, curve: &Curve, rows: &[Vec<f64>]) {
     let rows: Vec<(usize, &[f64])> = rows.iter().map(Vec::as_slice).enumerate().collect();
-    let model = curve.fit.as_ref().expect("a standard fit");
-    let design = design_at(model, rows.len() + 1, &rows).to_dense();
+    let design = design_at(&curve.fit, rows.len() + 1, &rows).to_dense();
     let covariance = curve.fit().beta_covariance().expect("a covariance");
     let total = (design.dot(covariance) * &design).sum();
-    let edf = curve.edf().expect("degrees of freedom");
+    let edf = curve.edf();
     let expected = curve.fit().standard_deviation.powi(2) * edf;
     let (least, greatest) = spectrum(covariance);
     assert!(least > 0.0, "{what}: the covariance has the eigenvalue {least:e}");
@@ -299,7 +287,7 @@ fn a_fit_does_not_depend_on_the_names_of_the_levels() {
             let fit = fit_standard(&format!("y ~ {terms}"), &data, &config("gaussian"));
             let design = build_term_collection_design(data.values.view(), &fit.resolvedspec);
             let values = design.expect("the design").design.apply(&fit.fit.beta).to_vec();
-            Curve { values, fit: Some(fit) }
+            Curve { values, fit }
         };
         let base = fit(["a", "b", "c"]);
         for names in [["b", "c", "a"], ["c", "a", "b"]] {
@@ -351,7 +339,7 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
         let y = each(&y, |y| level + unit * y);
         let fit = fit_standard("y ~ s(x)", &dataset(&[("x", &x), ("y", &y)]), &config("gaussian"));
         let values = each(&eta_at(&fit, 2, &[(0, &probes)]), |value| (value - level) / unit);
-        Curve { values, fit: Some(fit) }
+        Curve { values, fit }
     };
     let base = fit(1.0, 0.0);
     let reference = base.fit();
@@ -380,20 +368,19 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
     assert_same("1 + 1e-6 y", &base, &fit(1e-6, 1.0), [1e-3, 1e-2]);
 }
 
-/// The exact search for a quintic spline refused half of such samples, and took them again after
-/// a constant was added.
+/// The search for a quintic spline once refused half of such samples, and took them again after a
+/// constant was added.
 #[test]
-fn an_exact_quintic_fit_moves_with_its_response() {
+fn a_quintic_fit_moves_with_its_response() {
     for seed in 0..6 {
         let [x, y] = noisy_curve(100, seed, 0.2, |x| (TAU * x).sin());
         let fit = |level: f64| {
             let terms = "s(x, degree=5, penalty_order=3, double_penalty=false)";
             let Curve { values, fit } =
                 curve(terms, &[x.clone()], &each(&y, |y| level + y), &[grid(60)]);
-            assert!(fit.is_none(), "this was not the exact solver");
             Curve { values: each(&values, |value| value - level), fit }
         };
-        assert_same(&format!("sample {seed}"), &fit(0.0), &fit(1000.0), [1e-3, 0.0]);
+        assert_same(&format!("sample {seed}"), &fit(0.0), &fit(1000.0), [1e-3, 1e-2]);
     }
 }
 
@@ -410,7 +397,7 @@ fn a_constant_times_every_weight_goes_into_the_dispersion() {
     let fit = |factor: f64| {
         let data = dataset(&[("x", &x), ("y", &y), ("w", &each(&weights, |w| factor * w))]);
         let fit = fit_standard("y ~ s(x)", &data, &config);
-        Curve { values: eta_at(&fit, 3, &[(0, &grid(40))]), fit: Some(fit) }
+        Curve { values: eta_at(&fit, 3, &[(0, &grid(40))]), fit }
     };
     let errors = |curve: &Curve| curve.fit().beta_standard_errors().expect("standard errors");
     let base = fit(1.0);

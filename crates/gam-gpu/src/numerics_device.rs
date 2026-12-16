@@ -18,7 +18,7 @@ pub const PROBIT_NUMERICS_CU: &str = r#"
 // -------- shared probit numerics -----------------------------------------
 // All math in double precision; fast-math is disabled at compile time
 // (see `device_cache`'s `--fmad=false`) and the source is kept free of any
-// fast-math / single-precision intrinsic, guarded by the numerics_host tests.
+// fast-math / single-precision intrinsic, which the test below guards.
 //
 // `log_ndtr(x)` = log Φ(x).  For x < 0 uses the erfcx representation
 //   log Φ(x) = -u² + log(½ · erfcx(u)),   u = -x / √2
@@ -143,3 +143,52 @@ log_ndtr_mills_curvature(double x, double *log_cdf, double *lambda, double *curv
 
 #endif // PROBIT_NUMERICS_INCLUDED
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::PROBIT_NUMERICS_CU;
+
+    /// The number that follows `name` in the kernel source.
+    fn literal(name: &str) -> f64 {
+        let (_, tail) = PROBIT_NUMERICS_CU
+            .split_once(name)
+            .unwrap_or_else(|| panic!("the kernel source has no {name:?}"));
+        let digits = tail.trim_start_matches([' ', '=']);
+        let end = digits
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(digits.len());
+        digits[..end]
+            .parse()
+            .unwrap_or_else(|error| panic!("no number follows {name:?}: {error}"))
+    }
+
+    /// Every constant of the kernel is the double nearest to its value (#1175).
+    #[test]
+    fn constants_are_the_nearest_doubles() {
+        for (name, value) in [
+            ("#define INV_SQRT_2PI", 0.398_942_280_401_432_677_94_f64),
+            ("#define SQRT_2", std::f64::consts::SQRT_2),
+            ("#define LN_2", std::f64::consts::LN_2),
+            ("inv_sqrt_pi =", 0.564_189_583_547_756_286_95),
+            ("sqrt_2_over_pi =", 0.797_884_560_802_865_355_88),
+        ] {
+            let kernel = literal(name);
+            assert_eq!(kernel.to_bits(), value.to_bits(), "{name:?}: {kernel:?} for {value:?}");
+        }
+    }
+
+    /// The kernel calls the double-precision `erfc`, `exp` and `log` and no fast-math or
+    /// single-precision variant. `--fmad=false` in `device_cache` turns off contraction.
+    #[test]
+    fn transcendentals_are_double_precision() {
+        for good in ["erfc(", "exp(", "log(", "log1p("] {
+            assert!(PROBIT_NUMERICS_CU.contains(good), "the kernel should call `{good}`");
+        }
+        for bad in [
+            "__expf", "__logf", "expf(", "logf(", "erfcf(", "__fdividef", "__frcp",
+            "use_fast_math", "ffast-math", "__dmul_", "__dadd_", "__fmaf",
+        ] {
+            assert!(!PROBIT_NUMERICS_CU.contains(bad), "the kernel must not use `{bad}`");
+        }
+    }
+}

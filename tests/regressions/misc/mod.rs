@@ -28,3 +28,4 @@ mod auxiliary_prior;
 mod cubic_cell_kernel;
 mod linear_algebra;
 mod wiggle_options;
+mod saved_model_round_trip;

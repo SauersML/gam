@@ -92,7 +92,7 @@ fn intervals(
     levels.iter().map(at_level).collect()
 }
 
-/// Two smooths, because one alone takes the spline scan and not the dense path.
+/// Two smooths, so that each interval adds the errors of both.
 fn assert_gaussian_coverage(
     seed: u64,
     design_seed: u64,

@@ -5,7 +5,7 @@ use crate::common::{config, dataset, eta_at, fit_standard, grid};
 use gam::matrix::LinearOperator;
 use gam::test_support::reference::{RESOLUTION_TAIL, rmse, student_t_upper_quantile};
 use gam::test_support::rng::{Distributions, TestRng};
-use gam::{FitResult, StandardFitResult, fit_from_formula};
+use gam::StandardFitResult;
 use gam_solve::estimate::{SummaryBlockOffset, smooth_term_summary_rows};
 use ndarray::Axis;
 use rand::SeedableRng;
@@ -140,21 +140,11 @@ fn a_line_is_fitted_as_without_the_second_penalty_1266() {
     let noise = Normal::new(0.0, 0.15).expect("a deviation");
     let x: Vec<f64> = (0..800).map(|i| f64::from(i) / 799.0).collect();
     // The values of the fit and their deviations.
-    let curve = |fit: FitResult| -> Vec<(f64, f64)> {
-        match fit {
-            FitResult::Standard(fit) => {
-                let design = fit.design.design.to_dense();
-                let covariance = fit.fit.covariance_conditional.as_ref().expect("a covariance");
-                let variances = (design.dot(covariance) * &design).sum_axis(Axis(1));
-                fitted(&fit).into_iter().zip(variances.mapv(f64::sqrt)).collect()
-            }
-            FitResult::SplineScan(scan) => x
-                .iter()
-                .map(|&x| scan.predict(x).expect("a value"))
-                .map(|(mean, variance)| (mean, variance.sqrt()))
-                .collect(),
-            _ => panic!("another kind of fit"),
-        }
+    let curve = |fit: StandardFitResult| -> Vec<(f64, f64)> {
+        let design = fit.design.design.to_dense();
+        let covariance = fit.fit.covariance_conditional.as_ref().expect("a covariance");
+        let variances = (design.dot(covariance) * &design).sum_axis(Axis(1));
+        fitted(&fit).into_iter().zip(variances.mapv(f64::sqrt)).collect()
     };
     for seed in 0..5 {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -162,7 +152,7 @@ fn a_line_is_fitted_as_without_the_second_penalty_1266() {
         let data = dataset(&[("x", &x), ("y", &y)]);
         let [with, without] = ["True", "False"].map(|value| {
             let formula = format!("y ~ s(x, k=20, bs=ps, double_penalty={value})");
-            curve(fit_from_formula(&formula, &data, &config("gaussian")).expect("a fit"))
+            curve(fit_standard(&formula, &data, &config("gaussian")))
         });
         for ((x, (value, sd)), (other, _)) in x.iter().zip(with).zip(without) {
             let off = (value - 2.0 - 3.0 * x).abs() / sd;

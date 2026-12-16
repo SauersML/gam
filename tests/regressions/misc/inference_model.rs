@@ -1,9 +1,7 @@
 //! The estimator that a saved model names. An expectile fit has the working likelihood of a
 //! Gaussian one.
 
-use gam::inference::model::{
-    FittedEstimator, FittedFamily, FittedModel, FittedModelPayload, ModelKind,
-};
+use gam::inference::model::{FittedEstimator, FittedFamily, FittedModel, FittedModelPayload};
 use gam::types::{LikelihoodSpec, StandardLink};
 
 fn gaussian(estimator: FittedEstimator) -> FittedModelPayload {
@@ -15,7 +13,7 @@ fn gaussian(estimator: FittedEstimator) -> FittedModelPayload {
         sas_state: None,
     };
     let [formula, name] = ["y ~ 1", "gaussian"].map(str::to_string);
-    let mut payload = FittedModelPayload::new(formula, ModelKind::Standard, family, name);
+    let mut payload = FittedModelPayload::new(formula, family, name);
     payload.estimator = estimator;
     payload
 }

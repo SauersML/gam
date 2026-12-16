@@ -3,10 +3,8 @@
 //! The program is deliberately independent of a derivative representation.
 //! It freezes the scalar root, spline-span stacks, and unary derivative stacks
 //! once, then interprets the same typed expression in any
-//! [`RuntimeJetScalar`]. Optimized moment lowerings consume
-//! [`BmsFlexProgramPoint`] instead of restating the row coordinates, so the
-//! empirical `O(G + cells * r^2)` schedule and the generic jet evaluator share
-//! one semantic input contract.
+//! [`RuntimeJetScalar`]. [`BmsFlexProgramPoint`] checks the row coordinates it
+//! is compiled from.
 
 use super::hessian_paths::PrimarySlices;
 use gam_math::jet_scalar::{RuntimeJetScalar, filtered_implicit_solve_runtime_scalar};
@@ -209,18 +207,9 @@ pub(super) enum BmsFlexRowOrder4FinalizerPhase {
     NegLogFourth { pair: usize },
 }
 
-/// Borrowed scalar coordinates of the canonical BMS FLEX row program.
-///
-/// This is the zero-allocation input to optimized lowerings. The dense generic
-/// interpreter compiles the same coordinates into [`BmsFlexRowProgram`], while
-/// the empirical Order2 lowering keeps the grid-node loop scalar and factors
-/// primary-space work outside it.
-#[derive(Clone, Copy)]
+/// The checked scalar coordinates a [`BmsFlexRowProgram`] is compiled from.
 pub(super) struct BmsFlexProgramPoint<'a> {
     primary: &'a PrimarySlices,
-    slope: f64,
-    beta_h: Option<&'a Array1<f64>>,
-    beta_w: Option<&'a Array1<f64>>,
     intercept_root: f64,
     inv_f_a: f64,
     scale: f64,
@@ -230,9 +219,8 @@ pub(super) struct BmsFlexProgramPoint<'a> {
 impl<'a> BmsFlexProgramPoint<'a> {
     pub(super) fn new(
         primary: &'a PrimarySlices,
-        slope: f64,
-        beta_h: Option<&'a Array1<f64>>,
-        beta_w: Option<&'a Array1<f64>>,
+        beta_h: Option<&Array1<f64>>,
+        beta_w: Option<&Array1<f64>>,
         intercept_root: f64,
         inv_f_a: f64,
         scale: f64,
@@ -278,54 +266,11 @@ impl<'a> BmsFlexProgramPoint<'a> {
         }
         Ok(Self {
             primary,
-            slope,
-            beta_h,
-            beta_w,
             intercept_root,
             inv_f_a,
             scale,
             mu_stack,
         })
-    }
-
-    #[inline]
-    pub(super) fn primary(self) -> &'a PrimarySlices {
-        self.primary
-    }
-
-    #[inline]
-    pub(super) fn slope(self) -> f64 {
-        self.slope
-    }
-
-    #[inline]
-    pub(super) fn beta_h(self) -> Option<&'a Array1<f64>> {
-        self.beta_h
-    }
-
-    #[inline]
-    pub(super) fn beta_w(self) -> Option<&'a Array1<f64>> {
-        self.beta_w
-    }
-
-    #[inline]
-    pub(super) fn intercept_root(self) -> f64 {
-        self.intercept_root
-    }
-
-    #[inline]
-    pub(super) fn inv_f_a(self) -> f64 {
-        self.inv_f_a
-    }
-
-    #[inline]
-    pub(super) fn scale(self) -> f64 {
-        self.scale
-    }
-
-    #[inline]
-    pub(super) fn mu_stack(self) -> [f64; 5] {
-        self.mu_stack
     }
 }
 
@@ -351,8 +296,7 @@ pub(super) struct BmsFlexCalibrationProgramNode {
 /// Rigid BMS is the `h = w = None`, dimension-two specialization. FLEX adds
 /// score-warp and link-deviation primaries. V/G/H, one-seed third, and two-seed
 /// fourth channels are interpretations of [`Self::evaluate`]; optimized lowerings
-/// may change storage and loop order, but consume the same
-/// [`BmsFlexProgramPoint`] contract.
+/// may change storage and loop order, never the expression.
 #[derive(Clone)]
 pub(super) struct BmsFlexRowProgram {
     primary: PrimarySlices,
@@ -367,25 +311,6 @@ pub(super) struct BmsFlexRowProgram {
 }
 
 impl BmsFlexRowProgram {
-    pub(super) fn for_each_calibration_order2(
-        active_primaries: &[usize],
-        need_hessian: bool,
-        mut visit: impl FnMut(BmsFlexCalibrationOrder2Node),
-    ) {
-        let result = Self::try_for_each_calibration_order2(
-            active_primaries,
-            need_hessian,
-            |node| -> Result<(), std::convert::Infallible> {
-                visit(node);
-                Ok(())
-            },
-        );
-        match result {
-            Ok(()) => {}
-            Err(never) => match never {},
-        }
-    }
-
     /// Interpret the canonical sparse Order2 schedule for one calibration
     /// cell. `active_primaries` excludes the marginal target coordinate, whose
     /// `-mu(q)` derivatives are emitted by the row finalizer.
@@ -816,11 +741,11 @@ impl BmsFlexRowProgram {
         observed_neglog_stack: [f64; 5],
     ) -> Result<Self, String> {
         Ok(Self {
-            primary: point.primary().clone(),
-            intercept_root: point.intercept_root(),
-            inv_f_a: point.inv_f_a(),
-            scale: point.scale(),
-            mu_stack: point.mu_stack(),
+            primary: point.primary.clone(),
+            intercept_root: point.intercept_root,
+            inv_f_a: point.inv_f_a,
+            scale: point.scale,
+            mu_stack: point.mu_stack,
             calibration,
             observed,
             observed_sign,
@@ -952,7 +877,15 @@ mod tests {
     fn derivative_node_stream_owns_sparse_primary_and_direction_order() {
         let active = [1, 4];
         let mut order2 = Vec::new();
-        BmsFlexRowProgram::for_each_calibration_order2(&active, true, |node| order2.push(node));
+        BmsFlexRowProgram::try_for_each_calibration_order2(
+            &active,
+            true,
+            |node| -> Result<(), std::convert::Infallible> {
+                order2.push(node);
+                Ok(())
+            },
+        )
+        .expect("the visitor never fails");
         assert_eq!(
             order2,
             vec![
