@@ -860,9 +860,10 @@
   smoothing strengths per direction, one standard deviation of `log λ` to each side, and an
   unconstrained custom-family fit added the matching term `½ tr(V″ V_ρ)`. Both leave out the shift
   of the mean of `log λ` from its estimate, which is of the same order. The standard errors were
-  too wide: by 22 % for thirty random intercepts beside a bound that was not active, and without
-  limit where `log λ` is poorly determined. A fit with a bound that is not active now gives the
-  standard errors of the fit without it. Beside an active bound the wider law keeps the slope its
+  too wide, and without limit where `log λ` is poorly determined: in 32 of 232 simulated
+  flexible-link fits of 500 rows the corrected one was more than ten times the conditional one, and
+  with the new law none is twice as large. At the same smoothing strengths, a bound that is not
+  active no longer changes a standard error. Beside an active bound the wider law keeps the slope its
   density has at the mode, so the centre moves with the width. The predictor, the summary and the
   survival location-scale response moments read the same law. Constrained custom-family fits with a design
   hyperparameter get a corrected covariance too. Their correction also reads the covariance before
@@ -872,6 +873,15 @@
   A projection's residual variance is floored at the rounding band of its two quadratic forms, not
   at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
   through the orthant cubature.
+
+  The narrower intervals can cover less. On 200 simulated tables of thirty weak groups beside a
+  bound that was not active, the 95 % intervals held the truth in 96.8 % of cases and now do in
+  89.7 %; those of the fit without the bound do in 89.9 %. The gap is in the tables whose group
+  variance is estimated at zero, one in six, where they hold it in 64 % of cases; in the others it
+  is 95 %. The extra width had hidden it. An increasing smooth with flat stretches is held in 80 %
+  of cases, where the smooth without the constraint is in 95 %; it was 81 % before (gam#4633).
+  Of 400 increasing smooths, 9 had no corrected interval because the average could not be formed.
+  Now all have one.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
