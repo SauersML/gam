@@ -147,6 +147,7 @@ mod constrained_law;
 pub(crate) mod result_types;
 
 pub(crate) use result_types::CERTIFICATE_RAIL_MARGIN;
+pub(crate) use constrained_law::reduced_covariance;
 pub use constrained_law::reduced_factor;
 pub use result_types::{
     BlockRole, CertifiedRung, CoefficientCovarianceDefinition, CoefficientModeSelection,

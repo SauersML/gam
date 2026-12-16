@@ -35,6 +35,16 @@ pub fn reduced_factor(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, E
     ))
 }
 
+/// A covariance of saved coefficients in the active coordinates `gauge` lifts them from,
+/// whose lift it is.
+pub(crate) fn reduced_covariance(
+    gauge: &Gauge,
+    raw: &Array2<f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    let half = reduced_factor(gauge, raw)?.reversed_axes();
+    reduced_factor(gauge, &half)
+}
+
 impl UnifiedFitResult {
     /// The constrained posterior in the active coefficient frame, with the covariance of
     /// the Gaussian its constraints act on.
@@ -70,8 +80,7 @@ impl UnifiedFitResult {
         }
         // `C`, kept whole or as its factor `B` (#3283).
         if let Some(correction) = self.smoothing_correction() {
-            let half = reduced_factor(gauge, correction)?.reversed_axes();
-            ambient += &reduced_factor(gauge, &half)?;
+            ambient += &reduced_covariance(gauge, correction)?;
         } else if let Some(factorized) = self.smoothing_correction_factorized() {
             let factor = reduced_factor(gauge, &factorized.factor)?;
             ambient += &factor.dot(&factor.t());

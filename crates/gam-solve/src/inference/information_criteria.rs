@@ -25,7 +25,7 @@
 //! `2·(edf + 1)` for scale-estimated families.
 
 use crate::estimate::{EstimationError, UnifiedFitResult};
-use crate::model_types::SmoothingCorrectionMethod;
+use crate::model_types::{SmoothingCorrectionMethod, reduced_covariance};
 use gam_problem::types::{
     GlmLikelihoodSpec, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
 };
@@ -48,7 +48,6 @@ pub struct CorrectedEdf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorrectedEdfUnavailable {
     MissingWeightedGram,
-    WeightedGramWithoutSavedFrameForm,
     MissingSmoothingCorrection,
     MissingCovarianceScale,
     MissingMethodProvenance,
@@ -61,11 +60,6 @@ impl CorrectedEdfUnavailable {
             Self::MissingWeightedGram => {
                 "the fit retained no weighted Gram X'WX, so the smoothing-parameter \
                  uncertainty correction tr(X'WX·C) cannot be formed"
-            }
-            Self::WeightedGramWithoutSavedFrameForm => {
-                "the fit's weighted Gram X'WX lives in a rectangular coefficient gauge's \
-                 active frame and has no unique saved-frame form to pair with the \
-                 saved-frame smoothing correction C"
             }
             Self::MissingSmoothingCorrection => {
                 "the fit retained no first-order smoothing-parameter covariance \
@@ -114,20 +108,18 @@ pub struct InformationCriteria {
 /// The correction term is `tr(X'WX · C) / s`, where `C` is the retained
 /// coefficient-covariance correction and `s` is the coefficient-covariance
 /// ownership scale (`V_beta = s H⁻¹`). The engine stores the genuine
-/// symmetric-PSD weighted Gram `X'WX = H − S(λ)` directly on the fit
-/// ([`UnifiedFitResult::saved_frame_weighted_gram`], issue #1027; read in the
-/// saved frame of `C`, gam#3346) — pairing it with
-/// `C` makes the correction the nonnegative `tr(A½ B A½)` it is defined to
+/// symmetric-PSD weighted Gram `X'WX = H − S(λ)` directly on the fit (issue
+/// #1027) — pairing it with `C` in the coordinates it is stored in makes the
+/// correction the nonnegative `tr(A½ B A½)` it is defined to
 /// be, instead of the indefinite `H·F`
 /// reconstruction (where the stored `H` need not satisfy `H·F = X'WX`) that
 /// drove the corrected EDF below the conditional EDF.
 ///
 /// Missing artifacts or method provenance produce `corrected=None` with a
-/// typed reason (`weighted_gram` carries the caller's reason the Gram is
-/// unavailable); malformed present inputs are errors.
+/// typed reason; malformed present inputs are errors.
 pub fn corrected_edf(
     edf_conditional: f64,
-    weighted_gram: Result<ArrayView2<'_, f64>, CorrectedEdfUnavailable>,
+    weighted_gram: Option<ArrayView2<'_, f64>>,
     smoothing_correction: Option<ArrayView2<'_, f64>>,
     covariance_scale: Option<f64>,
     smoothing_dimension: usize,
@@ -155,9 +147,8 @@ pub fn corrected_edf(
     if !method_certified_exact {
         return unavailable(CorrectedEdfUnavailable::MissingMethodProvenance);
     }
-    let xwx = match weighted_gram {
-        Ok(xwx) => xwx,
-        Err(reason) => return unavailable(reason),
+    let Some(xwx) = weighted_gram else {
+        return unavailable(CorrectedEdfUnavailable::MissingWeightedGram);
     };
     let Some(correction) = smoothing_correction else {
         return unavailable(CorrectedEdfUnavailable::MissingSmoothingCorrection);
@@ -366,15 +357,23 @@ pub fn information_criteria(
         fit.smoothing_correction_method_first_order(),
         Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. })
     );
-    let weighted_gram = fit.saved_frame_weighted_gram();
+    // The Gram stays in the active coordinates of the fit's gauge. The correction is a
+    // lift from them, so it has a form there even where the Gram has none in the saved
+    // coefficients.
+    let correction = fit
+        .smoothing_correction_first_order()
+        .map(|correction| match fit.geometry.as_ref() {
+            Some(geometry) => reduced_covariance(&geometry.coefficient_gauge, correction),
+            None => Ok(correction.clone()),
+        })
+        .transpose()?;
     let edf = corrected_edf(
         edf_conditional,
-        match &weighted_gram {
-            Ok(Some(gram)) => Ok(gram.view()),
-            Ok(None) => Err(CorrectedEdfUnavailable::MissingWeightedGram),
-            Err(_) => Err(CorrectedEdfUnavailable::WeightedGramWithoutSavedFrameForm),
-        },
-        fit.smoothing_correction_first_order().map(|c| c.view()),
+        fit.inference
+            .as_ref()
+            .and_then(|inference| inference.weighted_gram.as_ref())
+            .map(|gram| gram.view()),
+        correction.as_ref().map(|correction| correction.view()),
         covariance_scale,
         fit.log_lambdas.len(),
         method_certified_exact,
@@ -393,7 +392,7 @@ mod tests {
         // X'WX = I, s = 2 → correction is tr(corr)/s.
         let xwx = Array2::<f64>::eye(3);
         let corr = array![[2.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 6.0]];
-        let edf = corrected_edf(3.0, Ok(xwx.view()), Some(corr.view()), Some(2.0), 1, true)
+        let edf = corrected_edf(3.0, Some(xwx.view()), Some(corr.view()), Some(2.0), 1, true)
             .expect("corrected EDF");
         // tr(corr)/s = (2+4+6)/2 = 6, so corrected = 3 + 6 = 9, ρ-df = 6.
         assert_eq!(edf.corrected, Some(9.0));
@@ -403,15 +402,7 @@ mod tests {
 
     #[test]
     fn corrected_edf_reports_unavailable_without_inputs() {
-        let edf = corrected_edf(
-            5.5,
-            Err(CorrectedEdfUnavailable::MissingWeightedGram),
-            None,
-            Some(1.0),
-            1,
-            true,
-        )
-        .expect("availability result");
+        let edf = corrected_edf(5.5, None, None, Some(1.0), 1, true).expect("availability result");
         assert_eq!(edf.conditional, 5.5);
         assert_eq!(edf.corrected, None);
         assert_eq!(edf.rho_uncertainty_df(), None);
@@ -419,6 +410,19 @@ mod tests {
             edf.unavailable_reason,
             Some(CorrectedEdfUnavailable::MissingWeightedGram)
         );
+    }
+
+    /// A gauge that lifts two coordinates into three coefficients: the correction it
+    /// lifted comes back, so its trace against the Gram of the two is defined.
+    #[test]
+    fn a_lifted_correction_is_read_in_the_coordinates_of_the_gram() {
+        let lift = array![[1.0, 0.0], [0.6, 0.3], [-0.2, 0.8]];
+        let gauge = gam_problem::gauge::Gauge::from_t(lift, &[3], &[2]);
+        let active = array![[2.0, 0.5], [0.5, 1.0]];
+        let read = reduced_covariance(&gauge, &gauge.lift_covariance(&active)).expect("a lift");
+        for (read, active) in read.iter().zip(&active) {
+            assert!((read - active).abs() < 1e-13, "{read} against {active}");
+        }
     }
 
     #[test]
