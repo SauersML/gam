@@ -163,7 +163,6 @@ fn dataset_on_m_kappa(
         let mut truth_spec = cc.clone();
         truth_spec.kappa = kappa_star;
         truth_spec.kappa_fixed = true;
-        truth_spec.double_penalty = false;
         let basis = gam::basis::build_constant_curvature_basis(feats.view(), &truth_spec)
             .expect("the planted κ⋆ geometry must be inside its own chart");
         let design = basis.design.to_dense();

@@ -575,9 +575,9 @@ fn enable_double_penalty_on_basis(basis: &mut gam_terms::smooth::SmoothBasisSpec
         B::BSpline1D { spec, .. } => spec.double_penalty = true,
         B::ThinPlate { spec, .. } => spec.double_penalty = true,
         B::Sphere { spec, .. } => spec.double_penalty = true,
-        B::ConstantCurvature { spec, .. } => spec.double_penalty = true,
         B::Duchon { .. }
         | B::Matern { .. }
+        | B::ConstantCurvature { .. }
         | B::MeasureJet { .. }
         | B::Pca { .. }
         | B::TensorBSpline { .. }

@@ -34,11 +34,10 @@
 //!    inflates the smallest eigenvalues, so REML's scale-sensitive λ heuristics
 //!    over-shrink the genuinely smooth low-degree signal (planted degree-1
 //!    sphere harmonic recovered at only R² ≈ 0.84). Keeping the raw physical
-//!    operator lets REML act on true roughness. And the default smooth carries
-//!    NO double-penalty ridge `I` (#1464): the ridge is curvature-BLIND and with
-//!    its own λ absorbs the data fit independent of κ, railing κ to the chart
-//!    bound. This test pins both: default `double_penalty = false`, and the
-//!    primary penalty exactly proportional to `zᵀK(L(κ))z`.
+//!    operator lets REML act on true roughness. And the smooth carries NO
+//!    second penalty (#1464): one that does not see the curvature absorbs the
+//!    data fit with its own λ at every κ, railing κ to the chart bound. This
+//!    test pins both: one penalty, equal to `zᵀK(L(κ))z`.
 //!
 //! 4. κ-DERIVATIVE CORRECTNESS. The kernel κ-jets (which feed the outer
 //!    LAML/REML κ-gradient) agree with a central finite difference of the
@@ -130,7 +129,6 @@ fn realized_design_and_penalty_are_one_kernel_gram_at_one_range_1404() {
         kappa_fixed: false,
         length_scale: LENGTH_SCALE,
         length_scale_fixed: true,
-        double_penalty: false,
         identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
     };
     let built = build_constant_curvature_basis(pts.view(), &spec).expect("build");
@@ -176,17 +174,12 @@ fn realized_design_and_penalty_are_one_kernel_gram_at_one_range_1404() {
     }
 }
 
-/// #1404 (3): the default constant-curvature smooth carries NO curvature-blind
+/// #1404 (3): the constant-curvature smooth carries NO curvature-blind
 /// ridge (#1464), and its primary penalty is the RAW kernel Gram `zᵀK(L(κ))z`
 /// with `normalization_scale = 1` (not Frobenius-normalized) — the raw physical
 /// operator that lets REML leave the smooth low-degree signal unpenalized.
 #[test]
 fn primary_penalty_is_raw_kernel_gram_no_ridge_1404() {
-    assert!(
-        !ConstantCurvatureBasisSpec::default().double_penalty,
-        "default constant-curvature smooth must drop the curvature-blind ridge (#1464)"
-    );
-
     let pts = chart_points();
     let kappa = 0.4;
     let spec = ConstantCurvatureBasisSpec {
@@ -195,14 +188,13 @@ fn primary_penalty_is_raw_kernel_gram_no_ridge_1404() {
         kappa_fixed: false,
         length_scale: LENGTH_SCALE,
         length_scale_fixed: true,
-        double_penalty: false,
         identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
     };
     let built = build_constant_curvature_basis(pts.view(), &spec).expect("build");
     assert_eq!(
         built.active_penalties.len(),
         1,
-        "single RKHS penalty (no ridge) when double_penalty = false"
+        "the RKHS penalty and no other"
     );
     let primary = built
         .active_penalties

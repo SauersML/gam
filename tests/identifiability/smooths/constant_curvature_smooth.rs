@@ -147,7 +147,6 @@ fn basis_is_continuous_through_kappa_zero() {
             kappa_fixed: false,
             length_scale: LENGTH_SCALE,
             length_scale_fixed: true,
-            double_penalty: false,
             identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
         };
         let built = build_constant_curvature_basis(pts.view(), &spec).expect("build");
@@ -213,17 +212,12 @@ fn penalty_is_constrained_kernel_gram() {
         kappa_fixed: false,
         length_scale: LENGTH_SCALE,
         length_scale_fixed: true,
-        double_penalty: true,
         identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
     };
     let built = build_constant_curvature_basis(pts.view(), &spec).expect("build");
     assert_eq!(built.design.nrows(), pts.nrows());
     assert_eq!(built.design.ncols(), pts.nrows() - 1);
-    assert_eq!(
-        built.active_penalties.len(),
-        2,
-        "primary + ridge double penalty"
-    );
+    assert_eq!(built.active_penalties.len(), 1);
     let BasisMetadata::ConstantCurvature {
         centers,
         kappa: meta_kappa,
@@ -351,11 +345,6 @@ fn curv_formula_builds_constant_curvature_term() {
         CenterStrategy::FarthestPoint { num_centers: 4 }
     ));
     assert_eq!(cc.length_scale, 0.0, "auto length-scale sentinel");
-    // curv() defaults to NO double-penalty ridge (#1464: the curvature-blind ridge
-    // `I` absorbs the data fit independently of κ and railed the fitted curvature
-    // to a chart bound; the RKHS Gram penalty is already full-rank PD). An explicit
-    // `double_penalty=` is still honoured.
-    assert!(!cc.double_penalty);
 }
 
 #[test]

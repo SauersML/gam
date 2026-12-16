@@ -876,8 +876,6 @@ impl Smooth<'_> {
                 kappa_fixed: kappa.is_some(),
                 length_scale: length_scale.unwrap_or(0.0),
                 length_scale_fixed: length_scale.is_some(),
-                // The penalty is positive definite: it leaves nothing for a ridge.
-                double_penalty: false,
                 identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
             },
         })

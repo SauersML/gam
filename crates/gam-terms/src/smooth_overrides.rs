@@ -669,8 +669,11 @@ fn apply_constant_curvature(
         }
         spec.length_scale = ls;
     }
-    if let Some(double_penalty) = descriptor_bool(descriptor, "double_penalty", symbol)? {
-        spec.double_penalty = double_penalty;
+    if descriptor_bool(descriptor, "double_penalty", symbol)? == Some(true) {
+        return Err(format!(
+            "smooths[{symbol:?}]: double_penalty is not supported on ConstantCurvature smooths; \
+             their penalty already leaves no function free"
+        ));
     }
     Ok(())
 }

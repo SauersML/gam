@@ -186,7 +186,6 @@ fn dataset_on_m_kappa(
         let mut truth_spec = cc.clone();
         truth_spec.kappa = kappa_star;
         truth_spec.kappa_fixed = true;
-        truth_spec.double_penalty = false;
         let centers = gam::basis::constant_curvature_realized_centers(feats.view(), &truth_spec)
             .expect("the fixture cloud yields a realized center set");
         let ell_ref = gam::basis::realized_constant_curvature_length_scale(centers.view(), 0.0)

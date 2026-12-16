@@ -129,7 +129,6 @@ fn curved_dataset(kappa_star: f64, seed: u64) -> gam::data::EncodedDataset {
     let mut truth = spec.clone();
     truth.kappa = kappa_star;
     truth.kappa_fixed = true;
-    truth.double_penalty = false;
     let basis = build_constant_curvature_basis(points.view(), &truth)
         .expect("the planted κ⋆ geometry must be inside its own chart");
     let design = basis.design.to_dense();

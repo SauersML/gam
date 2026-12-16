@@ -76,7 +76,6 @@ fn curvature_term(name: &str) -> SmoothTermSpec {
                 kappa_fixed: true,
                 length_scale: 1.0,
                 length_scale_fixed: true,
-                double_penalty: false,
                 identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
             },
         },

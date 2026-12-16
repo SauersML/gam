@@ -101,7 +101,6 @@ fn sphere_constant_curvature_and_pca_obey_their_non_euclidean_gauges_2315() {
         kappa_fixed: true,
         length_scale,
         length_scale_fixed: true,
-        double_penalty: false,
         identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
     };
     let reference = build_constant_curvature_basis(chart_data.view(), &reference_spec).unwrap();

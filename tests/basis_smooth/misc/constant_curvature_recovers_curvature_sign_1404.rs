@@ -90,7 +90,6 @@ fn curvature_spec(ell_ref: f64) -> ConstantCurvatureBasisSpec {
         kappa_fixed: false,
         length_scale: ell_ref,
         length_scale_fixed: true,
-        double_penalty: false,
         identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
     }
 }
