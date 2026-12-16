@@ -318,7 +318,7 @@ const LOGISTIC_POLYNOMIALS: [&[f64]; 6] = [
 ];
 
 /// `P_k` in the cloglog CDF's `F⁽ᵏ⁾(η) = P_k(t)·e⁻ᵗ`, `t = e^η`.
-const CLOGLOG_POLYNOMIALS: [&[f64]; 6] = [
+pub(crate) const CLOGLOG_POLYNOMIALS: [&[f64]; 6] = [
     &[0.0, 1.0],
     &[0.0, 1.0, -1.0],
     &[0.0, 1.0, -3.0, 1.0],
@@ -368,7 +368,7 @@ fn cloglog_density_ratios(t: f64) -> [f64; 6] {
 
 /// `μ(η)` of a probability link. Each form keeps the digits of a small mean.
 #[inline]
-fn component_mean(component: LinkComponent, eta: f64) -> f64 {
+pub(crate) fn component_mean(component: LinkComponent, eta: f64) -> f64 {
     if eta.is_nan() {
         return f64::NAN;
     }
@@ -399,7 +399,7 @@ fn component_mean(component: LinkComponent, eta: f64) -> f64 {
 /// `1 − μ(η)`, as the mean of the reflected distribution at `−η`: it keeps its
 /// digits where the mean rounds to one.
 #[inline]
-fn component_complement(component: LinkComponent, eta: f64) -> f64 {
+pub(crate) fn component_complement(component: LinkComponent, eta: f64) -> f64 {
     let reflected = match component {
         LinkComponent::CLogLog => LinkComponent::LogLog,
         LinkComponent::LogLog => LinkComponent::CLogLog,
@@ -411,7 +411,7 @@ fn component_complement(component: LinkComponent, eta: f64) -> f64 {
 /// `μ′, …, μ⁽ᴺ⁾` of a probability link at `η`, `N ≤ 6`. Each keeps a value that is
 /// representable although one of its factors is not.
 #[inline]
-fn component_derivatives<const N: usize>(component: LinkComponent, eta: f64) -> [f64; N] {
+pub(crate) fn component_derivatives<const N: usize>(component: LinkComponent, eta: f64) -> [f64; N] {
     if eta.is_nan() {
         return [f64::NAN; N];
     }
