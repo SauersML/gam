@@ -47,14 +47,41 @@
 //! unless the terminal point is itself canonicalised, which is a different
 //! design (and a much more expensive one) than this issue's.
 //!
-//! Each bound below says whether it is DERIVED from the structure of the problem or
-//! a GUARD, a coarse bound with slack calibrated to a measurement. The criterion
-//! bound is the load-bearing one: at a certified stationary point the criterion is
-//! flat in ρ, so two arms agree on it to rounding.
+//! Every bound below is far tighter than what this gate allowed before — but
+//! they are NOT all the same kind of number, and the difference matters to
+//! anyone who later wants to tighten one:
 //!
-//! Bit-identity is asserted where it holds by construction, on the frozen nuisance:
+//! | quantity | old bound | bound here | kind | measured | #2363 defect |
+//! |---|---|---|---|---|---|
+//! | criterion | 1e-6 relative | 1024 ulps ≈ 2e-13 relative | **DERIVED** | 2 ulps | ~4e11 ulps |
+//! | β | 1e-4 relative | 1e-7 relative | **GUARD** | 1.4e-10 | 4.98e-4 |
+//! | certified ρ̂ | *not checked* | `‖V_ρ‖∞·(‖Pg_cold‖+‖Pg_warm‖)`, else 1e-5 absolute | **DERIVED** from each arm's certificate; **GUARD** only without `V_ρ` | 2.0e-7 | — |
+//!
+//! **DERIVED** means the number follows from the structure of the problem and
+//! tightening it would contradict an argument. The criterion bound is the only
+//! one of those, and it is the load-bearing assertion: at a certified
+//! stationary point the criterion is flat in ρ, so cold-vs-warm agreement is
+//! limited only by floating-point reassociation over the O(n) reduction plus a
+//! second-order term — a handful of ulps, measured at 2. The #2363 defect sat
+//! nine orders above it.
+//!
+//! **GUARD** means a coarse bound with deliberate slack, calibrated to the
+//! measurement rather than deduced. Both size the certified-optimum ball,
+//! `‖Δρ̂‖ ≲ ‖H⁻¹‖·‖P∇F‖`, whose amplification along a flat REML direction is
+//! problem-dependent — there is no a-priori constant to compute, so these carry
+//! the measured column as their only justification. The ρ̂ guard in particular
+//! sits about two orders above what was measured. That slack is intentional
+//! headroom for a legitimately flatter fixture, not a derivation, and it can be
+//! tightened freely on evidence: doing so contradicts nothing. Both still sit
+//! four orders below a genuine basin change (#873's was ~30% of the ρ range).
+//!
+//! Bit-identity IS asserted, but on the thing that is exactly reproducible by
+//! construction rather than on an optimizer's terminal iterate: the frozen
+//! nuisance itself, in
 //! `lambda_search_nuisance_freeze_is_a_function_of_data_and_spec_alone_2363`
-//! (`gam-solve --lib`).
+//! (`gam-solve --lib`). That is the quantity #2363 was actually about, it is a
+//! deterministic sub-computation rather than a search result, and it is
+//! bit-identical across donated warm βs and heuristic λs.
 //!
 //! Failures name the first offending coordinate and its ulp distance, so a
 //! regression reports how far it moved rather than only that it moved.
@@ -132,12 +159,6 @@ const RHO_ABS_BOUND: f64 = 1e-5;
 /// deduced from it. Still a thousand times tighter than the 1e-4 this gate
 /// allowed before, and far below the 4.98e-4 the #2363 Beta defect produced.
 const COEF_REL_BOUND: f64 = 1e-7;
-
-/// GUARD, relative, on the criterion and β of a negative-binomial fit. Its θ
-/// maximizes the likelihood at the mode and not the criterion, so the criterion is
-/// not flat in θ: two arms that certify θ inside the displacement their ρ bands
-/// allow differ to first order. Measured at 2.6e-8 on the criterion and 3.6e-7 on β.
-const NEGBIN_REL_BOUND: f64 = 1e-6;
 
 /// Describe the first coordinate at which two arms disagree by more than
 /// `budget_ulps`, or `None` when every coordinate is within it.
@@ -460,23 +481,13 @@ fn fits_are_invariant_to_warm_start_cache_state_across_families() {
         drop(fit_once(case, &x, &y, "prime", Some(cache.clone())));
         let warm = fit_once(case, &x, &y, "warm", Some(cache));
 
-        let estimates_theta = case.family == "negative-binomial";
-        let (cold_value, warm_value) = (
+        if let Some(gap) = first_ulp_gap(
             std::slice::from_ref(&cold.criterion),
             std::slice::from_ref(&warm.criterion),
-        );
-        let (gap, bound) = if estimates_theta {
-            let bound = NEGBIN_REL_BOUND * cold.criterion.abs();
-            (first_absolute_gap(cold_value, warm_value, bound), format!("{bound:.3e}"))
-        } else {
-            (
-                first_ulp_gap(cold_value, warm_value, CRITERION_ULP_BUDGET),
-                format!("{CRITERION_ULP_BUDGET} ulps"),
-            )
-        };
-        if let Some(gap) = gap {
+            CRITERION_ULP_BUDGET,
+        ) {
             failures.push(format!(
-                "[{}] criterion depends on cache state (bound {bound}): {gap}",
+                "[{}] criterion depends on cache state (budget {CRITERION_ULP_BUDGET} ulps): {gap}",
                 case.name
             ));
         }
@@ -485,12 +496,11 @@ fn fits_are_invariant_to_warm_start_cache_state_across_families() {
             .iter()
             .fold(0.0f64, |acc, value| acc.max(value.abs()))
             .max(1.0);
-        let coef_bound =
-            beta_scale * if estimates_theta { NEGBIN_REL_BOUND } else { COEF_REL_BOUND };
-        if let Some(gap) = first_absolute_gap(&cold.beta, &warm.beta, coef_bound) {
+        if let Some(gap) = first_absolute_gap(&cold.beta, &warm.beta, COEF_REL_BOUND * beta_scale) {
             failures.push(format!(
-                "[{}] coefficients depend on cache state (bound {coef_bound:.3e}): {gap}",
-                case.name
+                "[{}] coefficients depend on cache state (bound {:.3e}): {gap}",
+                case.name,
+                COEF_REL_BOUND * beta_scale
             ));
         }
         let (rho_bound, rho_bound_kind) = match (
