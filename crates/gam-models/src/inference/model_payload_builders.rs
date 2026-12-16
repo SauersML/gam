@@ -957,8 +957,7 @@ pub fn assemble_transformation_normal_payload(
 /// (residual response scale) or binomial (likelihood resolved from the inverse
 /// link). The assembler resolves the `FittedFamily` from this once, rather than
 /// each save path stamping a (potentially wrong) likelihood and patching it
-/// afterwards. No location-scale fit residualizes its noise design, so none
-/// persists a scale-deviation transform (#3015).
+/// afterwards.
 pub enum LocationScaleResponse {
     /// Gaussian identity; `base_link` is the optional resolved base link the CLI
     /// may pass through from `link(...)` (the FFI leaves it `None`).

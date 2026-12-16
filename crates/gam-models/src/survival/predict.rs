@@ -4503,14 +4503,11 @@ fn build_joint_marginal_slope_predict_context(
                 .to_string(),
         });
     }
-    if model.latent_z_rank_int_calibration.is_some()
-        || model.latent_z_conditional_calibration.is_some()
-    {
+    if model.latent_z_conditional_calibration.is_some() {
         // gam#2949: a `K ≥ 2` model's conditional maps travel inside the joint
         // law, one per coordinate, and are applied below. A scalar map in the
-        // payload beside them would map one coordinate twice, and a rank-INT
-        // map has no per-coordinate form at all, so both are refused here as
-        // well as at save.
+        // payload beside them would map one coordinate twice, so it is refused
+        // here as well as at save.
         return Err(SurvivalPredictError::UnsupportedConfiguration {
             reason: "saved survival marginal-slope joint latent law carries its scores' \
                      conditional maps per coordinate; this model also carries a scalar \
@@ -6775,7 +6772,6 @@ pub fn build_saved_survival_marginal_slope_predictor(
             .unwrap_or(FrailtySpec::None),
         saved_score_runtime,
         saved_link_runtime,
-        model.latent_z_rank_int_calibration.clone(),
         model.latent_z_conditional_calibration.clone(),
         // gam#2768: the survival marginal-slope now runs the same automatic
         // conditional gate BMS does, so this field is no longer always `None` —

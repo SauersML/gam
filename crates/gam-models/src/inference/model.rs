@@ -1,5 +1,5 @@
 use crate::bms::{
-    LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration, LatentZRankIntCalibration,
+    LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
 };
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalTimeBasisConfig, parse_survival_baseline_config,
@@ -334,14 +334,6 @@ pub struct FittedModelPayload {
     /// weights and draw heteroskedastic Gaussian observation noise
     /// `sigma_i = sigma_hat / sqrt(w_i)` (#2025). `None` for an unweighted fit.
     pub weight_column: Option<String>,
-    pub noise_projection: Option<Vec<Vec<f64>>>,
-    pub noise_center: Option<Vec<f64>>,
-    pub noise_scale: Option<Vec<f64>>,
-    pub noise_non_intercept_start: Option<usize>,
-    /// The squared SVD cutoff a saved `noise_projection` was fitted with, by the
-    /// transform-fitting route #3015 retired. Persisted so a saved model's replay
-    /// reads exactly what it wrote.
-    pub noise_projection_ridge_alpha: Option<f64>,
     pub gaussian_response_scale: Option<f64>,
     /// Gaussian location-scale σ floor `b` of σ = b + exp(η) in standardized response
     /// units (`sigma_link::gaussian_resolution_sigma_floor`); the raw-unit floor is
@@ -381,17 +373,11 @@ pub struct FittedModelPayload {
     /// The compression's ledger beside [`Self::declared_latent_law`]
     /// (gam#2928); `None` otherwise.
     pub declared_latent_law_compression: Option<SavedDeclaredLawCompression>,
-    /// Optional rank-INT calibration for the latent score (BMS family).
-    /// When `Some`, the marginal-slope predictor routes the input `z`
-    /// through [`LatentZRankIntCalibration::apply_at_predict`] before the
-    /// closed-form standard-normal kernel, matching fit-time semantics.
-    pub latent_z_rank_int_calibration: Option<LatentZRankIntCalibration>,
     /// Optional conditional location-scale calibration of the latent score
     /// (#905, BMS family). When `Some`, the marginal-slope predictor replaces
     /// the (normalized) input `z` by `ζ = (z − m(C))/√v(C)` — rebuilding the
     /// conditioning span `a(C)` from the marginal prediction design — before
     /// the closed-form standard-normal kernel, matching fit-time semantics.
-    /// Mutually exclusive with `latent_z_rank_int_calibration`.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
     /// The residual genetic repair block (gam#2924, Bernoulli marginal-slope):
     /// column names, the pooled joint `(z, r)` covariance, the conditional
@@ -650,11 +636,6 @@ impl FittedModelPayload {
             offset_column: None,
             noise_offset_column: None,
             weight_column: None,
-            noise_projection: None,
-            noise_center: None,
-            noise_scale: None,
-            noise_non_intercept_start: None,
-            noise_projection_ridge_alpha: None,
             gaussian_response_scale: None,
             gaussian_sigma_floor: None,
             linkwiggle_knots: None,
@@ -672,7 +653,6 @@ impl FittedModelPayload {
             latent_measure: None,
             declared_latent_law: None,
             declared_latent_law_compression: None,
-            latent_z_rank_int_calibration: None,
             latent_z_conditional_calibration: None,
             residual_repair: None,
             latent_law_consumed: None,
@@ -1069,10 +1049,6 @@ pub struct SavedPredictionRuntime {
     pub baseline_time_wiggle: Option<SavedBaselineTimeWiggleRuntime>,
     pub score_warp: Option<SavedCompiledFlexBlock>,
     pub link_deviation: Option<SavedCompiledFlexBlock>,
-    /// Rank-INT latent-z calibration carried into the predictor build.
-    /// `None` for non-BMS models and for BMS fits whose latent measure
-    /// did not require rank-INT calibration.
-    pub latent_z_rank_int_calibration: Option<LatentZRankIntCalibration>,
     /// Conditional location-scale latent-z calibration (#905) carried into the
     /// predictor build. `None` for non-BMS models and for BMS fits whose Auto
     /// path did not detect a conditional `E[z|C]`/`Var(z|C)` shift. When
@@ -3822,7 +3798,6 @@ impl FittedModel {
             baseline_time_wiggle: self.saved_baseline_time_wiggle()?,
             score_warp: self.payload().score_warp_runtime.clone(),
             link_deviation: self.payload().link_deviation_runtime.clone(),
-            latent_z_rank_int_calibration: self.payload().latent_z_rank_int_calibration.clone(),
             latent_z_conditional_calibration: self
                 .payload()
                 .latent_z_conditional_calibration
@@ -5427,31 +5402,6 @@ impl FittedModel {
             }
         }
 
-        if let Some(v) = self.noise_projection.as_ref() {
-            validate_all_finite("noise_projection", v.iter().flatten().copied())
-                .map_err(corrupt)?;
-            if self.noise_projection_ridge_alpha.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason:
-                        "model has noise_projection but is missing noise_projection_ridge_alpha; refit"
-                            .to_string(),
-                });
-            }
-        }
-        if let Some(v) = self.noise_center.as_ref() {
-            validate_all_finite("noise_center", v.iter().copied()).map_err(corrupt)?;
-        }
-        if let Some(v) = self.noise_scale.as_ref() {
-            validate_all_finite("noise_scale", v.iter().copied()).map_err(corrupt)?;
-        }
-        if let Some(v) = self.noise_projection_ridge_alpha {
-            ensure_finite_scalar("noise_projection_ridge_alpha", v).map_err(corrupt)?;
-            if v < 0.0 {
-                return Err(FittedModelError::InvalidInput {
-                    reason: format!("noise_projection_ridge_alpha must be non-negative, got {v}"),
-                });
-            }
-        }
         if let Some(v) = self.gaussian_response_scale {
             ensure_finite_scalar("gaussian_response_scale", v).map_err(corrupt)?;
         }

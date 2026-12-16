@@ -12,9 +12,6 @@ use crate::survival::predict::{
     fit_result_from_saved_model_for_prediction, resolve_termspec_for_prediction,
 };
 use gam_linalg::matrix::DesignMatrix;
-use gam_model_kernels::scale_design::{
-    build_scale_deviation_operator, scale_transform_from_payload,
-};
 use gam_problem::BlockRole;
 use gam_terms::smooth::{TermCollectionPredictionDesign, build_term_collection_prediction_design};
 
@@ -394,11 +391,6 @@ fn build_predict_input_for_model_inner(
         PredictModelClass::GaussianLocationScale
         | PredictModelClass::BinomialLocationScale
         | PredictModelClass::DispersionLocationScale => {
-            // Dispersion location-scale (#913) persists no scale-deviation
-            // `noise_transform`, so `scale_transform_from_payload` returns
-            // `None` and the prepared noise design falls through to the raw
-            // log-precision design — exactly what the predictor's precision
-            // channel consumes.
             let spec_noise = resolve_termspec_for_prediction(
                 &model.resolved_termspec_noise,
                 training_headers,
@@ -422,27 +414,10 @@ fn build_predict_input_for_model_inner(
                     reason: error.to_string(),
                 })?;
 
-            let noise_transform = scale_transform_from_payload(
-                &model.noise_projection,
-                &model.noise_center,
-                &model.noise_scale,
-                model.noise_non_intercept_start,
-                model.noise_projection_ridge_alpha,
-            )?;
-            let prepared_noise_design = if let Some(transform) = noise_transform.as_ref() {
-                build_scale_deviation_operator(
-                    design.design.clone(),
-                    design_noise_raw.design.clone(),
-                    transform,
-                )?
-            } else {
-                design_noise_raw.design.clone()
-            };
-
             Ok(PredictInput {
                 design: design.design.clone(),
                 offset: mean_offset,
-                design_noise: Some(prepared_noise_design),
+                design_noise: Some(design_noise_raw.design.clone()),
                 offset_noise: Some(noise_offset),
                 auxiliary_scalar: None,
                 auxiliary_matrix: None,
@@ -590,10 +565,9 @@ impl FittedModel {
 
     /// Each row's fitted latent score (gam#3016): `z_raw` through the map this saved
     /// marginal-slope model applied to its latent score before any kernel read it, the
-    /// saved normalisation and then the rank-INT or the conditional location-scale
-    /// calibration the fit minted, the conditional one reading `a` as the whole of
-    /// `conditioning`. A host that replays the fitted model on rows of its own, as the
-    /// saved-model ALO does, reads the score here instead of composing the maps itself.
+    /// saved normalisation and then the conditional location-scale calibration if the
+    /// fit has one, which reads `a` as the whole of `conditioning`. A host that replays
+    /// the fitted model on rows of its own, as the saved-model ALO does, reads the score here instead of composing the maps itself.
     pub fn fitted_latent_score(
         &self,
         z_raw: &Array1<f64>,
@@ -607,7 +581,6 @@ impl FittedModel {
         })?;
         FittedLatentScoreMap {
             normalization,
-            rank_int: self.latent_z_rank_int_calibration.as_ref(),
             conditional: self.latent_z_conditional_calibration.as_ref(),
             span: LatentConditioningSpan::PrimaryDesign,
         }

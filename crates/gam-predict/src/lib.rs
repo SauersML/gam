@@ -1276,7 +1276,6 @@ impl FittedModelPredictExt for FittedModel {
                 .clone(),
             runtime.score_warp,
             runtime.link_deviation,
-            runtime.latent_z_rank_int_calibration,
             runtime.latent_z_conditional_calibration,
             // The Bernoulli predictor's primary design IS the marginal design.
             LatentConditioningSpan::PrimaryDesign,
@@ -4056,7 +4055,6 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
-            latent_z_calibration: None,
             latent_conditioning_span:
                 gam_inference::predict_io::LatentConditioningSpan::PrimaryDesign,
             residual_repair: None,
