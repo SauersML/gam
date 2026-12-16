@@ -2,12 +2,12 @@
 //! forecast through the one Rust model path the CLI also calls. This layer only
 //! moves arrays into the model's tables; every record is checked in Rust.
 
-use crate::ffi::ffi_errors::{detach_py_result, py_value_error, saved_document_error_to_pyerr};
+use crate::errors::{detach_py_result, py_value_error, saved_document_error_to_pyerr};
 use gam::event_history::MarkKind;
 use gam::event_history::joint::{self, EventTable, JointEventModel, JointTables, SubjectTable};
 use numpy::PyArray2;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::types::{PyBytes, PyDict, PyModule};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +15,22 @@ use std::sync::Arc;
 #[pyclass(module = "gamfit._rust", name = "_JointEventModel", frozen)]
 pub(crate) struct PyJointEventModel {
     model: Arc<JointEventModel>,
+}
+
+impl PyJointEventModel {
+    /// The model in a saved document.
+    pub(crate) fn open(saved: Bound<'_, PyBytes>) -> PyResult<Self> {
+        let text = std::str::from_utf8(saved.as_bytes()).map_err(|error| {
+            saved_document_error_to_pyerr(gam_problem::saved_model::SavedModelError::Malformed {
+                reason: error.to_string(),
+            })
+        })?;
+        let model =
+            JointEventModel::from_saved_text(text).map_err(saved_document_error_to_pyerr)?;
+        Ok(Self {
+            model: Arc::new(model),
+        })
+    }
 }
 
 #[pymethods]
@@ -141,25 +157,9 @@ fn load_joint_event_model(path: &str) -> PyResult<PyJointEventModel> {
     })
 }
 
-/// A joint event model from a saved document's bytes, as `gamfit.loads`
-/// reads a document whose header names the kind `joint` (gam#3053).
-#[pyfunction]
-fn loads_joint_event_model(model_bytes: Vec<u8>) -> PyResult<PyJointEventModel> {
-    let text = std::str::from_utf8(&model_bytes).map_err(|error| {
-        saved_document_error_to_pyerr(gam_problem::saved_model::SavedModelError::Malformed {
-            reason: error.to_string(),
-        })
-    })?;
-    let model = JointEventModel::from_saved_text(text).map_err(saved_document_error_to_pyerr)?;
-    Ok(PyJointEventModel {
-        model: Arc::new(model),
-    })
-}
-
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyJointEventModel>()?;
     module.add_function(wrap_pyfunction!(fit_joint_event_model, module)?)?;
     module.add_function(wrap_pyfunction!(load_joint_event_model, module)?)?;
-    module.add_function(wrap_pyfunction!(loads_joint_event_model, module)?)?;
     Ok(())
 }

@@ -88,7 +88,7 @@ def test_eta_standard_error_is_the_covariance_quadratic_form(family: str) -> Non
     model = gamfit.fit(data, "y ~ s(x, k=10)", family=family)
     grid = {"x": np.linspace(0.02, 0.98, 25)}
     design = model.design_matrix(grid)
-    gradient = np.asarray(design.eta_gradient, dtype=float)
+    gradient = np.asarray(design.matrix, dtype=float)
 
     for mode, covariance, source in (
         (None, design.covariance_smoothing_corrected, "smoothing-corrected"),
