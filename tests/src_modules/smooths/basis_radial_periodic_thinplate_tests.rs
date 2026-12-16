@@ -1248,8 +1248,9 @@ fn test_build_bspline_basis_1d_double_penalty() {
 
 /// The range the double-penalty null-space ridge `P` ships with.
 enum RidgeRange {
-    /// `range(P) = null(S_c)`: `S_c·P = P·S_c = 0` (#1476, #2372).
-    NullSpace,
+    /// An uncentered smooth of order 1 or 2: the constant or line with the mean
+    /// and the mean slope of `f`.
+    MeanAndSlope { order: usize },
     /// `range(P) = span(φ_c)`, the mean slope over the constrained chart (#1561).
     MeanSlope,
 }
@@ -1303,14 +1304,50 @@ fn assert_ridge_range_is_mean_slope(result: &BasisBuildResult, label: &str) {
     );
 }
 
+/// `P = c·∫(Πf)²` on an uncentered smooth, with `Πf` the constant (order 1) or the
+/// line (order 2) that has the mean `m` and the mean slope `s/L` of `f`. Then
+/// `∫(Πf)²/L = m² + s²/12`. On clamped knots `s = β_p − β₁`, and
+/// `m = Σ βᵢ (tᵢ₊d₊₁ − tᵢ)/((d + 1)L)`, so the knots alone give the matrix.
+fn assert_ridge_charges_mean_and_slope(result: &BasisBuildResult, order: usize, label: &str) {
+    let BasisMetadata::BSpline1D {
+        knots,
+        identifiability_transform: None,
+        degree: Some(degree),
+        ..
+    } = &result.metadata
+    else {
+        panic!("{label}: an uncentered B-spline must carry its knots and degree");
+    };
+    let p = knots.len() - degree - 1;
+    let length = knots[p] - knots[*degree];
+    let mean = Array1::from_shape_fn(p, |i| {
+        (knots[i + degree + 1] - knots[i]) / ((degree + 1) as f64 * length)
+    });
+    let mut step = Array1::<f64>::zeros(p);
+    if order == 2 {
+        step[0] = -1.0;
+        step[p - 1] = 1.0;
+    }
+    let want = Array2::from_shape_fn((p, p), |(i, j)| {
+        mean[i] * mean[j] + step[i] * step[j] / 12.0
+    });
+    let want_norm = want.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let error = (&result.active_penalties[1].matrix - &(want / want_norm))
+        .iter()
+        .fold(0.0_f64, |worst, v| worst.max(v.abs()));
+    assert!(
+        error < 1e-9,
+        "{label}: P must charge the mean and mean slope of f; largest error {error:e}"
+    );
+}
+
 /// Shared contract probe for the double-penalty null-space shrinkage ridge `P`
 /// produced by `build_bspline_basis_1d` (#1476/#1477).
 ///
 /// Asserts the ridge contract directly from the SHIPPED constrained-chart
 /// penalties:
 ///   * `rank(P) == nullity(S_c)` (one penalized direction per null direction)
-///   * the ridge's range, `ridge_range`: `null(S_c)` with `‖S_c · P‖_F ≈ 0` and
-///     `‖P · S_c‖_F ≈ 0`, or the mean slope
+///   * the function the ridge charges, `ridge_range`
 ///   * `rank(S_c) + rank(P) == p_constrained` (no unpenalized direction left,
 ///     so REML can shrink — never inflate — the null space, #1266)
 ///
@@ -1371,20 +1408,8 @@ fn assert_double_penalty_projector_contract(
     );
 
     match ridge_range {
-        // Spectral complementarity: S_c·P = P·S_c = 0 exactly. The pre-fix
-        // raw-chart ridge (congruence of U Uᵀ) failed this — its spurious second
-        // eigendirection lived in range(S_c), giving ‖S_c P‖_F ≈ 0.15.
-        RidgeRange::NullSpace => {
-            let sp_norm = s_c.dot(p_null).iter().map(|v| v * v).sum::<f64>().sqrt();
-            let ps_norm = p_null.dot(s_c).iter().map(|v| v * v).sum::<f64>().sqrt();
-            assert!(
-                sp_norm < 1e-9,
-                "{label}: ‖S_c·P‖_F must vanish (spectral complementarity); got {sp_norm:e}"
-            );
-            assert!(
-                ps_norm < 1e-9,
-                "{label}: ‖P·S_c‖_F must vanish (spectral complementarity); got {ps_norm:e}"
-            );
+        RidgeRange::MeanAndSlope { order } => {
+            assert_ridge_charges_mean_and_slope(result, order, label)
         }
         RidgeRange::MeanSlope => assert_ridge_range_is_mean_slope(result, label),
     }
@@ -1478,7 +1503,7 @@ fn double_penalty_projector_adapts_to_uncentered_two_dim_nullspace() {
     assert_double_penalty_projector_contract(
         &result2,
         2,
-        RidgeRange::NullSpace,
+        RidgeRange::MeanAndSlope { order: 2 },
         "uncentered order-2",
     );
 
@@ -1494,7 +1519,7 @@ fn double_penalty_projector_adapts_to_uncentered_two_dim_nullspace() {
     assert_double_penalty_projector_contract(
         &result1,
         1,
-        RidgeRange::NullSpace,
+        RidgeRange::MeanAndSlope { order: 1 },
         "uncentered order-1",
     );
 }

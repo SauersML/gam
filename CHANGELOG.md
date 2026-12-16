@@ -9,6 +9,13 @@
   can be about 20 times higher than before, so such a fit can change more; none of the five curves
   has a short range.
 
+- **The double penalty of a one-dimensional smooth is a penalty on the curve for every basis.** Its
+  second part shrinks what the roughness leaves free, such as a straight line. For `bs="cr"`,
+  cyclic smooths and P-splines of an order other than 2, it measured that part on the
+  coefficients, so rescaling the basis functions changed the fit. It now uses the mean derivatives
+  of the curve, as the default `s(x)` already did, and on a circle the constant and the first
+  harmonic. Fits of these smooths change; those of the default `s(x)` do not.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

@@ -34,6 +34,7 @@ mod bspline_rows;
 mod center_selection;
 pub mod closed_form_operator;
 mod cubic_regression;
+mod curve_penalties;
 mod derivative_penalty;
 pub(crate) mod duchon_kernel_math;
 mod duchon_psi_derivatives;
@@ -121,6 +122,7 @@ pub(crate) use bspline_rows::{
 pub use center_selection::*;
 pub use closed_form_operator::ClosedFormPenaltyOperator;
 pub(crate) use cubic_regression::*;
+pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
 pub use derivative_penalty::*;
 pub use duchon_kernel_math::*;
 pub(crate) use duchon_radial_profile::*;

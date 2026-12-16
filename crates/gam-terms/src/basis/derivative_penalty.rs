@@ -219,8 +219,9 @@ pub fn ispline_function_penalties(
 
 /// Exact L² Gram `G_ij = ∫ I_i(x) I_j(x) dx` for an anchored I-spline basis.
 ///
-/// The value functions have per-span degree `ispline_degree + 1`, so
-/// `ispline_degree + 2` Gauss–Legendre nodes integrate every product exactly.
+/// The basis is the B-spline basis of degree `ispline_degree + 1` summed from the
+/// right and set to zero at the left end, so its Gram is that basis's in the
+/// chart of those sums.
 pub fn ispline_function_gram(
     knot_vector: ArrayView1<f64>,
     ispline_degree: usize,
@@ -231,30 +232,47 @@ pub fn ispline_function_gram(
     let value_degree = ispline_degree
         .checked_add(1)
         .ok_or_else(|| BasisError::InvalidInput("I-spline degree overflow".to_string()))?;
-    validate_knots_for_degree(knot_vector, value_degree)?;
-    let knot_count = knot_vector.len();
-    if knot_count < 2 * (value_degree + 1) {
-        crate::bail_invalid_basis!(
-            "I-spline function Gram requires at least {} knots for value degree {value_degree}, got {knot_count}",
-            2 * (value_degree + 1)
-        );
+    let mass = bspline_mass_factor(knot_vector, value_degree)?;
+    // `I_j = Σ_{r > j} B_r`, less its value at the left end.
+    let left = bspline_endpoint_row(&knot_vector.to_owned(), value_degree, 0, false)?;
+    let columns = mass.ncols() - 1;
+    let mut cumulative = Array2::<f64>::zeros((columns + 1, columns));
+    for column in 0..columns {
+        let anchor = left.slice(s![column + 1..]).sum();
+        let mut entries = cumulative.column_mut(column);
+        entries.slice_mut(s![column + 1..]).fill(1.0);
+        entries -= anchor;
     }
-    let mut breaks = Vec::<f64>::with_capacity(knot_count - 2 * value_degree);
-    for index in value_degree..=(knot_count - 1 - value_degree) {
-        let knot = knot_vector[index];
-        if breaks.last().is_none_or(|&previous| knot > previous) {
-            breaks.push(knot);
-        }
+    Ok(fast_ata(&fast_ab(&mass, &cumulative)))
+}
+
+/// Energy factor of `∫f²` over the interval where the B-splines sum to one.
+pub(crate) fn bspline_mass_factor(
+    knots: ArrayView1<f64>,
+    degree: usize,
+) -> Result<Array2<f64>, BasisError> {
+    validate_knots_for_degree(knots, degree)?;
+    validate_knot_spans_nondegenerate(knots, degree)?;
+    let spans: Vec<(f64, f64)> = (degree..knots.len() - degree - 1)
+        .map(|k| (knots[k], knots[k + 1]))
+        .filter(|(start, end)| start < end)
+        .collect();
+    if spans.is_empty() {
+        crate::bail_invalid_basis!("the B-spline basis has no interval to integrate over");
     }
-    piecewise_polynomial_function_gram(&breaks, value_degree + 1, &mut |points| {
-        let (basis, _) = create_basis::<Dense>(
-            points,
-            KnotSource::Provided(knot_vector),
-            ispline_degree,
-            BasisOptions::i_spline(),
-        )?;
-        Ok((*basis).clone())
-    })
+    let rows = BsplineRows::new(knots, degree, 0)?;
+    Ok(derivative_energy_factor(&rows, &spans, degree))
+}
+
+/// Energy factor of `∮f²` over one period of `num_basis` wrapped translates.
+pub(crate) fn cyclic_mass_factor(
+    degree: usize,
+    num_basis: usize,
+    period: f64,
+) -> Result<Array2<f64>, BasisError> {
+    let rows = PeriodicBsplineRows::new(0.0, 1.0, degree, num_basis, 0)?;
+    let cells = unit_circle_cells(num_basis);
+    Ok(derivative_energy_factor(&rows, &cells, degree) * period.sqrt())
 }
 
 /// Exact cyclic (periodic) B-spline roughness penalty over one full period:
