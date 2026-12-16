@@ -138,6 +138,7 @@ fn non_gaussian_search_converges_in_newton_iterations() {
             penalties.iter().cloned().map(PenaltySpec::Dense).collect(),
             None,
             None,
+            false,
             &opts,
         )
         .unwrap_or_else(|error| panic!("{name}: fit failed: {error:?}"));
@@ -1202,7 +1203,6 @@ fn decode_invariant_test_parts() -> UnifiedFitResultParts {
             ),
             smoothing_correction_absence: None,
             penalized_hessian: array![[2.0, 0.1], [0.1, 3.0]].into(),
-            reparam_qs: Some(array![[1.0, 0.0], [0.0, 1.0]]),
             // Coherent with this fixture's own scale: the family is
             // Gaussian/identity with `likelihood_scale: ProfiledGaussian` and
             // `standard_deviation: 1.1`, so the dispersion IS the profiled
@@ -2586,6 +2586,7 @@ fn cache_invariance_arm(
         s_list,
         None,
         None,
+        false,
         &opts,
     )
     .unwrap_or_else(|error| {

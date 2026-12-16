@@ -5,6 +5,7 @@ mod family;
 mod latent;
 mod location_scale;
 mod marginal_slope;
+mod response;
 mod secondary;
 mod standard;
 mod survival;
@@ -43,6 +44,7 @@ pub(crate) use validation::{
 };
 
 use latent::*;
+use response::{ResponseModel, resolve_response_model};
 use secondary::*;
 use validation::*;
 

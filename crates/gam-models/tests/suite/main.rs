@@ -37,6 +37,7 @@ mod null_rail_outer_certify;
 mod offset_shift;
 mod poisson_chicago_like_refinement_3425;
 mod production_row_program_policy;
+mod saved_model_is_the_library_fit;
 mod standard_reml_outer_search_2817;
 mod survival_reml_score;
 mod survival_summary_block_offsets_3568;

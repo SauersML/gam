@@ -24,7 +24,7 @@ use crate::FittedModelPredictExt;
 use crate::test_support::init_parallelism;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{
-    FitConfig, FitRequest, FitResult, LinkWiggleConfig, fit_model, materialize,
+    FitConfig, FitRequest, FitResult, LinkWiggleFormulaSpec, fit_model, materialize,
 };
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::payload_for_gaussian_location_scale;
@@ -188,7 +188,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         panic!("expected a Gaussian location-scale request");
     };
     let wiggle = gam_problem::WigglePenaltyConfig::cubic_triple_operator_default();
-    request.wiggle = Some(LinkWiggleConfig {
+    request.wiggle = Some(LinkWiggleFormulaSpec {
         degree: wiggle.degree,
         num_internal_knots: wiggle.num_internal_knots,
         penalty_orders: wiggle.penalty_orders,

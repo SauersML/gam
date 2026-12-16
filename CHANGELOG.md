@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A default `s(x)` goes straight to the size its data ask for** (gam#4595). It used to double its
+  knots level by level with a refit each time, and gave up at the first level that brought nothing,
+  which could miss a fast wave altogether. Now every size is compared on the working data of the
+  fit at hand, and the smooth is refitted at the smallest one with the best evidence.
+
 - **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
   a fit recorded no error for its criterion, so it was never compared with a larger basis and
   stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the

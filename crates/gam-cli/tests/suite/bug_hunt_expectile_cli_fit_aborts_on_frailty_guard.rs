@@ -13,7 +13,7 @@
 //!      (semantically "no frailty", but a `Some`).
 //!   2. The expectile driver clones that config to build its inner Gaussian config
 //!      but did NOT clear `frailty`
-//!      (gam-models/src/fit_orchestration/entry.rs, `fit_expectile_laws`).
+//!      (gam-models/src/fit_orchestration/expectile.rs, `fit_expectile_laws`).
 //!   3. The standard materializer's frailty guard rejects ANY `Some(..)`
 //!      (gam-models/src/fit_orchestration/materialize/standard.rs).
 //!

@@ -5161,7 +5161,7 @@ pub(crate) fn factor_smooth_pilot_internal_knots(
 /// This is only the *starting* resolution of the formula default: the standard
 /// formula workflow refines the basis while the converged fit's own REML
 /// evidence prefers the richer basis, up to the covariate's distinct-value
-/// support and the design's rank (see `finish_adaptive_spatial_fit`).
+/// support and the design's rank (see `fit_at_certified_resolution`).
 pub(crate) fn pilot_spline_basis_dim(n: usize, nullspace_dim: usize) -> usize {
     nullspace_dim.saturating_add(penalized_resolution_rank(n, 1, minimal_embedding_order(1)))
 }

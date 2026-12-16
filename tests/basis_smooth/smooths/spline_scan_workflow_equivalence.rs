@@ -1,7 +1,7 @@
 //! Workflow gate for the exact O(n) cubic-smoothing-spline scan fast path.
 //!
 //! 1. Equivalence gate: a `y ~ s(x, double_penalty=false)` Gaussian fit routed
-//!    through the public formula entry (`fit_spline_scan_from_formula`) must
+//!    through the public formula entry (`fit_from_formula`) must
 //!    reproduce, at the scan-selected λ, the EXACT dense posterior of the same
 //!    intrinsic order-2 prior — self-constructed dense truth (#904 style, same
 //!    construction pattern as tests/spline_scan_exact_oracle.rs): fitted
@@ -10,14 +10,15 @@
 //! 2. e2e truth recovery: the scan-routed fit's predictions recover a known
 //!    smooth truth at least as well as the dense reduced-rank path on the same
 //!    formula (match-or-beat), plus an absolute truth-recovery bound.
-//! 3. Detection negatives: ineligible shapes fall through (`Ok(None)`).
+//! 3. Detection negatives: ineligible shapes fall through to the dense path.
 
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
+use gam::solver::fit_orchestration::spline_scan_fast_path;
 use gam::{
-    FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
-    fit_model, fit_spline_scan_from_formula, init_parallelism, materialize,
+    FitConfig, FitRequest, FitResult, StandardFitResult, encode_recordswith_inferred_schema,
+    fit_from_formula, fit_model, init_parallelism, materialize,
 };
 use ndarray::Array2;
 
@@ -36,6 +37,25 @@ fn dense_reference_fit(
     match fit_model(mat.request).expect("dense fit") {
         FitResult::Standard(r) => r,
         _ => panic!("dense reference path must return a standard fit"),
+    }
+}
+
+/// The exact scan `fit_from_formula` returns for `formula`, or `None` when the
+/// detector sends the materialized request to the dense path.
+fn scan_fit(
+    formula: &str,
+    data: &gam::data::EncodedDataset,
+    config: &FitConfig,
+) -> Option<gam_solve::spline_scan::SplineScanFit> {
+    let FitRequest::Standard(request) =
+        materialize(formula, data, config).expect("materialize").request
+    else {
+        return None;
+    };
+    spline_scan_fast_path(&request)?;
+    match fit_from_formula(formula, data, config).expect("scan-routed fit") {
+        FitResult::SplineScan(scan) => Some(scan),
+        _ => panic!("an eligible request must be fitted by the scan"),
     }
 }
 
@@ -180,8 +200,7 @@ fn scan_routed_workflow_fit_matches_dense_oracle_at_selected_lambda() {
     init_parallelism();
     let (x, y) = training_xy(140);
     let data = encode_xy(&x, &y);
-    let fit = fit_spline_scan_from_formula(SCAN_FORMULA, &data, &gaussian_config())
-        .expect("scan-routed fit")
+    let fit = scan_fit(SCAN_FORMULA, &data, &gaussian_config())
         .expect("detection must fire for a single 1-D single-penalty Gaussian smooth");
 
     // Dense oracle at the scan-selected λ over the scan's own pooled knots
@@ -249,8 +268,7 @@ fn scan_routed_observation_interval_matches_dense_predictive_band() {
     init_parallelism();
     let (x, y) = training_xy(140);
     let data = encode_xy(&x, &y);
-    let fit = fit_spline_scan_from_formula(SCAN_FORMULA, &data, &gaussian_config())
-        .expect("scan-routed fit")
+    let fit = scan_fit(SCAN_FORMULA, &data, &gaussian_config())
         .expect("detection must fire for a single 1-D single-penalty Gaussian smooth");
 
     assert_eq!(fit.knots.len(), x.len(), "no ties expected in this design");
@@ -306,8 +324,7 @@ fn scan_routed_fit_recovers_truth_at_least_as_well_as_dense_path() {
     let cfg = gaussian_config();
 
     // Scan-routed fast path.
-    let scan = fit_spline_scan_from_formula(SCAN_FORMULA, &data, &cfg)
-        .expect("scan-routed fit")
+    let scan = scan_fit(SCAN_FORMULA, &data, &cfg)
         .expect("detection must fire");
 
     // The library entry now structurally auto-routes this scan-eligible shape
@@ -417,8 +434,7 @@ fn spline_scan_recovers_truth_and_a_sane_edf_at_scale() {
     let (x, y) = training_xy(N);
     let data = encode_xy(&x, &y);
 
-    let scan = fit_spline_scan_from_formula(SCAN_FORMULA, &data, &cfg)
-        .expect("scan-routed fit")
+    let scan = scan_fit(SCAN_FORMULA, &data, &cfg)
         .expect("detection must fire for a single 1-D single-penalty Gaussian smooth");
 
     // The dense reduced-rank estimator on the identical formula, as the
@@ -492,8 +508,7 @@ fn order_one_scan_routes_and_recovers_truth_vs_dense() {
     let data = encode_xy(&x, &y);
     let cfg = gaussian_config();
 
-    let scan = fit_spline_scan_from_formula(SCAN_FORMULA_M1, &data, &cfg)
-        .expect("scan-routed m=1 fit")
+    let scan = scan_fit(SCAN_FORMULA_M1, &data, &cfg)
         .expect("detection must fire for a single 1-D order-1 single-penalty Gaussian smooth");
     assert_eq!(scan.order, 1, "m=1 formula must select the order-1 scan");
 
@@ -565,8 +580,7 @@ fn order_three_scan_routes_and_recovers_truth_vs_dense() {
     let data = encode_xy(&x, &y);
     let cfg = gaussian_config();
 
-    let scan = fit_spline_scan_from_formula(SCAN_FORMULA_M3, &data, &cfg)
-        .expect("scan-routed m=3 fit")
+    let scan = scan_fit(SCAN_FORMULA_M3, &data, &cfg)
         .expect("detection must fire for a single 1-D order-3 single-penalty Gaussian smooth");
     assert_eq!(scan.order, 3, "m=3 formula must select the order-3 scan");
 
@@ -629,7 +643,7 @@ fn detection_falls_through_for_ineligible_shapes() {
     // improper diffuse prior it can never shrink. Routing a double-penalty fit
     // through the scan silently drops that penalty and inflates EDF (#1266), so
     // it must fall through to the dense two-rho path that owns both penalties.
-    let default_s = fit_spline_scan_from_formula("y ~ s(x)", &data, &cfg).expect("materialize");
+    let default_s = scan_fit("y ~ s(x)", &data, &cfg);
     assert!(
         default_s.is_none(),
         "double-penalty default s(x) must fall through to the dense two-rho path (#1266)"
@@ -639,8 +653,7 @@ fn detection_falls_through_for_ineligible_shapes() {
     // only the bending penalty and a genuinely unpenalized polynomial null space,
     // which the scan integrates exactly in O(n). It stays on the scan.
     let single_penalty =
-        fit_spline_scan_from_formula("y ~ s(x, double_penalty=false)", &data, &cfg)
-            .expect("materialize");
+        scan_fit("y ~ s(x, double_penalty=false)", &data, &cfg);
     assert!(
         single_penalty.is_some(),
         "single-penalty s(x) must route through the exact scan"
@@ -648,20 +661,18 @@ fn detection_falls_through_for_ineligible_shapes() {
 
     // Extra parametric term ⇒ not the single-smooth problem.
     let with_linear =
-        fit_spline_scan_from_formula("y ~ x + s(x, double_penalty=false)", &data, &cfg)
-            .expect("materialize");
+        scan_fit("y ~ x + s(x, double_penalty=false)", &data, &cfg);
     assert!(
         with_linear.is_none(),
         "smooth + linear term must fall through to the dense path"
     );
 
     // Shape-constrained smooth ⇒ not an unconstrained Gaussian posterior.
-    let shaped = fit_spline_scan_from_formula(
+    let shaped = scan_fit(
         "y ~ s(x, double_penalty=false, shape=increasing)",
         &data,
         &cfg,
-    )
-    .expect("materialize");
+    );
     assert!(
         shaped.is_none(),
         "shape-constrained smooth must fall through to the dense path"

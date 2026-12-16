@@ -1364,7 +1364,6 @@ mod tests {
                 smoothing_correction_method_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: hessian.clone().into(),
-                reparam_qs: None,
                 dispersion: gam_solve::estimate::Dispersion::UNIT,
                 factorized_standard_errors: None,
                 smoothing_correction_factorized: None,

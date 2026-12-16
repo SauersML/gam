@@ -14,7 +14,7 @@ use gam_linalg::faer_ndarray::FaerEigh;
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, drop_zero_weight_rows};
 use gam_models::inference::model::FittedModel;
-use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
+use gam_models::fit_orchestration::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
 use ndarray::{Array1, Array2, ArrayD, Axis};

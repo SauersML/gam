@@ -65,7 +65,7 @@ use gam_terms::smooth::{
 
 use crate::fit_orchestration::drivers::{
     SpatialLengthScaleOptimizationTiming,
-    fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors,
+    fit_term_collection_with_priors,
     fit_term_collectionwith_latent_coord_optimization,
     fit_term_collectionwith_spatial_length_scale_optimization_on_design,
     freeze_term_collection_from_design,
@@ -116,13 +116,14 @@ use crate::survival::location_scale::{
 use gam_data::EncodedDataset as Dataset;
 
 use gam_terms::inference::formula_dsl::{
-    LinkChoice, LinkWiggleFormulaSpec, ParsedFormula, ParsedTerm, effectivelinkwiggle_formulaspec,
+    LinkChoice, ParsedFormula, ParsedTerm, effectivelinkwiggle_formulaspec,
     marginal_slope_surfaces, parse_formula, parse_link_choice,
     parse_matching_auxiliary_formula, parse_surv_interval_response, parse_surv_response,
     require_inverse_link_supports_joint_wiggle, validate_marginal_slope_z_alias_exclusion,
     validate_marginal_slope_z_column_exclusion,
 };
 
+pub use gam_terms::inference::formula_dsl::LinkWiggleFormulaSpec;
 pub use gam_terms::smooth_descriptor::SmoothOverride;
 pub use gam_terms::{FitNoteSink, FitNotes};
 use gam_terms::term_builder::{
@@ -141,11 +142,16 @@ pub mod descriptors;
 mod deviation;
 pub mod drivers;
 
+mod adaptive_resolution;
 mod entry;
 mod error;
+mod exact_gaussian;
+mod expectile;
+mod fast_paths;
 mod fit;
 mod fit_config;
 mod materialize;
+mod pipeline;
 mod request;
 mod warm_start_from;
 
@@ -185,11 +191,16 @@ mod curv_fixed_kappa_2152_tests;
 mod gaussian_location_scale_link_wiggle_startup_2921_tests;
 
 pub use deviation::*;
+use adaptive_resolution::*;
 pub use entry::*;
 pub use error::*;
+use exact_gaussian::*;
+pub use expectile::*;
+pub use fast_paths::*;
 pub(crate) use fit::*;
 pub use fit_config::*;
 pub use materialize::*;
+pub use pipeline::*;
 pub use request::*;
 pub use warm_start_from::*;
 

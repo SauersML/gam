@@ -831,7 +831,7 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         ..FitConfig::default()
     };
 
-    let result = crate::fit_orchestration::entry::fit_from_formula(
+    let result = crate::fit_orchestration::fit_from_formula(
         "Surv(entry, exit, event) ~ age",
         &data,
         &config,
@@ -978,7 +978,7 @@ fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
         };
 
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::fit_orchestration::entry::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
+            crate::fit_orchestration::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
         }));
         let result = caught.unwrap_or_else(|payload| {
             // The payload IS the evidence: without it this reports only that
@@ -2904,8 +2904,8 @@ fn binomial_location_scale_dataset() -> Dataset {
         .expect("encode binomial location-scale dataset")
 }
 
-fn small_wiggle_cfg() -> LinkWiggleConfig {
-    LinkWiggleConfig {
+fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
+    LinkWiggleFormulaSpec {
         degree: 3,
         num_internal_knots: 3,
         // Keep this orchestration-parity fixture on the full-rank anchored
@@ -3035,7 +3035,7 @@ fn reference_gaussian_no_wiggle(
 fn reference_gaussian_wiggle(
     data: ArrayView2<'_, f64>,
     mut spec: GaussianLocationScaleTermSpec,
-    wiggle_cfg: &LinkWiggleConfig,
+    wiggle_cfg: &LinkWiggleFormulaSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> GaussianLocationScaleFitResult {
@@ -3048,12 +3048,7 @@ fn reference_gaussian_wiggle(
         .expect("reference gaussian pilot");
     let ref_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference gaussian wiggle basis selection");
@@ -3715,12 +3710,7 @@ fn binomial_location_scale_engine_matches_reference_flow() {
             .expect("reference binomial pilot");
     let ref_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
         &ref_pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("reference binomial wiggle basis selection");
@@ -4093,12 +4083,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
     let refit = |spec: GaussianLocationScaleTermSpec| {
         let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection");
@@ -4311,12 +4296,7 @@ fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
         .expect("face fixture pilot");
     let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
         &pilot,
-        &WiggleBlockConfig {
-            degree: wiggle_cfg.degree,
-            num_internal_knots: wiggle_cfg.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle_cfg.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle_cfg),
         &wiggle_cfg.penalty_orders,
     )
     .expect("face fixture wiggle basis selection");
@@ -5339,12 +5319,7 @@ fn wiggle_face_criterion_value_scale_3228() {
         &pilot,
         select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(&wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )
         .expect("face fixture wiggle basis selection"),
