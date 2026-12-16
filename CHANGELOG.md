@@ -10,6 +10,14 @@
   default), but the fitted model recorded order 1, so every prediction evaluated a different
   kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
   the existing tests checked. Models saved before this fix must be refitted.
+
+- **Constrained fits with many active constraints finish sooner and keep their smoothing
+  correction** (gam#4567). The truncated-Gaussian moments behind the coefficient covariance are
+  computed in blocks and no longer keep every node in memory. On a 300-row transformation-normal
+  fit with 132 active constraints, one of the six fits averaged into the correction used to run to
+  the node limit and be refused, and the correction was dropped with it. That fit now takes 48 s
+  instead of 405 s on 16 cores, and the correction is applied.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
