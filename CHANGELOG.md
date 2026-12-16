@@ -1,5 +1,37 @@
 ## Unreleased
 
+- **`s(time, subject, bs="re")` with numbered subjects is refused unless the formula names the
+  group.** Where both columns are numbers, the first one was taken for the group, so the term fitted a
+  line in `subject` for every time, without a word. `group(subject)` in the formula now says which one
+  it is, in either order. Without it, write the levels as text.
+
+- **Intervals of constrained fits with an estimated scale use Student's t**, as those of free fits
+  do. They used the normal quantile, so any bound, even one far out of reach, made the interval of
+  the mean narrower: by 12 % on ten residual degrees of freedom and by 1 % on 135.
+
+- **`precision_hyperpriors` no longer changes which model is fitted.** A prior on any term made the
+  fit skip the search for the length scales of its spatial smooths and for the curvature of `curv()`,
+  and fit a `bounded()` coefficient without its bounds. With a flexible link the prior itself was
+  ignored. Length scales are now searched as in every other fit. `bounded()`, a flexible link and a
+  `curv()` that estimates its geometry are refused together with a prior.
+
+- **`bounded()` works in a model without an intercept.** Such a fit centred its columns although
+  nothing took up their means, and then took the means out of the first coefficient:
+  `y ~ 0 + z + bounded(x, min=0, max=2)` had a wrong slope of `z`.
+
+- **An array is read in the order of the training table also when the columns there are named
+  `x0`, `x1`, ….** `Model.predict` read an array without names as `x0`, `x1`, … whenever these
+  names covered the predictors. A model of a table with the columns `x1, x0, y` got the two
+  swapped, and one of `x1, y` took the second column of an array for `x1`, both without a word.
+  A list of rows is now bound in the same way as an array.
+
+- **The curvature of a response space is no longer estimated beside predictors.**
+  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
+  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
+  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
+  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
+  estimate before. With the formula `y ~ 1` it is still estimated.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
@@ -28,11 +60,26 @@
   out of that measure, so a large one no longer flattens the smooth beside it. A steep trend inside
   `s(x)` does count: detail smaller than about 1e-4 of it is lost, and `x + s(x)` keeps it.
 
+- **A constrained fit is no longer refused because its likelihood curves the wrong way across a
+  binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
+  that only its multiplier holds: the curvature along the constraint's normal is negative. Below
+  about -0.16 of the squared multiplier the criterion had no value there ("continued tilted variance
+  is negative"), and below -1 its precision was not even positive definite, so such a fit was
+  refused, often at its only starting point. Five refused points of real link-warp fits, with that
+  ratio between -0.22 and -46, all have a value, a gradient and a Hessian now. The curvature is
+  used as it is down to -1/72 of the squared multiplier, where the integral is still determined to
+  rounding. Far below that its size is used, which stays finite where the fit leaves the constraint.
+  Fits whose curvature lies above -1/72 keep their numbers.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
+
+- **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
+  With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
+  moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
 
 - **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
   `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
