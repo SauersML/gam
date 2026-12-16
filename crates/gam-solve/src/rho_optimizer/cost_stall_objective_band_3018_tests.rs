@@ -548,10 +548,12 @@ fn drive_first_order_3018(step: f64, inner_residual: Option<f64>, steps: usize) 
     let mut guard = CostStallGuard::new(&config, exit);
     guard.observe_seed(&array![0.0], V0_3018, resolution_3018(V0_3018, inner_residual), 1.0);
     let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let feedback = terminal_fidelity_feedback();
+    feedback.last_converged.store(true, Ordering::Relaxed);
     let mut bridge = OuterFirstOrderBridge {
         obj: &mut obj,
         layout: OuterThetaLayout::new(1, 0),
-        inner_progress: None,
+        inner_progress: Some(feedback.clone()),
         first_order_evals: 0,
         last_value_grad_rho: None,
         value_probe_cache: Vec::new(),
@@ -571,7 +573,15 @@ fn drive_first_order_3018(step: f64, inner_residual: Option<f64>, steps: usize) 
     let mut stopped = false;
     for iter in 0..=steps {
         let rho = (iter + 1) as f64 * step;
-        if FirstOrderObjective::eval_grad(&mut bridge, &array![rho]).is_err() {
+        let escapes = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
+        let outcome = FirstOrderObjective::eval_grad(&mut bridge, &array![rho]);
+        assert_cold_solves_follow_the_search_3005(
+            &feedback,
+            bridge.cost_stall.as_ref(),
+            escapes,
+            outcome.is_ok(),
+        );
+        if outcome.is_err() {
             stopped = true;
             break;
         }

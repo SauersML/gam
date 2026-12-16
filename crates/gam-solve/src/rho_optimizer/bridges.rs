@@ -1495,14 +1495,8 @@ impl OuterFirstOrderBridge<'_> {
                     // climb out toward the well-penalized optimum. Every inner
                     // solve already runs to its residual tolerance (#3536), so
                     // the remaining inconsistency is warm-start hysteresis on a
-                    // near-flat inner ridge (#2349): raise the cold-reeval pulse.
-                    // It reaches objectives that subscribe to it (today the
-                    // custom family, through
-                    // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is
-                    // inert on every other route (`InnerProgressFeedback::force_cold`).
-                    if let Some(feedback) = self.inner_progress.as_ref() {
-                        feedback.force_cold.store(true, Ordering::Relaxed);
-                    }
+                    // near-flat inner ridge (#2349), and the search goes on with
+                    // cold inner solves.
                     log::debug!(
                         "[OUTER] cost-stall STUCK (NOT a flat valley): an accepted outer step \
                          bought no decrease past the resolution {:.3e} and its linear model \
@@ -1527,6 +1521,13 @@ impl OuterFirstOrderBridge<'_> {
                         return Err(ObjectiveEvalError::fatal(
                             COST_STALL_CONVERGED_SENTINEL.to_string(),
                         ));
+                    }
+                    // Raise the cold-reeval pulse. It reaches objectives that
+                    // subscribe to it (today the custom family, through
+                    // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is
+                    // inert on every other route (`InnerProgressFeedback::force_cold`).
+                    if let Some(feedback) = self.inner_progress.as_ref() {
+                        feedback.force_cold.store(true, Ordering::Relaxed);
                     }
                 }
                 CostStallVerdict::Converged => {
@@ -1838,6 +1839,7 @@ impl OuterSecondOrderBridge<'_> {
             guard.observe(stall_sample(projected_g_norm), predicted_decrease)
         };
         let stalled = !matches!(verdict, CostStallVerdict::Continue);
+        let stuck = matches!(verdict, CostStallVerdict::StuckKeepDescending { .. });
         match verdict {
             CostStallVerdict::Continue => {}
             CostStallVerdict::StuckKeepDescending {
@@ -1846,15 +1848,6 @@ impl OuterSecondOrderBridge<'_> {
             } => {
                 // #1426: cost flatlined but the projected gradient is far above
                 // tolerance — a stuck stall, not a flat valley. Do not halt ARC.
-                // #2349: raise the cold-reeval pulse (see the BFGS-side arm for
-                // the full rationale). It reaches objectives that subscribe to it (today the
-                // custom family, through `OuterProblem::with_stuck_stall_cold_reeval_signal`),
-                // where a warm-biased ridge point is re-solved from the canonical
-                // anchored mode; every other route leaves it inert
-                // (`InnerProgressFeedback::force_cold`).
-                if let Some(feedback) = self.inner_progress.as_ref() {
-                    feedback.force_cold.store(true, Ordering::Relaxed);
-                }
                 log::debug!(
                     "[OUTER] ARC cost-stall STUCK (NOT a flat valley): an accepted step bought \
                      no decrease past the resolution {:.3e} and its cubic model predicted none, \
@@ -1930,8 +1923,13 @@ impl OuterSecondOrderBridge<'_> {
         // Neither test accepted the point, so continuing needs evidence that
         // continuing buys something. Without it the run stops at its incumbent
         // rather than spending stalls until an iteration count runs out (#2817).
-        if stalled {
-            return self.unprogressing_stall_exit();
+        if stalled && let Some(stop) = self.unprogressing_stall_exit() {
+            return Some(stop);
+        }
+        // #2349: a stuck search goes on with cold inner solves, as on the
+        // first-order route.
+        if stuck && let Some(feedback) = self.inner_progress.as_ref() {
+            feedback.force_cold.store(true, Ordering::Relaxed);
         }
         None
     }
@@ -3141,18 +3139,20 @@ impl OuterOperatorBridge<'_> {
     /// since the previous one (#2817).
     fn act_on_stall(&mut self, verdict: CostStallVerdict) -> Option<ObjectiveEvalError> {
         let guard = self.cost_stall.as_mut()?;
-        match verdict {
+        let stuck = match verdict {
             CostStallVerdict::Continue => return None,
-            CostStallVerdict::StuckKeepDescending { .. } => {
-                if let Some(feedback) = self.inner_progress.as_ref() {
-                    feedback.force_cold.store(true, Ordering::Relaxed);
-                }
-            }
+            CostStallVerdict::StuckKeepDescending { .. } => true,
             CostStallVerdict::Converged | CostStallVerdict::FlatValleyStall { .. } => {
                 guard.defer_finite_second_order_stall();
+                false
             }
-        }
-        let stop = guard.unprogressing_stop()?;
+        };
+        let Some(stop) = guard.unprogressing_stop() else {
+            if stuck && let Some(feedback) = self.inner_progress.as_ref() {
+                feedback.force_cold.store(true, Ordering::Relaxed);
+            }
+            return None;
+        };
         if let Ok(mut slot) = self.unprogressing_stop.lock() {
             *slot = Some(stop);
         }

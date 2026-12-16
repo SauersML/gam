@@ -931,6 +931,24 @@ fn curvature_widening_still_rejects_genuine_nonstationarity() {
     );
 }
 
+/// One settled trial of a scripted search asks for cold inner solves exactly where a
+/// stuck stall lets the search go on (gam#3005). The terminal certificate reads the same
+/// switch, so one raised by the stall that ends the search has the accepted point judged
+/// from another inner start than it was found from. Clears the switch, as an evaluation does.
+fn assert_cold_solves_follow_the_search_3005(
+    feedback: &InnerProgressFeedback,
+    guard: Option<&CostStallGuard>,
+    escapes_before: usize,
+    went_on: bool,
+) {
+    let stuck = guard.map_or(0, CostStallGuard::stuck_escapes) > escapes_before;
+    assert_eq!(
+        feedback.force_cold.swap(false, Ordering::Relaxed),
+        stuck && went_on,
+        "stuck stall: {stuck}, the search went on: {went_on}"
+    );
+}
+
 fn terminal_fidelity_feedback() -> InnerProgressFeedback {
     InnerProgressFeedback {
         accepted_iter: Arc::new(AtomicUsize::new(0)),
