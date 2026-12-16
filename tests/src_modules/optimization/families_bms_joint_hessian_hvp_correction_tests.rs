@@ -1788,7 +1788,7 @@ fn bernoulli_contracted_psi_second_order_matches_per_pair_contraction() {
 #[test]
 fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     use crate::custom_family::{CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout};
-    use gam_custom_family::PsiCalculus;
+    use gam_custom_family::{BlockPenaltyRoots, PsiCalculus};
     use gam_problem::{DriftDerivResult, EvalMode};
 
     let n = 40usize;
@@ -1833,9 +1833,8 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     // τ-Hessian / ld_s path fires.
     let s_pen = array![[1.4_f64, 0.2], [0.2, 1.1]];
     let mut marginal_spec = dummy_blockspec(2, n);
-    marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen.clone())];
+    marginal_spec.penalties = vec![crate::custom_family::PenaltyMatrix::Dense(s_pen)];
     let specs = vec![marginal_spec, dummy_blockspec(1, n)];
-    let per_block = [array![0.15_f64], Array1::zeros(0)]; // one ρ on the marginal block penalty
 
     // Two ψ axes on the marginal block: each carries a distinct likelihood
     // design-derivative `x_psi` AND moves the penalty (`s_psi` + `s_psi_psi`),
@@ -1889,8 +1888,9 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
     ));
 
     let opts = BlockwiseFitOptions::default();
-    let lambda0 = per_block[0][0].exp();
-    let s_lambdas = [s_pen.mapv(|v| lambda0 * v), Array2::zeros((1, 1))];
+    // One ρ, on the marginal block's penalty.
+    let roots = BlockPenaltyRoots::new(&specs, &[array![0.15_f64], Array1::zeros(0)], None)
+        .expect("penalty roots");
     let beta_flat = array![0.3_f64, -0.2, 0.25];
     let coordinates = |layout: &std::sync::Arc<CustomFamilyHyperLayout>| {
         PsiCalculus::coordinates(
@@ -1899,8 +1899,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
             &specs,
             &opts,
             layout,
-            &per_block,
-            &s_lambdas,
+            &roots,
             None,
             false,
             EvalMode::ValueGradientHessian,
@@ -2042,7 +2041,7 @@ fn bernoulli_contracted_psi_hook_matches_per_pair_with_penalty() {
 
 #[test]
 fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
-    use gam_custom_family::{OuterJeffreys, PsiCalculus};
+    use gam_custom_family::{BlockPenaltyRoots, OuterJeffreys, PsiCalculus};
     use gam_problem::EvalMode;
     use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
     use gam_solve::estimate::reml::reml_outer_engine::{
@@ -2170,7 +2169,6 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
     let mut manual_objective_theta = Array1::<f64>::zeros(theta_dim);
     let mut manual_trace_s_pinv_sdot = Array1::<f64>::zeros(theta_dim);
     let mut penalties_dense: Vec<Vec<Array2<f64>>> = Vec::with_capacity(specs.len());
-    let mut s_lambdas = Vec::with_capacity(specs.len());
     let mut penalty_cursor = 0usize;
     for (block_idx, spec) in specs.iter().enumerate() {
         let count = spec.penalties.len();
@@ -2192,7 +2190,6 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
         }
         h.slice_mut(ndarray::s![start..end, start..end])
             .scaled_add(1.0, &s_lambda);
-        s_lambdas.push(s_lambda);
         penalties_dense.push(block_penalties);
         penalty_cursor += count;
     }
@@ -2250,8 +2247,8 @@ fn bernoulli_batched_outer_gradient_matches_hypercoord_path_for_rho_and_psi() {
         &specs,
         &opts,
         &hyper_layout,
-        &[rho.clone(), Array1::zeros(0)],
-        &s_lambdas,
+        &BlockPenaltyRoots::new(&specs, &[rho.clone(), Array1::zeros(0)], None)
+            .expect("penalty roots"),
         jeffreys.as_ref(),
         false,
         EvalMode::ValueAndGradient,

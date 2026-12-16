@@ -590,7 +590,7 @@ pub(crate) struct PenaltyValue {
 /// A dense `½βᵀS_λβ` is unstable where `λ` is large: a stored null eigenvalue of
 /// `O(u·‖S_k‖)` times `λ` reads as a penalty on directions the penalty leaves free.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BlockPenaltyRoots {
+pub struct BlockPenaltyRoots {
     terms: Vec<PenaltyRootTerm>,
     s_lambdas: Vec<Array2<f64>>,
     /// Whether any term is a joint-bundle term, which reads the concatenated
@@ -602,7 +602,7 @@ impl BlockPenaltyRoots {
     /// Root every block penalty of `specs` at the strengths `block_log_lambdas`,
     /// and take the joint bundle's own validated roots. A penalty's rank is
     /// [`gam_problem::structural_penalty_root`]'s, capped by its declared nullity.
-    pub(crate) fn new(
+    pub fn new(
         specs: &[ParameterBlockSpec],
         block_log_lambdas: &[Array1<f64>],
         joint: Option<&gam_problem::JointPenaltyBundle>,
