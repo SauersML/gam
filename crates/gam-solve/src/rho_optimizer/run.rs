@@ -5656,10 +5656,7 @@ struct RailProbe {
 /// coordinate's own box: past it the nearer rail is the OTHER one, so a probe
 /// there samples the opposite asymptote (or the interior optimum between
 /// them), not this rail's tail. Every probe is therefore strictly inside the
-/// box and at least one e-fold from the rail it steps away from: at (or
-/// within `1e-8` of) a recorded bound the ρ-gradient assembly freezes the axis
-/// to the #197 KKT projection, a literal `0.0` that is no evidence about the
-/// tail (#2388).
+/// box and at least one e-fold from the rail it steps away from (#2388).
 ///
 /// `None` when the box is not finite or does not contain `rho_k`: there is no
 /// rail to probe back from.

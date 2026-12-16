@@ -213,81 +213,6 @@ pub(crate) fn hash_array2<S: ndarray::Data<Elem = f64>>(
     }
 }
 
-pub(crate) fn hash_aux_prior_strength(
-    hasher: &mut Fingerprinter,
-    strength: gam_terms::latent::AuxPriorStrength,
-) {
-    use gam_terms::latent::AuxPriorStrength;
-    match strength {
-        AuxPriorStrength::Auto => hasher.write_str("auto"),
-        AuxPriorStrength::Fixed(value) => {
-            hasher.write_str("fixed");
-            hasher.write_f64(value);
-        }
-    }
-}
-
-pub(in crate::estimate) fn latent_id_mode_cache_fingerprint(
-    id_mode: &gam_terms::latent::LatentIdMode,
-) -> u64 {
-    use gam_terms::latent::{AuxPriorFamily, LatentIdMode};
-    let mut hasher = Fingerprinter::new();
-    hasher.write_str("latent-id-mode-cache-v1");
-    match id_mode {
-        LatentIdMode::AuxPrior {
-            u,
-            family,
-            strength,
-        } => {
-            hasher.write_str("aux-prior");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxPriorDimSelection {
-            u,
-            family,
-            strength,
-            ..
-        } => {
-            hasher.write_str("aux-prior-dim-selection");
-            hash_array2(&mut hasher, u);
-            match family {
-                AuxPriorFamily::Ridge => hasher.write_str("ridge"),
-                AuxPriorFamily::Linear => hasher.write_str("linear"),
-            }
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::DimSelection { .. } => hasher.write_str("dim-selection"),
-        LatentIdMode::IsometryToReference {
-            reference,
-            strength,
-        } => {
-            hasher.write_str("isometry-to-reference");
-            hash_array2(&mut hasher, reference);
-            hash_aux_prior_strength(&mut hasher, *strength);
-        }
-        LatentIdMode::AuxOutcome { head, .. } => {
-            use gam_terms::decoders::behavioral_head::AuxOutcomeFamily;
-            hasher.write_str("aux-outcome");
-            match head.family() {
-                AuxOutcomeFamily::Binomial => hasher.write_str("binomial"),
-                AuxOutcomeFamily::Multinomial { n_classes } => {
-                    hasher.write_str("multinomial");
-                    hasher.write_usize(n_classes);
-                }
-            }
-            hasher.write_usize(head.n_obs());
-            hasher.write_f64(head.effective_labeled_count());
-        }
-        LatentIdMode::None => hasher.write_str("none"),
-    }
-    hasher.finish_u64()
-}
-
 pub(crate) fn hash_array3(hasher: &mut Fingerprinter, values: &ndarray::Array3<f64>) {
     let (a, b, c) = values.dim();
     hasher.write_usize(a);
@@ -673,6 +598,16 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_usize(dims.len());
             for &d in dims {
                 hasher.write_usize(d);
+            }
+            hasher.write_usize(p.num_edges());
+            for (u, v, restriction) in p.edges() {
+                hasher.write_usize(u);
+                hasher.write_usize(v);
+                hash_array2(hasher, &restriction.r_uv);
+                hasher.write_bool(restriction.r_vu.is_some());
+                if let Some(r_vu) = &restriction.r_vu {
+                    hash_array2(hasher, r_vu);
+                }
             }
         }
         AnalyticPenaltyKind::HarmonicRoughness(p) => {

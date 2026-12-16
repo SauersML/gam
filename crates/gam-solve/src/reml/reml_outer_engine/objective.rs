@@ -1766,23 +1766,6 @@ pub(crate) fn reml_laml_evaluate(
     // this function; by the time we reach this point we are already on
     // the post-projection recursion or the unconstrained path.)
 
-    // A missing pair callback would leave its Hessian block at zero, which reads
-    // as an exact flat coupling.
-    if mode == EvalMode::ValueGradientHessian
-        && ext_dim > 0
-        && ((k > 0 && solution.rho_ext_pair_fn.is_none())
-            || (solution.ext_coord_pair_fn.is_none()
-                && solution.contracted_psi_second_order.is_none()))
-    {
-        return Err(RemlError::ContractViolation {
-            reason: format!(
-                "an outer Hessian over {ext_dim} non-ρ coordinate(s) needs their second-order \
-                 pair callbacks"
-            ),
-        }
-        .into());
-    }
-
     // Outer Hessian (if requested).
     // gam#2765: the constrained Laplace term's exact outer Hessian, added to whichever route
     // assembles the rest of it.
@@ -1894,6 +1877,24 @@ pub(crate) fn reml_laml_evaluate(
             });
         }
         let hessian_kernel = effective_deriv.outer_hessian_derivative_kernel();
+        // #740: the direction-contracted ψψ hook replaces the pair callback on the
+        // operator route, which needs a kernel.
+        let contracted_psi =
+            solution.contracted_psi_second_order.is_some() && hessian_kernel.is_some();
+        // A missing pair callback would leave its Hessian block at zero, which reads
+        // as an exact flat coupling.
+        if ext_dim > 0
+            && ((k > 0 && solution.rho_ext_pair_fn.is_none())
+                || (solution.ext_coord_pair_fn.is_none() && !contracted_psi))
+        {
+            return Err(RemlError::ContractViolation {
+                reason: format!(
+                    "an outer Hessian over {ext_dim} non-ρ coordinate(s) needs their \
+                     second-order pair callbacks"
+                ),
+            }
+            .into());
+        }
         // Cost selects representation (operator vs dense), not capability.
         // Both representations build the same drifts and pair traces and the
         // operator pays its products on top, so the dense assembly is taken
@@ -1922,14 +1923,9 @@ pub(crate) fn reml_laml_evaluate(
             hessian_kernel.is_some(),
             has_subspace_trace,
         );
-        // #740: when the direction-contracted ψψ hook is installed, the operator
-        // route is strictly cheaper than dense at every scale — the dense
-        // `compute_outer_hessian` path would re-run the `K²` per-pair ψψ
-        // assembly the hook exists to avoid, whereas the operator applies the
-        // hook once per matvec. So force the operator representation whenever the
-        // hook is present (it still requires a kernel to build the operator).
-        let use_operator = route_plan.use_operator
-            || (solution.contracted_psi_second_order.is_some() && hessian_kernel.is_some());
+        // The dense path would re-run the `K²` per-pair ψψ assembly the #740 hook
+        // exists to avoid; the operator applies the hook once per matvec.
+        let use_operator = route_plan.use_operator || contracted_psi;
         let route_choice = route_plan.choice();
         let route_reason = route_plan.reason;
         log::debug!(
