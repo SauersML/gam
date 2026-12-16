@@ -2,7 +2,6 @@ pub mod bivariate_normal;
 pub mod categorical;
 mod double_double;
 pub mod edm_row;
-pub mod fast_channel;
 pub mod fractional_rank;
 pub mod gaussian_reciprocal;
 pub mod jet_scalar;
