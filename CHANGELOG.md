@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **The standard fit was reviewed for wrong answers.** These results change:
+  - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
+    constraints bind. Smoothing-corrected predictions beside a parametric covariate used the
+    solver's internal columns, and an improper posterior could be certified as proper when the
+    curvature was above about 1e6. A Gaussian response of size 1e-7 lost its shape, and one of
+    size 1e9 was refused: the fit now runs in the response's own units.
+  - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
+    smooths each was 25% too small, with 20 smooths 38%.
+  - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit
+    slope was off by 8% to 68%. A link mixture with a logit part keeps its upper tail, and the
+    beta-logistic mean is right when the link is close to probit.
+  - *`reml_score`* is in the units of the response for every Gaussian fit, and the score that
+    compares models charges the unpenalized directions once, so a difference between two models
+    no longer changes with the units of the response or of a covariate.
+  - *Stacking weights* no longer end in `NumericalFailure` next to their optimum.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`

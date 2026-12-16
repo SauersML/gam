@@ -1029,21 +1029,16 @@ pub(crate) fn certify_fitted_identified_rank(
             });
         }
         // Observed information is the Fisher weight plus a residual term, which a
-        // canonical link does not have.
-        let fisher_over_step = if pirls.finalweights == pirls.solveweights {
-            let weights_at = |side: f64| {
-                let mut eta = &eta_motion * side;
-                eta += &pirls.final_eta;
-                fisher_weights_at(&eta).map_err(|error| {
-                    EstimationError::RemlOptimizationFailed(format!(
-                        "the outer certificate's Newton step can leave the mean's domain: {error}"
-                    ))
-                })
-            };
-            Some([weights_at(-1.0)?, weights_at(0.0)?, weights_at(1.0)?])
-        } else {
-            None
+        // canonical link does not have. A step that ends outside the mean's domain has
+        // no weight there, so its rows are bounded to first order as well.
+        let weights_at = |side: f64| {
+            let mut eta = &eta_motion * side;
+            eta += &pirls.final_eta;
+            fisher_weights_at(&eta).ok()
         };
+        let fisher_over_step = (pirls.finalweights == pirls.solveweights)
+            .then(|| Some([weights_at(-1.0)?, weights_at(0.0)?, weights_at(1.0)?]))
+            .flatten();
         eta_motion.zip_mut_with(&pirls.solve_c_array, |motion, derivative| {
             *motion *= derivative.abs();
         });
