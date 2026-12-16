@@ -444,7 +444,6 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
     eval_mode: EvalMode,
 ) -> Result<CustomFamilyJointHyperOwnedResult, CustomFamilyError> {
     let penalty_counts = validate_blockspecs(specs)?;
-    let has_psi_derivatives = !hyper_layout.is_empty();
     let eval_options = derivative_quality_options(options, !hyper_layout.is_empty());
     let eval_result = evaluate_custom_family_hyper_internal(
         family,
