@@ -296,6 +296,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         };
         let d = data.ncols();
         let length_scale_sq = spec.length_scale * spec.length_scale;
+        let kernel = ThinPlateKernel::new(d);
         let shared_data = shared_owned_data_matrix(data, &workspace.cache);
         let kernel_fn = move |data_row: &[f64], center_row: &[f64]| -> f64 {
             let mut dist2 = 0.0;
@@ -303,7 +304,8 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 let delta = data_row[axis] - center_row[axis];
                 dist2 += delta * delta;
             }
-            thin_plate_kernel_from_dist2(dist2 / length_scale_sq, d)
+            kernel
+                .eval(dist2 / length_scale_sq)
                 .expect("validated thin-plate inputs should not fail")
         };
         let base_op = ChunkedKernelDesignOperator::new(
@@ -3366,16 +3368,7 @@ pub(crate) fn build_thin_plate_penalty_matrices(
     let kernel_cols = kernel_transform.ncols();
     let poly_cols = thin_plate_polynomial_basis_dimension(d);
     let total_cols = kernel_cols + poly_cols;
-    let mut omega = Array2::<f64>::zeros((k, k));
-    let length_scale_sq = length_scale * length_scale;
-    fill_symmetric_from_row_kernel(&mut omega, |i, j| {
-        let mut dist2 = 0.0;
-        for c in 0..d {
-            let delta = centers[[i, c]] - centers[[j, c]];
-            dist2 += delta * delta;
-        }
-        thin_plate_kernel_from_dist2(dist2 / length_scale_sq, d)
-    })?;
+    let omega = ThinPlateKernel::new(d).center_matrix(centers, length_scale)?;
     let omega_constrained = {
         let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[kernel_transform.clone()]);
         // `kernel_transform` spans the side-constraint nullspace, so the
@@ -3455,7 +3448,7 @@ mod thin_plate_function_metric_tests {
                     delta * delta
                 })
                 .sum();
-            thin_plate_kernel_from_dist2(dist2, d)
+            ThinPlateKernel::new(d).eval(dist2)
         })
         .expect("thin-plate center kernel");
         let center_kernel = fast_ab(&omega, &kernel_transform);

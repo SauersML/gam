@@ -749,33 +749,33 @@ fn test_knot_generation_uniform() {
 #[test]
 fn test_thin_plate_kernel_matches_dimensionspecific_forms() {
     let dist2 = 4.0;
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(dist2, 1).unwrap(), 8.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(1).eval(dist2).unwrap(), 8.0);
     assert_abs_diff_eq!(
-        thin_plate_kernel_from_dist2(dist2, 2).unwrap(),
+        ThinPlateKernel::new(2).eval(dist2).unwrap(),
         0.5 * dist2 * dist2.ln(),
         epsilon = 1e-12
     );
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(dist2, 3).unwrap(), -2.0);
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(0.0, 3).unwrap(), 0.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(3).eval(dist2).unwrap(), -2.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(3).eval(0.0).unwrap(), 0.0);
 
     // d=4: general kernel with m=3, power = 2*3-4 = 2, d even & m>=d/2
-    let val4 = thin_plate_kernel_from_dist2(dist2, 4).unwrap();
+    let val4 = ThinPlateKernel::new(4).eval(dist2).unwrap();
     assert!(val4.is_finite(), "d=4 kernel should be finite, got {val4}");
     assert_ne!(val4, 0.0, "d=4 kernel at dist2=4 should be nonzero");
 
     // d=5: m=3, power = 2*3-5 = 1 (odd) → c * r^1
-    let val5 = thin_plate_kernel_from_dist2(dist2, 5).unwrap();
+    let val5 = ThinPlateKernel::new(5).eval(dist2).unwrap();
     assert!(val5.is_finite(), "d=5 kernel should be finite, got {val5}");
 
     // d=19: m=10, power = 1 → c * r
-    let val19 = thin_plate_kernel_from_dist2(dist2, 19).unwrap();
+    let val19 = ThinPlateKernel::new(19).eval(dist2).unwrap();
     assert!(
         val19.is_finite(),
         "d=19 kernel should be finite, got {val19}"
     );
 
     // Zero distance always returns zero
-    assert_abs_diff_eq!(thin_plate_kernel_from_dist2(0.0, 7).unwrap(), 0.0);
+    assert_abs_diff_eq!(ThinPlateKernel::new(7).eval(0.0).unwrap(), 0.0);
 }
 
 #[test]

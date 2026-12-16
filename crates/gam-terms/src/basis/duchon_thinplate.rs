@@ -1749,18 +1749,8 @@ pub(crate) fn thin_plate_radial_reparam_from_centers(
     length_scale: f64,
     kernel_transform: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>), BasisError> {
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let mut omega = Array2::<f64>::zeros((k, k));
-    let length_scale_sq = length_scale * length_scale;
-    fill_symmetric_from_row_kernel(&mut omega, |i, j| {
-        let mut dist2 = 0.0;
-        for c in 0..d {
-            let delta = centers[[i, c]] - centers[[j, c]];
-            dist2 += delta * delta;
-        }
-        thin_plate_kernel_from_dist2(dist2 / length_scale_sq, d)
-    })?;
+    let omega =
+        ThinPlateKernel::new(centers.ncols()).center_matrix(centers, length_scale)?;
     let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[kernel_transform.clone()]);
     let omega_constrained = symmetrize_penalty(&kernel_gauge.restrict_penalty(&omega));
     thin_plate_radial_reparam_from_constrained_penalty(&omega_constrained)
@@ -2213,34 +2203,70 @@ fn select_thin_plate_knot_rows(
     Ok((selected, profile_builds))
 }
 
-#[inline(always)]
-pub(crate) fn thin_plate_kernel_from_dist2(
-    dist2: f64,
-    dimension: usize,
-) -> Result<f64, BasisError> {
-    if !dist2.is_finite() || dist2 < 0.0 {
-        crate::bail_invalid_basis!("thin-plate kernel distance must be finite and non-negative");
-    }
-    if dist2 == 0.0 {
-        return Ok(0.0);
-    }
-    match dimension {
-        // For d≤3, the minimum penalty order m=2 (biharmonic) suffices.
-        // Hand-optimized closed forms avoid the overhead of the general evaluator.
-        //   d=1:  r^3
-        //   d=2:  r^2 log(r)
-        //   d=3: -r
-        1 => Ok(dist2 * dist2.sqrt()),
-        2 => Ok(0.5 * dist2 * dist2.ln()),
-        3 => Ok(-dist2.sqrt()),
-        _ => {
-            // General case: choose the smallest penalty order m with 2m > d,
-            // i.e. m = floor(d/2) + 1, and evaluate via the Duchon polyharmonic
-            // kernel which handles arbitrary (m, d) combinations.
-            let m = dimension / 2 + 1;
-            let r = dist2.sqrt();
-            Ok(polyharmonic_kernel(r, (m) as f64, dimension))
+/// The canonical thin-plate kernel of one dimension, as a function of squared
+/// distance. Everything that depends on the dimension alone is evaluated when it
+/// is built, not once per pair of points.
+#[derive(Clone, Copy)]
+pub(crate) enum ThinPlateKernel {
+    /// `r³`, dimension 1.
+    Cubic,
+    /// `r² ln r`, dimension 2.
+    LogQuadratic,
+    /// `−r`, dimension 3.
+    Linear,
+    /// The polyharmonic kernel of the smallest order `m` with `2m > d`.
+    Polyharmonic(PolyharmonicBlockCoeff),
+}
+
+impl ThinPlateKernel {
+    pub(crate) fn new(dimension: usize) -> Self {
+        match dimension {
+            1 => Self::Cubic,
+            2 => Self::LogQuadratic,
+            3 => Self::Linear,
+            _ => Self::Polyharmonic(PolyharmonicBlockCoeff::new(
+                thin_plate_penalty_order(dimension) as f64,
+                dimension,
+            )),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval(&self, dist2: f64) -> Result<f64, BasisError> {
+        if !dist2.is_finite() || dist2 < 0.0 {
+            crate::bail_invalid_basis!(
+                "thin-plate kernel distance must be finite and non-negative"
+            );
+        }
+        if dist2 == 0.0 {
+            return Ok(0.0);
+        }
+        Ok(match self {
+            Self::Cubic => dist2 * dist2.sqrt(),
+            Self::LogQuadratic => 0.5 * dist2 * dist2.ln(),
+            Self::Linear => -dist2.sqrt(),
+            Self::Polyharmonic(block) => block.eval(dist2.sqrt()),
+        })
+    }
+
+    /// The symmetric matrix of kernel values between `centers`, with distances
+    /// measured in units of `length_scale`.
+    pub(crate) fn center_matrix(
+        &self,
+        centers: ArrayView2<'_, f64>,
+        length_scale: f64,
+    ) -> Result<Array2<f64>, BasisError> {
+        let k = centers.nrows();
+        let mut omega = Array2::<f64>::zeros((k, k));
+        fill_symmetric_from_row_kernel(&mut omega, |i, j| {
+            let mut dist2 = 0.0;
+            for c in 0..centers.ncols() {
+                let delta = centers[[i, c]] - centers[[j, c]];
+                dist2 += delta * delta;
+            }
+            self.eval(dist2 / (length_scale * length_scale))
+        })?;
+        Ok(omega)
     }
 }
 
@@ -2517,6 +2543,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     let data = data_centered.view();
     let knots = knots_centered.view();
 
+    let kernel = ThinPlateKernel::new(d);
     // [K | P]: radial basis evaluations data -> knots, then all TPS null-space
     // monomials of total degree < m.
     let mut basis = Array2::<f64>::zeros((n, k + poly_cols));
@@ -2534,23 +2561,14 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
                     let delta = data[[i, c]] - knots[[j, c]];
                     dist2 += delta * delta;
                 }
-                row[j] = thin_plate_kernel_from_dist2(dist2 / (length_scale * length_scale), d)?;
+                row[j] = kernel.eval(dist2 / (length_scale * length_scale))?;
             }
             Ok(())
         });
     kernel_result?;
 
     // Omega block on knots
-    let mut omega = Array2::<f64>::zeros((k, k));
-    let length_scale_sq = length_scale * length_scale;
-    fill_symmetric_from_row_kernel(&mut omega, |i, j| {
-        let mut dist2 = 0.0;
-        for c in 0..d {
-            let delta = knots[[i, c]] - knots[[j, c]];
-            dist2 += delta * delta;
-        }
-        thin_plate_kernel_from_dist2(dist2 / length_scale_sq, d)
-    })?;
+    let omega = kernel.center_matrix(knots, length_scale)?;
 
     // Enforce TPS side-constraint P(knots)^T α = 0 by projecting onto
     // the nullspace of P(knots)^T.
@@ -4191,11 +4209,11 @@ mod gc_spectrum_diag_1757_tests {
     // the Gc spectrum for the #1757/#1689 repro sizes so CI can grep the shard
     // log. It uses the PRODUCTION knot selector (`select_thin_plate_knots`,
     // farthest-point) and the PRODUCTION thin-plate kernel
-    // (`thin_plate_kernel_from_dist2`), so the spectrum matches what the real
+    // (`ThinPlateKernel`), so the spectrum matches what the real
     // basis builder forms (the polynomial-null constraint Z removes only 3 dims
     // and cannot create or erase a spectral cliff, so the raw KᵀK Gram answers
     // the redundancy-tail question).
-    use super::{select_thin_plate_knots, thin_plate_kernel_from_dist2};
+    use super::{ThinPlateKernel, select_thin_plate_knots};
     use crate::basis::default_num_centers;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
@@ -4237,7 +4255,7 @@ mod gc_spectrum_diag_1757_tests {
                 let dx = x[[i, 0]] - knots[[c, 0]];
                 let dy = x[[i, 1]] - knots[[c, 1]];
                 let d2 = dx * dx + dy * dy;
-                kdes[[i, c]] = thin_plate_kernel_from_dist2(d2, 2).expect("kernel");
+                kdes[[i, c]] = ThinPlateKernel::new(2).eval(d2).expect("kernel");
             }
         }
         let gc = kdes.t().dot(&kdes); // kk x kk design Gram
