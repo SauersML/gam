@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A search with smoothing parameters at their lower bound keeps its best point.** With two or
+  more of them held there, each accepted step lowered the criterion but was not recorded, so a
+  search that had to stop resumed from its start. A Gaussian fit with four penalties went back to
+  a criterion of -12888.11 after it had reached -13001.93, twice, and was refused. Such steps now
+  follow the same rule as all others.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
