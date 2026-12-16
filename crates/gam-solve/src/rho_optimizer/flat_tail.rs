@@ -1,4 +1,4 @@
-//! Whether a certified point sits on a tail the criterion falls from.
+//! Whether a point the search stopped at sits on a tail the criterion falls from.
 //!
 //! Towards `λ_k → ∞` and towards `λ_k → 0` the criterion levels off:
 //! `V = V_∞ + c·e^{−ρ_k}` at the heavy end ([`rail_face`](super::rail_face)), and the
@@ -10,7 +10,8 @@
 //! falls by hundreds on the way in.
 //!
 //! The local model cannot tell the two signs apart, so the criterion has to: walk every
-//! level coordinate inward together until each shows its sign.
+//! level coordinate inward together until each shows its sign. A refused point is asked the
+//! same question about its railed coordinates, whose slope may already show (#2392).
 
 use super::run::{OuterConfig, outer_dominance_band, outer_model_domain_bounds_template};
 use super::{OuterEvalOrder, OuterObjective, OuterResult};
@@ -19,23 +20,23 @@ use ndarray::Array1;
 
 /// What [`walk_inward`] found.
 pub(super) enum FlatTail {
-    /// No coordinate is level, so nothing was evaluated.
-    NotLevel,
-    /// The criterion does not fall inward from the certified point.
+    /// The point's own model rises inward in every coordinate, so nothing was evaluated.
+    Rises,
+    /// The criterion does not fall inward from the point.
     Minimum,
-    /// The lowest state on the way in; its value is lower than the certified one by more
+    /// The lowest state on the way in; its value is lower than the point's own by more
     /// than the dominance band.
     Falls { rho: Array1<f64>, value: f64 },
 }
 
-/// Walk the level smoothing parameters of the certified point `result` inward.
+/// Walk the smoothing parameters of `result` inward, all of them or those in `among`.
 ///
-/// A coordinate is level when the point's own quadratic model changes the criterion by no
-/// more than the dominance band ([`outer_dominance_band`]) over one e-fold of `λ_k`. Inward
-/// is towards the farther end of its interval. All level coordinates move together, so the
-/// number of evaluations does not grow with their number. One leaves the walk once the
+/// A coordinate walks when the point's own quadratic model does not raise the criterion by
+/// more than the dominance band ([`outer_dominance_band`]) over one e-fold of `λ_k` inward,
+/// towards the farther end of its interval. All of them move together, so the number of
+/// evaluations does not grow with their number. One leaves the walk once the
 /// criterion rises inward by more than the band per e-fold, or at the end of its interval;
-/// the next trial has it back at its certified value. Once the criterion has fallen, the
+/// the next trial has it back where it was. Once the criterion has fallen, the
 /// walk goes on for as long as it keeps falling, so a search can start from near the lower
 /// basin and not from the edge of the tail.
 ///
@@ -43,30 +44,31 @@ pub(super) enum FlatTail {
 /// `b` is therefore still below `√b` half of `ln(1/b)` further in: that is the stride, and
 /// it cannot step over the place where the slope first shows.
 ///
-/// A trial the criterion refuses ends the walk. It says nothing about the certified point.
+/// A trial the criterion refuses ends the walk. It says nothing about the point.
 pub(super) fn walk_inward(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
     context: &str,
     result: &OuterResult,
+    among: Option<&[usize]>,
 ) -> Result<FlatTail, EstimationError> {
     let (rho, value) = (&result.rho, result.final_value);
     let Some(gradient) = result.final_gradient() else {
-        return Ok(FlatTail::NotLevel);
+        return Ok(FlatTail::Rises);
     };
     let (lower, upper) = outer_model_domain_bounds_template(config, rho.len());
     let level = outer_dominance_band(config, value, value);
     let mut walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
-        .filter(|&k| {
-            let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
-            gradient[k].abs() + 0.5 * curvature.abs() <= level
-                && lower[k].is_finite()
-                && upper[k].is_finite()
-        })
+        .filter(|k| among.is_none_or(|among| among.contains(k)))
+        .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
         .map(|k| (k, if rho[k] - lower[k] > upper[k] - rho[k] { -1.0 } else { 1.0 }))
+        .filter(|&(k, inward)| {
+            let curvature = result.final_hessian.as_ref().map_or(0.0, |h| h[[k, k]]);
+            inward * gradient[k] + 0.5 * curvature <= level
+        })
         .collect();
     if walking.is_empty() {
-        return Ok(FlatTail::NotLevel);
+        return Ok(FlatTail::Rises);
     }
     let stride = (-0.5 * level.ln()).max(1.0);
     let mut reach = 0.0;
@@ -82,7 +84,7 @@ pub(super) fn walk_inward(
             Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
             _ => {
                 log::debug!(
-                    "[CERTIFICATE] {context}: the walk inward from the level coordinates \
+                    "[CERTIFICATE] {context}: the walk inward along the coordinates \
                      {walking:?} stopped {reach:.1} e-folds in, where the criterion refused"
                 );
                 break;
