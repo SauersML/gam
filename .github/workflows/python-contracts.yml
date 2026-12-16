@@ -19,7 +19,7 @@ on:
   # was measured 276 commits before it was read. A surface nobody schedules is a
   # surface that goes dark without anything turning red.
   schedule:
-    - cron: '0 */12 * * *'
+    - cron: '0 12 * * *'
   workflow_dispatch:
   pull_request:
     paths:
@@ -367,7 +367,7 @@ jobs:
         # the xdist worker rather than raising in it, and the last completed run
         # had 26 timeouts — so this job now expects ~26 worker deaths as normal
         # operation. Whatever xdist's unconfigured default does on the Nth crash,
-        # an unattended 12-hourly job must not be one version bump away from
+        # an unattended scheduled job must not be one version bump away from
         # aborting the suite partway and publishing a truncated inventory. 200 is
         # far above any plausible count while still bounding a true crash loop.
         #

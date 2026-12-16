@@ -2,10 +2,10 @@ name: Build and Release All
 
 on:
   schedule:
-    - cron: "41 */6 * * *"
+    - cron: "41 9 * * *"
   workflow_dispatch:
 
-# #2443/#2437: the every-2h schedule is the release-artifact record for the
+# #2443/#2437: the daily schedule is the release-artifact record for the
 # commit it ran on, so it is keyed on `github.sha` and never cancelled. Keyed on
 # `github.ref` with cancellation, any lane `workflow_dispatch` from `main` shares
 # the group and kills the scheduled build. Dispatches still supersede each other.
@@ -170,8 +170,9 @@ jobs:
           # Keep rustup/cargo shims owned by the toolchain setup step. Caching
           # ~/.cargo/bin can restore macOS runner rustup-init stubs over them.
           cache-bin: false
-          # Preserve successful dependency work even if a later step fails.
-          cache-on-failure: true
+          # sccache holds the compiled dependencies. Six target directories took
+          # 3 GB of the repository's 10 GB cache.
+          cache-targets: false
 
       - name: Verify Rust toolchain
         shell: bash
