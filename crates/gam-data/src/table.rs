@@ -470,20 +470,17 @@ pub fn project_encoded_to_schema(
     let n = inferred.values.nrows();
     let schema_byname = schema.by_name();
 
-    let mut column_kinds = Vec::<ColumnKindTag>::with_capacity(p);
-    let mut schema_cols = Vec::<SchemaColumn>::with_capacity(p);
+    let mut columns = Vec::<SchemaColumn>::with_capacity(p);
     let mut values = inferred.values;
 
     for j in 0..p {
         let name = &inferred.headers[j];
         let inferred_kind = inferred.column_kinds[j];
         let Some(sc) = schema_byname.get(name.as_str()) else {
-            column_kinds.push(inferred_kind);
-            schema_cols.push(inferred.schema.columns[j].clone());
+            columns.push(inferred.schema.columns[j].clone());
             continue;
         };
-        column_kinds.push(sc.kind);
-        schema_cols.push((*sc).clone());
+        columns.push((*sc).clone());
         match (sc.kind, inferred_kind) {
             (ColumnKindTag::Continuous | ColumnKindTag::Binary, ColumnKindTag::Categorical) => {
                 return Err(DataError::SchemaMismatch {
@@ -554,12 +551,5 @@ pub fn project_encoded_to_schema(
         }
     }
 
-    Ok(EncodedDataset {
-        headers: inferred.headers,
-        values,
-        schema: DataSchema {
-            columns: schema_cols,
-        },
-        column_kinds,
-    })
+    Ok(EncodedDataset::new(columns, values))
 }

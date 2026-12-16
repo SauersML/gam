@@ -557,58 +557,13 @@ const SCALED_BESSEL_K1_CHEBYSHEV: [f64; 24] = [
     0.000565154088568589,
 ];
 
-/// `Σ_k c_k y^k` with `y = 2/x`: the large-argument series ALONE, without the
-/// `e^{−x}/√x` envelope. Split out because a caller that wants `ln K_ν` must
-/// never form the envelope — `e^{−x}` underflows for `x > 745` while `ln K_ν`
-/// stays perfectly representable there (#4291). Both the value branch and the
-/// log branch read this one Horner fold, so they cannot drift apart.
-#[inline(always)]
-fn scaled_bessel_k_series(x: f64, coefficients: &[f64; 24]) -> f64 {
-    let y = 2.0 / x;
-    coefficients.iter().rev().fold(0.0, |acc, &c| acc * y + c)
-}
-
-/// `e^{−x}/√x · Σ_k c_k y^k` with `y = 2/x`, the common envelope of both
-/// large-argument branches. Kept in one place so `K₀` and `K₁` cannot drift
-/// apart in how they form it.
+/// `e^{−x}/√x · Σ_k c_k y^k` with `y = 2/x`, for arguments above 2. `K₀` and `K₁` differ only in
+/// their coefficients.
 #[inline(always)]
 fn scaled_bessel_k_large(x: f64, coefficients: &[f64; 24]) -> f64 {
-    (-x).exp() / x.sqrt() * scaled_bessel_k_series(x, coefficients)
-}
-
-/// `(ln K₁(x), K₀(x)/K₁(x))` for `x > 0`, formed so that neither piece is
-/// computed through a value that overflows or underflows anywhere in the legal
-/// log-strength domain `x ∈ [ε·e^{−700}, ε·e^{+700}]` (#4291).
-///
-/// * `x > 2`: `K_ν(x) = e^{−x} x^{−1/2} S_ν(2/x)`, so
-///   `ln K₁ = −x − ½ln x + ln S₁` and `K₀/K₁ = S₀/S₁`. The envelope cancels in
-///   the ratio and never appears in the logarithm, which is why the pair is
-///   derived here rather than from [`bessel_k0_stable`] / [`bessel_k1_stable`]:
-///   past `x ≈ 745` both of those are exactly `0` and their logarithm and ratio
-///   carry no digits at all.
-/// * `x ≤ 2`: the ascending series already returns `K₀` and `K₁` with full
-///   relative accuracy (`K₁ ~ 1/x` and `K₀ ~ −ln(x/2) − γ` as `x → 0⁺`, both
-///   representable down to the smallest legal `x`), so the logarithm and the
-///   ratio are taken directly.
-///
-/// The two branches meet at `x = 2`, where the Chebyshev fit and the ascending
-/// series agree to the accuracy pinned by
-/// `bessel_k_branch_crossover_has_no_step`.
-pub(crate) fn log_bessel_k1_and_k0_over_k1(x: f64) -> (f64, f64) {
-    assert!(
-        x.is_finite() && x > 0.0,
-        "log_bessel_k1_and_k0_over_k1 requires a finite x > 0; got {x}"
-    );
-    if x <= 2.0 {
-        let (k0, k1) = bessel_k0_k1_small_series(x);
-        return (k1.ln(), k0 / k1);
-    }
-    let series_k0 = scaled_bessel_k_series(x, &SCALED_BESSEL_K0_CHEBYSHEV);
-    let series_k1 = scaled_bessel_k_series(x, &SCALED_BESSEL_K1_CHEBYSHEV);
-    (
-        -x - 0.5 * x.ln() + series_k1.ln(),
-        series_k0 / series_k1,
-    )
+    let y = 2.0 / x;
+    let series = coefficients.iter().rev().fold(0.0, |acc, &c| acc * y + c);
+    (-x).exp() / x.sqrt() * series
 }
 
 // The modified Bessel functions of the second kind have a pole at the origin:
