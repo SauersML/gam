@@ -1,5 +1,5 @@
 //! Tails of the binomial and beta-binomial counts at a cost that does not grow
-//! with the number of trials.
+//! with the number of trials, and of the negative-binomial count.
 //!
 //! For `K | p ~ Binomial(m, p)` the event `K ≤ k` has probability
 //! `P(B > p)` with `B ~ Beta(k + 1, m − k)`, so with an independent
@@ -181,6 +181,13 @@ fn count_tails(k: f64, trials: f64, law: SuccessLaw) -> (f64, f64) {
     }
 }
 
+/// `P(K ≤ k)` for a negative-binomial count with mean `mu` and dispersion `theta`:
+/// the probability that a `Beta(theta, k + 1)` variable is below
+/// `theta/(theta + mu)`.
+pub(super) fn negative_binomial_cdf(k: f64, mu: f64, theta: f64) -> f64 {
+    sign_tails(&[k + 1.0], &[theta], ((k + 1.0) / mu).ln()).1
+}
+
 /// The smallest `k` with `P(K ≤ k) ≥ p_lo` and the smallest with
 /// `P(K > k) ≤ 1 − p_hi`, for a count of `trials ≥ 1` with the given mean and
 /// variance. `None` when a tail does not evaluate.
@@ -274,6 +281,23 @@ mod tests {
                 let (_, above) = count_tails(k, m, SuccessLaw::Beta { a: 1.0, b: 2.0 });
                 let want = rest * ((m - k + 1.0) / (m + 2.0));
                 assert!((above - want).abs() < 1.0e-14, "ramp, m = {m}, k = {k}: {above}");
+            }
+        }
+    }
+
+    /// `K > k` when fewer than `theta` of the first `k + theta` trials succeed.
+    #[test]
+    fn negative_binomial_tails_match_closed_forms() {
+        for mu in [3.0_f64, 1.0e4, 1.0e9] {
+            for share in [0.1, 1.0, 4.0] {
+                let count = (share * mu).floor() + 1.0;
+                let geometric = (-count * mu.recip().ln_1p()).exp();
+                let got = negative_binomial_cdf(count - 1.0, mu, 1.0);
+                assert!((got - (1.0 - geometric)).abs() < 1.0e-13, "θ = 1, μ = {mu}: {got}");
+                let missed = (-count * (2.0 / mu).ln_1p()).exp();
+                let above = missed * (1.0 + count * (2.0 / (2.0 + mu)));
+                let got = negative_binomial_cdf(count - 1.0, mu, 2.0);
+                assert!((got - (1.0 - above)).abs() < 1.0e-13, "θ = 2, μ = {mu}: {got}");
             }
         }
     }

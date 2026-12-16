@@ -35,7 +35,8 @@
   band for a new row's observed proportion walked every count from zero to the number of trials, so
   its cost grew with the trials without limit. Above about a thousand trials the tails now come from
   a short sum. The edges are the same. The Tweedie band sums over the square root of the expected
-  number of jumps where it summed over all of them.
+  number of jumps where it summed over all of them. A negative-binomial band is right at counts of
+  a million and more, where its distribution function was off by a percent near the median.
 
 - **Simultaneous bands keep the spread of a contrast that cancels.** With fewer curve points than
   coefficients the band was read off `C V C'`. Where the coefficients share a large variance that the

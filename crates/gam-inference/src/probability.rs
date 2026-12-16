@@ -314,11 +314,18 @@ pub fn inverse_gaussian_moment_matched_interval(
 /// (`Var = μ + μ²/θ`) at the integer count `k ≥ 0`:
 /// `P(Y ≤ k) = I_{θ/(θ+μ)}(θ, k+1)`, the regularized incomplete beta. Increasing
 /// in `k`; `P(Y ≤ 0) = (θ/(θ+μ))^θ` is the zero mass.
-#[inline]
-fn negative_binomial_cdf_at(k: f64, theta: f64, prob: f64) -> f64 {
-    // `prob ∈ (0, 1)`; `beta_reg` requires its last argument in [0, 1].
-    beta_reg(theta, k + 1.0, prob.clamp(0.0, 1.0))
+fn negative_binomial_cdf_at(k: f64, mu: f64, theta: f64) -> f64 {
+    if theta.min(k + 1.0) > CONTINUED_FRACTION_SHAPES {
+        beta_binomial::negative_binomial_cdf(k, mu, theta)
+    } else {
+        beta_reg(theta, k + 1.0, theta / (theta + mu))
+    }
 }
+
+/// `beta_reg` ends its continued fraction after 140 steps. It needs about 80 when
+/// the smaller shape is this, and more than 500 at a million, where it is wrong by
+/// a percent.
+const CONTINUED_FRACTION_SHAPES: f64 = 1000.0;
 
 /// `2⁵³`, the magnitude below which every integer is representable as an `f64`.
 const EXACT_INTEGER_LIMIT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64;
@@ -409,8 +416,7 @@ pub(crate) fn negative_binomial_quantile(p: f64, mu: f64, theta: f64) -> f64 {
     if mu == 0.0 {
         return 0.0;
     }
-    let prob = theta / (theta + mu); // P(success) ∈ (0, 1); mean = θ(1−prob)/prob = μ
-    let cdf = |k: f64| negative_binomial_cdf_at(k, theta, prob);
+    let cdf = |k: f64| negative_binomial_cdf_at(k, mu, theta);
 
     // The zero atom already covers the requested lower-tail mass on low-mean
     // counts (the common right-skewed case), so short-circuit before bracketing.
@@ -576,9 +582,7 @@ impl CountPredictive {
         }
         match self {
             Self::Poisson { mu } => poisson_cdf_at(k, mu),
-            Self::NegativeBinomial { mu, theta } => {
-                negative_binomial_cdf_at(k, theta, theta / (theta + mu))
-            }
+            Self::NegativeBinomial { mu, theta } => negative_binomial_cdf_at(k, mu, theta),
         }
     }
 
@@ -1925,6 +1929,15 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `I_{1/2}(a, a) = 1/2` for every `a`.
+    #[test]
+    fn negative_binomial_cdf_holds_at_every_count() {
+        for theta in [5.0, 1.0e3, 2.0e3, 1.0e6, 1.0e8, 1.0e12] {
+            let half = negative_binomial_cdf_at(theta - 1.0, theta, theta);
+            assert!((half - 0.5).abs() < 1.0e-12, "θ = μ = k + 1 = {theta}: {half}");
         }
     }
 
