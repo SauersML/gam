@@ -4,7 +4,7 @@ use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::utils::{
     CertifiedSpdFactor, certified_spd_factorize, validate_finite_symmetric_matrix,
 };
-use ndarray::{Array1, Array2, s};
+use ndarray::{Array1, Array2, Axis, s};
 use std::ops::Range;
 
 /// Approximate leave-one-out diagnostics of a model with B local coordinates in each row.
@@ -68,6 +68,9 @@ pub type AloRowProgram = Box<dyn Fn(usize) -> Result<AloRowGeometry, String> + S
 /// but does NOT require W_i⁻¹, which is critical when W_i is singular
 /// (e.g. at boundary observations in survival models).
 /// For B = 1 this reduces to the classical scalar ALO formula.
+///
+/// Where `H − X_iᵀ W_i X_i` is not positive definite, the quadratic has no minimum without the row,
+/// and the diagnostics are refused. A row's leverage alone does not show it when B > 1.
 pub struct MultiBlockAloInput<'a> {
     /// Number of observations.
     pub n_obs: usize,
@@ -128,11 +131,9 @@ pub fn compute_multiblock_alo(
     let (chunk_size, max_concurrent_chunks) = multiblock_alo_parallel_plan(p_tot, b, n);
     let chunk_starts: Vec<usize> = (0..n).step_by(chunk_size).collect();
 
-    // Each Rayon worker owns its small B×B/B-vector scratch buffers via
-    // `map_init`, avoiding cross-thread mutation and avoiding per-observation
-    // allocations.  The much larger Q panels are bounded by the parallel chunk
-    // size and by wave-level concurrency, so at most roughly one global memory
-    // budget worth of p_total × chunk_len panels can be live across workers.
+    // The Q panels are bounded by the parallel chunk size and by wave-level
+    // concurrency, so at most roughly one global memory budget worth of
+    // p_total × chunk_len panels can be live across workers.
     let mut diagnostics = MultiBlockAloDiagnostics {
         eta_tilde: Vec::with_capacity(n),
         leverage: Array1::zeros(n),
@@ -142,13 +143,9 @@ pub fn compute_multiblock_alo(
     for chunk_wave in chunk_starts.chunks(max_concurrent_chunks) {
         let wave = chunk_wave
             .par_iter()
-            .map_init(
-                || MultiBlockAloScratch::new(b),
-                |scratch, &chunk_start| {
-                    let chunk_end = (chunk_start + chunk_size).min(n);
-                    compute_multiblock_alo_chunk(input, &factor, chunk_start, chunk_end, scratch)
-                },
-            )
+            .map(|&start| {
+                compute_multiblock_alo_chunk(input, &factor, start, (start + chunk_size).min(n))
+            })
             .collect::<Result<Vec<_>, EstimationError>>()?;
         for (&start, chunk) in chunk_wave.iter().zip(wave) {
             let rows = s![start..start + chunk.leverage.len()];
@@ -282,41 +279,11 @@ fn multiblock_alo_parallel_plan(
     (budget_obs.min(n_obs), max_concurrent_chunks)
 }
 
-struct MultiBlockAloScratch {
-    a_i: Vec<f64>,
-    wa: Vec<f64>,
-    imwa: Vec<f64>,
-    perm_imwa: Vec<usize>,
-    delta_eta: Vec<f64>,
-    rhs_buf: Vec<f64>,
-    w_flat: Vec<f64>,
-    lu_scratch: Vec<f64>,
-    original_rhs: Vec<f64>,
-}
-
-impl MultiBlockAloScratch {
-    fn new(b: usize) -> Self {
-        let bb_sz = b * b;
-        Self {
-            a_i: vec![0.0f64; bb_sz],
-            wa: vec![0.0f64; bb_sz],
-            imwa: vec![0.0f64; bb_sz],
-            perm_imwa: vec![0usize; b],
-            delta_eta: vec![0.0f64; b],
-            rhs_buf: vec![0.0f64; b],
-            w_flat: vec![0.0f64; bb_sz],
-            lu_scratch: vec![0.0f64; b],
-            original_rhs: vec![0.0f64; b],
-        }
-    }
-}
-
 fn compute_multiblock_alo_chunk(
     input: &MultiBlockAloInput,
     factor: &CertifiedSpdFactor<'_>,
     chunk_start: usize,
     chunk_end: usize,
-    scratch: &mut MultiBlockAloScratch,
 ) -> Result<MultiBlockAloDiagnostics, EstimationError> {
     let b = input.coordinate_designs.len();
     let p_tot = input.penalized_hessian.nrows();
@@ -365,110 +332,35 @@ fn compute_multiblock_alo_chunk(
             observed_hessian,
             coordinate_values,
         } = alo_row_geometry(input, i)?;
-        for (flat, &value) in scratch.w_flat.iter_mut().zip(&observed_hessian) {
-            *flat = value;
-        }
-
-        // --- Assemble A_i = X_i H⁻¹ X_iᵀ  (B × B), row-major flat. ---
-        for a in 0..b {
-            let x_a = &design_chunks[a];
-            let p_a = x_a.ncols();
-            let off_a = input.coordinate_coefficient_ranges[a].start;
-            let xa_row = x_a.row(local_i);
-            for bb in 0..b {
-                let q_bb = &q_blocks[bb];
-                let mut dot = 0.0f64;
-                for k in 0..p_a {
-                    dot += xa_row[k] * q_bb[(off_a + k, local_i)];
-                }
-                scratch.a_i[a * b + bb] = dot;
-            }
-        }
-
-        // diag(A_i): the coordinate-wise posterior predictive variance
-        // x_dᵀ H⁻¹ x_d (unit dispersion), captured before A_i is consumed by
-        // the deletion algebra below. Clamped at zero: A_i is a Gram diagonal
-        // of the SPD-certified H⁻¹, so a negative entry is pure roundoff.
-        let mut pred_var = Array1::<f64>::zeros(b);
-        for d in 0..b {
-            pred_var[d] = scratch.a_i[d * b + d].max(0.0);
-        }
-        predictive_variance.push(pred_var);
-
-        // WA = W_i · A_i (row-major), whose trace is that of H_ii = A_i W_i.
-        mat_mul_flat(&scratch.w_flat, &scratch.a_i, &mut scratch.wa, b);
-        leverage[local_i] = (0..b).map(|d| scratch.wa[d * b + d]).sum();
-
-        for r in 0..b {
-            for c in 0..b {
-                let idx = r * b + c;
-                let id = if r == c { 1.0 } else { 0.0 };
-                scratch.imwa[idx] = id - scratch.wa[idx];
-            }
-        }
-
-        // A singular frozen-H deletion system is diagnostic information, not a
-        // request to alter the estimand with a local ridge. The uncertainty in
-        // `I - product` is governed by the magnitudes of the two multiplicands,
-        // even when their product cancels the identity almost completely. A
-        // tolerance scaled only by the already-cancelled matrix would erase
-        // exactly the information needed to recognize unit deletion leverage.
-        let imwa_tolerance =
-            identity_minus_product_lu_tolerance(&scratch.w_flat, &scratch.a_i, &scratch.wa, b)?;
-        if !lu_factor_in_place(&mut scratch.imwa, &mut scratch.perm_imwa, b, imwa_tolerance) {
+        // A_i = X_i H⁻¹ X_iᵀ, whose diagonal is the posterior variance of the coordinates.
+        let gram = Array2::from_shape_fn((b, b), |(row, column)| {
+            let coefficients = input.coordinate_coefficient_ranges[row].clone();
+            let design = design_chunks[row].row(local_i);
+            design.dot(&q_blocks[column].slice(s![coefficients, local_i]))
+        });
+        predictive_variance.push(gram.diag().mapv(|value| value.max(0.0)));
+        let Some((shift, trace)) = delete_row(&gram, &observed_hessian, &nll_score, p_tot) else {
             return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO deletion system I-WA is singular at row {i}; local pivot allowance {imwa_tolerance:.6e}, leverage trace {:.6e}",
-                leverage[local_i]
+                "leave-one-out diagnostics: without row {i} the quadratic approximation of the fit \
+                 has no minimum (leverage {:.6})",
+                gram.dot(&observed_hessian).diag().sum()
             )));
-        }
-
-        // v_i = (I - W A)⁻¹ s_i  -- solve into rhs_buf.
-        for (rhs, &score) in scratch.rhs_buf.iter_mut().zip(&nll_score) {
-            *rhs = score;
-        }
-        if let Err(failure) = solve_identity_minus_product_in_place(
-            &scratch.imwa,
-            &scratch.perm_imwa,
-            &scratch.wa,
-            &mut scratch.rhs_buf,
-            &mut scratch.lu_scratch,
-            &mut scratch.original_rhs,
-            imwa_tolerance,
-            b,
-        ) {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO deletion solve I-WA failed backward-error certification at row {i}: residual {:.6e}, allowance {:.6e}",
-                failure.residual_norm, failure.allowance
-            )));
-        }
-        // delta_eta = A_i · v_i
-        for r in 0..b {
-            let mut acc = 0.0f64;
-            let row_off = r * b;
-            for k in 0..b {
-                acc += scratch.a_i[row_off + k] * scratch.rhs_buf[k];
-            }
-            scratch.delta_eta[r] = acc;
-        }
+        };
+        leverage[local_i] = trace;
 
         let mut corrected = coordinate_values;
         for d in 0..b {
-            corrected[d] += scratch.delta_eta[d];
-            if !scratch.delta_eta[d].is_finite() || !corrected[d].is_finite() {
+            corrected[d] += shift[d];
+            if !corrected[d].is_finite() {
                 return Err(EstimationError::InvalidInput(format!(
                     "multi-block ALO correction is non-finite at row {i}, coordinate {d}: delta={}, corrected={}",
-                    scratch.delta_eta[d], corrected[d]
+                    shift[d], corrected[d]
                 )));
             }
         }
         eta_tilde.push(corrected);
 
-        let cook = nll_score
-            .iter()
-            .zip(&scratch.delta_eta)
-            .map(|(score, delta)| score * delta)
-            .sum::<f64>()
-            .powi(2);
+        let cook = nll_score.dot(&shift).powi(2);
         if !cook.is_finite() {
             return Err(EstimationError::InvalidInput(format!("multi-block ALO Cook influence is non-finite at row {i}: {cook}")));
         }
@@ -483,238 +375,68 @@ fn compute_multiblock_alo_chunk(
     })
 }
 
-/// B × B row-major matmul: out = a · b.
-#[inline]
-fn mat_mul_flat(a: &[f64], b_mat: &[f64], out: &mut [f64], b: usize) {
-    for r in 0..b {
-        let ar = r * b;
-        let or = r * b;
-        for c in 0..b {
-            let mut acc = 0.0f64;
-            for k in 0..b {
-                acc += a[ar + k] * b_mat[k * b + c];
-            }
-            out[or + c] = acc;
-        }
-    }
-}
-
-/// Pivot allowance for a row-major `I - left * right` local system.
+/// `A·(I − W·A)⁻¹·s` and the leverage `tr(W·A)` of a row with the Gram `A = X_i·H⁻¹·X_iᵀ`, the
+/// observed Hessian `W` and the score `s`. The entries of `A` are sums of `terms` products.
 ///
-/// The scale is `max(||I-left*right||_inf,
-/// 1 + || |left||right| ||_inf)`: the second operand-derived term is the
-/// magnitude envelope before cancellation, while the first retains the actual
-/// operator scale when it is larger. Forming every product entry takes at most
-/// `2B` rounded multiply/add operations and subtracting it from the identity
-/// takes one more. The LU term accounts for the division/multiply/subtract chain
-/// along at most `B` partial-pivoting elimination stages. The resulting bound
-/// cannot collapse merely because `left * right` rounded close to the identity.
-fn identity_minus_product_lu_tolerance(
-    left: &[f64],
-    right: &[f64],
-    product: &[f64],
-    b: usize,
-) -> Result<f64, EstimationError> {
-    let expected_len = b.checked_mul(b).ok_or_else(|| EstimationError::InvalidInput(format!(
-        "multi-block ALO local deletion dimension B={b} overflows the square matrix size"
-    )))?;
-    for (name, actual_len) in [
-        ("left operand", left.len()),
-        ("right operand", right.len()),
-        ("precomputed product", product.len()),
-    ] {
-        if actual_len != expected_len {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO local deletion {name} has length {actual_len}, expected B*B={expected_len} for B={b}"
-            )));
-        }
+/// With `A = L·Lᵀ` the shift is `L·C⁻¹·Lᵀ·s` for the symmetric `C = I − Lᵀ·W·L`, which is positive
+/// definite exactly where `H − X_iᵀ·W·X_i` is. `None` where it is not, or not by more than the
+/// rounding of its terms: the point the formula gives is then a saddle.
+fn delete_row(
+    gram: &Array2<f64>,
+    hessian: &Array2<f64>,
+    score: &Array1<f64>,
+    terms: usize,
+) -> Option<(Array1<f64>, f64)> {
+    let size = score.len();
+    // Two coordinates can read the same design row, so `A` may be singular.
+    let growth = accumulation_growth(terms + 5 * size + 2);
+    let root = lower_root(gram, |column| growth * gram[[column, column]]);
+    let taken = root.t().dot(&hessian.dot(&root));
+    let largest = root.mapv(f64::abs);
+    let largest = largest.t().dot(&hessian.mapv(f64::abs).dot(&largest)).sum_axis(Axis(1));
+    let rounding = growth * (1.0 + largest.fold(0.0_f64, |most, &sum| most.max(sum)));
+    let system = lower_root(&(Array2::eye(size) - &taken), |_| rounding);
+    if !system.diag().iter().all(|&pivot| pivot > 0.0) {
+        return None;
     }
-
-    let mut operand_envelope_inf = 0.0_f64;
-    let mut system_norm_inf = 0.0_f64;
-    for row in 0..b {
-        let mut operand_row_envelope = 1.0_f64;
-        let mut system_row_norm = 0.0_f64;
-        for column in 0..b {
-            let mut product_entry_envelope = 0.0_f64;
-            for inner in 0..b {
-                product_entry_envelope +=
-                    left[row * b + inner].abs() * right[inner * b + column].abs();
-            }
-            operand_row_envelope += product_entry_envelope;
-            let identity = if row == column { 1.0 } else { 0.0 };
-            system_row_norm += (identity - product[row * b + column]).abs();
-        }
-        operand_envelope_inf = operand_envelope_inf.max(operand_row_envelope);
-        system_norm_inf = system_norm_inf.max(system_row_norm);
+    let mut solved = root.t().dot(score);
+    for i in 0..size {
+        let known = system.slice(s![i, ..i]).dot(&solved.slice(s![..i]));
+        solved[i] = (solved[i] - known) / system[[i, i]];
     }
-
-    let formation_operations = b.saturating_mul(2).saturating_add(1);
-    let elimination_operations = b.saturating_mul(3);
-    let backward_error_scale = operand_envelope_inf.max(system_norm_inf);
-    Ok(
-        (accumulation_growth(formation_operations) + accumulation_growth(elimination_operations))
-            * backward_error_scale,
-    )
+    for i in (0..size).rev() {
+        let known = system.slice(s![i + 1.., i]).dot(&solved.slice(s![i + 1..]));
+        solved[i] = (solved[i] - known) / system[[i, i]];
+    }
+    Some((root.dot(&solved), taken.diag().sum()))
 }
 
-/// LU-decompose a B × B row-major matrix in place with partial pivoting and
-/// physical row swaps. Returns false if any pivot is within the caller's
-/// scale-aware backward-error allowance.
-/// On success, `m` holds L (strict lower, unit diag implicit) and U (upper, diag
-/// included); `perm[k]` records the original-row index that ended up in physical
-/// row k after pivoting.
-fn lu_factor_in_place(m: &mut [f64], perm: &mut [usize], b: usize, pivot_tolerance: f64) -> bool {
-    for i in 0..b {
-        perm[i] = i;
-    }
-    for col in 0..b {
-        // Partial pivot on column `col` over physical rows `[col..b]`.
-        let mut max_val = m[col * b + col].abs();
-        let mut max_idx = col;
-        for row in (col + 1)..b {
-            let v = m[row * b + col].abs();
-            if v > max_val {
-                max_val = v;
-                max_idx = row;
-            }
-        }
-        if !max_val.is_finite() || max_val <= pivot_tolerance {
-            return false;
-        }
-        if max_idx != col {
-            // Physically swap rows `col` and `max_idx` (full row, all columns).
-            for k in 0..b {
-                m.swap(col * b + k, max_idx * b + k);
-            }
-            perm.swap(col, max_idx);
-        }
-        let pivot = m[col * b + col];
-        for row in (col + 1)..b {
-            let factor = m[row * b + col] / pivot;
-            m[row * b + col] = factor; // store L below diag
-            for k in (col + 1)..b {
-                let upd = factor * m[col * b + k];
-                m[row * b + k] -= upd;
+/// The lower triangular `L` with `L·Lᵀ = matrix`, read from the lower triangle. A pivot that is not
+/// above its `floor` is zero, with the column under it.
+fn lower_root(matrix: &Array2<f64>, floor: impl Fn(usize) -> f64) -> Array2<f64> {
+    let mut root = Array2::<f64>::zeros(matrix.dim());
+    for column in 0..matrix.ncols() {
+        let left = |root: &Array2<f64>, row: usize| {
+            let known = root.slice(s![row, ..column]).dot(&root.slice(s![column, ..column]));
+            matrix[[row, column]] - known
+        };
+        let pivot = left(&root, column);
+        if pivot > floor(column) {
+            for row in column..matrix.nrows() {
+                root[[row, column]] = left(&root, row) / pivot.sqrt();
             }
         }
     }
-    true
-}
-
-/// Solve L U x = P rhs using a previously factored matrix (LU in `m`, perm).
-/// Writes the solution back into `rhs`. `scratch` must have length ≥ b.
-fn lu_solve_in_place(m: &[f64], perm: &[usize], rhs: &mut [f64], scratch: &mut [f64], b: usize) {
-    // Forward substitution Ly = P rhs (L is unit-diag, strict lower of m).
-    let y = &mut scratch[..b];
-    for row in 0..b {
-        let mut s = rhs[perm[row]];
-        for k in 0..row {
-            s -= m[row * b + k] * y[k];
-        }
-        y[row] = s;
-    }
-    // Back substitution U x = y.  Write into rhs[].
-    for row in (0..b).rev() {
-        let mut s = y[row];
-        for k in (row + 1)..b {
-            s -= m[row * b + k] * rhs[k];
-        }
-        rhs[row] = s / m[row * b + row];
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LocalSolveResidualFailure {
-    residual_norm: f64,
-    allowance: f64,
-}
-
-/// Solve a factored `I - product` system and certify the result against the
-/// unfactored operator. The residual allowance contains both the uncertainty in
-/// forming the operator and the operation-count-derived error from LU,
-/// triangular substitution, and residual evaluation. This is a backward-error
-/// certificate, so a well-resolved but ill-conditioned system remains valid;
-/// only a solve unsupported by its own arithmetic is refused.
-fn solve_identity_minus_product_in_place(
-    lu: &[f64],
-    permutation: &[usize],
-    product: &[f64],
-    rhs: &mut [f64],
-    lu_scratch: &mut [f64],
-    original_rhs: &mut [f64],
-    operator_error_bound: f64,
-    b: usize,
-) -> Result<(), LocalSolveResidualFailure> {
-    original_rhs[..b].copy_from_slice(&rhs[..b]);
-    lu_solve_in_place(lu, permutation, rhs, lu_scratch, b);
-
-    let rhs_norm = original_rhs[..b]
-        .iter()
-        .fold(0.0_f64, |norm, value| norm.max(value.abs()));
-    let solution_norm = rhs[..b]
-        .iter()
-        .fold(0.0_f64, |norm, value| norm.max(value.abs()));
-    let mut system_norm = 0.0_f64;
-    let mut residual_norm = 0.0_f64;
-    for row in 0..b {
-        let mut row_norm = 0.0_f64;
-        let mut residual = original_rhs[row];
-        for column in 0..b {
-            let identity = if row == column { 1.0 } else { 0.0 };
-            let matrix_entry = identity - product[row * b + column];
-            row_norm += matrix_entry.abs();
-            residual -= matrix_entry * rhs[column];
-        }
-        system_norm = system_norm.max(row_norm);
-        residual_norm = residual_norm.max(residual.abs());
-    }
-
-    // Per dimension: at most 3B factorization operations on a surviving entry,
-    // 2B in each triangular substitution, and 3B to reconstruct/evaluate the
-    // residual from `I - product`.
-    let certification_operations = b.saturating_mul(10);
-    let arithmetic_scale = system_norm * solution_norm + rhs_norm;
-    let allowance = accumulation_growth(certification_operations) * arithmetic_scale
-        + operator_error_bound * solution_norm;
-    if rhs[..b].iter().any(|value| !value.is_finite())
-        || !residual_norm.is_finite()
-        || !allowance.is_finite()
-        || residual_norm > allowance
-    {
-        Err(LocalSolveResidualFailure {
-            residual_norm,
-            allowance,
-        })
-    } else {
-        Ok(())
-    }
+    root
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AloRowGeometry, MultiBlockAloInput, accumulation_growth, compute_multiblock_alo,
-        identity_minus_product_lu_tolerance, lu_factor_in_place, mat_mul_flat,
+        AloRowGeometry, MultiBlockAloInput, accumulation_growth, compute_multiblock_alo, delete_row,
     };
     use gam_linalg::matrix::DesignMatrix;
-    use ndarray::{Array1, Array2};
-
-    fn local_identity_minus_product_is_factorable(left: &[f64], right: &[f64], b: usize) -> bool {
-        let mut product = vec![0.0; b * b];
-        mat_mul_flat(left, right, &mut product, b);
-        let mut system = vec![0.0; b * b];
-        for row in 0..b {
-            for column in 0..b {
-                let identity = if row == column { 1.0 } else { 0.0 };
-                system[row * b + column] = identity - product[row * b + column];
-            }
-        }
-        let tolerance = identity_minus_product_lu_tolerance(left, right, &product, b)
-            .expect("test matrices satisfy the B-by-B local deletion contract");
-        let mut permutation = vec![0; b];
-        lu_factor_in_place(&mut system, &mut permutation, b, tolerance)
-    }
+    use ndarray::{Array1, Array2, array};
 
     #[test]
     fn multiblock_b1_matches_scalar_leverage() {
@@ -938,39 +660,40 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("deletion system I-WA is singular")
+                .contains("without row 0 the quadratic approximation of the fit has no minimum")
         );
     }
 
+    /// The fit without a row keeps a minimum only while every eigenvalue of `W·A` is below one. Its
+    /// trace does not show that, nor does the sign of the determinant.
     #[test]
-    fn multiblock_b2_identity_cancellation_is_numerically_singular() {
-        // The stored operands differ from an exact inverse pair by one ulp, so
-        // the formed diagonal of I-WA is nonzero but smaller than the error in
-        // forming the product. Scaling by ||I-WA|| alone would accept it.
-        let above_two = f64::from_bits(2.0_f64.to_bits() + 1);
-        let w = [above_two, 0.0, 0.0, above_two];
-        let a = [0.5, 0.0, 0.0, 0.5];
-        assert!(!local_identity_minus_product_is_factorable(&w, &a, 2));
-        assert!(!local_identity_minus_product_is_factorable(&a, &w, 2));
+    fn a_deletion_that_leaves_no_minimum_is_refused() {
+        let score = array![0.3, -0.2];
+        let served = |weights: [f64; 2]| {
+            delete_row(&Array2::eye(2), &Array2::from_diag(&array![weights[0], weights[1]]), &score, 2)
+        };
+        assert!(served([1.5, -2.0]).is_none());
+        assert!(served([1.5, 1.5]).is_none());
+        // One unit in the last place from a unit eigenvalue is its rounding. Half the digits are not.
+        assert!(served([1.0_f64.next_up(), 0.5]).is_none());
+        assert!(served([1.0_f64.next_down(), 0.5]).is_none());
+        assert!(served([1.0 - f64::EPSILON.sqrt(), 0.5]).is_some());
+        let (shift, leverage) = served([0.5, -2.0]).expect("a minimum");
+        assert!((shift[0] - 0.6).abs() < 1e-15 && (shift[1] + 0.2 / 3.0).abs() < 1e-15);
+        assert!((leverage + 1.5).abs() < 1e-15);
     }
 
+    /// Two coordinates on one design row move together, by what one coordinate with their summed
+    /// weights and scores would.
     #[test]
-    fn multiblock_b2_safely_near_singular_deletion_is_accepted() {
-        // This system is ill-conditioned, but its smallest pivot is sqrt(eps),
-        // well outside the O(eps) formation uncertainty of its operands.
-        let gap = f64::EPSILON.sqrt();
-        let identity = [1.0, 0.0, 0.0, 1.0];
-        let product_operand = [1.0 - gap, 0.0, 0.0, 0.5];
-        assert!(local_identity_minus_product_is_factorable(
-            &identity,
-            &product_operand,
-            2
-        ));
-        assert!(local_identity_minus_product_is_factorable(
-            &product_operand,
-            &identity,
-            2
-        ));
+    fn coordinates_that_share_a_design_row_are_deleted_as_one() {
+        let hessian = array![[0.4, 0.1], [0.1, 0.3]];
+        let (shift, leverage) =
+            delete_row(&Array2::from_elem((2, 2), 0.5), &hessian, &array![0.7, -0.1], 2)
+                .expect("a minimum");
+        let expected = 0.5 * 0.6 / (1.0 - 0.5 * 0.9);
+        assert!(shift.iter().all(|found| (found - expected).abs() < 1e-15), "{shift}");
+        assert!((leverage - 0.45).abs() < 1e-15);
     }
 
     #[test]
