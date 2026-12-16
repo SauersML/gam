@@ -342,12 +342,11 @@ fn survival_time_anchor_rejected_on_nonsurvival_response_2631() {
     );
 }
 
-/// An absent `warm_start_from` leaves every custom-family request without a cache
-/// session, so the default fit is unchanged.
+/// An absent `warm_start_from` leaves every custom-family request without a warm
+/// start, so the default fit is unchanged.
 #[test]
-fn an_absent_warm_start_attaches_no_cache_session() {
-    let absent = blockwise_fit_options(&FitConfig::default());
-    assert!(absent.cache_session.is_none() && absent.warm_start.is_none());
+fn an_absent_warm_start_attaches_none() {
+    assert!(blockwise_fit_options(&FitConfig::default()).warm_start.is_none());
 }
 
 /// The carrier is survival-only: a standard fit has no survival time basis to

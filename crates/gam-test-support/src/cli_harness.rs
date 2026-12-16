@@ -71,8 +71,7 @@ pub fn resolve_gam_binary(compiled_in: Option<&str>) -> PathBuf {
     // the tests were built in-tree, and that is the branch the archive lane
     // actually takes.
     //
-    // Deliberately NOT reading `CARGO_TARGET_DIR`: the ban scanner rejects
-    // `env::var_os`, and it is right to. A relocated target dir would make this
+    // Deliberately NOT reading `CARGO_TARGET_DIR`. A relocated target dir would make this
     // scan miss -- but `current_exe()` above is derived from where the test
     // binary REALLY IS, so it already handles relocation, and it handles it
     // without a hidden environment dependency. Env-gated behaviour in a resolver

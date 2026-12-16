@@ -3529,9 +3529,6 @@ fn heart_failure_full_fit_structural_time_coefficients() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -5433,9 +5430,6 @@ fn reduced_parametric_aft_converges_and_recovers_lognormal_mle_2112() {
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     };
 
@@ -5586,9 +5580,6 @@ fn reduced_aft_lognormal_spec(
         }),
         timewiggle_block: None,
         linkwiggle_block: None,
-        cache_session: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         baseline_theta_tangents: None,
     }
 }

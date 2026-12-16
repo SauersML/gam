@@ -204,16 +204,12 @@ fn a_shaped_term_keeps_its_shape_beside_a_free_one() {
     }
 }
 
-/// The store of earlier fits is there for speed. The concave constraint binds hard
-/// here, and a fit that started from the store ended elsewhere than one without.
+/// The wave has convex stretches, so the constraint binds hard. Such a fit once stopped before its
+/// search began, because every start was too far from stationary.
 #[test]
-fn a_warm_start_does_not_change_a_concave_fit() {
-    let folder = tempfile::tempdir().expect("tempdir");
-    let config = FitConfig::default().with_persistent_warm_start_root(folder.path().join("warm"));
+fn a_concave_fit_of_a_wave_completes() {
     let x = grid(800);
     let y = x.iter().map(|x| (3.0 * PI * x).sin()).collect();
-    let data = [x, y];
-    let [cold, warm] = [(); 2].map(|()| curve(&data, ", k=12, shape=concave", &config, 401));
-    let gap = cold.iter().zip(&warm).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    assert!(gap <= 2e-3, "the second fit differs by {gap}");
+    let values = curve(&[x, y], ", k=12, shape=concave", &FitConfig::default(), 401);
+    assert_shape("concave", &values, 2.0);
 }

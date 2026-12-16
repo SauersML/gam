@@ -1139,22 +1139,13 @@ pub fn array_from_row_major(values: Vec<f64>, rows: usize, cols: usize) -> Optio
 }
 
 /// Convert a column-major flat buffer back into row-major `Array2<f64>`.
-pub(crate) fn from_col_major_inplace(values: &[f64], out: &mut Array2<f64>) -> Option<()> {
-    let (rows, cols) = out.dim();
+/// Returns `None` on a length mismatch.
+pub fn from_col_major(values: &[f64], rows: usize, cols: usize) -> Option<Array2<f64>> {
     if values.len() != rows.checked_mul(cols)? {
         return None;
     }
-    for col in 0..cols {
-        let src = ndarray::ArrayView1::from(&values[col * rows..(col + 1) * rows]);
-        out.column_mut(col).assign(&src);
-    }
-    Some(())
-}
-
-pub fn from_col_major(values: &[f64], rows: usize, cols: usize) -> Option<Array2<f64>> {
-    let mut out = Array2::<f64>::zeros((rows, cols));
-    from_col_major_inplace(values, &mut out)?;
-    Some(out)
+    let columns = ndarray::ArrayView2::from_shape((cols, rows), values).ok()?;
+    Some(columns.t().as_standard_layout().into_owned())
 }
 
 #[cfg(test)]
@@ -1254,13 +1245,6 @@ mod tests {
     fn from_col_major_wrong_length_returns_none() {
         // 2x3 = 6 elements, but only 5 provided
         assert!(from_col_major(&[1.0, 2.0, 3.0, 4.0, 5.0], 2, 3).is_none());
-    }
-
-    #[test]
-    fn from_col_major_inplace_mismatched_buffer_returns_none() {
-        let mut out = Array2::<f64>::zeros((3, 3));
-        let short = vec![1.0_f64; 8]; // 9 expected, 8 given
-        assert!(from_col_major_inplace(&short, &mut out).is_none());
     }
 
     #[test]

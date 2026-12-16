@@ -70,7 +70,6 @@ fn firth_opts() -> ExternalOptimOptions {
         linear_constraints: None,
         firth_bias_reduction: Some(true),
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 

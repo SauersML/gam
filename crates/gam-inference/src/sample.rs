@@ -1157,8 +1157,6 @@ fn sample_survival(
             time_exit,
             time_derivative,
             covariates: Arc::new(dense(&covariates.design, "covariate")?),
-            monotonicity_constraint_rows: None,
-            monotonicity_constraint_offsets: None,
             eta_offset_entry: Some(eta_offset_entry.view()),
             eta_offset_exit: Some(eta_offset_exit.view()),
             derivative_offset_exit: Some(derivative_offset_exit.view()),
@@ -1169,7 +1167,7 @@ fn sample_survival(
         None
     } else {
         survival
-            .set_structural_monotonicity(true, p_time)
+            .set_structural_monotonicity(p_time)
             .map_err(|e| format!("failed to enable structural monotonicity: {e}"))?;
         let mut normals = Array2::<f64>::zeros((p_time, p));
         normals.diag_mut().fill(1.0);

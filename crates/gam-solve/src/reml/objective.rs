@@ -1180,92 +1180,25 @@ impl<'a> RemlState<'a> {
                 .collect()
         };
         if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-            let transformed = &pirls_result.reparam_result.canonical_transformed;
-            let original = self.build_penalty_coords();
-            let quad = |coord: &super::reml_outer_engine::PenaltyCoordinate| {
-                if coord.dim() == beta.len() {
-                    coord.shifted_quadratic(&beta, 1.0)
-                } else {
-                    f64::NAN
-                }
-            };
-            let qs = &pirls_result.reparam_result.qs;
-            let qs_deviation = if qs.nrows() == qs.ncols() {
-                (0..qs.nrows())
-                    .flat_map(|i| (0..qs.ncols()).map(move |j| (i, j)))
-                    .map(|(i, j)| (qs[[i, j]] - if i == j { 1.0 } else { 0.0 }).abs())
-                    .fold(0.0_f64, f64::max)
-            } else {
-                f64::NAN
-            };
-            let st = &pirls_result.reparam_result.s_transformed;
-            let et = &pirls_result.reparam_result.e_transformed;
+            let reparam = &pirls_result.reparam_result;
+            let qs = &reparam.qs;
             let rotated = if qs.ncols() == beta.len() && qs.nrows() == beta.len() {
                 qs.t().dot(&beta)
             } else {
                 beta.clone()
             };
-            let sq = |m: &ndarray::Array2<f64>, v: &Array1<f64>| -> f64 {
-                if m.ncols() == v.len() {
-                    v.dot(&m.dot(v))
-                } else {
-                    f64::NAN
-                }
-            };
-            let esq = |m: &ndarray::Array2<f64>, v: &Array1<f64>| -> f64 {
-                if m.ncols() == v.len() {
-                    let mv = m.dot(v);
-                    mv.dot(&mv)
-                } else {
-                    f64::NAN
-                }
-            };
-            let u_perp = &pirls_result.reparam_result.u_truncated;
-            let (beta_null_energy, projected_beta) = if u_perp.nrows() == rotated.len() {
+            let u_perp = &reparam.u_truncated;
+            let beta_null_energy = if u_perp.nrows() == rotated.len() {
                 let coeffs = u_perp.t().dot(&rotated);
-                (coeffs.dot(&coeffs), &rotated - &u_perp.dot(&coeffs))
+                coeffs.dot(&coeffs)
             } else {
-                (f64::NAN, rotated.clone())
+                f64::NAN
             };
             crate::estimate::outer_eval_capture::record_rho_penalty_frame(
                 crate::estimate::outer_eval_capture::PenaltyFrameAudit {
-                    p: beta.len(),
-                    e_rows: et.nrows(),
+                    e_rows: reparam.e_transformed.nrows(),
                     null_dim: u_perp.ncols(),
                     beta_null_energy,
-                    coordinate_frame: match pirls_result.coordinate_frame {
-                        pirls::PirlsCoordinateFrame::OriginalSparseNative => "OriginalSparseNative",
-                        pirls::PirlsCoordinateFrame::TransformedQs => "TransformedQs",
-                    },
-                    s_transformed_quadratic: sq(st, &beta),
-                    s_transformed_quadratic_rotated: sq(st, &rotated),
-                    e_transformed_quadratic: esq(et, &beta),
-                    e_transformed_quadratic_rotated: esq(et, &rotated),
-                    stable_penalty_term: pirls_result.stable_penalty_term,
-                    original_frame_blocks: original.iter().map(quad).collect(),
-                    transformed_frame_blocks: transformed
-                        .iter()
-                        .map(|cp| {
-                            let coord = cp.to_penalty_coordinate();
-                            if coord.dim() == rotated.len() {
-                                coord.shifted_quadratic(&rotated, 1.0)
-                            } else {
-                                f64::NAN
-                            }
-                        })
-                        .collect(),
-                    projected_frame_blocks: transformed
-                        .iter()
-                        .map(|cp| {
-                            let coord = cp.to_penalty_coordinate();
-                            if coord.dim() == projected_beta.len() {
-                                coord.shifted_quadratic(&projected_beta, 1.0)
-                            } else {
-                                f64::NAN
-                            }
-                        })
-                        .collect(),
-                    qs_deviation_from_identity: qs_deviation,
                     // The rank the criterion's `log|S(λ)|₊` actually ranges over —
                     // the pseudo-logdet's own count — not `beta.len() − nullspace_dim`,
                     // which subtracted a null dimension measured on `H`'s frame from a
@@ -4344,79 +4277,4 @@ mod ift_warm_start_tests {
         );
     }
 
-}
-
-#[cfg(test)]
-mod warm_start_key_stability_tests {
-    use super::analytic_penalty_registry_fingerprint;
-    use gam_terms::analytic_penalties::{
-        AnalyticPenaltyKind, AnalyticPenaltyRegistry, IsometryPenalty, PsiSlice,
-    };
-    use ndarray::{Array2, Array3};
-    use std::sync::Arc;
-
-    pub(crate) fn duchon_like_registry() -> AnalyticPenaltyRegistry {
-        // A single isometry (Duchon-style) penalty, matching the marginal-slope
-        // `duchon(...)` fit in issue #1048. Its Jacobian-derivative caches start
-        // empty (`None`) exactly as a cold fit opens its warm-start session.
-        let mut registry = AnalyticPenaltyRegistry::new();
-        let target = PsiSlice::full(6, Some(2));
-        registry.push(AnalyticPenaltyKind::Isometry(Arc::new(
-            IsometryPenalty::new_euclidean(target, 3),
-        )));
-        registry
-    }
-
-    pub(crate) fn populate_lazy_caches(registry: &AnalyticPenaltyRegistry) {
-        // Mimic the SAE/IFT outer driver refreshing the θ-dependent Jacobian
-        // derivative caches mid-fit. These are pure functions of basis + θ and
-        // are recomputable; their *population state* must never reach the key.
-        for penalty in &registry.penalties {
-            if let AnalyticPenaltyKind::Isometry(p) = penalty {
-                let jac = Arc::new(Array2::from_elem((4, 6), 0.123_f64));
-                let jac2 = Arc::new(Array2::from_elem((4, 12), -0.456_f64));
-                p.refresh_caches(Some(jac), Some(jac2));
-                let jac3 = Arc::new(Array3::from_elem((4, 3, 8), 0.789_f64));
-                p.set_third_decoder_derivative(Some(jac3));
-            }
-        }
-    }
-
-    /// Regression for #1048: populating the lazily-refreshed, θ-dependent
-    /// isometry Jacobian caches (`jacobian_cache` / `jacobian_second_cache` /
-    /// `third_decoder_derivative`) must NOT change the persistent warm-start
-    /// fingerprint. Before the fix the key hashed the live cache snapshot, so a
-    /// repeat fit — which opens its session with those caches already populated
-    /// from the prior run's converged θ — drifted to a different key and missed
-    /// the outer `skip-outer-validation` warm hit, re-paying the full outer
-    /// REML optimization (~30× slower repeat fits).
-    #[test]
-    pub(crate) fn lazy_jacobian_caches_do_not_perturb_warm_start_fingerprint() {
-        let registry = duchon_like_registry();
-        let cold = analytic_penalty_registry_fingerprint(&registry);
-        populate_lazy_caches(&registry);
-        let warm = analytic_penalty_registry_fingerprint(&registry);
-        assert_eq!(
-            cold, warm,
-            "warm-start key drifted after lazily-refreshed Jacobian caches were \
-             populated; the outer skip-outer-validation hit would be lost (#1048)"
-        );
-    }
-
-    /// Two registries that are structurally identical but differ only in
-    /// whether their derived caches are populated must hash identically — this
-    /// is the cross-fit invariant the repeat-fit warm hit relies on (cold fit:
-    /// caches empty; repeat fit: caches full).
-    #[test]
-    pub(crate) fn cold_and_warm_registries_share_one_fingerprint() {
-        let cold_registry = duchon_like_registry();
-        let warm_registry = duchon_like_registry();
-        populate_lazy_caches(&warm_registry);
-        assert_eq!(
-            analytic_penalty_registry_fingerprint(&cold_registry),
-            analytic_penalty_registry_fingerprint(&warm_registry),
-            "cold (empty-cache) and warm (full-cache) registries must produce the \
-             same warm-start key so the second identical fit hits the warm skip (#1048)"
-        );
-    }
 }

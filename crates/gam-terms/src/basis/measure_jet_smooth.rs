@@ -3333,8 +3333,6 @@ pub fn build_measure_jet_basis_psi_derivatives(
     Ok(AnisoBasisPsiDerivatives {
         design_first,
         design_second_diag,
-        design_second_cross: Vec::new(),
-        design_second_cross_pairs: Vec::new(),
         penalties_first,
         penalties_second_diag,
         penalties_cross_pairs: pairs,

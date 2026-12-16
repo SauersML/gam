@@ -49,7 +49,7 @@ fn build_data(family: &str, seed: u64) -> (Vec<f64>, Vec<f64>) {
 #[test]
 fn poisson_gamma_single_smooth_outer_work_1690() {
     gam::init_parallelism();
-    gam::progress_log::init_logging();
+    gam::progress_log::init_logging_at(log::LevelFilter::Warn);
 
     for family in ["poisson", "gamma"] {
         let (x, y) = build_data(family, 0);

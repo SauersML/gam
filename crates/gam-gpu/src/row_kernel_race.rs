@@ -182,23 +182,6 @@ pub fn race_row_kernel<T, E>(
     Ok(out)
 }
 
-/// One call of a row kernel that `auto` admitted to its race and that runs as
-/// a sequence of tiles: the executor recorded for `shape` when a race of its
-/// law has since settled it (an earlier tile of the same pass), otherwise a
-/// race of this tile. `device` returns the device executor's value, which is
-/// used when the device is the recorded faster.
-pub fn run_measured_row_kernel<T, E>(
-    shape: RowKernelShape,
-    cpu: impl FnOnce() -> Result<T, E>,
-    mut device: impl FnMut() -> Result<T, E>,
-) -> Result<T, E> {
-    match measured_executor(&shape) {
-        Some(MeasuredExecutor::Cpu) => cpu(),
-        Some(MeasuredExecutor::Device) => device(),
-        None => race_row_kernel(shape, cpu, || device().map(|_| ())),
-    }
-}
-
 /// The race of a row kernel whose executors each build state once and then
 /// apply against it many times: the SAE residual-curvature HVP, whose CPU
 /// executor keeps per-state contractions that each CG apply reads, and the BMS
@@ -432,38 +415,6 @@ mod tests {
             || Err("device fault".to_string()),
         );
         assert_eq!(fault, Err("device fault".to_string()));
-    }
-
-    /// A tiled pass races its first tile and reads the record on every later
-    /// tile of the same shape.
-    #[test]
-    fn a_tiled_pass_races_once_per_shape_3024() {
-        let shape = RowKernelShape {
-            kernel: GpuKernel::FinalInference,
-            rows: 3_048,
-            widths: [30, 48, 0, 0],
-            threads: 1,
-        };
-        let mut device_runs = 0;
-        for _ in 0..3 {
-            let value = run_measured_row_kernel(
-                shape,
-                || Ok::<_, String>(2.0),
-                || {
-                    device_runs += 1;
-                    Ok(2.0)
-                },
-            )
-            .expect("both executors succeed");
-            assert_eq!(value, 2.0);
-        }
-        let first_tile = 2;
-        assert!(
-            device_runs == first_tile || device_runs == first_tile + 2,
-            "the first tile races (two device calls), each later one runs the \
-             recorded executor once; got {device_runs} device calls"
-        );
-        assert!(measured_executor(&shape).is_some());
     }
 
     /// A reused-state race times both builds plus every apply on each

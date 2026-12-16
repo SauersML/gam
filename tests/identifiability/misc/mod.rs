@@ -1,7 +1,5 @@
 mod audit_order;
-mod certificate_ledger_unified;
 mod channel_aware_identifiability_audit;
 mod constant_curvature_inference;
 mod identifiability_audit_hard_halt_gate;
 mod identifiability_audit_leverage_thresholds;
-mod topology_mixture_rung;

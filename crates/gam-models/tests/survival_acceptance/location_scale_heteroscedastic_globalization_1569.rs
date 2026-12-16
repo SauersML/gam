@@ -149,12 +149,12 @@ fn fit_heteroscedastic(
     // `log σ̃ = η_σ − log ā`. Centering on the grid removes the additive `b`.
     let predicted = super::predict_at_training_rows(&model, &ds);
     let train_loc = build_term_collection_design(ds.values.view(), &thresholdspec)
-        .unwrap()
+        .expect("design")
         .design
         .apply(&unified.beta_threshold())
         .to_vec();
     let train_lsig = build_term_collection_design(ds.values.view(), &log_sigmaspec)
-        .unwrap()
+        .expect("design")
         .design
         .apply(&unified.beta_log_sigma())
         .to_vec();
@@ -200,8 +200,8 @@ fn fit_heteroscedastic(
     let (rmse_loc, rmse_logsig) = if unified.beta_threshold().iter().all(|v| v.is_finite())
         && unified.beta_log_sigma().iter().all(|v| v.is_finite())
     {
-        let loc_design = build_term_collection_design(grid.view(), &thresholdspec).unwrap();
-        let ls_design = build_term_collection_design(grid.view(), &log_sigmaspec).unwrap();
+        let loc_design = build_term_collection_design(grid.view(), &thresholdspec).expect("design");
+        let ls_design = build_term_collection_design(grid.view(), &log_sigmaspec).expect("design");
         let gam_loc = center(
             &loc_design
                 .design

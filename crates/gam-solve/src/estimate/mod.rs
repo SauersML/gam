@@ -126,7 +126,7 @@ pub use smoothing_correction::{
     EigenClassification, InvertedRhoHessian, invert_identified_rho_hessian,
     invert_identified_rho_hessian_off_railed,
 };
-pub use smoothing_curvature::{CovarianceCurvatureAbsence, laplace_covariance_curvature_term};
+pub use smoothing_curvature::laplace_covariance_curvature_term;
 pub use summary::{
     ContinuousSmoothnessOrder, ContinuousSmoothnessOrderStatus,
     ParametricPValueUnavailable, ParametricTermSummary, ParametricTest,

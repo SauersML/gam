@@ -15,7 +15,6 @@ pub struct RieszRepresenter {
     pub functional_gradient: Array1<f64>,
     pub coefficients: Array1<f64>,
     pub influence: Array1<f64>,
-    pub centered_influence: Array1<f64>,
     pub leverage: Option<Array1<f64>>,
 }
 
@@ -107,7 +106,7 @@ pub fn debias_with_penalty(
                 "Riesz representer requires SPD penalized Hessian: {err}"
             ))
         })?;
-    let sensitivity = FitSensitivity::from_faer_cholesky(&factor, p);
+    let sensitivity = FitSensitivity::from_faer_cholesky(&factor);
     let penalty_beta = penalty.dot(&beta);
     let plugin_input = RieszInput {
         beta,
@@ -157,8 +156,7 @@ fn debias_with_sensitivity(
     let theta_onestep = theta_plugin - penalty_bias;
 
     let influence = influence_values(input, &coefficients)?;
-    let centered_influence = centered(&influence);
-    let se = plugin_standard_error(&centered_influence)?;
+    let se = plugin_standard_error(&centered(&influence))?;
 
     if !theta_plugin.is_finite()
         || !theta_onestep.is_finite()
@@ -177,7 +175,6 @@ fn debias_with_sensitivity(
             functional_gradient: g,
             coefficients,
             influence,
-            centered_influence,
             leverage: input.leverage.map(|view| view.to_owned()),
         },
     })

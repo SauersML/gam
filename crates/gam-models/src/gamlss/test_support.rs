@@ -3,9 +3,7 @@
 //! Items here exist purely to pin production fast paths against a dense,
 //! single-source reference. They are exercised from more than one gamlss test
 //! module (the `dispersion_family` unit tests and the family-level behaviour
-//! tests in `tests.rs`), so they live at the common parent rather than as
-//! `#[cfg(test)]` items dangling off a production `src/` module — which is the
-//! shape `dead_code` cannot see and the build-time ban-scanner rejects.
+//! tests in `tests.rs`), so they live at the common parent.
 
 use gam_math::jet_scalar::JetScalar;
 use gam_problem::InverseLink;

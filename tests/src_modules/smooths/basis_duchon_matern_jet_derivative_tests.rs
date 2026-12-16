@@ -412,17 +412,6 @@ fn given_contrasts_are_centered() {
     }
 }
 
-#[test]
-fn overlaps_of_two_combinations_are_weighted_by_the_components() {
-    let combination = [(0, 1.0), (2, -1.0)];
-    let overlap = ImplicitDesignPsiDerivative::transformed_combo_overlap_streaming(
-        &combination,
-        &combination,
-        &[1.3, 0.7, 2.1],
-    );
-    assert!((overlap - 3.4).abs() < 1e-14, "{overlap}");
-}
-
 /// The kernel with the transform `ρ^{-2a} (κ² + ρ²)^{-b}`, for `a = 2m − q` and `b = 2s`.
 fn isotropic_duchon_penalty(q: usize, d: usize, m: usize, s: usize, kappa: f64, r: f64) -> f64 {
     let (a, b) = (2 * m - q, 2 * s);

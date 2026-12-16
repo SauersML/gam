@@ -86,7 +86,6 @@ fn assert_finished(fit: &ResidualCascadeFit) {
 fn cascade_recovers_planted_smooth() {
     let data = Data::new(2500, 0.1, 0x1032_0002, |u| u, truth);
     let fit = data.fit([1.0, 1.0]).expect("a fit");
-    assert!(fit.certificate.solve_rel_residual <= 1e-8);
     assert_finished(&fit);
     let error = error(truth, mean(&fit));
     assert!(error < 0.06, "the error is {error}");
@@ -180,13 +179,15 @@ fn smoothness_ceiling_forces_refinement_and_certifies_residual_bias() {
     assert!(error < 0.2, "the error is {error}");
 }
 
-/// The number of steps of the iterative solver is bounded only for points that fill the plane.
+/// The layers stop long before one of them could show anything along such a short axis.
 #[test]
-fn quasi_uniformity_guard_rejects_degenerate_metric_keeps_benign() {
+fn coordinates_of_very_different_range_are_refused() {
     let data = Data::new(1200, 0.05, 0xCA5_CADE, |u| u, truth);
     data.fit([1.0, 1.0]).expect("a fit");
     match data.fit([1.0, 1e-5]) {
-        Err(ResidualCascadeError::Computation(_)) => {}
+        Err(ResidualCascadeError::Computation(reason)) => {
+            assert!(reason.contains("scaled axis ranges"), "{reason}");
+        }
         Err(error) => panic!("refused for another reason: {error}"),
         Ok(_) => panic!("fitted points on a line"),
     }
@@ -196,7 +197,7 @@ fn quasi_uniformity_guard_rejects_degenerate_metric_keeps_benign() {
 #[test]
 fn a_saved_cascade_predicts_the_same_and_is_checked() {
     let fit = Data::new(800, 0.1, 0x1032_0043, |u| u, truth).fit([1.0, 1.0]).expect("a fit");
-    let good = fit.to_state().expect("the state");
+    let good = fit.to_state();
     let json = serde_json::to_string(&good).expect("JSON");
     let read: ResidualCascadeState = serde_json::from_str(&json).expect("the state");
     let read = ResidualCascadeFit::from_state(&read).expect("the fit");
@@ -207,14 +208,18 @@ fn a_saved_cascade_predicts_the_same_and_is_checked() {
         assert!((before.0 - after.0).abs() <= 1e-9 * (1.0 + before.0.abs()), "{point:?}");
         assert!((before.1 - after.1).abs() <= 1e-9 * (1.0 + before.1.abs()), "{point:?}");
     }
-    let spoil: [(&str, fn(&mut ResidualCascadeState)); 5] = [
+    let spoil: [(&str, fn(&mut ResidualCascadeState)); 9] = [
         ("a coefficient is missing", |state| state.coeff.truncate(state.coeff.len() - 1)),
         ("the variance is negative", |state| state.sigma2 = -1.0),
-        ("an entry of the factor is missing", |state| {
-            state.predict_chol.truncate(state.predict_chol.len() - 1);
+        ("no row", |state| state.training_sample_size = 0),
+        ("no range", |state| state.z_range[1] = 0.0),
+        ("half a center", |state| state.levels[0].centers.truncate(1)),
+        ("a value is missing", |state| {
+            state.precision_values.truncate(state.precision_values.len() - 1);
         }),
-        ("the order is too high", |state| state.sobolev_s = 10.0),
-        ("a pivot is zero", |state| state.predict_chol[0] = 0.0),
+        ("a row below the diagonal", |state| state.precision_row_idx[0] = 1),
+        ("a column that ends before it starts", |state| state.precision_col_ptr[1] = 5),
+        ("a pivot is negative", |state| state.precision_values[0] = -1.0),
     ];
     for (what, spoil) in spoil {
         let mut state = good.clone();
@@ -267,7 +272,7 @@ fn a_refusal_of_the_cascade_is_the_answer_for_many_rows() {
         Ok(_) => panic!("fitted in another way"),
         Err(error) => {
             let error = error.to_string();
-            assert!(error.contains("quasi-uniformity ceiling"), "{error}");
+            assert!(error.contains("scaled axis ranges"), "{error}");
         }
     }
 }

@@ -221,7 +221,6 @@ fn rule_calls_for(link: StandardLink) -> Vec<RuleCall> {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let rho = Array1::from(vec![0.0_f64, 0.5]);
     let weights = Array1::<f64>::ones(n);

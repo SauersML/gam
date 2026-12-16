@@ -26,10 +26,6 @@
 //! this crate fits (SPEC: "do not paper over solver issues"), not a case to
 //! step over.
 //!
-//! The top-level `gam` crate cannot build in this environment (a `build.rs`
-//! author tripwire), so the issue's `fit_from_formula` path is exercised here in
-//! `gam-models`, which builds standalone.
-//!
 //! The single declaration of this module in `fit_orchestration.rs` is
 //! `#[cfg(test)] mod ...;`, so this file is test-only. Declaring that
 //! scope here with an inner attribute makes it a claim the compiler

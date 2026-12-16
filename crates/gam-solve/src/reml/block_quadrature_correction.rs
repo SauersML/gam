@@ -1343,7 +1343,6 @@ impl<'a> RemlState<'a> {
         let mut audit_a: Vec<f64> = Vec::new();
         let mut audit_trace: Vec<f64> = Vec::new();
         let mut audit_mode: Vec<f64> = Vec::new();
-        let mut audit_spliced: Vec<f64> = Vec::new();
 
         // Every channel is on the cost side: `gradient[j]` is ∂(−Δ_b)/∂ρ_j, the
         // derivative of the `value: −Δ_b` this function returns. The engaged
@@ -1374,7 +1373,6 @@ impl<'a> RemlState<'a> {
                 audit_a.push(explicit_gradient[j]);
                 audit_trace.push(trace_j);
                 audit_mode.push(mode_j);
-                audit_spliced.push(gradient[j]);
             }
         }
         if audit_armed {
@@ -1386,14 +1384,12 @@ impl<'a> RemlState<'a> {
                     axis_orders,
                     axis_quadrature_errors,
                     max_abs_skewness: verdict.max_abs_skewness,
-                    skewness_threshold: verdict.threshold,
                     block_cols: block_cols.clone(),
                     truncated_pieces,
                     composite_pieces,
                     explicit_a: audit_a,
                     trace_bc: audit_trace,
                     mode_d: audit_mode,
-                    spliced: audit_spliced,
                 },
             );
         }

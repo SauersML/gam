@@ -74,10 +74,6 @@ impl BernoulliMarginalSlopeFamily {
         let primary = &cache.primary;
         let n = self.y.len();
         let started = std::time::Instant::now();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS exact-gradient eval n={n} p={}",
-            slices.total
-        ));
         if log_exact_work(n) {
             log::debug!(
                 "[BMS exact-gradient] eval start n={} p={} source=cache",
@@ -209,7 +205,6 @@ impl BernoulliMarginalSlopeFamily {
                 started.elapsed().as_secs_f64()
             );
         }
-        drop(process_monitor_guard);
         Ok(ExactNewtonJointGradientEvaluation {
             log_likelihood,
             gradient,
@@ -386,7 +381,7 @@ impl BernoulliMarginalSlopeFamily {
             // embarrassingly parallel. This runs once per HVP, and the HVP is
             // called many times per Newton step (CG inner loop), so a serial
             // `n`-row fill leaves every core idle while one thread walks the
-            // designs row-by-row (process-monitor `active_threads=0`).
+            // designs row-by-row.
             //
             // Deadlock-safety: `dot_row_view` on a kernel/coefficient-transform
             // design lazily materialises its dense block via an internal
@@ -3168,10 +3163,6 @@ impl BernoulliMarginalSlopeFamily {
         let n_dirs = d_beta_flats.len();
         let flex_active = self.effective_flex_active(block_states)?;
         let bundle_present = cache.row_cell_moments.is_some();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS batched dH n={n} rows={n_rows} p={} dirs={n_dirs} flex={flex_active} cell_moments_bundle={bundle_present}",
-            slices.total
-        ));
         log::debug!(
             "[BMS batched dH start] n={} rows={} p={} dirs={} flex={} cell_moments_bundle={}",
             n,
@@ -3692,7 +3683,6 @@ impl BernoulliMarginalSlopeFamily {
             .drain(..)
             .map(|acc| Some(Arc::new(acc.into_operator(slices)) as Arc<dyn HyperOperator>))
             .collect();
-        drop(process_monitor_guard);
         Ok(operators)
     }
 
@@ -3976,10 +3966,6 @@ impl BernoulliMarginalSlopeFamily {
         let n_unique_dirs = unique_dirs.len();
         let flex_active = self.effective_flex_active(block_states)?;
         let bundle_present = cache.row_cell_moments.is_some();
-        let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
-            "BMS batched d2H n={n} rows={n_rows} p={} pairs={n_pairs} unique_dirs={n_unique_dirs} flex={flex_active} cell_moments_bundle={bundle_present}",
-            slices.total
-        ));
         log::debug!(
             "[BMS batched d2H start] n={} rows={} p={} pairs={} unique_dirs={} flex={} cell_moments_bundle={}",
             n,
@@ -4197,7 +4183,6 @@ impl BernoulliMarginalSlopeFamily {
             n_unique_dirs,
             started.elapsed().as_secs_f64(),
         );
-        drop(process_monitor_guard);
         Ok(accs
             .into_iter()
             .map(|acc| Some(Arc::new(acc.into_operator(slices)) as Arc<dyn HyperOperator>))

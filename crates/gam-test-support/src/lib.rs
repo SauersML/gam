@@ -28,7 +28,7 @@ pub use gam_linalg_test_support::{
 
 // The stderr backend for production's `log::debug!` diagnostics is `log` in,
 // stderr out — it owns no model-layer type, so by the rule above it lives in
-// `gam-runtime` (which already owns `span`/`process_monitor`/`loop_progress` and
+// `gam-runtime` (which already owns `span`/`loop_progress` and
 // already depends on `log`) and is re-exported here. Without a backend installed
 // the `log` facade DROPS every record, which is why the BMS intercept counters,
 // the GL-ladder histogram and the certificate-bound discriminator have all been

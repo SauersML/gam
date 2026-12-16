@@ -29,15 +29,8 @@
 //! `F(a, θ) = −μ(m) + ∫ Φ(η(z; a, θ)) dν(z) = 0` is lifted with this operator,
 //! exactly as the rigid path lifts `Σ_k π_k Φ(a + s·g·x_k) − μ(m) = 0`.
 //!
-//! Lives in the BMS **parent** module (a bare `#[cfg(test)] mod test_support;`
-//! in `bms/mod.rs`) so both consumers — this module's own FD gates (below) and
-//! the `bms::cell_moment_assembly` flex-fixture oracle gate — reach it as a
-//! private child of their common ancestor `bms` via `crate::bms::test_support`
-//! (`super::test_support` from within `bms`), with NO
-//! `pub(crate)` on the module itself: the build.rs ban-scanner exempts a
-//! `#[cfg(test)]` module ONLY when it is declared bare `mod NAME;` with an
-//! allowed name (`test_support`), never `pub(crate) mod …`. The whole module is
-//! `cfg(test)`, so the substrate carries no dead code into the shipped build.
+//! Lives in the parent module so that both consumers reach it: this module's own
+//! finite-difference gates (below) and the `bms::cell_moment_assembly` oracle gate.
 
 pub(super) struct RigidStandardNormalRow {
     pub(super) marginal: super::family::BernoulliMarginalLinkMap,

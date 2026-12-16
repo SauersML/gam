@@ -52,7 +52,6 @@ impl JeffreysPsiWorkspace {
         if likelihood.is_none()
             || options.outer_score_subsample.is_none()
             || !family.joint_jeffreys_term_required()
-            || !family.joint_jeffreys_information_depends_on_psi()
             || !family.joint_jeffreys_information_matches_observed_hessian()
         {
             return Ok(Self::Likelihood);
@@ -910,16 +909,6 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
             None
         };
 
-    // Whether the Jeffreys information `H_info` depends EXPLICITLY on ψ
-    // (gam#1607). When `false` (penalty/prior ψ that leave the design — hence
-    // the likelihood Fisher information — fixed, e.g. spatial-adaptive
-    // Charbonnier), `∂_ψ H_info|_β ≡ 0`, so the three explicit-ψ Firth terms
-    // (`−∂_ψΦ`, `−∂_β∂_ψΦ`, `∂_ψ H_Φ`) vanish identically and must NOT be formed
-    // from `hessian_psi` (which is `∂_ψ(penalty)`, the WRONG perturbation —
-    // the penalty's ψ-derivative, not the information's). The implicit
-    // β-mode-response of `Φ` (the operator `H_Φ` and its `D_β H_Φ[β̇]` drift)
-    // is independent of this flag and stays folded.
-    let jeffreys_info_depends_on_psi = family.joint_jeffreys_information_depends_on_psi();
     // gam#2922: `hessian_psi` is the ψ-derivative of the OBSERVED joint Hessian, so it is the
     // Jeffreys information's motion only for a family whose information is that Hessian. Any
     // other information supplies its own motion through `joint_jeffreys_information_psi_derivative`
@@ -936,7 +925,6 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
         match (jeffreys_psi_workspace, jeffreys_workspace.as_ref()) {
             (JeffreysPsiWorkspace::FullData(_), Some(workspace))
                 if jeffreys_hphi_ctx.is_some()
-                    && jeffreys_info_depends_on_psi
                     && jeffreys_information_is_observed =>
             {
                 workspace.first_order_terms_all()?
@@ -968,10 +956,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
     // for one distinct spectrum. Prepare it once here and hand the prepared plan
     // to each derivative; the arithmetic each of them performs is unchanged.
     let jeffreys_plan: Option<gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan> =
-        match jeffreys_hphi_ctx
-            .as_ref()
-            .filter(|_| jeffreys_info_depends_on_psi)
-        {
+        match jeffreys_hphi_ctx.as_ref() {
             Some((z_j, h_joint)) => Some(
                 gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(
                     h_joint.view(),
@@ -990,7 +975,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
     // capability path remains below only for families without an all-axes
     // provider; there is no approximate reuse.
     let jeffreys_base_axis_derivatives: Option<Vec<Array2<f64>>> =
-        if jeffreys_hphi_ctx.is_some() && jeffreys_info_depends_on_psi {
+        if jeffreys_hphi_ctx.is_some() {
             family.joint_jeffreys_information_directional_derivative_all_axes_with_specs(
                 synced_states,
                 specs,
@@ -1156,10 +1141,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
         // materialized once and reused for BOTH the VALUE gradient term `−∂_ψΦ`
         // (here) and the Hessian β-coupling term `−∂_β∂_ψΦ` (the score below).
         let firth_pert_info: Option<Array2<f64>> =
-            if jeffreys_hphi_ctx.is_some()
-                && jeffreys_info_depends_on_psi
-                && !jeffreys_information_is_observed
-            {
+            if jeffreys_hphi_ctx.is_some() && !jeffreys_information_is_observed {
                 Some(
                     family
                         .joint_jeffreys_information_psi_derivative(
@@ -1173,7 +1155,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
                 )
             } else if let Some((infos, _)) = batched_explicit_jeffreys.as_ref() {
                 Some(infos[psi_global].clone())
-            } else if jeffreys_hphi_ctx.is_some() && jeffreys_info_depends_on_psi {
+            } else if jeffreys_hphi_ctx.is_some() {
                 match jeffreys_psi_workspace {
                     JeffreysPsiWorkspace::Likelihood => dense_psi_hessian(&psi_terms, total),
                     JeffreysPsiWorkspace::FullData(_) => {
@@ -1398,9 +1380,7 @@ pub fn build_psi_hyper_coords<F: CustomFamily + Clone + Send + Sync + 'static>(
         // as ∂ψH_info; operator-backed spatial axes therefore omitted the term
         // entirely, while dense axes could contaminate it with ∂ψS.
         let explicit_jeffreys_hphi = if let (Some((z_j, h_joint)), Some(pert_info)) = (
-            jeffreys_hphi_ctx
-                .as_ref()
-                .filter(|_| jeffreys_info_depends_on_psi),
+            jeffreys_hphi_ctx.as_ref(),
             firth_pert_info.as_ref(),
         ) {
             match (jeffreys_hphi_base.as_ref(), contracted_explicit_jeffreys.as_ref()) {
@@ -3142,12 +3122,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
 
         let robust_jeffreys_hphi =
             custom_family_outer_jeffreys_hphi(family, &inner.block_states, specs, &ranges)?;
-        // gam#2930: a ψ coordinate moves the Jeffreys completion exactly when the
-        // Jeffreys information depends on ψ. An active completion already implies the
-        // active reduced information the ψ completion action is built from, so nothing
-        // else is needed. Decided once, before the requested derivative order is looked
-        // at, so value screening and derivative assembly price one criterion.
-        let completion_moves_with_psi = family.joint_jeffreys_information_depends_on_psi();
         let has_configured_rho_prior = !matches!(rho_prior, gam_problem::RhoPrior::Flat);
         let batched_gradient_contract_allows_override =
             batched_outer_gradient_contract_allows_override(
@@ -3266,7 +3240,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     // same scalar value convention; the projected-subspace
                     // value belongs only to the generic projected-gradient path.
                     false,
-                    completion_moves_with_psi,
+                    true,
                     EvalMode::ValueOnly,
                     options,
                     gam_problem::RhoPrior::Flat,
@@ -3274,7 +3248,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     &value_dh,
                     None,
                     &value_d2h,
-                    None,
                     None,
                     None,
                     None,
@@ -3352,34 +3325,13 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
 
             let (ext_ext_fn, rho_ext_fn, drift_fn, contracted_psi_fn, explicit_completion) =
                 if eval_mode == EvalMode::ValueGradientHessian {
-                    // EXPLICIT Firth/Jeffreys ψψ VALUE second-derivative context
-                    // (gam#1607). Built ONCE and shared by BOTH the per-pair
-                    // `ext_ext_fn` and the contracted hook so whichever ψψ Hessian
-                    // path the outer solver uses carries the `−∂²_ψΦ` term matching
-                    // the gradient term `−∂_ψΦ` from `build_psi_hyper_coords`.
-                    // gam#1607 / #901: the explicit-ψ Firth ψψ VALUE second
-                    // derivative `−∂²_ψΦ` is the second-order analogue of the
-                    // gradient term `−∂_ψΦ`. It is only well-defined when the
-                    // Jeffreys information actually carries explicit ψ-dependence
-                    // (`H_info ≡ H_joint`, length-scale ψ reshaping the design).
-                    // For families whose Jeffreys info is the data Fisher
-                    // information `XᵀWX` and whose ψ are penalty hyperparameters
-                    // (design `X` fixed → `∂_ψ H_info ≡ 0`), the engine would form
-                    // the second derivative from the WRONG perturbation
-                    // `∂²_ψ(penalty)`; suppress the context so both the per-pair
-                    // and contracted ψψ Hessian paths drop `−∂²_ψΦ` (true value 0),
-                    // mirroring the gradient-side gating in `build_psi_hyper_coords`.
-                    let jeffreys_ctx = if family.joint_jeffreys_information_depends_on_psi() {
-                        build_jeffreys_hphi_ctx(
-                            family,
-                            synced_joint_states.as_ref(),
-                            specs,
-                            hyper_layout.as_ref(),
-                            beta_flat.len(),
-                        )?
-                    } else {
-                        None
-                    };
+                    let jeffreys_ctx = build_jeffreys_hphi_ctx(
+                        family,
+                        synced_joint_states.as_ref(),
+                        specs,
+                        hyper_layout.as_ref(),
+                        beta_flat.len(),
+                    )?;
                     let explicit_curvature = prepare_explicit_jeffreys_curvature_drifts(
                         family,
                         synced_joint_states.as_ref(),
@@ -3445,10 +3397,9 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         contracted_psi_fn,
                         explicit_completion,
                     )
-                } else if completion_moves_with_psi
-                    && robust_jeffreys_hphi
-                        .as_ref()
-                        .is_some_and(|(_phi, _hphi, completion)| completion.is_some())
+                } else if robust_jeffreys_hphi
+                    .as_ref()
+                    .is_some_and(|(_phi, _hphi, completion)| completion.is_some())
                 {
                     // gam#2930: a gradient of a criterion that prices a ψ-moving completion
                     // reads the completion's explicit ψ derivative, from the same explicit
@@ -3595,12 +3546,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             // this call owns all derivatives. If a batched first-order override
             // is pending, pair its smooth spectral gradient with the same smooth
             // pseudo-logdet scalar/Hessian convention.
-            if batched_gradient_override.is_some() {
-                false
-            } else {
-                family.use_projected_penalty_logdet()
-            },
-            completion_moves_with_psi,
+            batched_gradient_override.is_none(),
+            true,
             eval_mode,
             options,
             rho_prior.clone(),
@@ -3616,15 +3563,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_second_correction_traces,
             ext_bundle,
             None,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                hessian_workspace.clone(),
-                eval_mode,
-            )?,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -3787,7 +3725,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         None,
                         None,
                         None,
-                        None,
                         robust_jeffreys_hphi.clone(),
                         // ValueOnly: the gradient is supplied separately below, so
                         // the H_Φ mode-response drift (a gradient-only term) is not
@@ -3866,11 +3803,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             // projected determinant is used only when no batched override is
             // active (the ψ-bearing matern marginal-slope route, gam#808/#787),
             // where this call produces a matched projected value+gradient+Hessian.
-            if batched_gradient_override.is_some() {
-                false
-            } else {
-                family.use_projected_penalty_logdet()
-            },
+            batched_gradient_override.is_none(),
             false,
             eval_mode,
             options,
@@ -3887,15 +3820,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_second_correction_traces,
             None, // no ext_coords when psi_dim == 0
             None,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                &inner.block_states,
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                inner.joint_workspace.clone(),
-                eval_mode,
-            )?,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -4179,7 +4103,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         0.0,
         include_logdet_h,
         include_logdet_s,
-        family.use_projected_penalty_logdet(),
+        true,
         false,
         eval_mode,
         options,
@@ -4196,15 +4120,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         None,
         None, // no ext_coords for generic single-block fallback
         None,
-        custom_family_batched_outer_hessian_operator(
-            family,
-            &inner.block_states,
-            specs,
-            hyper_layout.as_ref(),
-            rho_current,
-            inner.joint_workspace.clone(),
-            eval_mode,
-        )?,
         robust_jeffreys_hphi,
         custom_family_outer_jeffreys_hphi_drift_batched(
             family,

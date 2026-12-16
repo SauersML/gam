@@ -8,10 +8,6 @@
 //! majority of points, corrupting the outer REML curvature so every
 //! cost-stall escape failed. The reported symptom was ~117 s at n=3200 and a
 //! NON-CONVERGED status where mgcv finishes in ~0.08 s and converges.
-//!
-//! The top-level `gam` crate cannot build in this environment (a `build.rs`
-//! author tripwire), so the issue's `fit_from_formula` path is exercised here
-//! in `gam-models`, which builds standalone.
 
 #![cfg(test)]
 

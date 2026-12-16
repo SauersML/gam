@@ -3,9 +3,6 @@
 //! matches the trace of the full contracted third tensor seeded along every
 //! axis of the dense row program, for a non-symmetric, indefinite row gram, at
 //! link widths from the issue's `internal_knots = 2` to the eight-knot default.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod third_trace_2998_tests;` in
-//! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
 use super::factored_link_block_3290_tests::{

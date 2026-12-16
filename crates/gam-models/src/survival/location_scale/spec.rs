@@ -128,13 +128,6 @@ pub(crate) struct SurvivalLocationScaleSpec {
     /// Per-row θ-tangents of the time offsets when a nonlinear baseline's shape
     /// is an outer hyper coordinate (#3413); `None` for a fixed baseline.
     pub baseline_theta_tangents: Option<Arc<SurvivalBaselineThetaTangents>>,
-    /// Explicit persistent warm-start cache session. See
-    /// [`BlockwiseFitOptions::cache_session`].
-    pub cache_session: Option<std::sync::Arc<gam_runtime::warm_start::Session>>,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Persistent warm-start mirror sessions; see
-    /// [`BlockwiseFitOptions::cache_mirror_sessions`].
-    pub cache_mirror_sessions: Vec<std::sync::Arc<gam_runtime::warm_start::Session>>,
 }
 
 #[derive(Clone)]
@@ -185,13 +178,6 @@ pub struct SurvivalLocationScaleTermSpec {
     /// which the outer optimizer selects together with ρ; `time_block`'s own
     /// offsets are the seed realization. `None` for a linear baseline.
     pub baseline_chart: Option<crate::survival::construction::SurvivalLocationScaleBaselineChart>,
-    /// Explicit persistent warm-start cache session. See
-    /// [`crate::custom_family::BlockwiseFitOptions::cache_session`].
-    pub cache_session: Option<std::sync::Arc<gam_runtime::warm_start::Session>>,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
-    /// Explicit persistent warm-start mirror sessions. See
-    /// [`crate::custom_family::BlockwiseFitOptions::cache_mirror_sessions`].
-    pub cache_mirror_sessions: Vec<std::sync::Arc<gam_runtime::warm_start::Session>>,
 }
 
 pub(crate) const DEFAULT_SURVIVAL_LOCATION_SCALE_DERIVATIVE_GUARD: f64 = 1e-6;

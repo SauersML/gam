@@ -892,7 +892,6 @@ pub(crate) fn joint_outer_evaluate(
     owned_second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
     ext_bundle: Option<ExtCoordBundle>,
     first_order_trace_skip: Option<Array1<f64>>,
-    batched_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
     // Universal under-identification robustness (always armed when the family can
     // expose an exact joint Hessian). The
     // outer REML logdet AND its trace derivatives must run on the same
@@ -1140,7 +1139,6 @@ pub(crate) fn joint_outer_evaluate(
                 compute_d2h: owned_d2h,
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: owned_second_correction_traces,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
             })
         } else {
             Box::new(BorrowedJointDerivProvider {
@@ -1148,7 +1146,6 @@ pub(crate) fn joint_outer_evaluate(
                 compute_dh_many,
                 compute_d2h,
                 compute_d2h_many,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
             })
         };
 
@@ -1542,7 +1539,6 @@ pub(crate) fn joint_outer_evaluate_efs(
     hessian_logdet_correction: f64,
     include_logdet_h: bool,
     include_logdet_s: bool,
-    project_hessian_logdet: bool,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
@@ -1580,7 +1576,6 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_d2h: owned_d2h,
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: None,
-                family_outer_hessian_operator: None,
             })
         } else {
             Box::new(BorrowedJointDerivProvider {
@@ -1588,7 +1583,6 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_dh_many,
                 compute_d2h,
                 compute_d2h_many,
-                family_outer_hessian_operator: None,
             })
         };
 
@@ -1646,8 +1640,7 @@ pub(crate) fn joint_outer_evaluate_efs(
 
     // One object, as above (#2765): the corrected value rides on the kernel that
     // differentiates it.
-    let penalty_subspace_trace = if project_hessian_logdet
-        && include_logdet_h
+    let penalty_subspace_trace = if include_logdet_h
         && include_logdet_s
         && pseudo_logdet_mode == PseudoLogdetMode::Smooth
     {
@@ -1800,7 +1793,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                 hessian_logdet_correction,
                 include_logdet_h,
                 include_logdet_s,
-                family.use_projected_penalty_logdet(),
                 options,
                 rho_prior.clone(),
                 family.pseudo_logdet_mode(),
@@ -2068,7 +2060,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
                 0.0,
                 include_logdet_h,
                 include_logdet_s,
-                family.use_projected_penalty_logdet(),
                 options,
                 rho_prior.clone(),
                 family.pseudo_logdet_mode(),
@@ -2660,42 +2651,6 @@ impl InnerObjectiveState {
                 .map(|bundle| bundle.log_lambdas().to_vec())
                 .unwrap_or_default(),
             held: joint_bundle.and_then(|bundle| bundle.held().cloned()),
-            jeffreys_strength: family.joint_jeffreys_term_strength(),
-        }
-    }
-
-    /// Whether the solve held a direction. Its mode is no start for another run.
-    pub(crate) fn holds_a_direction(&self) -> bool {
-        self.held.is_some()
-    }
-
-    /// Round-trip form for the on-disk warm-start record. A persisted mode is
-    /// only reusable if the state it was solved at travels with it, so both
-    /// smoothing halves are serialized rather than re-derived from the record's
-    /// ρ (which carries no block/joint split).
-    ///
-    /// `τ` is deliberately NOT part of this pair: it reaches the persisted
-    /// record through the cache KEY
-    /// (`persistent_custom_family_key`), so a record that loads at all was
-    /// written by a family with the identical strength, and `from_parts` takes
-    /// that strength from the loading family. Serializing it as well would give
-    /// the same fact two homes that could disagree.
-    pub(crate) fn to_parts(&self) -> (Vec<Vec<f64>>, Vec<f64>) {
-        (
-            self.block.iter().map(|b| b.to_vec()).collect(),
-            self.joint.clone(),
-        )
-    }
-
-    pub(crate) fn from_parts<F: CustomFamily + ?Sized>(
-        family: &F,
-        block: Vec<Vec<f64>>,
-        joint: Vec<f64>,
-    ) -> Self {
-        Self {
-            block: block.into_iter().map(Array1::from_vec).collect(),
-            joint,
-            held: None,
             jeffreys_strength: family.joint_jeffreys_term_strength(),
         }
     }

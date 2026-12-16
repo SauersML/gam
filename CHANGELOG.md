@@ -7,34 +7,6 @@
   exist; the missing folder used to show only after the fit. Code that compares message texts has to
   change. In Rust, `WorkflowError::FormulaDsl` has no `context` field any more.
 
-- **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
-  one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
-  and Poisson fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000 rows,
-  none of the 490 inner solves had a dense design. A Gaussian fit had no such condition. On a machine
-  with a GPU it took its coefficients from one factorization on the device and skipped the CPU's
-  solve with all that it checks and corrects, so the two kinds of machine could give different
-  answers. That comes from reading the code; it was not run on a GPU. Single dense products and
-  factorizations still go to the device when that is faster. `gam_solve::gpu`,
-  `gpu_kernels::pirls_row` and `gam_gpu::cuda_selected` are gone from the Rust crates.
-
-- **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
-  for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
-  word. Fits that run at the same time in one process still share the setting of the latest.
-
-- **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
-  to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
-
-- **`s(x, double_penalty=False)` with a Gaussian response is fitted like every other smooth**
-  (gam#2627). It used to go to a separate exact spline scan with a knot at every row, at every size.
-  The scan was slow (a median of 24 s at 200 rows), ignored `k=`, `knots=` and `domain=`, and was
-  less accurate: at 10,000 rows with noise its squared error on a curve of five periods was 1.6 to
-  2.2 times that of the ordinary fit. Such fits now also have coefficients, `design_matrix()`,
-  `smooth_significance()` and a corrected AIC. Very wiggly curves in very large data lose accuracy
-  for now: with 25 periods in a million rows (one data set) the ordinary basis stops at 102 columns,
-  and its squared error is 2.4 times the scan's. A model saved from a scan must be refitted.
-  `gam_solve::spline_scan`,
-  `FitResult::SplineScan` and `fit_spline_scan_from_formula` are gone from the Rust crates.
-
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the
   time. It is now checked once, when the model is loaded. A table of up to 4,096 rows was also
@@ -120,6 +92,61 @@
   and whose penalized Hessian is singular to rounding, the Laplace draws were exactly zero along
   that direction. Burn-in that would outgrow memory now ends with the effective sample size reached.
 
+- **A 2-D or 3-D Duchon or Matérn smooth of very many rows is fitted with one exact sparse
+  Cholesky factor.** This is the residual cascade, which takes over from the dense kernel for
+  Gaussian responses past a certain number of rows. It had three solvers. What changes:
+  - All these fits move at rounding level.
+  - Many rows at few places are fitted. Rows with equal coordinates are merged, with their
+    scatter kept in the residual. 700,000 rows at 30 places were refused before as not positive
+    semidefinite. The rows must lie at no fewer than two more places than there are coordinates.
+  - A response far from zero gets the right smoothing parameter. The residual it is chosen from
+    was 2 % off at a mean of a million noise standard deviations.
+  - A coordinate with a long tail or one far outlier can be refused where it was fitted. The fit
+    stops when the ranges of the coordinates differ by more than a factor of 1,000, and asks
+    you to rescale them. It used to compare their standard deviations.
+  - A saved cascade has a new form, so the saved-model version is 43. Models saved before have to
+    be fitted again.
+  - `gam fit` no longer prints `rel_resid`, and the Rust fit has no `certificate` field.
+
+- **Rust code that nothing in this repository used is gone:** the arrow-Schur solver, the
+  randomized eigensolver, the SO(n) maps, the constant-curvature Dirichlet penalties, the dictionary,
+  ANOVA-atom, gated and interchange decoder modules, the Gaussian activation kernels, the
+  constrained partition function, the structure search with its residual factor and its evidence for
+  gates, the predictive race between topologies with its certificates, and the metric per row. The
+  Apple-GPU matrix products and the GPU version of the sphere kernel are gone too; the CPU computes
+  both.
+
+- **A control group whose memory files cannot be read sets no limit.** gam took it for a group
+  without free memory and refused every large allocation, also on machines with plenty of it. The
+  limits of the other groups and the memory of the machine still hold.
+
+- **P-IRLS runs on the CPU only; the CUDA version is deleted.** Its loop worked on a design held as
+  one dense matrix, and formula fits keep theirs as an operator or a sparse matrix: in 14 binomial
+  and Poisson fits with Duchon, tensor, P-spline, group and linear terms at 20,000 and 100,000 rows,
+  none of the 490 inner solves had a dense design. A Gaussian fit had no such condition. On a machine
+  with a GPU it took its coefficients from one factorization on the device and skipped the CPU's
+  solve with all that it checks and corrects, so the two kinds of machine could give different
+  answers. That comes from reading the code; it was not run on a GPU. Single dense products and
+  factorizations still go to the device when that is faster. `gam_solve::gpu`,
+  `gpu_kernels::pirls_row` and `gam_gpu::cuda_selected` are gone from the Rust crates.
+
+- **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
+  for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
+  word. Fits that run at the same time in one process still share the setting of the latest.
+
+- **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
+  to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
+
+- **`s(x, double_penalty=False)` with a Gaussian response is fitted like every other smooth**
+  (gam#2627). It used to go to a separate exact spline scan with a knot at every row, at every size.
+  The scan was slow (a median of 24 s at 200 rows), ignored `k=`, `knots=` and `domain=`, and was
+  less accurate: at 10,000 rows with noise its squared error on a curve of five periods was 1.6 to
+  2.2 times that of the ordinary fit. Such fits now also have coefficients, `design_matrix()`,
+  `smooth_significance()` and a corrected AIC. Very wiggly curves in very large data lose accuracy
+  for now: with 25 periods in a million rows (one data set) the ordinary basis stops at 102 columns,
+  and its squared error is 2.4 times the scan's. A model saved from a scan must be refitted.
+  `gam_solve::spline_scan`,
+  `FitResult::SplineScan` and `fit_spline_scan_from_formula` are gone from the Rust crates.
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
@@ -4771,7 +4798,6 @@ record. (Two headings, not one, because `.github/workflows/publish.yml`
 extracts the FIRST `## ` section as the GitHub release body, and the record
 below is four hundred kilobytes.)
 
-
 - **A converged, certified fit now says whether the basis it converged on can
   represent what it was asked to model (#2774).** The filed fixture is a
   biobank-shaped association model: a null exposure correlated with 16
@@ -8665,7 +8691,6 @@ below is four hundred kilobytes.)
   data — a response transform — where a boundary knot's multiplicity is
   invisible because the evaluation point never moves across it.
 
-
 - **The multinomial's Firth/Jeffreys separation certificate is now taken on
   `ker(S_λ)` — the directions no smoothing parameter reaches — instead of the
   whole identifiable span (#2612).** `27301d428` fixed which *matrix* the arming
@@ -12134,8 +12159,6 @@ parity reference) actually uses.
   weight `w_s` rather than the observed-information weight `w_h`, with a
   defense-in-depth reject of non-positive `snr_proxy` in the SAE global-optimality
   verdict.
-
-
 
 Broad correctness, inference-accuracy, and performance release on top of
 0.3.142. The headline changes: grouped-**binomial proportion responses** are

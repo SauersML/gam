@@ -42,8 +42,6 @@ mod zz_aniso_psi_rotation_2760_tests {
         let bundle = AnisoBasisPsiDerivatives {
             design_first: vec![design_block(1.0), design_block(2.0)],
             design_second_diag: vec![design_block(3.0), design_block(4.0)],
-            design_second_cross: vec![design_block(5.0)],
-            design_second_cross_pairs: vec![(0, 1)],
             penalties_first: vec![vec![penalty_block(1.0)], vec![penalty_block(2.0)]],
             penalties_second_diag: vec![vec![penalty_block(3.0)], vec![penalty_block(4.0)]],
             penalties_cross_pairs: vec![(0, 1)],
@@ -84,13 +82,6 @@ mod zz_aniso_psi_rotation_2760_tests {
                 "axis {axis}: d²X/dψ² must rotate as X·Q"
             );
         }
-        assert!(
-            max_abs_diff(
-                &rotated.design_second_cross[0],
-                &expect_design(&bundle.design_second_cross[0])
-            ) <= 1e-12,
-            "the cross second derivative must rotate as X·Q"
-        );
         for (axis, (got, want)) in rotated
             .penalties_first
             .iter()
@@ -140,8 +131,6 @@ mod zz_aniso_psi_rotation_2760_tests {
             // Three coefficients against a two-coefficient rotation.
             design_first: vec![Array2::<f64>::zeros((3, 3))],
             design_second_diag: vec![Array2::<f64>::zeros((3, 3))],
-            design_second_cross: Vec::new(),
-            design_second_cross_pairs: Vec::new(),
             penalties_first: vec![vec![Array2::<f64>::zeros((3, 3))]],
             penalties_second_diag: vec![vec![Array2::<f64>::zeros((3, 3))]],
             penalties_cross_pairs: Vec::new(),

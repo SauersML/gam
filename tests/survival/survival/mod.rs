@@ -13,6 +13,6 @@ mod survival_marginal_slope_weibull_n3000_seed_startup_2627;
 mod survival_multi_z_marginal_slope;
 mod owed_1388;
 mod survival_interval_coverage;
-mod survival_transformation_resumes_flat_stall_checkpoint_2373;
 mod survival_transformation_failure_category_2937;
 mod time_block;
+mod survival_transformation_reaches_kkt_without_flat_stall_2373;

@@ -57,7 +57,6 @@ fn dense_and_factorized(rows: usize, columns: usize, free: usize) -> [ExternalOp
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let fit = || {
         optimize_external_designwith_heuristic_log_lambdas(

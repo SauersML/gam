@@ -127,7 +127,6 @@ pub struct SurvivalLocationScaleFitRequest<'a> {
 pub struct SurvivalTransformationFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
     pub spec: SurvivalTransformationTermSpec,
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
 }
 
 #[derive(Clone)]
@@ -303,11 +302,10 @@ pub enum FitResult {
     /// the structural detector [`residual_cascade_fast_path`] fires on an
     /// eligible scattered-low-d Gaussian fit past the dense-kernel cliff and
     /// every in-cascade proof succeeds. Structurally ineligible shapes stay on
-    /// the dense `fit_model` path; after the cascade route is selected, a
-    /// quasi-uniformity, automatic-REML, or convergence refusal propagates
-    /// instead of silently changing estimators. The cascade-bearing model carries the
+    /// the dense `fit_model` path; after the cascade route is selected, its
+    /// refusals propagate instead of silently changing estimators. The cascade-bearing model carries the
     /// [`ResidualCascadeFit`](gam_solve::residual_cascade::ResidualCascadeFit)
-    /// directly — knots-free nested geometry, coefficients, the factored
+    /// directly: the nested geometry, the coefficients, the factorized
     /// precision, and an exact per-row `predict`; the CLI/FFI save paths build
     /// the persistence payload from its `to_state` snapshot.
     ResidualCascade(gam_solve::residual_cascade::ResidualCascadeFit),
@@ -623,15 +621,6 @@ pub struct FitConfig {
     pub analytic_penalties: Option<JsonValue>,
     /// Settings for smooths of the main, noise and slope formulas, by the columns of the term.
     pub smooths: Vec<SmoothOverride>,
-    /// Explicit cross-process warm-start capability.
-    ///
-    /// Default `None`: ordinary fits never consult or write an ambient
-    /// machine-global cache. Call
-    /// [`FitConfig::with_persistent_warm_start_root`] to opt in with a
-    /// caller-owned root. The configured capability is lazy and clone-shared,
-    /// so validation creates no directories and every standard, survival, and
-    /// custom-family owner uses one opened store handle.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// Per-smooth resolution requests maintained by the adaptive
     /// fit→refine→refit loop. Outer `None` means no loop owns this request, so
     /// raw materialization keeps the ordinary full basis. `Some` activates the
@@ -723,7 +712,6 @@ impl Default for FitConfig {
             latents: None,
             analytic_penalties: None,
             smooths: Vec::new(),
-            persistent_warm_start_store: None,
             adaptive_resolution: None,
         }
     }
@@ -780,14 +768,6 @@ mod default_workflow_policy_tests {
     use super::*;
 
     #[test]
-    fn formula_fits_are_disk_silent_by_default() {
-        let config = FitConfig::default();
-        assert!(config.persistent_warm_start_store.is_none());
-        let options = canonical_standard_fit_options(&config, StandardFitOptionsInputs::default());
-        assert!(options.persistent_warm_start_store.is_none());
-    }
-
-    #[test]
     fn raw_materialization_does_not_activate_adaptive_spatial_resolution() {
         assert!(
             FitConfig::default().adaptive_resolution.is_none(),
@@ -795,23 +775,4 @@ mod default_workflow_policy_tests {
         );
     }
 
-    #[test]
-    fn explicit_root_threads_one_lazy_store_capability() {
-        let directory = tempfile::tempdir().expect("create explicit store parent");
-        let root = directory.path().join("chosen-root");
-        let config = FitConfig::default().with_persistent_warm_start_root(root.clone());
-        let configured = config
-            .persistent_warm_start_store
-            .as_ref()
-            .expect("explicit root must configure persistence");
-        assert_eq!(configured.root(), root);
-        assert!(!root.exists(), "configuration must remain lazy");
-
-        let options = canonical_standard_fit_options(&config, StandardFitOptionsInputs::default());
-        let threaded = options
-            .persistent_warm_start_store
-            .as_ref()
-            .expect("canonical options must retain the configured store");
-        assert_eq!(threaded.root(), root);
-    }
 }

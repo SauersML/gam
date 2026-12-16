@@ -273,7 +273,6 @@ where
         // Propagate caller's rho_prior so inner outer-REML minimizes the
         // same objective as paths that build ExternalOptimOptions directly.
         rho_prior: opts.rho_prior.clone(),
-        persistent_warm_start_store: opts.persistent_warm_start_store.clone(),
     };
 
     let result = optimize_external_designwith_heuristic_log_lambdas_andwarm_start(
@@ -358,4 +357,3 @@ where
         unified
     })
 }
-

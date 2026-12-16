@@ -77,7 +77,6 @@ pub fn canonical_standard_fit_options(
         rho_prior: Default::default(),
         // Explicit opt-in only. Clones share the same lazy/opened store handle;
         // no formula fit consults ambient process state.
-        persistent_warm_start_store: config.persistent_warm_start_store.clone(),
         start_log_strengths: None,
     }
 }
@@ -95,11 +94,9 @@ fn residual_cascade_failure(
     let category = match &error {
         // "Invalid input or a numerical failure": prose from two kinds.
         E::Computation(_) => FailureCategory::Unclassified,
-        E::RemlScoreProofUnavailable { .. }
-        | E::RemlOptimumResolutionFlat { .. }
-        | E::RemlScoreSearchUndecomposable { .. }
-        | E::RemlValueOrderingUnresolved { .. }
-        | E::Underresolved { .. } => FailureCategory::Convergence,
+        E::RemlScoreProofUnavailable { .. } | E::Underresolved { .. } => {
+            FailureCategory::Convergence
+        }
     };
     raised_fit_failure(category, error.to_string())
 }
@@ -4382,11 +4379,9 @@ pub fn residual_cascade_structural_signature(
 ///
 /// The returned [`ResidualCascadeInputs`] carry a unit per-axis metric, which
 /// is the spec's own radial distance because the structural signature refuses
-/// periodic and anisotropic specs; the quasi-uniformity guard inside
-/// [`gam_solve::residual_cascade::fit_residual_cascade`] (issue caveat 2)
-/// is the no-regression gate that refuses the selected route when a
-/// near-degenerate metric would break the BPX iteration bound. That refusal is
-/// propagated; it never silently changes the estimator.
+/// periodic and anisotropic specs. The cascade refuses coordinates whose ranges
+/// differ too much for its isotropic levels, and that refusal is propagated; it
+/// never silently changes the estimator.
 pub fn residual_cascade_fast_path(
     request: &StandardFitRequest<'_>,
 ) -> Option<ResidualCascadeInputs> {
