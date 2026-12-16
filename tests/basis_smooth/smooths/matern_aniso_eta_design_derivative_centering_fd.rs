@@ -124,7 +124,6 @@ fn aniso_design_raw_psi_first_derivative_matches_single_axis_fd() {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(ls0),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: Default::default(),
         aniso_log_scales: Some(eta0.clone()),
     };
@@ -200,7 +199,6 @@ fn aniso_design_raw_psi_second_diagonal_matches_single_axis_fd() {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(ls0),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: Default::default(),
         aniso_log_scales: Some(eta0.clone()),
     };

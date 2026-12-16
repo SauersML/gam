@@ -9,7 +9,6 @@ mod factor_by_level_null_ridge_replays_the_fit;
 mod knot_selection_is_scale_equivariant_2750;
 mod latent_collision_design_gradient;
 mod latent_coord_design_jacobian_frame_fd_2643;
-mod matern_aniso_structural_ridge_derivative_fd;
 mod measure_jet_affine_null_survives_centering_2751;
 mod measure_jet_psi_box_is_its_own_geometry_2750;
 mod measure_jet_range_moves_the_span_2761;

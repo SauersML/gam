@@ -63,7 +63,6 @@ fn matern_fit_term_collection_gaussian_simulated_10d() {
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(0.95),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                     periodic: None,
@@ -186,7 +185,6 @@ fn matern_3d_aniso_fits_successfully() {
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     // Sentinel zeros: will be replaced by knot-cloud initialization.
                     aniso_log_scales: Some(vec![0.0; d]),

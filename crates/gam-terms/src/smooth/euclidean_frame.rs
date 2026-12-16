@@ -133,7 +133,6 @@ mod tests {
                 length_scale: MaternLengthScale::fixed(0.55 * scale),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: MaternIdentifiability::None,
                 aniso_log_scales: None,
             },

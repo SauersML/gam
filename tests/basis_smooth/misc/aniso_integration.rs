@@ -65,7 +65,6 @@ fn aniso_matern_recovers_signal_axis() {
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     // Sentinel zeros: will be replaced by knot-cloud initialization.
                     aniso_log_scales: Some(vec![0.0, 0.0]),

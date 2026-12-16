@@ -5028,7 +5028,6 @@ fn test_matern_center_sum_tozero_produces_kernel_transform() {
         length_scale: MaternLengthScale::fixed(0.7),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -5065,7 +5064,6 @@ fn test_matern_operator_penalties_follow_rkhs_smoothness() {
             length_scale: MaternLengthScale::fixed(0.4),
             nu,
             include_intercept: false,
-            double_penalty: false,
             identifiability: MaternIdentifiability::None,
             aniso_log_scales: None,
         };
@@ -5130,7 +5128,6 @@ fn test_matern_overspecified_centers_yield_full_rank_basis() {
         length_scale: MaternLengthScale::fixed(3.0),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };
@@ -5170,7 +5167,6 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: true,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -5179,58 +5175,6 @@ fn test_matern_include_intercept_keeps_single_unpenalized_dimension() {
     // (k-1) constrained kernel cols + explicit intercept.
     assert_eq!(out.design.ncols(), centers.nrows());
     assert_eq!(out.active_penalties.len(), 3);
-}
-
-#[test]
-fn test_matern_double_penalty_omits_structurally_absent_nullspace_block_without_intercept() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: false,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
-    assert_eq!(out.active_penalties.len(), 1);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-}
-
-#[test]
-fn test_matern_double_penalty_keeps_intercept_shrinkage_block() {
-    let data = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.4, 0.7]];
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers),
-        length_scale: MaternLengthScale::fixed(1.1),
-        nu: MaternNu::ThreeHalves,
-        include_intercept: true,
-        double_penalty: true,
-        identifiability: MaternIdentifiability::CenterSumToZero,
-        aniso_log_scales: None,
-    };
-    let out = build_matern_basis(data.view(), &spec)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Matérn basis should build", e));
-    assert_eq!(out.active_penalties.len(), 2);
-    assert!(out.dropped_penalties.is_empty());
-    assert!(matches!(
-        out.active_penalties[0].info.source,
-        PenaltySource::Primary
-    ));
-    assert!(matches!(
-        out.active_penalties[1].info.source,
-        PenaltySource::DoublePenaltyNullspace
-    ));
 }
 
 /// #1090: a FrozenTransform Matérn build replays a fit whose centers and
@@ -5261,7 +5205,6 @@ fn matern_frozen_transform_skips_rank_reduction_on_degenerate_cloud() {
         length_scale: MaternLengthScale::fixed(1.1),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::FrozenTransform {
             transform: z.clone(),
         },
@@ -5327,7 +5270,6 @@ fn matern_cold_zero_rank_cloud_fails_loudly() {
         length_scale: MaternLengthScale::fixed(1.0e-3),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::None,
         aniso_log_scales: None,
     };

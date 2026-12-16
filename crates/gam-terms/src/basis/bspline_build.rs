@@ -2995,30 +2995,7 @@ fn max_abs_row_sum(matrix: &Array2<f64>) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-/// `R = W (NᵀW)⁻¹ Wᵀ` for any full-column-rank null frame `N` and
-/// metric action `W=G N`. A singular restriction means the supplied matrix is
-/// not a valid function metric on the claimed null space and is an error, never
-/// an invitation to substitute a coefficient-space projector.
-fn ridge_from_null_metric_action(
-    n: &Array2<f64>,
-    w: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let c_raw = n.t().dot(w);
-    let (c_sym, evals, evecs) = spectral_summary(&c_raw)?;
-    let tol = generalized_spectral_tolerance(&evals, &c_sym);
-    if let Some(&invalid) = evals.iter().find(|&&value| value <= tol) {
-        crate::bail_invalid_basis!(
-            "function-space null metric is not strictly positive definite; eigenvalue {invalid:.6e} is at or below tolerance {tol:.6e}"
-        );
-    }
-    let mut gz = w.dot(&evecs);
-    for (mut col, &d) in gz.axis_iter_mut(Axis(1)).zip(evals.iter()) {
-        col /= d.sqrt();
-    }
-    Ok(fast_abt(&gz, &gz))
-}
-
-/// Construct the same metric ridge from the metric's own energy FACTOR, so the
+/// The metric ridge `G N (NᵀG N)⁻¹ NᵀG` from the metric's own energy FACTOR, so the
 /// restricted metric is a Gram by construction and cannot come out indefinite.
 ///
 /// `M = Nᵀ G_c N` with `G_c = A_Gᵀ A_G` is identically `(A_G N)ᵀ (A_G N)`. The
@@ -3165,39 +3142,6 @@ pub(crate) fn constructive_nullspace_basis(
     }
 }
 
-/// Function-space ridge for an explicitly identified coefficient subspace.
-///
-/// `frame` may be any full-column-rank frame for the target function subspace;
-/// it need not be Euclidean-orthonormal.  With `G` the Gram matrix of the
-/// represented basis under its domain measure, this returns
-///
-/// `R = G N (Nᵀ G N)⁻¹ Nᵀ G`.
-///
-/// This is the same metric projector used by
-/// [`function_space_nullspace_shrinkage`], but accepting a structural frame is
-/// important for penalties such as Duchon's selectable trend block: that block
-/// is a known function subspace even when a separate machine-scale conditioning
-/// term means it is not the numerical null space of another matrix.
-pub(crate) fn function_space_subspace_shrinkage(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    if gram.nrows() != gram.ncols() || frame.nrows() != gram.nrows() {
-        crate::bail_dim_basis!(
-            "function-space subspace shrinkage: frame is {}x{} but Gram is {}x{}",
-            frame.nrows(),
-            frame.ncols(),
-            gram.nrows(),
-            gram.ncols()
-        );
-    }
-    if frame.ncols() == 0 {
-        return Ok(Array2::<f64>::zeros(gram.raw_dim()));
-    }
-    let metric_action = gram.dot(frame);
-    ridge_from_null_metric_action(frame, &metric_action)
-}
-
 /// Complementary function-space trend ridge for an explicitly identified
 /// coefficient subspace.
 ///
@@ -3208,7 +3152,7 @@ pub(crate) fn function_space_subspace_shrinkage(
 /// `R = N (Nᵀ G N) Nᵀ`.
 ///
 /// Unlike the metric PROJECTOR `G N (Nᵀ G N)⁻¹ Nᵀ G` (see
-/// [`function_space_subspace_shrinkage`]), whose range is `span(GN)` and
+/// [`function_space_subspace_shrinkage_derivatives`]), whose range is `span(GN)` and
 /// therefore LEAKS onto every direction the metric couples to the trend — in
 /// particular the constant, which then gets spuriously penalized — this ridge
 /// has range exactly `span(N)`. It annihilates every coefficient orthogonal to
@@ -3837,47 +3781,29 @@ mod function_space_null_shrinkage_tests {
             &frame, &gram, &gram_a, &gram_b, &gram_ab,
         )
         .expect("analytic mixed moving-metric projector jet");
-        let value = function_space_subspace_shrinkage(&frame, &gram)
-            .expect("value moving-metric projector");
+        let value_at = |a: f64, b: f64| {
+            let action = affine_chart_gram(&base, &tangent_a, &tangent_b, a, b).dot(&frame);
+            let m = frame.t().dot(&action);
+            let determinant = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
+            let inverse = array![[m[[1, 1]], -m[[0, 1]]], [-m[[1, 0]], m[[0, 0]]]] / determinant;
+            action.dot(&inverse).dot(&action.t())
+        };
+        let value = value_at(0.0, 0.0);
         assert_matrix_close("value", &analytic.value, &value, 5.0e-13, 5.0e-14);
 
         let first_step = 1.0e-5;
-        let value_a_plus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, first_step, 0.0),
-        )
-        .expect("value at +a");
-        let value_a_minus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -first_step, 0.0),
-        )
-        .expect("value at -a");
-        let value_b_plus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, 0.0, first_step),
-        )
-        .expect("value at +b");
-        let value_b_minus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, 0.0, -first_step),
-        )
-        .expect("value at -b");
+        let value_a_plus = value_at(first_step, 0.0);
+        let value_a_minus = value_at(-first_step, 0.0);
+        let value_b_plus = value_at(0.0, first_step);
+        let value_b_minus = value_at(0.0, -first_step);
         let fd_a = (&value_a_plus - &value_a_minus) / (2.0 * first_step);
         let fd_b = (&value_b_plus - &value_b_minus) / (2.0 * first_step);
         assert_matrix_close("first a", &analytic.first_a, &fd_a, 2.0e-7, 2.0e-10);
         assert_matrix_close("first b", &analytic.first_b, &fd_b, 2.0e-7, 2.0e-10);
 
         let second_step = 2.0e-4;
-        let value_aa_plus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, second_step, 0.0),
-        )
-        .expect("value at second-order +a");
-        let value_aa_minus = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -second_step, 0.0),
-        )
-        .expect("value at second-order -a");
+        let value_aa_plus = value_at(second_step, 0.0);
+        let value_aa_minus = value_at(-second_step, 0.0);
         let fd_aa =
             (&value_aa_plus - &(&value * 2.0) + &value_aa_minus) / (second_step * second_step);
         let analytic_aa = function_space_subspace_shrinkage_derivatives(
@@ -3887,26 +3813,10 @@ mod function_space_null_shrinkage_tests {
         .mixed;
         assert_matrix_close("second diagonal a", &analytic_aa, &fd_aa, 2.0e-5, 2.0e-7);
 
-        let value_pp = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, second_step, second_step),
-        )
-        .expect("value at +a,+b");
-        let value_pm = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, second_step, -second_step),
-        )
-        .expect("value at +a,-b");
-        let value_mp = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -second_step, second_step),
-        )
-        .expect("value at -a,+b");
-        let value_mm = function_space_subspace_shrinkage(
-            &frame,
-            &affine_chart_gram(&base, &tangent_a, &tangent_b, -second_step, -second_step),
-        )
-        .expect("value at -a,-b");
+        let value_pp = value_at(second_step, second_step);
+        let value_pm = value_at(second_step, -second_step);
+        let value_mp = value_at(-second_step, second_step);
+        let value_mm = value_at(-second_step, -second_step);
         let fd_ab =
             (&value_pp - &value_pm - &value_mp + &value_mm) / (4.0 * second_step * second_step);
         assert_matrix_close("mixed a,b", &analytic.mixed, &fd_ab, 2.0e-5, 2.0e-7);

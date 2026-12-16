@@ -552,7 +552,6 @@ mod tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.45),
                         nu: MaternNu::ThreeHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: Some(vec![0.0, 0.0, 0.0]),
                     },

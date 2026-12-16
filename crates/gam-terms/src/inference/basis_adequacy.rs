@@ -659,7 +659,7 @@ mod tests {
         let e = noisy(n, |_| 0.0, 1.0, &mut rng);
         let score = &e * &root;
         let residual = |variance: &Array1<f64>| {
-            let whitened = whiten(&design, &curvature).expect("a design of full rank");
+            let whitened = whiten(design.clone(), &curvature).expect("a design of full rank");
             unpenalized_residual(&whitened, &curvature, variance, &score)
         };
         let Some(Reference::Estimated { sum, df }) = residual(&variance) else {
@@ -684,11 +684,11 @@ mod tests {
     fn the_rank_of_a_design_does_not_depend_on_units() {
         let ones = Array1::<f64>::ones(50);
         let design = columns(50, &[|_| 1.0, |x| 1e9 * x, |x| x * x]);
-        let whitened = whiten(&design, &ones).expect("three columns");
+        let whitened = whiten(design.clone(), &ones).expect("three columns");
         let error = whitened.t().dot(&whitened) - Array2::<f64>::eye(3);
         assert!(error.iter().all(|value| value.abs() < 1e-10), "{error:?}");
         let copied = concatenate![Axis(1), design, design.slice(s![.., 1..])];
-        assert_eq!(whiten(&copied, &ones).expect("three directions").ncols(), 3);
+        assert_eq!(whiten(copied, &ones).expect("three directions").ncols(), 3);
     }
 
     #[test]

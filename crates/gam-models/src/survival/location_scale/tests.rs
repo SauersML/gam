@@ -93,7 +93,6 @@ fn survival_static_spatial_psi_blocks_match_shared_engine() {
                     length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.7),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: Some(vec![0.0, 0.0]),
                 },

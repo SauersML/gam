@@ -68,7 +68,6 @@ fn aniso_penalty_raw_psi_second_derivative_matches_single_axis_fd() {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(ls0),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: true,
         identifiability: Default::default(),
         aniso_log_scales: Some(eta0.clone()),
     };
@@ -77,10 +76,7 @@ fn aniso_penalty_raw_psi_second_derivative_matches_single_axis_fd() {
     let dim = psi0.len();
     assert_eq!(deriv.penalties_second_diag.len(), dim);
     let num_blocks = deriv.penalties_second_diag[0].len();
-    assert!(
-        num_blocks >= 1,
-        "expected at least the primary penalty block"
-    );
+    assert_eq!(num_blocks, 3, "mass, tension and stiffness");
 
     let realized_at = |psi: &[f64]| realized_penalties_at_psi(&data, &spec, psi);
     let s0 = realized_at(&psi0);

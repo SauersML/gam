@@ -4481,220 +4481,6 @@ pub(crate) fn freeze_raw_spatial_metadata(metadata: BasisMetadata, raw_cols: usi
     }
 }
 
-pub fn matern_operator_penalty_triplet_from_metadata(
-    metadata: &BasisMetadata,
-) -> Result<crate::basis::FilteredPenalties, BasisError> {
-    let BasisMetadata::Matern {
-        centers,
-        length_scale,
-        periodic,
-        nu,
-        include_intercept,
-        identifiability_transform,
-        aniso_log_scales,
-        input_scale,
-        ..
-    } = metadata
-    else {
-        crate::bail_invalid_basis!("Matérn operator penalties require Matérn metadata");
-    };
-    // The metadata records `length_scale` in *original* (un-standardized) data
-    // coordinates, while `centers` live in the *standardized* coordinate frame
-    // (uniform division by `input_scale`). The realized design built the
-    // kernel against those standardized centers using the compensated
-    // effective length scale `length_scale / input_scale`. The collocation operators
-    // here are evaluated on the same standardized centers, so they must use the
-    // SAME effective length scale — otherwise the penalty regularizes a
-    // different RKHS range than the design lives in, leaving rough coefficient
-    // directions effectively unpenalized. That mismatch is benign in 1-D
-    // (no standardization) but produces a catastrophic out-of-sample blow-up in
-    // every dimension where the input scale differs from one (#706).
-    // Since #2636 the two frames are distinct types, so this conversion is the
-    // only way to obtain the standardized scalar the callee requires.
-    let penalty_length_scale = input_scale
-        .to_standardized_units(*length_scale)
-        .standardized_value();
-    matern_operator_penalty_triplet_at_length_scale(
-        centers.view(),
-        periodic.as_deref(),
-        identifiability_transform.as_ref(),
-        *nu,
-        *include_intercept,
-        aniso_log_scales.as_deref(),
-        penalty_length_scale,
-    )
-}
-
-/// The power-of-two chart that makes an operator's Gram representable (#3430).
-///
-/// `DᵀD` is EXACTLY zero, not merely small, once every entry of `D` is below
-/// about `1e-154`: each product the Gram sums is then below the subnormal floor.
-/// The Matérn tension and stiffness operators carry `φ'(r)/r ∝ exp(−√(2ν)·r/ℓ)`,
-/// so at the short length scales an outer κ search visits (ψ ≈ 5, ℓ ≈ 7e-3, with
-/// a nearest-centre separation of order 1) their entries are `1e-167` and their
-/// products `1e-334`. The Gram then normalizes to nothing, the block is recorded
-/// as a zero matrix and dropped, the trial is refused for a changed block count,
-/// and the outer trust region halves on a step it never evaluated — which is the
-/// stall #3430 reports, not a property of the model.
-///
-/// The penalty the optimizer sees is `S̃ = DᵀD / ‖DᵀD‖_F`, which is invariant
-/// under `D ↦ sD` for any `s > 0`, so the operator may be charted before its Gram
-/// is formed. `s` is a POWER OF TWO, which multiplies every entry exactly, so the
-/// charted Gram is exactly `s²·DᵀD` entry by entry wherever neither under- nor
-/// overflows — the normalized penalty is the same object, computed where f64 can
-/// hold it.
-///
-/// `s` is exactly `1` whenever `max|D| ≥ √(f64::MIN_POSITIVE) = 2⁻⁵¹¹`, the
-/// smallest magnitude whose square is still a normal f64: every fit whose Gram is
-/// representable today takes the unscaled operator and its Gram is bit-identical.
-/// Below that floor `s` lifts `max|D|` into `[1, 2)`, the whole exponent range
-/// away from both ends, capped at `2¹⁰²³` so `s` itself stays finite (the cap
-/// binds only for an operator whose largest entry is subnormal, and still leaves
-/// `max|sD| ≥ 2⁻⁵¹` and its square normal).
-fn operator_chart_scale(operator: &Array2<f64>) -> f64 {
-    let max_abs = operator
-        .iter()
-        .fold(0.0_f64, |held, value| held.max(value.abs()));
-    // An exactly zero operator has an exactly zero Gram at every scale, and a
-    // non-finite one is a defect for the caller's finiteness check to report.
-    if !(max_abs > 0.0) || !max_abs.is_finite() || max_abs >= f64::MIN_POSITIVE.sqrt() {
-        return 1.0;
-    }
-    let bits = max_abs.to_bits();
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    let exponent = if biased == 0 {
-        // Subnormal: the value is `mantissa · 2⁻¹⁰⁷⁴`, so its binary exponent is
-        // that of the mantissa's leading bit. `max_abs > 0` here, so the mantissa
-        // is nonzero and `leading_zeros` is at most 63.
-        let mantissa = bits & ((1u64 << 52) - 1);
-        63 - mantissa.leading_zeros() as i32 - 1074
-    } else {
-        biased - 1023
-    };
-    // `max|D| < 2⁻⁵¹¹` gives `exponent ≤ -512`, so the shift is positive.
-    let shift = (-exponent).min(1023);
-    f64::from_bits(((1023 + shift) as u64) << 52)
-}
-
-/// One operator in the chart of [`operator_chart_scale`] (#3430).
-///
-/// The charted operator, not its Gram, is what the penalty is built from: it is
-/// the exact energy factor of `S = DᵀD`, and the Gram it forms below is used
-/// only to read the normalization scale `c = ‖DᵀD‖_F`. `scale == 1.0` returns
-/// the operator's own values, so every representable case carries the entries
-/// that were multiplied out before #3430.
-fn charted_operator(operator: &Array2<f64>) -> Array2<f64> {
-    let scale = operator_chart_scale(operator);
-    if scale == 1.0 {
-        operator.to_owned()
-    } else {
-        operator.mapv(|value| value * scale)
-    }
-}
-
-/// Build the canonical Matérn operator-penalty triplet (mass / tension /
-/// stiffness) at an explicit **effective** length scale — i.e. the
-/// isotropic-scale-compensated, standardized-frame scale the design's kernel was built
-/// against (NOT the original-coordinate `length_scale` stored in metadata).
-///
-/// This is the SINGLE source of truth for the Matérn penalty topology. Two
-/// callers route through it and must therefore stay byte-for-byte consistent:
-///   * the cold/slow design rebuild (`matern_operator_penalty_triplet_from_metadata`,
-///     compensating the frozen metadata `length_scale`), and
-///   * the n-free κ-optimizer re-key (`FrozenTermCollectionIncrementalRealizer::
-///     canonical_penalties_at_psi`, compensating the trial `ψ → exp(-ψ)` scale).
-///
-/// Sharing the body makes the penalty BLOCK COUNT and the per-block numerics
-/// one deterministic function of `(geometry, ν, η, ℓ_eff)`. The active-operator
-/// gate is `m = ν + d/2`, which is independent of ℓ.
-///
-/// That gate being ℓ-free made the block count ψ-stable in exact arithmetic
-/// only, and the difference was not academic (#3430): an operator whose entries
-/// decay like `exp(−√(2ν)·r/ℓ)` has an EXACTLY zero f64 Gram at the short length
-/// scales a κ search visits, so its block normalized to nothing, was dropped as a
-/// zero matrix, and the count moved after all. The Gram is now formed in the
-/// power-of-two chart of `operator_chart_scale`, which is inert wherever the
-/// unscaled Gram is representable, so the count is ψ-stable in f64 as well.
-pub fn matern_operator_penalty_triplet_at_length_scale(
-    centers: ArrayView2<'_, f64>,
-    periodic: Option<&[Option<f64>]>,
-    identifiability_transform: Option<&Array2<f64>>,
-    nu: crate::basis::MaternNu,
-    include_intercept: bool,
-    aniso_log_scales: Option<&[f64]>,
-    effective_length_scale: f64,
-) -> Result<crate::basis::FilteredPenalties, BasisError> {
-    let penalty_centers = crate::basis::expand_periodic_centers(&centers.to_owned(), periodic)?;
-    let ops = build_matern_collocation_operator_matrices(
-        penalty_centers.view(),
-        None,
-        effective_length_scale,
-        nu,
-        include_intercept,
-        identifiability_transform.map(|z| z.view()),
-        aniso_log_scales,
-    )?;
-    // Gate operator dials on the Matérn-ν RKHS Sobolev order m = ν + d/2.
-    // Derivative energies through j=m belong to H^m inclusively, so the 1-D
-    // ν=3/2 kernel (m=2) carries stiffness as well as mass+tension. The sole
-    // exception is ν=1/2: its center cusp makes collocated D1/D2 undefined and
-    // it therefore retains mass only (#707). The matching topology gate lives
-    // at `DuchonOperatorPenaltySpec::matern_for_smoothness`. The third-order
-    // energy is appended below whenever the collocation builder emitted its
-    // Gram (`MaternNu::admits_third_order_operator`, under either metric).
-    // `m` and every `min_order` are small half-integers, which f64 represents
-    // exactly, so the order gate is an exact comparison.
-    let d = penalty_centers.ncols();
-    let m = nu.half_integer_value() + 0.5 * d as f64;
-    let mut candidates = Vec::with_capacity(4);
-    for (operator, source, min_order) in [
-        (&ops.d0, PenaltySource::OperatorMass, 0.0),
-        (&ops.d1, PenaltySource::OperatorTension, 1.0),
-        (&ops.d2, PenaltySource::OperatorStiffness, 2.0),
-    ] {
-        let nondifferentiable_ou = matches!(nu, crate::basis::MaternNu::Half);
-        if min_order > 0.0 && (nondifferentiable_ou || m < min_order) {
-            continue;
-        }
-        // Charted before the Gram is formed, so the short length scales an outer
-        // κ search visits produce the same normalized penalty instead of a zero
-        // matrix (#3430). The gate above runs first: a block the order gate skips
-        // is no longer multiplied out at all.
-        let charted = charted_operator(operator);
-        let raw = charted.t().dot(&charted);
-        let sym = (&raw + &raw.t()) * 0.5;
-        // The Gram is read for its scale only. The penalty is built from its exact energy
-        // factor `charted / √c`, as `operator_penalty_candidates_from_collocation` builds it:
-        // a rank read off the Gram moves with κ, and the outer search needs one rank at every
-        // κ it visits (#3236).
-        let (_, normalization_scale) = crate::basis::normalize_penalty(&sym);
-        candidates.push(collocation_operator_penalty_candidate(
-            &charted,
-            normalization_scale,
-            source,
-            "Matérn operator penalty",
-        )?);
-    }
-    if let Some(gram) = ops.third_order_gram.as_ref() {
-        // The third-order block is the one Matérn penalty with no operator
-        // matrix to build an energy factor from: the collocation builder emits
-        // its energy as a closed-form Gram and `CollocationOperatorMatrices`
-        // carries `d0`, `d1`, `d2` and `third_order_gram`, with no `d3`. So it
-        // goes through the dense bridge, whose cutoff is the SPECTRUM'S
-        // ROUNDING BAND `dim·ε·‖H‖₂` (`spectral_tolerance`), not a fixed
-        // relative cut (#1561, #2901).
-        let context = "Matérn third-order operator penalty";
-        let projected = crate::basis::project_penalty_to_psd_cone(gram, context)?;
-        let (matrix, normalization_scale) = crate::basis::normalize_penalty(&projected);
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(matrix, context)?,
-            source: PenaltySource::OperatorThirdOrder,
-            normalization_scale,
-        });
-    }
-    filter_penalty_candidates(candidates)
-}
-
 pub(crate) fn tensor_product_design_from_sparse_marginals(
     marginal_sparse: &[&SparseColMat<usize, f64>],
 ) -> Result<SparseColMat<usize, f64>, BasisError> {
@@ -5309,7 +5095,8 @@ pub(crate) fn build_tensor_bspline_basis(
     let mut marginal_is_cr_flags = Vec::<bool>::with_capacity(feature_cols.len());
     let mut marginal_degrees = Vec::<usize>::with_capacity(feature_cols.len());
     let mut marginalnum_basis = Vec::<usize>::with_capacity(feature_cols.len());
-    let mut marginal_penalties = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
+    let mut normalized_marginal_penalties =
+        Vec::<(ConstructiveQuadratic, f64)>::with_capacity(feature_cols.len());
     let mut marginal_function_grams = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
     let mut marginal_designs = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
     // Per-margin effective period: either user-set via `spec.periods` or
@@ -7456,21 +7243,10 @@ pub(crate) fn build_single_local_smooth_term_for(
         }
     };
 
-    // A Matérn smooth is charged for its mass, tension and stiffness at the centers, each with
-    // a strength of its own, and not for its kernel norm `β'K_CCβ` as in mgcv's `bs="gp"`. With
-    // the kernel norm the error for nu=1.5 was the same (0.0554), and `matern(x, nu=5/2)` on
-    // sin(2π·8·x) was flattened (error 0.70), because one strength cannot let a high frequency
-    // through (#1074). The search over the length scale builds the same penalties (#1270).
-    //
-    // A design-only build of a frozen chart skips the override and the
-    // renormalization below.
+    // A design-only build of a frozen chart skips the renormalization below.
     if !realize_penalties {
         built.active_penalties.clear();
         built.dropped_penalties.clear();
-    } else if let SmoothBasisSpec::Matern { .. } = &term.basis {
-        let filtered = matern_operator_penalty_triplet_from_metadata(&built.metadata)?;
-        built.active_penalties = filtered.active;
-        built.dropped_penalties = filtered.dropped;
     }
 
     if built.affine_offset.is_some() && term.shape != ShapeConstraint::None {

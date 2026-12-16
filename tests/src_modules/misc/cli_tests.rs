@@ -4159,7 +4159,6 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
                     center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::ThreeHalves,
-                    double_penalty: true,
                     include_intercept: false,
                     identifiability: gam::basis::MaternIdentifiability::default(),
                     aniso_log_scales: None,

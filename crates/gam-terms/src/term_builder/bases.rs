@@ -66,8 +66,8 @@ pub(super) const MEASURE_JET_SMOOTH_OPTION_KEYS: &[&str] = &[
 ];
 
 pub(super) const MATERN_SMOOTH_OPTION_KEYS: &[&str] = &[
-    "bs", "nu", "length_scale", "centers", "k", "include_intercept", "double_penalty",
-    "identifiability", "scale_dims",
+    "bs", "nu", "length_scale", "centers", "k", "include_intercept", "identifiability",
+    "scale_dims",
 ];
 
 pub(super) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
@@ -952,7 +952,6 @@ impl Smooth<'_> {
                     .map_or_else(MaternLengthScale::auto, MaternLengthScale::fixed),
                 nu,
                 include_intercept: option_bool(options, "include_intercept")?.unwrap_or(false),
-                double_penalty: self.double_penalty()?,
                 identifiability: parse_choice(options, "identifiability", &choices)?
                     .unwrap_or_default(),
                 aniso_log_scales: self.axis_scales(length_scale.is_some())?,

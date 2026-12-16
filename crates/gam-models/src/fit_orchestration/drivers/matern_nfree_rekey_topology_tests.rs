@@ -88,7 +88,6 @@ mod matern_nfree_rekey_topology_tests {
                         include_intercept: false,
                         // The user default for `matern(x1, x2)` — and the exact
                         // configuration #1270 aborts on.
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },

@@ -16,6 +16,10 @@ use crate::basis::{
     pairwise_distance_bounds_sampled, points_in_aniso_y_space, select_centers_by_strategy,
 };
 
+pub use crate::basis::{
+    matern_operator_penalty_triplet_at_length_scale, matern_operator_penalty_triplet_from_metadata,
+};
+
 use gam_problem::penalty_matrix::kronecker_product;
 
 use penalty_priors::realize_coefficient_groups;

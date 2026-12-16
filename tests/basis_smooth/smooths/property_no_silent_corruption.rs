@@ -64,7 +64,6 @@ fn matern_spec() -> MaternBasisSpec {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(0.5),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     }

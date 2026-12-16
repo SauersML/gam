@@ -2472,14 +2472,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             // different smooth kind, which is what every other arm's row in
             // this table already covers.
             (_, "bs") => Some("selects the arm; covered by the other rows"),
-            // The Matérn cold build ships the ridge candidate unconditionally
-            // and lets the bootstrap-κ spectral test decide at FIT time
-            // whether it survives, pinning the outcome into the frozen
-            // transform (gam#787/#860). The design this guard fingerprints is
-            // the cold one, so the flag is invisible here by construction.
-            ("matern", "double_penalty") => {
-                Some("resolved by the fit-time bootstrap-κ spectral test, not the cold build")
-            }
             // `scale_dims=true` arms per-axis anisotropy for the Duchon arm as
             // `aniso_log_scales = Some(0, …, 0)`, which the spatial optimizer
             // then learns during the fit. Zero anisotropy is a literal model

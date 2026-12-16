@@ -421,7 +421,6 @@ fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
                 length_scale: MaternLengthScale::fixed(1.0),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: MaternIdentifiability::CenterSumToZero,
                 aniso_log_scales: None,
             },

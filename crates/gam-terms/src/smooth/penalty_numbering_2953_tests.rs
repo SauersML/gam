@@ -59,7 +59,6 @@ fn a_trial_dropping_odd_order_blocks_keeps_the_builders_numbering_2953() {
                     length_scale: crate::basis::MaternLengthScale::fixed(length_scale),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: true,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     aniso_log_scales: None,
                 },

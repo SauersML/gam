@@ -84,7 +84,6 @@ fn fresh_spec() -> TermCollectionSpec {
                     length_scale: MaternLengthScale::fixed(USER_LENGTH_SCALE),
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::None,
                     aniso_log_scales: None,
                 },

@@ -946,7 +946,7 @@ pub(crate) fn build_matern_basis_seeded(
     let use_streaming = matern_auto_chunk.is_some();
     let use_lazy = !use_streaming
         && should_use_lazy_spatial_design(data.nrows(), design_cols, workspace.policy());
-    let (design, candidates) = if let Some(chunk) = matern_auto_chunk {
+    let design = if let Some(chunk) = matern_auto_chunk {
         log::debug!(
             "Matérn basis auto-streaming evaluator: n={} p={} chunk_size={}",
             data.nrows(),
@@ -965,33 +965,7 @@ pub(crate) fn build_matern_basis_seeded(
             Some(chunk),
         )
         .map_err(BasisError::InvalidInput)?;
-        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)));
-        let candidates = if spec.double_penalty {
-            let penalty_kernel = build_matern_kernel_penalty(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                aniso.as_deref(),
-            )?;
-            let primary = matern_primary_penalty(&penalty_kernel, full_transform.as_ref())?;
-            let function_gram = matern_center_function_gram(
-                &penalty_kernel,
-                spec.include_intercept,
-                full_transform.as_ref(),
-            )?;
-            matern_double_penalty_candidates(primary, &function_gram, spec.include_intercept)?
-        } else {
-            build_matern_operator_penalty_candidates(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso.as_deref(),
-            )?
-        };
-        (design, candidates)
+        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)))
     } else if use_lazy {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
@@ -1011,7 +985,7 @@ pub(crate) fn build_matern_basis_seeded(
         let kernel_gauge = z_opt
             .as_ref()
             .map(|z| Arc::new(gam_problem::Gauge::from_block_transforms(&[z.clone()])));
-        let design = if let Some(eta) = aniso.as_ref() {
+        if let Some(eta) = aniso.as_ref() {
             let metric_weights = eta.iter().map(|&v| (2.0 * v).exp()).collect::<Vec<_>>();
             let kernel = move |data_row: &[f64], center_row: &[f64]| -> f64 {
                 let mut q = 0.0f64;
@@ -1048,35 +1022,9 @@ pub(crate) fn build_matern_basis_seeded(
             )
             .map_err(BasisError::InvalidInput)?;
             DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)))
-        };
-        let candidates = if spec.double_penalty {
-            let penalty_kernel = build_matern_kernel_penalty(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                aniso.as_deref(),
-            )?;
-            let primary = matern_primary_penalty(&penalty_kernel, full_transform.as_ref())?;
-            let function_gram = matern_center_function_gram(
-                &penalty_kernel,
-                spec.include_intercept,
-                full_transform.as_ref(),
-            )?;
-            matern_double_penalty_candidates(primary, &function_gram, spec.include_intercept)?
-        } else {
-            build_matern_operator_penalty_candidates(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso.as_deref(),
-            )?
-        };
-        (design, candidates)
+        }
     } else {
-        let m = create_matern_spline_basiswithworkspace(
+        let dense = matern_dense_design(
             data,
             centers.view(),
             length_scale,
@@ -1085,45 +1033,32 @@ pub(crate) fn build_matern_basis_seeded(
             aniso.as_deref(),
             workspace,
         )?;
-        let design = if let Some(transform) = full_transform.as_ref() {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(fast_ab(
-                &m.basis, transform,
-            )))
-        } else {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(m.basis.clone()))
-        };
-        let candidates = if spec.double_penalty {
-            build_matern_double_penalty_candidates(&m, full_transform.as_ref())?
-        } else {
-            build_matern_operator_penalty_candidates(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso.as_deref(),
-            )?
-        };
-        (design, candidates)
+        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
+            match full_transform.as_ref() {
+                Some(transform) => fast_ab(&dense, transform),
+                None => dense,
+            },
+        ))
     };
-    let filtered = filter_penalty_candidates(candidates)?;
+    let metadata = BasisMetadata::Matern {
+        centers: original_centers,
+        // `input_scale: ONE` below; see the Duchon builder in
+        // `duchon_thinplate.rs` for why that makes this original units.
+        length_scale: crate::OriginalUnits::new(length_scale),
+        periodic: spec.periodic.clone(),
+        nu: spec.nu,
+        include_intercept: spec.include_intercept,
+        identifiability_transform,
+        input_scale: crate::IsotropicScale::ONE,
+        aniso_log_scales: aniso,
+    };
+    let penalties = matern_operator_penalty_triplet_from_metadata(&metadata)?;
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Matern {
-            centers: original_centers,
-            // `input_scale: ONE` below; see the Duchon builder in
-            // `duchon_thinplate.rs` for why that makes this original units.
-            length_scale: crate::OriginalUnits::new(length_scale),
-            periodic: spec.periodic.clone(),
-            nu: spec.nu,
-            include_intercept: spec.include_intercept,
-            identifiability_transform,
-            input_scale: crate::IsotropicScale::ONE,
-            aniso_log_scales: aniso,
-        },
+        active_penalties: penalties.active,
+        dropped_penalties: penalties.dropped,
+        metadata,
     })
 }
 
@@ -1860,7 +1795,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     };
 
     // The forward Matérn operator-penalty path
-    // (`operator_penalty_candidates_from_collocation`) builds the Mass block
+    // (`matern_operator_penalty_triplet_at_length_scale`) builds the Mass block
     // as the RAW (un-centered) Gram `S0 = D0ᵀ D0`; only the Duchon runtime
     // overlay centers the mass rows. The analytic ∂S/∂ψ must mirror the forward
     // construction exactly, so the S0 derivative also uses the un-centered Gram
@@ -1880,15 +1815,10 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     let (_, s2_norm_psi, s2_norm_psi_psi, c2) =
         normalize_penaltywith_psi_derivatives(&s2, &s2_psi, &s2_psi_psi);
     // Gate the operator dials on the Matérn-ν RKHS smoothness EXACTLY as the
-    // forward builder `build_matern_operator_penalty_candidates` does (via
-    // `operator_penalty_candidates_from_collocation` /
-    // `matern_for_smoothness(nu, d)`): a rough kernel (e.g. ν=1/2, d=1) emits
-    // only the admitted operator penalties, so the candidate list — and hence
-    // its ψ-derivative list below — stays index-aligned with the forward penalty
-    // construction. Omitting the gate here let a rough-ν, non-double-penalty
-    // Matérn produce ψ-derivatives for tension/stiffness penalties the forward
-    // path never built, desyncing the κ-gradient against a mismatched penalty
-    // set (gam#902).
+    // forward builder does (`matern_for_smoothness(nu, d)`): a rough kernel
+    // (e.g. ν=1/2, d=1) emits only the admitted operator penalties, so the
+    // candidate list, and hence its ψ-derivative list below, stays
+    // index-aligned with the forward penalty construction (gam#902).
     let matern_spec = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
     let mut candidates = Vec::with_capacity(4);
     for (spec_gate, source, operator, normalization_scale) in [
@@ -3141,196 +3071,6 @@ pub(crate) fn build_matern_design_psi_derivatives(
     )
 }
 
-fn matern_center_design_chart(
-    kernel: &Array2<f64>,
-    z_opt: Option<&Array2<f64>>,
-    include_intercept: bool,
-    intercept_value: f64,
-) -> Array2<f64> {
-    let k = kernel.nrows();
-    let kernel_chart = match z_opt {
-        Some(transform) => fast_ab(kernel, transform),
-        None => kernel.clone(),
-    };
-    let mut design =
-        Array2::<f64>::zeros((k, kernel_chart.ncols() + usize::from(include_intercept)));
-    design
-        .slice_mut(s![.., 0..kernel_chart.ncols()])
-        .assign(&kernel_chart);
-    if include_intercept {
-        design
-            .column_mut(kernel_chart.ncols())
-            .fill(intercept_value);
-    }
-    design
-}
-
-/// Function-metric ridge jet on Matérn's frozen center measure.
-///
-/// The structural subspace is the explicit intercept; the kernel transform is
-/// frozen and only the center-evaluation chart `K(θ)Z` moves. Product rules
-/// form `(G, G_a, G_b, G_ab)` exactly, then the shared metric-projector inverse
-/// rule supplies `(R, R_a, R_b, R_ab)` with no spectral-eigenvector sensitivity.
-fn matern_center_function_metric_jet(
-    kernel: &Array2<f64>,
-    kernel_a: &Array2<f64>,
-    kernel_b: &Array2<f64>,
-    kernel_ab: &Array2<f64>,
-    z_opt: Option<&Array2<f64>>,
-    include_intercept: bool,
-) -> Result<FunctionSpaceSubspaceShrinkageDerivatives, BasisError> {
-    let design = matern_center_design_chart(kernel, z_opt, include_intercept, 1.0);
-    let design_a = matern_center_design_chart(kernel_a, z_opt, include_intercept, 0.0);
-    let design_b = matern_center_design_chart(kernel_b, z_opt, include_intercept, 0.0);
-    let design_ab = matern_center_design_chart(kernel_ab, z_opt, include_intercept, 0.0);
-    let gram = symmetrize_penalty(&fast_ata(&design));
-    let gram_a = symmetrize_penalty(&(fast_atb(&design_a, &design) + fast_atb(&design, &design_a)));
-    let gram_b = symmetrize_penalty(&(fast_atb(&design_b, &design) + fast_atb(&design, &design_b)));
-    let gram_ab = symmetrize_penalty(
-        &(fast_atb(&design_ab, &design)
-            + fast_atb(&design_a, &design_b)
-            + fast_atb(&design_b, &design_a)
-            + fast_atb(&design, &design_ab)),
-    );
-    let p = design.ncols();
-    let mut frame = Array2::<f64>::zeros((p, usize::from(include_intercept)));
-    if include_intercept {
-        frame[[p - 1, 0]] = 1.0;
-    }
-    function_space_subspace_shrinkage_derivatives(&frame, &gram, &gram_a, &gram_b, &gram_ab)
-}
-
-/// Build the Matérn double-penalty **primary** block (the projected kernel
-/// Gram `A = Zᵀ K Z`, embedded into the `total_cols` coefficient space) and its
-/// log-κ ψ-derivatives, in BOTH the un-normalized and the Frobenius-normalized
-/// forms.
-///
-/// Returns normalized primary value/derivatives plus the normalized first and
-/// second derivatives of the center-function-metric intercept ridge.
-pub(crate) fn build_matern_double_penalty_primarywith_psi_derivatives(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    z_opt: Option<&Array2<f64>>,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<
-    (
-        Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-        Array2<f64>,
-    ),
-    BasisError,
-> {
-    let k = centers.nrows();
-    let kernel_cols = z_opt.map(|z| z.ncols()).unwrap_or(k);
-    let total_cols = kernel_cols + usize::from(include_intercept);
-    let mut kernel = Array2::<f64>::zeros((k, k));
-    let mut kernel_psi = Array2::<f64>::zeros((k, k));
-    let mut kernel_psi_psi = Array2::<f64>::zeros((k, k));
-
-    for i in 0..k {
-        for j in i..k {
-            let r = if let Some(eta) = aniso_log_scales {
-                aniso_distance(
-                    centers
-                        .row(i)
-                        .as_slice()
-                        .expect("a row of the standard-layout centers matrix is contiguous"),
-                    centers
-                        .row(j)
-                        .as_slice()
-                        .expect("a row of the standard-layout centers matrix is contiguous"),
-                    eta,
-                )
-            } else {
-                stable_euclidean_norm(
-                    (0..centers.ncols()).map(|axis| centers[[i, axis]] - centers[[j, axis]]),
-                )
-            };
-            let value = matern_kernel_from_distance(r, length_scale, nu)?;
-            let d1 = matern_kernel_log_kappa_derivative_from_distance(r, length_scale, nu)?;
-            let d2 = matern_kernel_log_kappasecond_derivative_from_distance(r, length_scale, nu)?;
-            kernel[[i, j]] = value;
-            kernel[[j, i]] = value;
-            kernel_psi[[i, j]] = d1;
-            kernel_psi[[j, i]] = d1;
-            kernel_psi_psi[[i, j]] = d2;
-            kernel_psi_psi[[j, i]] = d2;
-        }
-    }
-
-    let shrinkage_jet = matern_center_function_metric_jet(
-        &kernel,
-        &kernel_psi,
-        &kernel_psi,
-        &kernel_psi_psi,
-        z_opt,
-        include_intercept,
-    )?;
-    let (_, shrinkage_psi, shrinkage_psi_psi, _) = normalize_penaltywith_psi_derivatives(
-        &shrinkage_jet.value,
-        &shrinkage_jet.first_a,
-        &shrinkage_jet.mixed,
-    );
-
-    let (kernel, kernel_psi, kernel_psi_psi) = if let Some(gauge) =
-        z_opt.map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]))
-    {
-        (
-            gauge.restrict_penalty(&kernel),
-            gauge.restrict_penalty(&kernel_psi),
-            gauge.restrict_penalty(&kernel_psi_psi),
-        )
-    } else {
-        (kernel, kernel_psi, kernel_psi_psi)
-    };
-
-    let mut s = Array2::<f64>::zeros((total_cols, total_cols));
-    let mut s_psi = Array2::<f64>::zeros((total_cols, total_cols));
-    let mut s_psi_psi = Array2::<f64>::zeros((total_cols, total_cols));
-    s.slice_mut(s![0..kernel_cols, 0..kernel_cols])
-        .assign(&kernel);
-    s_psi
-        .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-        .assign(&kernel_psi);
-    s_psi_psi
-        .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-        .assign(&kernel_psi_psi);
-    let (s_norm, s_norm_psi, s_norm_psi_psi, _) =
-        normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
-    Ok((
-        s_norm,
-        s_norm_psi,
-        s_norm_psi_psi,
-        shrinkage_psi,
-        shrinkage_psi_psi,
-    ))
-}
-
-/// Assemble the active Matérn double-penalty ψ-derivative blocks (first or
-/// second order), index-aligned with `penaltyinfo`. The `Primary` block uses
-/// the projected-kernel-Gram derivative; the `DoublePenaltyNullspace` block
-/// uses the exact spectral-projector derivative (#1122) supplied per block.
-pub(crate) fn active_matern_double_penalty_derivatives(
-    penalties: &[ActivePenalty],
-    primary_derivative: &Array2<f64>,
-    shrinkage_derivative: &Array2<f64>,
-) -> Result<Vec<Array2<f64>>, BasisError> {
-    penalties
-        .iter()
-        .map(|penalty| match &penalty.info.source {
-            PenaltySource::Primary => Ok(primary_derivative.clone()),
-            PenaltySource::DoublePenaltyNullspace => Ok(shrinkage_derivative.clone()),
-            other => Err(BasisError::InvalidInput(format!(
-                "unexpected Matérn penalty source in double-penalty path: {other:?}"
-            ))),
-        })
-        .collect()
-}
-
 pub fn build_matern_basis_log_kappa_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
@@ -3352,13 +3092,9 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
     // #755), periodic-expands it, and resolves the anisotropy/identifiability
     // transform over the surviving centers. Re-deriving the centers here from
     // `select_centers_by_strategy` (un-reduced) produced a derivative penalty
-    // sized to the FULL center set while `base.active_penalties` (the active-block
-    // mask + the forward penalty list) is sized to the REDUCED set — an
-    // index/shape desync that crashed the double-penalty ψ-derivative assembly
-    // with an IncompatibleShape matmul and left the FD audit comparing
-    // differently-shaped blocks (the matern double-penalty log-κ FD tests). Pull
-    // the realized centers, transform, and anisotropy from the value build so the
-    // two are byte-consistent by construction.
+    // sized to the FULL center set while the forward penalties are sized to the
+    // REDUCED set. Pull the realized centers, transform, and anisotropy from the
+    // value build so the two are byte-consistent by construction.
     let base = build_matern_basiswithworkspace(data, spec, workspace)?;
     let (base_centers, base_transform, base_aniso, length_scale) = match &base.metadata {
         BasisMetadata::Matern {
@@ -3402,29 +3138,7 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
         z_opt.as_ref(),
         aniso,
     )?;
-    let (penalties_derivative, penaltiessecond_derivative) = if spec.double_penalty {
-        let (_, primary_derivative, primarysecond_derivative, shrinkage_first, shrinkagesecond) =
-            build_matern_double_penalty_primarywith_psi_derivatives(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                aniso,
-            )?;
-        (
-            active_matern_double_penalty_derivatives(
-                &base.active_penalties,
-                &primary_derivative,
-                &shrinkage_first,
-            )?,
-            active_matern_double_penalty_derivatives(
-                &base.active_penalties,
-                &primarysecond_derivative,
-                &shrinkagesecond,
-            )?,
-        )
-    } else {
+    let (penalties_derivative, penaltiessecond_derivative) =
         build_matern_operator_penalty_psi_derivatives(
             centers.view(),
             length_scale,
@@ -3432,8 +3146,7 @@ pub(crate) fn build_matern_basis_log_kappa_derivativeswithworkspace(
             spec.include_intercept,
             z_opt.as_ref(),
             aniso,
-        )?
-    };
+        )?;
 
     Ok(BasisPsiDerivativeBundle {
         first: BasisPsiDerivativeResult {
@@ -3482,99 +3195,10 @@ pub(crate) fn build_matern_design_psi_aniso_derivatives(
     )
 }
 
-pub(crate) fn build_matern_aniso_primary_raw_derivative_matrices(
-    centers: ArrayView2<'_, f64>,
-    eta: &[f64],
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<(Vec<Array2<f64>>, Vec<Array2<f64>>), BasisError> {
-    let k = centers.nrows();
-    let dim = centers.ncols();
-    let row_blocks: Result<Vec<_>, BasisError> = (0..k)
-        .into_par_iter()
-        .map(|i| {
-            let ci: Vec<f64> = (0..dim).map(|a| centers[[i, a]]).collect();
-            let mut first_by_axis: Vec<Vec<f64>> =
-                (0..dim).map(|_| Vec::with_capacity(k - i)).collect();
-            let mut second_diag_by_axis: Vec<Vec<f64>> =
-                (0..dim).map(|_| Vec::with_capacity(k - i)).collect();
-            for j in i..k {
-                let cj: Vec<f64> = (0..dim).map(|a| centers[[j, a]]).collect();
-                let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
-                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
-                for a in 0..dim {
-                    let s_a = s_vec[a];
-                    first_by_axis[a].push(q * s_a);
-                    second_diag_by_axis[a].push(2.0 * q * s_a + t * s_a * s_a);
-                }
-            }
-            Ok((first_by_axis, second_diag_by_axis))
-        })
-        .collect();
-
-    let row_blocks = row_blocks?;
-    let mut raw_first = vec![Array2::<f64>::zeros((k, k)); dim];
-    let mut raw_second_diag = vec![Array2::<f64>::zeros((k, k)); dim];
-    for (i, (first_by_axis, second_diag_by_axis)) in row_blocks.into_iter().enumerate() {
-        for (offset, j) in (i..k).enumerate() {
-            for a in 0..dim {
-                let d1 = first_by_axis[a][offset];
-                let d2 = second_diag_by_axis[a][offset];
-                raw_first[a][[i, j]] = d1;
-                raw_first[a][[j, i]] = d1;
-                raw_second_diag[a][[i, j]] = d2;
-                raw_second_diag[a][[j, i]] = d2;
-            }
-        }
-    }
-
-    Ok((raw_first, raw_second_diag))
-}
-
-pub(crate) fn build_matern_aniso_raw_cross_derivative_matrix(
-    centers: ArrayView2<'_, f64>,
-    eta: &[f64],
-    length_scale: f64,
-    nu: MaternNu,
-    axis_a: usize,
-    axis_b: usize,
-) -> Result<Array2<f64>, BasisError> {
-    let k = centers.nrows();
-    let dim = centers.ncols();
-    let row_blocks: Result<Vec<_>, BasisError> = (0..k)
-        .into_par_iter()
-        .map(|i| {
-            let ci: Vec<f64> = (0..dim).map(|ax| centers[[i, ax]]).collect();
-            let mut values = Vec::with_capacity(k - i);
-            for j in i..k {
-                let cj: Vec<f64> = (0..dim).map(|ax| centers[[j, ax]]).collect();
-                let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
-                let (_, _, t_val, _, _) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
-                values.push(t_val * s_vec[axis_a] * s_vec[axis_b]);
-            }
-            Ok(values)
-        })
-        .collect();
-
-    let row_blocks = row_blocks?;
-    let mut raw_cross = Array2::<f64>::zeros((k, k));
-    for (i, values) in row_blocks.into_iter().enumerate() {
-        for (offset, j) in (i..k).enumerate() {
-            let value = values[offset];
-            raw_cross[[i, j]] = value;
-            raw_cross[[j, i]] = value;
-        }
-    }
-    Ok(raw_cross)
-}
-
 /// Build per-axis ψ_a derivatives for anisotropic Matérn terms, including
 /// both design-matrix and penalty derivatives.
 ///
-/// For each axis a (0..d), produces first and second derivative information.
-/// The penalty derivatives use the fractional weighting approach for operator
-/// penalties, and exact per-axis R-operator derivatives for double penalties.
+/// For each axis a (0..d), produces exact first and second derivatives.
 pub fn build_matern_basis_log_kappa_aniso_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
@@ -3657,227 +3281,17 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
         z_opt.as_ref(),
     )?;
 
-    // Penalty per-axis derivatives.
-    if spec.double_penalty {
-        // Double-penalty path: per-axis primary penalty derivatives via R-operators.
-        let k = centers.nrows();
-        let kernel_cols = z_opt.as_ref().map(|z| z.ncols()).unwrap_or(k);
-        let total_cols = kernel_cols + usize::from(spec.include_intercept);
-        let mut primary_first_raw = vec![Array2::<f64>::zeros((total_cols, total_cols)); dim];
-        let mut primary_second_diag_raw = vec![Array2::<f64>::zeros((total_cols, total_cols)); dim];
-        let coefficient_gauge = z_opt
-            .as_ref()
-            .map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]));
-        let (raw_first, raw_second_diag) = build_matern_aniso_primary_raw_derivative_matrices(
-            centers.view(),
-            eta,
-            length_scale,
-            spec.nu,
-        )?;
-        for a in 0..dim {
-            let projected_first = if let Some(gauge) = coefficient_gauge.as_ref() {
-                gauge.restrict_penalty(&raw_first[a])
-            } else {
-                raw_first[a].clone()
-            };
-            let projected_second = if let Some(gauge) = coefficient_gauge.as_ref() {
-                gauge.restrict_penalty(&raw_second_diag[a])
-            } else {
-                raw_second_diag[a].clone()
-            };
-            primary_first_raw[a]
-                .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-                .assign(&projected_first);
-            primary_second_diag_raw[a]
-                .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-                .assign(&projected_second);
-        }
-        let mut dp_cross_pairs: Vec<(usize, usize)> = Vec::new();
-        for a in 0..dim {
-            for b in (a + 1)..dim {
-                dp_cross_pairs.push((a, b));
-            }
-        }
-
-        // Reuse the value build already constructed at the top of this function
-        // (its metadata seeded the realized geometry) — `base.active_penalties` is the
-        // active-block mask sized to the realized (reduced) basis.
-        let has_shrinkage = base
-            .active_penalties
-            .iter()
-            .any(|penalty| matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace));
-        // The value path emits each block after Frobenius normalization. Keep
-        // the raw center kernel and its exact axis derivatives for both the
-        // primary RKHS block and the moving function-metric intercept ridge.
-        let kernel = build_matern_kernel_penalty(
-            centers.view(),
-            length_scale,
-            spec.nu,
-            spec.include_intercept,
-            Some(eta),
-        )?;
-        let kblock = kernel.slice(s![0..k, 0..k]).to_owned();
-        let projected = if let Some(gauge) = coefficient_gauge.as_ref() {
-            gauge.restrict_penalty(&kblock)
-        } else {
-            kblock
-        };
-        let mut a_raw = Array2::<f64>::zeros((total_cols, total_cols));
-        a_raw
-            .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-            .assign(&projected);
-        let mut primary_first = Vec::with_capacity(dim);
-        let mut primary_second_diag = Vec::with_capacity(dim);
-        for a in 0..dim {
-            let (_, first, second, _) = normalize_penaltywith_psi_derivatives(
-                &a_raw,
-                &primary_first_raw[a],
-                &primary_second_diag_raw[a],
-            );
-            primary_first.push(first);
-            primary_second_diag.push(second);
-        }
-        let mut shrinkage_first = Vec::with_capacity(dim);
-        let mut shrinkage_second_diag = Vec::with_capacity(dim);
-        for a in 0..dim {
-            if has_shrinkage {
-                let jet = matern_center_function_metric_jet(
-                    &kernel.slice(s![0..k, 0..k]).to_owned(),
-                    &raw_first[a],
-                    &raw_first[a],
-                    &raw_second_diag[a],
-                    z_opt.as_ref(),
-                    spec.include_intercept,
-                )?;
-                let (_, first, second, _) =
-                    normalize_penaltywith_psi_derivatives(&jet.value, &jet.first_a, &jet.mixed);
-                shrinkage_first.push(first);
-                shrinkage_second_diag.push(second);
-            } else {
-                shrinkage_first.push(Array2::<f64>::zeros((total_cols, total_cols)));
-                shrinkage_second_diag.push(Array2::<f64>::zeros((total_cols, total_cols)));
-            }
-        }
-        result.penalties_first = Vec::with_capacity(dim);
-        result.penalties_second_diag = Vec::with_capacity(dim);
-        for a in 0..dim {
-            let pf = active_matern_double_penalty_derivatives(
-                &base.active_penalties,
-                &primary_first[a],
-                &shrinkage_first[a],
-            )?;
-            let ps = active_matern_double_penalty_derivatives(
-                &base.active_penalties,
-                &primary_second_diag[a],
-                &shrinkage_second_diag[a],
-            )?;
-            result.penalties_first.push(pf);
-            result.penalties_second_diag.push(ps);
-        }
-        result.penalties_cross_pairs = dp_cross_pairs;
-        let centers_owned = centers.to_owned();
-        let eta_owned = eta.to_vec();
-        let gauge_owned = z_opt
-            .as_ref()
-            .map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]));
-        let active_penalties = base.active_penalties.clone();
-        let nu = spec.nu;
-        let primary_first_raw_owned = primary_first_raw.clone();
-        let a_raw_owned = a_raw.clone();
-        let kernel_block_owned = kernel.slice(s![0..k, 0..k]).to_owned();
-        let kernel_first_owned = raw_first.clone();
-        let z_owned = z_opt.clone();
-        let include_intercept = spec.include_intercept;
-        result.penalties_cross_provider = Some(AnisoPenaltyCrossProvider::new(
-            move |axis_a: usize, axis_b: usize| {
-                let (a, b) = if axis_a < axis_b {
-                    (axis_a, axis_b)
-                } else {
-                    (axis_b, axis_a)
-                };
-                if a == b || b >= eta_owned.len() {
-                    return Ok(Vec::new());
-                }
-                let raw_cross = build_matern_aniso_raw_cross_derivative_matrix(
-                    centers_owned.view(),
-                    &eta_owned,
-                    length_scale,
-                    nu,
-                    a,
-                    b,
-                )?;
-                let raw_cross_for_metric = raw_cross.clone();
-                let projected: Array2<f64> = if let Some(gauge) = gauge_owned.as_ref() {
-                    gauge.restrict_penalty(&raw_cross)
-                } else {
-                    raw_cross
-                };
-                let mut padded = Array2::<f64>::zeros((total_cols, total_cols));
-                padded
-                    .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-                    .assign(&projected);
-                let primary_cross = normalize_penalty_cross_psi_derivative(
-                    &a_raw_owned,
-                    &primary_first_raw_owned[a],
-                    &primary_first_raw_owned[b],
-                    &padded,
-                    trace_of_product(&a_raw_owned, &a_raw_owned).sqrt(),
-                );
-                // Exact mixed derivative of the function-metric ridge. The
-                // structural intercept frame is fixed; only the compact center
-                // Gram moves with the two anisotropy axes.
-                let shrinkage_cross = if active_penalties.iter().any(|penalty| {
-                    matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace)
-                }) {
-                    let jet = matern_center_function_metric_jet(
-                        &kernel_block_owned,
-                        &kernel_first_owned[a],
-                        &kernel_first_owned[b],
-                        &raw_cross_for_metric,
-                        z_owned.as_ref(),
-                        include_intercept,
-                    )?;
-                    normalize_penalty_cross_psi_derivative(
-                        &jet.value,
-                        &jet.first_a,
-                        &jet.first_b,
-                        &jet.mixed,
-                        trace_of_product(&jet.value, &jet.value).sqrt(),
-                    )
-                } else {
-                    Array2::<f64>::zeros((total_cols, total_cols))
-                };
-                active_matern_double_penalty_derivatives(
-                    &active_penalties,
-                    &primary_cross,
-                    &shrinkage_cross,
-                )
-            },
-        ));
-    } else {
-        // Operator penalty path: exact per-axis η_a derivatives.
-        // Replaces the former fractional approximation with exact analytic
-        // derivatives of D₀, D₁, D₂ w.r.t. each aniso log-scale η_a,
-        // assembled via the Gram product rule into penalty derivatives.
-        let (per_axis, cross_pairs, cross_provider) =
-            build_matern_operator_penalty_aniso_derivatives(
-                centers.view(),
-                length_scale,
-                spec.nu,
-                spec.include_intercept,
-                z_opt.as_ref(),
-                eta,
-            )?;
-
-        result.penalties_first = Vec::with_capacity(dim);
-        result.penalties_second_diag = Vec::with_capacity(dim);
-        for (pen_first, pen_second) in per_axis {
-            result.penalties_first.push(pen_first);
-            result.penalties_second_diag.push(pen_second);
-        }
-        result.penalties_cross_pairs = cross_pairs;
-        result.penalties_cross_provider = Some(cross_provider);
-    }
+    let (per_axis, cross_pairs, cross_provider) = build_matern_operator_penalty_aniso_derivatives(
+        centers.view(),
+        length_scale,
+        spec.nu,
+        spec.include_intercept,
+        z_opt.as_ref(),
+        eta,
+    )?;
+    (result.penalties_first, result.penalties_second_diag) = per_axis.into_iter().unzip();
+    result.penalties_cross_pairs = cross_pairs;
+    result.penalties_cross_provider = Some(cross_provider);
 
     // gam#1376 — NO cross-axis centering of the per-axis ψ derivatives.
     //
@@ -4453,7 +3867,6 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             length_scale: MaternLengthScale::fixed((-log_kappa).exp()),
             nu: MaternNu::Half,
             include_intercept: false,
-            double_penalty: false,
             identifiability: Default::default(),
             aniso_log_scales: None,
         }

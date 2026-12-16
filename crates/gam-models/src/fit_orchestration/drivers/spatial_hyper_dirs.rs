@@ -93,20 +93,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                         .standardized_value(),
                 );
             }
-            // The realized Matérn DESIGN penalty is ALWAYS the operator-collocation
-            // {mass, tension, stiffness} triplet — the term-collection assembler
-            // overrides whatever `double_penalty` produced at the basis level with
-            // `matern_operator_penalty_triplet_from_metadata` (see
-            // `gam_terms::smooth::term_specs`, "The Matérn design ALWAYS uses the
-            // operator-collocation … triplet"; #1074/#1270). The ψ=log κ outer
-            // gradient must differentiate the SAME penalty the REML cost is built
-            // on, so the derivative is forced onto the operator-triplet path here.
-            // Honoring `double_penalty: true` instead returned the kernel-Gram
-            // double-penalty ψ-derivatives — a penalty the design does NOT carry —
-            // which desynced the analytic iso-κ gradient from the cost's FD and
-            // stalled the κ-optimizer at its iteration cap with a large residual
-            // gradient (#1122). `double_penalty: false` reproduces the operator
-            // triplet exactly (verified: the 2-D iso-κ FD matches to ~1e-9).
             // The jet is built in the FITTED coefficient chart. The incremental
             // realizer hands this builder a spec whose identifiability the freeze
             // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
@@ -130,7 +116,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                     transform: transform.clone(),
                 };
             }
-            spec_local.double_penalty = false;
             build_matern_basis_log_kappa_derivatives(x.view(), &spec_local)
                 .map_err(EstimationError::from)?
         }

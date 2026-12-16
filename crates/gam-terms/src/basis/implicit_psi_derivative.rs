@@ -4133,7 +4133,7 @@ mod fixed_row_space_value_tests {
             .project_matrix_in_place(&mut expected)
             .expect("dense projection");
         let correction = projector
-            .row_space_correction(&DesignMatrix::from(value.clone()), "unit value")
+            .row_space_correction(&DesignMatrix::from(value.clone()))
             .expect("row-space correction");
         let reconstructed = &value - &constraint.dot(&correction);
         let scale = frobenius(&expected).max(1.0);

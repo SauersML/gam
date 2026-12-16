@@ -4637,9 +4637,8 @@ mod penalty_alignment_2953_tests {
         assert_eq!(slots, vec![0]);
     }
 
-    /// The same NUMBER of blocks is no license to pair by position. A cached
-    /// double-penalty Matérn without an intercept is [Primary 0]. A rebuild on the
-    /// operator branch at ν = 1/2 is [OperatorMass 0]. The source mismatch refuses.
+    /// The same NUMBER of blocks is no license to pair by position: a source
+    /// mismatch refuses.
     #[test]
     fn a_same_count_family_switch_refuses_2953() {
         let cached = [(0, PenaltySource::Primary)];

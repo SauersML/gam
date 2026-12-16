@@ -447,7 +447,7 @@ def _rust_joint_spatial_term(basis: str, smooth_cols: list[str], knot_count: int
     if basis == "duchon":
         return f"duchon({cols}, rank={knot_count}{_rust_duchon_options_for_dimension(len(smooth_cols))})"
     if basis == "matern":
-        return f"matern({cols}, centers={knot_count}{dp_opt})"
+        return f"matern({cols}, centers={knot_count})"
     raise RuntimeError(f"Unsupported joint Rust spatial basis '{basis}'")
 
 
@@ -516,7 +516,7 @@ def _rust_formula_for_scenario(scenario_name: typing.Any, ds: typing.Any, *, cfg
                             f"s({col}, bs=duchon, centers={knot_count}{_rust_duchon_options_for_dimension(1)})"
                         )
                     elif basis == "matern":
-                        terms.append(f"s({col}, bs=matern, centers={knot_count}{dp_opt})")
+                        terms.append(f"s({col}, bs=matern, centers={knot_count})")
                     else:
                         raise RuntimeError(
                             f"Unsupported Rust smooth basis '{basis}' for scenario '{scenario_name}'"
@@ -537,7 +537,7 @@ def _rust_formula_for_scenario(scenario_name: typing.Any, ds: typing.Any, *, cfg
                         f"s({col}, bs=duchon, centers={knot_count}{_rust_duchon_options_for_dimension(1)})"
                     )
                 else:
-                    terms.append(f"s({col}, bs={basis}, centers={knot_count}{dp_opt})")
+                    terms.append(f"s({col}, bs={basis}, centers={knot_count})")
             else:
                 raise RuntimeError(
                     f"Unsupported Rust smooth basis '{basis}' for scenario '{scenario_name}'"

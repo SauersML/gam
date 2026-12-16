@@ -73,7 +73,6 @@ fn matern_basis_cols(data: &Array2<f64>, k: usize) -> usize {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(length_scale),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };

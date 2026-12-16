@@ -675,7 +675,6 @@ pub fn build_latent_forward_design(
                 length_scale: MaternLengthScale::fixed(1.0),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: MaternIdentifiability::FrozenTransform {
                     transform: Array2::eye(centers.nrows()),
                 },

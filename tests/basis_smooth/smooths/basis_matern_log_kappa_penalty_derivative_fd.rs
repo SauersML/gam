@@ -33,7 +33,6 @@ fn spec_at(data: &Array2<f64>, rho: f64, nu: MaternNu) -> MaternBasisSpec {
         length_scale: gam::terms::basis::MaternLengthScale::fixed((-rho).exp()),
         nu,
         include_intercept: false,
-        double_penalty: false,
         identifiability: Default::default(),
         aniso_log_scales: None,
     }

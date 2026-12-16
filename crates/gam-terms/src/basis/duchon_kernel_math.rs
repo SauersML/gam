@@ -2768,25 +2768,9 @@ pub(crate) fn aniso_distance_and_components(
     (stable_euclidean_norm(scaled_components), s_vec)
 }
 
-/// Compute anisotropic distance without returning per-axis components.
-///
-/// This is the lightweight version of [`aniso_distance_and_components`] for
-/// call sites that only need the scalar distance `r`.
-#[inline]
-pub(crate) fn aniso_distance(data_row: &[f64], center: &[f64], eta: &[f64]) -> f64 {
-    assert_eq!(data_row.len(), center.len());
-    assert_eq!(data_row.len(), eta.len());
-    let eta_mean = centered_aniso_log_scale_mean(eta);
-    stable_euclidean_norm(
-        (0..data_row.len()).map(|a| aniso_axis_scale(eta[a], eta_mean) * (data_row[a] - center[a])),
-    )
-}
-
-/// [`aniso_distance`] with the per-axis scales precomputed once by
-/// [`aniso_axis_scales`]. The per-call form recomputes the log-scale mean and
-/// `d` exponentials for every `(row, center)` pair — `1.5e8` exponentials per
-/// design pass at `n = 50,000`, `k = 500`, `d = 6`, measured as 2.6–3.8 % of a
-/// Duchon fit (`expf32x`) before the hot loops moved here.
+/// The distance of [`aniso_distance_and_components`] alone, with the per-axis scales computed
+/// once by [`aniso_axis_scales`]. Computing them for every `(row, center)` pair took 2.6–3.8 %
+/// of a Duchon fit at `n = 50,000`, `k = 500`, `d = 6`.
 #[inline]
 pub(crate) fn aniso_distance_with_scales(data_row: &[f64], center: &[f64], scales: &[f64]) -> f64 {
     assert_eq!(data_row.len(), center.len());
@@ -2885,7 +2869,7 @@ where
 /// Return y-space points `y_{i,a} = exp(ψ_a) x_{i,a}` with
 /// `ψ_a = η_a - mean(η)` so Euclidean pairwise
 /// distances in y equal anisotropic kernel distances in x:
-///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = aniso_distance²(x_i, x_j, η).
+///   |y_i - y_j|² = Σ_a exp(2 ψ_a) (x_{i,a} - x_{j,a})² = r²(x_i, x_j, η).
 /// Use this before `pairwise_distance_bounds` whenever κ conditioning
 /// bounds must match the kernel's actual metric (anisotropic case). For
 /// isotropic terms, pass `None` and keep using the raw centers.

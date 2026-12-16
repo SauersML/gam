@@ -14,7 +14,6 @@ fn log_kappa_derivatives_stay_finite_at_extreme_scales() {
             length_scale: gam::terms::basis::MaternLengthScale::fixed((-rho).exp()),
             nu: MaternNu::SevenHalves,
             include_intercept: false,
-            double_penalty: false,
             identifiability: Default::default(),
             aniso_log_scales: None,
         };

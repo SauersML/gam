@@ -7733,7 +7733,6 @@ mod tests {
                         length_scale: MaternLengthScale::fixed(0.8),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: aniso,
                     },

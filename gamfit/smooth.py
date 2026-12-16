@@ -517,8 +517,10 @@ class TensorBSpline(Smooth):
 class Matern(Smooth):
     """Matérn covariance kernel basis. Multi-d. Optional axis anisotropy.
 
-    As with :class:`Duchon`, the Matérn covariance Gram matrix is the
-    REML-compatible penalty by Duchon's kernel-Gram identity.
+    The penalties are the energies of the function, its slope and its
+    curvature at the centers, each with a strength of its own.
+    ``double_penalty=True`` is refused: the first of them already shrinks what
+    the others leave free.
 
     Parameters
     ----------

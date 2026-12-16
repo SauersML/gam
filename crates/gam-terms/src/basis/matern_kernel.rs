@@ -704,88 +704,6 @@ pub(crate) fn matern_kernel_from_distance(
 }
 
 #[inline(always)]
-pub(crate) fn matern_kernel_log_kappa_derivative_from_distance(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<f64, BasisError> {
-    validate_matern_inputs(r, length_scale)?;
-
-    let x = r / length_scale;
-    let deriv = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[0.0, -1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -1.0 / 3.0, -1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -1.0 / 5.0, -1.0 / 5.0, -1.0 / 15.0],
-            )
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -1.0 / 7.0, -1.0 / 7.0, -2.0 / 35.0, -1.0 / 105.0],
-            )
-        }
-    };
-    Ok(deriv)
-}
-
-#[inline(always)]
-pub(crate) fn matern_kernel_log_kappasecond_derivative_from_distance(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<f64, BasisError> {
-    validate_matern_inputs(r, length_scale)?;
-
-    let x = r / length_scale;
-    let second = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[0.0, -1.0, 1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -2.0, 1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[0.0, 0.0, -2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[0.0, 0.0, -2.0 / 5.0, -2.0 / 5.0, -1.0 / 15.0, 1.0 / 15.0],
-            )
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[
-                    0.0,
-                    0.0,
-                    -2.0 / 7.0,
-                    -2.0 / 7.0,
-                    -3.0 / 35.0,
-                    1.0 / 105.0,
-                    1.0 / 105.0,
-                ],
-            )
-        }
-    };
-    Ok(second)
-}
-
-#[inline(always)]
 pub(crate) fn matern_kernel_radial_tripletwith_safe_ratio(
     r: f64,
     length_scale: f64,
@@ -3275,61 +3193,6 @@ pub(crate) fn collocation_operator_penalty_candidate(
     })
 }
 
-/// Mass, tension and stiffness candidates gated by `spec`, followed by the
-/// third-order candidate whenever `third_order_gram` is present (its presence is
-/// the gate: the collocation builder emits it exactly when the kernel admits the
-/// operator).
-pub(crate) fn operator_penalty_candidates_from_collocation(
-    d0: &Array2<f64>,
-    d1: &Array2<f64>,
-    d2: &Array2<f64>,
-    third_order_gram: Option<&Array2<f64>>,
-    spec: &DuchonOperatorPenaltySpec,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    fn collocation_candidate(
-        d: &Array2<f64>,
-        source: PenaltySource,
-        context: &str,
-    ) -> Result<PenaltyCandidate, BasisError> {
-        let (_, normalization_scale) = normalize_penalty(&symmetrize(&fast_ata(d)));
-        collocation_operator_penalty_candidate(d, normalization_scale, source, context)
-    }
-    let mut out = Vec::new();
-    if matches!(spec.mass, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_candidate(
-            d0,
-            PenaltySource::OperatorMass,
-            "collocation operator mass penalty",
-        )?);
-    }
-    if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_candidate(
-            d1,
-            PenaltySource::OperatorTension,
-            "collocation operator tension penalty",
-        )?);
-    }
-    if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
-        out.push(collocation_candidate(
-            d2,
-            PenaltySource::OperatorStiffness,
-            "collocation operator stiffness penalty",
-        )?);
-    }
-    if let Some(gram) = third_order_gram {
-        let (s3, c3) = normalize_penalty(&symmetrize(gram));
-        out.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                s3,
-                "collocation operator third-order penalty",
-            )?,
-            source: PenaltySource::OperatorThirdOrder,
-            normalization_scale: c3,
-        });
-    }
-    Ok(out)
-}
-
 /// Select, for each surviving operator penalty, its derivative block out of the
 /// canonical `[mass, tension, stiffness]` blocks plus the third-order block when
 /// the kernel carries one.
@@ -3669,32 +3532,6 @@ pub(crate) fn matern_realized_centers(
         nu,
         reduce_aniso.as_deref(),
     )
-}
-
-pub(crate) fn build_matern_kernel_penalty(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<Array2<f64>, BasisError> {
-    let k = centers.nrows();
-    let total_cols = k + usize::from(include_intercept);
-    let mut center_kernel = Array2::<f64>::zeros((k, k));
-    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        let r = if let Some(scales) = axis_scales.as_deref() {
-            aniso_distance_rows_with_scales(centers, i, centers, j, scales)
-        } else {
-            euclidean_distance_rows(centers, i, centers, j)
-        };
-        matern_kernel_from_distance(r, length_scale, nu)
-    })?;
-    let mut penalty_kernel = Array2::<f64>::zeros((total_cols, total_cols));
-    penalty_kernel
-        .slice_mut(s![0..k, 0..k])
-        .assign(&center_kernel);
-    Ok(penalty_kernel)
 }
 
 /// Compute the spatial identifiability transform for a dense design matrix.
@@ -4392,11 +4229,14 @@ mod third_order_operator_tests {
         let centers = centers_2d();
         let eta = [0.2, -0.2];
         let sources = |nu: MaternNu, aniso: Option<&[f64]>| -> Vec<PenaltySource> {
-            build_matern_operator_penalty_candidates(centers.view(), 0.8, nu, false, None, aniso)
-                .expect("Matérn operator candidates")
-                .into_iter()
-                .map(|candidate| candidate.source)
-                .collect()
+            matern_operator_penalty_triplet_at_length_scale(
+                centers.view(), None, None, nu, false, aniso, 0.8,
+            )
+            .expect("Matérn operator penalties")
+            .active
+            .into_iter()
+            .map(|penalty| penalty.info.source)
+            .collect()
         };
         assert!(!sources(MaternNu::ThreeHalves, None).contains(&PenaltySource::OperatorThirdOrder));
         assert_eq!(

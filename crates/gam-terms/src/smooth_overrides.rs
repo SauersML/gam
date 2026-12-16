@@ -575,8 +575,11 @@ fn apply_matern(
     if let Some(anis) = descriptor.get("aniso_log_scales") {
         spec.aniso_log_scales = Some(parse_f64_vec(anis, "aniso_log_scales", symbol)?);
     }
-    if let Some(dp) = descriptor_bool(descriptor, "double_penalty", symbol)? {
-        spec.double_penalty = dp;
+    if descriptor_bool(descriptor, "double_penalty", symbol)? == Some(true) {
+        return Err(format!(
+            "smooths[{symbol:?}]: double_penalty is not supported on Matern smooths; the \
+             penalty on their amplitude already leaves no function free"
+        ));
     }
     Ok(())
 }
@@ -1457,7 +1460,6 @@ mod tests {
             length_scale: MaternLengthScale::fixed(1.0),
             nu: MaternNu::ThreeHalves,
             include_intercept: false,
-            double_penalty: false,
             identifiability: Default::default(),
             aniso_log_scales: None,
         }
@@ -1609,14 +1611,16 @@ mod tests {
     }
 
     #[test]
-    fn double_penalty_wires_into_thinplate_and_matern() {
+    fn double_penalty_is_for_thinplate_and_not_for_matern() {
         let mut tps = thinplate_spec();
         apply_thinplate(&mut tps, 2, &obj(json!({"double_penalty": true})), "x").unwrap();
         assert!(tps.double_penalty);
 
         let mut mat = matern_spec();
-        apply_matern(&mut mat, 2, &obj(json!({"double_penalty": true})), "x").unwrap();
-        assert!(mat.double_penalty);
+        apply_matern(&mut mat, 2, &obj(json!({"double_penalty": false})), "x").unwrap();
+        let err = apply_matern(&mut mat, 2, &obj(json!({"double_penalty": true})), "x")
+            .expect_err("a Matern smooth has no ridge to switch on");
+        assert!(err.contains("not supported on Matern"), "got: {err}");
     }
 
     /// Regression for #3179: `Duchon(centers=30)` / `Matern(centers=30)`

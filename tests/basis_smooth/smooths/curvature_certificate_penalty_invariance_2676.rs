@@ -86,7 +86,6 @@ fn spec_at(length_scale: MaternLengthScale) -> TermCollectionSpec {
                     length_scale,
                     nu: MaternNu::FiveHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::default(),
                     aniso_log_scales: None,
                 },

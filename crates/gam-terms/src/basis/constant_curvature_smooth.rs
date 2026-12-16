@@ -1051,8 +1051,7 @@ pub(crate) fn symmetrize(m: &Array2<f64>) -> Array2<f64> {
 }
 
 /// Map one ψ-derivative of the primary penalty and of the whole-function ridge
-/// onto the active penalty list by source — the constant-curvature analogue of
-/// the Matérn double-penalty derivative selector. Both penalties move with ψ:
+/// onto the active penalty list by source. Both penalties move with ψ:
 /// the RKHS Gram `zᵀK(C,C)z` and the center function mass `(K(C,C)z)ᵀ(K(C,C)z)`.
 /// Any other source would mean the basis grew a penalty whose ψ-movement is
 /// unaccounted for, so we refuse loudly rather than silently drop a term.

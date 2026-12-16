@@ -50,7 +50,6 @@ fn matern_smooth(name: &str, centers: usize) -> SmoothTermSpec {
                 length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                 nu: MaternNu::ThreeHalves,
                 include_intercept: false,
-                double_penalty: false,
                 identifiability: MaternIdentifiability::default(),
                 aniso_log_scales: None,
             },

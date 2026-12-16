@@ -91,7 +91,6 @@ mod spatial_realizer_chart_2760_tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(1.0),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: true,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },
@@ -268,6 +267,6 @@ mod spatial_realizer_chart_2760_tests {
     /// A Matérn control: the same contract on the other radial family.
     #[test]
     fn the_realizer_replays_a_matern_collection_at_its_own_length_scale_2760() {
-        assert_replay_is_the_collection("matern nu=5/2 double-penalty", matern_spec(), 400);
+        assert_replay_is_the_collection("matern nu=5/2", matern_spec(), 400);
     }
 }

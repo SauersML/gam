@@ -100,7 +100,6 @@ mod tests {
                         length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(length_scale),
                         nu: MaternNu::FiveHalves,
                         include_intercept: false,
-                        double_penalty: false,
                         identifiability: MaternIdentifiability::CenterSumToZero,
                         aniso_log_scales: None,
                     },

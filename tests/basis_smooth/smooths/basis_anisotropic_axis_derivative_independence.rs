@@ -20,7 +20,6 @@ fn anisotropic_axis_derivatives_are_independent() {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(0.9),
         nu: MaternNu::ThreeHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: Default::default(),
         aniso_log_scales: Some(vec![0.3, -0.2, -0.1]),
     };
@@ -54,7 +53,6 @@ fn anisotropic_penalty_contrast_derivative_matches_finite_difference() {
         length_scale: gam::terms::basis::MaternLengthScale::fixed(0.85),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: Default::default(),
         aniso_log_scales: Some(vec![0.0, 0.0]),
     };

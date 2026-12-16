@@ -578,7 +578,6 @@ Radial basis with Matérn covariance kernel.
 | `length_scale` | learned | Omitted: derived from the data and learned by REML. A number pins the kernel scale exactly, in every family (never re-learned); it cannot be combined with `scale_dims=true`. |
 | `nu` | `5/2` | Smoothness, one of `1/2`, `3/2`, `5/2`, `7/2`, `9/2`. |
 | `include_intercept` | `false` | Append a constant column. |
-| `double_penalty` | `true` | Ridge + main penalty. |
 | `scale_dims` | `false` | Per-axis anisotropy (learns per-axis log-scales). |
 
 Higher `nu` gives smoother sample paths. `nu=1/2` is rejected for

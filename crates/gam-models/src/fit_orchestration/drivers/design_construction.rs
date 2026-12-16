@@ -4273,14 +4273,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                         .standardized_value(),
                 );
             }
-            // #1122: the realized Matérn design always carries the operator
-            // {mass, tension, stiffness} penalty triplet (`build_term` overrides
-            // the `double_penalty` kernel penalty via
-            // `matern_operator_penalty_triplet_from_metadata`). The per-axis
-            // κ-gradient must differentiate that SAME triplet, not the kernel
-            // double-penalty blocks, or the analytic `tr(S⁺ Ṡ)` desyncs from the
-            // FD of the criterion's operator-triplet `log|Sλ|₊` (the iso-axis
-            // analogue is handled in `try_build_spatial_term_log_kappa_derivative`).
             // The jet is built in the FITTED coefficient chart. The incremental
             // realizer hands this builder a spec whose identifiability the freeze
             // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
@@ -4304,7 +4296,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                     transform: transform.clone(),
                 };
             }
-            spec_operator.double_penalty = false;
             build_matern_basis_log_kappa_aniso_derivatives(x.view(), &spec_operator)
                 .map_err(EstimationError::from)?
         }

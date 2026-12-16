@@ -2,14 +2,13 @@
 //! the EXACT production frame the `matern(x1, x2)` outer-gradient merge gate
 //! exercises — `nu = 5/2`, `Auto(FarthestPoint)` centers (so the cold build
 //! rank-reduces them via `matern_rank_reduce_centers`), per-axis input
-//! standardization, and the frozen identifiability transform + frozen
-//! double-penalty nullspace-shrinkage decision pinned by
+//! standardization, and the frozen identifiability transform pinned by
 //! `freeze_geometry_from_metadata`.
 //!
 //! The trivial-frame FD test
 //! (`matern_log_kappa_first_derivative_matches_finite_difference`) uses
 //! `nu = 3/2`, `UserProvided` centers (no rank reduction), no standardization,
-//! the default `CenterSumToZero` identifiability, and `double_penalty = false`.
+//! and the default `CenterSumToZero` identifiability.
 //! It passes. The merge gate, however, used to DESYNC on the H-side
 //! `∂(XᵀWX)/∂ψ` term — a β-independent quantity for the Gaussian-identity REML
 //! criterion, so the gap can ONLY come from the design derivative `X_τ`.
@@ -61,7 +60,6 @@ fn sample_cloud(n: usize, seed: u64) -> Array2<f64> {
 fn frozen_frame_design_derivative_max_error(
     data: ArrayView2<'_, f64>,
     nu: MaternNu,
-    double_penalty: bool,
     freeze_rho: f64,
     rho: f64,
 ) -> (f64, usize) {
@@ -83,7 +81,7 @@ fn frozen_frame_design_derivative_max_error(
         .standardized_value();
 
     // 2) Cold build with the production seed: Auto(FarthestPoint) centers so the
-    //    rank reduction fires, nu/double_penalty as requested. Cold-build at the
+    //    rank reduction fires, nu as requested. Cold-build at the
     //    BOOTSTRAP κ₀ so the rank-reduction + transform are frozen there.
     let cold = MaternBasisSpec {
         center_strategy: CenterStrategy::Auto(Box::new(CenterStrategy::FarthestPoint {
@@ -93,7 +91,6 @@ fn frozen_frame_design_derivative_max_error(
         length_scale: gam::terms::basis::MaternLengthScale::fixed(ls_freeze_eff),
         nu,
         include_intercept: false,
-        double_penalty,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: None,
     };
@@ -152,7 +149,7 @@ fn frozen_frame_design_derivative_max_error(
 
     if analytic.shape() != num.shape() {
         panic!(
-            "analytic shape {:?} != FD shape {:?} (nu double_penalty={double_penalty})",
+            "analytic shape {:?} != FD shape {:?}",
             analytic.shape(),
             num.shape()
         );
@@ -172,27 +169,23 @@ fn matern_gate_frame_log_kappa_design_derivative_matches_fd() {
     // sweep `(freeze_rho, eval_rho)` pairs that include the stale case
     // (freeze ≠ eval), which the original single-κ test never exercised.
     let mut failures = Vec::new();
-    for &dp in &[false, true] {
-        for &nu in &[MaternNu::ThreeHalves, MaternNu::FiveHalves] {
-            for &(freeze_rho, rho) in &[
-                (0.0_f64, 0.0_f64), // frozen == eval (baseline)
-                (0.0, 0.6),         // optimizer moved κ UP from κ₀
-                (0.0, -0.6),        // optimizer moved κ DOWN from κ₀
-                (-0.4, 0.8),        // larger stale gap
-            ] {
-                let (err, reduced) =
-                    frozen_frame_design_derivative_max_error(data.view(), nu, dp, freeze_rho, rho);
-                eprintln!(
-                    "[gate-frame X_psi FD] nu={nu:?} double_penalty={dp} freeze_rho={freeze_rho:+.2} eval_rho={rho:+.2} reduced_centers={reduced} max_abs_err={err:.3e}"
-                );
-                // ∂X/∂ψ is the same regardless of penalty parameterization (the
-                // design columns are penalty-independent), so a tight bound holds
-                // in every frame. 1e-5 covers the FD truncation at h=1e-6.
-                if !(err < 1e-5) {
-                    failures.push(format!(
-                        "nu={nu:?} double_penalty={dp} freeze_rho={freeze_rho:+.2} eval_rho={rho:+.2}: max_abs_err={err:.3e} ≥ 1e-5"
-                    ));
-                }
+    for &nu in &[MaternNu::ThreeHalves, MaternNu::FiveHalves] {
+        for &(freeze_rho, rho) in &[
+            (0.0_f64, 0.0_f64), // frozen == eval (baseline)
+            (0.0, 0.6),         // optimizer moved κ UP from κ₀
+            (0.0, -0.6),        // optimizer moved κ DOWN from κ₀
+            (-0.4, 0.8),        // larger stale gap
+        ] {
+            let (err, reduced) =
+                frozen_frame_design_derivative_max_error(data.view(), nu, freeze_rho, rho);
+            eprintln!(
+                "[gate-frame X_psi FD] nu={nu:?} freeze_rho={freeze_rho:+.2} eval_rho={rho:+.2} reduced_centers={reduced} max_abs_err={err:.3e}"
+            );
+            // 1e-5 covers the FD truncation at h=1e-6.
+            if !(err < 1e-5) {
+                failures.push(format!(
+                    "nu={nu:?} freeze_rho={freeze_rho:+.2} eval_rho={rho:+.2}: max_abs_err={err:.3e} ≥ 1e-5"
+                ));
             }
         }
     }

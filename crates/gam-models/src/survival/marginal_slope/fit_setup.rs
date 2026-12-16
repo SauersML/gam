@@ -556,8 +556,8 @@ pub(crate) fn joint_setup(
 /// tiny-curvature mode. Shrinking it is also shrinking toward an improper
 /// model: zero log-time slope means a constant baseline, which the
 /// monotone survival likelihood reaches only as the level runs to infinity.
-/// That direction is intercept-like, and the intercept is not shrunk. Duchon bases are skipped because
-/// their function-norm penalty already spans the polynomial null space (and
+/// That direction is intercept-like, and the intercept is not shrunk. Duchon and Matérn bases are
+/// skipped because their penalties already reach every function they hold (and
 /// they carry no `double_penalty` field); factor/measure/tensor/PCA bases have
 /// no simple trend null space to shrink here and are left untouched.
 pub(crate) fn enable_surface_identifiability_double_penalty(spec: &mut TermCollectionSpec) {
@@ -574,10 +574,10 @@ fn enable_double_penalty_on_basis(basis: &mut gam_terms::smooth::SmoothBasisSpec
         }
         B::BSpline1D { spec, .. } => spec.double_penalty = true,
         B::ThinPlate { spec, .. } => spec.double_penalty = true,
-        B::Matern { spec, .. } => spec.double_penalty = true,
         B::Sphere { spec, .. } => spec.double_penalty = true,
         B::ConstantCurvature { spec, .. } => spec.double_penalty = true,
         B::Duchon { .. }
+        | B::Matern { .. }
         | B::MeasureJet { .. }
         | B::Pca { .. }
         | B::TensorBSpline { .. }

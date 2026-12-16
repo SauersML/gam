@@ -77,7 +77,6 @@ fn matern_2d_spec(num_centers: usize) -> TermCollectionSpec {
                     length_scale: gam::terms::basis::MaternLengthScale::fixed(1.0),
                     nu: MaternNu::ThreeHalves,
                     include_intercept: false,
-                    double_penalty: false,
                     identifiability: MaternIdentifiability::CenterSumToZero,
                     // Isotropic κ path (the #1066 subject): aniso_log_scales = None.
                     aniso_log_scales: None,

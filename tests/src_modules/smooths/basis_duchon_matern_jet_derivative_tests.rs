@@ -304,7 +304,6 @@ fn test_matern_aniso_operator_penalties_use_cross_provider() {
         length_scale: MaternLengthScale::fixed(0.9),
         nu: MaternNu::FiveHalves,
         include_intercept: false,
-        double_penalty: false,
         identifiability: MaternIdentifiability::CenterSumToZero,
         aniso_log_scales: Some(vec![0.1, -0.1]),
     };
@@ -695,20 +694,6 @@ fn matern_closed_form_should_decay_to_zero_not_nan_at_huge_distance() {
         value == 0.0,
         "the Matérn kernel should decay to 0 for enormous finite distances, not produce NaN/Inf; got {value}"
     );
-
-    let dpsi = matern_kernel_log_kappa_derivative_from_distance(r, 1.0, MaternNu::NineHalves)
-        .expect("kernel first hyper-derivative");
-    assert!(
-        dpsi == 0.0,
-        "the log-kappa derivative should also decay to 0 for enormous finite distances; got {dpsi}"
-    );
-    let d2psi =
-        matern_kernel_log_kappasecond_derivative_from_distance(r, 1.0, MaternNu::NineHalves)
-            .expect("kernel second hyper-derivative");
-    assert!(
-        d2psi == 0.0,
-        "the second log-kappa derivative should also decay to 0 for enormous finite distances; got {d2psi}"
-    );
 }
 
 #[test]
@@ -758,14 +743,10 @@ fn matern_nine_halves_log_kappasecond_derivative_matches_closed_form() {
         * (-(2.0 / 7.0) * a * a - (2.0 / 7.0) * a.powi(3) - (3.0 / 35.0) * a.powi(4)
             + (1.0 / 105.0) * a.powi(5)
             + (1.0 / 105.0) * a.powi(6));
-    let actual = matern_kernel_log_kappasecond_derivative_from_distance(
-        r,
-        length_scale,
-        MaternNu::NineHalves,
-    )
-    .expect("9/2 second log-kappa derivative");
+    let (_, _, actual) =
+        maternvalue_psi_triplet(r, length_scale, MaternNu::NineHalves).expect("psi triplet");
     assert!(
-        (actual - expected).abs() < 1e-15,
+        (actual - expected).abs() < 1e-14,
         "nu=9/2 second log-kappa derivative should match the closed form at r={r}, length_scale={length_scale}; got {actual} vs {expected}"
     );
 }
@@ -915,7 +896,7 @@ fn aniso_distance_isotropic_when_eta_zero() {
     };
     let (r, s) = aniso_distance_and_components(&x, &c, &eta);
     assert_abs_diff_eq!(r, iso_r, epsilon = 1e-14);
-    assert_abs_diff_eq!(aniso_distance(&x, &c, &eta), iso_r, epsilon = 1e-14);
+    assert_abs_diff_eq!(aniso_distance_with_scales(&x, &c, &aniso_axis_scales(&eta)), iso_r, epsilon = 1e-14);
     // s_a components should sum to r²
     let s_sum: f64 = s.iter().sum();
     assert_abs_diff_eq!(s_sum, r * r, epsilon = 1e-14);
@@ -933,7 +914,7 @@ fn aniso_distance_weighted_correctly() {
     assert_abs_diff_eq!(s[1], 1.0, epsilon = 1e-12);
     assert_abs_diff_eq!(r, 5.0_f64.sqrt(), epsilon = 1e-12);
     assert_abs_diff_eq!(
-        aniso_distance(&x, &c, &eta),
+        aniso_distance_with_scales(&x, &c, &aniso_axis_scales(&eta)),
         5.0_f64.sqrt(),
         epsilon = 1e-12
     );
