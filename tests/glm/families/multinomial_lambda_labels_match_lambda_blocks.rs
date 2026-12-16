@@ -25,16 +25,18 @@ fn two_smooth_multinomial_dataset() -> gam::data::EncodedDataset {
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let n = 240usize;
+    let n = 120usize;
     let rows = (0..n)
         .map(|i| {
             let t = i as f64 / (n as f64 - 1.0);
             let x = -3.0 + 6.0 * t;
             // A second, phase-shifted coordinate so s(z) is a genuine smooth.
             let z = (6.28 * t).sin() * 2.0;
-            let label = if x + 0.5 * z < -1.0 {
+            // The shift makes the classes overlap, so the fit has a finite optimum.
+            let score = x + 0.5 * z + 3.0 * ((i % 3) as f64 - 1.0);
+            let label = if score < -1.0 {
                 "a"
-            } else if x + 0.5 * z < 1.0 {
+            } else if score < 1.0 {
                 "b"
             } else {
                 "c"
@@ -57,7 +59,7 @@ fn multinomial_lambda_labels_are_one_per_penalty_component() {
     let config = FitConfig::default();
     let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
         max_iter: usize::MAX,
-        ..MultinomialFitRequest::new(&data, "y ~ s(x) + s(z)", &config)
+        ..MultinomialFitRequest::new(&data, "y ~ s(x, k=5) + s(z, k=5)", &config)
     })
     .expect("two-smooth multinomial fit must succeed");
 

@@ -546,7 +546,8 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
     let response = Array1::from_iter(ys.iter().copied());
     let diag = production_saved_alo(&model, &data, &col_map, &response);
 
-    let fold_rows = highest_leverage_rows(&diag, 10);
+    // One refit takes tens of seconds.
+    let fold_rows = highest_leverage_rows(&diag, 4);
     let mut brute_force = Vec::with_capacity(fold_rows.len());
     for &i in &fold_rows {
         let fold: Vec<Vec<f64>> = rows

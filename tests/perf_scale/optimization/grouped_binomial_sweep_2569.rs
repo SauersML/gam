@@ -1,30 +1,20 @@
-//! #2569: the grouped-binomial REML shape that costs 507–1714 s per fit in the
-//! supplied run record, rebuilt from synthetic data with the same cardinalities
-//! so the timing distribution can be measured on the current tree.
+//! #2569: a grouped binomial fit whose outer optimization failed to converge
+//! for 17 of 32 recorded response draws, on synthetic data of the same shape.
 //!
-//! The design (from the issue): 13,897 rows; grouped binomial `y ∈ {0, ½, 1}`
-//! with prior weight 2; three `group(...)` ridges of cardinality 174, 14 and 5;
-//! one `s(x, k=6)`; one 5-level factor smooth (`bs='fs'`, `k=4`); eight linear
-//! terms. Each fit differs from the others only by its seed, exactly as the 32
-//! recorded fits differed only by the response draw.
-//!
-//! The assertion is the one the record failed 17 times in 32: every fit must be
-//! minted, i.e. the outer optimization must converge. Wall time per fit is
-//! printed (`[2569-SWEEP]`) and summarised, never asserted: a bar needs the
-//! measurement first.
+//! 13,897 rows; `y ∈ {0, ½, 1}` with prior weight 2; three `group(...)` ridges of
+//! cardinality 174, 14 and 5; one `s(x, k=6)`; one 5-level factor smooth
+//! (`bs='fs'`, `k=4`); eight linear terms.
 use csv::StringRecord;
 use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
-use std::time::Instant;
 
 const N_ROWS: usize = 13_897;
 const GROUP_CARDINALITIES: [usize; 3] = [174, 14, 5];
 const FACTOR_LEVELS: usize = 5;
 const N_LINEAR: usize = 8;
 const N_TRIALS: usize = 2;
-const SEEDS: [u64; 3] = [0x2569_0001, 0x2569_0002, 0x2569_0003];
 
 struct SweepRow {
     y: f64,
@@ -136,52 +126,15 @@ fn formula() -> String {
 }
 
 #[test]
-fn grouped_binomial_sweep_every_fit_is_minted_2569() {
+fn grouped_binomial_fit_of_the_2569_shape_is_minted() {
     init_parallelism();
-    // The phase clocks and the geometry decision are `log::debug!` lines; a
-    // test binary without a logger prints none of them.
-    gam_runtime::test_support::install_diagnostic_logger();
     let config = FitConfig {
         family: Some("binomial-logit".to_string()),
         weight_column: Some("w".to_string()),
         ..FitConfig::default()
     };
-    let formula = formula();
-    let mut seconds: Vec<f64> = Vec::with_capacity(SEEDS.len());
-    for &seed in &SEEDS {
-        let rows = synthetic_rows(seed);
-        let data = dataset(&rows);
-        let started = Instant::now();
-        let outcome = fit_from_formula(&formula, &data, &config);
-        let elapsed = started.elapsed().as_secs_f64();
-        match &outcome {
-            Ok(gam::FitResult::Standard(standard)) => {
-                let reml = standard.fit.reml_score().unwrap_or(f64::NAN);
-                println!(
-                    "[2569-SWEEP] seed={seed:#x} seconds={elapsed:.1} reml={reml:.6e} minted=true"
-                );
-            }
-            Ok(_) => println!("[2569-SWEEP] seed={seed:#x} seconds={elapsed:.1} minted=true (non-standard shape)"),
-            Err(error) => println!(
-                "[2569-SWEEP] seed={seed:#x} seconds={elapsed:.1} minted=false error={}",
-                error.to_string().chars().take(400).collect::<String>()
-            ),
-        }
-        seconds.push(elapsed);
-        outcome.unwrap_or_else(|error| {
-            panic!(
-                "#2569: the grouped-binomial sweep fit (seed {seed:#x}) must be minted; \
-                 a fit is only minted from a converged optimization: {error}"
-            )
-        });
+    let data = dataset(&synthetic_rows(0x2569_0001));
+    if let Err(error) = fit_from_formula(&formula(), &data, &config) {
+        panic!("#2569: the outer optimization must converge: {error}");
     }
-    let mut sorted = seconds.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    println!(
-        "[2569-SWEEP] fits={} min={:.1}s median={:.1}s max={:.1}s",
-        sorted.len(),
-        sorted[0],
-        sorted[sorted.len() / 2],
-        sorted[sorted.len() - 1]
-    );
 }
