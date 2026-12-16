@@ -49,6 +49,9 @@
     another model than the fit's for them and for `family="expectile"`, counted rows of weight
     zero, and called every refusal an error in the formula. It builds the request of the fit
     now and raises the fit's errors. `n_columns` is gone: it was `len(columns)`.
+  - Fixed: the `family_name` of a Weibull, location-scale, marginal-slope, latent or
+    competing-risks survival model was "Royston Parmar", and that of a transformation-normal
+    model "Gaussian Identity". They have names of their own, the same before the fit and after it.
   - Fixed: only `predict` reported new rows without a needed column as a `SchemaMismatchError`;
     conformal prediction, `sample`, `sample_replicates`, `residuals` and `design_matrix` called it an
     error in the formula.

@@ -19,14 +19,27 @@ def _data(n: int = 120) -> dict[str, Any]:
     z = rng.uniform(0.0, 1.0, n)
     y = np.sin(5.0 * x) + z + rng.normal(0.0, 0.2, n)
     label = np.array(["a", "b", "c"])[rng.integers(0, 3, n)]
-    return {"x": x, "z": z, "y": y, "label": label, "w": np.ones(n)}
+    time = rng.weibull(1.5, n) * np.exp(0.5 * x)
+    cause = rng.integers(0, 3, n)
+    return {
+        "x": x,
+        "z": z,
+        "y": y,
+        "label": label,
+        "w": np.ones(n),
+        "time": time,
+        "cause": cause,
+        "died": (cause > 0).astype(int),
+    }
 
 
 @pytest.mark.parametrize(
     ("formula", "options"),
     [
+        ("Surv(time, died) ~ x", {}),
+        ("Surv(time, died) ~ x", {"survival_likelihood": "weibull"}),
+        ("Surv(time, cause) ~ x", {"survival_likelihood": "weibull"}),
         ("y ~ s(x)", {}),
-        ("y ~ .", {"weights": "w"}),
         ("y ~ s(x)", {"family": "expectile", "expectile_tau": 0.8}),
         ("y ~ x", {"noise_formula": "x"}),
     ],
@@ -40,6 +53,13 @@ def test_the_description_is_that_of_the_fitted_model(
     assert found.formula == model.formula
     assert found.family_name == model.family_name
     assert found.model_class == model.model_class
+
+
+def test_the_automatic_term_is_written_out() -> None:
+    data = {name: values for name, values in _data().items() if name in {"x", "z", "y", "w"}}
+    found = gamfit.validate_formula(data, "y ~ .", weights="w")
+    assert found.formula == gamfit.fit(data, "y ~ .", weights="w").formula
+    assert "." not in found.formula
 
 
 def test_a_response_with_classes_is_checked_too() -> None:

@@ -2,7 +2,8 @@ use crate::bms::{
     LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration, LatentZRankIntCalibration,
 };
 use crate::survival::construction::{
-    SurvivalBaselineConfig, SurvivalTimeBasisConfig, parse_survival_baseline_config,
+    SurvivalBaselineConfig, SurvivalLikelihoodMode, SurvivalTimeBasisConfig,
+    parse_survival_baseline_config, parse_survival_likelihood_mode,
 };
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalCovariateTimeBasis, SurvivalLocationScaleTimeParameterization,
@@ -1325,6 +1326,28 @@ impl PredictModelClass {
             Self::Survival => "survival",
             Self::TransformationNormal => "transformation-normal",
         }
+    }
+}
+
+/// The family and the class that a survival model goes by, before its fit and after it.
+pub(crate) const fn survival_names(
+    mode: SurvivalLikelihoodMode,
+    causes: usize,
+) -> (&'static str, &'static str) {
+    if causes > 1 {
+        return ("Cause-specific survival", "competing risks survival");
+    }
+    match mode {
+        SurvivalLikelihoodMode::Transformation => ("Royston Parmar", "survival"),
+        SurvivalLikelihoodMode::Weibull => ("Weibull survival", "survival"),
+        SurvivalLikelihoodMode::LocationScale => {
+            ("Survival location-scale", "survival location-scale")
+        }
+        SurvivalLikelihoodMode::MarginalSlope => {
+            ("Survival marginal-slope", "survival marginal-slope")
+        }
+        SurvivalLikelihoodMode::Latent => ("Latent survival", "latent survival"),
+        SurvivalLikelihoodMode::LatentBinary => ("Latent binary", "latent binary"),
     }
 }
 
@@ -3724,41 +3747,42 @@ impl FittedModel {
         self.payload().family_state.likelihood()
     }
 
-    /// The family label every summary surface reports (#913).
-    ///
-    /// For most model classes this is the likelihood's pretty name — `"Gaussian
-    /// Identity"`, `"Tweedie Log"`, `"Royston Parmar"`.
-    ///
-    /// A location-scale model is the exception, and reporting the likelihood's
-    /// name there is a genuine loss of information rather than a shorter
-    /// spelling: `FittedFamily::LocationScale` carries only the MEAN channel's
-    /// law, so a two-channel dispersion GAMLSS (`family="gamma"` plus a
-    /// `noise_formula`, which routes through
-    /// `materialize_location_scale`/`DispersionLocationScaleFitRequest`) and the
-    /// mean-only Gamma GLM both report `"Gamma Log"` and are indistinguishable
-    /// on the summary surface. The fine-grained tag the fit actually used is
-    /// already persisted in `payload.family` by `assemble_location_scale_payload`
-    /// — `"gaussian-location-scale"`, `"binomial-location-scale"`,
-    /// `"gamma-location-scale"`, `"negbin-location-scale"`,
-    /// `"beta-location-scale"`, `"tweedie-location-scale"` — and the CLI's own
-    /// fit line already prints exactly that tag (`run_fit.rs`,
-    /// `family={kind.family_tag()}`). Reading it here is what makes the summary
-    /// agree with the CLI (SPEC rule 9) instead of contradicting it.
-    ///
-    /// The persisted tag is only trusted when it is non-empty, so a payload
-    /// written before the tag existed degrades to the likelihood name rather
-    /// than to a blank family.
+    /// The family and the class of a survival model, `None` for any other.
+    pub(crate) fn survival_names(&self) -> Option<(&'static str, &'static str)> {
+        let payload = self.payload();
+        let mode = match &payload.family_state {
+            FittedFamily::LatentSurvival { .. } => SurvivalLikelihoodMode::Latent,
+            FittedFamily::LatentBinary { .. } => SurvivalLikelihoodMode::LatentBinary,
+            FittedFamily::Survival { survival_likelihood, .. } => survival_likelihood
+                .as_deref()
+                .or(payload.survival_likelihood.as_deref())
+                .and_then(|label| parse_survival_likelihood_mode(label).ok())
+                .unwrap_or(SurvivalLikelihoodMode::Transformation),
+            FittedFamily::Standard { .. }
+            | FittedFamily::LocationScale { .. }
+            | FittedFamily::MarginalSlope { .. }
+            | FittedFamily::TransformationNormal { .. } => return None,
+        };
+        Some(survival_names(mode, payload.survival_cause_count.unwrap_or(1)))
+    }
+
+    /// The family that summaries, reports and `validate_formula` name: the likelihood, unless the
+    /// likelihood of the solver says less than the model. An expectile fit works with a Gaussian
+    /// one, a location-scale model keeps the one of its mean, and every survival model has the
+    /// same one.
     pub fn display_family_name(&self) -> String {
         let payload = self.payload();
-        // An expectile fit's persisted likelihood is its Gaussian-identity
-        // working model; the estimator tag names what was actually fitted.
         if let FittedEstimator::Expectile { tau } = payload.estimator {
             return expectile_display_name(tau);
+        }
+        if let Some((family, _)) = self.survival_names() {
+            return family.to_string();
         }
         match &payload.family_state {
             FittedFamily::LocationScale { .. } if !payload.family.is_empty() => {
                 payload.family.clone()
             }
+            FittedFamily::TransformationNormal { .. } => "Transformation-normal".to_string(),
             _ => self.likelihood().pretty_name().to_string(),
         }
     }

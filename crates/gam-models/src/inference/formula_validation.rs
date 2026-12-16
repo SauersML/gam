@@ -1,7 +1,7 @@
 //! What a formula describes on a table, found without a fit.
 
 use super::ctn::structural_inputs;
-use super::model::{JOINT_EXPECTILE_FAMILY_TAG, expectile_display_name};
+use super::model::{JOINT_EXPECTILE_FAMILY_TAG, expectile_display_name, survival_names};
 use crate::fit_orchestration::{
     FitConfig, FitFailure, FitRequest, WorkflowError, drop_zero_weight_rows,
     expand_automatic_fit_formula, expectile_levels_for_config, expectile_noise_formula,
@@ -10,6 +10,7 @@ use crate::fit_orchestration::{
 use crate::multinomial::{MultinomialFitRequest, penalized_multinomial_formula_parts};
 use crate::survival::construction::SurvivalLikelihoodMode;
 use gam_data::EncodedDataset;
+use gam_problem::types::inverse_link_to_binomial_spec;
 use gam_terms::inference::formula_dsl::formula_response_column;
 use serde::Serialize;
 
@@ -92,28 +93,24 @@ fn fitted_names(
             (request.spec.kind.family_tag(), "dispersion location-scale")
         }
         FitRequest::SurvivalLocationScale(_) => {
-            ("Survival location-scale", "survival location-scale")
+            survival_names(SurvivalLikelihoodMode::LocationScale, 1)
         }
         FitRequest::SurvivalTransformation(request) => {
-            let causes = crate::survival::cause_count_from_event_codes(
-                request.spec.event_target.view(),
-            )?;
-            if causes > 1 {
-                ("Cause-specific survival", "competing risks survival")
-            } else if request.spec.likelihood_mode == SurvivalLikelihoodMode::Weibull {
-                ("Survival Weibull", "survival")
-            } else {
-                ("Survival", "survival")
-            }
+            let codes = request.spec.event_target.view();
+            let causes = crate::survival::cause_count_from_event_codes(codes)
+                .map_err(|error| FitFailure::raised(error.failure_category(), error.to_string()))?;
+            survival_names(request.spec.likelihood_mode, causes)
         }
-        FitRequest::BernoulliMarginalSlope(_) => {
-            ("Bernoulli marginal-slope", "bernoulli marginal-slope")
+        FitRequest::BernoulliMarginalSlope(request) => {
+            let likelihood = inverse_link_to_binomial_spec(&request.spec.base_link)
+                .map_err(|error| error.to_string())?;
+            (likelihood.pretty_name(), "bernoulli marginal-slope")
         }
         FitRequest::SurvivalMarginalSlope(_) => {
-            ("Survival marginal-slope", "survival marginal-slope")
+            survival_names(SurvivalLikelihoodMode::MarginalSlope, 1)
         }
-        FitRequest::LatentSurvival(_) => ("Latent survival", "latent survival"),
-        FitRequest::LatentBinary(_) => ("Latent binary", "latent binary"),
+        FitRequest::LatentSurvival(_) => survival_names(SurvivalLikelihoodMode::Latent, 1),
+        FitRequest::LatentBinary(_) => survival_names(SurvivalLikelihoodMode::LatentBinary, 1),
         FitRequest::TransformationNormal(_) => {
             ("Transformation-normal", "transformation-normal")
         }
