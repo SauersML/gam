@@ -3,7 +3,10 @@
 //! every solve of it is built from.
 
 use super::*;
-use crate::bms::{EmpiricalZGrid, LatentLawConsumed, LatentMeasureCalibration, LatentMeasureKind};
+use crate::bms::{
+    DeviationPrepared, EmpiricalZGrid, LatentLawConsumed, LatentMeasureCalibration,
+    LatentMeasureKind,
+};
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
     joint_rho_resolvability_domain, penalized_block_rho_domain,
