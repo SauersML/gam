@@ -97,6 +97,7 @@ pub(crate) use rayon::prelude::*;
 
 pub(crate) use std::sync::Arc;
 
+use gam_linalg::dense;
 pub(crate) use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
 
 use crate::model_types::{ActiveLinearConstraintBlock, KktResidualSubspace, ProjectedKktResidual};
