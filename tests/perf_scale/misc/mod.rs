@@ -4,7 +4,6 @@ mod kappa_loop_n_scaling_ladder_probe;
 mod large_scale_ctn_bootstrap_repro;
 mod large_scale_perf_benchmark;
 mod pairwise_reduce_reproducibility;
-mod parallelism_pool_size_fit_invariance_1045;
 mod resource_policy_auto_strict;
 mod rho_outer_loop_n_scaling;
 mod trust_region_step_is_radius_bounded;

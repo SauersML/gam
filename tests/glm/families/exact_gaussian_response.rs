@@ -1,7 +1,11 @@
 //! Gaussian fits to a response without noise.
 
 use crate::common::{config, dataset, fit_standard, grid};
+use gam::data::EncodedDataset;
+use gam::estimate::UnifiedFitResult;
 use gam::inference::model_payload_builders::{StandardPayloadInputs, assemble_standard_payload};
+use gam::{FitResult, StandardFitResult, fit_model, materialize};
+use gam_problem::LOG_STRENGTH_MIN;
 
 /// The fit to a constant had no inference, so it could not be saved, and then one with a wrong
 /// number of degrees of freedom (#2254).
@@ -78,4 +82,66 @@ fn a_nearly_constant_response_has_a_dispersion_2254() {
     for fitted in fit.design.design.dot(&fit.fit.beta) {
         assert!(range.contains(&fitted), "{fitted} is not in {range:?}");
     }
+}
+
+/// The fit of `formula`, and the one that does not look for an exact response first.
+fn both_ways(formula: &str, data: &EncodedDataset) -> [StandardFitResult; 2] {
+    let settings = config("gaussian");
+    let request = materialize(formula, data, &settings).expect("a request").request;
+    let Ok(FitResult::Standard(direct)) = fit_model(request) else {
+        panic!("`{formula}` did not return the standard fit")
+    };
+    [fit_standard(formula, data, &settings), direct]
+}
+
+fn assert_no_criterion(fit: &UnifiedFitResult, what: &str) {
+    let criteria = [fit.reml_score(), fit.penalized_objective(), fit.reported_log_likelihood()];
+    assert_eq!(criteria, [None; 3], "{what}");
+    assert!(fit.at_zero_dispersion_boundary(), "{what}");
+}
+
+/// The residuals are rounding, and so was a criterion made of them: one way gave -641, the
+/// other 0 (#2595).
+#[test]
+fn an_exact_fit_has_no_criterion_2595() {
+    let x: Vec<f64> = grid(80).iter().map(|x| 2.0 * x - 1.0).collect();
+    for (terms, level, slope) in [("1", 3.0, 0.0), ("x", 0.5, 1.25), ("s(x)", 0.5, 1.25)] {
+        let y: Vec<f64> = x.iter().map(|x| level + slope * x).collect();
+        for fit in both_ways(&format!("y ~ {terms}"), &dataset(&[("x", &x), ("y", &y)])) {
+            assert_no_criterion(&fit.fit, terms);
+            assert_eq!([fit.fit.standard_deviation, fit.fit.deviance], [0.0; 2], "{terms}");
+            for (fitted, y) in fit.design.design.dot(&fit.fit.beta).iter().zip(&y) {
+                assert!((fitted - y).abs() <= 1e-9, "{terms}: {fitted} is not {y}");
+            }
+            if terms == "s(x)" {
+                // The wiggles are forbidden and the line is free.
+                let rho = &fit.fit.log_lambdas;
+                let free = rho.iter().filter(|rho| **rho == LOG_STRENGTH_MIN).count();
+                let forbidden = rho.iter().filter(|rho| **rho > 0.0).count();
+                assert_eq!([rho.len(), free, forbidden], [2, 1, 1], "{rho}");
+                let edf = fit.fit.edf_total().expect("the degrees of freedom");
+                assert!((edf - 2.0).abs() < 1e-5, "{edf} degrees of freedom");
+            }
+            let saved = serde_json::to_string(&fit.fit).expect("a saved fit");
+            assert!(saved.contains("\"reml_score\":null"), "{terms}: {saved}");
+            assert_no_criterion(&serde_json::from_str(&saved).expect("the fit"), terms);
+        }
+    }
+}
+
+#[test]
+fn a_fit_with_noise_has_a_criterion_2595() {
+    let x: Vec<f64> = grid(80).iter().map(|x| 2.0 * x - 1.0).collect();
+    let noise = |i: usize| 0.01 * ((i % 7) as f64 - 3.0);
+    let y: Vec<f64> = x.iter().enumerate().map(|(i, x)| 0.5 + 1.25 * x + noise(i)).collect();
+    let [fit, direct] = both_ways("y ~ x", &dataset(&[("x", &x), ("y", &y)])).map(|fit| fit.fit);
+    let [score, other] = [&fit, &direct].map(|fit| fit.reml_score().expect("a criterion"));
+    assert!((score - other).abs() <= 1e-9, "{score} and {other}");
+    assert!(fit.standard_deviation > 0.0 && !fit.at_zero_dispersion_boundary());
+
+    // A number that was saved for an exact fit is not read as its criterion.
+    let mut saved = serde_json::to_value(&fit).expect("a saved fit");
+    assert!(saved["reml_score"].is_number(), "{saved}");
+    saved["standard_deviation"] = serde_json::json!(0.0);
+    assert_no_criterion(&serde_json::from_value(saved).expect("the fit"), "without dispersion");
 }
