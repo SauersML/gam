@@ -161,6 +161,7 @@
   of its smooth block. The curve therefore held the intercept and missed the last basis functions.
   A smooth anchored at a nonzero value is drawn with its fixed part; beside other smooths, whose
   fixed parts the model does not hold apart, the report says that it draws no curves.
+
 - **A survival marginal-slope model with a score warp or a link deviation predicts the function it
   was fitted with.** Prediction subtracted a projection of the flexible block onto the other blocks
   that the likelihood never used. Such models have to be fitted again.
@@ -171,8 +172,8 @@
   withhold it: one whose score was calibrated on the covariates and whose latent law was compressed
   from the calibrated score has its corrected covariance, and its intervals, again.
 
-- **A time wiggle beside a slope for each score is refused in a survival marginal-slope model.** The
-  wiggle was left out of the fit without a word.
+- **A time wiggle beside a slope for each score is refused by name in a survival marginal-slope
+  model.** Its coefficients got no gradient there, so a fit could not have used them.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits
