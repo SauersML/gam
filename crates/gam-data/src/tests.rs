@@ -1,11 +1,13 @@
 use super::*;
 use crate::error::shared_prefix;
-use crate::load::{DataFormat, detect_format, projected_headers};
+use crate::load::{DataFormat, detect_format, projected_headers, resolve_requested_columns};
 use arrow::array::ArrayRef;
 use arrow::datatypes::{Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use csv::StringRecord;
+use gam_spec::ErrorCategory;
+use ndarray::Array2;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -839,7 +841,7 @@ fn numeric_valued_dictionary_column_classifies_and_decodes_as_numeric() {
     // features to categorical and rejecting valid numeric prediction files
     // with SchemaMismatch.
     use arrow::array::{Array, ArrayRef, DictionaryArray, Int8Array, Int64Array};
-    use arrow::datatypes::{DataType, Int8Type};
+    use arrow::datatypes::Int8Type;
     use std::sync::Arc;
 
     // Logical column values: 5, 7, 5, 7, 5 (low-cardinality integers).
