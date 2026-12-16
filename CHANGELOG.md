@@ -7,7 +7,8 @@
   `N(0, σ_b²)` with the fitted variance between groups, the law `extend_with_group` gives a level
   that is added by hand. Standard models only; docs/formulas.md names the cases that still leave
   the variance out. The variance that measure-jet terms add away from their data now reaches the
-  mean under a curved link too, not only the interval.
+  mean under a curved link too, not only the interval. A fit with such a term and a shape
+  constraint refused every interval; it now gives one without that variance.
 
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
