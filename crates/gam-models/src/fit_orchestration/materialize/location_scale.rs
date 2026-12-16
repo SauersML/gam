@@ -72,7 +72,7 @@ pub(crate) fn materialize_location_scale<'a>(
 
     if family.is_binomial() {
         // The resolved family carries the link: a family-pinned link
-        // ("binomial-probit") and a `link(type=...)` choice both land in
+        // ("binomial(probit)") and a `link(type=...)` choice both land in
         // `family.link`. Reading `link_choice.link` instead ignored the pinned
         // link and read the Logit placeholder a blended link carries.
         let link_kind = match &family.link {
@@ -256,10 +256,10 @@ mod location_scale_link_routing_tests {
     #[test]
     fn a_family_pinned_binomial_link_reaches_the_location_scale_fit() {
         let data = dataset();
-        let model = materialize("b ~ x", &data, &config("binomial-probit", None))
-            .expect("binomial-probit location-scale materialization");
+        let model = materialize("b ~ x", &data, &config("binomial(probit)", None))
+            .expect("binomial(probit) location-scale materialization");
         let FitRequest::BinomialLocationScale(request) = model.request else {
-            panic!("binomial-probit with a noise_formula must be a binomial location-scale fit");
+            panic!("binomial(probit) with a noise_formula must be a binomial location-scale fit");
         };
         assert_eq!(
             request.spec.link_kind,

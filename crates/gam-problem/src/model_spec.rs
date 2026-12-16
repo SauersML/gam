@@ -174,43 +174,24 @@ impl LinkFunction {
     /// [`Self::name`] that means the same link (SPEC R25: one spelling per
     /// behavior). [`UnknownLinkName`] names the canonical spelling when a
     /// caller writes one of these.
-    const REMOVED_SPELLINGS: [(&'static str, Self); 5] = [
+    const REMOVED_SPELLINGS: [(&'static str, Self); 8] = [
         ("1/mu", Self::Inverse),
         ("1/mu^2", Self::InverseSquared),
         ("inv-squared", Self::InverseSquared),
         ("inv_squared", Self::InverseSquared),
         ("betalogistic", Self::BetaLogistic),
+        ("binomial-logit", Self::Logit),
+        ("binomial-probit", Self::Probit),
+        ("binomial-cloglog", Self::CLogLog),
     ];
 
-    /// The binomial links' family-qualified names (`binomial-probit`), so a
-    /// `--family` value is also a valid `--link` / `link(type=...)` / `link=`.
-    const fn family_qualified_name(self) -> Option<&'static str> {
-        match self {
-            Self::Logit => Some("binomial-logit"),
-            Self::Probit => Some("binomial-probit"),
-            Self::CLogLog => Some("binomial-cloglog"),
-            Self::LogLog
-            | Self::Cauchit
-            | Self::Sas
-            | Self::BetaLogistic
-            | Self::Identity
-            | Self::Log
-            | Self::Sqrt
-            | Self::Inverse
-            | Self::InverseSquared => None,
-        }
-    }
-
-    /// Parse a link name: one of the canonical [`Self::name`]s (or a binomial
-    /// link's family-qualified name), compared case-insensitively. Returns
-    /// `None` for any other spelling; callers report it through
-    /// [`UnknownLinkName`], whose message lists [`Self::ALL`] and names the
-    /// canonical spelling of a removed one.
+    /// Parse a link name: one of the canonical [`Self::name`]s, compared
+    /// case-insensitively. Returns `None` for any other spelling; callers report
+    /// it through [`UnknownLinkName`], whose message lists [`Self::ALL`] and names
+    /// the canonical spelling of a removed one.
     pub fn from_name(raw: &str) -> Option<Self> {
         let normalized = raw.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|link| {
-            link.name() == normalized || link.family_qualified_name() == Some(normalized.as_str())
-        })
+        Self::ALL.into_iter().find(|link| link.name() == normalized)
     }
 
     /// The canonical link a refused spelling stands for: a removed alias, or
@@ -4784,10 +4765,6 @@ mod tests {
                 link.name()
             );
         }
-        // The binomial family names name their link too.
-        assert_eq!(LinkFunction::from_name("binomial-logit"), Some(LinkFunction::Logit));
-        assert_eq!(LinkFunction::from_name("Binomial-CLogLog"), Some(LinkFunction::CLogLog));
-        assert_eq!(LinkFunction::from_name("binomial_probit"), None);
         assert_eq!(LinkFunction::from_name("sqrt"), Some(LinkFunction::Sqrt));
         assert_eq!(LinkFunction::from_name("cube-root"), None);
     }
@@ -4804,6 +4781,9 @@ mod tests {
             ("betalogistic", "beta-logistic"),
             ("inverse_squared", "inverse-squared"),
             ("Beta_Logistic", "beta-logistic"),
+            ("binomial-logit", "logit"),
+            ("binomial-probit", "probit"),
+            ("Binomial-CLogLog", "cloglog"),
         ] {
             assert_eq!(LinkFunction::from_name(raw), None, "{raw} must be refused");
             let message = UnknownLinkName(raw.to_string()).to_string();

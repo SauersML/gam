@@ -117,7 +117,7 @@ fn gam_binomial_probit_recovers_truth() {
     let x1_idx = col["x1"];
 
     let cfg = FitConfig {
-        family: Some("binomial-probit".to_string()),
+        family: Some("binomial(probit)".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("y ~ s(x1, k=10)", &ds, &cfg).expect("gam probit fit");
@@ -430,7 +430,7 @@ fn gam_binomial_probit_recovers_truth_on_real_data() {
 
     // ---- fit gam on TRAIN: y ~ s(pc1,k=4)+s(pc2,k=4), Binomial(probit) ----
     let cfg = FitConfig {
-        family: Some("binomial-probit".to_string()),
+        family: Some("binomial(probit)".to_string()),
         ..FitConfig::default()
     };
     let result = fit_from_formula("y ~ s(pc1, k=4) + s(pc2, k=4)", &train_ds, &cfg)

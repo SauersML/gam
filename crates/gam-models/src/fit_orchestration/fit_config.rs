@@ -618,7 +618,7 @@ mod tests {
         assert!(request(None, Some("z"), None).is_ok());
         assert!(request(Some("auto"), Some("z"), None).is_ok());
         assert!(request(Some("bernoulli-marginal-slope"), Some("z"), None).is_ok());
-        assert!(refused(request(Some("binomial-probit"), Some("z"), None)));
+        assert!(refused(request(Some("binomial(probit)"), Some("z"), None)));
         assert!(refused(request(None, None, None)));
         assert!(refused(request(None, Some("z"), Some("marginal-slope"))));
     }

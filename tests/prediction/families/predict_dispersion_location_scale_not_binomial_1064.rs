@@ -60,8 +60,8 @@ fn fit_gamma_dispersion(train_path: &Path, model_path: &Path) -> String {
         .arg("fit")
         .arg(train_path)
         .arg("y ~ x")
-        .args(["--family", "gamma-log"])
-        // The noise (dispersion) formula is what routes `--family gamma-log`
+        .args(["--family", "gamma"])
+        // The noise (dispersion) formula is what routes `--family gamma`
         // to the dispersion location-scale family (#913).
         .args(["--predict-noise", "x"])
         .arg("--out")

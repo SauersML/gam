@@ -377,7 +377,7 @@ fn rare_event_binomial_block_hessian_matches_differences_at_its_optimum() {
     let (criterion, optimum) = fitted_formula_criterion(
         "rare-event binomial",
         "y ~ factor(student) + s(balance) + s(income)",
-        "binomial-logit",
+        "binomial",
         &data,
     );
     criterion.assert_gradient_matches_cost_differences("rare-event binomial", &optimum);

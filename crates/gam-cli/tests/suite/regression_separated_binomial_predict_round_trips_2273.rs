@@ -60,7 +60,7 @@ fn exact_separation_binomial_fit_saves_and_predicts_after_reload() {
         .arg(fixture)
         .arg("y ~ x")
         .arg("--family")
-        .arg("binomial-logit")
+        .arg("binomial")
         .arg("--out")
         .arg(model.path())
         .output()

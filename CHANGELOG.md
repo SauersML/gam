@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Each family has one name.** `bernoulli` is `binomial`, `softmax` and `categorical` are
+  `multinomial`, and a link goes in parentheses or in `link=`: `gamma(log)`, no longer `gamma-log`.
+  Nor does a link take a family's name (`--link binomial-probit`). The error names the accepted form.
+
 - **Left-truncated competing-risks fits choose their start per cause** (gam#4589). They had kept one
   start for all causes, where the marginal likelihood can have no value, and were then refused.
 

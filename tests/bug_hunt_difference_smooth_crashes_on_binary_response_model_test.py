@@ -36,7 +36,7 @@ def _binary_frame(n: int = 80) -> dict[str, list[Any]]:
 
 def test_difference_smooth_on_binary_response_model() -> None:
     frame = _binary_frame()
-    model = gamfit.fit(frame, "y ~ g + s(x, by=g)", family="bernoulli")
+    model = gamfit.fit(frame, "y ~ g + s(x, by=g)", family="binomial")
 
     # Predict must work on the fitted binary model.
     preds = model.predict(frame)

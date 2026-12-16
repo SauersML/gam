@@ -29,66 +29,24 @@ fn tiny_binary_dataset() -> EncodedDataset {
 }
 
 #[test]
-fn resolve_family_refuses_underscore_binomial_logit_and_names_the_hyphen_form() {
+fn resolve_family_refuses_other_names_of_a_family_and_gives_the_accepted_one() {
     let y = array![0.0, 1.0, 1.0, 0.0];
-    let err = resolve_family(
-        Some("binomial_logit"),
-        None,
-        None,
-        y.view(),
-        ResponseColumnKind::Numeric,
-        "y",
-    )
-    .expect_err("binomial_logit is not a family spelling; binomial-logit is");
-    assert!(
-        err.contains("use `binomial-logit`"),
-        "the refusal must name the accepted spelling, got: {err}"
-    );
-    let resolved = resolve_family(
-        Some("binomial-logit"),
-        None,
-        None,
-        y.view(),
-        ResponseColumnKind::Numeric,
-        "y",
-    )
-    .expect("binomial-logit resolves");
-    assert_eq!(
-        resolved.response,
-        ResponseFamily::Binomial,
-        "binomial-logit should map to the binomial response family"
-    );
-    assert_eq!(
-        resolved.link,
-        InverseLink::Standard(StandardLink::Logit),
-        "binomial-logit should map to the standard logit inverse-link"
-    );
-}
-
-#[test]
-fn resolve_family_accepts_bernoulli_aliases_for_binomial() {
-    let y = array![0.0, 1.0, 1.0, 0.0];
-    for (raw, expected_link) in [
-        ("bernoulli", StandardLink::Logit),
-        ("bernoulli-logit", StandardLink::Logit),
-        ("bernoulli-probit", StandardLink::Probit),
-        ("bernoulli(cloglog)", StandardLink::CLogLog),
+    let resolve =
+        |name: &str| resolve_family(Some(name), None, None, y.view(), ResponseColumnKind::Numeric, "y");
+    for (refused, accepted, link) in [
+        ("bernoulli", "binomial", StandardLink::Logit),
+        ("binomial_logit", "binomial(logit)", StandardLink::Logit),
+        ("binomial-probit", "binomial(probit)", StandardLink::Probit),
+        ("bernoulli-cloglog", "binomial(cloglog)", StandardLink::CLogLog),
     ] {
-        let resolved = resolve_family(
-            Some(raw),
-            None,
-            None,
-            y.view(),
-            ResponseColumnKind::Numeric,
-            "y",
-        )
-        .unwrap_or_else(|err| panic!("{raw} should resolve as a Bernoulli/Binomial alias: {err}"));
-        assert_eq!(
-            resolved.response,
-            ResponseFamily::Binomial,
-            "{raw} should map to the scalar Bernoulli/Binomial response family"
+        let err = resolve(refused).expect_err("a second name of a family is refused");
+        assert!(
+            err.contains(&format!("use `{accepted}`")),
+            "the refusal of {refused} must name {accepted}, got: {err}"
         );
-        assert_eq!(resolved.link, InverseLink::Standard(expected_link));
+        let resolved = resolve(accepted).unwrap_or_else(|err| panic!("{accepted}: {err}"));
+        assert_eq!(resolved.response, ResponseFamily::Binomial, "{accepted}");
+        assert_eq!(resolved.link, InverseLink::Standard(link), "{accepted}");
     }
 }
 
@@ -179,7 +137,7 @@ fn resolve_family_rejects_unknown_family_names() {
         "unknown family error should include plain-language context"
     );
     assert!(
-        err.contains("bernoulli") && err.contains("gaussian") && err.contains("poisson"),
+        err.contains("binomial") && err.contains("gaussian") && err.contains("poisson"),
         "unknown family error should list common accepted family values, got: {err}"
     );
 }
@@ -218,7 +176,7 @@ fn resolve_family_explicit_family_does_not_infer_conflicting_family_from_link() 
     let logit = parse_link_choice(Some("logit"), false)
         .expect("logit parses")
         .expect("logit choice present");
-    for family in ["beta", "beta-logit"] {
+    for family in ["beta", "beta(logit)"] {
         let resolved = resolve_family(
             Some(family),
             None,
@@ -241,23 +199,21 @@ fn resolve_family_explicit_family_does_not_infer_conflicting_family_from_link() 
     let log = parse_link_choice(Some("log"), false)
         .expect("log parses")
         .expect("log choice present");
-    for family in ["tweedie(p=1.5)", "tweedie-log(p=1.5)"] {
-        let resolved = resolve_family(
-            Some(family),
-            None,
-            Some(&log),
-            y_count.view(),
-            ResponseColumnKind::Numeric,
-            "y",
-        )
-        .unwrap_or_else(|err| panic!("{family} + log must resolve, got: {err}"));
-        assert!(
-            matches!(resolved.response, ResponseFamily::Tweedie { .. }),
-            "{family} + log should keep the Tweedie response family, got {:?}",
-            resolved.response
-        );
-        assert_eq!(resolved.link, InverseLink::Standard(StandardLink::Log));
-    }
+    let resolved = resolve_family(
+        Some("tweedie(p=1.5)"),
+        None,
+        Some(&log),
+        y_count.view(),
+        ResponseColumnKind::Numeric,
+        "y",
+    )
+    .expect("tweedie + log must resolve");
+    assert!(
+        matches!(resolved.response, ResponseFamily::Tweedie { .. }),
+        "tweedie + log should keep the Tweedie response family, got {:?}",
+        resolved.response
+    );
+    assert_eq!(resolved.link, InverseLink::Standard(StandardLink::Log));
 
     // gamma + log: legal even when y is integer-like (the no-family log path
     // would infer Poisson, but an explicit gamma must win).
@@ -317,14 +273,14 @@ fn resolve_family_rejects_genuinely_illegal_family_link_pairs() {
     // A family name that pins its own link may not be re-pointed at a different
     // link via `link(type=...)`.
     let err = resolve_family(
-        Some("binomial-probit"),
+        Some("binomial(probit)"),
         None,
         Some(&logit),
         y.view(),
         ResponseColumnKind::Numeric,
         "y",
     )
-    .expect_err("binomial-probit + logit is a pinned-link conflict and must be rejected");
+    .expect_err("binomial(probit) + logit is a pinned-link conflict and must be rejected");
     assert!(
         err.contains("pins link"),
         "pinned-link conflict should explain the pin, got: {err}"

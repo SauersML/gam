@@ -75,7 +75,7 @@ def test_poisson_predict_without_uncertainty_must_not_emit_band_columns(tmp_path
     model = tmp_path / "poisson.gam"
     no_uncertainty = tmp_path / "poisson-no.csv"
 
-    run_gam("fit", poisson, "y ~ s(x)", "--family", "poisson-log", "--out", model)
+    run_gam("fit", poisson, "y ~ s(x)", "--family", "poisson", "--out", model)
     run_gam("predict", model, poisson, "--out", no_uncertainty)
 
     assert header(no_uncertainty) == _POINT_COLUMNS
@@ -87,7 +87,7 @@ def test_uncertainty_flag_is_not_a_noop_for_poisson(tmp_path):
     no_uncertainty = tmp_path / "poisson-no.csv"
     yes_uncertainty = tmp_path / "poisson-yes.csv"
 
-    run_gam("fit", poisson, "y ~ s(x)", "--family", "poisson-log", "--out", model)
+    run_gam("fit", poisson, "y ~ s(x)", "--family", "poisson", "--out", model)
     run_gam("predict", model, poisson, "--out", no_uncertainty)
     run_gam("predict", model, poisson, "--out", yes_uncertainty, "--uncertainty")
 

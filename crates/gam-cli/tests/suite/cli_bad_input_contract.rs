@@ -400,18 +400,20 @@ fn family_flag_accepts_the_library_family_names() {
     let model = model.to_str().expect("UTF-8 path");
     let fit = |family: &str| gam(&["fit", fixture, "y ~ x", "--family", family, "--out", model]);
 
-    for family in ["gamma", "gamma-log", "Gamma(log)"] {
+    for family in ["gamma", "Gamma(log)"] {
         let output = fit(family);
         assert!(output.status.success(), "--family {family}: {}", stderr(&output));
     }
 
-    let alias = fit("nb");
-    assert!(!alias.status.success(), "{}", stderr(&alias));
-    assert!(
-        stderr(&alias).contains("unknown family `nb`; use `negative-binomial`"),
-        "{}",
-        stderr(&alias)
-    );
+    for (name, accepted) in [("nb", "negative-binomial"), ("gamma-log", "gamma(log)")] {
+        let refused = fit(name);
+        assert!(!refused.status.success(), "{}", stderr(&refused));
+        assert!(
+            stderr(&refused).contains(&format!("unknown family `{name}`; use `{accepted}`")),
+            "{}",
+            stderr(&refused)
+        );
+    }
     let misspelled = fit("gama");
     assert!(!misspelled.status.success(), "{}", stderr(&misspelled));
     assert!(stderr(&misspelled).contains("unknown family 'gama'"), "{}", stderr(&misspelled));

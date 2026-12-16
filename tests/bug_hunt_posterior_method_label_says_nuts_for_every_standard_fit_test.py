@@ -70,7 +70,7 @@ def _sample(family: str) -> Any:
     eta = 1.5 * np.sin(2.0 * np.pi * x)
     response = {
         "gaussian": eta + 0.3 * rng.standard_normal(n),
-        "binomial-logit": (rng.random(n) < 1.0 / (1.0 + np.exp(-eta))).astype(float),
+        "binomial": (rng.random(n) < 1.0 / (1.0 + np.exp(-eta))).astype(float),
         "poisson": rng.poisson(np.exp(0.8 + eta)).astype(float),
     }[family]
     data = {"x": x, "y": response}
@@ -89,7 +89,7 @@ def test_gaussian_identity_standard_fit_is_badged_laplace() -> None:
 
 def test_bernoulli_logit_standard_fit_is_not_badged_nuts() -> None:
     """docs/posterior-sampling.md:105 — Bernoulli-logit standard GLM => Polya-Gamma Gibbs."""
-    posterior = _sample("binomial-logit")
+    posterior = _sample("binomial")
     assert posterior.method != "nuts", (
         "a Bernoulli-logit standard GLM is sampled by Polya-Gamma Gibbs but is "
         "badged 'nuts'"
@@ -99,7 +99,7 @@ def test_bernoulli_logit_standard_fit_is_not_badged_nuts() -> None:
 def test_three_distinct_standard_samplers_do_not_share_one_badge() -> None:
     """Whatever the names, the badge has to distinguish the routes."""
     labels = {family: _sample(family).method for family in
-              ("gaussian", "binomial-logit", "poisson")}
+              ("gaussian", "binomial", "poisson")}
     assert len(set(labels.values())) >= 2, (
         "Laplace, Polya-Gamma Gibbs and NUTS all report the same method badge: "
         f"{labels}"

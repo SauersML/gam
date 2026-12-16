@@ -80,7 +80,7 @@ fn rare_event_binomial_on_raw_covariates_fits() {
     // declines before its diagnostic and the continuation is never exercised.
     init_parallelism();
     let config = FitConfig {
-        family: Some("binomial-logit".to_string()),
+        family: Some("binomial".to_string()),
         ..FitConfig::default()
     };
     const FACTOR_MODEL: &str = "y ~ factor(student) + s(balance) + s(income)";

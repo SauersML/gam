@@ -24,7 +24,7 @@ def _simulate(family: str, n: int = 180) -> dict[str, Any]:
     eta = 0.3 + 1.5 * x1 - 0.6 * x2
     response = {
         "gaussian": lambda: eta + 0.3 * rng.standard_normal(n),
-        "binomial-logit": lambda: (
+        "binomial": lambda: (
             rng.random(n) < 1.0 / (1.0 + np.exp(-eta))
         ).astype(float),
         "poisson": lambda: rng.poisson(np.exp(eta)).astype(float),
@@ -36,14 +36,14 @@ def _simulate(family: str, n: int = 180) -> dict[str, Any]:
 _GRID = {"x1": np.linspace(-2.5, 2.5, 15), "x2": np.zeros(15)}
 _INVERSE_LINK = {
     "gaussian": lambda eta: eta,
-    "binomial-logit": lambda eta: 1.0 / (1.0 + np.exp(-eta)),
+    "binomial": lambda eta: 1.0 / (1.0 + np.exp(-eta)),
     "poisson": np.exp,
     "gamma": np.exp,
 }
 
 
 @pytest.mark.parametrize(
-    "family", ["gaussian", "binomial-logit", "poisson", "gamma"]
+    "family", ["gaussian", "binomial", "poisson", "gamma"]
 )
 def test_standard_prediction_table_has_three_explicit_estimands(family: str) -> None:
     model = gamfit.fit(_simulate(family), "y ~ x1 + x2", family=family)
@@ -71,7 +71,7 @@ def test_standard_prediction_table_has_three_explicit_estimands(family: str) -> 
     np.testing.assert_array_equal(model.predict(_GRID), posterior_mean)
 
 
-@pytest.mark.parametrize("family", ["binomial-logit", "poisson", "gamma"])
+@pytest.mark.parametrize("family", ["binomial", "poisson", "gamma"])
 def test_curved_link_keeps_posterior_mean_distinct_from_plugin(family: str) -> None:
     model = gamfit.fit(_simulate(family, 100), "y ~ x1 + x2", family=family)
     table = model.predict(_GRID, return_type="dict")

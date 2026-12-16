@@ -124,7 +124,7 @@ fn gamma_location_scale_generate_reproduces_per_row_precision() {
         .arg(&train_path)
         .arg("y ~ smooth(x)")
         .args(["--predict-noise", "smooth(x)"])
-        .args(["--family", "gamma-log"])
+        .args(["--family", "gamma"])
         .arg("--out")
         .arg(&model_path);
     let fit_out = fit_cmd.output().expect("spawn gam fit");

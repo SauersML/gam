@@ -3879,7 +3879,6 @@ fn resolve_family_accepts_parenthesized_family_link_syntax() {
         "Binomial(Logit)",
         "binomial(LOGIT)",
         "binomial( logit )",
-        "binomial-logit",
     ] {
         let spec = resolve_family(
             Some(raw),
@@ -4950,23 +4949,19 @@ fn survival_marginal_slope_and_latent_refusals_raise_their_category_2937() {
 
 /// PKG-10: one predicate names the multinomial-logit family for the CLI, the
 /// Python `fit_table` entry and the latent fitters, and the scalar resolver
-/// refuses exactly those names.
+/// refuses it, as it does the family's names in other packages.
 #[test]
 fn multinomial_family_names_are_one_predicate() {
-    for name in [
-        "multinomial",
-        "Multinomial_Logit",
-        "categorical",
-        "categorical-logit",
-        "SOFTMAX",
-    ] {
+    for name in ["multinomial", "Multinomial"] {
         assert!(is_multinomial_family_name(name), "{name}");
+    }
+    for name in ["multinomial", "multinomial-logit", "categorical", "softmax"] {
         assert!(
             scalar_family_from_name(name, FamilyNuisanceOverrides::default()).is_err(),
             "{name}"
         );
     }
-    for name in ["binomial", "gaussian", "poisson", "ordinal", "auto"] {
+    for name in ["categorical", "softmax", "binomial", "gaussian", "ordinal", "auto"] {
         assert!(!is_multinomial_family_name(name), "{name}");
     }
 }

@@ -53,7 +53,7 @@ fn latched_block_correction_binomial_blobs_fit_converges_3113() {
     init_parallelism();
     let data = blobs_dataset();
     let config = FitConfig {
-        family: Some("binomial-logit".to_string()),
+        family: Some("binomial".to_string()),
         ..FitConfig::default()
     };
     let formula = "y ~ x0 + x1";

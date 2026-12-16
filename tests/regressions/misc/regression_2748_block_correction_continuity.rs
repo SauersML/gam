@@ -111,7 +111,7 @@ fn formula_for(features: &[&str]) -> String {
 
 fn binomial_logit_config() -> FitConfig {
     FitConfig {
-        family: Some("binomial-logit".to_string()),
+        family: Some("binomial".to_string()),
         ..FitConfig::default()
     }
 }

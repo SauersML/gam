@@ -7016,27 +7016,6 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 }
 
 #[test]
-fn parse_link_choice_accepts_binomial_aliases() {
-    let probit = parse_link_choice(Some("binomial-probit"), false)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-probit", e))
-        .expect("link choice");
-    assert!(matches!(probit.link, LinkFunction::Probit));
-    assert!(probit.mixture_components.is_none());
-
-    let logit = parse_link_choice(Some("binomial-logit"), false)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-logit", e))
-        .expect("link choice");
-    assert!(matches!(logit.link, LinkFunction::Logit));
-    assert!(logit.mixture_components.is_none());
-
-    let cloglog = parse_link_choice(Some("binomial-cloglog"), false)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-cloglog", e))
-        .expect("link choice");
-    assert!(matches!(cloglog.link, LinkFunction::CLogLog));
-    assert!(cloglog.mixture_components.is_none());
-}
-
-#[test]
 fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
     let choice = parse_link_choice(None, true)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse flexible shorthand", e))
