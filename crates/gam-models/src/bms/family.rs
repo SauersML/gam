@@ -53,31 +53,6 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     /// pipeline; production paths go through `make_family` which initialises
     /// the cache to length-`n` NaN.
     pub(super) intercept_warm_starts: Option<Arc<BernoulliInterceptWarmStartCache>>,
-    /// Per-fit counter of outer rho-gradient evaluations. Increments
-    /// on every call to `batched_outer_gradient_terms`. Drives the
-    /// two-phase auto-subsample schedule: while
-    /// `count < AUTO_OUTER_PHASE1_BUDGET` and
-    /// `auto_outer_subsample` is enabled, the family installs a
-    /// stratified Horvitz–Thompson mask. Once the budget is
-    /// exhausted, every subsequent eval reverts to full data so the
-    /// final BFGS iterations satisfy the user's tight `outer_tol`
-    /// without paying any noise floor.
-    ///
-    /// Each new fit constructs a fresh family (the counter starts at
-    /// zero), so the schedule resets per fit without any cross-fit
-    /// leakage. Atomic so the field is safe to clone via Arc.
-    pub(super) auto_subsample_phase_counter: Arc<std::sync::atomic::AtomicUsize>,
-    /// Last ρ vector at which the auto-subsample phase counter was
-    /// bumped. BFGS line searches re-call `batched_outer_gradient_terms`
-    /// at the same ρ during step-size retries; without this guard the
-    /// per-call increment burns the Phase-1 budget on those retries
-    /// instead of on distinct outer iterations. We bump the counter only
-    /// when the incoming ρ differs (L2) from the last one we saw, so the
-    /// budget exactly counts distinct outer steps. The mutex is the
-    /// minimal coordination needed: the counter+last_rho pair must be
-    /// updated atomically so two threads cannot both decide "new ρ" and
-    /// double-bump.
-    pub(super) auto_subsample_last_rho: Arc<Mutex<Option<Array1<f64>>>>,
     /// The multistart's levels beside the derived start, when the request
     /// chose them (gnomon#2359); `None` is [`DEFAULT_OUTER_START_LEVELS`].
     pub(super) outer_start_levels: Option<Vec<f64>>,

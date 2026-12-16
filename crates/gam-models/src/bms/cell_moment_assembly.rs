@@ -183,33 +183,6 @@ pub(super) fn fill_link_basis_cell_coeff_jet(
     cbb[idx] = scale_coeff4(dc_bbw_raw, scale);
 }
 
-pub(super) fn assemble_bms_block_local_s_psi(
-    deriv: &crate::custom_family::CustomFamilyBlockPsiDerivative,
-    per_block_lambdas: &Array1<f64>,
-    p_block: usize,
-) -> Array2<f64> {
-    if let Some(ref components) = deriv.s_psi_penalty_components {
-        let mut s_psi = Array2::<f64>::zeros((p_block, p_block));
-        for (penalty_idx, s_part) in components {
-            s_part.add_scaled_to(per_block_lambdas[*penalty_idx], &mut s_psi);
-        }
-        return s_psi;
-    }
-    if let Some(ref components) = deriv.s_psi_components {
-        let mut s_psi = Array2::<f64>::zeros((p_block, p_block));
-        for (penalty_idx, s_part) in components {
-            s_psi.scaled_add(per_block_lambdas[*penalty_idx], s_part);
-        }
-        s_psi
-    } else if let Some(penalty_idx) = deriv.penalty_index {
-        deriv
-            .s_psi
-            .mapv(|value| per_block_lambdas[penalty_idx] * value)
-    } else {
-        Array2::<f64>::zeros((p_block, p_block))
-    }
-}
-
 impl BernoulliMarginalSlopeFamily {
     #[inline]
     pub(super) fn probit_frailty_scale(&self) -> f64 {
@@ -3132,8 +3105,6 @@ mod empirical_rigid_jet_oracle_tests {
             cell_moment_lru: new_cell_moment_lru_cache(&policy),
             cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
             outer_start_levels: None,
         }
     }
@@ -4067,8 +4038,6 @@ mod empirical_flex_jet_oracle_tests {
             cell_moment_lru: new_cell_moment_lru_cache(&policy),
             cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
-            auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            auto_subsample_last_rho: Arc::new(Mutex::new(None)),
             outer_start_levels: None,
         };
         // Primary layout: [q, slope, then the single active deviation block].
@@ -4658,8 +4627,7 @@ mod empirical_flex_jet_oracle_tests {
                         .family
                         .row_primary_third_contracted(0, &states, &cache, row_ctx, &basis)
                         .expect("basis empirical FLEX third contraction");
-                    expected_trace[axis] =
-                        BernoulliMarginalSlopeFamily::row_primary_trace_contract(&third, &gram);
+                    expected_trace[axis] = third.iter().zip(&gram).map(|(t, g)| t * g).sum();
                 }
                 let actual_trace = fixture
                     .family
