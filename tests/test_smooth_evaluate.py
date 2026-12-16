@@ -27,8 +27,8 @@ DIRECTIONS = np.column_stack([np.linspace(0.2, 1.0, 8), np.linspace(0.3, 2.5, 8)
 CASES: dict[str, tuple[Smooth, np.ndarray, int]] = {
     "bspline": (BSpline(knots=CLAMPED), LINE[:, None], 7),
     "bspline_open_ends": (BSpline(knots=np.linspace(-0.6, 1.6, 12), degree=2), LINE[:, None], 9),
-    "bspline_closed": (BSpline(knots=10, period=1.0), LINE[:, None], 10),
-    "bspline_closed_quadratic": (BSpline(knots=8, degree=2, period=1.0), LINE[:, None], 8),
+    "bspline_closed": (BSpline(knots=10, period=1.0, origin=0.0), LINE[:, None], 10),
+    "bspline_closed_quadratic": (BSpline(knots=8, degree=2, period=1.0, origin=0.0), LINE[:, None], 8),
     "bspline_closed_from": (
         BSpline(knots=6, degree=4, period=0.7, origin=0.2), LINE[:, None], 6,
     ),
@@ -36,9 +36,9 @@ CASES: dict[str, tuple[Smooth, np.ndarray, int]] = {
         TensorBSpline([BSpline(knots=CLAMPED), BSpline(knots=CLAMPED[1:-1], degree=2)]), PLANE, 42,
     ),
     "cylinder": (
-        TensorBSpline([BSpline(knots=7, period=1.0), BSpline(knots=CLAMPED)]), PLANE, 49,
+        TensorBSpline([BSpline(knots=7, period=1.0, origin=0.0), BSpline(knots=CLAMPED)]), PLANE, 49,
     ),
-    "torus": (TensorBSpline([BSpline(knots=6, period=1.0)] * 2), PLANE, 36),
+    "torus": (TensorBSpline([BSpline(knots=6, period=1.0, origin=0.0)] * 2), PLANE, 36),
     "duchon": (Duchon(centers=np.linspace(0.0, 1.0, 6)), LINE[:, None], 6),
     "duchon_periodic": (
         Duchon(centers=np.linspace(0.0, 5.0, 6)[:-1], periods=(5.0,)), 7 * LINE[:, None], 5,

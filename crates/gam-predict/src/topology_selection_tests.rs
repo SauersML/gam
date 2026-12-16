@@ -89,8 +89,8 @@ fn a_race_without_two_named_entries_or_a_term_to_fill_is_refused() {
     let dataset = angle_dataset(12);
     for (candidates, reason) in [
         (json!([["a", "circle"], ["a", "euclidean"]]), "have the name \"a\""),
-        (json!([["circle", "circle"]]), "at least 2"),
-        (json!([]), "at least 2"),
+        (json!([["circle", "circle"]]), "at least two"),
+        (json!([]), "at least two"),
     ] {
         let error = select_topology(&dataset, request(candidates)).err().expect(reason);
         assert!(error.contains(reason), "{error}");

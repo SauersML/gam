@@ -32,7 +32,7 @@ def test_periodic_duchon_fit_recovers_a_closed_curve_and_wraps() -> None:
 @pytest.mark.parametrize("functions", [12, 16, 20])
 def test_periodic_spline_fit_recovers_the_truth(functions: int) -> None:
     """The basis and its penalty have one width, and the pair fits (#878)."""
-    smooth = BSpline(knots=functions, period=1.0)
+    smooth = BSpline(knots=functions, period=1.0, origin=0.0)
     t = np.linspace(0.0, 1.0, 60, endpoint=False)
     y = np.cos(2.0 * np.pi * t) + 0.5 * np.sin(4.0 * np.pi * t)
     y = y + 0.05 * np.random.default_rng(0).standard_normal(t.size)
@@ -43,7 +43,7 @@ def test_periodic_spline_fit_recovers_the_truth(functions: int) -> None:
 def _two_segments() -> tuple[Any, Any, Any, int]:
     n = 60
     t = np.linspace(0.0, 1.0, n, endpoint=False)
-    smooth = BSpline(knots=10, period=1.0)
+    smooth = BSpline(knots=10, period=1.0, origin=0.0)
     design, penalty = smooth.evaluate(t), smooth.penalty()
     noise = np.random.default_rng(7).standard_normal((2, n))
     y = np.concatenate([np.sin(2.0 * np.pi * t), np.cos(2.0 * np.pi * t)]) + 0.05 * noise.ravel()

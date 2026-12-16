@@ -105,7 +105,8 @@ class BSpline(Smooth):
     period : float, optional
         Closes the spline: the length of its circle.
     origin : float, optional
-        Where the circle starts.
+        Where the circle starts. In a fit that is the smallest value of the data by default; to
+        evaluate the spline outside one, it has to be given.
     """
 
     knots: Any = None

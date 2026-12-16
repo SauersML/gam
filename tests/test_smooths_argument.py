@@ -77,8 +77,8 @@ def test_a_smooth_can_belong_to_the_noise_formula(frame: dict[str, Any]) -> None
     ("term", "columns", "smooth"),
     [
         ("s(x)", ("x",), BSpline(knots=CLAMPED)),
-        ("s(x)", ("x",), BSpline(knots=8, period=1.0)),
-        ("te(x, z)", ("x", "z"), TensorBSpline([BSpline(knots=5, period=1.0)] * 2)),
+        ("s(x)", ("x",), BSpline(knots=8, period=1.0, origin=0.0)),
+        ("te(x, z)", ("x", "z"), TensorBSpline([BSpline(knots=5, period=1.0, origin=0.0)] * 2)),
         ("duchon(x, z)", ("x", "z"), Duchon(centers=CENTERS)),
         # The fit kept the fractional power that a blended kernel refuses.
         ("duchon(x, z)", ("x", "z"), Duchon(centers=CENTERS, length_scale=0.5)),

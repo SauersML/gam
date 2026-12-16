@@ -484,21 +484,24 @@ impl BSpline {
             (Some(Knots::At(knots)), None) => {
                 FixedBasis::bspline(Array1::from(knots.clone()), degree, penalty_order)
             }
-            (Some(Knots::Count(functions)), Some(period)) => {
-                let start = self.origin.unwrap_or(0.0);
-                FixedBasis::closed_bspline(
+            (Some(Knots::Count(functions)), Some(period)) => match self.origin {
+                Some(start) => FixedBasis::closed_bspline(
                     (start, start + period),
                     *functions,
                     degree,
                     penalty_order,
-                )
-            }
+                ),
+                None => crate::bail_invalid_basis!(
+                    "a fit starts the circle of a closed spline at the smallest value of its data; \
+                     outside a fit it needs its origin"
+                ),
+            },
             (_, Some(_)) => crate::bail_invalid_basis!(
                 "a closed spline has evenly spaced knots; outside a fit it needs their number"
             ),
             (_, None) => crate::bail_invalid_basis!(
                 "only a fit can place knots on the data; give the spline its whole knot vector, or \
-                 a period"
+                 a period and an origin"
             ),
         }
     }
@@ -766,6 +769,7 @@ mod tests {
         let refused = [
             (json!({"BSpline": {"knots": 5}}), "whole knot vector"),
             (json!({"BSpline": {"period": 1.0}}), "needs their number"),
+            (json!({"BSpline": {"knots": 7, "period": 1.0}}), "needs its origin"),
             (json!({"TensorBSpline": {"marginals": [{"knots": 5}]}}), "whole knot vector"),
             (json!({"Duchon": {"centers": 5}}), "one row per center"),
             (json!({"Matern": {"centers": [0.0, 1.0]}}), "length_scale"),
@@ -778,9 +782,9 @@ mod tests {
         }
         let accepted = [
             (json!({"BSpline": {"knots": [0, 0, 0, 0, 0.5, 1, 1, 1, 1]}}), 5),
-            (json!({"BSpline": {"knots": 7, "period": 1.0}}), 7),
+            (json!({"BSpline": {"knots": 7, "period": 1.0, "origin": 0.0}}), 7),
             (json!({"TensorBSpline": {"marginals": [
-                {"knots": 7, "period": 1.0}, {"knots": [0, 0, 1, 1], "degree": 1}
+                {"knots": 7, "period": 1.0, "origin": 0.0}, {"knots": [0, 0, 1, 1], "degree": 1}
             ]}}), 14),
             (json!({"Duchon": {"centers": [0.0, 0.5, 1.0, 2.0]}}), 4),
             (json!({"Matern": {"centers": [[0, 1], [1, 0]], "length_scale": 1}}), 2),

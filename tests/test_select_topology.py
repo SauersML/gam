@@ -66,7 +66,7 @@ def test_a_race_of_smooths_and_named_topologies() -> None:
     ends = pd.DataFrame({"theta": [0.0, period]})
     for name, model in models.items():
         start, stop = np.asarray(model.predict(ends), dtype=float)
-        assert (abs(start - stop) < 1e-9) is (name != "flat")
+        assert (abs(start - stop) < 1e-9) == (name != "flat")
 
 
 @pytest.mark.parametrize(
@@ -74,8 +74,8 @@ def test_a_race_of_smooths_and_named_topologies() -> None:
     [
         (["s1", "circle"], ValueError, "unknown variant `s1`, expected one of `euclidean`"),
         (["circle", "circle"], ValueError, "have the name"),
-        (["circle"], ValueError, "at least 2"),
-        ([], ValueError, "at least 2"),
+        (["circle"], ValueError, "at least two"),
+        ([], ValueError, "at least two"),
         ([BSpline(), "circle"], TypeError, "needs a name"),
     ],
 )
