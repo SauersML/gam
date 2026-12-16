@@ -125,6 +125,8 @@ mod run_sample_generate_report;
 mod run_fit_events;
 #[path = "main/smooth_warnings.rs"]
 mod smooth_warnings;
+#[path = "main/text_table.rs"]
+mod text_table;
 
 pub(crate) use cli_args::*;
 pub(crate) use cli_errors::*;
