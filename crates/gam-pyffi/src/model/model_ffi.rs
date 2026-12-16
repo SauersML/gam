@@ -956,27 +956,23 @@ fn fit_table_columns(
         .map_err(workflow_error_to_pyerr)
 }
 
-/// Column names a positional (NumPy) prediction array of `width` columns
-/// binds to.
+/// Column names that the `width` columns of a prediction table without names bind to.
 ///
-/// A model fitted from a positional array reads the synthetic sequence
-/// `x0..x{width-1}`, so that sequence is used whenever it covers every column
-/// the model reads. A model fitted from a named table binds the array to its
-/// predictor columns in training-table order (the order the sklearn wrapper
-/// reports as `feature_names_in_`), and only when the width equals their
-/// count; any other width is a `SchemaMismatchError` naming the expected
-/// columns, never a guessed binding.
+/// A model fitted from such a table reads `x0..x{width-1}`. A model fitted from a
+/// named table binds them to its predictor columns in training-table order (the
+/// order the sklearn wrapper reports as `feature_names_in_`), whatever these are
+/// called, and only when the width equals their count; any other width is a
+/// `SchemaMismatchError` naming the expected columns, never a guessed binding.
 #[pyfunction]
 fn positional_prediction_headers(
     model: PyRef<'_, PyFittedModel>,
     width: usize,
 ) -> PyResult<Vec<String>> {
     let model = model.model.as_ref();
-    let required = model.prediction_required_columns().map_err(py_value_error)?;
-    let synthetic: Vec<String> = (0..width).map(|index| format!("x{index}")).collect();
-    if required.iter().all(|name| synthetic.contains(name)) {
-        return Ok(synthetic);
+    if matches!(model.payload().training_table_kind.as_str(), "numpy" | "rows") {
+        return Ok((0..width).map(|index| format!("x{index}")).collect());
     }
+    let required = model.prediction_required_columns().map_err(py_value_error)?;
     let predictors: Vec<String> = model
         .payload()
         .training_headers

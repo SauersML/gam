@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence, cast
 
@@ -31,9 +32,7 @@ from ._survival import (
     competing_risks_cif,
 )
 from ._tables import (
-    detect_table_kind,
     normalize_table,
-    numpy_table_width,
     restore_output_table,
 )
 
@@ -135,15 +134,12 @@ class Model:
     def _table(self, data: Any, id_column: str | None = None) -> tuple[Any, str]:
         """``data`` with only ``id_column`` and the columns the model was fitted from."""
         fitted = self._prediction_model.training_headers
-        positional_headers = None
-        if detect_table_kind(data) == "numpy":
-            positional_headers = rust_module().positional_prediction_headers(
-                self._prediction_model, numpy_table_width(data)
-            )
         return normalize_table(
             data,
             columns=None if fitted is None else {*fitted, *([id_column] if id_column else [])},
-            positional_headers=positional_headers,
+            positional_headers=partial(
+                rust_module().positional_prediction_headers, self._prediction_model
+            ),
         )
 
     def predict(

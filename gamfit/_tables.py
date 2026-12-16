@@ -36,17 +36,23 @@ class PredictionResult(dict[str, Any]):
             ) from exc
 
 
+def array_headers(width: int) -> list[str]:
+    """The names of the columns of a table without names."""
+    return [f"x{index}" for index in range(width)]
+
+
 def normalize_table(
     data: Any,
     *,
     columns: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
-    positional_headers: Sequence[str] | None = None,
+    positional_headers: Callable[[int], Sequence[str]] = array_headers,
 ) -> tuple[_EncodedTable, str]:
     """The table as ``(encoded rows, container kind)``.
 
     ``columns`` names what the request reads, or finds it from the headers. No other
     column is encoded, so it may hold anything. The engine reports a name the table
     lacks. A request that reads no column gets the first one, which counts the rows.
+    ``positional_headers`` names the given number of columns of an array or a list of rows.
     """
     views, kind = _table_column_views(data, positional_headers)
     if not views:
@@ -129,7 +135,7 @@ def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
 
 
 def _table_column_views(
-    data: Any, positional_headers: Sequence[str] | None = None
+    data: Any, positional_headers: Callable[[int], Sequence[str]] = array_headers
 ) -> tuple[dict[str, Any], str]:
     """Return zero-copy/lazy column views for the primary Rust table boundary."""
     kind = detect_table_kind(data)
@@ -153,16 +159,8 @@ def _table_column_views(
             values = values[:, None]
         if values.ndim != 2:
             raise DataError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
-        names = (
-            [f"x{index}" for index in range(values.shape[1])]
-            if positional_headers is None
-            else list(positional_headers)
-        )
-        if len(names) != values.shape[1]:
-            raise DataError(
-                f"numpy input has {values.shape[1]} columns but {len(names)} names"
-            )
-        return {name: values[:, index] for index, name in enumerate(names)}, kind
+        headers = positional_headers(values.shape[1])
+        return {name: values[:, index] for index, name in enumerate(headers)}, kind
     if isinstance(data, Mapping):
         columns: dict[str, Any] = {}
         for key, value in data.items():
@@ -185,7 +183,8 @@ def _table_column_views(
             rows_like[0],
             (str, bytes, bytearray),
         ):
-            return sequence_table_columns(cast("Sequence[Sequence[Any]]", rows_like)), "rows"
+            by_position = sequence_table_columns(cast("Sequence[Sequence[Any]]", rows_like))
+            return dict(zip(positional_headers(len(by_position)), by_position)), "rows"
     raise TypeError(
         "unsupported table input; use pandas, pyarrow, numpy, a mapping, a list of records, or a 2D row sequence"
     )
@@ -315,7 +314,7 @@ def record_table_columns(rows: list[Mapping[str, Any]]) -> dict[str, list[Any]]:
     return columns
 
 
-def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> dict[str, list[Any]]:
+def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> list[list[Any]]:
     width = len(rows[0])
     if width == 0:
         raise DataError("row sequences must have at least one column")
@@ -324,24 +323,7 @@ def sequence_table_columns(rows: Sequence[Sequence[Any]]) -> dict[str, list[Any]
             raise DataError(
                 f"row {index + 1} has width {len(row)} but expected {width}"
             )
-    headers = [f"x{index}" for index in range(width)]
-    columns: dict[str, list[Any]] = {header: [] for header in headers}
-    for row in rows:
-        for index, value in enumerate(row):
-            columns[headers[index]].append(value)
-    return columns
-
-
-def numpy_table_width(array: Any) -> int:
-    """Column count of a 1-D (one column) or 2-D NumPy input."""
-    import numpy as np
-
-    shape = np.shape(array)
-    if len(shape) == 1:
-        return 1
-    if len(shape) != 2:
-        raise DataError(f"numpy input must be 1D or 2D, got {len(shape)} dimensions")
-    return int(shape[1])
+    return [list(column) for column in zip(*rows)]
 
 
 def reject_duplicate_column_names(names: Sequence[str]) -> None:
