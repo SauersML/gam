@@ -41,8 +41,9 @@ use crate::survival::location_scale::{
     TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_constraints,
 };
 use crate::survival::lognormal_kernel::{
-    FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalEventType, LatentSurvivalRow,
-    LatentSurvivalRowJet, LogLognormalKernelBundle, log_kernel_bundle,
+    FrailtyScale, FrailtySpec, HazardLoading, KERNEL_MAX_RUNG, KernelStore,
+    LatentSurvivalEventType, LatentSurvivalRow, LatentSurvivalRowJet, LogLognormalKernelBundle,
+    RowKernels, log_kernel_bundle,
 };
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator, SymmetricMatrix};
 use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
@@ -360,6 +361,12 @@ struct PreparedLatentTimeBlock {
     initial_beta: Option<Array1<f64>>,
 }
 
+/// Hazard masses a latent survival row reads: entry, exit and, for an
+/// interval-censored row, the interval's right end.
+const LATENT_SURVIVAL_MASSES: usize = 3;
+/// Hazard masses a latent binary row reads: entry and exit.
+const LATENT_BINARY_MASSES: usize = 2;
+
 #[derive(Clone)]
 pub struct LatentSurvivalFamily {
     pub event_target: Array1<u8>,
@@ -385,7 +392,7 @@ pub struct LatentSurvivalFamily {
     pub unloaded_mass_right: Array1<f64>,
     pub x_mean: DesignMatrix,
     pub time_linear_constraints: Option<LinearInequalityConstraints>,
-    pub quadctx: Arc<QuadratureContext>,
+    pub(crate) kernels: Arc<KernelStore>,
     /// The baseline chart point this family's time offsets were realized at, with
     /// their per-row θ partials: the family-owned hyper axes it serves. `None`
     /// when the baseline carries no outer coordinates (#2714).
@@ -409,7 +416,7 @@ pub(crate) struct LatentBinaryFamily {
     pub x_time_exit: Array2<f64>,
     pub x_mean: DesignMatrix,
     pub time_linear_constraints: Option<LinearInequalityConstraints>,
-    pub quadctx: Arc<QuadratureContext>,
+    pub(crate) kernels: Arc<KernelStore>,
     /// The baseline chart point this family's time offsets were realized at (see
     /// [`LatentSurvivalFamily::baseline_theta_rows`]).
     pub(crate) baseline_theta_rows:
@@ -715,7 +722,7 @@ pub(crate) fn fit_latent_survival_terms(
         unloaded_mass_right,
         x_mean: mean_design.design.clone(),
         time_linear_constraints: time_prepared.linear_constraints.clone(),
-        quadctx: Arc::new(QuadratureContext::new()),
+        kernels: Arc::new(KernelStore::new(spec.event_target.len(), LATENT_SURVIVAL_MASSES)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     };
@@ -1232,7 +1239,7 @@ pub(crate) fn fit_latent_binary_terms(
         x_time_exit: time_prepared.design_exit.clone(),
         x_mean: mean_design.design.clone(),
         time_linear_constraints: time_prepared.linear_constraints.clone(),
-        quadctx: Arc::new(QuadratureContext::new()),
+        kernels: Arc::new(KernelStore::new(spec.event_target.len(), LATENT_BINARY_MASSES)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     };
@@ -1755,7 +1762,7 @@ mod tests_multidir_row {
     use gam_math::jet_partitions::MultiDirJet as LatentMultiDirJet;
 
     pub(super) fn latent_survival_row_primary_log_jet_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         directions: &[LatentSurvivalPrimaryDirection],
@@ -1783,7 +1790,7 @@ mod tests_multidir_row {
             .collect::<Vec<_>>();
 
         let denominator = latent_kernel_sum_log_jet(
-            quadctx,
+            kernels,
             &[LatentKernelPrimaryTerm {
                 coeff: 1.0,
                 q_exp: 0,
@@ -1855,7 +1862,7 @@ mod tests_multidir_row {
                     }
                 };
                 latent_kernel_sum_log_jet(
-                    quadctx,
+                    kernels,
                     &numerator_terms,
                     exit_state,
                     &exit_directions,
@@ -1864,7 +1871,7 @@ mod tests_multidir_row {
             }
             LatentSurvivalEventType::IntervalCensored => {
                 latent_survival_interval_numerator_log_jet_multidir_reference(
-                    quadctx, row, point, directions,
+                    kernels, row, point, directions,
                 )?
             }
         };
@@ -1902,7 +1909,7 @@ mod tests_multidir_row {
     /// multi-direction oracle, so absolute tail mass cannot underflow and the
     /// reference cannot silently publish a non-finite higher coefficient.
     fn latent_survival_interval_numerator_log_jet_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         directions: &[LatentSurvivalPrimaryDirection],
@@ -1949,14 +1956,14 @@ mod tests_multidir_row {
             .collect::<Vec<_>>();
 
         let log_left = latent_kernel_sum_log_jet(
-            quadctx,
+            kernels,
             &single_k0,
             left_state,
             &left_directions,
             "latent survival interval left boundary",
         )?;
         let log_right = latent_kernel_sum_log_jet(
-            quadctx,
+            kernels,
             &single_k0,
             right_state,
             &right_directions,
@@ -2014,7 +2021,7 @@ mod tests_multidir_row {
 /// the derivative layout used to lift each analytic kernel-sum primitive.
 fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>>(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
 ) -> Result<B::Jet, LatentSurvivalError> {
@@ -2039,7 +2046,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
     });
     let denominator = backend
         .kernel_sum_log(
-            quadctx,
+            kernels,
             &[LatentKernelPrimaryTerm {
                 coeff: 1.0,
                 q_exp: 0,
@@ -2069,7 +2076,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             });
             backend
                 .kernel_sum_log(
-                    quadctx,
+                    kernels,
                     &[LatentKernelPrimaryTerm {
                         coeff: 1.0,
                         q_exp: 0,
@@ -2116,7 +2123,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
             ];
             backend
                 .kernel_sum_log(
-                    quadctx,
+                    kernels,
                     &numerator_terms,
                     exit_state,
                     &exit_directions,
@@ -2124,7 +2131,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
                 )?
         }
         LatentSurvivalEventType::IntervalCensored => {
-            latent_survival_interval_numerator_jet(backend, quadctx, row, point)?
+            latent_survival_interval_numerator_jet(backend, kernels, row, point)?
         }
     };
 
@@ -2139,7 +2146,7 @@ fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>
 
 fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBackend<K>>(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
 ) -> Result<B::Jet, LatentSurvivalError> {
@@ -2180,7 +2187,7 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
     });
     let log_left = backend
         .kernel_sum_log(
-            quadctx,
+            kernels,
             &single_k0,
             left_state,
             &left_directions,
@@ -2188,7 +2195,7 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
         )?;
     let log_right = backend
         .kernel_sum_log(
-            quadctx,
+            kernels,
             &single_k0,
             right_state,
             &right_directions,
@@ -2244,7 +2251,7 @@ fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBac
 /// needs the cumulant formed without the cancelling difference, which is a
 /// reformulation rather than a tolerance.
 fn latent_survival_row_primary_gradient_hessian(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
@@ -2252,7 +2259,7 @@ fn latent_survival_row_primary_gradient_hessian(
     if include_log_sigma {
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
         )?;
@@ -2269,7 +2276,7 @@ fn latent_survival_row_primary_gradient_hessian(
     } else {
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
         )?;
@@ -2308,7 +2315,7 @@ fn latent_survival_row_primary_gradient_hessian(
 /// The `include_log_sigma` switch selects the same `K` the gradient/Hessian
 /// entry point selects, because `K` is what sizes the kernel bundle.
 fn latent_survival_row_primary_value(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
@@ -2316,7 +2323,7 @@ fn latent_survival_row_primary_value(
     if include_log_sigma {
         latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &LatentValueBackend,
-            quadctx,
+            kernels,
             row,
             point,
         )
@@ -2324,7 +2331,7 @@ fn latent_survival_row_primary_value(
     } else {
         latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
             &LatentValueBackend,
-            quadctx,
+            kernels,
             row,
             point,
         )
@@ -2333,7 +2340,7 @@ fn latent_survival_row_primary_value(
 }
 
 fn latent_survival_row_primary_one_seed_fixed_sigma(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2342,12 +2349,12 @@ fn latent_survival_row_primary_one_seed_fixed_sigma(
         direction: std::array::from_fn(|a| direction[a]),
     };
     latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        &backend, quadctx, row, point,
+        &backend, kernels, row, point,
     )
 }
 
 fn latent_survival_row_primary_two_seed_fixed_sigma(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -2358,12 +2365,12 @@ fn latent_survival_row_primary_two_seed_fixed_sigma(
         direction_v: std::array::from_fn(|a| direction_v[a]),
     };
     latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        &backend, quadctx, row, point,
+        &backend, kernels, row, point,
     )
 }
 
 fn latent_survival_row_primary_third_contracted(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2374,7 +2381,7 @@ fn latent_survival_row_primary_third_contracted(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?;
         let third = out.contracted_third();
         Ok(Array2::from_shape_fn(
@@ -2382,7 +2389,7 @@ fn latent_survival_row_primary_third_contracted(
             |(a, b)| -third[a][b],
         ))
     } else {
-        let out = latent_survival_row_primary_one_seed_fixed_sigma(quadctx, row, point, direction)?;
+        let out = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
         let third = out.contracted_third();
         Ok(Array2::from_shape_fn(
             (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
@@ -2402,7 +2409,7 @@ fn latent_survival_row_primary_third_contracted(
 /// baseline-chart axis moves only the offsets, so its row direction is a primary
 /// vector and one lift serves its value, score and information derivative.
 fn latent_survival_row_primary_one_seed_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2414,7 +2421,7 @@ fn latent_survival_row_primary_one_seed_channels(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?;
         let gradient = out.base.g();
         let hessian = out.base.h();
@@ -2425,7 +2432,7 @@ fn latent_survival_row_primary_one_seed_channels(
             Array2::from_shape_fn((dim, dim), |(a, b)| -third[a][b]),
         ))
     } else {
-        let out = latent_survival_row_primary_one_seed_fixed_sigma(quadctx, row, point, direction)?;
+        let out = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
         let gradient = out.base.g();
         let hessian = out.base.h();
@@ -2503,13 +2510,13 @@ fn latent_survival_row_unloaded_scale_jet<
     B: LatentPrimaryJetBackend<K, Jet: JetScalar<K>>,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
 ) -> Result<B::Jet, LatentSurvivalError> {
     latent_survival_row_background_scale_jet(
         backend,
-        quadctx,
+        kernels,
         row,
         point,
         LatentBackgroundScaleOrder::First,
@@ -2534,7 +2541,7 @@ fn latent_survival_row_background_scale_jet<
     B: LatentPrimaryJetBackend<K, Jet: JetScalar<K>>,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     order: LatentBackgroundScaleOrder,
@@ -2582,7 +2589,7 @@ fn latent_survival_row_background_scale_jet<
                 )
             });
             let numerator = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &[
                     LatentKernelPrimaryTerm {
                         coeff: row.hazard_unloaded,
@@ -2604,7 +2611,7 @@ fn latent_survival_row_background_scale_jet<
                 "latent survival numerator",
             )?;
             let background = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &single_k0,
                 exit_state,
                 &exit_directions,
@@ -2649,14 +2656,14 @@ fn latent_survival_row_background_scale_jet<
                 latent_survival_map_right_direction(latent_survival_basis_direction(a))
             });
             let log_left = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &single_k0,
                 left_state,
                 &left_directions,
                 "latent survival interval left boundary",
             )?;
             let log_right = backend.kernel_sum_log(
-                quadctx,
+                kernels,
                 &single_k0,
                 right_state,
                 &right_directions,
@@ -2736,13 +2743,13 @@ fn latent_scaled_shifted_odds_stack(
 /// `(φ, ∇φ, ∇²φ)` of [`latent_survival_row_unloaded_scale_jet`] from one order-2
 /// lift, masked to the live primaries (#2714).
 fn latent_survival_row_unloaded_scale_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
     latent_survival_row_background_scale_channels(
-        quadctx,
+        kernels,
         row,
         point,
         include_log_sigma,
@@ -2754,13 +2761,13 @@ fn latent_survival_row_unloaded_scale_channels(
 /// [`latent_survival_row_background_scale_jet`] from one order-2 lift, masked to
 /// the live primaries (#2677).
 fn latent_survival_row_unloaded_scale_second_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
     latent_survival_row_background_scale_channels(
-        quadctx,
+        kernels,
         row,
         point,
         include_log_sigma,
@@ -2771,7 +2778,7 @@ fn latent_survival_row_unloaded_scale_second_channels(
 /// The background-scale channels of order `order` of one latent survival row from
 /// one order-2 lift, masked to the live primaries (#2677).
 fn latent_survival_row_background_scale_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     include_log_sigma: bool,
@@ -2781,7 +2788,7 @@ fn latent_survival_row_background_scale_channels(
     if include_log_sigma {
         let jet = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
             order,
@@ -2796,7 +2803,7 @@ fn latent_survival_row_background_scale_channels(
     } else {
         let jet = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
             &LatentOrder2Backend,
-            quadctx,
+            kernels,
             row,
             point,
             order,
@@ -2821,7 +2828,7 @@ fn latent_survival_row_background_scale_channels(
 /// `∇³φ[u]` of [`latent_survival_row_unloaded_scale_jet`] from one one-seed lift,
 /// masked to the live primaries (#2714).
 fn latent_survival_row_unloaded_scale_third(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -2833,7 +2840,7 @@ fn latent_survival_row_unloaded_scale_third(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let third = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?
         .contracted_third();
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| third[a][b]))
@@ -2842,7 +2849,7 @@ fn latent_survival_row_unloaded_scale_third(
             direction: std::array::from_fn(|a| direction[a]),
         };
         let third = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?
         .contracted_third();
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
@@ -2869,14 +2876,14 @@ fn latent_binary_row_unloaded_scale_jet<
         >,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
 ) -> Result<B::Jet, LatentSurvivalError> {
     latent_binary_row_background_scale_jet(
         backend,
-        quadctx,
+        kernels,
         row,
         point,
         event,
@@ -2895,7 +2902,7 @@ fn latent_binary_row_background_scale_jet<
         >,
 >(
     backend: &B,
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -2906,7 +2913,7 @@ fn latent_binary_row_background_scale_jet<
         return Ok(B::Jet::constant(shift));
     }
     let log_survival = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        backend, quadctx, row, point,
+        backend, kernels, row, point,
     )?;
     let odds = latent_unary_derivatives_survival_odds(
         log_survival.value(),
@@ -2935,13 +2942,13 @@ fn latent_binary_row_background_scale_jet<
 /// `(φ, ∇φ, ∇²φ)` of [`latent_binary_row_unloaded_scale_jet`] from one order-2
 /// lift, masked to the live primaries (#2714).
 fn latent_binary_row_unloaded_scale_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
     latent_binary_row_background_scale_channels(
-        quadctx,
+        kernels,
         row,
         point,
         event,
@@ -2953,13 +2960,13 @@ fn latent_binary_row_unloaded_scale_channels(
 /// [`latent_binary_row_background_scale_jet`] from one order-2 lift, masked to
 /// the live primaries (#2677).
 fn latent_binary_row_unloaded_scale_second_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
     latent_binary_row_background_scale_channels(
-        quadctx,
+        kernels,
         row,
         point,
         event,
@@ -2970,7 +2977,7 @@ fn latent_binary_row_unloaded_scale_second_channels(
 /// The background-scale channels of order `order` of one latent-binary row from
 /// one order-2 lift, masked to the live primaries (#2677).
 fn latent_binary_row_background_scale_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -2980,7 +2987,7 @@ fn latent_binary_row_background_scale_channels(
     let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
     let jet = latent_binary_row_background_scale_jet(
         &LatentOrder2Backend,
-        quadctx,
+        kernels,
         row,
         point,
         event,
@@ -3004,7 +3011,7 @@ fn latent_binary_row_background_scale_channels(
 /// `∇³φ[u]` of [`latent_binary_row_unloaded_scale_jet`] from one one-seed lift,
 /// masked to the live primaries (#2714).
 fn latent_binary_row_unloaded_scale_third(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -3016,7 +3023,7 @@ fn latent_binary_row_unloaded_scale_third(
         direction: std::array::from_fn(|a| direction[a]),
     };
     let third =
-        latent_binary_row_unloaded_scale_jet(&backend, quadctx, row, point, event)?.contracted_third();
+        latent_binary_row_unloaded_scale_jet(&backend, kernels, row, point, event)?.contracted_third();
     Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
         if live(a) && live(b) {
             third[a][b]
@@ -3027,7 +3034,7 @@ fn latent_binary_row_unloaded_scale_third(
 }
 
 fn latent_survival_row_primary_fourth_contracted(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -3040,7 +3047,7 @@ fn latent_survival_row_primary_fourth_contracted(
             direction_v: std::array::from_fn(|a| direction_v[a]),
         };
         let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?;
         let fourth = out.contracted_fourth();
         Ok(Array2::from_shape_fn(
@@ -3049,7 +3056,7 @@ fn latent_survival_row_primary_fourth_contracted(
         ))
     } else {
         let out = latent_survival_row_primary_two_seed_fixed_sigma(
-            quadctx,
+            kernels,
             row,
             point,
             direction_u,
@@ -3073,7 +3080,7 @@ fn latent_survival_row_primary_fourth_contracted(
 /// masked to the live primaries (#2677): the row kernel of the third information
 /// derivative `D³H[u, v, e_a]`.
 fn latent_survival_row_primary_fifth_contracted(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -3088,7 +3095,7 @@ fn latent_survival_row_primary_fifth_contracted(
             direction_v: std::array::from_fn(|a| direction_v[a]),
             direction_w: std::array::from_fn(|a| direction_w[a]),
         };
-        let fifth = *latent_survival_row_primary_jet(&backend, quadctx, row, point)?.parts[7].h();
+        let fifth = *latent_survival_row_primary_jet(&backend, kernels, row, point)?.parts[7].h();
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| -fifth[a][b]))
     } else {
         let backend = LatentThreeSeedBackend::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA> {
@@ -3096,7 +3103,7 @@ fn latent_survival_row_primary_fifth_contracted(
             direction_v: std::array::from_fn(|a| direction_v[a]),
             direction_w: std::array::from_fn(|a| direction_w[a]),
         };
-        let fifth = *latent_survival_row_primary_jet(&backend, quadctx, row, point)?.parts[7].h();
+        let fifth = *latent_survival_row_primary_jet(&backend, kernels, row, point)?.parts[7].h();
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
             if live(a) && live(b) {
@@ -3112,7 +3119,7 @@ fn latent_survival_row_primary_fifth_contracted(
 /// (#2677). A survivor's log-likelihood is its log survival `s`; an event's is
 /// `log(1 − eˢ)`, composed over the same lift.
 fn latent_binary_row_contracted_fifth(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -3126,7 +3133,7 @@ fn latent_binary_row_contracted_fifth(
         direction_v: std::array::from_fn(|a| direction_v[a]),
         direction_w: std::array::from_fn(|a| direction_w[a]),
     };
-    let log_survival = latent_survival_row_primary_jet(&backend, quadctx, row, point)?;
+    let log_survival = latent_survival_row_primary_jet(&backend, kernels, row, point)?;
     let log_likelihood = match event {
         0 => log_survival,
         1 => log_survival
@@ -3159,7 +3166,7 @@ mod tests_multidir_channels {
     use super::*;
 
     pub(super) fn latent_survival_row_primary_gradient_hessian_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         include_log_sigma: bool,
@@ -3173,12 +3180,12 @@ mod tests_multidir_channels {
             LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
         };
         let log_lik =
-            latent_survival_row_primary_log_jet_multidir_reference(quadctx, row, point, &[])?
+            latent_survival_row_primary_log_jet_multidir_reference(kernels, row, point, &[])?
                 .coeff(0);
         for a in 0..active_primary {
             let dir_a = latent_survival_basis_direction(a);
             gradient[a] = latent_survival_row_primary_log_jet_multidir_reference(
-                quadctx,
+                kernels,
                 row,
                 point,
                 &[dir_a],
@@ -3186,7 +3193,7 @@ mod tests_multidir_channels {
             .coeff(1);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
-                    quadctx,
+                    kernels,
                     row,
                     point,
                     &[dir_a, latent_survival_basis_direction(b)],
@@ -3200,7 +3207,7 @@ mod tests_multidir_channels {
     }
 
     pub(super) fn latent_survival_row_primary_third_contracted_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         direction: &Array1<f64>,
@@ -3225,7 +3232,7 @@ mod tests_multidir_channels {
             let dir_a = latent_survival_basis_direction(a);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
-                    quadctx,
+                    kernels,
                     row,
                     point,
                     &[dir_a, latent_survival_basis_direction(b), dir],
@@ -3239,7 +3246,7 @@ mod tests_multidir_channels {
     }
 
     pub(super) fn latent_survival_row_primary_fourth_contracted_multidir_reference(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
         direction_u: &Array1<f64>,
@@ -3273,7 +3280,7 @@ mod tests_multidir_channels {
             let dir_a = latent_survival_basis_direction(a);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
-                    quadctx,
+                    kernels,
                     row,
                     point,
                     &[dir_a, latent_survival_basis_direction(b), dir_u, dir_v],
@@ -3764,7 +3771,7 @@ impl LatentSurvivalFamily {
                     sigma,
                 };
                 let (row_ll, primary_gradient, _) = latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     point,
                     include_log_sigma,
@@ -3956,7 +3963,7 @@ impl LatentSurvivalFamily {
             )?;
             let (row_ll, primary_gradient, primary_hessian) =
                 latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -4034,7 +4041,7 @@ impl LatentSurvivalFamily {
                 )?;
                 let (row_ll, primary_gradient, primary_hessian) =
                     latent_survival_row_primary_gradient_hessian(
-                        &self.quadctx,
+                        self.kernels.row(row_idx),
                         &row,
                         LatentSurvivalPrimaryPoint {
                             q_entry: q_entry[row_idx],
@@ -4120,7 +4127,7 @@ impl LatentSurvivalFamily {
                 )?;
                 let direction = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
                 let third = latent_survival_row_primary_third_contracted(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -4177,7 +4184,7 @@ impl LatentSurvivalFamily {
         let include_log_sigma = self.joint_slices().log_sigma.is_some();
         self.joint_hessian_axes_from_primary_lifts(block_states, "contracted third", |lift| {
             latent_survival_row_primary_third_contracted(
-                &self.quadctx,
+                self.kernels.row(lift.row_idx),
                 lift.row,
                 lift.point,
                 lift.primary,
@@ -4214,7 +4221,7 @@ impl LatentSurvivalFamily {
             let direction_v =
                 self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_v_flat);
             latent_survival_row_primary_fifth_contracted(
-                &self.quadctx,
+                self.kernels.row(lift.row_idx),
                 lift.row,
                 lift.point,
                 &direction_u,
@@ -4415,7 +4422,7 @@ impl LatentSurvivalFamily {
                 let direction_v =
                     self.row_primary_direction_from_flat(row_idx, &slices, d_beta_v_flat);
                 let fourth = latent_survival_row_primary_fourth_contracted(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -4540,7 +4547,7 @@ impl LatentSurvivalFamily {
                 let direction = Self::baseline_theta_row_direction(rows, row_idx, axis);
                 let (gradient, neg_hessian, neg_third) =
                     latent_survival_row_primary_one_seed_channels(
-                        &self.quadctx,
+                        self.kernels.row(row_idx),
                         &row,
                         LatentSurvivalPrimaryPoint {
                             q_entry: q_entry[row_idx],
@@ -4651,7 +4658,7 @@ impl LatentSurvivalFamily {
                 let direction_beta =
                     self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
                 let fourth = latent_survival_row_primary_fourth_contracted(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -4730,7 +4737,7 @@ impl LatentSurvivalFamily {
                     q_right[row_idx],
                 )?;
                 let (value, gradient, hessian) = latent_survival_row_unloaded_scale_channels(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -4834,7 +4841,7 @@ impl LatentSurvivalFamily {
                 let direction_beta =
                     self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
                 let third = latent_survival_row_unloaded_scale_third(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -4979,7 +4986,7 @@ impl LatentSurvivalFamily {
                             continue;
                         }
                         let fourth = latent_survival_row_primary_fourth_contracted(
-                            &self.quadctx,
+                            self.kernels.row(row_idx),
                             &row,
                             point,
                             &primary_axis(gamma),
@@ -5013,7 +5020,7 @@ impl LatentSurvivalFamily {
 }
 
 fn log_kernel_ratio(
-    bundle: &crate::survival::lognormal_kernel::LogLognormalKernelBundle,
+    bundle: &LogLognormalKernelBundle<'_>,
     num: usize,
     den: usize,
 ) -> f64 {
@@ -5075,7 +5082,7 @@ fn logk_q_derivatives(
         }
     };
     let d2 = d1 + mass * mass * second_cumulant;
-    Ok((d1, d2, bundle.mode))
+    Ok((d1, d2, bundle.mode()))
 }
 
 fn latent_survival_time_jet(
@@ -5900,7 +5907,7 @@ fn latent_baseline_theta_family_axis(
 /// where `grad_scale`, `outer_scale` and `outer_scale′` are functions of the row's
 /// value alone.
 fn latent_binary_row_one_seed_channels(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -5911,7 +5918,7 @@ fn latent_binary_row_one_seed_channels(
     // OneSeed already carries the ordinary value/gradient/Hessian in its base
     // part; the binary outer chain reuses those channels instead of running a
     // separate Order2 row first.
-    let row_jet = latent_survival_row_primary_one_seed_fixed_sigma(quadctx, row, point, direction)?;
+    let row_jet = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
     let (binary, outer_scale_prime) =
         binary_from_log_survival_through_third(row_jet.base.value(), event)?;
     let base_gradient = row_jet.base.g();
@@ -5955,7 +5962,7 @@ fn latent_binary_row_one_seed_channels(
 /// mixed two-seed Hessian, so the binary chain closes without the four complete
 /// rows (Order2 + OneSeed(u) + OneSeed(v) + TwoSeed(u,v)) a composition would run.
 fn latent_binary_row_contracted_fourth(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -5963,7 +5970,7 @@ fn latent_binary_row_contracted_fourth(
     direction_v: &Array1<f64>,
 ) -> Result<Array2<f64>, LatentSurvivalError> {
     let row_jet =
-        latent_survival_row_primary_two_seed_fixed_sigma(quadctx, row, point, direction_u, direction_v)?;
+        latent_survival_row_primary_two_seed_fixed_sigma(kernels, row, point, direction_u, direction_v)?;
     let (binary, outer_scale_prime, outer_scale_second) =
         binary_from_log_survival_through_fourth(row_jet.base.value(), event)?;
     let base_gradient = row_jet.base.g();
@@ -6253,7 +6260,7 @@ impl LatentBinaryFamily {
                 self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
             let (row_log_survival, survival_gradient, survival_hessian) =
                 latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -6332,7 +6339,7 @@ impl LatentBinaryFamily {
                 self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
             let direction = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
             let primary = latent_binary_row_one_seed_channels(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -6411,7 +6418,7 @@ impl LatentBinaryFamily {
                 .iter()
                 .map(|&gamma| {
                     latent_survival_row_primary_one_seed_fixed_sigma(
-                        &self.quadctx,
+                        self.kernels.row(row_idx),
                         &row,
                         point,
                         &unit(gamma, LATENT_SURVIVAL_PRIMARY_DIM),
@@ -6522,7 +6529,7 @@ impl LatentBinaryFamily {
             let direction_u = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_u_flat);
             let direction_v = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_v_flat);
             let primary = latent_binary_row_contracted_fourth(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -6599,7 +6606,7 @@ impl LatentBinaryFamily {
                 .iter()
                 .map(|&gamma| {
                     latent_binary_row_contracted_fifth(
-                        &self.quadctx,
+                        self.kernels.row(row_idx),
                         &row,
                         point,
                         self.event_target[row_idx],
@@ -6695,7 +6702,7 @@ impl LatentBinaryFamily {
                 self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
             let direction = Self::baseline_theta_row_direction(rows, row_idx, axis);
             let (gradient, neg_hessian, neg_third) = latent_binary_row_one_seed_channels(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -6764,7 +6771,7 @@ impl LatentBinaryFamily {
             let row =
                 self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
             let (value, gradient, curvature) = latent_binary_row_unloaded_scale_channels(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -6836,7 +6843,7 @@ impl LatentBinaryFamily {
                 self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
             let direction_beta = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
             let third = latent_binary_row_unloaded_scale_third(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -6906,7 +6913,7 @@ impl LatentBinaryFamily {
             let direction_theta = Self::baseline_theta_row_direction(rows, row_idx, axis);
             let direction_beta = self.row_primary_direction_from_flat(row_idx, &slices, d_beta_flat);
             let fourth = latent_binary_row_contracted_fourth(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -7049,7 +7056,7 @@ impl LatentJointHessianFamily for LatentSurvivalFamily {
                 q_right[row_idx],
             )?;
             let (_, _, primary_hessian) = latent_survival_row_primary_gradient_hessian(
-                &self.quadctx,
+                self.kernels.row(row_idx),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[row_idx],
@@ -7133,7 +7140,7 @@ impl LatentJointHessianFamily for LatentBinaryFamily {
                 self.build_right_censored_row_at(row_idx, q_entry[row_idx], q_exit[row_idx])?;
             let (row_log_survival, survival_gradient, survival_hessian) =
                 latent_survival_row_primary_gradient_hessian(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],

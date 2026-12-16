@@ -17,8 +17,10 @@ use crate::quadrature::{
     IntegratedExpectationMode, QuadratureContext, log_survival_jet,
     lognormal_laplace_unit_log_term_shared,
 };
+use gam_runtime::resource::{MemoryGovernor, MemoryReservation};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ─── Typed errors ────────────────────────────────────────────────────────────
 
@@ -438,22 +440,128 @@ fn validate_kernel_inputs(m: f64, mu: f64, sigma: f64) -> Result<(), EstimationE
     Ok::<(), _>(())
 }
 
-/// Kernel bundle storing `log K_{k,m}` values instead of `K_{k,m}`.
-#[derive(Clone, Debug)]
-pub struct LogLognormalKernelBundle {
-    pub log_values: Vec<f64>,
-    /// The Laplace half of each `log_values` entry, kept apart from the
-    /// analytic prefix (#2610).
-    ///
-    /// `log K_k = prefix_k + laplace_k` with `prefix_k = k·μ + σ²k²/2` known in
-    /// closed form. Storing the two halves summed is enough to READ a kernel
-    /// value but not enough to difference one accurately, because the prefix
-    /// grows quadratically in `k` and swamps the Laplace part it is added to.
-    /// Retaining `laplace_k` costs one `f64` per rung and is what lets
-    /// [`Self::second_cumulant_ratio`] recover the exact part of a second
-    /// difference instead of subtracting it away.
-    pub log_laplace: Vec<f64>,
-    /// `σ^j · ∂_a^j K_0` in signed-log coordinates for `j = 0..=max_k`, where
+/// Highest rung a kernel bundle serves. The widest request is the fifth-order
+/// lift of an exact-event row: base rung 1, two `log σ` axes and three `log σ`
+/// seeds at two rungs each.
+pub(crate) const KERNEL_MAX_RUNG: usize = 12;
+
+/// The quadratures behind `K_{k,m}(μ, σ)` at one `(m, μ, σ)`, each run when it is
+/// first read.
+///
+/// `log K_k = prefix_k + ln S(μ + ln m + kσ², σ)` with `prefix_k = kμ + σ²k²/2` in
+/// closed form, so a point is one quadrature per rung plus the panel of the
+/// derivative tower. A term list that evaluates on the tower reads rung 0 only.
+struct KernelPoint {
+    m: f64,
+    mu: f64,
+    sigma: f64,
+    /// Rung 0 and how it was evaluated.
+    first: OnceLock<(f64, IntegratedExpectationMode)>,
+    /// Rungs `1..=KERNEL_MAX_RUNG`.
+    higher: OnceLock<Box<[OnceLock<f64>; KERNEL_MAX_RUNG]>>,
+    scaled_a_derivatives: OnceLock<Option<Vec<KernelSignedLog>>>,
+}
+
+impl KernelPoint {
+    /// The most memory one kept point can hold.
+    const MAX_BYTES: usize = size_of::<Self>()
+        + size_of::<[OnceLock<f64>; KERNEL_MAX_RUNG]>()
+        + (KERNEL_MAX_RUNG + 1) * size_of::<KernelSignedLog>();
+
+    fn new(m: f64, mu: f64, sigma: f64) -> Self {
+        Self {
+            m,
+            mu,
+            sigma,
+            first: OnceLock::new(),
+            higher: OnceLock::new(),
+            scaled_a_derivatives: OnceLock::new(),
+        }
+    }
+
+    fn is_at(&self, m: f64, mu: f64, sigma: f64) -> bool {
+        self.m.to_bits() == m.to_bits()
+            && self.mu.to_bits() == mu.to_bits()
+            && self.sigma.to_bits() == sigma.to_bits()
+    }
+}
+
+/// The log-space kernels `log K_{k,m}(μ, σ)`, `k = 0..=max_k`, at one `(m, μ, σ)`.
+pub struct LogLognormalKernelBundle<'a> {
+    quadctx: &'a QuadratureContext,
+    point: Arc<KernelPoint>,
+    max_k: usize,
+}
+
+/// One signed magnitude in logarithmic coordinates.
+///
+/// `sign` is exactly `-1.0`, `0.0`, or `1.0`; `log_abs` is `-∞` when and only
+/// when `sign` is zero.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelSignedLog {
+    pub log_abs: f64,
+    pub sign: f64,
+}
+
+impl LogLognormalKernelBundle<'_> {
+    /// `log K_k`, or `−∞` where the kernel is zero.
+    pub fn get(&self, k: usize) -> f64 {
+        let KernelPoint { m, mu, sigma, .. } = *self.point;
+        let sigma2 = sigma * sigma;
+        let mut prefix = 0.0;
+        for rung in 0..k {
+            prefix += mu + (rung as f64 + 0.5) * sigma2;
+        }
+        if m == 0.0 {
+            return prefix;
+        }
+        let log_laplace = self.log_laplace(k);
+        if log_laplace.is_finite() {
+            prefix + log_laplace
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    /// How the kernels were evaluated. One surface serves every rung, so rung 0
+    /// speaks for all of them.
+    pub fn mode(&self) -> IntegratedExpectationMode {
+        if self.point.m == 0.0 {
+            IntegratedExpectationMode::ExactClosedForm
+        } else {
+            self.first().1
+        }
+    }
+
+    fn first(&self) -> (f64, IntegratedExpectationMode) {
+        let KernelPoint { m, mu, sigma, .. } = *self.point;
+        *self.point.first.get_or_init(|| {
+            lognormal_laplace_unit_log_term_shared(self.quadctx, mu + m.ln(), sigma)
+        })
+    }
+
+    /// The Laplace half `ln S(μ + ln m + kσ², σ)` of `log K_k`, apart from the
+    /// analytic prefix (#2610) and unclamped: [`Self::second_cumulant_ratio`]
+    /// differences it, and has to see a non-finite entry to refuse on it. At
+    /// `m = 0` the kernel is its prefix.
+    fn log_laplace(&self, k: usize) -> f64 {
+        let KernelPoint { m, mu, sigma, .. } = *self.point;
+        if m == 0.0 {
+            return 0.0;
+        }
+        let Some(rung) = k.checked_sub(1) else {
+            return self.first().0;
+        };
+        *self.point.higher.get_or_init(Default::default)[rung].get_or_init(|| {
+            let mut shifted_mu = mu + m.ln();
+            for _ in 0..k {
+                shifted_mu += sigma * sigma;
+            }
+            lognormal_laplace_unit_log_term_shared(self.quadctx, shifted_mu, sigma).0
+        })
+    }
+
+    /// `σ^j · ∂_a^j K_0` in signed-log coordinates from `j = 0`, where
     /// `a = μ + ln m` is the SINGLE location the `k = 0` kernel depends on
     /// (#2610), or `None` when the analytic branch does not apply.
     ///
@@ -473,26 +581,21 @@ pub struct LogLognormalKernelBundle {
     /// The scaling by `σ^j` is what keeps every entry inside the representable
     /// range: `∂_a^4 K_0` itself is `~1e-17` at `log σ = 7`.
     ///
-    /// Entry `j = 0` is `log_values[0]` verbatim, so a term list that only
-    /// reaches `k = 0` evaluates bit-identically on either basis.
-    pub log_scaled_a_derivatives: Option<Vec<KernelSignedLog>>,
-    pub mode: IntegratedExpectationMode,
-}
-
-/// One signed magnitude in logarithmic coordinates.
-///
-/// `sign` is exactly `-1.0`, `0.0`, or `1.0`; `log_abs` is `-∞` when and only
-/// when `sign` is zero.
-#[derive(Clone, Copy, Debug)]
-pub struct KernelSignedLog {
-    pub log_abs: f64,
-    pub sign: f64,
-}
-
-impl LogLognormalKernelBundle {
-    #[inline]
-    pub fn get(&self, k: usize) -> f64 {
-        self.log_values[k]
+    /// Entry `j = 0` is `log K_0` verbatim, so a term list that only reaches
+    /// `k = 0` evaluates bit-identically on either basis. At `m = 0` the location
+    /// `a` does not exist, and that branch is closed form: no rung difference can
+    /// cancel there.
+    pub(crate) fn scaled_a_derivatives(&self) -> Option<&[KernelSignedLog]> {
+        let KernelPoint { m, mu, sigma, .. } = *self.point;
+        if m == 0.0 {
+            return None;
+        }
+        self.point
+            .scaled_a_derivatives
+            .get_or_init(|| {
+                log_scaled_a_derivative_tower(self.quadctx, mu + m.ln(), sigma, self.get(0))
+            })
+            .as_deref()
     }
 
     /// `K_{k+2}/K_k − (K_{k+1}/K_k)²`, formed without the cancelling
@@ -528,18 +631,18 @@ impl LogLognormalKernelBundle {
     /// a caller that cannot form this must fall back rather than receive a
     /// silently degraded number.
     pub fn second_cumulant_ratio(&self, k: usize, sigma: f64) -> Option<f64> {
-        if k + 2 >= self.log_values.len() || k + 2 >= self.log_laplace.len() {
+        if k + 2 > self.max_k {
             return None;
         }
-        let log_k0 = self.log_values[k];
-        let log_k2 = self.log_values[k + 2];
+        let log_k0 = self.get(k);
+        let log_k2 = self.get(k + 2);
         if !log_k0.is_finite() || !log_k2.is_finite() {
             return None;
         }
         let (lap0, lap1, lap2) = (
-            self.log_laplace[k],
-            self.log_laplace[k + 1],
-            self.log_laplace[k + 2],
+            self.log_laplace(k),
+            self.log_laplace(k + 1),
+            self.log_laplace(k + 2),
         );
         if !(lap0.is_finite() && lap1.is_finite() && lap2.is_finite()) {
             return None;
@@ -559,17 +662,14 @@ impl LogLognormalKernelBundle {
     }
 }
 
-/// Builds a log-space kernel bundle for `k = 0, 1, …, max_k` at fixed
-/// `(m, μ, σ)`.
-pub fn log_kernel_bundle(
-    quadctx: &QuadratureContext,
-    m: f64,
-    mu: f64,
-    sigma: f64,
-    max_k: usize,
-) -> Result<LogLognormalKernelBundle, EstimationError> {
+/// Refuses a kernel bundle some rung of which leaves the finite range.
+fn validate_kernel_bundle(m: f64, mu: f64, sigma: f64, max_k: usize) -> Result<(), EstimationError> {
     validate_kernel_inputs(m, mu, sigma)?;
-    let mut log_values = Vec::with_capacity(max_k + 1);
+    if max_k > KERNEL_MAX_RUNG {
+        crate::bail_invalid_estim!(
+            "lognormal kernel bundle serves rungs up to {KERNEL_MAX_RUNG}, got max_k={max_k}"
+        );
+    }
     let sigma2 = sigma * sigma;
     if !sigma2.is_finite() {
         crate::bail_invalid_estim!(
@@ -583,108 +683,133 @@ pub fn log_kernel_bundle(
             "lognormal kernel bundle prefix is outside the finite exact-derivative range: max_k={max_k}, mu={mu}, sigma={sigma}"
         );
     }
-    if m == 0.0 {
-        let mut prefix = 0.0;
-        for k in 0..=max_k {
-            log_values.push(prefix);
-            prefix += mu + (k as f64 + 0.5) * sigma2;
-        }
-        // No Laplace factor on this branch: the kernel IS its prefix, so the
-        // second difference of the Laplace half is exactly zero (#2610).
-        let log_laplace = vec![0.0; max_k + 1];
-        return Ok(LogLognormalKernelBundle {
-            log_values,
-            log_laplace,
-            // `a = μ + ln m` does not exist at `m = 0`, and it is not needed:
-            // this branch IS closed form, so no rung difference can cancel.
-            log_scaled_a_derivatives: None,
-            mode: IntegratedExpectationMode::ExactClosedForm,
-        });
-    }
-
-    let log_m = m.ln();
-    let shifted_bound = mu.abs() + max_kf * sigma2 + log_m.abs();
-    if !shifted_bound.is_finite() {
+    if m != 0.0 && !(mu.abs() + max_kf * sigma2 + m.ln().abs()).is_finite() {
         crate::bail_invalid_estim!(
             "lognormal kernel bundle shifted location is outside the finite exact-derivative range: max_k={max_k}, m={m}, mu={mu}, sigma={sigma}"
         );
     }
-    let mut shifted_mu = mu + log_m;
-    let mut prefix = 0.0;
-    let mut mode = IntegratedExpectationMode::ExactClosedForm;
-    let mut log_laplace_values = Vec::with_capacity(max_k + 1);
-    for k in 0..=max_k {
-        let (log_laplace, val_mode) =
-            lognormal_laplace_unit_log_term_shared(quadctx, shifted_mu, sigma);
-        log_values.push(if log_laplace.is_finite() {
-            prefix + log_laplace
-        } else {
-            f64::NEG_INFINITY
-        });
-        // Kept unclamped on purpose: the summed entry above collapses a
-        // non-finite Laplace term to −∞, which is the right reading for a
-        // kernel VALUE but would erase the information a second difference
-        // needs. `second_cumulant_ratio` refuses on non-finite instead (#2610).
-        log_laplace_values.push(log_laplace);
-        mode = worst_mode(mode, val_mode);
-        prefix += mu + (k as f64 + 0.5) * sigma2;
-        shifted_mu += sigma2;
-    }
-    // `log K_0` read out before the vector moves into the bundle; the loop above
-    // always pushes at least the `k = 0` rung.
-    let log_values_first = log_values[0];
+    Ok(())
+}
+
+/// Builds a log-space kernel bundle for `k = 0, 1, …, max_k` at fixed
+/// `(m, μ, σ)`.
+pub fn log_kernel_bundle(
+    quadctx: &QuadratureContext,
+    m: f64,
+    mu: f64,
+    sigma: f64,
+    max_k: usize,
+) -> Result<LogLognormalKernelBundle<'_>, EstimationError> {
+    validate_kernel_bundle(m, mu, sigma, max_k)?;
     Ok(LogLognormalKernelBundle {
-        log_values,
-        log_laplace: log_laplace_values,
-        log_scaled_a_derivatives: log_scaled_a_derivative_tower(
-            quadctx,
-            mu + log_m,
-            sigma,
-            max_k,
-            log_values_first,
-        ),
-        mode,
+        quadctx,
+        point: Arc::new(KernelPoint::new(m, mu, sigma)),
+        max_k,
     })
 }
 
-/// The `σ^j ∂_a^j K_0` tower for one bundle, truncated at the highest rung the
+/// The kernels of a latent family's rows, kept for each row's last two
+/// coefficient points.
+///
+/// A joint-Newton cycle lifts every row along many directions at one `β`, and a
+/// line search alternates between the incumbent and its trial: all of them read the
+/// kernels of the same `(m, μ, σ)`. A point is found by the exact bits of its key,
+/// so what a row reads never depends on what was kept.
+pub(crate) struct KernelStore {
+    pub(crate) quadctx: QuadratureContext,
+    /// Each row's points, latest first, and the memory they are charged to.
+    /// `None` when the memory budget has no room for them.
+    kept: Option<(MemoryReservation, Vec<Mutex<Vec<Arc<KernelPoint>>>>)>,
+    points_per_row: usize,
+}
+
+impl KernelStore {
+    /// A store for `rows` rows that read `masses` hazard masses each.
+    pub(crate) fn new(rows: usize, masses: usize) -> Self {
+        let points_per_row = 2 * masses;
+        let row_bytes = size_of::<Mutex<Vec<Arc<KernelPoint>>>>()
+            + points_per_row * (size_of::<Arc<KernelPoint>>() + KernelPoint::MAX_BYTES);
+        let kept = MemoryGovernor::global()
+            .try_reserve_optional(rows.saturating_mul(row_bytes), "latent row kernels")
+            .map(|reservation| (reservation, (0..rows).map(|_| Mutex::default()).collect()));
+        Self {
+            quadctx: QuadratureContext::new(),
+            kept,
+            points_per_row,
+        }
+    }
+
+    pub(crate) fn row(&self, row: usize) -> RowKernels<'_> {
+        RowKernels { store: self, row }
+    }
+}
+
+/// The kernels of one row of a [`KernelStore`].
+#[derive(Clone, Copy)]
+pub(crate) struct RowKernels<'a> {
+    store: &'a KernelStore,
+    row: usize,
+}
+
+impl<'a> RowKernels<'a> {
+    /// [`log_kernel_bundle`] on the row's kept point, if it has one at `(m, μ, σ)`.
+    pub(crate) fn log_kernel_bundle(
+        self,
+        m: f64,
+        mu: f64,
+        sigma: f64,
+        max_k: usize,
+    ) -> Result<LogLognormalKernelBundle<'a>, EstimationError> {
+        let quadctx = &self.store.quadctx;
+        let Some(kept) = self.store.kept.as_ref().and_then(|(_, rows)| rows.get(self.row)) else {
+            return log_kernel_bundle(quadctx, m, mu, sigma, max_k);
+        };
+        validate_kernel_bundle(m, mu, sigma, max_k)?;
+        let mut points = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let point = match points.iter().position(|point| point.is_at(m, mu, sigma)) {
+            Some(index) => points.remove(index),
+            None => {
+                points.truncate(self.store.points_per_row - 1);
+                Arc::new(KernelPoint::new(m, mu, sigma))
+            }
+        };
+        points.insert(0, Arc::clone(&point));
+        Ok(LogLognormalKernelBundle {
+            quadctx,
+            point,
+            max_k,
+        })
+    }
+}
+
+/// The `σ^j ∂_a^j K_0` tower of one kernel point, truncated at the highest rung the
 /// quadrature certifies, or `None` when it certifies none.
 ///
 /// The tower and the value `ln S(a,σ)` come off the same log-space survival
 /// panel by construction (#2714), so there is no longer any question of a
-/// derivative and a value living on two approximation surfaces — that used to
-/// be gated by "is the value routed through the Gumbel-mixing quadrature",
-/// i.e. by `σ ≥ 8`. What is left to decide is only whether the direct tower is
-/// better conditioned than the rung basis here, and the quadrature answers that
-/// itself: [`LogSurvivalJet::certified_prefix_order`] admits each entry exactly
-/// when its measured signed-sum cancellation says it is accurate.
+/// derivative and a value living on two approximation surfaces. What is left to
+/// decide is only whether the direct tower is better conditioned than the rung
+/// basis here, and the quadrature answers that itself:
+/// [`LogSurvivalJet::certified_prefix_order`] admits each entry exactly when its
+/// measured signed-sum cancellation says it is accurate.
 ///
-/// **The length is the certified PREFIX, not `max_k`.** Refusing the whole
-/// tower because its last rung cancelled made the basis a function of how many
-/// rungs the CALLER asked for, and the callers differ: a value request, a
-/// gradient, a Hessian and a contracted third derive `max_k` as
-/// `base + 2·max_primary_increment + max_suffix_increment`, so they can reach
-/// `4`, `5`, `6` and `7` on one row. Two of them evaluating the same term list
-/// at the same point would then disagree about which basis to use, and their
-/// answers would differ — which is the same fault as the one #2714 is filed on,
-/// one level down.
-///
-/// This is not a partial mix: a term list that needs a rung past the truncation
-/// falls back to the rung basis WHOLE (see
+/// **The length is the certified PREFIX of the longest tower**, not the length one
+/// request needs, so two callers that evaluate the same term list at the same point
+/// always agree about the basis (#2714). A term list that needs a rung past the
+/// truncation falls back to the rung basis WHOLE (see
 /// `latent_kernel_evaluate_terms_in_a_basis`, which refuses the list, not the
 /// term). `None` also covers a non-finite `log_k0`.
 fn log_scaled_a_derivative_tower(
     quadctx: &QuadratureContext,
     a: f64,
     sigma: f64,
-    max_k: usize,
     log_k0: f64,
 ) -> Option<Vec<KernelSignedLog>> {
     if !log_k0.is_finite() {
         return None;
     }
-    let jet = log_survival_jet(quadctx, a, sigma, max_k);
-    let certified_order = jet.certified_prefix_order(max_k)?;
+    let jet = log_survival_jet(quadctx, a, sigma, KERNEL_MAX_RUNG);
+    let certified_order = jet.certified_prefix_order(KERNEL_MAX_RUNG)?;
     let certified = jet.certified_scaled_mu_derivatives(certified_order)?;
     let mut tower = Vec::with_capacity(certified_order + 1);
     // Entry 0 is the kernel itself, taken verbatim from the value path so a
@@ -712,7 +837,7 @@ fn log_scaled_a_derivative_tower(
 /// computed as `exp(log K_{k+r} − log K_k)`, which remains finite even when
 /// the individual kernel values would overflow or underflow.
 pub fn kernel_ratio_jet(
-    log_bundle: &LogLognormalKernelBundle,
+    log_bundle: &LogLognormalKernelBundle<'_>,
     k: usize,
     m: f64,
     order: usize,
@@ -868,7 +993,7 @@ impl LogKernelSumJet {
 
     #[inline]
     fn term_log_mag_and_ratio(
-        bundle: &LogLognormalKernelBundle,
+        bundle: &LogLognormalKernelBundle<'_>,
         term: KernelSumTerm,
     ) -> (f64, [f64; 5]) {
         (
@@ -977,12 +1102,12 @@ impl LogKernelSumJet {
     ) -> Result<Self, EstimationError> {
         let max_k_needed = t0.k.max(t1.k) + 4;
         let bundle0 = log_kernel_bundle(quadctx, t0.m, mu, sigma, max_k_needed)?;
-        let mut overall_mode = bundle0.mode;
+        let mut overall_mode = bundle0.mode();
         let bundle1_owned = if t0.m == t1.m {
             None
         } else {
             let bundle1 = log_kernel_bundle(quadctx, t1.m, mu, sigma, max_k_needed)?;
-            overall_mode = worst_mode(overall_mode, bundle1.mode);
+            overall_mode = worst_mode(overall_mode, bundle1.mode());
             Some(bundle1)
         };
         let bundle1 = bundle1_owned.as_ref().unwrap_or(&bundle0);
@@ -1048,7 +1173,7 @@ impl LogKernelSumJet {
         Ok(Self::from_log_value_and_ratios(
             lb.get(k),
             kernel_ratio_jet(&lb, k, m, 4),
-            lb.mode,
+            lb.mode(),
         ))
     }
 
@@ -1105,17 +1230,17 @@ impl LogKernelSumJet {
         let max_k_needed = terms.iter().map(|t| t.k).max().unwrap_or(0) + 4;
 
         // Build log-bundles for each unique mass.
-        let mut log_bundles: Vec<(f64, LogLognormalKernelBundle)> = Vec::with_capacity(2);
+        let mut log_bundles: Vec<(f64, LogLognormalKernelBundle<'_>)> = Vec::with_capacity(2);
         let mut overall_mode = IntegratedExpectationMode::ExactClosedForm;
         for term in terms {
             if !log_bundles.iter().any(|(m, _)| *m == term.m) {
                 let b = log_kernel_bundle(quadctx, term.m, mu, sigma, max_k_needed)?;
-                overall_mode = worst_mode(overall_mode, b.mode);
+                overall_mode = worst_mode(overall_mode, b.mode());
                 log_bundles.push((term.m, b));
             }
         }
 
-        let get_lb = |m: f64| -> &LogLognormalKernelBundle {
+        let get_lb = |m: f64| -> &LogLognormalKernelBundle<'_> {
             &log_bundles
                 .iter()
                 .find(|(bm, _)| *bm == m)
@@ -2293,6 +2418,55 @@ mod tests {
         assert!((jet.d3 - d3).abs() < 1e-12);
         assert!((jet.d4 - d4).abs() < 1e-12);
         assert!((jet.d5 - d5).abs() < 1e-12);
+    }
+
+    /// A row that keeps its kernels reads the numbers a fresh evaluation returns, bit
+    /// for bit and in any order of requests, reuses the point it has, and holds no
+    /// more points than its store allows.
+    #[test]
+    fn kept_row_kernels_are_the_fresh_ones() {
+        let quadctx = QuadratureContext::new();
+        let store = KernelStore::new(1, 2);
+        assert!(store.kept.is_some(), "one row fits every memory budget");
+        let row = store.row(0);
+        let points = [
+            (0.0, -0.3, 0.5),
+            (0.02, -0.3, 0.5),
+            (1.7, -0.3, 0.5),
+            (1.7, 0.4, 0.5),
+            (1.7, 0.4, 9.0),
+            (40.0, 0.4, 1e-12),
+        ];
+        for round in 0..3 {
+            for &(m, mu, sigma) in &points {
+                for max_k in [0, 4, 11, 2] {
+                    let fresh = log_kernel_bundle(&quadctx, m, mu, sigma, max_k).expect("fresh");
+                    let kept = row.log_kernel_bundle(m, mu, sigma, max_k).expect("kept");
+                    let again = row.log_kernel_bundle(m, mu, sigma, max_k).expect("again");
+                    assert!(Arc::ptr_eq(&kept.point, &again.point), "the point is reused");
+                    assert_eq!(kept.mode(), fresh.mode());
+                    for k in 0..=max_k {
+                        assert_eq!(
+                            kept.get(k).to_bits(),
+                            fresh.get(k).to_bits(),
+                            "round {round}, k={k} at m={m}, mu={mu}, sigma={sigma}"
+                        );
+                    }
+                    let bits = |bundle: &LogLognormalKernelBundle<'_>| {
+                        bundle.scaled_a_derivatives().map(|tower| {
+                            tower
+                                .iter()
+                                .map(|entry| (entry.log_abs.to_bits(), entry.sign.to_bits()))
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    assert_eq!(bits(&kept), bits(&fresh));
+                }
+            }
+            let (_, rows) = store.kept.as_ref().expect("asserted above");
+            assert_eq!(rows[0].lock().expect("no test thread panicked").len(), 4);
+        }
+        assert!(log_kernel_bundle(&quadctx, 1.0, 0.0, 1.0, KERNEL_MAX_RUNG + 1).is_err());
     }
 
     #[test]

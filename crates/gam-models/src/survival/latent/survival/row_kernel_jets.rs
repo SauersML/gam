@@ -894,7 +894,7 @@ type LatentTermBuffer = SmallVec<[LatentKernelPrimaryTerm; LATENT_TERM_INLINE_CA
 /// 39916800`), and the other two size the accumulation table. A term list that
 /// exceeds any of them routes to the rung basis instead, which is always
 /// available.
-const LATENT_A_BASIS_MAX_RUNG: usize = 12;
+const LATENT_A_BASIS_MAX_RUNG: usize = KERNEL_MAX_RUNG;
 const LATENT_A_BASIS_MAX_TAU_EXP: usize = 12;
 const LATENT_A_BASIS_MAX_QDOT_POWER: usize = 4;
 
@@ -934,7 +934,7 @@ const LATENT_FALLING_FACTORIAL: [[i64; LATENT_A_BASIS_MAX_RUNG + 1];
 /// oracle so the two cannot drift in either the basis they use or the
 /// accumulation order they use it in.
 fn latent_kernel_evaluate_terms(
-    bundle: &LogLognormalKernelBundle,
+    bundle: &LogLognormalKernelBundle<'_>,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     context: &str,
@@ -993,12 +993,12 @@ fn latent_kernel_evaluate_terms(
 /// derivative tree stays there. A term off the diagonal routes to the rung
 /// basis rather than being handled approximately.
 fn latent_kernel_evaluate_terms_in_a_basis(
-    bundle: &LogLognormalKernelBundle,
+    bundle: &LogLognormalKernelBundle<'_>,
     state: LatentKernelPrimaryState,
     terms: &[LatentKernelPrimaryTerm],
     log_qdot: f64,
 ) -> Option<(f64, f64)> {
-    let tower = bundle.log_scaled_a_derivatives.as_ref()?;
+    let tower = bundle.scaled_a_derivatives()?;
     let mut max_rung = 0usize;
     let mut max_tau_exp = 0usize;
     let mut max_qdot_power = 0usize;
@@ -1249,7 +1249,7 @@ mod tests_multidir_kernel {
     }
 
     pub(super) fn latent_kernel_sum_log_jet(
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         directions: &[LatentKernelPrimaryDirection],
@@ -1261,7 +1261,7 @@ mod tests_multidir_kernel {
             .flat_map(|terms| terms.iter().map(|term| term.k))
             .max()
             .unwrap_or(0);
-        let bundle = log_kernel_bundle(quadctx, state.q.exp(), state.mu, state.sigma, max_k)
+        let bundle = kernels.log_kernel_bundle(state.q.exp(), state.mu, state.sigma, max_k)
             .map_err(|e| LatentSurvivalError::NumericalFailure {
                 reason: format!("{context} kernel evaluation failed: {e}"),
             })?;
@@ -1611,17 +1611,17 @@ fn latent_kernel_sum_max_k<const K: usize>(
 /// (`out[0].0.v = base_log_sum`). Sharing it with the value-only lift is what
 /// makes `log_likelihood_only` and the joint gradient evaluate ONE function of
 /// `β` rather than two implementations of one formula (#2714).
-fn latent_kernel_sum_base<const K: usize>(
-    quadctx: &QuadratureContext,
+fn latent_kernel_sum_base<'a, const K: usize>(
+    kernels: RowKernels<'a>,
     base_terms: &[LatentKernelPrimaryTerm],
     state: LatentKernelPrimaryState,
     primary_directions: &[LatentKernelPrimaryDirection; K],
     suffixes: &[&[LatentKernelPrimaryDirection]],
     context: &str,
-) -> Result<(LogLognormalKernelBundle, f64), LatentSurvivalError> {
+) -> Result<(LogLognormalKernelBundle<'a>, f64), LatentSurvivalError> {
     let max_k = latent_kernel_sum_max_k(base_terms, primary_directions, suffixes);
     let bundle =
-        log_kernel_bundle(quadctx, state.q.exp(), state.mu, state.sigma, max_k).map_err(|e| {
+        kernels.log_kernel_bundle(state.q.exp(), state.mu, state.sigma, max_k).map_err(|e| {
             LatentSurvivalError::NumericalFailure {
                 reason: format!("{context} kernel evaluation failed: {e}"),
             }
@@ -1637,7 +1637,7 @@ fn latent_kernel_sum_base<const K: usize>(
 }
 
 fn latent_kernel_sum_order2_parts<const K: usize>(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     base_terms: &[LatentKernelPrimaryTerm],
     state: LatentKernelPrimaryState,
     primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -1649,7 +1649,7 @@ fn latent_kernel_sum_order2_parts<const K: usize>(
         "latent kernel lift supports one to eight order-two parts"
     );
     let (bundle, base_log_sum) = latent_kernel_sum_base(
-        quadctx,
+        kernels,
         base_terms,
         state,
         primary_directions,
@@ -1972,7 +1972,7 @@ trait LatentPrimaryJetBackend<const K: usize> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -1996,7 +1996,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOrder2Backend {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2004,7 +2004,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOrder2Backend {
     ) -> Result<Self::Jet, LatentSurvivalError> {
         let suffixes: [&[LatentKernelPrimaryDirection]; 1] = [&[]];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2055,7 +2055,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentValueBackend {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2065,7 +2065,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentValueBackend {
         // `latent_kernel_sum_max_k` returns the same ceiling.
         let suffixes: [&[LatentKernelPrimaryDirection]; 1] = [&[]];
         let (_, base_log_sum) = latent_kernel_sum_base(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2094,7 +2094,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOneSeedBackend<K> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2104,7 +2104,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentOneSeedBackend<K> {
         let seed_suffix = [seed];
         let suffixes: [&[LatentKernelPrimaryDirection]; 2] = [&[], &seed_suffix];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2140,7 +2140,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentTwoSeedBackend<K> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2156,7 +2156,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentTwoSeedBackend<K> {
         let suffixes: [&[LatentKernelPrimaryDirection]; 4] =
             [&[], &suffix_u, &suffix_v, &suffix_uv];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,
@@ -2193,7 +2193,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentThreeSeedBackend<K> {
 
     fn kernel_sum_log(
         &self,
-        quadctx: &QuadratureContext,
+        kernels: RowKernels<'_>,
         base_terms: &[LatentKernelPrimaryTerm],
         state: LatentKernelPrimaryState,
         primary_directions: &[LatentKernelPrimaryDirection; K],
@@ -2223,7 +2223,7 @@ impl<const K: usize> LatentPrimaryJetBackend<K> for LatentThreeSeedBackend<K> {
             &suffix_uvw,
         ];
         let parts = latent_kernel_sum_order2_parts(
-            quadctx,
+            kernels,
             base_terms,
             state,
             primary_directions,

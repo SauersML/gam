@@ -111,7 +111,7 @@ impl LatentSurvivalFamily {
                         (true, true) => {
                             let (value, gradient, hessian) =
                                 latent_survival_row_unloaded_scale_second_channels(
-                                    &self.quadctx,
+                                    self.kernels.row(row_idx),
                                     &row,
                                     point(),
                                     include_log_sigma,
@@ -126,13 +126,13 @@ impl LatentSurvivalFamily {
                             };
                             let direction = Self::baseline_theta_row_direction(rows, row_idx, loaded);
                             let (_, gradient, hessian) = latent_survival_row_unloaded_scale_channels(
-                                &self.quadctx,
+                                self.kernels.row(row_idx),
                                 &row,
                                 point(),
                                 include_log_sigma,
                             )?;
                             let third = latent_survival_row_unloaded_scale_third(
-                                &self.quadctx,
+                                self.kernels.row(row_idx),
                                 &row,
                                 point(),
                                 &direction,
@@ -147,21 +147,21 @@ impl LatentSurvivalFamily {
                                 Self::baseline_theta_row_second_direction(rows, row_idx, axis_i, axis_j);
                             let (gradient, neg_hessian, neg_third_i) =
                                 latent_survival_row_primary_one_seed_channels(
-                                    &self.quadctx,
+                                    self.kernels.row(row_idx),
                                     &row,
                                     point(),
                                     &direction_i,
                                     include_log_sigma,
                                 )?;
                             let (_, _, neg_third_ij) = latent_survival_row_primary_one_seed_channels(
-                                &self.quadctx,
+                                self.kernels.row(row_idx),
                                 &row,
                                 point(),
                                 &direction_ij,
                                 include_log_sigma,
                             )?;
                             let neg_fourth = latent_survival_row_primary_fourth_contracted(
-                                &self.quadctx,
+                                self.kernels.row(row_idx),
                                 &row,
                                 point(),
                                 &direction_i,
@@ -259,7 +259,7 @@ impl LatentSurvivalFamily {
             |lift| match (Some(axis_i) == unloaded_axis, Some(axis_j) == unloaded_axis) {
                 (true, true) => {
                     let third = latent_survival_row_unloaded_scale_second_third(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         lift.primary,
@@ -276,7 +276,7 @@ impl LatentSurvivalFamily {
                     };
                     let direction = Self::baseline_theta_row_direction(rows, lift.row_idx, loaded);
                     let fourth = latent_survival_row_unloaded_scale_fourth(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         &direction,
@@ -298,7 +298,7 @@ impl LatentSurvivalFamily {
                         axis_j,
                     );
                     let fifth = latent_survival_row_primary_fifth_contracted(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         &direction_i,
@@ -308,7 +308,7 @@ impl LatentSurvivalFamily {
                     )
                     .map_err(String::from)?;
                     let fourth = latent_survival_row_primary_fourth_contracted(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         &direction_ij,
@@ -357,7 +357,7 @@ impl LatentSurvivalFamily {
                     self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_flat);
                 if Some(axis) == unloaded_axis {
                     let fourth = latent_survival_row_unloaded_scale_fourth(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         &direction_beta,
@@ -369,7 +369,7 @@ impl LatentSurvivalFamily {
                 }
                 let direction_theta = Self::baseline_theta_row_direction(rows, lift.row_idx, axis);
                 latent_survival_row_primary_fifth_contracted(
-                    &self.quadctx,
+                    self.kernels.row(lift.row_idx),
                     lift.row,
                     lift.point,
                     &direction_theta,
@@ -457,7 +457,7 @@ impl LatentBinaryFamily {
                     (true, true) => {
                         let (value, gradient, curvature) =
                             latent_binary_row_unloaded_scale_second_channels(
-                                &self.quadctx,
+                                self.kernels.row(row_idx),
                                 &row,
                                 point(),
                                 event,
@@ -472,13 +472,13 @@ impl LatentBinaryFamily {
                         };
                         let direction = Self::baseline_theta_row_direction(rows, row_idx, loaded);
                         let (_, gradient, curvature) = latent_binary_row_unloaded_scale_channels(
-                            &self.quadctx,
+                            self.kernels.row(row_idx),
                             &row,
                             point(),
                             event,
                         )?;
                         let third = latent_binary_row_unloaded_scale_third(
-                            &self.quadctx,
+                            self.kernels.row(row_idx),
                             &row,
                             point(),
                             event,
@@ -492,21 +492,21 @@ impl LatentBinaryFamily {
                         let direction_ij =
                             Self::baseline_theta_row_second_direction(rows, row_idx, axis_i, axis_j);
                         let (gradient, neg_hessian, neg_third_i) = latent_binary_row_one_seed_channels(
-                            &self.quadctx,
+                            self.kernels.row(row_idx),
                             &row,
                             point(),
                             event,
                             &direction_i,
                         )?;
                         let (_, _, neg_third_ij) = latent_binary_row_one_seed_channels(
-                            &self.quadctx,
+                            self.kernels.row(row_idx),
                             &row,
                             point(),
                             event,
                             &direction_ij,
                         )?;
                         let neg_fourth = latent_binary_row_contracted_fourth(
-                            &self.quadctx,
+                            self.kernels.row(row_idx),
                             &row,
                             point(),
                             event,
@@ -664,7 +664,7 @@ impl LatentBinaryFamily {
             |lift| match (Some(axis_i) == unloaded_axis, Some(axis_j) == unloaded_axis) {
                 (true, true) => {
                     let third = latent_binary_row_unloaded_scale_second_third(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         lift.event,
@@ -681,7 +681,7 @@ impl LatentBinaryFamily {
                     };
                     let direction = Self::baseline_theta_row_direction(rows, lift.row_idx, loaded);
                     let fourth = latent_binary_row_unloaded_scale_fourth(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         lift.event,
@@ -703,7 +703,7 @@ impl LatentBinaryFamily {
                         axis_j,
                     );
                     let fifth = latent_binary_row_contracted_fifth(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         lift.event,
@@ -713,7 +713,7 @@ impl LatentBinaryFamily {
                     )
                     .map_err(String::from)?;
                     let fourth = latent_binary_row_contracted_fourth(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         lift.event,
@@ -757,7 +757,7 @@ impl LatentBinaryFamily {
                     self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_flat);
                 if Some(axis) == unloaded_axis {
                     let fourth = latent_binary_row_unloaded_scale_fourth(
-                        &self.quadctx,
+                        self.kernels.row(lift.row_idx),
                         lift.row,
                         lift.point,
                         lift.event,
@@ -769,7 +769,7 @@ impl LatentBinaryFamily {
                 }
                 let direction_theta = Self::baseline_theta_row_direction(rows, lift.row_idx, axis);
                 latent_binary_row_contracted_fifth(
-                    &self.quadctx,
+                    self.kernels.row(lift.row_idx),
                     lift.row,
                     lift.point,
                     lift.event,
@@ -790,7 +790,7 @@ impl LatentBinaryFamily {
 /// `(ln m, loaded)` contributes to the information derivative; this is its motion
 /// in a second coefficient direction, the one an armed Jeffreys curvature reads.
 fn latent_survival_row_unloaded_scale_fourth(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction_u: &Array1<f64>,
@@ -804,7 +804,7 @@ fn latent_survival_row_unloaded_scale_fourth(
             direction_v: std::array::from_fn(|a| direction_v[a]),
         };
         let fourth = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, quadctx, row, point,
+            &backend, kernels, row, point,
         )?
         .contracted_fourth();
         Ok(Array2::from_shape_fn((dim, dim), |(a, b)| fourth[a][b]))
@@ -815,7 +815,7 @@ fn latent_survival_row_unloaded_scale_fourth(
         };
         let fourth =
             latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-                &backend, quadctx, row, point,
+                &backend, kernels, row, point,
             )?
             .contracted_fourth();
         let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
@@ -834,7 +834,7 @@ fn latent_survival_row_unloaded_scale_fourth(
 /// coefficient motion of the `(ln m, ln m)` pair's information derivative
 /// `−∇²(∂φ/∂ln m)`.
 fn latent_survival_row_unloaded_scale_second_third(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     direction: &Array1<f64>,
@@ -847,7 +847,7 @@ fn latent_survival_row_unloaded_scale_second_third(
         };
         let third = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
             &backend,
-            quadctx,
+            kernels,
             row,
             point,
             LatentBackgroundScaleOrder::Second,
@@ -861,7 +861,7 @@ fn latent_survival_row_unloaded_scale_second_third(
         let third =
             latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
                 &backend,
-                quadctx,
+                kernels,
                 row,
                 point,
                 LatentBackgroundScaleOrder::Second,
@@ -878,7 +878,7 @@ fn latent_survival_row_unloaded_scale_second_third(
 /// fixed-σ lift, masked to the live primaries (#4510): the binary twin of
 /// [`latent_survival_row_unloaded_scale_fourth`].
 fn latent_binary_row_unloaded_scale_fourth(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -891,7 +891,7 @@ fn latent_binary_row_unloaded_scale_fourth(
         direction_u: std::array::from_fn(|a| direction_u[a]),
         direction_v: std::array::from_fn(|a| direction_v[a]),
     };
-    let fourth = latent_binary_row_unloaded_scale_jet(&backend, quadctx, row, point, event)?
+    let fourth = latent_binary_row_unloaded_scale_jet(&backend, kernels, row, point, event)?
         .contracted_fourth();
     Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
         if live(a) && live(b) {
@@ -906,7 +906,7 @@ fn latent_binary_row_unloaded_scale_fourth(
 /// `Second`, from one one-seed fixed-σ lift, masked to the live primaries
 /// (#4510): the binary twin of [`latent_survival_row_unloaded_scale_second_third`].
 fn latent_binary_row_unloaded_scale_second_third(
-    quadctx: &QuadratureContext,
+    kernels: RowKernels<'_>,
     row: &LatentSurvivalRow,
     point: LatentSurvivalPrimaryPoint,
     event: u8,
@@ -919,7 +919,7 @@ fn latent_binary_row_unloaded_scale_second_third(
     };
     let third = latent_binary_row_background_scale_jet(
         &backend,
-        quadctx,
+        kernels,
         row,
         point,
         event,

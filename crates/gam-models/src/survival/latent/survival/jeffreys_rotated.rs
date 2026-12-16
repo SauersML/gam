@@ -200,7 +200,7 @@ impl LatentSurvivalFamily {
         let include_log_sigma = self.joint_slices().log_sigma.is_some();
         self.rotated_axis_rows_from_primary_lifts(block_states, basis, 1, "contracted third", |_, lift| {
             latent_survival_row_primary_third_contracted(
-                &self.quadctx,
+                self.kernels.row(lift.row_idx),
                 lift.row,
                 lift.point,
                 lift.primary,
@@ -238,7 +238,7 @@ impl LatentSurvivalFamily {
                 let direction =
                     self.row_primary_direction_from_flat(lift.row_idx, &slices, &directions[index]);
                 latent_survival_row_primary_fourth_contracted(
-                    &self.quadctx,
+                    self.kernels.row(lift.row_idx),
                     lift.row,
                     lift.point,
                     &direction,
@@ -272,7 +272,7 @@ impl LatentSurvivalFamily {
             let direction_u = self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_u_flat);
             let direction_v = self.row_primary_direction_from_flat(lift.row_idx, &slices, d_beta_v_flat);
             latent_survival_row_primary_fifth_contracted(
-                &self.quadctx,
+                self.kernels.row(lift.row_idx),
                 lift.row,
                 lift.point,
                 &direction_u,

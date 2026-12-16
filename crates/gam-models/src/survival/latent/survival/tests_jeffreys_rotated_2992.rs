@@ -49,7 +49,7 @@ fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamil
             0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
         }))),
         time_linear_constraints: None,
-        quadctx: Arc::new(QuadratureContext::new()),
+        kernels: Arc::new(KernelStore::new(64, LATENT_SURVIVAL_MASSES)),
         baseline_theta_rows: None,
         jeffreys_armed: true,
     }
@@ -211,7 +211,7 @@ fn latent_survival_rotated_first_information_rows_are_the_dense_axes_rotated_299
             .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&states)
             .expect("dense first information axes");
         let magnitude_lift = |_: usize, row: &LatentSurvivalRow, point, seed: &Array1<f64>| {
-            latent_survival_row_primary_third_contracted(&family.quadctx, row, point, seed, estimate_sigma)
+            latent_survival_row_primary_third_contracted(family.kernels.row(0), row, point, seed, estimate_sigma)
                 .expect("third contracted")
         };
         for basis in bases(p) {
@@ -250,7 +250,7 @@ fn latent_survival_rotated_second_information_rows_are_each_directions_dense_axe
                 // all-axes reduction: the terms the rotated rows sum, in the dense route's order.
                 let fourth_lift = |row_idx: usize, row: &LatentSurvivalRow, point, seed: &Array1<f64>| {
                     let primary = family.row_primary_direction_from_flat(row_idx, &slices, direction);
-                    latent_survival_row_primary_fourth_contracted(&family.quadctx, row, point, &primary, seed, estimate_sigma)
+                    latent_survival_row_primary_fourth_contracted(family.kernels.row(0), row, point, &primary, seed, estimate_sigma)
                 };
                 let dense = family
                     .joint_hessian_axes_from_primary_lifts(&states, "contracted fourth", |lift| {
@@ -321,7 +321,7 @@ fn latent_survival_rotated_third_information_rows_are_the_dense_axes_rotated_299
                 let u = family.row_primary_direction_from_flat(row_idx, &slices, &direction_u);
                 let v = family.row_primary_direction_from_flat(row_idx, &slices, &direction_v);
                 latent_survival_row_primary_fifth_contracted(
-                    &family.quadctx,
+                    family.kernels.row(0),
                     row,
                     point,
                     &u,

@@ -279,7 +279,7 @@ impl CustomFamily for LatentSurvivalFamily {
                     q_right[row_idx],
                 )?;
                 let row_ll = latent_survival_row_primary_value(
-                    &self.quadctx,
+                    self.kernels.row(row_idx),
                     &row,
                     LatentSurvivalPrimaryPoint {
                         q_entry: q_entry[row_idx],
@@ -681,7 +681,7 @@ impl CustomFamily for LatentBinaryFamily {
             }
             let row = self.build_right_censored_row_at(i, q_entry[i], q_exit[i])?;
             let survival_jet =
-                LatentSurvivalRowJet::evaluate(&self.quadctx, &row, mu[i], self.latent_sd)
+                LatentSurvivalRowJet::evaluate(&self.kernels.quadctx, &row, mu[i], self.latent_sd)
                     .map_err(|e| format!("LatentBinaryFamily row {i}: {e}"))?;
             let binary = binary_from_log_survival(survival_jet.log_lik, self.event_target[i])?;
             ll.add(checked_weighted_row_value(
@@ -714,7 +714,7 @@ impl CustomFamily for LatentBinaryFamily {
             dense_outer_accumulate(&mut hess_mean, mean_neg_hess, mean_vec);
 
             let time_jet =
-                latent_survival_time_jet(&self.quadctx, &row, 0.0, mu[i], self.latent_sd)?;
+                latent_survival_time_jet(&self.kernels.quadctx, &row, 0.0, mu[i], self.latent_sd)?;
             let t_entry = self.x_time_entry.row(i);
             let t_exit = self.x_time_exit.row(i);
             let time_gradient_scale =
@@ -811,7 +811,7 @@ impl CustomFamily for LatentBinaryFamily {
             }
             let row = self.build_right_censored_row_at(i, q_entry[i], q_exit[i])?;
             let row_log_survival = latent_survival_row_primary_value(
-                &self.quadctx,
+                self.kernels.row(i),
                 &row,
                 LatentSurvivalPrimaryPoint {
                     q_entry: q_entry[i],
