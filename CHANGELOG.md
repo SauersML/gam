@@ -21,6 +21,17 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **A constrained fit is no longer refused because its likelihood curves the wrong way across a
+  binding constraint** (gam#3173). A monotone warp or a marginal-slope fit can sit on a constraint
+  that only its multiplier holds: the curvature along the constraint's normal is negative. Below
+  about -0.16 of the squared multiplier the criterion had no value there ("continued tilted variance
+  is negative"), and below -1 its precision was not even positive definite, so such a fit was
+  refused, often at its only starting point. Five refused points of real link-warp fits, with that
+  ratio between -0.22 and -46, all have a value, a gradient and a Hessian now. The curvature is
+  used as it is down to -1/72 of the squared multiplier, where the integral is still determined to
+  rounding. Far below that its size is used, which stays finite where the fit leaves the constraint.
+  Fits whose curvature lies above -1/72 keep their numbers.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
