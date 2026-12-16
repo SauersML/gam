@@ -441,7 +441,7 @@ fn poisson_tensor_band_covers_the_surface_1373() {
 
 /// A log-σ smooth that is flattened (#1561) gives intervals that are too short
 /// where the noise is large. Only a saved model predicts with a noise formula, so
-/// this goes through the CLI.
+/// this goes through the CLI, which once left out the standard error (#2148).
 #[test]
 fn location_scale_predictive_interval_covers_new_observation_at_nominal() {
     let folder = tempfile::tempdir().expect("tempdir");
@@ -467,7 +467,9 @@ fn location_scale_predictive_interval_covers_new_observation_at_nominal() {
         let width = at("posterior_mean_upper") - at("posterior_mean_lower");
         let sigma = at("noise_scale");
         assert!(sigma > 0.0, "noise scale {sigma}");
-        let spread = (width / (2.0 * z(0.95))).hypot(sigma);
+        let error = at("posterior_mean_standard_error");
+        assert!((width / (2.0 * z(0.95) * error) - 1.0).abs() < 1e-6, "{width} for {error}");
+        let spread = error.hypot(sigma);
         let interval = |level: f64| {
             let half = z(level) * spread;
             Interval { lower: center - half, upper: center + half, claim: level }

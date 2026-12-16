@@ -37,7 +37,9 @@ def _expit(eta: Any) -> Any:
     return 0.5 * (1.0 + np.tanh(0.5 * eta))
 
 
-_INVERSE_LINK = {"gaussian": lambda eta: eta, "poisson": np.exp, "binomial": _expit}
+_INVERSE_LINK = {
+    "gaussian": lambda eta: eta, "poisson": np.exp, "gamma": np.exp, "binomial": _expit
+}
 
 
 def _truth(x: Any) -> Any:
@@ -52,6 +54,8 @@ def _simulate(family: str, seed: int, n: int = 300) -> dict[str, Any]:
         y = eta + 0.5 * rng.standard_normal(n)
     elif family == "poisson":
         y = rng.poisson(np.exp(eta)).astype(float)
+    elif family == "gamma":
+        y = rng.gamma(4.0, np.exp(eta) / 4.0)
     else:
         y = rng.binomial(1, _expit(eta)).astype(float)
     return {"x": x, "y": y}
@@ -116,7 +120,26 @@ def test_response_band_is_the_inverse_link_of_the_eta_quantiles(family: str) -> 
     np.testing.assert_allclose(out["posterior_mean_upper"], link(eta + _Z * sd), rtol=1e-9)
 
 
+# A binomial prediction once ignored the mode (#812).
 @pytest.mark.parametrize("family", ["poisson", "binomial"])
+def test_the_smoothing_correction_widens_the_band_and_leaves_the_point(family: str) -> None:
+    model = gamfit.fit(_simulate(family, seed=14, n=2000), "y ~ s(x)", family=family)
+    grid = {"x": np.linspace(0.05, 0.95, 12)}
+    plain = model.predict(grid, return_type="dict")
+    conditional, corrected = (
+        _predict(model, grid, covariance_mode=mode, observation_interval=mode == "smoothing")
+        for mode in ("conditional", "smoothing")
+    )
+    for out in (conditional, corrected):
+        for name in ("posterior_mean", "linear_predictor_plugin"):
+            np.testing.assert_allclose(out[name], plain[name], rtol=0.0, atol=1e-9)
+    name = "posterior_mean_standard_error"
+    assert np.all(corrected[name] >= conditional[name] - 1e-12)
+    assert np.any(corrected[name] > conditional[name] + 1e-9)
+
+
+# The error was once that of η, which differs by the slope of the link (#1536).
+@pytest.mark.parametrize("family", ["poisson", "gamma", "binomial"])
 def test_posterior_sd_of_mean_is_the_same_integral_as_the_mean(family: str) -> None:
     model = gamfit.fit(_simulate(family, seed=13), "y ~ s(x, k=10)", family=family)
     # Conditional mode: the band and the posterior-mean point integrate one
