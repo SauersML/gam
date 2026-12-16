@@ -3055,14 +3055,17 @@ where
 
 /// Nodes per axis of a tensor rule, by the widest axis. Past an SD of one, a
 /// location-scale mean needs all 51: at SDs of 3 and 1, 21 nodes leave `1e-2` in
-/// a probit mean and 51 leave `1e-3`.
+/// a probit mean and 51 leave `1e-3`. At an SD of one, a response interval needs 31
+/// to hold its level to `1e-9`.
 fn adaptive_point_count_from_sd(max_sd: f64) -> usize {
     if max_sd <= 0.1 {
         7
     } else if max_sd <= 0.35 {
         15
-    } else if max_sd <= 1.0 {
+    } else if max_sd <= 0.5 {
         21
+    } else if max_sd <= 1.0 {
+        31
     } else {
         51
     }

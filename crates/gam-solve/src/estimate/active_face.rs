@@ -68,26 +68,28 @@ impl ActiveFace {
         Ok(self.free.dot(&solution))
     }
 
-    /// `root·Z` for a penalty root on the coefficients `range`, and its rank above the
-    /// rounding of that product.
+    /// A root of `ZᵀSZ` for a penalty `S = rootᵀ·root` on the coefficients `range`: one
+    /// row for each singular direction of `root·Z` above the rounding of that product.
+    /// A penalty the active rows hold at zero has none.
     fn restrict(
         &self,
         root: ArrayView2<'_, f64>,
         range: std::ops::Range<usize>,
-    ) -> Result<(Array2<f64>, usize), EstimationError> {
+    ) -> Result<Array2<f64>, EstimationError> {
         let free = self.free.slice(s![range, ..]);
         let restricted = root.dot(&free);
+        let (rows, cols) = restricted.dim();
         if restricted.is_empty() {
-            return Ok((restricted, 0));
+            return Ok(Array2::zeros((0, cols)));
         }
         let norm = |matrix: ArrayView2<'_, f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
         let formation = accumulation_growth(root.ncols()) * norm(root) * norm(free);
-        let (_, singular, _) = restricted
-            .svd(false, false)
+        let (_, singular, directions) = restricted
+            .svd(false, true)
             .map_err(EstimationError::LinearSystemSolveFailed)?;
-        let (rows, cols) = restricted.dim();
         let rank = resolved_singular_count(&singular, rows, cols, formation);
-        Ok((restricted, rank))
+        let directions = directions.expect("the SVD was asked for its right factor");
+        Ok(Array2::from_shape_fn((rank, cols), |(i, j)| singular[i] * directions[[i, j]]))
     }
 
     /// The EDF bundle of the fit on the face, for the penalties `H` carries and
@@ -99,13 +101,11 @@ impl ActiveFace {
         lambdas: &Array1<f64>,
         data_curvature_is_nonnegative: bool,
     ) -> Result<EdfBundle, EstimationError> {
-        let mut roots = Vec::with_capacity(penalties.len());
-        let mut ranks = Vec::with_capacity(penalties.len());
-        for penalty in penalties {
-            let (root, rank) = self.restrict(penalty.root.view(), penalty.col_range.clone())?;
-            roots.push(root);
-            ranks.push(rank);
-        }
+        let roots = penalties
+            .iter()
+            .map(|penalty| self.restrict(penalty.root.view(), penalty.col_range.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranks: Vec<usize> = roots.iter().map(Array2::nrows).collect();
         let structural = EdfRankBound::Certified(EdfRankCertificate::Structural);
         let (Some(factor), SymmetricMatrix::Dense(hessian)) = (&self.factor, &self.hessian) else {
             let zeros = vec![0.0; penalties.len()];
@@ -133,7 +133,7 @@ impl ActiveFace {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let directions = self.free.ncols();
-        let (_, joint_rank) = self.restrict(joint_root.view(), 0..self.free.nrows())?;
+        let joint_rank = self.restrict(joint_root.view(), 0..self.free.nrows())?.nrows();
         let (coefficients, nullity) =
             factor.edf_dimensions(directions, directions.saturating_sub(joint_rank) as f64);
         penalized_edf_bundle_within_bands(&traces, &bands, &bounds, &ranks, coefficients, nullity)

@@ -226,6 +226,11 @@ pub(super) fn penalty_block_traces(
     let mut traces = Vec::with_capacity(lambdas.len());
     let mut bands = Vec::with_capacity(lambdas.len());
     for (root, &lambda) in roots.zip(lambdas) {
+        if root.is_empty() {
+            traces.push(0.0);
+            bands.push(0.0);
+            continue;
+        }
         let (solution, solved_rhs, residual) = solve(&root)?;
         traces.push(lambda * (&solution * &root).sum());
         bands.push(
