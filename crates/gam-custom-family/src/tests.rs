@@ -578,8 +578,7 @@ fn quadratic_outer(
     beta: &Array1<f64>,
     project_hessian_logdet: bool,
 ) -> OuterObjectiveEvalResult {
-    let (mut specs, mut states, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
-    let mut per_block = Vec::new();
+    let (mut specs, mut states, mut per_block) = (Vec::new(), Vec::new(), Vec::new());
     let (mut start, mut first) = (0, 0);
     for (penalties, nullity) in blocks {
         let width = penalties[0].nrows();
@@ -593,7 +592,6 @@ fn quadratic_outer(
             ..spec_from_dense(&format!("surface {start}"), Array2::zeros((1, width)))
         });
         states.push(ParameterBlockState { beta: coefficients, eta: Array1::zeros(1) });
-        ranges.push((start, start + width));
         first += penalties.len();
         per_block.push(strengths);
         start += width;
@@ -610,7 +608,7 @@ fn quadratic_outer(
         beta,
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
-        &ranges,
+        &specs,
         project_hessian_logdet,
         EvalMode::ValueAndGradient,
         &options,
@@ -620,6 +618,20 @@ fn quadratic_outer(
         None,
     )
     .expect("the outer criterion of a quadratic likelihood")
+}
+
+/// A mode refused for its softest curvature says which block has to resolve it, and whether a
+/// penalty could (#4592).
+#[test]
+fn an_unresolved_direction_names_its_block_and_its_penalty_curvature_4592() {
+    let specs = [("time", 2), ("slope", 1)]
+        .map(|(name, width)| spec_from_dense(name, Array2::zeros((1, width))));
+    let penalty = Array2::from_diag(&array![2.0, 0.0, 0.0]);
+    let reading = |direction| unresolved_direction(&direction, &penalty, &specs);
+    let mixed = reading(array![0.6, 0.0, 0.8]);
+    assert!(mixed.contains("64 % in block `slope`") && mixed.ends_with("of 7.200e-1"), "{mixed}");
+    let alone = reading(array![0.0, 0.0, 2.0]);
+    assert!(alone.contains("100 % in block `slope`") && alone.ends_with("of 0.000e0"), "{alone}");
 }
 
 /// `½λ_k βᵀS_kβ + ½λ_k tr((H + S_λ)⁻¹S_k) − ½ ∂log|S_λ|₊/∂ρ_k` for a nonsingular `H + S_λ`, with

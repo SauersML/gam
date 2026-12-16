@@ -221,7 +221,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         hyper_layout.as_ref(),
         &inner,
     )?;
-    let ranges = block_param_ranges(specs);
     let mode = ModeCurvature::at(family, &inner, specs, options)?;
     let jeffreys = match inner.jeffreys.take() {
         Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
@@ -312,7 +311,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         &mode.beta,
         mode.likelihood,
         drifts,
-        &ranges,
+        specs,
         project_hessian_logdet,
         assembly_mode,
         options,
