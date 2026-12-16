@@ -8,7 +8,7 @@ two-sided number. This is the NB sibling of the closed #817 (Gamma): the fix is
 to build the edges from genuine equal-tailed NB quantiles (a moment-matched
 *continuous* surrogate is wrong here — it has no zero atom and over-covers the
 lower tail). See ``src/inference/predict/mod.rs`` (NB arm) and
-``negative_binomial_moment_matched_interval`` in ``src/inference/probability.rs``.
+``poisson_moment_matched_interval`` in ``src/inference/probability.rs``.
 """
 
 import numpy as np
