@@ -156,6 +156,40 @@ fn assert_null_smooth_is_uniform(family: &str, index: u64, draw: fn(f64, &mut St
     assert_uniform(family, &p_values, 0.001);
 }
 
+/// The two smooths have the same row in both tables.
+fn assert_same_table(what: &str, fits: [&StandardFitResult; 2], tolerance: f64) {
+    let [one, other] = fits
+        .map(|fit| smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default()));
+    assert_eq!([one.len(), other.len()], [2; 2], "{what}");
+    for (one, other) in one.iter().zip(&other) {
+        let [a, b] = [one, other].map(|row| {
+            let (statistic, p) = (row.chi_sq.expect("a statistic"), row.pvalue.expect("a p"));
+            [row.edf, row.ref_df, statistic, p]
+        });
+        for (a, b) in a.into_iter().zip(b) {
+            let gap = (a - b).abs();
+            assert!(gap <= tolerance * b.abs() + 1e-12, "{what}, {}: {a} and {b}", one.name);
+        }
+    }
+}
+
+#[test]
+fn the_unit_of_the_response_does_not_change_the_table() {
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut draw = || {
+        let (x1, x2) = (unit(&mut rng), unit(&mut rng));
+        [x1, x2, (6.0 * x1).sin() + 0.4 * x2 + normal(0.5, &mut rng)]
+    };
+    let rows: Vec<[f64; 3]> = (0..500).map(|_| draw()).collect();
+    let [one, large, small] = [1.0, 1e6, 1e-6].map(|unit| {
+        let rows: Vec<[f64; 3]> = rows.iter().map(|&[x1, x2, y]| [x1, x2, unit * y]).collect();
+        let data = columns(["x1", "x2", "y"], &rows);
+        fit_standard("y ~ s(x1) + s(x2)", &data, &config("gaussian"))
+    });
+    assert_same_table("1e6 y", [&large, &one], 1e-3);
+    assert_same_table("1e-6 y", [&small, &one], 1e-3);
+}
+
 /// The weights move the centers of the smooths, and no number of the table may depend on them.
 #[test]
 fn a_weight_and_equal_rows_give_the_same_table() {
@@ -180,21 +214,8 @@ fn a_weight_and_equal_rows_give_the_same_table() {
             (columns(["x1", "x2", "y", "w"], &weighted), with_weights),
             (columns(["x1", "x2", "y"], &single), config(family)),
         ]
-        .map(|(data, config)| {
-            let fit = fit_standard("y ~ s(x1) + s(x2)", &data, &config);
-            smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default())
-        });
-        assert_eq!([one.len(), other.len()], [2; 2], "{family}");
-        for (one, other) in one.iter().zip(&other) {
-            let [a, b] = [one, other].map(|row| {
-                let (statistic, p) = (row.chi_sq.expect("a statistic"), row.pvalue.expect("a p"));
-                [row.edf, row.ref_df, statistic, p]
-            });
-            for (a, b) in a.into_iter().zip(b) {
-                let gap = (a - b).abs();
-                assert!(gap <= 1e-5 * b.abs() + 1e-12, "{family}, {}: {a} and {b}", one.name);
-            }
-        }
+        .map(|(data, config)| fit_standard("y ~ s(x1) + s(x2)", &data, &config));
+        assert_same_table(family, [&one, &other], 1e-5);
     }
 }
 
