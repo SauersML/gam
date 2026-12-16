@@ -238,8 +238,7 @@ class _BaseGAMEstimator(BaseEstimator):
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "report() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a report() method"
+                "report() needs a model with one response; this one is multinomial"
             )
         return self.model_.report(path)
 
@@ -247,8 +246,7 @@ class _BaseGAMEstimator(BaseEstimator):
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "check() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a check() method"
+                "check() needs a model with one response; this one is multinomial"
             )
         return self.model_.check(X)
 

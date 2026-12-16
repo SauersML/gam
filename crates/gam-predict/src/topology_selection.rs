@@ -1,7 +1,7 @@
 //! Select a topology by fitting every candidate and ranking their evidence (#2899 P10).
 //!
-//! Each candidate fills the formula's `s(..., bs=auto)` term. When the fit has a
-//! latent block, that block is refitted on each candidate manifold as well.
+//! Each candidate fills the formula's `s(..., bs=auto)` term. The column of that term may be a
+//! latent coordinate, which then lives where the candidate's smooth does.
 //!
 //! The candidate loop, the per-candidate formula and request, the fits, the evidence each
 //! fitted model publishes and the ranking all happen here.
@@ -20,16 +20,13 @@ use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
 
 /// What a selection fits.
 pub struct TopologySelectionRequest<'a> {
-    /// The formula; its `s(..., bs=auto)` term, if any, is each candidate's to fill. A
+    /// The formula; its `s(..., bs=auto)` term is each candidate's to fill. A
     /// response column name alone stands for `response ~ s(<columns>, bs=auto)` over
     /// every column that the fit does not already use.
     pub formula: &'a str,
     /// The candidates by name. `None` is every named topology that takes the number of
     /// columns of the `bs=auto` term.
     pub candidates: Option<Vec<(String, TopologyCandidate)>>,
-    /// The latent block each candidate retopologizes: its `manifold` becomes the
-    /// candidate's name. `None` means the document's only latent, if it has one.
-    pub latent: Option<&'a str>,
     pub score_kind: TopologySelectionScoreKind,
     pub score_scale: TopologySelectionScoreScale,
     /// The scalar fit request document every candidate is fitted with.
@@ -119,22 +116,6 @@ fn candidate_evidence(
     })
 }
 
-/// The request document with `latent`'s manifold set to `manifold`.
-fn retopologized_document(
-    document: &serde_json::Map<String, serde_json::Value>,
-    latent: &str,
-    manifold: &str,
-) -> Result<String, String> {
-    let mut document = document.clone();
-    let entry = document
-        .get_mut("latent_coordinates")
-        .and_then(|latents| latents.get_mut(latent))
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| format!("topology selection latent {latent:?} not found"))?;
-    entry.insert("manifold".to_string(), serde_json::Value::String(manifold.to_string()));
-    serde_json::to_string(&document).map_err(|err| err.to_string())
-}
-
 /// Fit every candidate and rank their evidence.
 ///
 /// One complete converged fit per candidate: no screening pass and no survivor
@@ -145,48 +126,19 @@ pub fn select_topology(
     dataset: &EncodedDataset,
     request: TopologySelectionRequest<'_>,
 ) -> Result<TopologySelection, String> {
-    let document: serde_json::Map<String, serde_json::Value> = match request.config_json {
-        Some(raw) if !raw.trim().is_empty() => {
-            serde_json::from_str(raw).map_err(|err| format!("invalid fit config object: {err}"))?
-        }
-        _ => serde_json::Map::new(),
-    };
+    let config = gam_config::parse_fit_config_json(request.config_json)?;
     let formula = if request.formula.contains('~') {
         request.formula.to_string()
     } else {
-        let config = gam_config::parse_fit_config_json(request.config_json)?;
         auto_topology_formula(dataset, request.formula, &config)?
     };
-    let latents = document.get("latent_coordinates").and_then(serde_json::Value::as_object);
-    let latent = match (request.latent, latents) {
-        (None, Some(latents)) if latents.len() > 1 => {
-            return Err("topology selection has several latents; name the one to race".to_string());
-        }
-        (None, Some(latents)) => latents.keys().next().map(String::as_str),
-        (latent, _) => latent,
-    };
     let n_obs = dataset.values.nrows();
-    if let Some(latent) = latent {
-        let rows = document
-            .get("latent_coordinates")
-            .and_then(|latents| latents.get(latent))
-            .and_then(|entry| entry.get("n"))
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| format!("topology selection latent {latent:?} not found"))?;
-        if rows as usize != n_obs {
-            return Err(format!(
-                "topology selection latent {latent:?} has n={rows}, but data has {n_obs} rows"
-            ));
-        }
-    }
-    let auto = AutoSmooth::find(&formula)?;
-    if auto.is_none() && latent.is_none() {
-        return Err("a topology race needs an s(..., bs=auto) term in the formula".to_string());
-    }
+    let auto = AutoSmooth::find(&formula)?
+        .ok_or_else(|| "a topology race needs an s(..., bs=auto) term in the formula".to_string())?;
     let candidates = request.candidates.unwrap_or_else(|| {
         Topology::ALL
             .into_iter()
-            .filter(|topology| auto.as_ref().is_none_or(|term| topology.takes(term.columns())))
+            .filter(|topology| topology.takes(auto.columns()))
             .map(|topology| (topology.name().to_string(), TopologyCandidate::Named(topology)))
             .collect()
     });
@@ -196,10 +148,9 @@ pub fn select_topology(
             return Err(format!("two topology candidates have the name {name:?}"));
         }
     }
-    let minimum = if latent.is_some() { 1 } else { 2 };
-    if candidates.len() < minimum {
+    if candidates.len() < 2 {
         return Err(format!(
-            "a topology race needs at least {minimum} candidate(s), and it has {}",
+            "a topology race needs at least two candidates, and it has {}",
             candidates.len()
         ));
     }
@@ -207,20 +158,8 @@ pub fn select_topology(
     let mut fits = Vec::with_capacity(candidates.len());
     let mut fit_errors = Vec::new();
     for (name, candidate) in candidates {
-        let filled = match &auto {
-            Some(term) => term.fill(&candidate),
-            None => Ok(formula.clone()),
-        };
-        let prepared = filled.and_then(|formula| {
-            let config_json = match latent {
-                Some(latent) => Some(retopologized_document(&document, latent, &name)?),
-                None => request.config_json.map(str::to_string),
-            };
-            let config = gam_config::parse_fit_config_json(config_json.as_deref())?;
-            Ok((formula, config))
-        });
-        let (formula, config) = match prepared {
-            Ok(prepared) => prepared,
+        let formula = match auto.fill(&candidate) {
+            Ok(formula) => formula,
             Err(message) => {
                 outcomes.push(failure(
                     &name,

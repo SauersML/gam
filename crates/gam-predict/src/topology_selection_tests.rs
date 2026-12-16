@@ -27,7 +27,6 @@ fn request(candidates: serde_json::Value) -> TopologySelectionRequest<'static> {
     TopologySelectionRequest {
         formula: "y ~ s(theta, bs=auto, period=6.283185307179586)",
         candidates: serde_json::from_value(candidates).expect("the candidates"),
-        latent: None,
         score_kind: TopologySelectionScoreKind::Reml,
         score_scale: TopologySelectionScoreScale::Raw,
         config_json: None,

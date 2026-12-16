@@ -92,7 +92,6 @@ def select_topology(
     formula: str,
     candidates: Sequence[str] | Mapping[str, str | Smooth] | None = None,
     *,
-    latent: str | None = None,
     score: Literal["reml", "laml", "tk"] = "reml",
     score_scale: Literal["per_observation", "raw"] = "per_observation",
     **fit_options: Any,
@@ -114,9 +113,6 @@ def select_topology(
         ``"torus"``, ``"cylinder"``. Or a mapping from names of your own to
         those or to smooths from :mod:`gamfit.smooth`. The default is every
         named topology that takes the term's number of columns.
-    latent:
-        With ``latents=``, the latent whose manifold is raced: each candidate's
-        name becomes its ``manifold``. Needed only when there are several.
     score:
         ``"tk"`` adds the Tierney-Kadane null-space normalizer to the raw REML
         score, which matters when the candidates' null spaces differ in size.
@@ -149,7 +145,6 @@ def select_topology(
         score,
         score_scale,
         json.dumps(request),
-        latent,
     )
     failures = tuple(TopologyCandidateFailure(**failure) for failure in outcome["failures"])
     if not outcome["ranked"]:

@@ -1362,16 +1362,7 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
 ///
 /// Returns `{"ranked", "failures", "warnings"}`: each ranked candidate with its scores and
 /// its saved `model`, best first, and each failed one with the typed exception of its fit.
-#[pyfunction(signature = (
-    headers,
-    rows,
-    formula,
-    candidates_json,
-    score_kind,
-    score_scale,
-    config_json,
-    latent = None
-))]
+#[pyfunction]
 fn select_topology_table(
     py: Python<'_>,
     headers: Vec<String>,
@@ -1381,7 +1372,6 @@ fn select_topology_table(
     score_kind: &str,
     score_scale: &str,
     config_json: String,
-    latent: Option<String>,
 ) -> PyResult<Py<PyDict>> {
     use gam_predict::topology_selection::{TopologySelectionRequest, select_topology};
     rows.require_headers(&headers).map_err(py_value_error)?;
@@ -1398,7 +1388,6 @@ fn select_topology_table(
             TopologySelectionRequest {
                 formula: &formula,
                 candidates,
-                latent: latent.as_deref(),
                 score_kind,
                 score_scale,
                 config_json: Some(&config_json),
