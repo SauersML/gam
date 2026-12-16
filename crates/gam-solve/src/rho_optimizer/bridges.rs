@@ -761,6 +761,36 @@ pub(crate) fn cache_value_probe_result(
     }
 }
 
+/// Record an outer evaluation that returned no sample: its order, outcome, point and reason.
+///
+/// The reason is the whole content of a refused trial. `opt` answers a recoverable failure by
+/// shortening the step and keeps no cause, so a search that ends on refusals names no domain
+/// unless each one is written here (gam#2982, #3430).
+fn log_refused_eval(
+    order: &str,
+    bridge: &str,
+    started: std::time::Instant,
+    x: &Array1<f64>,
+    err: &ObjectiveEvalError,
+) {
+    let record = format!(
+        "[STAGE] outer eval end order={order} elapsed={:.3}s outcome={} ({bridge} bridge) theta={} reason={err}",
+        started.elapsed().as_secs_f64(),
+        if err.is_recoverable() { "recoverable" } else { "fatal" },
+        format_outer_theta(x),
+    );
+    log::debug!("{record}");
+    #[cfg(test)]
+    REFUSED_EVALS.with_borrow_mut(|records| records.push(record));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`log_refused_eval`] wrote on this thread. A test reads it here and not from the
+    /// `log` backend, which belongs to the first test in the process that installs one.
+    static REFUSED_EVALS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn value_probe_outcome_label(outcome: &CachedValueProbeOutcome) -> &'static str {
     match outcome {
         CachedValueProbeOutcome::Cost(_) => "cost",
@@ -1010,20 +1040,7 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                 );
             }
             Err(err) if err.is_recoverable() => {
-                // The REASON is the whole content of an infeasible probe. A
-                // line search that halves its step forever is diagnosable only
-                // if the log says WHICH domain the trial point left; without it
-                // the trail reads "outcome=recoverable" a hundred times and
-                // names nothing. `ObjectiveEvalError: Display` already carries
-                // the originating error's own message, so this costs one field.
-                log::debug!(
-                    "[STAGE] outer eval end order=Value elapsed={:.3}s outcome=recoverable trial_rho_distance={:.3e} (first-order bridge, eval={}) theta={} reason={}",
-                    stage_start.elapsed().as_secs_f64(),
-                    trial_rho_distance,
-                    self.first_order_evals,
-                    format_outer_theta(x),
-                    err,
-                );
+                log_refused_eval("Value", "first-order", stage_start, x, err);
                 if let Some(guard) = self.cost_stall.as_mut() {
                     // A refused probe has no value, so the linear model at the
                     // incumbent, the one the line search takes its sufficient
@@ -1132,14 +1149,7 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                     }
                 }
             }
-            Err(_err) => {
-                log::debug!(
-                    "[STAGE] outer eval end order=Value elapsed={:.3}s outcome=fatal trial_rho_distance={:.3e} (first-order bridge, eval={})",
-                    stage_start.elapsed().as_secs_f64(),
-                    trial_rho_distance,
-                    self.first_order_evals
-                );
-            }
+            Err(err) => log_refused_eval("Value", "first-order", stage_start, x, err),
         }
         result
     }
@@ -1200,26 +1210,10 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
                 Some(refusal) => Err(into_objective_error("outer eval failed", refusal)),
                 None => Ok(eval),
             });
-        // gam#2982: `opt`'s line searches evaluate the gradient at every trial
-        // that clears Armijo and answer a recoverable failure by halving the
-        // step, keeping only a `nonfinite_seen` flag. The reason survives only
-        // if it is written here, as `eval_cost` writes it for a value probe.
         let eval = match evaluated {
             Ok(eval) => eval,
             Err(err) => {
-                log::debug!(
-                    "[STAGE] outer eval end order=ValueAndGradient elapsed={:.3}s outcome={} trial_rho_distance={:.3e} (first-order bridge, eval={}) theta={} reason={}",
-                    stage_start.elapsed().as_secs_f64(),
-                    if err.is_recoverable() {
-                        "recoverable"
-                    } else {
-                        "fatal"
-                    },
-                    trial_rho_distance(self.last_value_grad_rho.as_ref(), x),
-                    self.first_order_evals,
-                    format_outer_theta(x),
-                    err,
-                );
+                log_refused_eval("ValueAndGradient", "first-order", stage_start, x, &err);
                 return Err(err);
             }
         };
@@ -2405,18 +2399,8 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
             self.decrement_verdict_config.is_some() || self.cost_stall.is_some(),
             || self.obj.eval_with_order(x, OuterEvalOrder::ValueGradientHessian),
         );
-        // The reason is the whole content of a refused trial: without it a trust
-        // region that raises its regularization on silent refusals leaves a trail
-        // of eval starts with no end and names no domain (#3430), as the operator
-        // bridge already records.
         let log_refusal = |err: &ObjectiveEvalError| {
-            log::debug!(
-                "[STAGE] outer eval end order=ValueGradientHessian elapsed={:.3}s outcome={} theta={} reason={}",
-                stage_start.elapsed().as_secs_f64(),
-                if err.is_recoverable() { "recoverable" } else { "fatal" },
-                format_outer_theta(x),
-                err,
-            );
+            log_refused_eval("ValueGradientHessian", "second-order", stage_start, x, err);
         };
         let eval = match evaluated {
             Ok(eval) => eval,
@@ -3212,16 +3196,7 @@ impl OperatorObjective for OuterOperatorBridge<'_> {
         {
             Ok(eval) => eval,
             Err(err) => {
-                // The reason is the whole content of a refused trial: without it
-                // a trust region that halves its radius on silent refusals leaves
-                // a trail of eval starts with no end and names no domain (#3430).
-                log::debug!(
-                    "[STAGE] outer eval end elapsed={:.3}s outcome={} (operator bridge) theta={} reason={}",
-                    stage_start.elapsed().as_secs_f64(),
-                    if err.is_recoverable() { "recoverable" } else { "fatal" },
-                    format_outer_theta(x),
-                    err,
-                );
+                log_refused_eval("ValueGradientHessian", "operator", stage_start, x, &err);
                 // A refused trial is judged by its step's model decrease once
                 // the trust region reports it, before the next evaluation
                 // (#3018).

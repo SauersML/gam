@@ -907,8 +907,8 @@ impl InvertedSpan {
             op.eigenvectors.select(ndarray::Axis(1), &active),
             active.iter().map(|&j| op.reg_eigenvalues[j]).collect(),
         );
-        if let Some(root_band) = op.root_band {
-            span.rounding_band = root_band * root_band;
+        if let Some(root) = &op.root {
+            span.rounding_band = root.band * root.band;
         }
         Some(span)
     }
