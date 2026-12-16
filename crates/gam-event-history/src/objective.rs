@@ -1,7 +1,7 @@
 //! Total derivatives of the reference-normalised likelihood.
 use super::*;
 use crate::scalar::{Rows, TANGENT_WIDTH, TRACE_WIDTH, Trace};
-use gam_model_api::families::custom_family::ExactNewtonJointHessianWorkspace;
+use gam_problem::custom_family::ExactNewtonJointHessianWorkspace;
 use gam_problem::EvalMode;
 use std::ops::Range;
 
@@ -515,7 +515,7 @@ mod tests {
     /// and never outlives the evaluation that raised it (#2627): evaluation k
     /// refuses, evaluation k + 1 succeeds, and an unrelated engine failure after
     /// them surfaces as a fit failure. At step 3 and log baseline 0 a loading of
-    /// 2 does not contract (ratio 1.302 in job 1186034), a loading of 1 does.
+    /// 2 does not contract (ratio 1.302), a loading of 1 does.
     #[test]
     fn reference_refusal_is_typed_and_never_outlives_its_evaluation_2627() {
         let (family, refusing) = single_event_on(2, 9, 1e-6, [0.0, 2.0]);
@@ -850,11 +850,11 @@ mod tests {
     /// it. Conditioning a node, `α_n = α_{n−1} L_n / Σ α_{n−1} L_n`, charges the
     /// numerator and the normalising sum apart where the error they share
     /// cancels, so the first-order bound doubles at every node while the
-    /// quotient's actual error grows about linearly: job 1250857
-    /// measured a node normaliser's bound at 4.5e-13, 1.1e-12, 2.25e-12,
+    /// quotient's actual error grows about linearly: a node normaliser's
+    /// bound was measured at 4.5e-13, 1.1e-12, 2.25e-12,
     /// 4.8e-12 and 9.8e-12 over five nodes. That is the tracker's looseness,
     /// not either route's error. At the nineteen nodes of nine Legendre points a
-    /// cell, the block route's bound (1.7e-5 at entry 0, job 1250136) exceeded
+    /// cell, the block route's bound (1.7e-5 at entry 0) exceeded
     /// its first refinement step (3.4e-6). The subject here has seven nodes,
     /// three points in each of its two cells and the event, which puts the
     /// bound about `2^12` lower. The node count is printed. The hazards are
@@ -1024,7 +1024,7 @@ mod tests {
     /// break an equality.
     #[test]
     fn the_computed_workspace_streams_the_block_sweep_curvature_2965() {
-        use gam_model_api::families::custom_family::{JointHessianSourcePreference, MaterializationIntent};
+        use gam_problem::custom_family::{JointHessianSourcePreference, MaterializationIntent};
         let (family, states) = wide_reference_family(16);
         let total = family.total_width();
         assert!(family.differentiates_the_computed_path());
@@ -1053,7 +1053,7 @@ mod tests {
         }
         assert_eq!(evaluation.log_likelihood, joint.log_likelihood);
         // The Newton direction takes the dense block sweep, the preference
-        // measured faster at p = 17 in job 1219149 (static atom, fixed λ). An
+        // measured faster at p = 17 (static atom, fixed λ). An
         // operator preference is measured again before it replaces this one.
         assert_eq!(
             workspace.hessian_source_preference_for_intent(MaterializationIntent::InnerSolve),

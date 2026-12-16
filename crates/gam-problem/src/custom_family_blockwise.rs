@@ -1,5 +1,5 @@
 //! Neutral blockwise custom-family contract primitives shared by the
-//! `CustomFamily` trait layer (`gam-model-api`) and the solver
+//! `CustomFamily` trait layer and the solver
 //! (`gam-solve`): the block-spec consistency validator and the
 //! exact-Newton outer-curvature payload.
 //!

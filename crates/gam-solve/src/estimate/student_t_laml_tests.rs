@@ -138,7 +138,7 @@ fn evaluate(
     let weights = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
     let config = RemlConfig::external(
-        gam_spec::GlmLikelihoodSpec::canonical(student_t_family(theta[1].exp(), theta[2].exp())),
+        gam_problem::GlmLikelihoodSpec::canonical(student_t_family(theta[1].exp(), theta[2].exp())),
         1e-12,
         false,
     );

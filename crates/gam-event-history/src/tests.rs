@@ -20,7 +20,7 @@ use super::predictor::EventHistoryPredictor;
 use super::marginal::{Evaluation, SubjectInputs, subject_marginal};
 use super::window::WindowSpec;
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
-use gam_model_api::families::custom_family::BlockwiseFitOptions;
+use gam_problem::custom_family::BlockwiseFitOptions;
 use gam_problem::ParameterBlockState;
 use gam_math::jet_scalar::{OneSeed, TwoSeed};
 use gam_math::nested_dual::JetField;
@@ -4641,7 +4641,7 @@ fn production_reference_grid_converges_to_the_survival_identity() {
 }
 
 /// The documented cohort (docs/event-history.md) fits under risk-set centring (#2627). The midpoint iteration's former
-/// fixed cap of twelve iterations with a literal 1e-10 refused it (job 1180863) where the map contracts; the stop is now
+/// fixed cap of twelve iterations with a literal 1e-10 refused it where the map contracts; the stop is now
 /// derived from the map's rounding band.
 #[test]
 fn reference_midpoint_resolves_the_documented_cohort_2627() {
@@ -4698,7 +4698,7 @@ fn reference_midpoint_resolves_the_documented_cohort_2627() {
 
 /// The reference midpoint step refuses exactly where its map does not contract (#2627). One once-only mark and one
 /// latent atom at log baseline 0 over six time units: at step 3 a loading of 2 makes successive changes of the midpoint
-/// shift grow (ratio 1.302 in job 1186034), while a loading of 1 contracts at the same step and a loading of 2
+/// shift grow (ratio 1.302), while a loading of 1 contracts at the same step and a loading of 2
 /// contracts at steps 1 and 0.5.
 #[test]
 fn reference_midpoint_refuses_only_a_step_that_does_not_contract_2627() {
@@ -4789,14 +4789,14 @@ fn reference_midpoint_derivative_channels_converge_with_the_value_2627() {
 
 /// Certifying an accepted candidate admits the candidate's converged fit as the
 /// ladder's first rung instead of solving the same objective again (#2627,
-/// #2986). The rank path's certification refit duplicated the candidate: job
-/// 1230177 spent 36.785 s and 36.359 s on the two, both ending at 6.513812e2.
+/// #2986). The rank path's certification refit duplicated the candidate:
+/// the two took 36.785 s and 36.359 s, both ending at 6.513812e2.
 ///
 /// The candidate is a rank-one model with a static frailty, the atom the rank
-/// path accepts on this cohort (job 1264849), pinned at the setting the ladder
+/// path accepts on this cohort, pinned at the setting the ladder
 /// starts from, as the rank path fits it. Nothing about the population
 /// surfaces is carried. Its fits take seconds. The same pin on a fitted rate
-/// took 401 s, 272 s of it the order-17 ladder (job 1333087), and pins nothing
+/// took 401 s, 272 s of it the order-17 ladder, and pins nothing
 /// more: every clause it reads is the static fixture's. The marks carry free `s(time)` smoothing
 /// strengths, so a ladder that re-solved would walk its own outer path from
 /// the reset strengths, to its own coefficients and solve counts; with none, a
@@ -5331,7 +5331,7 @@ fn spectral_oracle(
 /// The dynamic one-atom oracle's value and error: its value at (56 basis
 /// functions, 800 steps), with the error MEASURED as its change across three
 /// resolutions, both consecutive changes summed. At these resolutions both sit
-/// at the oracle's rounding floor (probe 1230171: 3.8e-14, then 6.3e-14), so
+/// at the oracle's rounding floor (3.8e-14, then 6.3e-14), so
 /// the finer one being the closer is not assumed.
 fn spectral_reference(rates: &[f64], loadings: &[f64; 3], kappa_per_time: f64, h: f64) -> ([f64; 4], [f64; 4]) {
     let coarse = spectral_oracle(rates, loadings, kappa_per_time, h, 40, 400);

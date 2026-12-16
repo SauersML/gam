@@ -21,7 +21,7 @@ use super::marginal::{
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
 use super::scalar::{Jet, Tangent, add_real, recip};
 use gam_custom_family::fit_custom_family;
-use gam_model_api::families::custom_family::{
+use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
 };
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
@@ -1256,7 +1256,7 @@ impl CustomFamily for EventHistoryFamily {
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Arc<dyn gam_model_api::families::custom_family::ExactNewtonJointHessianWorkspace>>, String> {
+    ) -> Result<Option<Arc<dyn gam_problem::custom_family::ExactNewtonJointHessianWorkspace>>, String> {
         if !self.inner_coefficient_hessian_hvp_available(specs) {
             return Ok(None);
         }

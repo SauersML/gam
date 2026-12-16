@@ -10,7 +10,7 @@
 //! reloaded model forecasts bit for bit what the fitting session did.
 //!
 //! The document is the shared saved-model envelope
-//! ([`gam_model_api::saved_model`]) of kind `event-history`, so a payload of
+//! ([`gam_problem::saved_model`]) of kind `event-history`, so a payload of
 //! another kind or version is refused there, typed, and never migrated. The
 //! reference population's designs are not in it, because they are derived:
 //! [`ReferenceTables::new`] rebuilds them from the profiles, the grid times and
@@ -28,7 +28,7 @@ use super::family::{
     reference_law, reference_normalisers,
 };
 use super::posterior::PosteriorDraws;
-use gam_model_api::saved_model::{
+use gam_problem::saved_model::{
     SavedModelError, read_saved_model_file, read_saved_model_text, saved_model_text,
     write_saved_model,
 };

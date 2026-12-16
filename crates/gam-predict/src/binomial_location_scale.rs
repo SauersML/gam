@@ -564,7 +564,7 @@ impl PredictableModel for BinomialLocationScalePredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_spec::StandardLink;
+    use gam_problem::StandardLink;
     use ndarray::array;
 
     /// The reported η is the standardized threshold `q0 = -η_t/σ`, so its SE

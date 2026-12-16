@@ -60,7 +60,7 @@ fn sas_config_at(epsilon: f64, log_delta: f64) -> RemlConfig {
     })
     .expect("SAS state at the probe point");
     RemlConfig::external(
-        gam_spec::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
+        gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
             ResponseFamily::Binomial,
             InverseLink::Sas(sas_state),
         )),
