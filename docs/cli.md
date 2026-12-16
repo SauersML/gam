@@ -73,7 +73,7 @@ gam fit train.csv 'Surv(entry, exit, event) ~ s(age) + bmi' \
 | `--survival-likelihood transformation|weibull|location-scale|marginal-slope|latent|latent-binary` | Survival likelihood mode. CLI default is `transformation`. |
 | `--baseline-target linear|weibull|gompertz|gompertz-makeham` | Parametric baseline target. |
 | `--baseline-scale`, `--baseline-shape`, `--baseline-rate`, `--baseline-makeham` | Baseline parameter seeds / fixed values where applicable. |
-| `--time-basis ispline|none` | Structural survival time basis. `linear` and `bspline` are rejected by the CLI. |
+| `--time-basis ispline|none` | Structural survival time basis. |
 | `--threshold-time-k N`, `--sigma-time-k N` | Enable time-varying threshold or scale tensor blocks. |
 | `--slope-time-k N` | Let the marginal-slope effect vary along follow-up: tensors the slope design against a B-spline margin in `log(time)`. |
 | `--slope-formula RHS`, `--z-column COLUMN` | Marginal-slope score-effect model. |

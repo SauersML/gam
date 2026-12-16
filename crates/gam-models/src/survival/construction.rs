@@ -30,7 +30,7 @@ use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, 
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
     BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
-    Sparse, bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
+    bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
     ispline_columns_varying_on, ispline_modelling_interval, ispline_value,
     ispline_value_and_first_derivative, quantile_knot_support,
 };
@@ -157,10 +157,6 @@ pub(crate) fn fitted_weibull_baseline_from_linear_time_beta(
 pub enum SurvivalTimeBasisConfig {
     None,
     Linear,
-    BSpline {
-        degree: usize,
-        knots: Array1<f64>,
-    },
     /// I-spline value rows on the `log(t)` axis with non-negative
     /// coefficients (`γ ≥ 0`) enforcing structural monotonicity of
     /// `q(t) = I_basis(log t) · γ`. This replaces the row-wise
@@ -1389,10 +1385,10 @@ pub fn parse_survival_time_basis_config(
                 keep_cols: Vec::new(),
             })
         }
-        "linear" | "bspline" => {
+        "linear" => {
             // Forward to the shared structural-basis check so error text
-            // stays consistent with every other call site. `linear` /
-            // `bspline` are not structural, so this always returns Err;
+            // stays consistent with every other call site. `linear` is
+            // not structural, so this always returns Err;
             // we map a (currently impossible) `Ok` to an explicit error
             // string instead of `unreachable!`, keeping the match total
             // without relying on a never-executes claim.
@@ -1534,37 +1530,27 @@ pub fn build_survival_time_basis(
             .min(dim_cap.max(1))
     }
 
-    /// Infer a survival time knot vector, reporting the PUBLIC basis degree
-    /// the returned vector can actually carry.
+    /// Knots for an I-spline baseline of `degree`, and the degree they carry.
     ///
-    /// `build_bspline_basis_1d` may auto-shrink the requested degree when the
-    /// data cannot support it (issue #340) -- with 4 rows a degree-4 clamped
-    /// vector is not constructible, so it silently returns a degree-3 one and
-    /// records that in `BasisMetadata::BSpline1D::degree`. Callers must be told,
-    /// or they will hand a shrunk vector to a consumer sized for the degree they
-    /// asked for.
-    fn infer_survival_time_knots_with_degree(
+    /// The I-spline of degree `d` needs the clamped knots of the B-splines of
+    /// degree `d + 1`, and `build_bspline_basis_1d` lowers that degree when the
+    /// data are too few for it (issue #340: 4 rows cannot carry degree 4).
+    fn infer_survival_time_knots(
         combined: &Array1<f64>,
-        knot_degree: usize,
-        validation_degree: usize,
+        degree: usize,
         num_internal_knots: usize,
-        basis_options: BasisOptions,
     ) -> Result<(Array1<f64>, usize), String> {
-        // Identifiability/termination guard: never request more baseline
-        // internal knots than the observed time resolution supports. See
-        // `data_capped_internal_knots` for the full rationale (a flat smoothing
-        // ridge on an over-parameterized baseline is what makes the survival
-        // location-scale exact-joint outer search fail to terminate).
-        let num_internal_knots =
-            data_capped_internal_knots(combined, validation_degree, num_internal_knots);
-
         let built = build_bspline_basis_1d(
             combined.view(),
             &BSplineBasisSpec {
-                degree: knot_degree,
+                degree: degree + 1,
                 penalty_order: 2,
                 knotspec: BSplineKnotSpec::Automatic {
-                    num_internal_knots,
+                    num_internal_knots: data_capped_internal_knots(
+                        combined,
+                        degree,
+                        num_internal_knots,
+                    ),
                     placement: gam_terms::basis::BSplineKnotPlacement::Quantile,
                     adaptive: false,
                 },
@@ -1575,59 +1561,12 @@ pub fn build_survival_time_basis(
             },
         )
         .map_err(|e| format!("failed to infer survival time knots: {e}"))?;
-        let (knots, built_degree) = match built.metadata {
-            BasisMetadata::BSpline1D { knots, degree, .. } => {
-                (knots, degree.unwrap_or(knot_degree))
+        match built.metadata {
+            BasisMetadata::BSpline1D { knots, degree: Some(carried), .. } if carried > 1 => {
+                Ok((knots, carried - 1))
             }
-            _ => {
-                return Err(
-                    "internal error: expected BSpline1D metadata for survival time basis"
-                        .to_string(),
-                );
-            }
-        };
-        // `knot_degree` is the clamped B-spline degree used to size
-        // the knot vector. `validation_degree` is the public basis
-        // degree passed to the final evaluator. They differ for
-        // I-splines because `create_basis(..., BasisOptions::i_spline())`
-        // internally raises the public degree by one to its working
-        // B-spline antiderivative degree. Validating with
-        // `knot_degree` here would raise a second time and reject the
-        // coherent knot vector we just inferred.
-        // The caller's two degrees differ by a fixed raise: `i_spline()`
-        // lifts the public degree to its working B-spline antiderivative
-        // degree, so `knot_degree == validation_degree + raise`. When the
-        // builder shrinks the vector, the public degree has to come down
-        // by the same raise or the two stop describing one geometry.
-        let raise = knot_degree.saturating_sub(validation_degree);
-        let effective_validation_degree = built_degree.saturating_sub(raise);
-        create_basis::<Dense>(
-            combined.view(),
-            KnotSource::Provided(knots.view()),
-            effective_validation_degree,
-            basis_options,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok((knots, effective_validation_degree))
-    }
-
-    /// Knot vector only, for the callers whose consumer degree is the one they
-    /// passed in (no i-spline raise, so a shrink cannot desynchronise anything).
-    fn infer_survival_time_knots(
-        combined: &Array1<f64>,
-        knot_degree: usize,
-        validation_degree: usize,
-        num_internal_knots: usize,
-        basis_options: BasisOptions,
-    ) -> Result<Array1<f64>, String> {
-        infer_survival_time_knots_with_degree(
-            combined,
-            knot_degree,
-            validation_degree,
-            num_internal_knots,
-            basis_options,
-        )
-        .map(|(knots, _)| knots)
+            _ => Err("the survival times are too few to carry an I-spline baseline".to_string()),
+        }
     }
 
     match cfg {
@@ -1676,75 +1615,6 @@ pub fn build_survival_time_basis(
                 keep_cols: None,
             })
         }
-        SurvivalTimeBasisConfig::BSpline {
-            degree,
-            knots,
-        } => {
-            let knotvec = if knots.is_empty() {
-                let num_internal_knots = infer_knots_if_needed.ok_or_else(|| {
-                    "internal error: bspline time basis requested without knot source".to_string()
-                })?;
-                let combined = survival_time_knot_input(&log_entry, &log_exit);
-                infer_survival_time_knots(
-                    &combined,
-                    degree,
-                    degree,
-                    num_internal_knots,
-                    BasisOptions::value(),
-                )?
-            } else {
-                knots
-            };
-
-            let spec = BSplineBasisSpec {
-                degree,
-                penalty_order: 2,
-                knotspec: BSplineKnotSpec::Provided(knotvec.clone()),
-                double_penalty: false,
-                identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
-                boundary_conditions: BSplineBoundaryConditions::default(),
-            };
-            let entry_basis = build_bspline_basis_1d(log_entry.view(), &spec)
-                .map_err(|e| format!("failed to build bspline entry basis: {e}"))?;
-            let exit_basis = build_bspline_basis_1d(log_exit.view(), &spec)
-                .map_err(|e| format!("failed to build bspline exit basis: {e}"))?;
-            let (mut derivative, _) = create_basis::<Sparse>(
-                log_exit.view(),
-                KnotSource::Provided(knotvec.view()),
-                degree,
-                BasisOptions::first_derivative(),
-            )
-            .map_err(|e| format!("failed to evaluate bspline derivative: {e}"))?;
-            let (pattern, values) = derivative.parts_mut();
-            for (value, &row) in values.iter_mut().zip(pattern.row_idx()) {
-                *value *= 1.0 / age_exit[row].max(SURVIVAL_TIME_FLOOR);
-            }
-            let x_derivative_time = DesignMatrix::Sparse(SparseDesignMatrix::new(derivative));
-
-            let nullspace_dims = entry_basis
-                .active_penalties
-                .iter()
-                .map(|penalty| penalty.nullity)
-                .collect();
-            let penalties = entry_basis
-                .active_penalties
-                .into_iter()
-                .map(|penalty| penalty.matrix)
-                .collect();
-
-            Ok(SurvivalTimeBuildOutput {
-                x_entry_time: entry_basis.design,
-                x_exit_time: exit_basis.design,
-                x_derivative_time,
-                nullspace_dims,
-                penalties,
-                basisname: "bspline".to_string(),
-                degree: Some(degree),
-                knots: Some(knotvec.to_vec()),
-                keep_cols: None,
-            })
-        }
         SurvivalTimeBasisConfig::ISpline {
             degree,
             knots,
@@ -1770,18 +1640,9 @@ pub fn build_survival_time_basis(
                     "internal error: ispline time basis requested without knot source".to_string()
                 })?;
                 let combined = survival_time_knot_input(&log_entry, &log_exit);
-                let (knotvec, effective_degree) = infer_survival_time_knots_with_degree(
-                    &combined,
-                    requested_bspline_degree,
-                    degree,
-                    num_internal_knots,
-                    BasisOptions::i_spline(),
-                )?;
-                let effective_bspline_degree =
-                    effective_degree.checked_add(1).ok_or_else(|| {
-                        "ispline degree overflow while building knot basis".to_string()
-                    })?;
-                (knotvec, effective_degree, effective_bspline_degree)
+                let (knotvec, degree) =
+                    infer_survival_time_knots(&combined, degree, num_internal_knots)?;
+                (knotvec, degree, degree + 1)
             } else {
                 (knots, degree, requested_bspline_degree)
             };
@@ -2233,14 +2094,6 @@ pub fn resolved_survival_time_basis_config_from_build(
     match basisname {
         "none" => Ok(SurvivalTimeBasisConfig::None),
         "linear" => Ok(SurvivalTimeBasisConfig::Linear),
-        "bspline" => Ok(SurvivalTimeBasisConfig::BSpline {
-            degree: degree.ok_or_else(|| "survival bspline basis is missing degree".to_string())?,
-            knots: Array1::from_vec(
-                knots
-                    .cloned()
-                    .ok_or_else(|| "survival bspline basis is missing knots".to_string())?,
-            ),
-        }),
         "ispline" => Ok(SurvivalTimeBasisConfig::ISpline {
             degree: degree.ok_or_else(|| "survival ispline basis is missing degree".to_string())?,
             knots: Array1::from_vec(
@@ -2429,28 +2282,6 @@ pub fn evaluate_survival_time_basis_row(
         // its location absorbed by the mean intercept. See the Linear arm of
         // `build_survival_time_basis`.
         SurvivalTimeBasisConfig::Linear => Ok(array![age.ln()]),
-        SurvivalTimeBasisConfig::BSpline { degree, knots, .. } => {
-            if knots.is_empty() {
-                return Err(
-                    "survival BSpline anchor evaluation requires resolved knot metadata"
-                        .to_string(),
-                );
-            }
-            let built = build_bspline_basis_1d(
-                log_age.view(),
-                &BSplineBasisSpec {
-                    degree: *degree,
-                    penalty_order: 2,
-                    knotspec: BSplineKnotSpec::Provided(knots.clone()),
-                    double_penalty: false,
-                    identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
-                    boundary_conditions: BSplineBoundaryConditions::default(),
-                },
-            )
-            .map_err(|e| format!("failed to evaluate survival bspline anchor row: {e}"))?;
-            Ok(built.design.to_dense().row(0).to_owned())
-        }
         SurvivalTimeBasisConfig::ISpline {
             degree,
             knots,

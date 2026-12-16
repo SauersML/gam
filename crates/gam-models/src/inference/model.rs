@@ -6165,29 +6165,6 @@ pub fn load_survival_time_basis_config_from_model(
     {
         "none" => Ok(SurvivalTimeBasisConfig::None),
         "linear" => Ok(SurvivalTimeBasisConfig::Linear),
-        "bspline" => {
-            let degree =
-                model
-                    .survival_time_degree
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "saved survival bspline model missing survival_time_degree"
-                            .to_string(),
-                    })?;
-            let knots = model.survival_time_knots.clone().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "saved survival bspline model missing survival_time_knots".to_string(),
-                }
-            })?;
-            if degree < 1 || knots.is_empty() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "saved survival bspline time basis metadata is invalid".to_string(),
-                });
-            }
-            Ok(SurvivalTimeBasisConfig::BSpline {
-                degree,
-                knots: Array1::from_vec(knots),
-            })
-        }
         "ispline" => {
             let degree =
                 model
