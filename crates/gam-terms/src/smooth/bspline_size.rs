@@ -6,9 +6,10 @@
 //! `λ∫(f″)²` is a functional of the curve, so every size of the term's nested
 //! chain poses the same prior to those data, and a size's restricted
 //! likelihood says how much of the signal its span can carry. The rows are
-//! banded, so one size costs `O(n)` once and `O(k)` per `λ`, and every size the
-//! data identify is scored, not only the next one: a tone no small span
-//! resolves shows no gain at all until the span that resolves it.
+//! banded, so one size costs `O(n)` once and `O(k)` per `λ`, and every size is
+//! scored, not only the next one: a tone no small span resolves shows no gain at
+//! all until the span that resolves it. A function no row sees costs a size
+//! nothing: it adds `ρ` to `ln|G + λS|`, which the rank of `S` takes away again.
 
 use super::SmoothBasisSpec;
 use crate::basis::{
@@ -67,10 +68,8 @@ pub fn needed_internal_knots(
     let mut previous: Option<Array1<f64>> = None;
     loop {
         let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
-        // A function no row sees ends the sizes these rows identify.
-        let Some((model, point)) = SizeModel::new(&x, &data, &knots, spec.degree)?
-            .and_then(|model| model.best_evidence().map(|point| (model, point)))
-        else {
+        let model = SizeModel::new(&x, &data, &knots, spec.degree)?;
+        let Some(point) = model.best_evidence() else {
             break;
         };
         let curve = model.curve(&point.beta);
@@ -229,14 +228,13 @@ struct Evidence {
 }
 
 impl SizeModel {
-    /// `x` ascends. `None` when a function of the basis has no weight in the
-    /// data.
+    /// `x` ascends.
     fn new(
         x: &Array1<f64>,
         data: &WorkingData<'_>,
         knots: &Array1<f64>,
         degree: usize,
-    ) -> Result<Option<Self>, BasisError> {
+    ) -> Result<Self, BasisError> {
         let basis = BsplineRows::new(knots.view(), degree, 0)?;
         let curvature = BsplineRows::new(knots.view(), degree, 2)?;
         let (size, width) = (basis.ncols(), basis.support());
@@ -270,16 +268,14 @@ impl SizeModel {
         }
 
         let gram = seen.gram();
-        let least_seen = gram.column(0).fold(f64::INFINITY, |least, &seen| least.min(seen));
-        if !(least_seen > 0.0) {
-            return Ok(None);
-        }
+        let seen_at_all = gram.column(0).into_iter().filter(|&&seen| seen > 0.0);
+        let least_seen = seen_at_all.fold(f64::INFINITY, |least, &seen| least.min(seen));
         let stiffest = penalty.gram().column(0).fold(0.0_f64, |most, &stiff| most.max(stiff));
         // A curve without its chord obeys `f(x)² ≤ (L³/48)∫(f″)²` on a range of
         // length `L`, so no direction outweighs its penalty beyond the upper edge.
         let range = knots[size] - knots[degree];
         let last_step = (knots[size + degree - 1] - knots[size - 1]) / degree as f64;
-        Ok(Some(Self {
+        Ok(Self {
             first,
             stretches,
             seen,
@@ -292,7 +288,7 @@ impl SizeModel {
                 (data.weights.sum() * range.powi(3) / 48.0).ln() - log_gradient_resolution(),
             ),
             normalizer: 2.0 * last_step.ln() - penalty.log_det(size - 2),
-        }))
+        })
     }
 
     fn curve(&self, beta: &Array1<f64>) -> Array1<f64> {
@@ -303,7 +299,8 @@ impl SizeModel {
             .collect()
     }
 
-    /// `None` where the working response leaves no scale to profile.
+    /// `None` where the working response leaves no scale to profile, or the rows
+    /// do not determine a straight line.
     fn evidence(&self, rho: f64) -> Option<Evidence> {
         let (size, width) = self.gram.dim();
         let penalty_rank = size as f64 - 2.0;
@@ -333,9 +330,13 @@ impl SizeModel {
             None => freedom * (scale.ln() + 1.0),
         };
         let log_det = stacked.log_det(size);
+        let value = 0.5 * (misfit_term + log_det - penalty_rank * rho + self.normalizer);
+        if !value.is_finite() {
+            return None;
+        }
         Some(Evidence {
             rho,
-            value: 0.5 * (misfit_term + log_det - penalty_rank * rho + self.normalizer),
+            value,
             penalized: size as f64 - unpenalized,
             roughness: self
                 .bending
@@ -404,8 +405,7 @@ mod tests {
     }
 
     fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
-        let model = SizeModel::new(x, data, &knots(x, size), DEGREE).expect("valid knots");
-        model.expect("every function is seen")
+        SizeModel::new(x, data, &knots(x, size), DEGREE).expect("valid knots")
     }
 
     /// With all weight on the penalty every size fits the same straight line
@@ -502,19 +502,12 @@ mod tests {
         }
     }
 
-    /// 200 cycles in noise of a third of their power: no size below two knots
-    /// per cycle shows a gain, and the line's evidence there has to stay exact
-    /// for the search to get past them.
+    /// 200 cycles over the range in noise of a third of their power: no size below
+    /// two knots per cycle shows a gain, and the line's evidence there has to stay
+    /// exact for the search to get past them. The second time one far row
+    /// stretches the range, and most functions of every size see nothing.
     #[test]
     fn a_tone_far_beyond_the_first_size_is_found() {
-        let x = covariate(6000);
-        let noise = |i: usize| (0.618_033_988_749_895 * (i * i) as f64).fract();
-        let response = Array1::from_shape_fn(x.len(), |i| {
-            let turn = std::f64::consts::TAU;
-            (turn * 200.0 * x[i]).sin() + 0.85 * (turn * noise(i)).sin()
-        });
-        let weights = Array1::ones(x.len());
-        let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
         let basis = SmoothBasisSpec::BSpline1D {
             feature_col: 0,
             spec: BSplineBasisSpec {
@@ -531,8 +524,21 @@ mod tests {
                 boundary_conditions: Default::default(),
             },
         };
-        let values = x.view().insert_axis(Axis(1));
-        let needed = needed_internal_knots(&basis, values, 700, &data, 0.02).expect("a valid basis");
-        assert!(needed.is_some_and(|needed| needed >= 400), "{needed:?}");
+        let noise = |i: usize| (0.618_033_988_749_895 * (i * i) as f64).fract();
+        for range in [1.0, 10.0] {
+            let mut x = covariate(6000);
+            x[5999] = range;
+            let response = Array1::from_shape_fn(x.len(), |i| {
+                let turn = std::f64::consts::TAU;
+                (turn * 200.0 * x[i] / range).sin() + 0.85 * (turn * noise(i)).sin()
+            });
+            let weights = Array1::ones(x.len());
+            let data =
+                WorkingData { response: response.view(), weights: weights.view(), scale: None };
+            let values = x.view().insert_axis(Axis(1));
+            let needed =
+                needed_internal_knots(&basis, values, 700, &data, 0.02).expect("a valid basis");
+            assert!(needed.is_some_and(|needed| needed >= 400), "range {range}: {needed:?}");
+        }
     }
 }
