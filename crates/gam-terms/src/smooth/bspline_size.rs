@@ -18,10 +18,8 @@ use crate::basis::{
 };
 use gam_math::special::gauss_legendre;
 use gam_problem::log_gradient_resolution;
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
-
-/// The upper band of a matrix: `[[i, j]]` holds entry `(i, i + j)`.
-type Band = Array2<f64>;
+use ndarray::{Array1, ArrayView1, ArrayView2, Axis, s};
+use rayon::prelude::*;
 
 /// The working data of one smooth.
 pub struct WorkingData<'a> {
@@ -51,7 +49,8 @@ pub fn needed_internal_knots(
     let BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } = &spec.knotspec else {
         return Ok(None);
     };
-    if spec.penalty_order != 2 || !matches!(spec.boundary, OneDimensionalBoundary::Open) {
+    let open = matches!(spec.boundary, OneDimensionalBoundary::Open);
+    if spec.penalty_order != 2 || spec.degree < 2 || !open {
         return Ok(None);
     }
     let x = values.column(*feature_col);
@@ -61,20 +60,23 @@ pub fn needed_internal_knots(
     let (x, response, weights) = (sorted(x), sorted(data.response), sorted(data.weights));
     let data =
         WorkingData { response: response.view(), weights: weights.view(), scale: data.scale };
-    let mut size = *num_internal_knots;
-    let mut needed = size;
-    let mut run_start = size;
+    let next = |&size: &usize| Some(refined_internal_knots(size)).filter(|&next| next <= limit);
+    let sizes: Vec<usize> = std::iter::successors(Some(*num_internal_knots), next).collect();
+    let optima = sizes
+        .par_iter()
+        .map(|&size| {
+            let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
+            let model = SizeModel::new(&x, &data, knots, spec.degree);
+            Ok(model.best_evidence().map(|point| (model.curve(&x, &point.beta), point)))
+        })
+        .collect::<Result<Vec<_>, BasisError>>()?;
+    let (mut needed, mut run_start) = (sizes[0], sizes[0]);
     let mut best = f64::INFINITY;
-    let mut previous: Option<Array1<f64>> = None;
-    loop {
-        let knots = automatic_knot_vector(x.view(), size, *placement, spec.degree)?;
-        let model = SizeModel::new(&x, &data, &knots, spec.degree);
-        let Some(point) = model.best_evidence() else {
-            break;
-        };
-        let curve = model.curve(&point.beta);
+    let mut previous: Option<&Array1<f64>> = None;
+    // The first size without a finite evidence ends the chain.
+    for (&size, (curve, point)) in sizes.iter().zip(optima.iter().map_while(Option::as_ref)) {
         let step = previous.map_or(f64::INFINITY, |previous| {
-            let moved = &curve - &previous;
+            let moved = curve - previous;
             (&moved * &moved * data.weights).sum()
         });
         if step > negligible * point.scale * (point.beta.len() as f64 - point.penalized) {
@@ -85,10 +87,6 @@ pub fn needed_internal_knots(
             needed = run_start;
         }
         previous = Some(curve);
-        size = refined_internal_knots(size);
-        if size > limit {
-            break;
-        }
     }
     Ok(Some(needed))
 }
@@ -97,62 +95,63 @@ pub fn needed_internal_knots(
 /// sum of their squares. That sum itself is never formed: `G + λS` loses `G` to
 /// rounding long before `λ` turns the curve into its straight line.
 struct Triangle {
-    band: Band,
+    /// The entries a row has from its diagonal on.
+    width: usize,
+    /// `R`, row after row.
+    band: Vec<f64>,
     /// The rotated responses.
-    rhs: Array1<f64>,
+    rhs: Vec<f64>,
     /// The squared part of the responses that no coefficient reaches.
     misfit: f64,
-    row: Vec<f64>,
 }
 
 impl Triangle {
     fn zeros(size: usize, width: usize) -> Self {
-        Self {
-            band: Band::zeros((size, width)),
-            rhs: Array1::zeros(size),
-            misfit: 0.0,
-            row: vec![0.0; width],
-        }
+        Self { width, band: vec![0.0; size * width], rhs: vec![0.0; size], misfit: 0.0 }
     }
 
-    /// Add a row whose nonzero stretch starts at column `first`. Rows come in
-    /// the order of `first`, so the triangle holds nothing right of this
-    /// stretch and `width` rotations use the row up.
-    fn push(&mut self, first: usize, stretch: impl Iterator<Item = f64>, mut response: f64) {
-        for (entry, value) in self.row.iter_mut().zip(stretch) {
-            *entry = value;
-        }
-        for column in first..(first + self.row.len()).min(self.rhs.len()) {
-            let mut kept = self.band.row_mut(column);
-            let lead = self.row[0];
-            if lead != 0.0 {
-                let length = kept[0].hypot(lead);
+    fn row(&self, row: usize) -> &[f64] {
+        &self.band[row * self.width..][..self.width]
+    }
+
+    /// Add a row whose nonzero stretch `entries` starts at column `first`, and
+    /// leave `entries` zero. Rows come in the order of `first`, so the triangle
+    /// holds nothing right of this stretch and `width` rotations use the row up.
+    fn push(&mut self, first: usize, entries: &mut [f64], mut response: f64) {
+        let width = self.width;
+        let rows = self.band[first * width..].chunks_exact_mut(width);
+        for (kept, rhs) in rows.zip(&mut self.rhs[first..]).take(width) {
+            let lead = entries[0];
+            // Below this the square loses digits, and the entry is nothing
+            // beside the rounding of any other.
+            if lead * lead >= f64::MIN_POSITIVE {
+                let length = (kept[0] * kept[0] + lead * lead).sqrt();
                 let (cos, sin) = (kept[0] / length, lead / length);
                 let rotate = |kept: &mut f64, entry: &mut f64| {
                     (*kept, *entry) = (cos * *kept + sin * *entry, cos * *entry - sin * *kept);
                 };
-                kept.iter_mut().zip(&mut self.row).for_each(|(kept, entry)| rotate(kept, entry));
-                rotate(&mut self.rhs[column], &mut response);
+                kept.iter_mut().zip(&mut *entries).for_each(|(kept, entry)| rotate(kept, entry));
+                rotate(rhs, &mut response);
             }
-            self.row[0] = 0.0;
-            self.row.rotate_left(1);
+            entries.copy_within(1.., 0);
+            entries[width - 1] = 0.0;
         }
         self.misfit += response * response;
     }
 
     /// `ln` of the determinant of the leading `size` rows and columns of `RᵀR`.
     fn log_det(&self, size: usize) -> f64 {
-        2.0 * self.band.slice(s![..size, 0]).mapv(f64::ln).sum()
+        2.0 * self.band.chunks_exact(self.width).take(size).map(|row| row[0].ln()).sum::<f64>()
     }
 
-    /// `RᵀR`.
-    fn gram(&self) -> Band {
-        let (size, width) = self.band.dim();
-        let mut gram = Band::zeros((size, width));
-        for (row, entries) in self.band.outer_iter().enumerate() {
+    /// The upper band of `RᵀR`, stored like `R`.
+    fn gram(&self) -> Vec<f64> {
+        let (size, width) = (self.rhs.len(), self.width);
+        let mut gram = vec![0.0; self.band.len()];
+        for (row, entries) in self.band.chunks_exact(width).enumerate() {
             for a in 0..width.min(size - row) {
                 for b in a..width {
-                    gram[[row + a, b - a]] += entries[a] * entries[b];
+                    gram[(row + a) * width + b - a] += entries[a] * entries[b];
                 }
             }
         }
@@ -160,45 +159,50 @@ impl Triangle {
     }
 
     /// `R⁻¹` times the rotated responses.
-    fn solve(&self) -> Array1<f64> {
-        let (size, width) = self.band.dim();
+    fn solve(&self) -> Vec<f64> {
         let mut x = self.rhs.clone();
-        for i in (0..size).rev() {
-            let known: f64 = (1..width.min(size - i)).map(|j| self.band[[i, j]] * x[i + j]).sum();
-            x[i] = (x[i] - known) / self.band[[i, 0]];
+        for i in (0..x.len()).rev() {
+            let row = self.row(i);
+            let known: f64 = row[1..].iter().zip(&x[i + 1..]).map(|(entry, x)| entry * x).sum();
+            x[i] = (x[i] - known) / row[0];
         }
         x
     }
 
-    /// The band of `(RᵀR)⁻¹`, by Takahashi's recurrence from the last row.
-    fn selected_inverse(&self) -> Band {
-        let (size, width) = self.band.dim();
-        let mut inverse = Band::zeros((size, width));
+    /// `tr((RᵀR)⁻¹G)` for the upper band of `G`. Takahashi's recurrence gives
+    /// the band of the inverse from the last row up.
+    fn trace_of_inverse_times(&self, gram: &[f64]) -> f64 {
+        let (size, width) = (self.rhs.len(), self.width);
+        let mut inverse = vec![0.0; self.band.len()];
+        let mut trace = 0.0;
         for row in (0..size).rev() {
+            let entries = self.row(row);
             let right = width.min(size - row);
             for j in (0..right).rev() {
                 let known: f64 = (1..right)
-                    .map(|k| self.band[[row, k]] * inverse[[row + j.min(k), j.abs_diff(k)]])
+                    .map(|k| entries[k] * inverse[(row + j.min(k)) * width + j.abs_diff(k)])
                     .sum();
-                let diagonal = if j == 0 { self.band[[row, 0]].recip() } else { 0.0 };
-                inverse[[row, j]] = (diagonal - known) / self.band[[row, 0]];
+                let diagonal = if j == 0 { entries[0].recip() } else { 0.0 };
+                let entry = (diagonal - known) / entries[0];
+                inverse[row * width + j] = entry;
+                let both_halves = if j == 0 { 1.0 } else { 2.0 };
+                trace += both_halves * entry * gram[row * width + j];
             }
         }
-        inverse
+        trace
     }
 }
 
 /// One size of a chain against the working data.
 struct SizeModel {
-    /// The first column of each row's nonzero stretch, and the stretches.
-    first: Vec<usize>,
-    stretches: Array2<f64>,
+    knots: Array1<f64>,
+    degree: usize,
     /// The weighted rows with their responses, and `G = BᵀWB`.
     seen: Triangle,
-    gram: Band,
-    /// `[[c, .., ..]]`: rows over the columns from `c` whose squares sum to the
-    /// penalty of span `c`.
-    bending: Array3<f64>,
+    gram: Vec<f64>,
+    /// A root of the penalty. Its last two rows are zero but for rounding, the
+    /// straight lines being free, and are left out.
+    bending: Triangle,
     observations: f64,
     fixed_scale: Option<f64>,
     /// The range of `ρ` outside which the penalty is nothing or everything.
@@ -224,103 +228,101 @@ struct Evidence {
     roughness: f64,
     /// `φ`: fixed, or profiled and then increasing in `ρ`.
     scale: f64,
-    beta: Array1<f64>,
+    beta: Vec<f64>,
 }
 
 impl SizeModel {
     /// `x` ascends.
-    fn new(
-        x: &Array1<f64>,
-        data: &WorkingData<'_>,
-        knots: &Array1<f64>,
-        degree: usize,
-    ) -> Self {
+    fn new(x: &Array1<f64>, data: &WorkingData<'_>, knots: Array1<f64>, degree: usize) -> Self {
         let (size, width) = (knots.len() - degree - 1, degree + 1);
         let mut scratch = BasisEvalScratch::new(degree);
-        let mut evaluate = |at: f64, kind: BasisEvalKind, values: &mut [f64]| {
-            evaluate_splines_sparsewith_kind(at, degree, knots.view(), kind, values, &mut scratch)
+        let mut evaluate = |at, knots: ArrayView1<'_, f64>, kind, scale: f64, row: &mut [f64]| {
+            let first =
+                evaluate_splines_sparsewith_kind(at, degree, knots, kind, row, &mut scratch);
+            row.iter_mut().for_each(|value| *value *= scale);
+            first
         };
-        let mut values = vec![0.0; width];
+        let mut row = vec![0.0; width];
 
-        let mut first = Vec::with_capacity(x.len());
-        let mut stretches = Array2::zeros((x.len(), width));
         let mut seen = Triangle::zeros(size, width);
-        for (row, mut stretch) in stretches.outer_iter_mut().enumerate() {
-            let column = evaluate(x[row], BasisEvalKind::Basis, &mut values);
-            let root = data.weights[row].sqrt();
-            seen.push(column, values.iter().map(|value| root * value), root * data.response[row]);
-            stretch.assign(&ArrayView1::from(&values));
-            first.push(column);
+        for ((&x, &weight), &response) in x.iter().zip(data.weights).zip(data.response) {
+            let root = weight.sqrt();
+            let first = evaluate(x, knots.view(), BasisEvalKind::Basis, root, &mut row);
+            seen.push(first, &mut row, root * response);
         }
 
         // `(f″)²` has degree `2(degree − 2)` on a span, which this rule
-        // integrates exactly.
+        // integrates exactly. The functions that reach a span end within these
+        // knots, so a row costs the same at every size.
         let (nodes, node_weights) = gauss_legendre(degree - 1);
-        let mut bending = Array3::zeros((size - degree, nodes.len(), width));
-        let mut penalty = Triangle::zeros(size, width);
-        for (span, mut rows) in bending.outer_iter_mut().enumerate() {
-            let (left, right) = (knots[span + degree], knots[span + degree + 1]);
-            let (center, half) = (0.5 * (left + right), 0.5 * (right - left));
-            for (at, mut row) in rows.outer_iter_mut().enumerate() {
-                evaluate(center + half * nodes[at], BasisEvalKind::SecondDerivative, &mut values);
-                row.assign(&ArrayView1::from(&values));
-                row *= (half * node_weights[at]).sqrt();
-                penalty.push(span, row.iter().copied(), 0.0);
+        let mut bending = Triangle::zeros(size, width);
+        for span in 0..size - degree {
+            let own = knots.slice(s![span..=span + 2 * degree + 1]);
+            let (center, half) =
+                (0.5 * (own[degree] + own[degree + 1]), 0.5 * (own[degree + 1] - own[degree]));
+            for (node, weight) in nodes.iter().zip(&node_weights) {
+                let (at, root) = (center + half * node, (half * weight).sqrt());
+                evaluate(at, own, BasisEvalKind::SecondDerivative, root, &mut row);
+                bending.push(span, &mut row, 0.0);
             }
         }
 
         let gram = seen.gram();
-        let seen_at_all = gram.column(0).into_iter().filter(|&&seen| seen > 0.0);
-        let least_seen = seen_at_all.fold(f64::INFINITY, |least, &seen| least.min(seen));
-        let stiffest = penalty.gram().column(0).fold(0.0_f64, |most, &stiff| most.max(stiff));
+        let diagonal = |band: &[f64]| band.iter().copied().step_by(width).collect::<Vec<f64>>();
+        let seen_at_all = diagonal(&gram).into_iter().filter(|&seen| seen > 0.0);
+        let least_seen = seen_at_all.fold(f64::INFINITY, f64::min);
+        let stiffest = diagonal(&bending.gram()).into_iter().fold(0.0, f64::max);
         // A curve without its chord obeys `f(x)² ≤ (L³/48)∫(f″)²` on a range of
         // length `L`, so no direction outweighs its penalty beyond the upper edge.
         let range = knots[size] - knots[degree];
         let last_step = (knots[size + degree - 1] - knots[size - 1]) / degree as f64;
         Self {
-            first,
-            stretches,
             seen,
             gram,
-            bending,
             observations: data.weights.iter().filter(|weight| **weight > 0.0).count() as f64,
             fixed_scale: data.scale,
             domain: (
                 (least_seen / stiffest).ln() + log_gradient_resolution(),
                 (data.weights.sum() * range.powi(3) / 48.0).ln() - log_gradient_resolution(),
             ),
-            normalizer: 2.0 * last_step.ln() - penalty.log_det(size - 2),
+            normalizer: 2.0 * last_step.ln() - bending.log_det(size - 2),
+            bending,
+            knots,
+            degree,
         }
     }
 
-    fn curve(&self, beta: &Array1<f64>) -> Array1<f64> {
-        self.first
-            .iter()
-            .zip(self.stretches.outer_iter())
-            .map(|(&first, stretch)| stretch.dot(&beta.slice(s![first..first + stretch.len()])))
-            .collect()
+    fn curve(&self, x: &Array1<f64>, beta: &[f64]) -> Array1<f64> {
+        let mut scratch = BasisEvalScratch::new(self.degree);
+        let mut row = vec![0.0; self.degree + 1];
+        let (degree, knots, kind) = (self.degree, self.knots.view(), BasisEvalKind::Basis);
+        let mut at = |x: f64| {
+            let first =
+                evaluate_splines_sparsewith_kind(x, degree, knots, kind, &mut row, &mut scratch);
+            row.iter().zip(&beta[first..]).map(|(value, beta)| value * beta).sum::<f64>()
+        };
+        x.iter().map(|&x| at(x)).collect()
     }
 
     /// `None` where the working response leaves no scale to profile, or the rows
     /// do not determine a straight line.
     fn evidence(&self, rho: f64) -> Option<Evidence> {
-        let (size, width) = self.gram.dim();
+        let (size, width) = (self.seen.rhs.len(), self.seen.width);
         let penalty_rank = size as f64 - 2.0;
         let root = (0.5 * rho).exp();
         let mut stacked = Triangle::zeros(size, width);
+        let mut row = vec![0.0; width];
         for column in 0..size {
-            let seen = self.seen.band.row(column);
-            stacked.push(column, seen.iter().copied(), self.seen.rhs[column]);
-            if column < self.bending.len_of(Axis(0)) {
-                for bend in self.bending.index_axis(Axis(0), column).outer_iter() {
-                    stacked.push(column, bend.iter().map(|value| root * value), 0.0);
-                }
+            row.copy_from_slice(self.seen.row(column));
+            stacked.push(column, &mut row, self.seen.rhs[column]);
+            if column < size - 2 {
+                let bend = self.bending.row(column);
+                row.iter_mut().zip(bend).for_each(|(entry, bend)| *entry = root * bend);
+                stacked.push(column, &mut row, 0.0);
             }
         }
         let beta = stacked.solve();
-        let inverse = stacked.selected_inverse();
-        let unpenalized = 2.0 * (&inverse * &self.gram).sum()
-            - inverse.column(0).dot(&self.gram.column(0));
+        let unpenalized = stacked.trace_of_inverse_times(&self.gram);
         let misfit = self.seen.misfit + stacked.misfit;
         let freedom = self.observations - 2.0;
         let scale = self.fixed_scale.unwrap_or(misfit / freedom);
@@ -340,13 +342,10 @@ impl SizeModel {
             rho,
             value,
             penalized: size as f64 - unpenalized,
-            roughness: self
-                .bending
-                .outer_iter()
-                .enumerate()
-                .map(|(span, rows)| {
-                    let bend = rows.dot(&beta.slice(s![span..span + width]));
-                    bend.dot(&bend)
+            roughness: (0..size - 2)
+                .map(|row| {
+                    let bend = self.bending.row(row).iter().zip(&beta[row..]);
+                    bend.map(|(entry, beta)| entry * beta).sum::<f64>().powi(2)
                 })
                 .sum(),
             scale,
@@ -360,7 +359,7 @@ impl SizeModel {
     /// cell's two ends, so a cell is dropped once it provably holds nothing
     /// better and halved otherwise.
     fn best_evidence(&self) -> Option<Evidence> {
-        let penalty_rank = self.gram.nrows() as f64 - 2.0;
+        let penalty_rank = self.seen.rhs.len() as f64 - 2.0;
         let resolution = 0.5 / self.observations;
         let slope = |lambda_at: &Evidence, curve_at: &Evidence, trace_at: &Evidence| {
             0.5 * (lambda_at.rho.exp() * curve_at.roughness / curve_at.scale + trace_at.penalized
@@ -369,21 +368,29 @@ impl SizeModel {
         let mut points = vec![self.evidence(self.domain.0)?, self.evidence(self.domain.1)?];
         let mut best = if points[1].value < points[0].value { 1 } else { 0 };
         let mut cells = vec![(0, 1)];
-        while let Some((left, right)) = cells.pop() {
-            let (a, b) = (&points[left], &points[right]);
-            let width = b.rho - a.rho;
-            let floor = (a.value + width * slope(a, b, a).min(0.0))
-                .max(b.value - width * slope(b, a, b).max(0.0));
-            if floor >= points[best].value - resolution {
-                continue;
+        while !cells.is_empty() {
+            let bar = points[best].value - resolution;
+            cells.retain(|&(left, right)| {
+                let (a, b) = (&points[left], &points[right]);
+                let width = b.rho - a.rho;
+                let floor = (a.value + width * slope(a, b, a).min(0.0))
+                    .max(b.value - width * slope(b, a, b).max(0.0));
+                floor < bar
+            });
+            let middle = |&(left, right): &(usize, usize)| {
+                self.evidence(0.5 * (points[left].rho + points[right].rho))
+            };
+            let middles = cells.par_iter().map(middle).collect::<Option<Vec<Evidence>>>()?;
+            let mut halves = Vec::with_capacity(2 * cells.len());
+            for ((left, right), middle) in cells.into_iter().zip(middles) {
+                let at = points.len();
+                if middle.value < points[best].value {
+                    best = at;
+                }
+                points.push(middle);
+                halves.extend([(left, at), (at, right)]);
             }
-            let middle = self.evidence(0.5 * (a.rho + b.rho))?;
-            points.push(middle);
-            let middle = points.len() - 1;
-            if points[middle].value < points[best].value {
-                best = middle;
-            }
-            cells.extend([(left, middle), (middle, right)]);
+            cells = halves;
         }
         Some(points.swap_remove(best))
     }
@@ -395,6 +402,7 @@ mod tests {
     use crate::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotPlacement};
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
+    use ndarray::Array2;
 
     const DEGREE: usize = 3;
 
@@ -407,7 +415,7 @@ mod tests {
     }
 
     fn model(x: &Array1<f64>, data: &WorkingData<'_>, size: usize) -> SizeModel {
-        SizeModel::new(x, data, &knots(x, size), DEGREE)
+        SizeModel::new(x, data, knots(x, size), DEGREE)
     }
 
     /// With all weight on the penalty every size fits the same straight line
@@ -440,16 +448,27 @@ mod tests {
         let weights = x.mapv(|x| 1.0 + x);
         let data = WorkingData { response: response.view(), weights: weights.view(), scale: None };
         let (knots, model) = (knots(&x, 8), model(&x, &data, 8));
-        let (size, rho) = (model.gram.nrows(), -3.0_f64);
+        let (size, rho) = (model.seen.rhs.len(), -3.0_f64);
+        let mut scratch = BasisEvalScratch::new(DEGREE);
+        let mut functions = |at: f64, kind: BasisEvalKind| {
+            let (mut row, knots) = ([0.0; DEGREE + 1], knots.view());
+            let first =
+                evaluate_splines_sparsewith_kind(at, DEGREE, knots, kind, &mut row, &mut scratch);
+            Array1::from_shape_fn(size, |i| row.get(i.wrapping_sub(first)).copied().unwrap_or(0.0))
+        };
         let mut design = Array2::<f64>::zeros((x.len(), size));
-        for (row, &first) in model.first.iter().enumerate() {
-            design.slice_mut(s![row, first..=first + DEGREE]).assign(&model.stretches.row(row));
+        for (mut row, &x) in design.outer_iter_mut().zip(&x) {
+            row.assign(&functions(x, BasisEvalKind::Basis));
         }
         let mut penalty = Array2::<f64>::zeros((size, size));
-        for (span, rows) in model.bending.outer_iter().enumerate() {
-            let columns = span..=span + DEGREE;
-            let mut block = penalty.slice_mut(s![columns.clone(), columns]);
-            block += &rows.t().dot(&rows);
+        let (nodes, node_weights) = gauss_legendre(4);
+        for span in DEGREE..size {
+            let half = 0.5 * (knots[span + 1] - knots[span]);
+            for (node, weight) in nodes.iter().zip(&node_weights) {
+                let at = knots[span] + half * (1.0 + node);
+                let bend = functions(at, BasisEvalKind::SecondDerivative).insert_axis(Axis(1));
+                penalty += &(bend.dot(&bend.t()) * (half * weight));
+            }
         }
         let weighted = &design * &weights.view().insert_axis(Axis(1));
         let system = weighted.t().dot(&design) + &(&penalty * rho.exp());
@@ -479,7 +498,7 @@ mod tests {
             ("penalized", found.penalized, penalized),
             ("roughness", found.roughness, roughness),
             ("scale", found.scale, scale),
-            ("curve", (model.curve(&found.beta) - design.dot(&beta)).mapv(f64::abs).sum(), 0.0),
+            ("curve", (model.curve(&x, &found.beta) - design.dot(&beta)).mapv(f64::abs).sum(), 0.0),
         ] {
             let near = 1e-8 * (1.0 + defined.abs());
             assert!((found - defined).abs() < near, "{name}: {found} against {defined}");

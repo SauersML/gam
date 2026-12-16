@@ -2331,7 +2331,7 @@ fn finish_adaptive_spatial_fit(
                 })
                 .collect()
         });
-        let refinements = adaptive_refinements(current_standard, data, open)?;
+        let refinements = adaptive_refinements(current_standard, data, open, &mut declined)?;
         if refinements.is_empty() {
             return Ok(with_declined_refinements(current, &mut declined));
         }
@@ -2759,22 +2759,23 @@ fn standard_result(outcome: &FormulaFitResult) -> Option<&StandardFitResult> {
 /// data, and the REML surface is flat along directions the data never see), and
 /// its dense `p × p` Hessian has to fit this machine's memory.
 fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
+    let identified = data.values.nrows().saturating_sub(1);
+    identified.min(widest_dense_hessian()).saturating_sub(result.design.design.ncols())
+}
+
+fn widest_dense_hessian() -> usize {
     let bytes = ResourcePolicy::default_library().max_single_materialization_bytes;
-    let widest = (bytes / size_of::<f64>()).isqrt();
-    data.values
-        .nrows()
-        .saturating_sub(1)
-        .min(widest)
-        .saturating_sub(result.design.design.ncols())
+    (bytes / size_of::<f64>()).isqrt()
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order. A term with no identifiable next level is
-/// closed.
+/// closed. `notes` says where this machine's memory ends the sizes compared.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
     open: &mut [usize],
+    notes: &mut Vec<String>,
 ) -> Result<Vec<AdaptiveRefinement>, WorkflowError> {
     let term_count = result.resolvedspec.smooth_terms.len();
     if result.adaptive_bases.len() != term_count
@@ -2838,8 +2839,10 @@ fn adaptive_refinements(
         if let Some(proposed) = needed_resolution(result, basis, term_index, data, &limit)? {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
+            let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
+            let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
             if proposed.exceeds(&current) {
-                let added_width = width(&proposed).saturating_sub(width(&current));
+                let added_width = added(&proposed);
                 refinements.push(AdaptiveRefinement {
                     term_index,
                     term_name: term_name.clone(),
@@ -2847,6 +2850,17 @@ fn adaptive_refinements(
                     proposed,
                     added_width,
                 });
+            } else if next.exceeds(&current)
+                && added(&next) > spare_rank
+                && result.design.design.ncols() + added(&next) < data.values.nrows()
+            {
+                let note = format!(
+                    "Adaptive resolution: '{term_name}' stays at {current}. Larger sizes were not \
+                     compared, because their dense matrix would exceed this machine's memory limit."
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
             }
             continue;
         }
@@ -2915,7 +2929,8 @@ mod adaptive_spatial_resolution_tests {
             fit_from_formula_once_with_notes("y ~ s(x)", &data, &config).expect("the tone fits");
         let fit = standard_result(&outcome).expect("a standard fit");
         let ask = |open: usize| {
-            adaptive_refinements(fit, &data, &mut [open]).expect("a matching term list").pop()
+            let found = adaptive_refinements(fit, &data, &mut [open], &mut Vec::new());
+            found.expect("a matching term list").pop()
         };
         let knots = |resolution: &AdaptiveResolution| match resolution {
             AdaptiveResolution::InternalKnots(knots) => *knots,
