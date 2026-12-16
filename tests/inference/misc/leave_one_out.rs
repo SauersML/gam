@@ -1,14 +1,12 @@
 //! What `gam diagnose` computes from a saved model: the leave-one-out shortcut and the criteria
 //! that compare models.
 
-use crate::common::{config, dataset};
+use crate::common::{config, dataset, prediction_input, saved};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::inference::model::{FittedModel, PredictModelClass};
-use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::matrix::DesignMatrix;
 use gam::model_comparison::model_comparison_from_unified;
-use gam::predict::input::build_predict_input_for_model;
 use gam::predict::{
     PredictInput, SavedAloObservations, SavedModelAloDiagnostics, SavedModelAloInput,
     compute_saved_model_alo,
@@ -20,11 +18,6 @@ use gam_math::special::logistic;
 use ndarray::{Array1, s};
 use statrs::function::gamma::ln_gamma;
 use std::f64::consts::TAU;
-
-fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
-    let payload = fit_formula_to_payload(formula.to_string(), data, config);
-    FittedModel::from_payload(payload.unwrap_or_else(|error| panic!("`{formula}`: {error:?}")))
-}
 
 fn design(model: &FittedModel, data: &EncodedDataset) -> DesignMatrix {
     let terms = model.resolved_termspec.as_ref().expect("saved terms");
@@ -43,23 +36,17 @@ fn leading(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
 /// The shortcut for the rows of `data`, whose first column is the response.
 fn shortcut(model: &FittedModel, data: &EncodedDataset) -> SavedModelAloDiagnostics {
     let n = data.values.nrows();
-    let zeros = Array1::zeros(n);
     let input = match model.predict_model_class() {
         // The prediction input of this class holds the mean of the response.
         PredictModelClass::TransformationNormal => PredictInput {
             design: design(model, data),
-            offset: zeros,
+            offset: Array1::zeros(n),
             design_noise: None,
             offset_noise: None,
             auxiliary_scalar: None,
             auxiliary_matrix: None,
         },
-        _ => {
-            let headers = model.training_headers.as_ref();
-            let (rows, columns) = (data.values.view(), data.column_map());
-            build_predict_input_for_model(model, rows, &columns, headers, &zeros, &zeros, false)
-                .expect("the prediction input")
-        }
+        _ => prediction_input(model, data),
     };
     let (response, prior_weights) = (data.values.column(0).to_owned(), Array1::ones(n));
     let rows = SavedAloObservations { response: &response, prior_weights: &prior_weights };
@@ -68,6 +55,7 @@ fn shortcut(model: &FittedModel, data: &EncodedDataset) -> SavedModelAloDiagnost
 
 /// Leaves out each of the `folds` rows with the greatest leverage in turn and fits again. The
 /// program once refused every model with several linear predictors (#2301).
+///
 /// The shortcut must explain how the first linear predictor of that row moves, but for
 /// `share` of the mean square.
 #[track_caller]

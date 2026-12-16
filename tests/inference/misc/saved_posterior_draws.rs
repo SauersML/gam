@@ -1,22 +1,15 @@
 //! Coefficient draws from a saved model.
 
-use crate::common::{SHAPES, assert_shape, config, dataset, grid, noisy_curve};
+use crate::common::{SHAPES, assert_shape, config, dataset, grid, noisy_curve, saved};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
 use gam::hmc::NutsConfig;
 use gam::inference::model::FittedModel;
-use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
 use ndarray::{Array2, ArrayView2, Axis, s};
 use std::f64::consts::TAU;
-
-fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
-    gam::init_parallelism();
-    let payload = fit_formula_to_payload(formula.to_string(), data, config);
-    FittedModel::from_payload(payload.unwrap_or_else(|error| panic!("`{formula}`: {error:?}")))
-}
 
 /// One draw per row, given `rows` of the training columns.
 fn draws(model: &FittedModel, data: &EncodedDataset, rows: ArrayView2<f64>) -> Array2<f64> {

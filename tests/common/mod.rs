@@ -12,7 +12,11 @@ pub(crate) mod smooth_truth_scoring;
 use csv::StringRecord;
 use gam::data::EncodedDataset;
 use gam::inference::formula_dsl::parse_formula;
+use gam::inference::model::FittedModel;
+use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::matrix::{DesignMatrix, LinearOperator};
+use gam::predict::PredictInput;
+use gam::predict::input::build_predict_input_for_model;
 use gam::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam::terms::term_builder::build_termspec;
 use gam::test_support::cli_harness::run_or_panic;
@@ -21,7 +25,7 @@ use gam::{
     FitConfig, FitResult, StandardFitResult, encode_recordswith_inferred_schema, fit_from_formula,
 };
 use gam_linalg::faer_ndarray::FaerEigh;
-use ndarray::{Array2, ArrayView1};
+use ndarray::{Array1, Array2, ArrayView1};
 use std::path::Path;
 use std::process::Command;
 
@@ -216,4 +220,20 @@ pub(crate) fn assert_shape(shape: &str, curve: &[f64], scale: f64) {
         let difference = if order == 1 { w[1] - w[0] } else { w[2] - 2.0 * w[1] + w[0] };
         assert!(sign * difference >= -slack * scale.max(1.0), "{shape}: difference {difference:e}");
     }
+}
+
+/// The model that the command line and Python save.
+pub(crate) fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
+    gam::init_parallelism();
+    let payload = fit_formula_to_payload(formula.to_string(), data, config);
+    FittedModel::from_payload(payload.unwrap_or_else(|error| panic!("`{formula}`: {error:?}")))
+}
+
+/// The rows of `data` as `model` predicts them.
+pub(crate) fn prediction_input(model: &FittedModel, data: &EncodedDataset) -> PredictInput {
+    let zeros = Array1::zeros(data.values.nrows());
+    let headers = model.training_headers.as_ref();
+    let (rows, columns) = (data.values.view(), data.column_map());
+    build_predict_input_for_model(model, rows, &columns, headers, &zeros, &zeros, false)
+        .expect("the prediction input")
 }

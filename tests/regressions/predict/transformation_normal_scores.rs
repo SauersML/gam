@@ -1,11 +1,10 @@
 //! The latent score of a transformation-normal model, `h(y | x)` with
 //! `P(Y <= y | x) = Φ(h(y | x))`, and the draws of its coefficients.
 
-use crate::common::dataset;
+use crate::common::{dataset, saved};
 use gam::data::EncodedDataset;
 use gam::hmc::{NUTS_CHAINS, NutsConfig, PosteriorSampler};
 use gam::inference::model::FittedModel;
-use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::input::build_transformation_normal_observed_scores;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
@@ -19,12 +18,6 @@ fn settings() -> FitConfig {
     FitConfig { transformation_normal: true, ..FitConfig::default() }
 }
 
-fn saved(formula: &str, data: &EncodedDataset) -> FittedModel {
-    gam::init_parallelism();
-    let payload = fit_formula_to_payload(formula.to_string(), data, &settings());
-    FittedModel::from_payload(payload.unwrap_or_else(|error| panic!("`{formula}`: {error:?}")))
-}
-
 /// The scores of the training rows that the fit itself found.
 fn fitted_scores(model: &FittedModel) -> Array1<f64> {
     model.fit_result.as_ref().expect("a saved fit").block_states[0].eta.clone()
@@ -36,7 +29,7 @@ fn lognormal() -> (Vec<f64>, EncodedDataset, FittedModel) {
     let z: Vec<f64> = (0..256).map(|_| rng.normal()).collect();
     let y: Vec<f64> = z.iter().map(|z| z.exp()).collect();
     let data = dataset(&[("y", &y)]);
-    let model = saved("y ~ 1", &data);
+    let model = saved("y ~ 1", &data, &settings());
     (z, data, model)
 }
 
@@ -105,7 +98,7 @@ fn line() -> EncodedDataset {
 #[test]
 fn ctn_predict_score_reproduces_the_fitted_score_2680() {
     let data = line();
-    let model = saved("y ~ s(x, k=5)", &data);
+    let model = saved("y ~ s(x, k=5)", &data, &settings());
     let (y, zeros) = (data.values.column(1).to_owned(), Array1::zeros(data.values.nrows()));
     let (rows, columns) = (data.values.view(), data.column_map());
     let headers = model.training_headers.as_ref();

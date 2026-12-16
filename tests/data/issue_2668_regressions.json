@@ -11,12 +11,12 @@
   },
   {
     "original": "families::flexible_link_linkwiggle_joint_solve_aborts::flexible_link_linkwiggle_parametric_mean_engages_or_fails_loud",
-    "test": "flexible_link_linkwiggle_parametric_mean_engages_or_fails_loud",
+    "test": "a_flexible_link_can_have_knots_of_its_own_872",
     "harness": "suite"
   },
   {
     "original": "families::flexible_link_linkwiggle_joint_solve_aborts::flexible_link_linkwiggle_smooth_mean_engages_or_fails_loud",
-    "test": "flexible_link_linkwiggle_smooth_mean_engages_or_fails_loud",
+    "test": "a_flexible_link_can_have_knots_of_its_own_872",
     "harness": "suite"
   },
   {

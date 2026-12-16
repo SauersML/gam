@@ -1,7 +1,5 @@
 mod bernoulli_marginal_slope_bug_hunt_1;
 mod estimate_external_family_and_links;
-mod flexible_blended_link_no_silent_noop_1596_1598;
-mod flexible_link_linkwiggle_joint_solve_aborts;
 mod gamlss_binomial_location_scale_bug_hunt_3_of_3;
 mod iso_kappa_2d_binomial;
 mod poisson_observation_interval_below_support;
