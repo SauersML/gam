@@ -87,6 +87,11 @@ CASES = [
         "smooth", lambda d: np.sin(2 * PI * d.x), lambda d: np.exp(-1.5 + 0.8 * np.sin(2 * PI * d.x)),
         "y ~ s(x)", "s(x)", "gamlss", gamlss("y ~ pb(x)", "~ pb(x)"), ("gamlss",), 0.10, 0.25,
     ),
+    # Both formulas smooth x, so the two thin plates share their centres.
+    Case(
+        "thin_plate", lambda d: np.sin(2 * PI * d.x), lambda d: np.exp(-2.5 + 0.8 * d.x),
+        "y ~ s(x, bs='tps')", "s(x, bs='tps')", "mgcv", gaulss("y ~ s(x, bs = 'tp')", "~ s(x, bs = 'tp')"), ("mgcv",), 0.05, 0.25,
+    ),
     Case(
         "smooth_boosted", lambda d: np.sin(2 * PI * d.x), lambda d: np.exp(-0.5 + 0.8 * d.x),
         "y ~ s(x)", "s(x)", "gamboostLSS", BOOST, ("gamboostLSS",), 0.30, 0.25, replicates=3,
