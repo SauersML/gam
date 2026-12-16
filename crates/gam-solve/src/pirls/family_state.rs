@@ -1,7 +1,8 @@
-//! Exact PIRLS rows of the Bernoulli, reciprocal-link and Beta families,
+//! Exact PIRLS rows of the Bernoulli and Beta families,
 //! together with the response validators and the special functions they need.
 
 use super::*;
+use gam_math::edm_row::EdmVariance;
 
 #[inline]
 pub(crate) fn finite_row_value(row: usize, quantity: &'static str, eta: f64, value: f64) -> Result<f64, EstimationError> {
@@ -35,18 +36,6 @@ pub(crate) fn require_finite_eta(link: &'static str, eta: f64) -> Result<(), Est
     })
 }
 
-/// A Bernoulli row's response is a proportion in `[0, 1]`. The device row
-/// kernel (`gpu_kernels::pirls_row::bernoulli_response`) refuses any other
-/// response under this label.
-#[inline]
-fn certify_bernoulli_response(row: usize, eta: f64, y: f64) -> Result<(), EstimationError> {
-    if y.is_finite() && (0.0..=1.0).contains(&y) {
-        Ok(())
-    } else {
-        Err(EstimationError::pirls_row_geometry_unrepresentable(row, "binomial response", eta, y))
-    }
-}
-
 /// Canonical-logit row: at prior weight one `W = mu'`, so `c` and `d` are the
 /// next two derivatives of the inverse link.
 #[inline]
@@ -62,7 +51,7 @@ pub(crate) fn bernoulli_logit_row(
     if prior_weight == 0.0 {
         return Ok(WorkingRow::weightless(eta, jet.mu, link));
     }
-    certify_bernoulli_response(row, eta, y)?;
+    certify_edm_response(EdmVariance::Bernoulli, row, eta, y)?;
     let residual = canonical_logit_residual(eta, y);
     if jet.d1 == 0.0 {
         // Past `|eta|` about 745.13 `mu'` rounds to zero. The residual of a
@@ -141,7 +130,7 @@ pub(crate) fn bernoulli_row_from_jet(
     if prior_weight == 0.0 {
         return Ok(WorkingRow::weightless(eta, mu, link));
     }
-    certify_bernoulli_response(row, eta, y)?;
+    certify_edm_response(EdmVariance::Bernoulli, row, eta, y)?;
     if mu * omm == 0.0 || jet.d1 == 0.0 {
         let boundary = if mu >= 0.5 { 1.0 } else { 0.0 };
         if y == boundary {
@@ -189,61 +178,6 @@ pub(crate) fn bernoulli_row_from_jet(
     })
 }
 
-/// Exponential-dispersion family with power variance `V(μ) = μ^p` and an
-/// estimated or fixed dispersion `φ`: the families whose legal links include a
-/// reciprocal power `μ = η^(−a)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PowerVarianceEdm {
-    /// `V(μ) = 1`, `d = (y − μ)²`.
-    Gaussian,
-    /// `V(μ) = μ²`, `d/2 = r − 1 − ln r` with `r = y/μ`.
-    Gamma,
-    /// `V(μ) = μ³`, `d/2 = (y − μ)² / (2 y μ²)`.
-    InverseGaussian,
-}
-
-impl PowerVarianceEdm {
-    /// The power `p` of `V(μ) = μ^p`.
-    #[inline]
-    pub(crate) fn variance_power(self) -> f64 {
-        match self {
-            Self::Gaussian => 0.0,
-            Self::Gamma => 2.0,
-            Self::InverseGaussian => 3.0,
-        }
-    }
-
-    #[inline]
-    fn response_quantity(self) -> &'static str {
-        match self {
-            Self::Gaussian => "Gaussian response",
-            Self::Gamma => "Gamma response",
-            Self::InverseGaussian => "inverse-Gaussian response",
-        }
-    }
-
-    /// The response support: finite for the Gaussian, finite and strictly
-    /// positive for the Gamma and inverse Gaussian (whose densities, and whose
-    /// unit deviances `ln y` / `1/y`, are undefined at `y ≤ 0`).
-    #[inline]
-    pub(crate) fn certify_response(self, row: usize, eta: f64, y: f64) -> Result<(), EstimationError> {
-        let in_support = match self {
-            Self::Gaussian => y.is_finite(),
-            Self::Gamma | Self::InverseGaussian => y.is_finite() && y > 0.0,
-        };
-        if in_support {
-            Ok(())
-        } else {
-            Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row,
-                self.response_quantity(),
-                eta,
-                y,
-            ))
-        }
-    }
-}
-
 /// The reciprocal-power link carried by `inverse_link`, with its exponent `a`
 /// in `μ = η^(−a)` (the inverse link `a = 1`, the inverse-squared link
 /// `a = ½`), or `None` for every other link.
@@ -278,67 +212,6 @@ pub fn require_reciprocal_link_domain(
         eta,
         lower: 0.0,
         upper: f64::MAX,
-    })
-}
-
-/// Exact Fisher row geometry of a power-variance family under `μ = η^(−a)`.
-///
-/// With `μ′ = −a μ/η` the Fisher weight `w μ′²/(φ V(μ))` collapses to a pure
-/// power of `η`:
-///
-/// ```text
-/// W = (w a²/φ) η^k,   k = −a(2 − p) − 2,
-/// ∂W/∂η = k W/η,      ∂²W/∂η² = k(k − 1) W/η².
-/// ```
-///
-/// (Gaussian-inverse `k = −4`, Gamma-inverse `k = −2`, inverse-Gaussian
-/// `1/μ²` `k = −3/2`.) `W` is formed from its logarithm so a representable row
-/// never overflows through an intermediate `μ^p`.
-#[inline]
-pub(crate) fn reciprocal_link_row(
-    family: PowerVarianceEdm,
-    link: StandardLink,
-    exponent: f64,
-    phi: f64,
-    row: usize,
-    eta: f64,
-    y: f64,
-    prior_weight: f64,
-) -> Result<WorkingRow, EstimationError> {
-    require_reciprocal_link_domain(link, eta)?;
-    let a = exponent;
-    let log_eta = eta.ln();
-    let mu = positive_row_value(row, "reciprocal-link mean", eta, (-a * log_eta).exp())?;
-    let mu_over_eta = (-a * log_eta - log_eta).exp();
-    let link = [
-        finite_row_value(row, "dmu/deta", eta, -a * mu_over_eta)?,
-        finite_row_value(row, "d2mu/deta2", eta, a * (a + 1.0) * mu_over_eta / eta)?,
-        finite_row_value(
-            row,
-            "d3mu/deta3",
-            eta,
-            -a * (a + 1.0) * (a + 2.0) * mu_over_eta / (eta * eta),
-        )?,
-    ];
-    if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, mu, link));
-    }
-    family.certify_response(row, eta, y)?;
-    let k = -a * (2.0 - family.variance_power()) - 2.0;
-    let weight = positive_row_value(
-        row,
-        "Fisher weight",
-        eta,
-        (prior_weight.ln() + 2.0 * a.ln() - phi.ln() + k * log_eta).exp(),
-    )?;
-    Ok(WorkingRow {
-        mu,
-        weight,
-        // (y − μ)/μ′ = −η (y/μ − 1)/a.
-        z: finite_row_value(row, "working response", eta, eta * (1.0 - (y / mu - 1.0) / a))?,
-        c: finite_row_value(row, "dW/deta", eta, k * weight / eta)?,
-        d: finite_row_value(row, "d2W/deta2", eta, k * (k - 1.0) * weight / (eta * eta))?,
-        link,
     })
 }
 
@@ -442,6 +315,63 @@ pub(crate) fn beta_logit_working_curvature_eta_derivatives(
                 + phi_sq * q_sq * q_sq * shifted_psi3_sum)
             - 2.0 * q_double_prime);
     (c, d)
+}
+
+/// `[W, W′, W″, W‴]` of the observed information `W = −ℓ″` of a
+/// Beta(μφ, (1−μ)φ) row under the logit link, at prior weight one.
+///
+/// With `a = μφ`, `b = (1−μ)φ`, `y* = log y − log(1−y)` and `q = h′(η)`,
+///
+/// ```text
+/// W = φ² q² (ψ₁(a) + ψ₁(b)) − φ q′ (y* − ψ(a) + ψ(b)).
+/// ```
+///
+/// In either tail the two terms are each `≈ 1` and cancel to an `O(μ)` weight.
+/// Shifting every polygamma by one argument removes their poles, and the logit
+/// identities `q = μ(1−μ)`, `q′ = q(1−2μ)` collect the pole parts into exactly
+/// `2q`:
+///
+/// ```text
+/// T₁ = ψ₁(a+1) + ψ₁(b+1),   r₁ = y* − ψ(a+1) + ψ(b+1),   Pₖ = ψₖ(a+1) ± ψₖ(b+1)
+/// W  = φ² q² T₁ + 2q − φ q′ r₁,
+/// W′ = φ² (3 q q′ T₁ + φ q³ P₂) + 2q′ − φ q″ r₁,
+/// W″ = φ² ((3q′² + 4 q q″) T₁ + 6 φ q² q′ P₂ + φ² q⁴ P₃) + 2q″ − φ q‴ r₁,
+/// W‴ = φ² ((10 q′q″ + 5 q q‴) T₁ + φ q (15 q′² + 10 q q″) P₂ + 10 φ² q³ q′ P₃ + φ³ q⁵ P₄)
+///      + 2q‴ − φ q⁗ r₁,
+/// ```
+///
+/// by `dT₁/dη = φ q P₂`, `dP₂/dη = φ q P₃`, `dP₃/dη = φ q P₄` and
+/// `dr₁/dη = −φ q T₁`.
+pub(crate) fn beta_logit_observed_information(y: f64, eta: f64, phi: f64) -> [f64; 4] {
+    let jet = logit_inverse_link_jet5(eta);
+    let (q, q1, q2, q3, q4) = (jet.d1, jet.d2, jet.d3, jet.d4, jet.d5);
+    let (mu, one_minus_mu) = logit_probability_pair(eta);
+    let psi_a = gam_math::special::polygamma_stack(mu * phi + 1.0, 5);
+    let psi_b = gam_math::special::polygamma_stack(one_minus_mu * phi + 1.0, 5);
+    let r1 = (y.ln() - (-y).ln_1p()) - psi_a[0] + psi_b[0];
+    let t1 = psi_a[1] + psi_b[1];
+    let p2 = psi_a[2] - psi_b[2];
+    let p3 = psi_a[3] + psi_b[3];
+    let p4 = psi_a[4] - psi_b[4];
+    let phi_sq = phi * phi;
+    let q_sq = q * q;
+    [
+        phi_sq * q_sq * t1 + 2.0 * q - phi * q1 * r1,
+        phi_sq * (3.0 * q * q1 * t1 + phi * q_sq * q * p2) + 2.0 * q1 - phi * q2 * r1,
+        phi_sq
+            * ((3.0 * q1 * q1 + 4.0 * q * q2) * t1
+                + 6.0 * phi * q_sq * q1 * p2
+                + phi_sq * q_sq * q_sq * p3)
+            + 2.0 * q2
+            - phi * q3 * r1,
+        phi_sq
+            * ((10.0 * q1 * q2 + 5.0 * q * q3) * t1
+                + phi * q * (15.0 * q1 * q1 + 10.0 * q * q2) * p2
+                + 10.0 * phi_sq * q_sq * q * q1 * p3
+                + phi_sq * phi * q_sq * q_sq * q * p4)
+            + 2.0 * q3
+            - phi * q4 * r1,
+    ]
 }
 
 /// Fisher row of `Beta(μφ, (1−μ)φ)` under the logit link.

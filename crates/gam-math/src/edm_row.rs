@@ -109,7 +109,11 @@ impl EdmVariance {
                 r * r
             }
             Self::Poisson => 2.0 * bd0(y, mu),
-            Self::Gamma => -2.0 * log1p_minus_x((y - mu) / mu),
+            Self::Gamma => {
+                let (x, ratio) = ((y - mu) / mu, y / mu);
+                // Far below the mean `1 + x` cancels, and `ln(1 + x)` with it.
+                if ratio < 0.5 { 2.0 * (x - ratio.ln()) } else { -2.0 * log1p_minus_x(x) }
+            }
             Self::InverseGaussian => {
                 let r = y - mu;
                 r * r / (y * mu * mu)

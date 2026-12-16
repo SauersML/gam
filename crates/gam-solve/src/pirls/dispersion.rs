@@ -29,27 +29,14 @@ fn certified_log_means(eta: &Array1<f64>) -> Result<Vec<f64>, EstimationError> {
 }
 
 /// Per-row means read from the same inverse-link surface as the PIRLS working
-/// state: the generic variance × link cell's link, a reciprocal power
-/// `μ = η^{−a}`, the log link, or the Gaussian identity. An `η` outside the
-/// link domain fails exactly as the PIRLS row does.
+/// state. An `η` outside the link domain fails exactly as the PIRLS row does.
 fn certified_link_means(
     response: &ResponseFamily,
     inverse_link: &InverseLink,
     eta: &Array1<f64>,
 ) -> Result<Vec<f64>, EstimationError> {
-    if let Some(cell) = GenericEdmCell::classify(response, inverse_link) {
-        return super::par_certified_rows(eta.len(), |i| generic_edm_mean(cell, i, eta[i]));
-    }
-    if let Some((link, exponent)) = reciprocal_power_link(inverse_link) {
-        return super::par_certified_rows(eta.len(), |i| {
-            require_reciprocal_link_domain(link, eta[i])?;
-            let mu = (-exponent * eta[i].ln()).exp();
-            if mu.is_finite() && mu > 0.0 {
-                Ok(mu)
-            } else {
-                Err(EstimationError::pirls_row_geometry_unrepresentable(i, "mean", eta[i], mu))
-            }
-        });
+    if let Some(cell) = EdmCell::classify(response, inverse_link) {
+        return super::par_certified_rows(eta.len(), |i| cell.mean(i, eta[i]));
     }
     match (response, inverse_link) {
         (_, InverseLink::Standard(StandardLink::Log)) => certified_log_means(eta),

@@ -6,8 +6,9 @@
 //! refused through a typed [`EstimationError`] instead of being changed into a
 //! different model.
 
-use super::{PowerVarianceEdm, WorkingRow, finite_row_value, positive_row_value};
+use super::{WorkingRow, certify_edm_response, finite_row_value, positive_row_value};
 use crate::estimate::EstimationError;
+use gam_math::edm_row::EdmVariance;
 
 /// A log-link family with its nuisance parameters.
 #[derive(Clone, Copy, Debug)]
@@ -33,16 +34,8 @@ impl LogLinkRule {
             Self::Tweedie { p, phi } => (mu.powf(2.0 - p) / phi, 2.0 - p, 2.0 - p),
             Self::InverseGaussian { phi } => (1.0 / mu / phi, -1.0, -1.0),
             Self::NegativeBinomial { theta } => {
-                // `W = mu r` with `r = theta / (theta + mu)`, written without the
-                // sum, which can overflow.
-                let (weight, r) = if theta >= mu {
-                    let share = 1.0 + mu / theta;
-                    (mu / share, 1.0 / share)
-                } else {
-                    let ratio = theta / mu;
-                    (theta / (1.0 + ratio), ratio / (1.0 + ratio))
-                };
-                (weight, r, 2.0 * r - 1.0)
+                let (r, s) = negative_binomial_shares(theta, mu);
+                (if theta >= mu { mu * r } else { theta * s }, r, r - s)
             }
         }
     }
@@ -61,7 +54,7 @@ impl LogLinkRule {
             return Ok(WorkingRow::weightless(eta, mu, link));
         }
         if let Self::InverseGaussian { .. } = self {
-            PowerVarianceEdm::InverseGaussian.certify_response(row, eta, y)?;
+            certify_edm_response(EdmVariance::InverseGaussian, row, eta, y)?;
         }
         let (unit_weight, c_ratio, d_ratio) = self.unit_weight_jet(mu);
         positive_row_value(row, "unit Fisher weight", eta, unit_weight)?;
@@ -76,5 +69,62 @@ impl LogLinkRule {
             d: finite_row_value(row, "d2W/deta2", eta, d_ratio * c)?,
             link,
         })
+    }
+
+    /// `[W, W′, W″, W‴]` of the observed information `W = −ℓ″`.
+    ///
+    /// Under `V(mu) = mu^p`, with `s = prior / phi`, the weight is a sum of two
+    /// exponentials of `eta`,
+    ///
+    /// ```text
+    /// W = s (p-1) y mu^(1-p) + s (2-p) mu^(2-p),
+    /// ```
+    ///
+    /// so a derivative multiplies each term by its own rate. The equal form
+    /// `W_Fisher - (y - mu) (h'/V)'` cancels at `y = 0` and overflows for a large
+    /// `mu`. For the negative binomial, with shares `r = theta/(theta+mu)` and
+    /// `s = 1 - r`, `W = prior (y + theta) r s`.
+    #[inline]
+    pub(crate) fn observed_information(&self, y: f64, mu: f64, prior_weight: f64) -> [f64; 4] {
+        let (p, scale) = match *self {
+            Self::Poisson => (1.0, prior_weight),
+            Self::Gamma { shape } => (2.0, prior_weight * shape),
+            Self::Tweedie { p, phi } => (p, prior_weight / phi),
+            Self::InverseGaussian { phi } => (3.0, prior_weight / phi),
+            Self::NegativeBinomial { theta } => {
+                let (r, s) = negative_binomial_shares(theta, mu);
+                let weight = prior_weight * (y + theta) * r * s;
+                let (tilt, spread) = (r - s, r * s);
+                return [
+                    weight,
+                    weight * tilt,
+                    weight * (tilt * tilt - 2.0 * spread),
+                    weight * tilt * (tilt * tilt - 8.0 * spread),
+                ];
+            }
+        };
+        let (rate_y, rate_mu) = (1.0 - p, 2.0 - p);
+        // A zero response has no first term, whose power can overflow.
+        let mut term_y = if y == 0.0 { 0.0 } else { -rate_y * scale * y * mu.powf(rate_y) };
+        let mut term_mu = if rate_mu == 0.0 { 0.0 } else { rate_mu * scale * mu.powf(rate_mu) };
+        std::array::from_fn(|_| {
+            let value = term_y + term_mu;
+            term_y *= rate_y;
+            term_mu *= rate_mu;
+            value
+        })
+    }
+}
+
+/// `(theta, mu) / (theta + mu)`, each formed from the smaller ratio so that
+/// neither the sum overflows nor one share is a cancelled complement.
+#[inline]
+fn negative_binomial_shares(theta: f64, mu: f64) -> (f64, f64) {
+    if theta >= mu {
+        let ratio = mu / theta;
+        (1.0 / (1.0 + ratio), ratio / (1.0 + ratio))
+    } else {
+        let ratio = theta / mu;
+        (ratio / (1.0 + ratio), 1.0 / (1.0 + ratio))
     }
 }

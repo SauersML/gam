@@ -194,21 +194,23 @@ impl StudentTScale {
         })
     }
 
-    /// `(W_obs, ∂W_obs/∂η, ∂²W_obs/∂η²)` with `W_obs = −∂²ℓ/∂η²`.
-    pub(crate) fn observed_weight_jet(
+    /// `[W, W′, W″, W‴]` of the observed information `W = −∂²ℓ/∂η²`, from
+    /// `W = (ν+1) Re (√A + i r)⁻²`.
+    pub(crate) fn observed_information(
         &self,
         row: usize,
         y: f64,
         eta: f64,
-    ) -> Result<(f64, f64, f64), EstimationError> {
+    ) -> Result<[f64; 4], EstimationError> {
         let geometry = self.row(row, y, eta)?;
         let nu1 = self.nu + 1.0;
         let (d, r, s, t) = (geometry.d, geometry.r, geometry.s, geometry.t);
-        Ok((
+        Ok([
             nu1 * (s - t) / d,
             2.0 * nu1 * r * (3.0 * s - t) / (d * d),
             -6.0 * nu1 * (s * s - 6.0 * s * t + t * t) / (d * d),
-        ))
+            -24.0 * nu1 * r * (5.0 * s * s - 10.0 * s * t + t * t) / (d * d * d),
+        ])
     }
 
     /// Fixed-β θ-partials of the row log-likelihood, score, observed weight
@@ -556,10 +558,10 @@ mod tests {
             .unwrap()
     }
 
-    fn observed(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> (f64, f64, f64) {
+    fn observed(y: f64, eta: f64, log_sigma: f64, log_nu: f64) -> [f64; 4] {
         StudentTScale::new(log_sigma.exp(), log_nu.exp())
             .unwrap()
-            .observed_weight_jet(0, y, eta)
+            .observed_information(0, y, eta)
             .unwrap()
     }
 
@@ -596,22 +598,19 @@ mod tests {
                 score(y, eta, log_sigma, log_nu),
                 fd_eta(&|e| loglik(y, e, log_sigma, log_nu)),
             );
-            let (w, c, d) = observed(y, eta, log_sigma, log_nu);
+            let weight = observed(y, eta, log_sigma, log_nu);
             assert_close(
                 "observed weight",
-                w,
+                weight[0],
                 -fd_eta(&|e| score(y, e, log_sigma, log_nu)),
             );
-            assert_close(
-                "observed c",
-                c,
-                fd_eta(&|e| observed(y, e, log_sigma, log_nu).0),
-            );
-            assert_close(
-                "observed d",
-                d,
-                fd_eta(&|e| observed(y, e, log_sigma, log_nu).1),
-            );
+            for order in 1..4 {
+                assert_close(
+                    "observed weight derivative",
+                    weight[order],
+                    fd_eta(&|e| observed(y, e, log_sigma, log_nu)[order - 1]),
+                );
+            }
 
             let theta = [log_sigma, log_nu];
             let at = |shift: [f64; 2]| (theta[0] + shift[0], theta[1] + shift[1]);
@@ -639,12 +638,12 @@ mod tests {
                 assert_close(
                     "dW/dtheta",
                     analytic.weight[i],
-                    fd_theta(i, &|s, n| observed(y, eta, s, n).0),
+                    fd_theta(i, &|s, n| observed(y, eta, s, n)[0]),
                 );
                 assert_close(
                     "d2W/dtheta deta",
                     analytic.weight_eta[i],
-                    fd_theta(i, &|s, n| observed(y, eta, s, n).1),
+                    fd_theta(i, &|s, n| observed(y, eta, s, n)[1]),
                 );
                 for j in 0..2 {
                     assert_close(
@@ -744,7 +743,7 @@ mod tests {
             assert!(gap < tol, "nu={nu}: loglik gap {gap:e}");
             assert!((scale.score(0, y, eta).unwrap() - gaussian_score).abs() < tol);
             assert!(
-                (scale.observed_weight_jet(0, y, eta).unwrap().0 - gaussian_weight).abs() < tol
+                (scale.observed_information(0, y, eta).unwrap()[0] - gaussian_weight).abs() < tol
             );
         }
     }

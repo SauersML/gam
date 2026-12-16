@@ -35,13 +35,7 @@ pub(crate) enum WorkingRowRule<'a> {
     /// profiled one leaves it at the prior weight.
     Identity { inv_phi: f64 },
     LogLink(LogLinkRule),
-    ReciprocalLink {
-        family: PowerVarianceEdm,
-        link: StandardLink,
-        exponent: f64,
-        phi: f64,
-    },
-    Generic { cell: GenericEdmCell, phi: f64 },
+    Generic { cell: EdmCell, phi: f64 },
     BetaLogit { phi: f64 },
     StudentT(StudentTScale),
 }
@@ -52,20 +46,8 @@ impl<'a> WorkingRowRule<'a> {
         inverse_link: &'a InverseLink,
     ) -> Result<Self, EstimationError> {
         let response = &likelihood.spec.response;
-        if let Some(cell) = GenericEdmCell::classify(response, inverse_link) {
+        if let Some(cell) = EdmCell::classify(response, inverse_link) {
             return Ok(Self::Generic { cell, phi: fixed_glm_dispersion(likelihood)? });
-        }
-        if let Some((link, exponent)) = reciprocal_power_link(inverse_link) {
-            let family = match response {
-                ResponseFamily::Gaussian => PowerVarianceEdm::Gaussian,
-                ResponseFamily::Gamma => PowerVarianceEdm::Gamma,
-                ResponseFamily::InverseGaussian => PowerVarianceEdm::InverseGaussian,
-                other => crate::bail_invalid_estim!(
-                    "the {link:?} link is not legal for the {other:?} family"
-                ),
-            };
-            let phi = fixed_glm_dispersion(likelihood)?;
-            return Ok(Self::ReciprocalLink { family, link, exponent, phi });
         }
         let invalid = |error: gam_problem::InvalidLikelihoodScale| {
             EstimationError::InvalidInput(error.to_string())
@@ -136,13 +118,52 @@ impl<'a> WorkingRowRule<'a> {
                 Ok(WorkingRow { mu: eta, weight: prior_weight * inv_phi, z, c: 0.0, d: 0.0, link })
             }
             Self::LogLink(rule) => rule.row(row, eta, y, prior_weight),
-            Self::ReciprocalLink { family, link, exponent, phi } => {
-                reciprocal_link_row(*family, *link, *exponent, *phi, row, eta, y, prior_weight)
-            }
-            Self::Generic { cell, phi } => generic_fisher_row(*cell, *phi, row, y, eta, prior_weight),
+            Self::Generic { cell, phi } => cell.fisher_row(*phi, row, y, eta, prior_weight),
             Self::BetaLogit { phi } => exact_beta_logit_row(row, eta, y, prior_weight, *phi),
             Self::StudentT(scale) => scale.working_row(row, y, eta, prior_weight),
         }
+    }
+
+    /// `[W, W′, W″, W‴]` of one row's observed information `W = −ℓ″` and its
+    /// `η`-derivatives. A finite `W <= 0` is a valid row: away from the
+    /// canonical link the residual can flip its sign.
+    pub(crate) fn observed_row(
+        &self,
+        row: usize,
+        y: f64,
+        eta: f64,
+        prior_weight: f64,
+    ) -> Result<[f64; 4], EstimationError> {
+        let prior_weight = certified_prior_weight(row, eta, prior_weight)?;
+        if prior_weight == 0.0 {
+            return Ok([0.0; 4]);
+        }
+        let jet = match self {
+            Self::Bernoulli(InverseLink::Standard(StandardLink::Logit)) => {
+                let jet = logit_inverse_link_jet5(eta);
+                [jet.d1, jet.d2, jet.d3, jet.d4].map(|value| prior_weight * value)
+            }
+            Self::Bernoulli(link) => {
+                let [w, c, d, e, _] =
+                    bernoulli_observed_information_jet(link, eta, y, 1.0, prior_weight)?;
+                [w, c, d, e]
+            }
+            Self::Identity { inv_phi } => [prior_weight * inv_phi, 0.0, 0.0, 0.0],
+            Self::LogLink(rule) => {
+                rule.observed_information(y, crate::mixture_link::log_link_solver_exp(eta)?, prior_weight)
+            }
+            Self::Generic { cell, phi } => cell.observed_row(*phi, row, y, eta, prior_weight)?,
+            Self::BetaLogit { phi } => {
+                beta_logit_observed_information(y, eta, *phi).map(|value| prior_weight * value)
+            }
+            Self::StudentT(scale) => {
+                scale.observed_information(row, y, eta)?.map(|value| prior_weight * value)
+            }
+        };
+        finite_row_value(row, "observed Hessian weight", eta, jet[0])?;
+        finite_row_value(row, "observed Hessian dW/deta", eta, jet[1])?;
+        finite_row_value(row, "observed Hessian d2W/deta2", eta, jet[2])?;
+        Ok(jet)
     }
 
     /// Every row, or the error of the first row whose geometry is not

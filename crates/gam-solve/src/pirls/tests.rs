@@ -92,9 +92,9 @@ pub(crate) use super::*;
 mod tests {
     use super::loop_driver::{default_beta_guess_external, exact_lambdas_from_rho};
     use super::reweight::madsen_lm_accept_factor;
-    use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WeightFamily, WeightLink, WorkingDerivativeBuffersMut, WorkingRowRule, LogLinkRule, bernoulli_row_from_jet, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, observed_weight_dispatch, observed_weight_noncanonical, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta, variance_jet_for_weight_family};
+    use super::{DENSE_OUTER_MAX_P, DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig, PirlsLinearSolvePath, PirlsProblem, PirlsWorkspace, SparseXtWxCache, WorkingDerivativeBuffersMut, WorkingRowRule, LogLinkRule, bernoulli_row_from_jet, beta_logit_observed_information, calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics, compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale, deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho, pirls_data_log_kernel_from_eta, select_active_set_release, should_log_pirls_decision_summary, should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds, stable_finite_signed_sum, unit_measure_deviance_and_log_kernel_from_eta};
     use crate::estimate::EstimationError;
-    use crate::mixture_link::{InverseLinkJet as MixtureInverseLinkJet, state_fromspec};
+    use crate::mixture_link::state_fromspec;
     use approx::assert_relative_eq;
     use faer::sparse::{SparseColMat, Triplet};
     use gam_linalg::matrix::DesignMatrix;
@@ -2276,32 +2276,24 @@ mod tests {
         }
     }
 
-    /// `(W, ∂W/∂η, ∂²W/∂η²)` of a closed-form observed weight against the Dual3
+    /// `[W, W′, W″, W‴]` of a closed-form observed weight against the Dual3
     /// derivatives of the observed information written from the log-likelihood,
-    /// `W(η) = −∂²ℓ/∂η²`. The dispatch specializations are a separate derivation
-    /// of the same tower; this pins every channel to rounding (#932).
+    /// `W(η) = −∂²ℓ/∂η²`: two separate derivations of one tower (#932).
     fn assert_observed_tower_matches_dual3(
         label: &str,
-        dispatched: (f64, f64, f64),
+        closed: [f64; 4],
         weight_of_eta: impl Fn(num_dual::Dual3_64) -> num_dual::Dual3_64,
         eta: f64,
     ) {
-        let (w, c, d, _) = num_dual::third_derivative(|x| weight_of_eta(x), eta);
-        for (channel, closed, reference) in [
-            ("W", dispatched.0, w),
-            ("dW/deta", dispatched.1, c),
-            ("d2W/deta2", dispatched.2, d),
-        ] {
+        let (w, c, d, e) = num_dual::third_derivative(|x| weight_of_eta(x), eta);
+        for (order, (closed, reference)) in closed.into_iter().zip([w, c, d, e]).enumerate() {
             let scale = closed.abs().max(reference.abs());
             assert!(
                 closed.is_finite() && (closed - reference).abs() <= 1.0e-12 * scale,
-                "{label} {channel} at eta={eta}: closed form {closed:+.17e} vs Dual3 {reference:+.17e}"
+                "{label} W derivative {order} at eta={eta}: closed form {closed:+.17e} vs Dual3 {reference:+.17e}"
             );
+            assert!(closed != 0.0, "{label} W derivative {order} at eta={eta} must be live");
         }
-        assert!(
-            dispatched.1 != 0.0 && dispatched.2 != 0.0,
-            "{label} at eta={eta}: the derivative channels must be live, got {dispatched:?}"
-        );
     }
 
     #[test]
@@ -2312,27 +2304,11 @@ mod tests {
             for y in [0.0_f64, 3.0, 17.0] {
                 for eta in [-2.0_f64, 0.3, 1.7, 5.0] {
                     let mu = eta.exp();
-                    let jet = MixtureInverseLinkJet {
-                        mu,
-                        d1: mu,
-                        d2: mu,
-                        d3: mu,
-                    };
-                    let dispatched = observed_weight_dispatch(
-                        WeightFamily::NegativeBinomial { theta },
-                        WeightLink::Log,
-                        y,
-                        mu,
-                        1.0 - mu,
-                        1.0,
-                        prior_weight,
-                        jet,
-                        mu,
-                    );
+                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, mu, prior_weight);
                     // −∂²ℓ/∂η² for ℓ = y·η − (y+θ)·log(e^η + θ) is (y+θ)·θ·e^η/(e^η+θ)².
                     assert_observed_tower_matches_dual3(
                         &format!("NB2 log theta={theta} y={y}"),
-                        dispatched,
+                        closed,
                         |x| {
                             let mu = x.exp();
                             (mu * theta) / ((mu + theta) * (mu + theta)) * (prior_weight * (y + theta))
@@ -2351,27 +2327,11 @@ mod tests {
         for y in [0.3_f64, 2.1] {
             for eta in [-3.0_f64, 0.2, 4.0] {
                 let mu = eta.exp();
-                let jet = MixtureInverseLinkJet {
-                    mu,
-                    d1: mu,
-                    d2: mu,
-                    d3: mu,
-                };
-                let dispatched = observed_weight_dispatch(
-                    WeightFamily::Gamma,
-                    WeightLink::Log,
-                    y,
-                    mu,
-                    1.0 - mu,
-                    phi,
-                    prior_weight,
-                    jet,
-                    mu,
-                );
+                let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, mu, prior_weight);
                 // −∂²ℓ/∂η² for ℓ = −(y·e^{−η} + η)/φ is y·e^{−η}/φ.
                 assert_observed_tower_matches_dual3(
                     &format!("Gamma log y={y}"),
-                    dispatched,
+                    closed,
                     |x| (-x).exp() * (prior_weight * y / phi),
                     eta,
                 );
@@ -2392,29 +2352,6 @@ mod tests {
         )
     }
 
-    /// The Beta-logit row inputs exactly as `compute_observed_hessian_curvature_arrays`
-    /// assembles them, dispatched through `observed_weight_dispatch`.
-    fn beta_logit_dispatched(y: f64, eta: f64, precision: f64, prior_weight: f64) -> (f64, f64, f64) {
-        let link = InverseLink::Standard(StandardLink::Logit);
-        let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&link, eta)
-            .expect("logit jet");
-        let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-            .expect("logit fourth derivative");
-        let one_minus_mu =
-            crate::mixture_link::inverse_link_complement_for_inverse_link(&link, eta, jet.mu);
-        observed_weight_dispatch(
-            WeightFamily::Beta { phi: precision },
-            WeightLink::Other,
-            y,
-            jet.mu,
-            one_minus_mu,
-            1.0,
-            prior_weight,
-            jet,
-            h4,
-        )
-    }
-
     #[test]
     fn beta_logit_observed_curvature_matches_dual3() {
         use num_dual::DualNum;
@@ -2427,10 +2364,10 @@ mod tests {
                     // with μ = logistic(η), q = dμ/dη = μ(1−μ), q' = q(1−2μ):
                     // −∂²ℓ/∂η² = φ²q²(ψ₁(μφ) + ψ₁((1−μ)φ)) − φq'(y* − ψ(μφ) + ψ((1−μ)φ)).
                     // The Dual3 carries this unshifted form, a separate route from
-                    // the recurrence-shifted closed form in the dispatch.
+                    // the recurrence-shifted closed form.
                     assert_observed_tower_matches_dual3(
                         &format!("Beta logit phi={precision} y={y}"),
-                        beta_logit_dispatched(y, eta, precision, prior_weight),
+                        beta_logit_observed_information(y, eta, precision).map(|w| prior_weight * w),
                         |x| {
                             let mu = ((-x).exp() + 1.0).recip();
                             let one_minus_mu = -mu + 1.0;
@@ -2477,7 +2414,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (w, c, d) = beta_logit_dispatched(y, eta, precision, 1.0);
+            let [w, c, d, _] = beta_logit_observed_information(y, eta, precision);
             for (channel, got, want) in [
                 ("W", w, reference[0]),
                 ("dW/deta", c, reference[1]),
@@ -2515,11 +2452,9 @@ mod tests {
             prior.view())
         .expect("Beta-logit observed curvature");
         for i in 0..eta.len() {
-            assert_eq!(
-                (w[i], c[i], d[i]),
-                beta_logit_dispatched(y[i], eta[i], 4.0, prior[i]),
-                "row {i}"
-            );
+            let [w_row, c_row, d_row, _] =
+                beta_logit_observed_information(y[i], eta[i], 4.0).map(|w| prior[i] * w);
+            assert_eq!((w[i], c[i], d[i]), (w_row, c_row, d_row), "row {i}");
         }
     }
 
@@ -2531,28 +2466,12 @@ mod tests {
             for y in [0.0_f64, 0.7, 3.0] {
                 for eta in [-2.0_f64, 0.3, 2.5] {
                     let mu = eta.exp();
-                    let jet = MixtureInverseLinkJet {
-                        mu,
-                        d1: mu,
-                        d2: mu,
-                        d3: mu,
-                    };
-                    let dispatched = observed_weight_dispatch(
-                        WeightFamily::Tweedie { p },
-                        WeightLink::Log,
-                        y,
-                        mu,
-                        1.0 - mu,
-                        phi,
-                        prior_weight,
-                        jet,
-                        mu,
-                    );
+                    let closed = LogLinkRule::Tweedie { p, phi }.observed_information(y, mu, prior_weight);
                     // −∂²ℓ/∂η² for ℓ = [y·e^{(1−p)η}/(1−p) − e^{(2−p)η}/(2−p)]/φ is
                     // [(p−1)·y·e^{(1−p)η} + (2−p)·e^{(2−p)η}]/φ.
                     assert_observed_tower_matches_dual3(
                         &format!("Tweedie log p={p} y={y}"),
-                        dispatched,
+                        closed,
                         |x| {
                             ((x * (1.0 - p)).exp() * ((p - 1.0) * y)
                                 + (x * (2.0 - p)).exp() * (2.0 - p))
@@ -2617,27 +2536,11 @@ mod tests {
             for y in [0.0_f64, 2.0] {
                 for eta in [-27.6_f64, -5.0, 0.0] {
                     let mu = eta.exp();
-                    let jet = MixtureInverseLinkJet {
-                        mu,
-                        d1: mu,
-                        d2: mu,
-                        d3: mu,
-                    };
-                    let dispatched = observed_weight_dispatch(
-                        WeightFamily::NegativeBinomial { theta },
-                        WeightLink::Log,
-                        y,
-                        mu,
-                        1.0 - mu,
-                        1.0,
-                        prior_weight,
-                        jet,
-                        mu,
-                    );
-                    assert!(dispatched.0 > 0.0, "theta={theta} eta={eta}: W collapsed to {dispatched:?}");
+                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, mu, prior_weight);
+                    assert!(closed[0] > 0.0, "theta={theta} eta={eta}: W collapsed to {closed:?}");
                     assert_observed_tower_matches_dual3(
                         &format!("NB2 log Poisson limit theta={theta} y={y}"),
-                        dispatched,
+                        closed,
                         |x| {
                             let mu = x.exp();
                             (mu * theta) / ((mu + theta) * (mu + theta)) * (prior_weight * (y + theta))
@@ -2649,52 +2552,17 @@ mod tests {
         }
     }
 
+    /// At `η = 400` the variance `μ²` overflows, while the observed weight
+    /// `ω y/(φ μ)` and its derivatives stay ordinary numbers.
     #[test]
-    pub(crate) fn gamma_log_observed_curvature_dispatch_avoids_generic_overflow() {
-        let y = 1.25;
-        let phi = 0.5;
-        let prior_weight = 1.75;
-        let eta: f64 = 400.0;
-        let mu = eta.exp();
-        let jet = MixtureInverseLinkJet {
-            mu,
-            d1: mu,
-            d2: mu,
-            d3: mu,
-        };
-        let h4 = mu;
-
-        let generic = observed_weight_noncanonical(
-            y - mu,
-            jet.d1,
-            jet.d2,
-            jet.d3,
-            h4,
-            variance_jet_for_weight_family(WeightFamily::Gamma, mu, 1.0 - mu),
-            phi,
-            prior_weight,
-        );
-        assert!(
-            !generic.0.is_finite() || !generic.1.is_finite() || !generic.2.is_finite(),
-            "generic Gamma-log curvature should expose the overflow/cancellation-prone path at eta={eta}: {generic:?}"
-        );
-
-        let (w_obs, c_obs, d_obs) = observed_weight_dispatch(
-            WeightFamily::Gamma,
-            WeightLink::Log,
-            y,
-            mu,
-            1.0 - mu,
-            phi,
-            prior_weight,
-            jet,
-            h4,
-        );
-        let expected_w = prior_weight * y / (phi * mu);
-        assert!(w_obs.is_finite() && c_obs.is_finite() && d_obs.is_finite());
-        assert_relative_eq!(w_obs, expected_w, epsilon = 0.0, max_relative = 1e-12);
-        assert_relative_eq!(c_obs, -expected_w, epsilon = 0.0, max_relative = 1e-12);
-        assert_relative_eq!(d_obs, expected_w, epsilon = 0.0, max_relative = 1e-12);
+    fn gamma_log_observed_curvature_avoids_the_overflow_of_its_variance() {
+        let (y, phi, prior_weight) = (1.25, 0.5, 1.75);
+        let mu = 400.0_f64.exp();
+        let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, mu, prior_weight);
+        let weight = prior_weight * y / (phi * mu);
+        for (got, want) in closed.into_iter().zip([weight, -weight, weight, -weight]) {
+            assert_relative_eq!(got, want, epsilon = 0.0, max_relative = 1e-12);
+        }
     }
 
     #[test]
@@ -2789,29 +2657,13 @@ mod tests {
         let y = array![1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let prior = Array1::<f64>::ones(eta.len());
         let mut fisher = Array1::<f64>::zeros(eta.len());
-        let mut tower = Vec::with_capacity(eta.len());
         for i in 0..eta.len() {
             let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&link, eta[i])
                 .expect("latent cloglog jet");
-            let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                &link, eta[i],
-            )
-            .expect("latent cloglog pdf third derivative");
             let one_minus_mu = crate::mixture_link::inverse_link_complement_for_inverse_link(
                 &link, eta[i], jet.mu,
             );
             fisher[i] = jet.d1 * jet.d1 / (jet.mu * one_minus_mu);
-            tower.push(observed_weight_dispatch(
-                WeightFamily::Binomial,
-                WeightLink::Other,
-                y[i],
-                jet.mu,
-                one_minus_mu,
-                1.0,
-                1.0,
-                jet,
-                h4,
-            ));
         }
 
         let (w_obs, c_obs, d_obs) =
@@ -2820,7 +2672,8 @@ mod tests {
         for i in 0..eta.len() {
             // Two algebraic arrangements of the same five jet values: the
             // log-probability jet and the ratio tower agree to rounding.
-            let (w_ref, c_ref, d_ref) = tower[i];
+            let [w_ref, c_ref, d_ref, _] =
+                super::bernoulli_log_jet_3317_tests::bernoulli_ratio_tower(&link, eta[i], y[i], 1.0);
             assert_relative_eq!(w_obs[i], w_ref, max_relative = 1e-9, epsilon = 1e-12);
             assert_relative_eq!(c_obs[i], c_ref, max_relative = 1e-9, epsilon = 1e-12);
             assert_relative_eq!(d_obs[i], d_ref, max_relative = 1e-9, epsilon = 1e-12);
