@@ -60,6 +60,12 @@
   penalty (ν of 5/2 and more) was dropped or refused there, and the derivatives of both were wrong
   or zero. All are now formed from operators scaled by a power of two. Ordinary fits do not change.
 
+- **A search for a Matérn length scale no longer stops at "Indefinite penalty matrix".** The
+  third-derivative penalty (ν of 5/2 and more) was a sum of closed-form products, transformed
+  afterwards. At a long length scale almost all of it cancels, and what is left was judged
+  indefinite by its rounding. It is now built from the operator itself, like the penalties on the
+  value, the slope and the curvature.
+
 - **A low-rank Duchon smooth treats its variables alike when its centres form a grid.** On a grid
   the kernel has repeated eigenvalues, and the search for the leading ones started from one vector,
   which can miss one function of a repeated pair. With `rank=10` on a 6 x 6 grid, exchanging the two

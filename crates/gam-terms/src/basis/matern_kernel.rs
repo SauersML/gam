@@ -1112,114 +1112,121 @@ pub(crate) fn hessian_operator_entry(
     diagonal + (w_b * h_b) * (w_c * h_c) * t
 }
 
-/// Third-order radial scalars of a kernel at one displacement: `t = q'(r)/r`
-/// with `q = φ'(r)/r`, and its radial derivative `t'(r)`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ThirdOrderRadial {
-    pub(crate) t: f64,
-    pub(crate) t_r: f64,
-}
-
-impl ThirdOrderRadial {
-    /// The size of the two terms of the operator's entries at distance `r`.
-    pub(crate) fn entry_sizes(self, r: f64) -> [f64; 2] {
-        [self.t * r, self.t_r * r * r]
-    }
-
-    pub(crate) fn scaled(self, factor: f64) -> Self {
-        Self {
-            t: self.t * factor,
-            t_r: self.t_r * factor,
-        }
-    }
-}
-
-/// `Σ_abc ∂³φ_j/∂x_a∂x_b∂x_c · ∂³φ_l/∂x_a∂x_b∂x_c` at one collocation point, in
-/// closed form. With displacements `u = x − c_j`, `v = x − c_l` and the tensors
-/// `t·(δ_ab h_c + δ_ac h_b + δ_bc h_a) + (t'/r)·h_a h_b h_c`, the contraction is
-///   t_j t_l (3d+6)(u·v) + 3(u·v)(t_j t'_l |v| + t'_j t_l |u|) + t'_j t'_l (u·v)³/(|u||v|),
-/// so the Gram `D₃ᵀD₃` costs O(points·p²·d) and never materializes the
-/// `points·d³`-row operator. A coincident center contributes 0, since every
-/// term carries its displacement.
-#[inline(always)]
-pub(crate) fn third_order_gram_pair(
-    j: ThirdOrderRadial,
-    r_u: f64,
-    l: ThirdOrderRadial,
-    r_v: f64,
-    u_dot_v: f64,
-    dimension: usize,
+/// The distance between two centers in the metric the collocation operators use.
+pub(crate) fn center_distance(
+    centers: ArrayView2<'_, f64>,
+    k: usize,
+    j: usize,
+    aniso_log_scales: Option<&[f64]>,
 ) -> f64 {
-    if r_u <= 0.0 || r_v <= 0.0 {
-        return 0.0;
-    }
-    let d = dimension as f64;
-    j.t * l.t * (3.0 * d + 6.0) * u_dot_v
-        + 3.0 * u_dot_v * (j.t * l.t_r * r_v + j.t_r * l.t * r_u)
-        + j.t_r * l.t_r * u_dot_v * u_dot_v * u_dot_v / (r_u * r_v)
+    let Some(eta) = aniso_log_scales else {
+        return euclidean_distance_rows(centers, k, centers, j);
+    };
+    let row = |index: usize| {
+        let row = centers.row(index).to_slice();
+        row.expect("centers is standard-layout, so every row is contiguous")
+    };
+    aniso_distance(row(k), row(j), eta)
 }
 
-/// The metric sums one displacement pair contributes to the third-order Gram
-/// under the anisotropic metric `w = centered_aniso_metric_weights(η)`.
+/// Pass over the collocated third-derivative operator of a radial kernel, for each of the `N`
+/// pairs `(t, t')` that `radial` returns for a collocation point and a distance. `visit` gets
+/// one block of collocation points at a time, its `N` operators side by side.
 ///
-/// In that metric `r² = Σ w_a h_a²` and `∂r/∂x_a = w_a h_a / r`, so with
-/// `g = w∘h` the third derivative of `φ(r)` is
+/// Here `t = q'(r)/r` with `q = φ'(r)/r`. Under the metric `w`, `r² = Σ w_a h_a²` and
+/// `∂r/∂x_a = w_a h_a / r`, so with `g = w∘h` the third derivative of `φ(r)` is
 ///   `T_abc = t·(δ_ab w_a g_c + δ_ac w_a g_b + δ_bc w_b g_a) + (t'/r)·g_a g_b g_c`.
-/// A constant linear change of variables keeps every derivative order and only
-/// rescales it, so the operator exists wherever the isotropic one does. The
-/// contraction of `T(u)` with `T(v)` over `a, b, c` is
-///   t_j t_l (3 W S + 6 Q) + 3S (t_j t'_l M_v/|v| + t'_j t_l M_u/|u|) + t'_j t'_l S³/(|u||v|),
-/// with `S = Σ w_a² u_a v_a`, `W = Σ w_a²`, `Q = Σ w_a⁴ u_a v_a` and
-/// `M_u = Σ w_a³ u_a²`. At unit weights these are `u·v`, `d`, `u·v` and `|u|²`,
-/// which is [`third_order_gram_pair`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ThirdOrderMetricPair {
-    inner: f64,
-    trace: f64,
-    quartic: f64,
-    cubic_u: f64,
-    cubic_v: f64,
+/// A constant linear change of variables keeps every derivative order and only rescales it, so
+/// the operator exists wherever the isotropic one does. Every term carries its displacement, so
+/// a coincident center contributes 0.
+///
+/// The operator has `C(d+2, 3)` rows per point ([`third_order_symmetric_rows`]). A block has
+/// about as many rows as there are centers, so a pass holds `O(p²)` numbers in any dimension.
+pub(crate) fn third_order_operator_blocks<const N: usize>(
+    centers: ArrayView2<'_, f64>,
+    aniso_log_scales: Option<&[f64]>,
+    radial: impl Fn(usize, f64) -> Result<[(f64, f64); N], BasisError> + Sync,
+    mut visit: impl FnMut(Array2<f64>),
+) -> Result<(), BasisError> {
+    let (p, d) = centers.dim();
+    let rows = third_order_symmetric_rows(d);
+    let weights = aniso_log_scales.map_or_else(|| vec![1.0; d], centered_aniso_metric_weights);
+    let block_points = p.div_ceil(rows.len()).max(1);
+    for start in (0..p).step_by(block_points) {
+        let points = block_points.min(p - start);
+        let mut block = Array2::<f64>::zeros((points * rows.len(), N * p));
+        block
+            .axis_chunks_iter_mut(Axis(0), rows.len())
+            .into_par_iter()
+            .enumerate()
+            .try_for_each(|(point, mut operator)| -> Result<(), BasisError> {
+                let k = start + point;
+                for j in 0..p {
+                    let r = center_distance(centers, k, j, aniso_log_scales);
+                    if r <= 0.0 {
+                        continue;
+                    }
+                    let scalars = radial(k, r)?;
+                    let h: Vec<f64> =
+                        (0..d).map(|axis| centers[[k, axis]] - centers[[j, axis]]).collect();
+                    for (row, (axes, multiplicity)) in rows.iter().enumerate() {
+                        let entry = ThirdOrderMetricEntry::new(*axes, &h, &weights);
+                        let linear = multiplicity * entry.kronecker_sum(None, None);
+                        let cubic = multiplicity * (entry.cubic / r);
+                        for (side, (t, t_r)) in scalars.iter().enumerate() {
+                            operator[[row, side * p + j]] = t * linear + t_r * cubic;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        visit(block);
+    }
+    Ok(())
 }
 
-impl ThirdOrderMetricPair {
-    pub(crate) fn new(u: ArrayView1<'_, f64>, v: ArrayView1<'_, f64>, weights: &[f64]) -> Self {
-        let mut pair = Self {
-            inner: 0.0,
-            trace: 0.0,
-            quartic: 0.0,
-            cubic_u: 0.0,
-            cubic_v: 0.0,
+/// The energy factor of a Matérn kernel's third-order operator `D₃` in the coefficient chart of
+/// the other collocation operators: the triangular `R` with `RᵀR = (D₃Z)ᵀ(D₃Z)`.
+///
+/// The transform `Z` acts on the operator, before anything is squared. `Zᵀ(D₃ᵀD₃)Z` formed
+/// from the Gram is a difference of its entries wherever `Z` removes most of the operator, as at
+/// a long length scale. Its rounding then exceeds its own small eigenvalues, and the penalty
+/// was refused as indefinite.
+pub(crate) fn matern_third_order_operator(
+    centers: ArrayView2<'_, f64>,
+    row_scales: &[f64],
+    length_scale: f64,
+    nu: MaternNu,
+    include_intercept: bool,
+    z_opt: Option<ArrayView2<'_, f64>>,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Array2<f64>, BasisError> {
+    let kernel_cols = z_opt.map_or(centers.nrows(), |z| z.ncols());
+    let mut factor = Array2::<f64>::zeros((0, kernel_cols));
+    let radial = |k: usize, r: f64| -> Result<[(f64, f64); 1], BasisError> {
+        let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+        Ok([(row_scales[k] * t, row_scales[k] * t_r)])
+    };
+    third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
+        let block = match z_opt {
+            Some(z) => fast_ab(&block, &z),
+            None => block,
         };
-        for (axis, &w) in weights.iter().enumerate() {
-            let w2 = w * w;
-            let uv = u[axis] * v[axis];
-            pair.inner += w2 * uv;
-            pair.trace += w2;
-            pair.quartic += w2 * w2 * uv;
-            pair.cubic_u += w2 * w * u[axis] * u[axis];
-            pair.cubic_v += w2 * w * v[axis] * v[axis];
-        }
-        pair
+        let kept = factor.nrows();
+        let mut stacked = Array2::<f64>::zeros((kept + block.nrows(), kernel_cols).f());
+        stacked.slice_mut(s![..kept, ..]).assign(&factor);
+        stacked.slice_mut(s![kept.., ..]).assign(&block);
+        factor = householder_r(stacked);
+    })?;
+    if factor.iter().any(|value| !value.is_finite()) {
+        crate::bail_invalid_basis!(
+            "non-finite Matérn third-order collocation operator entry (nu={nu:?})"
+        );
     }
-}
-
-/// [`third_order_gram_pair`] under an anisotropic metric; `r_u` and `r_v` are
-/// the metric distances and `pair` the displacements' metric sums.
-#[inline(always)]
-pub(crate) fn third_order_gram_pair_in_metric(
-    j: ThirdOrderRadial,
-    r_u: f64,
-    l: ThirdOrderRadial,
-    r_v: f64,
-    pair: &ThirdOrderMetricPair,
-) -> f64 {
-    if r_u <= 0.0 || r_v <= 0.0 {
-        return 0.0;
-    }
-    let s = pair.inner;
-    j.t * l.t * (3.0 * pair.trace * s + 6.0 * pair.quartic)
-        + 3.0 * s * (j.t * l.t_r * pair.cubic_v / r_v + j.t_r * l.t * pair.cubic_u / r_u)
-        + j.t_r * l.t_r * s * s * s / (r_u * r_v)
+    let mut padded =
+        Array2::<f64>::zeros((factor.nrows(), kernel_cols + usize::from(include_intercept)));
+    padded.slice_mut(s![.., ..kernel_cols]).assign(&factor);
+    Ok(padded)
 }
 
 /// The rows of a symmetric third-order tensor in `d` axes: each index triple
@@ -1246,7 +1253,7 @@ pub(crate) fn third_order_symmetric_rows(d: usize) -> Vec<([usize; 3], f64)> {
 }
 
 /// One entry `T_abc` of the metric third-derivative tensor
-/// ([`ThirdOrderMetricPair`]) at displacement `h`, with its η-derivatives.
+/// ([`third_order_operator_blocks`]) at displacement `h`, with its η-derivatives.
 ///
 /// Each monomial of `T_abc` is a product of axis weights and displacements
 /// whose weights carry `e^{2η}` factors: `δ_ab w_a g_c` scales as
@@ -1963,6 +1970,11 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
     let mut candidates = Vec::with_capacity(raw.len());
     for (source, intercept, d_raw, d_raw_eta, d_raw_eta2) in raw {
         let d = pad(d_raw, intercept);
+        candidates.push(collocation_operator_penalty_candidate(
+            &d,
+            source,
+            "Matérn anisotropic operator penalty",
+        )?);
         let chart = operator_chart_scale(d.iter().copied());
         let d = d * chart;
         // The raw Gram is the same for all axes.
@@ -1979,17 +1991,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             d_eta.push(first);
             s_eta.push(s_first);
         }
-        let (matrix, norm) = normalize_penalty(&s);
-        candidates.push(PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                matrix,
-                "Matérn anisotropic operator penalty",
-            )?,
-            source,
-            normalization_scale: norm / chart / chart,
-            kronecker_factors: None,
-            op: None,
-        });
         derivatives.push(per_axis);
         operators.push(MaternCrossOperator {
             chart,
@@ -3223,33 +3224,15 @@ pub(crate) fn collocation_operator_penalty_candidate(
     })
 }
 
-/// The third-order penalty. Its energy comes as a closed-form Gram and not as an operator, so
-/// its rank is the count of eigenvalues above the spectrum's rounding band.
-pub(crate) fn third_order_penalty_candidate(
-    third: &ThirdOrderGram,
-) -> Result<PenaltyCandidate, BasisError> {
-    let (matrix, norm) = normalize_penalty(&symmetrize(&third.gram));
-    Ok(PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(
-            matrix,
-            "Matérn third-order operator penalty",
-        )?,
-        source: PenaltySource::OperatorThirdOrder,
-        normalization_scale: norm / third.chart / third.chart,
-        kronecker_factors: None,
-        op: None,
-    })
-}
-
 /// Mass, tension and stiffness candidates gated by `spec`, followed by the
-/// third-order candidate whenever `third_order_gram` is present (its presence is
+/// third-order candidate whenever `d3` is present (its presence is
 /// the gate: the collocation builder emits it exactly when the kernel admits the
 /// operator).
 pub(crate) fn operator_penalty_candidates_from_collocation(
     d0: &Array2<f64>,
     d1: &Array2<f64>,
     d2: &Array2<f64>,
-    third_order_gram: Option<&ThirdOrderGram>,
+    d3: Option<&Array2<f64>>,
     spec: &DuchonOperatorPenaltySpec,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     let mut out = Vec::new();
@@ -3274,8 +3257,12 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
             "collocation operator stiffness penalty",
         )?);
     }
-    if let Some(third) = third_order_gram {
-        out.push(third_order_penalty_candidate(third)?);
+    if let Some(d3) = d3 {
+        out.push(collocation_operator_penalty_candidate(
+            d3,
+            PenaltySource::OperatorThirdOrder,
+            "collocation operator third-order penalty",
+        )?);
     }
     Ok(out)
 }
@@ -3856,8 +3843,8 @@ pub(crate) fn build_matern_collocation_operator_matrices(
     // - one exp(-a) and small polynomials per pair,
     // - NaN-safe phi'(r)/r without dividing by r for nu>=3/2,
     // - exact Hessian rows for the stiffness operator, not just the Laplacian,
-    // - the exact third-derivative Gram for the third-order operator when the
-    //   kernel admits it (nu>=5/2, under either metric).
+    // - the triangular factor of the third-derivative rows when the kernel
+    //   admits that operator (nu>=5/2, under either metric).
     let p = centers.nrows();
     let d = centers.ncols();
     let row_scales = if let Some(w) = collocationweights {
@@ -3905,22 +3892,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
             let scale_k = row_scales[k];
             for j in 0..p {
                 // Distance: anisotropic r = |Ah| when eta present, isotropic |h| otherwise.
-                let r = if let Some(eta) = aniso_log_scales {
-                    aniso_distance_and_components(
-                        centers
-                            .row(k)
-                            .as_slice()
-                            .expect("centers is standard-layout, so every row is contiguous"),
-                        centers
-                            .row(j)
-                            .as_slice()
-                            .expect("centers is standard-layout, so every row is contiguous"),
-                        eta,
-                    )
-                    .0
-                } else {
-                    stable_euclidean_norm((0..d).map(|c| centers[[k, c]] - centers[[j, c]]))
-                };
+                let r = center_distance(centers, k, j, aniso_log_scales);
                 if matches!(nu, MaternNu::Half) && r == 0.0 && d > 1 {
                     crate::bail_invalid_basis!(
                         "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
@@ -4020,109 +3992,28 @@ pub(crate) fn build_matern_collocation_operator_matrices(
                 assemble_chunk(ci, d0_chunk, d1_chunk, d2_chunk)
             })?;
     }
-    // Gram of the third-derivative operator for a kernel that admits it,
-    // accumulated in closed form over the collocation points. Admission depends
-    // on ν alone: the anisotropic metric only rescales the operator
-    // (`ThirdOrderMetricPair`), and the η-derivative path
-    // (`build_matern_operator_penalty_aniso_derivatives`) carries the same block,
-    // so the penalty topology is one function of (ν, d) at every η (#2953).
-    let third_order_raw = if nu.admits_third_order_operator() && d > 0 {
-        // The same metric distance the D₀–D₂ rows above use.
-        let mut distance = Array2::<f64>::zeros((p, p));
-        let mut radial = Array2::from_elem((p, p), ThirdOrderRadial { t: 0.0, t_r: 0.0 });
-        for k in 0..p {
-            for j in 0..p {
-                let r = if let Some(eta) = aniso_log_scales {
-                    aniso_distance_and_components(
-                        centers
-                            .row(k)
-                            .as_slice()
-                            .expect("centers is standard-layout, so every row is contiguous"),
-                        centers
-                            .row(j)
-                            .as_slice()
-                            .expect("centers is standard-layout, so every row is contiguous"),
-                        eta,
-                    )
-                    .0
-                } else {
-                    stable_euclidean_norm((0..d).map(|c| centers[[k, c]] - centers[[j, c]]))
-                };
-                let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
-                distance[[k, j]] = r;
-                radial[[k, j]] = ThirdOrderRadial { t, t_r };
-            }
-        }
-        let chart = operator_chart_scale(
-            radial.iter().zip(&distance).flat_map(|(radial, &r)| radial.entry_sizes(r)),
-        );
-        radial.mapv_inplace(|radial| radial.scaled(chart));
-        let mut gram = Array2::<f64>::zeros((p, p));
-        let mut displacement = Array2::<f64>::zeros((p, d));
-        for k in 0..p {
-            let weight = row_scales[k] * row_scales[k];
-            for j in 0..p {
-                for c in 0..d {
-                    displacement[[j, c]] = centers[[k, c]] - centers[[j, c]];
-                }
-            }
-            for j in 0..p {
-                for l in j..p {
-                    let pair = match metric_weights.as_deref() {
-                        Some(weights) => third_order_gram_pair_in_metric(
-                            radial[[k, j]],
-                            distance[[k, j]],
-                            radial[[k, l]],
-                            distance[[k, l]],
-                            &ThirdOrderMetricPair::new(
-                                displacement.row(j),
-                                displacement.row(l),
-                                weights,
-                            ),
-                        ),
-                        None => {
-                            let u_dot_v: f64 = (0..d)
-                                .map(|c| displacement[[j, c]] * displacement[[l, c]])
-                                .sum();
-                            third_order_gram_pair(
-                                radial[[k, j]],
-                                distance[[k, j]],
-                                radial[[k, l]],
-                                distance[[k, l]],
-                                u_dot_v,
-                                d,
-                            )
-                        }
-                    };
-                    let value = weight * pair;
-                    gram[[j, l]] += value;
-                    if l != j {
-                        gram[[l, j]] += value;
-                    }
-                }
-            }
-        }
-        if gram.iter().any(|v| !v.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Matérn third-order collocation operator Gram entry (nu={nu:?})"
-            );
-        }
-        Some((gram, chart))
-    } else {
-        None
-    };
-    let (d0_kernel, d1_kernel, d2_kernel, third_order_kernel) =
-        if let Some(z) = identifiability_transform {
-            let z = z.to_owned();
-            (
-                fast_ab(&d0_raw, &z),
-                fast_ab(&d1_raw, &z),
-                fast_ab(&d2_raw, &z),
-                third_order_raw.map(|(gram, chart)| (z.t().dot(&fast_ab(&gram, &z)), chart)),
+    // Admission of the third-order operator depends on ν alone: the anisotropic metric
+    // only rescales it, and the η-derivative path
+    // (`build_matern_operator_penalty_aniso_derivatives`) carries the same block, so the
+    // penalty topology is one function of (ν, d) at every η (#2953).
+    let d3 = (nu.admits_third_order_operator() && d > 0)
+        .then(|| {
+            matern_third_order_operator(
+                centers,
+                &row_scales,
+                length_scale,
+                nu,
+                include_intercept,
+                identifiability_transform,
+                aniso_log_scales,
             )
-        } else {
-            (d0_raw, d1_raw, d2_raw, third_order_raw)
-        };
+        })
+        .transpose()?;
+    let (d0_kernel, d1_kernel, d2_kernel) = if let Some(z) = identifiability_transform {
+        (fast_ab(&d0_raw, &z), fast_ab(&d1_raw, &z), fast_ab(&d2_raw, &z))
+    } else {
+        (d0_raw, d1_raw, d2_raw)
+    };
     let p_colloc = centers.nrows();
     let dim = centers.ncols();
     let kernel_cols = d0_kernel.ncols();
@@ -4133,12 +4024,6 @@ pub(crate) fn build_matern_collocation_operator_matrices(
     d0.slice_mut(s![.., 0..kernel_cols]).assign(&d0_kernel);
     d1.slice_mut(s![.., 0..kernel_cols]).assign(&d1_kernel);
     d2.slice_mut(s![.., 0..kernel_cols]).assign(&d2_kernel);
-    let third_order_gram = third_order_kernel.map(|(kernel, chart)| {
-        let mut gram = Array2::<f64>::zeros((total_cols, total_cols));
-        gram.slice_mut(s![0..kernel_cols, 0..kernel_cols])
-            .assign(&kernel);
-        ThirdOrderGram { gram, chart }
-    });
     if include_intercept {
         for (k, &scale_k) in row_scales.iter().enumerate() {
             d0[[k, kernel_cols]] = scale_k;
@@ -4148,7 +4033,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
         d0,
         d1,
         d2,
-        third_order_gram,
+        d3,
         collocation_points: centers.to_owned(),
         kernel_nullspace_transform: None,
         polynomial_block_cols: usize::from(include_intercept),
@@ -4160,17 +4045,13 @@ pub(crate) fn build_matern_collocation_operator_matrices(
 mod third_order_operator_tests {
     use super::*;
 
-    fn plain(third: ThirdOrderGram) -> Array2<f64> {
-        third.gram / (third.chart * third.chart)
-    }
-
     /// Entry `∂³φ/∂x_a∂x_b∂x_c` of the collocated third-derivative operator of an
     /// isotropic radial kernel `φ(r)`, `r = |h|`, `h = x − c`. With `q = φ'(r)/r`
     /// and `t = q'(r)/r = (φ'' − q)/r²`, the Hessian is `δ_bc q + h_b h_c t`, so
     ///   ∂³φ/∂x_a∂x_b∂x_c = t·(δ_ab h_c + δ_ac h_b + δ_bc h_a) + (t'(r)/r)·h_a h_b h_c.
     /// Every term carries a displacement factor and `|h_a h_b h_c|/r ≤ r²`, so the
-    /// entry is 0 at a coincident center. Production accumulates the operator's
-    /// Gram directly ([`third_order_gram_pair`]); this entry is its oracle.
+    /// entry is 0 at a coincident center. Production folds the operator's symmetric
+    /// rows into a triangular factor; this entry is its oracle.
     fn third_derivative_operator_entry(
         t: f64,
         t_r: f64,
@@ -4249,7 +4130,7 @@ mod third_order_operator_tests {
         }
     }
 
-    /// The closed-form Gram equals `D₃ᵀD₃` of the materialized third-derivative
+    /// The factor's Gram equals `D₃ᵀD₃` of the materialized third-derivative
     /// operator built entry by entry.
     #[test]
     fn third_order_gram_matches_the_materialized_operator() {
@@ -4289,16 +4170,67 @@ mod third_order_operator_tests {
                 None,
             )
             .expect("Matérn collocation operators");
-            let gram = plain(
-                ops.third_order_gram
-                    .expect("ν ≥ 5/2 admits the third-order operator"),
-            );
+            let gram = fast_ata(&ops.d3.expect("ν ≥ 5/2 admits the third-order operator"));
             let gap = (&gram - &materialized).iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = materialized.iter().map(|v| v * v).sum::<f64>().sqrt();
             assert!(
                 gap <= 1e-12 * scale,
-                "nu={nu:?}: closed-form Gram differs from D₃ᵀD₃ by {gap:.3e} (scale {scale:.3e})"
+                "nu={nu:?}: the factor's Gram differs from D₃ᵀD₃ by {gap:.3e} (scale {scale:.3e})"
             );
+        }
+    }
+
+    /// The third-order penalty holds at every length scale. A transform that removes the
+    /// linear functions removes the operator's leading part at a long one, and the penalty, a
+    /// small difference of the Gram's entries when it was formed from the Gram, was refused as
+    /// indefinite. At a very short one the operator is zero.
+    #[test]
+    fn the_third_order_penalty_holds_at_any_length_scale() {
+        let centers = Array2::from_shape_fn((25, 2), |(i, axis)| {
+            let (row, col) = (i / 5, i % 5);
+            [row as f64 + 0.1 * (col as f64).sin(), col as f64 + 0.2 * (row as f64).cos()][axis]
+        });
+        let (p, d) = centers.dim();
+        let linear = polynomial_block_from_order(centers.view(), DuchonNullspaceOrder::Linear);
+        let z = kernel_constraint_nullspace_from_matrix(linear.view()).expect("a transform");
+        for nu in [
+            MaternNu::FiveHalves,
+            MaternNu::SevenHalves,
+            MaternNu::NineHalves,
+        ] {
+            for length_scale in [1e-4, 0.3, 3.0, 100.0, 1000.0] {
+                let candidates = build_matern_operator_penalty_candidates(
+                    centers.view(),
+                    length_scale,
+                    nu,
+                    true,
+                    Some(&z),
+                    None,
+                )
+                .expect("Matérn operator penalties");
+                let penalty = candidates.last().expect("the third-order penalty");
+                assert_eq!(penalty.source, PenaltySource::OperatorThirdOrder);
+                let mut operator = Array2::<f64>::zeros((p * d * d * d, p));
+                for ((row, j), value) in operator.indexed_iter_mut() {
+                    let k = row / (d * d * d);
+                    let h: Vec<f64> = (0..d).map(|c| centers[[k, c]] - centers[[j, c]]).collect();
+                    let r = stable_euclidean_norm(h.iter().copied());
+                    let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
+                        .expect("Matérn radial scalars");
+                    *value = third_derivative_operator_entry(
+                        t, t_r, r, &h, row / (d * d) % d, row / d % d, row % d,
+                    );
+                }
+                let kernel = operator.dot(&z);
+                let expected = normalize_penalty(&symmetrize(&kernel.t().dot(&kernel))).0;
+                let built = penalty.matrix.dense();
+                let gap = (&built.slice(s![..z.ncols(), ..z.ncols()]) - &expected)
+                    .iter()
+                    .fold(0.0_f64, |held, value| held.max(value.abs()));
+                assert!(gap <= 1e-9, "nu={nu:?}, length scale {length_scale}: gap {gap:.3e}");
+                assert!(built.column(z.ncols()).iter().all(|&value| value == 0.0));
+                assert_eq!(length_scale < 1e-3, built.iter().all(|&value| value == 0.0));
+            }
         }
     }
 
@@ -4324,10 +4256,7 @@ mod third_order_operator_tests {
                     aniso,
                 )
                 .expect("Matérn collocation operators");
-                let gram = plain(
-                    ops.third_order_gram
-                        .expect("ν = 5/2 admits the third-order operator"),
-                );
+                let gram = fast_ata(&ops.d3.expect("ν = 5/2 admits the third-order operator"));
                 normalize_penalty(&symmetrize(&gram)).0
             };
             let (first, second) = build_matern_operator_penalty_psi_derivatives(
@@ -4424,7 +4353,7 @@ mod third_order_operator_tests {
     }
 
     /// Production's metric entry (`ThirdOrderMetricEntry`) and the forward
-    /// builder's closed-form metric Gram both equal the change-of-variables
+    /// builder's metric factor both equal the change-of-variables
     /// oracle, entry by entry and as `D₃ᵀD₃` of the materialized operator.
     #[test]
     fn the_metric_third_order_operator_is_the_rescaled_isotropic_one_2953() {
@@ -4480,21 +4409,18 @@ mod third_order_operator_tests {
                 Some(&eta),
             )
             .expect("Matérn collocation operators");
-            let gram = plain(
-                ops.third_order_gram
-                    .expect("the metric keeps the third-order operator"),
-            );
+            let gram = fast_ata(&ops.d3.expect("the metric keeps the third-order operator"));
             let gap = (&gram - &materialized).iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = materialized.iter().map(|v| v * v).sum::<f64>().sqrt();
             assert!(
                 gap <= 1e-12 * scale,
-                "nu={nu:?}: metric closed-form Gram differs from D₃ᵀD₃ by {gap:.3e} (scale {scale:.3e})"
+                "nu={nu:?}: the metric factor's Gram differs from D₃ᵀD₃ by {gap:.3e} (scale {scale:.3e})"
             );
         }
     }
 
     /// At η = 0 the anisotropic term is the isotropic one, so its third-order
-    /// Gram must be too: the metric form reduces to `third_order_gram_pair`.
+    /// Gram must be too.
     #[test]
     fn the_third_order_gram_is_continuous_at_the_isotropic_metric_2953() {
         let centers = centers_2d();
@@ -4504,8 +4430,8 @@ mod third_order_operator_tests {
             MaternNu::NineHalves,
         ] {
             let gram = |aniso: Option<&[f64]>| {
-                plain(
-                    build_matern_collocation_operator_matrices(
+                fast_ata(
+                    &build_matern_collocation_operator_matrices(
                         centers.view(),
                         None,
                         0.8,
@@ -4515,7 +4441,7 @@ mod third_order_operator_tests {
                         aniso,
                     )
                     .expect("Matérn collocation operators")
-                    .third_order_gram
+                    .d3
                     .expect("ν ≥ 5/2 admits the third-order operator"),
                 )
             };
@@ -4551,66 +4477,36 @@ mod third_order_operator_tests {
                 let mut mass = Array2::<f64>::zeros((p, p));
                 let mut tension = Array2::<f64>::zeros((p * d, p));
                 let mut stiffness = Array2::<f64>::zeros((p * d * d, p));
-                let mut gram = Array2::<f64>::zeros((p, p));
-                let mut displacement = Array2::<f64>::zeros((p, d));
-                let mut distance = vec![0.0_f64; p];
-                let mut radial = vec![ThirdOrderRadial { t: 0.0, t_r: 0.0 }; p];
+                let mut third_order = Array2::<f64>::zeros((p * d * d * d, p));
                 for k in 0..p {
                     for j in 0..p {
-                        for c in 0..d {
-                            displacement[[j, c]] = centers[[k, c]] - centers[[j, c]];
-                        }
-                        let r = stable_euclidean_norm(
-                            (0..d).map(|c| weights[c].sqrt() * displacement[[j, c]]),
-                        );
+                        let h: Vec<f64> =
+                            (0..d).map(|c| centers[[k, c]] - centers[[j, c]]).collect();
+                        let r =
+                            stable_euclidean_norm((0..d).map(|c| weights[c].sqrt() * h[c]));
                         let (phi, q, t, t_r, _) =
                             matern_aniso_extended_radial_scalars(r, length_scale, nu)
                                 .expect("Matérn radial scalars");
                         mass[[k, j]] = phi;
                         for b in 0..d {
-                            let h_b = displacement[[j, b]];
-                            tension[[k * d + b, j]] = q * weights[b] * h_b;
+                            tension[[k * d + b, j]] = q * weights[b] * h[b];
                             for c in 0..d {
-                                stiffness[[(k * d + b) * d + c, j]] = hessian_operator_entry(
-                                    q,
-                                    t,
-                                    h_b,
-                                    displacement[[j, c]],
-                                    weights[b],
-                                    weights[c],
-                                    b,
-                                    c,
+                                let row = (k * d + b) * d + c;
+                                stiffness[[row, j]] = hessian_operator_entry(
+                                    q, t, h[b], h[c], weights[b], weights[c], b, c,
                                 );
+                                for a in 0..d {
+                                    third_order[[row * d + a, j]] =
+                                        metric_entry_oracle(t, t_r, &h, &weights, [a, b, c]);
+                                }
                             }
-                        }
-                        distance[j] = r;
-                        radial[j] = ThirdOrderRadial { t, t_r };
-                    }
-                    for j in 0..p {
-                        for l in 0..p {
-                            gram[[j, l]] += third_order_gram_pair_in_metric(
-                                radial[j],
-                                distance[j],
-                                radial[l],
-                                distance[l],
-                                &ThirdOrderMetricPair::new(
-                                    displacement.row(j),
-                                    displacement.row(l),
-                                    &weights,
-                                ),
-                            );
                         }
                     }
                 }
                 let operator_penalty = |operator: &Array2<f64>| {
                     normalize_penalty(&symmetrize(&operator.t().dot(operator))).0
                 };
-                vec![
-                    operator_penalty(&mass),
-                    operator_penalty(&tension),
-                    operator_penalty(&stiffness),
-                    normalize_penalty(&symmetrize(&gram)).0,
-                ]
+                [mass, tension, stiffness, third_order].iter().map(operator_penalty).collect()
             };
             let (per_axis, _, cross) = build_matern_operator_penalty_aniso_derivatives(
                 centers.view(),

@@ -1515,29 +1515,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
 
     for k in 0..p {
         for j in 0..p {
-            let (r, _s_vec) = if let Some(eta) = aniso_log_scales {
-                aniso_distance_and_components(
-                    centers
-                        .row(k)
-                        .as_slice()
-                        .expect("a row of the standard-layout centers matrix is contiguous"),
-                    centers
-                        .row(j)
-                        .as_slice()
-                        .expect("a row of the standard-layout centers matrix is contiguous"),
-                    eta,
-                )
-            } else {
-                (
-                    stable_euclidean_norm((0..d).map(|c| centers[[k, c]] - centers[[j, c]])),
-                    (0..d)
-                        .map(|c| {
-                            let h = centers[[k, c]] - centers[[j, c]];
-                            h * h
-                        })
-                        .collect(),
-                )
-            };
+            let r = center_distance(centers, k, j, aniso_log_scales);
             let (
                 phi,
                 phi_psi,
@@ -1668,122 +1646,42 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     if include_intercept {
         d0.column_mut(kernel_cols).fill(1.0);
     }
-    // Gram of the third-order operator and its ψ-derivatives, accumulated in
-    // closed form (`third_order_gram_pair`) with the product rule applied per
-    // collocation point: S₃' = Σ ⟨E', E⟩ + ⟨E, E'⟩, S₃'' = Σ ⟨E'', E⟩ + 2⟨E', E'⟩
-    // + ⟨E, E''⟩, where each ψ-derivative replaces (t, t') by its own.
+    // The third-order operator as the forward builder's factor, with the Gram and its two
+    // ψ-derivatives summed over the blocks of the operator's rows.
     let third_order_blocks = if third_order {
-        let mut s3 = Array2::<f64>::zeros((p, p));
-        let mut s3_psi = Array2::<f64>::zeros((p, p));
-        let mut s3_psi_psi = Array2::<f64>::zeros((p, p));
-        let mut displacement = Array2::<f64>::zeros((p, d));
-        // The metric distance, held fixed under ψ like the D₀–D₂ rows', and the radial
-        // scalars with their two ψ-derivatives.
-        let mut distance = Array2::<f64>::zeros((p, p));
-        let mut radial = Array2::from_elem((p, p), [ThirdOrderRadial { t: 0.0, t_r: 0.0 }; 3]);
-        for k in 0..p {
-            for j in 0..p {
-                let r = if let Some(eta) = aniso_log_scales {
-                    aniso_distance_and_components(
-                        centers
-                            .row(k)
-                            .as_slice()
-                            .expect("a row of the standard-layout centers matrix is contiguous"),
-                        centers
-                            .row(j)
-                            .as_slice()
-                            .expect("a row of the standard-layout centers matrix is contiguous"),
-                        eta,
-                    )
-                    .0
-                } else {
-                    stable_euclidean_norm((0..d).map(|c| centers[[k, c]] - centers[[j, c]]))
-                };
-                let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
-                    matern_third_order_psi_scalars(r, length_scale, nu).ok_or_else(|| {
-                        BasisError::InvalidInput(format!(
-                            "Matérn nu={nu:?} admits no third-order operator"
-                        ))
-                    })?;
-                distance[[k, j]] = r;
-                radial[[k, j]] = [(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)]
-                    .map(|(t, t_r)| ThirdOrderRadial { t, t_r });
-            }
-        }
-        let chart = operator_chart_scale(
-            radial.iter().zip(&distance).flat_map(|(radial, &r)| radial[0].entry_sizes(r)),
-        );
-        radial.mapv_inplace(|radial| radial.map(|order| order.scaled(chart)));
-        for k in 0..p {
-            for j in 0..p {
-                for c in 0..d {
-                    displacement[[j, c]] = centers[[k, c]] - centers[[j, c]];
-                }
-            }
-            for j in 0..p {
-                for l in j..p {
-                    let u_dot_v: f64 = (0..d)
-                        .map(|c| displacement[[j, c]] * displacement[[l, c]])
-                        .sum();
-                    // The pair is bilinear in each side's (t, t'), so a ψ-derivative
-                    // at fixed r replaces one side's radial scalars by its own.
-                    let metric = aniso_log_scales.is_some().then(|| {
-                        ThirdOrderMetricPair::new(
-                            displacement.row(j),
-                            displacement.row(l),
-                            &metric_weights,
-                        )
-                    });
-                    let pair = |a: ThirdOrderRadial, b: ThirdOrderRadial| match metric.as_ref() {
-                        Some(metric) => third_order_gram_pair_in_metric(
-                            a,
-                            distance[[k, j]],
-                            b,
-                            distance[[k, l]],
-                            metric,
-                        ),
-                        None => third_order_gram_pair(
-                            a,
-                            distance[[k, j]],
-                            b,
-                            distance[[k, l]],
-                            u_dot_v,
-                            d,
-                        ),
-                    };
-                    let (u, v) = (radial[[k, j]], radial[[k, l]]);
-                    let entries = [
-                        pair(u[0], v[0]),
-                        pair(u[1], v[0]) + pair(u[0], v[1]),
-                        pair(u[2], v[0]) + 2.0 * pair(u[1], v[1]) + pair(u[0], v[2]),
-                    ];
-                    for (gram, entry) in [&mut s3, &mut s3_psi, &mut s3_psi_psi]
-                        .into_iter()
-                        .zip(entries)
-                    {
-                        gram[[j, l]] += entry;
-                        if l != j {
-                            gram[[l, j]] += entry;
-                        }
-                    }
-                }
-            }
-        }
-        // `project` restricts columns (`M·Z`); applied to `(S·Z)ᵀ` it yields the
-        // congruence `Zᵀ·S·Z` for the symmetric Gram, then the intercept pads.
-        let conjugate = |gram: Array2<f64>| {
-            let right = project(gram);
-            let kernel = project(right.t().to_owned());
-            let mut out = Array2::<f64>::zeros((total_cols, total_cols));
-            out.slice_mut(s![0..kernel_cols, 0..kernel_cols])
-                .assign(&kernel);
-            out
+        let operator = matern_third_order_operator(
+            centers,
+            &vec![1.0; p],
+            length_scale,
+            nu,
+            include_intercept,
+            z_opt.map(|z| z.view()),
+            aniso_log_scales,
+        )?;
+        let chart = operator_chart_scale(operator.iter().copied());
+        let radial = |_: usize, r: f64| -> Result<[(f64, f64); 3], BasisError> {
+            let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
+                matern_third_order_psi_scalars(r, length_scale, nu).ok_or_else(|| {
+                    BasisError::InvalidInput(format!(
+                        "Matérn nu={nu:?} admits no third-order operator"
+                    ))
+                })?;
+            Ok([(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)]
+                .map(|(t, t_r)| (chart * t, chart * t_r)))
         };
-        let third = ThirdOrderGram {
-            gram: conjugate(s3),
-            chart,
-        };
-        Some((third, conjugate(s3_psi), conjugate(s3_psi_psi)))
+        let mut grams = [(); 3].map(|()| Array2::<f64>::zeros((total_cols, total_cols)));
+        third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
+            let [value, first, second] = [0, 1, 2].map(|side| {
+                project(block.slice(s![.., side * p..(side + 1) * p]).to_owned())
+            });
+            let (s3, s3_psi, s3_psi_psi) =
+                gram_and_psi_derivatives_from_operator(&value, &first, &second);
+            for (gram, part) in grams.iter_mut().zip([s3, s3_psi, s3_psi_psi]) {
+                let mut kernel = gram.slice_mut(s![..kernel_cols, ..kernel_cols]);
+                kernel += &part;
+            }
+        })?;
+        Some((operator, grams))
     } else {
         None
     };
@@ -1826,10 +1724,13 @@ pub fn build_matern_operator_penalty_psi_derivatives(
             )?);
         }
     }
-    if let Some((third, s_psi, s_psi_psi)) = third_order_blocks {
-        candidates.push(third_order_penalty_candidate(&third)?);
-        let (_, first, second, _) =
-            normalize_penaltywith_psi_derivatives(&third.gram, &s_psi, &s_psi_psi);
+    if let Some((operator, [s, s_psi, s_psi_psi])) = third_order_blocks {
+        candidates.push(collocation_operator_penalty_candidate(
+            &operator,
+            PenaltySource::OperatorThirdOrder,
+            "Matérn operator penalty",
+        )?);
+        let (_, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_psi, &s_psi_psi);
         first_blocks.push(first);
         second_blocks.push(second);
     }
