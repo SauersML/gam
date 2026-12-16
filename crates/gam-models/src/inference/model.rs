@@ -113,7 +113,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // document does not say, and its fitted coefficients are not that centre.
 // It also drops `rho_posterior` from the fit artifacts: the smoothing-parameter posterior
 // diagnostic it recorded is gone (#938).
-pub const MODEL_PAYLOAD_VERSION: u32 = 42;
+// v43 stores a residual cascade as its basis, its coefficients and the sparse posterior
+// precision, which loading factorizes again. A v42 document holds the state of the solvers
+// that are gone.
+pub const MODEL_PAYLOAD_VERSION: u32 = 43;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///
