@@ -6,7 +6,7 @@ use super::{
     SurvivalLikelihoodMode, build_survival_time_basis,
     covariance_from_model,
     fit_required_columns, formula_columns, load_prediction_id_values, parse_formula,
-    parse_surv_response, parse_survival_time_basis_config, predict_gam,
+    parse_surv_response, parse_survival_time_basis_config,
     prepend_id_column_to_prediction_csv,
     validate_cli_firth_configuration, validate_fit_args_preflight,
     write_estimand_explicit_prediction_csv, write_prediction_csv,
