@@ -1,38 +1,21 @@
-"""Seeded term-structure cases for the convergence fuzz plans (``fuzz_terms*``).
+"""Seeded term-structure cases for the convergence fuzzer.
 
-A fuzz design is named ``fz<case>``. The *case* number alone fixes the model's
-term structure: which term kinds appear (tensor products with two or three
-margins, ``ti`` interactions, factor and numeric ``by=`` smooths, fixed
-factors with rare levels, random intercepts with 5-2000 levels, cyclic, 2-D
-isotropic and shape-constrained smooths, concurvity), their levels, bases and
-options. The rep seed then draws the data for that structure at the cell's
-``n`` and family, so one case is a fixed formula measured on fresh data.
+The *case* number alone fixes the model's term structure: which term kinds appear
+(tensor products with two or three margins, ``ti`` interactions, factor and numeric
+``by=`` smooths, fixed factors with rare levels, random intercepts with 5-2000 levels,
+cyclic, 2-D isotropic and shape-constrained smooths, concurvity), their levels, bases
+and options. The seed then draws the data for that structure at one ``n`` and family.
 
-Everything is a pure function of ``(case, n, family, seed)`` through numpy's
-seeded ``default_rng``, so a failing record is reproduced exactly by
-
-    python bench/pygam_compare/worker.py gamfit FAMILY N fz<case> SEED
-
-Triage a run with ``python -m pygam_compare.fuzz_terms RUN_DIR [...]``: every
-rep that raised, hung, did not certify or predicted a non-finite value is
-tabulated by cause, term kind, family and n. A later input overrides an
-earlier record of the same rep, so a ``--designs`` re-run folds into its run.
-
-Held-out rows reuse the training levels of every *fixed* categorical column
-(a level unseen in training is a documented schema mismatch for a fixed
-factor, not a convergence event); ``group()`` columns keep unseen levels,
-which a random effect is specified to tolerate.
+Held-out rows reuse the training levels of every *fixed* categorical column (a level
+unseen in training is a documented schema mismatch for a fixed factor, not a
+convergence event); ``group()`` columns keep unseen levels, which a random effect is
+specified to tolerate.
 """
 
 from __future__ import annotations
 
-import argparse
-import json
-import re
-import sys
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -63,14 +46,6 @@ SHAPES: tuple[str, ...] = (
     "convex",
     "concave",
 )
-
-
-def is_fuzz_design(design: str) -> bool:
-    return design.startswith("fz") and design[2:].isdigit()
-
-
-def fuzz_design(case: int) -> str:
-    return f"fz{case:04d}"
 
 
 @dataclass
@@ -335,132 +310,3 @@ def as_frame(table: dict[str, Any], categorical: dict[str, list[str]]) -> Any:
     for name, declared in categorical.items():
         frame[name] = pd.Categorical(frame[name], categories=declared)
     return frame
-
-
-# ---------------------------------------------------------------------------
-# Triage: classify each fuzz record by failure cause and tabulate.
-# ---------------------------------------------------------------------------
-
-_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
-
-
-def _message_head(trace: str, head: str | None = None) -> str:
-    """The exception line of a recorded traceback with numbers masked, so
-    reps that fail the same way at different values group together. ``head``
-    is the exception's first line as the worker recorded it; without it (older
-    records) the line is recovered from the traceback tail."""
-    lines = [ln for ln in trace.strip().splitlines() if ln.strip()]
-    # The engine's typed errors end with ``variant:`` / ``category:`` lines;
-    # the exception line itself is the first line after the frames.
-    variant = next((ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("variant:")), "")
-    if head is None:
-        frames_end = max((i for i, ln in enumerate(lines) if ln.startswith("  ")), default=-1)
-        head = lines[frames_end + 1] if frames_end + 1 < len(lines) else ""
-        head = head.split(": ", 1)[1] if ": " in head else head
-    text = f"[{variant}] {head}" if variant else head
-    return _NUMBER.sub("#", text)[:110]
-
-
-def failure_cause(rec: dict[str, Any]) -> str | None:
-    """``None`` for a clean rep, otherwise a short cause label.
-
-    Clean means: the rep finished, every phase ran, the summary reports a
-    certified optimum, and every point and interval prediction is finite.
-    """
-    status = rec.get("status")
-    if status in ("timeout", "memcap", "crash") or str(status).startswith("not_run"):
-        return str(status)
-    errors = rec.get("errors") or {}
-    if errors:
-        phase = next(p for p in ("import", "fit", "pred", "interval", "info") if p in errors)
-        kind = (rec.get("error_types") or {}).get(phase, "Exception")
-        head = (rec.get("error_heads") or {}).get(phase)
-        return f"{phase}:{kind}: {_message_head(errors[phase], head)}"
-    if rec.get("certified") is not True:
-        return "not_certified"
-    if rec.get("pred_finite") is not True:
-        return "nonfinite_pred"
-    if rec.get("interval_finite") is not True:
-        return "nonfinite_interval"
-    return None
-
-
-def triage(records: list[dict[str, Any]]) -> str:
-    """Markdown tables: failure rate by cause, by term kind, by family and n."""
-    fuzz = [r for r in records if is_fuzz_design(str(r.get("design", "")))]
-    total = len(fuzz)
-    causes: dict[str, list[dict[str, Any]]] = {}
-    for rec in fuzz:
-        cause = failure_cause(rec)
-        if cause is not None:
-            causes.setdefault(cause, []).append(rec)
-    failed = sum(len(v) for v in causes.values())
-    out = [
-        f"fuzz fits: {total}, failed: {failed} ({100.0 * failed / max(total, 1):.1f}%)",
-        "",
-        "| cause | fits | example (worker.py gamfit FAMILY N DESIGN SEED) |",
-        "|---|---|---|",
-    ]
-    for cause, recs in sorted(causes.items(), key=lambda kv: -len(kv[1])):
-        r = recs[0]
-        example = f"{r['family']} {r['n']} {r['design']} {r['seed']}"
-        out.append(f"| `{cause.replace('|', '/')}` | {len(recs)} | {example} |")
-
-    def rate_table(title: str, key: Callable[[dict[str, Any]], list[str]]) -> None:
-        seen: dict[str, list[int]] = {}
-        for rec in fuzz:
-            bad = int(failure_cause(rec) is not None)
-            for k in key(rec):
-                cell = seen.setdefault(k, [0, 0])
-                cell[0] += bad
-                cell[1] += 1
-        out.extend(["", f"| {title} | failed / fits |", "|---|---|"])
-        for k in sorted(seen):
-            bad, n = seen[k]
-            out.append(f"| {k} | {bad} / {n} ({100.0 * bad / n:.1f}%) |")
-
-    def kinds_of(rec: dict[str, Any]) -> list[str]:
-        return sorted({t.kind for t in case_terms(int(str(rec["design"])[2:]))})
-
-    rate_table("term kind", kinds_of)
-    rate_table("family", lambda r: [str(r["family"])])
-    rate_table("n", lambda r: [f"{int(r['n']):>5d}"])
-    return "\n".join(out) + "\n"
-
-
-def _load(paths: list[str]) -> list[dict[str, Any]]:
-    """Records of every input; a rep recorded again in a later input (a
-    ``--designs`` re-run) replaces the earlier record of the same rep."""
-    records: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for raw in paths:
-        path = Path(raw)
-        if path.is_dir():
-            path = path / "records.jsonl"
-        for ln in path.read_text().splitlines():
-            if ln:
-                rec = json.loads(ln)
-                key = (rec["lib"], rec["family"], rec["n"], rec["design"], rec["seed"])
-                records[key] = rec
-    return list(records.values())
-
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Triage fuzz_terms records by failure cause.")
-    ap.add_argument(
-        "inputs",
-        nargs="+",
-        help="run directories or records.jsonl files; a later input's record "
-        "of a rep replaces an earlier one",
-    )
-    ap.add_argument("--out", type=Path, help="write the markdown here instead of stdout")
-    args = ap.parse_args(argv)
-    text = triage(_load(args.inputs))
-    if args.out is None:
-        sys.stdout.write(text)
-    else:
-        args.out.write_text(text)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

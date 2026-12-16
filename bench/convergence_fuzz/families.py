@@ -1,6 +1,6 @@
 """Convergence fuzz over response families and links, with data at the edges.
 
-A fuzz cell is ``(FAMILY, n, ff-<regime>)``. ``FAMILY`` is one family/link
+A fuzz case is ``(FAMILY, n, regime)``. ``FAMILY`` is one family/link
 label from :data:`CASES`: every response family in gamfit's family registry
 (gamma, inverse Gaussian, negative binomial, Tweedie, beta, scaled t, Poisson,
 binomial with trials, Gaussian with its non-identity link), each with every
@@ -21,29 +21,13 @@ picks where the data sit relative to the edges of that family's support:
   null      no signal at all, so every smooth should shrink to its null space
   scale     the base law in extreme units (responses near 1e4..1e6)
 
-Every fit is ``y ~ s(x0) + s(x1)`` with gamfit only. The worker runs
-:func:`run` in a fresh subprocess and reports the phases, the convergence
-certificate, the estimated scale, and whether predictions and intervals came
-back finite. :func:`failure_cause` turns one record into its failure cause
-(``None`` for a clean fit), and running this module on run directories prints
-the triage table:
-
-    python -m pygam_compare.fuzz_families RUN_DIR [RUN_DIR ...]
+Every fit is ``y ~ s(x0) + s(x1)``.
 """
 
 from __future__ import annotations
 
-import importlib
-import json
-import re
-import resource
-import sys
-import time
-import traceback
 import zlib
-from collections import Counter, defaultdict
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -62,13 +46,8 @@ REGIMES: tuple[str, ...] = (
     "null",
     "scale",
 )
-DESIGN_PREFIX = "ff-"
 FORMULA = "y ~ s(x0) + s(x1)"
-INTERVAL_LEVEL = 0.95
 TEST_SEED_OFFSET = 1000
-# Interval finiteness is checked on this many held-out rows; interval speed is
-# the core plans' business, not the fuzzer's.
-INTERVAL_ROWS = 200
 
 
 @dataclass(frozen=True)
@@ -115,16 +94,6 @@ CASES: tuple[Case, ...] = (
 )
 CASE_BY_LABEL: dict[str, Case] = {c.label: c for c in CASES}
 FAMILY_LABELS: tuple[str, ...] = tuple(c.label for c in CASES)
-
-
-def is_fuzz_design(design: str) -> bool:
-    return design.startswith(DESIGN_PREFIX) and design[len(DESIGN_PREFIX) :] in REGIMES
-
-
-def fuzz_design(regime: str) -> str:
-    if regime not in REGIMES:
-        raise ValueError(f"unknown regime {regime!r}; expected one of {REGIMES}")
-    return DESIGN_PREFIX + regime
 
 
 # --------------------------------------------------------------------------
@@ -396,104 +365,6 @@ def draw(label: str, n: int, regime: str, seed: int) -> Draw:
     )
 
 
-# --------------------------------------------------------------------------
-# One rep (run by worker.py in a fresh subprocess)
-# --------------------------------------------------------------------------
-
-
-def _rss_peak_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
-
-
-def run(label: str, n: int, design: str, seed: int) -> dict[str, Any]:
-    """One fuzz rep: fit, predict, interval, summary; record what broke."""
-    regime = design[len(DESIGN_PREFIX) :]
-    case = CASE_BY_LABEL[label]
-    data = draw(label, n, regime, seed)
-    out: dict[str, Any] = {"base_rss_mb": _rss_peak_mb(), "formula": FORMULA}
-    errors: dict[str, str] = {}
-    error_types: dict[str, str] = {}
-
-    def phase(name: str, fn: Callable[[], Any]) -> Any:
-        wall, cpu = time.perf_counter(), time.process_time()
-        try:
-            value = fn()
-        except Exception as exc:
-            errors[name] = traceback.format_exc(limit=4)[-2000:]
-            error_types[name] = type(exc).__name__
-            out.setdefault("error_head", f"{name}: {type(exc).__name__}: {exc}"[:400])
-            return None
-        out[f"{name}_s"] = time.perf_counter() - wall
-        out[f"{name}_cpu_s"] = time.process_time() - cpu
-        return value
-
-    gamfit: Any = phase("import", lambda: importlib.import_module("gamfit"))
-    model: Any = None
-    if gamfit is not None:
-        out["lib_version"] = str(gamfit.__version__)
-        kwargs: dict[str, Any] = {"family": case.family}
-        if data.weights:
-            kwargs["weights"] = "w"
-        model = phase("fit", lambda: gamfit.fit(data.train, FORMULA, **kwargs))
-    if model is not None:
-        out["rss_after_fit_mb"] = _rss_peak_mb()
-        head = {k: v[:INTERVAL_ROWS] for k, v in data.test.items()}
-        pred = phase(
-            "pred",
-            lambda: np.asarray(model.predict(data.test), dtype=float).reshape(-1),
-        )
-        iv = phase(
-            "interval",
-            lambda: model.predict(head, interval=INTERVAL_LEVEL, return_type="dict"),
-        )
-        summ = phase("info", model.summary)
-        if summ is not None:
-            conv = getattr(summ, "convergence", None)
-            out["convergence"] = json.loads(json.dumps(conv, default=str))
-            out["certified"] = None if conv is None else bool(conv.get("certified"))
-            out["edf"] = None if summ.edf_total is None else float(summ.edf_total)
-            out["scale"] = None if summ.scale is None else float(summ.scale)
-            out["family_name"] = summ.family_name
-        if pred is not None:
-            out["pred_finite"] = bool(np.all(np.isfinite(pred)))
-            if out["pred_finite"]:
-                rel = (pred - data.mu_test) / np.maximum(np.abs(data.mu_test), 1e-300)
-                out["rmse_mu"] = float(np.sqrt(np.mean((pred - data.mu_test) ** 2)))
-                out["median_abs_rel_err"] = float(np.median(np.abs(rel)))
-        if iv is not None:
-            lo = np.asarray(iv["posterior_mean_lower"], dtype=float)
-            hi = np.asarray(iv["posterior_mean_upper"], dtype=float)
-            finite = np.isfinite(lo) & np.isfinite(hi)
-            out["interval_finite"] = bool(np.all(finite))
-            if out["interval_finite"]:
-                mu = data.mu_test[: lo.shape[0]]
-                out["coverage"] = float(np.mean((mu >= lo) & (mu <= hi)))
-    out["peak_rss_mb"] = _rss_peak_mb()
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    out["cpu_user_s"] = usage.ru_utime
-    out["cpu_sys_s"] = usage.ru_stime
-    out["status"] = "error" if errors else "ok"
-    if errors:
-        out["errors"] = errors
-        out["error_types"] = error_types
-    return out
-
-
-# --------------------------------------------------------------------------
-# Triage
-# --------------------------------------------------------------------------
-
-_NUM = re.compile(r"[-+]?\d[\d_.eE+-]*")
-
-
-def _message_head(record: dict[str, Any]) -> str:
-    head = str(record.get("error_head") or "")
-    # Keep the typed error and its leading clause; numbers vary per rep.
-    head = head.split("\n")[0]
-    head = _NUM.sub("#", head)
-    return head[:160]
-
-
 # A fitted scale further than this many oracle standard errors from the truth
 # is a broken dispersion estimate, not sampling noise. The oracle standard
 # error (see :func:`scale_z`) prices only the draw's own noise, not the fit's
@@ -541,10 +412,9 @@ def scale_z(record: dict[str, Any]) -> float | None:
     n the way a correct dispersion estimate's error does."""
     scale = record.get("scale")
     case = CASE_BY_LABEL.get(str(record.get("family")))
-    design = str(record.get("design", ""))
-    if scale is None or case is None or not is_fuzz_design(design):
+    if scale is None or case is None:
         return None
-    regime = design[len(DESIGN_PREFIX) :]
+    regime = str(record["case"])
     truth = _true_scale(case, regime)
     if truth is None or not (np.isfinite(scale) and scale > 0):
         return None
@@ -555,100 +425,13 @@ def scale_z(record: dict[str, Any]) -> float | None:
     return float(np.log(scale / phi) / se)
 
 
-def _refused_constant_response(record: dict[str, Any]) -> bool:
+def refused_constant_response(record: dict[str, Any]) -> bool:
     """Whether the rep's draw has a constant response (a binomial at the edge
     regime can draw no events at all) and the fit refused it as an invalid
     configuration. There the maximum-likelihood mean sits on the boundary, so
     the typed refusal is the correct outcome, not a failure."""
     if record.get("error_types", {}).get("fit") != "InvalidConfigurationError":
         return False
-    label, design = str(record.get("family")), str(record.get("design", ""))
-    if label not in CASE_BY_LABEL or not is_fuzz_design(design):
-        return False
-    regime = design[len(DESIGN_PREFIX) :]
+    label, regime = str(record["family"]), str(record["case"])
     y = draw(label, int(record["n"]), regime, int(record["seed"])).train["y"]
     return bool(np.ptp(y) == 0.0)
-
-
-def failure_cause(record: dict[str, Any]) -> str | None:
-    """The failure cause of one fuzz record, or ``None`` for a clean fit.
-
-    A typed refusal of a constant response is correct, not a failure. A rep
-    fails when it hung (hit the harness safety net), crashed, raised in
-    any phase, did not certify its optimum, predicted a non-finite value,
-    reported a non-finite or non-positive scale, or reported a scale more
-    than :data:`SCALE_Z_MAX` standard errors from the truth.
-    """
-    status = record.get("status")
-    if status == "error" and _refused_constant_response(record):
-        return None
-    if status in ("timeout", "memcap", "crash") or str(status).startswith("not_run"):
-        return str(status)
-    if status == "error":
-        return "raise " + _message_head(record)
-    if record.get("certified") is not True:
-        return "uncertified"
-    if record.get("pred_finite") is not True:
-        return "nonfinite prediction"
-    if record.get("interval_finite") is not True:
-        return "nonfinite interval"
-    scale = record.get("scale")
-    if scale is not None and not (np.isfinite(scale) and scale > 0):
-        return "nonfinite or zero scale"
-    if record.get("nonfinite"):
-        return "nonfinite output " + ",".join(sorted(record["nonfinite"]))
-    z = scale_z(record)
-    if z is not None and abs(z) > SCALE_Z_MAX:
-        return "scale off truth"
-    return None
-
-
-def load(dirs: list[Path]) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    for d in dirs:
-        for line in (d / "records.jsonl").read_text().splitlines():
-            if line.strip():
-                records.append(json.loads(line))
-    return [r for r in records if is_fuzz_design(str(r.get("design", "")))]
-
-
-def triage(records: list[dict[str, Any]]) -> str:
-    """Markdown tables: failure rate by cause, by family and by regime."""
-    lines: list[str] = []
-    total = len(records)
-    fails = [(r, failure_cause(r)) for r in records]
-    bad = [(r, c) for r, c in fails if c is not None]
-    lines.append(f"fits: {total}, failures: {len(bad)} ({100.0 * len(bad) / max(total, 1):.1f}%)")
-    lines.append("")
-    lines.append("| cause | count | example (FAMILY N DESIGN SEED) |")
-    lines.append("|---|---|---|")
-    by_cause: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r, c in bad:
-        by_cause[str(c)].append(r)
-    for cause, rs in sorted(by_cause.items(), key=lambda kv: -len(kv[1])):
-        ex = rs[0]
-        lines.append(
-            f"| {cause.replace('|', '/')} | {len(rs)} | "
-            f"`'{ex['family']}' {ex['n']} {ex['design']} {ex['seed']}` |"
-        )
-    for axis in ("family", "design", "n"):
-        lines.append("")
-        lines.append(f"| {axis} | fits | failures |")
-        lines.append("|---|---|---|")
-        tot: Counter[str] = Counter(str(r[axis]) for r in records)
-        nb: Counter[str] = Counter(str(r[axis]) for r, _ in bad)
-        for key in sorted(tot, key=lambda k: (len(k), k)):
-            lines.append(f"| {key} | {tot[key]} | {nb[key]} |")
-    return "\n".join(lines) + "\n"
-
-
-def main(argv: list[str]) -> int:
-    if not argv:
-        print(__doc__, file=sys.stderr)
-        return 2
-    print(triage(load([Path(a) for a in argv])))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
