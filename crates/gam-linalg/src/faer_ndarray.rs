@@ -968,13 +968,31 @@ fn scale_for_householder(target: MatMut<'_, f64>) -> i32 {
 /// trapezoidal reflector basis (`m × min(m, n)`), its block coefficients, and the
 /// upper trapezoidal `R` (`min(m, n) × n`).
 fn householder_qr(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Mat<f64>) {
-    let (m, n) = a.shape();
-    let size = m.min(n);
-    let par = decomposition_parallelism();
     let mut qr = a.to_owned();
+    let (coeff, exponent) = householder_qr_in_place(&mut qr);
+    let (basis, mut r) = split_householder(qr.as_ref());
+    scale_by_power_of_two(r.as_mut(), -exponent);
+    (basis, coeff, r)
+}
+
+/// The upper trapezoidal `R` (`min(m, n) × n`) of a Householder QR of `a`, for a caller
+/// that has no use for `Q`: `a` is factored in its own memory. The words are those of
+/// [`HouseholderQr::r`].
+pub fn householder_r(mut a: Mat<f64>) -> Mat<f64> {
+    let exponent = householder_qr_in_place(&mut a).1;
+    let mut r = upper_trapezoid(a.as_ref());
+    scale_by_power_of_two(r.as_mut(), -exponent);
+    r
+}
+
+/// Overwrite `qr` with its factorization, `R` on and above the diagonal and the reflectors
+/// below it. Returns the reflectors' block coefficients and the power of two `R` carries.
+fn householder_qr_in_place(qr: &mut Mat<f64>) -> (Mat<f64>, i32) {
+    let (m, n) = qr.shape();
+    let par = decomposition_parallelism();
     let exponent = scale_for_householder(qr.as_mut());
     let block_size = faer::linalg::qr::no_pivoting::factor::recommended_block_size::<f64>(m, n);
-    let mut coeff = Mat::<f64>::zeros(block_size, size);
+    let mut coeff = Mat::<f64>::zeros(block_size, m.min(n));
     let mut mem = MemBuffer::new(faer::linalg::qr::no_pivoting::factor::qr_in_place_scratch::<f64>(
         m,
         n,
@@ -989,9 +1007,14 @@ fn householder_qr(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Mat<f64>) {
         MemStack::new(&mut mem),
         Default::default(),
     );
-    let (basis, mut r) = split_householder(qr.as_ref());
-    scale_by_power_of_two(r.as_mut(), -exponent);
-    (basis, coeff, r)
+    (coeff, exponent)
+}
+
+/// The upper trapezoidal `R` of a factored `QR` buffer.
+fn upper_trapezoid(qr: MatRef<'_, f64>) -> Mat<f64> {
+    Mat::from_fn(qr.nrows().min(qr.ncols()), qr.ncols(), |i, j| {
+        if i <= j { qr[(i, j)] } else { 0.0 }
+    })
 }
 
 /// Split a factored `QR` buffer into the unit lower trapezoidal reflector basis
@@ -999,12 +1022,6 @@ fn householder_qr(a: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Mat<f64>) {
 fn split_householder(qr: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>) {
     let (m, n) = qr.shape();
     let size = m.min(n);
-    let mut r = Mat::<f64>::zeros(size, n);
-    for j in 0..n {
-        for i in 0..size.min(j + 1) {
-            r[(i, j)] = qr[(i, j)];
-        }
-    }
     let mut basis = Mat::<f64>::zeros(m, size);
     for j in 0..size {
         basis[(j, j)] = 1.0;
@@ -1012,7 +1029,7 @@ fn split_householder(qr: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>) {
             basis[(i, j)] = qr[(i, j)];
         }
     }
-    (basis, r)
+    (basis, upper_trapezoid(qr))
 }
 
 /// Apply the reflector sequence `Q` of a Householder factorization to `target`
@@ -6906,6 +6923,7 @@ mod householder_scaling_tests {
     fn householder_r_is_exactly_scale_equivariant_on_a_rare_event_root() {
         let a = rare_event_root(600, 24);
         let base = HouseholderQr::new(a.as_ref());
+        assert!(words(householder_r(a.to_owned()).as_ref()) == words(base.r()), "R without Q");
         let mut reconstruction = Mat::<f64>::zeros(a.nrows(), a.ncols());
         reconstruction
             .as_mut()
