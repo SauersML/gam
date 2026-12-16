@@ -17,6 +17,7 @@
 use std::array::from_fn;
 
 use gam_linalg::roundoff::accumulation_band;
+use gam_math::probability::normal_pdf;
 use gam_solve::quadrature::QuadratureContext;
 
 use super::surface::CellPosterior;
