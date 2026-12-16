@@ -28,6 +28,7 @@ use crate::survival::location_scale::{
     SurvivalLocationScaleTimeParameterization, inverse_link_log_survival_checked,
     inverse_link_survival_prob_checked, survival_q0_from_eta, validate_predict_inverse_link,
 };
+use gam_solve::mixture_link::inverse_link_mu_d1_for_inverse_link;
 
 /// Everything that depends only on time, at a set of times.
 struct Times {
@@ -417,9 +418,9 @@ impl LocationScaleModel {
         if rate == 0.0 || outside {
             return Ok((survival, 0.0));
         }
-        let slope = inverse_link_jet_for_inverse_link(&self.link, index)
+        let slope = inverse_link_mu_d1_for_inverse_link(&self.link, index)
             .map_err(|error| format!("location-scale density at index {index}: {error}"))?
-            .d1;
+            .1;
         Ok((survival, slope * rate))
     }
 }
