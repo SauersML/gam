@@ -58,7 +58,7 @@ pub(crate) const RESUME_DECLINED: &str = "the parent's certified point is not ce
 /// where it stands or declines (`resume_prior_certificate`).
 pub(crate) fn resume_config(
     config: &OuterConfig,
-    warm_start: &gam_model_api::WarmStart,
+    warm_start: &gam_problem::custom_family::WarmStart,
 ) -> OuterConfig {
     let mut resume = config.clone();
     resume.initial_rho = Some(warm_start.theta.clone());
@@ -488,7 +488,7 @@ pub struct OuterProblem {
     /// exact point (`install_matching_initial_inner_seed`).
     warm_start: Option<BoundInnerSeed>,
     /// A prior fit's certified point (`with_warm_start`, gam#3002).
-    warm_start_source: Option<gam_model_api::WarmStart>,
+    warm_start_source: Option<gam_problem::custom_family::WarmStart>,
     /// This problem is a multistart's resume attempt: a declined prior
     /// certificate is returned as the error, and the multistart runs the cold
     /// seeds itself.
@@ -644,7 +644,7 @@ impl OuterProblem {
     /// warm-start source reaches every outer search through this one rule, and
     /// [`Self::run`] and [`Self::run_certified_multistart`] derive from it what
     /// the point may do without changing the point the search reports for its
-    /// own criterion (see [`gam_model_api::WarmStart`]):
+    /// own criterion (see [`gam_problem::custom_family::WarmStart`]):
     /// - on the parent's own inputs the point is offered as a prior certificate
     ///   first. The search accepts it with no outer iteration where it is
     ///   certified for this search's criterion (`resume_prior_certificate`), and
@@ -654,7 +654,7 @@ impl OuterProblem {
     ///   which certifies from its one derived start, runs cold and records why.
     /// A point of another outer dimension belongs to another search: this one
     /// runs cold.
-    pub fn with_warm_start(mut self, warm_start: &gam_model_api::WarmStart) -> Self {
+    pub fn with_warm_start(mut self, warm_start: &gam_problem::custom_family::WarmStart) -> Self {
         self.warm_start_source = Some(warm_start.clone());
         self
     }
@@ -668,10 +668,10 @@ impl OuterProblem {
     }
     /// The warm start this search can take, if its point has this search's outer
     /// dimension. A point of another dimension is recorded as not used here.
-    fn warm_start_for_this_search(&self) -> Option<&gam_model_api::WarmStart> {
+    fn warm_start_for_this_search(&self) -> Option<&gam_problem::custom_family::WarmStart> {
         let warm_start = self.warm_start_source.as_ref()?;
         if warm_start.theta.len() != self.n_params {
-            warm_start.record(gam_model_api::WarmStartOutcome::NotUsed(
+            warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
                 "the parent's certified point has another outer dimension than this search",
             ));
             return None;
@@ -1001,7 +1001,7 @@ impl OuterProblem {
                 if warm_start.same_inputs {
                     match run_outer(obj, &resume_config(&config, warm_start), context) {
                         Ok(result) => {
-                            warm_start.record(gam_model_api::WarmStartOutcome::Resumed);
+                            warm_start.record(gam_problem::custom_family::WarmStartOutcome::Resumed);
                             return Ok(result);
                         }
                         Err(decline) if self.resume_only => return Err(decline),
@@ -1011,12 +1011,12 @@ impl OuterProblem {
                                  for this search's criterion ({decline}); running the cold search"
                             );
                             warm_start
-                                .record(gam_model_api::WarmStartOutcome::NotUsed(RESUME_DECLINED));
+                                .record(gam_problem::custom_family::WarmStartOutcome::NotUsed(RESUME_DECLINED));
                             obj.reset();
                         }
                     }
                 } else {
-                    warm_start.record(gam_model_api::WarmStartOutcome::NotUsed(
+                    warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
                         "the fit's inputs differ from the parent's, and this search certifies from \
                          its one derived start, so a new start would change the point it reports",
                     ));
