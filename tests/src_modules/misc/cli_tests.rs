@@ -2729,10 +2729,10 @@ fn saved_bernoulli_marginal_slope_replays_main_and_slope_deviation_runtimes() {
     payload.data_schema = Some(DataSchema { columns: vec![] });
     payload.set_training_feature_metadata(vec![], vec![]);
     payload.resolved_termspec = Some(empty_termspec());
-    payload.resolved_slopespec = Some(empty_termspec());
+    payload.resolved_slopespecs = vec![empty_termspec()];
     payload.slope_formula =
         Some("1 + linkwiggle(degree=3, internal_knots=4, penalty_order=\"2\")".to_string());
-    payload.z_column = Some("z".to_string());
+    payload.z_columns = vec!["z".to_string()];
     payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
     payload.marginal_baseline = Some(0.0);
     payload.baseline_slope = Some(0.0);
@@ -4891,28 +4891,18 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
     )
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "FFI-shaped payload", e));
 
-    // The semantic mirror fields the marginal-slope contract depends on must
-    // match exactly between the two routes — this is what used to drift.
+    // The two routes must save the same marginal-slope state.
     assert_eq!(cli_payload.slope_formula, ffi_payload.slope_formula);
-    assert_eq!(cli_payload.z_column, ffi_payload.z_column);
     assert_eq!(cli_payload.z_columns, ffi_payload.z_columns);
     assert_eq!(cli_payload.baseline_slope, ffi_payload.baseline_slope);
     assert_eq!(cli_payload.marginal_baseline, ffi_payload.marginal_baseline);
-    // `TermCollectionSpec` is not `PartialEq`; the resolved-termspec
-    // singular/vector mirrors are covered by the full serialized snapshot
-    // equality at the end of this test.
+    // `TermCollectionSpec` is not `PartialEq`; the serialized snapshot at the end
+    // of this test compares the resolved term specs.
     assert_eq!(
         cli_payload.latent_z_normalization,
         ffi_payload.latent_z_normalization
     );
     assert_eq!(cli_payload.latent_measure, ffi_payload.latent_measure);
-
-    // The vector mirror field must be the singleton of its scalar peer
-    // — the core assembler is the single place that guarantees this.
-    assert_eq!(
-        cli_payload.z_columns.as_deref(),
-        Some([cli_payload.z_column.clone().unwrap()].as_slice())
-    );
 
     // Full snapshot parity: serialize both, normalize away the
     // deliberately source-specific fields, and require byte equality.
@@ -6203,7 +6193,7 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
     payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.survival_time_basis = Some("ispline".to_string());
     payload.slope_formula = Some("ls ~ 1".to_string());
-    payload.z_column = Some("z".to_string());
+    payload.z_columns = vec!["z".to_string()];
     payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
     // Marginal-slope saved-model invariant requires `latent_measure` to be
     // populated; the standard-normal default matches the test's frozen
@@ -6392,7 +6382,7 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
     );
     payload.resolved_termspec = Some(empty_termspec());
     payload.resolved_termspec_noise = Some(empty_termspec());
-    payload.resolved_slopespec = Some(empty_termspec());
+    payload.resolved_slopespecs = vec![empty_termspec()];
     payload.survival_entry = Some("entry".to_string());
     payload.survival_exit = Some("exit".to_string());
     payload.survival_event = Some("event".to_string());
@@ -6403,7 +6393,7 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
     payload.survival_time_basis = Some("ispline".to_string());
     payload.survival_time_anchor = Some(0.0);
     payload.slope_formula = Some("1".to_string());
-    payload.z_column = Some("z".to_string());
+    payload.z_columns = vec!["z".to_string()];
     payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 1.0, sd: 2.0 });
     // Marginal-slope saved-model invariant requires `latent_measure`; this
     // test exercises latent-z normalization replay, so a standard-normal

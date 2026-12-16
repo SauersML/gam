@@ -452,7 +452,7 @@ fn build_predict_input_for_model_inner(
             let z = crate::inference::ctn::latent_scores(model, data, col_map)
                 .map_err(|reason| PredictInputError::InvalidInput { reason })?;
             let spec_slope = resolve_termspec_for_prediction(
-                &model.resolved_slopespec.as_ref().cloned(),
+                &model.resolved_slopespec().cloned(),
                 training_headers,
                 col_map,
                 "resolved_slopespec",

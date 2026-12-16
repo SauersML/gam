@@ -4349,12 +4349,12 @@ fn build_marginal_slope_predict_context(
     derivative_offset_exit: &Array1<f64>,
     age_exit: &Array1<f64>,
 ) -> Result<MarginalSlopePredictContext, SurvivalPredictError> {
-    let z_name = model.z_column.as_deref()
+    let z_name = model.z_column()
         .ok_or_else(|| "saved marginal-slope model lacks score column".to_string())?;
     let z_raw = crate::inference::ctn::latent_scores(model, data, col_map)?;
 
     let slopespec = resolve_termspec_for_prediction(
-        &model.resolved_slopespec.as_ref().cloned(),
+        &model.resolved_slopespec().cloned(),
         training_headers,
         col_map,
         "resolved_slopespec",
@@ -4521,14 +4521,10 @@ fn build_joint_marginal_slope_predict_context(
     // The joint law carries every score's unit map z̃_j = (z_j − m_j)/s_j
     // (gam#4331); the replay validator already checked that the scalar
     // `latent_z_normalization` equals the law's map for score 0.
-    let z_columns = model
-        .z_columns
-        .as_ref()
+    let z_columns = Some(&model.z_columns)
         .filter(|names| names.len() == k)
         .ok_or_else(|| format!("saved K={k} survival marginal-slope model must name {k} score columns"))?;
-    let surface_specs = model
-        .resolved_slopespecs
-        .as_ref()
+    let surface_specs = Some(&model.resolved_slopespecs)
         .filter(|specs| specs.len() == k)
         .ok_or_else(|| format!("saved K={k} survival marginal-slope model must carry {k} slope surfaces"))?;
     let n = data.nrows();

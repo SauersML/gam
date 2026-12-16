@@ -346,7 +346,7 @@ fn summary_predictor_blocks<'a>(
     for block in &fit.blocks {
         let formula = match block.role {
             BlockRole::Location => Some(("marginal", payload.resolved_termspec.as_ref(), "resolved_termspec")),
-            BlockRole::Scale => Some(("slope", payload.resolved_slopespec.as_ref(), "resolved_slopespec")),
+            BlockRole::Scale => Some(("slope", payload.resolved_slopespec(), "resolved_slopespec")),
             _ => None,
         };
         if let Some((predictor, spec, spec_field)) = formula {

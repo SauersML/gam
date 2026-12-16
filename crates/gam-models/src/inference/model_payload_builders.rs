@@ -836,10 +836,8 @@ pub fn assemble_residual_cascade_payload(
 
 /// Assemble the canonical Bernoulli marginal-slope payload.
 ///
-/// This is the single place that decides which payload fields a marginal-slope
-/// model carries and how the singular/vector mirror fields
-/// (`z_column(s)`, `resolved_slopespec(s)`) are kept consistent — so the CLI and FFI
-/// saved models are byte-equivalent for identical semantic content.
+/// The CLI and FFI both save through here, so their models are byte-equivalent for
+/// identical semantic content.
 pub fn assemble_bernoulli_marginal_slope_payload(
     inputs: BernoulliMarginalSlopeInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -886,8 +884,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.slope_formula = Some(slope_formula);
-    payload.z_column = Some(z_column.clone());
-    payload.z_columns = Some(vec![z_column]);
+    payload.z_columns = vec![z_column];
     payload.latent_z_normalization = Some(latent_z_normalization);
     payload.latent_measure = Some(latent_measure);
     latent_law_consumed.require_recorded("bernoulli marginal-slope payload")?;
@@ -897,8 +894,7 @@ pub fn assemble_bernoulli_marginal_slope_payload(
     payload.baseline_slope = Some(baseline_slope);
     payload.link = Some(base_link);
     payload.resolved_termspec = Some(resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(resolved_slopespec);
+    payload.resolved_slopespecs = vec![resolved_slopespec];
     payload.score_warp_runtime = score_warp_runtime.map(serialize_anchored_deviation_runtime);
     payload.link_deviation_runtime = link_dev_runtime.map(serialize_anchored_deviation_runtime);
     payload.residual_repair = residual_repair;
@@ -1223,12 +1219,10 @@ pub fn assemble_survival_marginal_slope_payload(
     payload.survival_distribution = Some(ResidualDistribution::Gaussian);
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     payload.resolved_termspec = Some(inputs.resolved_marginalspec);
-    payload.resolved_slopespecs = Some(vec![inputs.resolved_slopespec.clone()]);
-    payload.resolved_slopespec = Some(inputs.resolved_slopespec);
+    payload.resolved_slopespecs = vec![inputs.resolved_slopespec];
     payload.slope_time_basis = inputs.slope_time_basis;
     payload.slope_formula = Some(inputs.slope_formula);
-    payload.z_column = Some(inputs.z_column.clone());
-    payload.z_columns = Some(vec![inputs.z_column]);
+    payload.z_columns = vec![inputs.z_column];
     payload.latent_z_normalization = Some(inputs.latent_z_normalization);
     // The measure the fit integrated against (gam#2923): the closed form's
     // standard-normal law, or the declared finite law the anchored frame solved
@@ -2345,8 +2339,8 @@ fn payload_for_survival_marginal_slope(
         },
     )?;
     if let Some((law, z_columns, surface_specs)) = joint_state {
-        payload.z_columns = Some(z_columns);
-        payload.resolved_slopespecs = Some(surface_specs);
+        payload.z_columns = z_columns;
+        payload.resolved_slopespecs = surface_specs;
         payload.survival_marginal_slope_joint_latent_law = Some(law);
     }
     Ok(payload)

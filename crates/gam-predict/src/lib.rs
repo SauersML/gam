@@ -1247,7 +1247,7 @@ impl FittedModelPredictExt for FittedModel {
             "bernoulli marginal-slope predictor requires a unified fit".to_string()
         })?;
         let payload = self.payload();
-        let z_column = payload.z_column.clone().ok_or_else(|| {
+        let z_column = payload.z_column().cloned().ok_or_else(|| {
             "bernoulli marginal-slope predictor requires a saved z column".to_string()
         })?;
         BernoulliMarginalSlopePredictor::from_unified(

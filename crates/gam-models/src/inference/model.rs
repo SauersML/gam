@@ -368,8 +368,9 @@ pub struct FittedModelPayload {
     pub baseline_timewiggle_double_penalty: Option<bool>,
     pub beta_baseline_timewiggle: Option<Vec<f64>>,
     pub beta_baseline_timewiggle_by_cause: Option<Vec<Vec<f64>>>,
-    pub z_column: Option<String>,
-    pub z_columns: Option<Vec<String>>,
+    /// The score columns of a marginal-slope model, one per score; empty for every
+    /// other family.
+    pub z_columns: Vec<String>,
     pub latent_z_normalization: Option<SavedLatentZNormalization>,
     pub latent_measure: Option<LatentMeasureKind>,
     /// The declared atoms of a survival marginal-slope fit anchored on the
@@ -482,8 +483,8 @@ pub struct FittedModelPayload {
     pub transformation_chart: Option<CtnResponseChart>,
     pub resolved_termspec: Option<TermCollectionSpec>,
     pub resolved_termspec_noise: Option<TermCollectionSpec>,
-    pub resolved_slopespec: Option<TermCollectionSpec>,
-    pub resolved_slopespecs: Option<Vec<TermCollectionSpec>>,
+    /// The slope surface of each of [`Self::z_columns`].
+    pub resolved_slopespecs: Vec<TermCollectionSpec>,
     /// Frozen penalty `Sλ` for the EXACT Gaussian-identity full-conformal set
     /// (#942 Layer 1 + the frozen-ρ self-diagnostic).
     ///
@@ -666,8 +667,7 @@ impl FittedModelPayload {
             baseline_timewiggle_double_penalty: None,
             beta_baseline_timewiggle: None,
             beta_baseline_timewiggle_by_cause: None,
-            z_column: None,
-            z_columns: None,
+            z_columns: Vec::new(),
             latent_z_normalization: None,
             latent_measure: None,
             declared_latent_law: None,
@@ -714,10 +714,19 @@ impl FittedModelPayload {
             score_crossfit_folds: None,
             resolved_termspec: None,
             resolved_termspec_noise: None,
-            resolved_slopespec: None,
-            resolved_slopespecs: None,
+            resolved_slopespecs: Vec::new(),
             full_conformal: None,
         }
+    }
+
+    /// The score a single-score marginal-slope model reads.
+    pub fn z_column(&self) -> Option<&String> {
+        self.z_columns.first()
+    }
+
+    /// The slope surface of [`Self::z_column`].
+    pub fn resolved_slopespec(&self) -> Option<&TermCollectionSpec> {
+        self.resolved_slopespecs.first()
     }
 
     pub fn set_training_feature_metadata(
@@ -1575,8 +1584,8 @@ fn validate_survival_marginal_slope_replay_state(
         law.validate(&format!("survival marginal-slope saved {fit_label} joint latent law"))
             .map_err(|reason| FittedModelError::SchemaMismatch { reason })?;
         let k = law.score_dim;
-        let names = payload.z_columns.as_ref().map_or(0, Vec::len);
-        let surfaces = payload.resolved_slopespecs.as_ref().map_or(0, Vec::len);
+        let names = payload.z_columns.len();
+        let surfaces = payload.resolved_slopespecs.len();
         if names != k || surfaces != k {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2949,18 +2958,11 @@ impl FittedModel {
     }
 
     fn saved_term_specs(&self) -> Vec<&TermCollectionSpec> {
-        let mut specs: Vec<&TermCollectionSpec> = [
-            self.resolved_termspec.as_ref(),
-            self.resolved_termspec_noise.as_ref(),
-            self.resolved_slopespec.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if let Some(slopes) = self.resolved_slopespecs.as_ref() {
-            specs.extend(slopes.iter());
-        }
-        specs
+        self.resolved_termspec
+            .iter()
+            .chain(&self.resolved_termspec_noise)
+            .chain(&self.resolved_slopespecs)
+            .collect()
     }
 
     /// Collect the set of training-column indices that are periodic axes —
@@ -3351,9 +3353,9 @@ impl FittedModel {
             self.predict_model_class(),
             PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival
         ) {
-            if let Some(z_column) = payload.z_column.as_ref() {
+            if !payload.z_columns.is_empty() {
                 required.remove("z");
-                required.insert(z_column.clone());
+                required.extend(payload.z_columns.iter().cloned());
             }
             // gam#2924: the residual repair block's features are read by name
             // at predict, so a projected load must carry them.
@@ -3378,7 +3380,7 @@ impl FittedModel {
             }
         }
         if let Some(transform) = payload.score_transform.as_ref() {
-            if let Some(z) = payload.z_column.as_ref() {
+            if let Some(z) = payload.z_column() {
                 required.remove(z);
             }
             let transform = FittedModel::from_payload((**transform).clone());
@@ -4743,7 +4745,7 @@ impl FittedModel {
         }
         if let Some(payload) = self.score_transform.as_ref() {
             if !matches!(self.predict_model_class(), PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival)
-                || self.z_column.as_deref() != Some("__gamfit_ctn_score") {
+                || self.z_columns != ["__gamfit_ctn_score"] {
                 return Err(FittedModelError::SchemaMismatch { reason: "saved CTN requires its marginal-slope outcome score input".into() });
             }
             let transform = FittedModel::from_payload((**payload).clone());
@@ -4996,69 +4998,12 @@ impl FittedModel {
                 .validate()
                 .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
         }
-        if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
-            if self.slope_formula.is_none() {
+        if let FittedFamily::MarginalSlope { frailty, .. } = &self.family_state {
+            self.validate_marginal_slope_state("marginal-slope model", frailty)?;
+            if self.marginal_baseline.is_none() {
                 return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing slope_formula; refit".to_string(),
+                    reason: "marginal-slope model is missing marginal_baseline; refit".to_string(),
                 });
-            }
-            if self.z_column.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing z_column; refit".to_string(),
-                });
-            }
-            let z_normalization =
-                self.latent_z_normalization
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "marginal-slope model is missing latent_z_normalization; refit"
-                            .to_string(),
-                    })?;
-            z_normalization.validate("marginal-slope model")?;
-            let latent_measure =
-                self.latent_measure
-                    .as_ref()
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "marginal-slope model is missing latent_measure; refit".to_string(),
-                    })?;
-            latent_measure
-                .validate("marginal-slope model latent_measure")
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-            if self.marginal_baseline.is_none() || self.baseline_slope.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing baseline offsets; refit".to_string(),
-                });
-            }
-            if self.resolved_slopespec.as_ref().is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing resolved_slopespec for the slope surface"
-                        .to_string(),
-                });
-            }
-            match self.family_state.frailty() {
-                Some(FrailtySpec::None)
-                | Some(FrailtySpec::GaussianShift {
-                    scale: FrailtyScale::Fixed { .. },
-                }) => {}
-                Some(FrailtySpec::GaussianShift {
-                    scale: FrailtyScale::Learned { .. },
-                }) => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "marginal-slope model requires a fixed GaussianShift sigma in family_state.frailty"
-                            .to_string(),
-                    });
-                }
-                Some(FrailtySpec::HazardMultiplier { .. }) => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "marginal-slope model does not support HazardMultiplier frailty"
-                            .to_string(),
-                    });
-                }
-                None => {
-                    return Err(FittedModelError::MissingField {
-                        reason: "marginal-slope model is missing family_state.frailty; refit"
-                            .to_string(),
-                    });
-                }
             }
         }
 
@@ -5078,71 +5023,7 @@ impl FittedModel {
                 });
             }
             if survival_likelihood.as_deref() == Some("marginal-slope") {
-                if self.slope_formula.is_none() {
-                    return Err(FittedModelError::MissingField {
-                        reason: "survival marginal-slope model is missing slope_formula; refit"
-                            .to_string(),
-                    });
-                }
-                if self.z_column.is_none() {
-                    return Err(FittedModelError::MissingField {
-                        reason: "survival marginal-slope model is missing z_column; refit"
-                            .to_string(),
-                    });
-                }
-                let z_normalization =
-                    self.latent_z_normalization
-                        .ok_or_else(|| {
-                            FittedModelError::MissingField {
-                        reason:
-                            "survival marginal-slope model is missing latent_z_normalization; refit"
-                                .to_string(),
-                    }
-                        })?;
-                z_normalization.validate("survival marginal-slope model")?;
-                let latent_measure =
-                    self.latent_measure
-                        .as_ref()
-                        .ok_or_else(|| FittedModelError::MissingField {
-                            reason:
-                                "survival marginal-slope model is missing latent_measure; refit"
-                                    .to_string(),
-                        })?;
-                latent_measure
-                    .validate("survival marginal-slope model latent_measure")
-                    .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-                if self.baseline_slope.is_none() {
-                    return Err(FittedModelError::MissingField {
-                        reason: "survival marginal-slope model is missing baseline_slope; refit"
-                            .to_string(),
-                    });
-                }
-                if self.resolved_slopespec.as_ref().is_none() {
-                    return Err(FittedModelError::MissingField {
-                        reason: "survival marginal-slope model is missing resolved_slopespec for the slope surface"
-                            .to_string(),
-                    });
-                }
-                match frailty {
-                    FrailtySpec::None
-                    | FrailtySpec::GaussianShift {
-                        scale: FrailtyScale::Fixed { .. },
-                    } => {}
-                    FrailtySpec::GaussianShift {
-                        scale: FrailtyScale::Learned { .. },
-                    } => {
-                        return Err(FittedModelError::IncompatibleConfig {
-                            reason: "survival marginal-slope model requires a fixed GaussianShift sigma in family_state.frailty"
-                                .to_string(),
-                        });
-                    }
-                    FrailtySpec::HazardMultiplier { .. } => {
-                        return Err(FittedModelError::IncompatibleConfig {
-                            reason: "survival marginal-slope model does not support HazardMultiplier frailty"
-                                .to_string(),
-                        });
-                    }
-                }
+                self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
             } else if !matches!(frailty, FrailtySpec::None) {
                 return Err(FittedModelError::IncompatibleConfig {
                     reason:
@@ -5389,6 +5270,46 @@ impl FittedModel {
         }
 
         Ok(())
+    }
+
+    /// The saved state both marginal-slope families replay.
+    fn validate_marginal_slope_state(
+        &self,
+        model: &str,
+        frailty: &FrailtySpec,
+    ) -> Result<(), FittedModelError> {
+        let missing = |field: &str| FittedModelError::MissingField {
+            reason: format!("{model} is missing {field}; refit"),
+        };
+        for (field, absent) in [
+            ("slope_formula", self.slope_formula.is_none()),
+            ("z_columns", self.z_columns.is_empty()),
+            ("baseline_slope", self.baseline_slope.is_none()),
+            ("resolved_slopespecs", self.resolved_slopespecs.is_empty()),
+        ] {
+            if absent {
+                return Err(missing(field));
+            }
+        }
+        self.latent_z_normalization
+            .ok_or_else(|| missing("latent_z_normalization"))?
+            .validate(model)?;
+        self.latent_measure
+            .as_ref()
+            .ok_or_else(|| missing("latent_measure"))?
+            .validate(&format!("{model} latent_measure"))
+            .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
+        let reason = match frailty {
+            FrailtySpec::None
+            | FrailtySpec::GaussianShift { scale: FrailtyScale::Fixed { .. } } => return Ok(()),
+            FrailtySpec::GaussianShift { scale: FrailtyScale::Learned { .. } } => {
+                format!("{model} requires a fixed GaussianShift sigma in family_state.frailty")
+            }
+            FrailtySpec::HazardMultiplier { .. } => {
+                format!("{model} does not support HazardMultiplier frailty")
+            }
+        };
+        Err(FittedModelError::IncompatibleConfig { reason })
     }
 
     /// Certify that a saved curved-link model can serve its default estimand.
@@ -6315,9 +6236,9 @@ mod tests {
         });
         payload.set_training_feature_metadata(vec!["z".to_string()], vec![(0.0, 0.0)]);
         payload.resolved_termspec = Some(empty_termspec());
-        payload.resolved_slopespec = Some(empty_termspec());
+        payload.resolved_slopespecs = vec![empty_termspec()];
         payload.slope_formula = Some("1".to_string());
-        payload.z_column = Some("z".to_string());
+        payload.z_columns = vec!["z".to_string()];
         payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
         payload.latent_measure = Some(LatentMeasureKind::StandardNormal);
         payload.marginal_baseline = Some(0.0);
@@ -6375,9 +6296,9 @@ mod tests {
         });
         payload.set_training_feature_metadata(vec!["z".to_string()], vec![(0.0, 0.0)]);
         payload.resolved_termspec = Some(empty_termspec());
-        payload.resolved_slopespec = Some(empty_termspec());
+        payload.resolved_slopespecs = vec![empty_termspec()];
         payload.slope_formula = Some("1".to_string());
-        payload.z_column = Some("z".to_string());
+        payload.z_columns = vec!["z".to_string()];
         payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
         payload.survival_marginal_slope_score_covariance = Some(vec![vec![1.0]]);
         payload.baseline_slope = Some(0.0);
