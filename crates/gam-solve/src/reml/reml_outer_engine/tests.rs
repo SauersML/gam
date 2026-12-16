@@ -5529,7 +5529,7 @@ pub(crate) fn dense_spectral_logdet_traces_do_not_claim_hinv_kernel_equivalence(
     assert!(!op.logdet_traces_match_hinv_kernel());
 
     let block =
-        BlockCoupledOperator::from_joint_hessian_with_mode(&h, PseudoLogdetMode::Smooth).unwrap();
+        factor_joint_hessian(&h, PseudoLogdetMode::Smooth).unwrap();
     assert!(!block.logdet_traces_match_hinv_kernel());
 }
 
@@ -7607,10 +7607,10 @@ pub(crate) fn dense_cholesky_exact_algebra_matches_positive_definite_spectral() 
     );
 
     let block =
-        BlockCoupledOperator::from_joint_hessian_with_mode(&h, PseudoLogdetMode::PositiveDefinite)
+        factor_joint_hessian(&h, PseudoLogdetMode::PositiveDefinite)
             .unwrap();
     assert!(
-        block.as_dense_spectral().is_none(),
+        block.as_exact_dense_spectral().is_none(),
         "positive-definite block systems must use their exact LLT backend"
     );
     assert!(block.logdet_traces_match_hinv_kernel());

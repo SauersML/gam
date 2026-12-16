@@ -45,8 +45,8 @@ impl BlockRootDrift<'_> {
 /// Implementors:
 /// - `DenseSpectralOperator`: eigendecomposition of dense H
 /// - `DenseCholeskyOperator`: exact LLT of dense positive-definite H
-/// - Sparse Cholesky operators (external implementations)
-/// - `BlockCoupledOperator`: one LLT or spectral factorization of joint H
+/// - `SparseCholeskyOperator`: sparse LLT of positive-definite H
+/// - `FaceModeResponse`: the mode response on an active constraint face
 pub trait HessianFactorization: Send + Sync {
     /// log|H|₊ — pseudo-logdet using only active eigenvalues/pivots.
     fn logdet(&self) -> f64;
@@ -224,13 +224,6 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_gradient(&op.to_dense())
     }
 
-    /// tr(G_ε(H) · A_block) where A_block is a p_block × p_block matrix
-    /// embedded at rows/columns [start..end].
-    ///
-    /// This avoids materializing the full p×p matrix for block-structured
-    /// penalties. The default implementation builds the full matrix and
-    /// delegates to `trace_logdet_gradient`; spectral backends override
-    /// this with O(p_block × active_rank) work.
     /// `tr(G_ε(H) · A_block)` for a PSD `A_block = rootᵀroot` given by its
     /// ROOT rather than by the squared block.
     ///
@@ -258,6 +251,13 @@ pub trait HessianFactorization: Send + Sync {
         self.trace_logdet_block_local(&block, 1.0, start, end)
     }
 
+    /// tr(G_ε(H) · A_block) where A_block is a p_block × p_block matrix
+    /// embedded at rows/columns [start..end].
+    ///
+    /// This avoids materializing the full p×p matrix for block-structured
+    /// penalties. The default implementation builds the full matrix and
+    /// delegates to `trace_logdet_gradient`; spectral backends override
+    /// this with O(p_block × active_rank) work.
     fn trace_logdet_block_local(
         &self,
         block: &Array2<f64>,
@@ -366,12 +366,6 @@ pub trait HessianFactorization: Send + Sync {
     /// dense spectral backends must override this to `false`.
     fn logdet_traces_match_hinv_kernel(&self) -> bool {
         true
-    }
-
-    /// Access the dense spectral backend when this operator is powered by a
-    /// single eigendecomposition.
-    fn as_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        None
     }
 }
 

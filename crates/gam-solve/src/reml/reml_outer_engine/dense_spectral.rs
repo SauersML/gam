@@ -1635,8 +1635,4 @@ impl HessianFactorization for DenseSpectralOperator {
     fn logdet_traces_match_hinv_kernel(&self) -> bool {
         false
     }
-
-    fn as_dense_spectral(&self) -> Option<&DenseSpectralOperator> {
-        Some(self)
-    }
 }

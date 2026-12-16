@@ -325,7 +325,7 @@ pub fn compute_hybrid_efs_update(
             let drift = &solution.ext_coords[li].drift;
             let op = hyper_coord_drift_operator_arc(drift, hop.dim());
             let dense = op.is_none().then(|| drift.materialize());
-            let gram = if let Some(dense_hop) = hop.as_dense_spectral() {
+            let gram = if let Some(dense_hop) = hop.as_exact_dense_spectral() {
                 let projected = if let Some(op) = op.as_ref() {
                     dense_hop.projected_operator(&dense_hop.w_factor, op.as_ref())
                 } else {
@@ -407,7 +407,7 @@ pub fn compute_hybrid_efs_update(
             let pair_count = n_psi * (n_psi + 1) / 2;
             let parallel_gram_pairs = pair_count >= HYBRID_EFS_GRAM_PAIR_PAR_THRESHOLD
                 && gam_runtime::parallel::at_top_level();
-            if let Some(dense_hop) = hop.as_dense_spectral() {
+            if let Some(dense_hop) = hop.as_exact_dense_spectral() {
                 let projected_drifts: Vec<Array2<f64>> = drift_ops
                     .iter()
                     .zip(&dense_drifts)

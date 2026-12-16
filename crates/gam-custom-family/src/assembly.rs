@@ -463,11 +463,10 @@ pub(crate) fn unified_joint_efs_eval(
 /// Same-matrix assembled-operator reuse for the custom-family outer driver.
 ///
 /// The outer Hessian operator the cost-side `hop.logdet()` and the gradient
-/// traces consume is `BlockCoupledOperator::from_joint_hessian_with_mode(J, mode)`
-/// for the assembled, symmetrized `J = H_unpen + S_λ + S_joint + scale·H_Φ`. Its
-/// expensive part is the dense factorization and the spectral caches built
-/// lazily inside `BlockCoupledOperator` the first time a logdet/trace method is
-/// touched. BFGS issues a `Value` eval immediately followed by a
+/// traces consume is `factor_joint_hessian(J, mode)` for the assembled,
+/// symmetrized `J = H_unpen + S_λ + S_joint + scale·H_Φ`. Its expensive part is
+/// the dense factorization and the spectral caches built lazily inside it the
+/// first time a logdet/trace method is touched. BFGS issues a `Value` eval immediately followed by a
 /// `ValueAndGradient` eval at the SAME ρ (and the line search re-probes ρ), so
 /// without reuse the same operator is refactorized 2–4× per fit.
 ///
@@ -534,7 +533,7 @@ fn assembled_operator_cache() -> &'static Mutex<AssembledOperatorCache> {
 
 /// The outer Hessian operator for the assembled, symmetrized joint matrix `J`:
 /// the cached operator when an earlier evaluation built one from exactly this
-/// `(J, mode)`, a fresh `BlockCoupledOperator` otherwise. See
+/// `(J, mode)`, a fresh factorization otherwise. See
 /// [`AssembledOperatorCache`].
 pub(crate) fn assembled_joint_operator(
     matrix: Array2<f64>,
@@ -548,11 +547,7 @@ pub(crate) fn assembled_joint_operator(
         log::trace!("[OUTER hessian-route] reusing cached assembled operator (same matrix)");
         return Ok(cached);
     }
-    let operator: Arc<dyn HessianFactorization> = Arc::new(
-        BlockCoupledOperator::from_joint_hessian_with_mode(&matrix, mode).map_err(|e| {
-            CustomFamilyError::trial_point(format!("BlockCoupledOperator from joint Hessian: {e}"))
-        })?,
-    );
+    let operator = factor_joint_hessian(&matrix, mode).map_err(CustomFamilyError::trial_point)?;
     if let Ok(mut cache) = assembled_operator_cache().lock() {
         cache.insert(AssembledOperatorEntry {
             mode,
@@ -1006,17 +1001,17 @@ pub(crate) fn joint_outer_evaluate(
         if let Some(hphi) = jeffreys_for_operator {
             j_for_traces.scaled_add(rho_curvature_scale, hphi);
         }
-        // gam#1395/#1854: `BlockCoupledOperator::from_joint_hessian_with_mode`
-        // eigendecomposes via `eigh(Side::Lower)`, which reads ONLY the lower
-        // triangle and assumes the input is already symmetric. The assembled
-        // `H_unpen + S_λ + scale·H_Φ` is symmetric in exact arithmetic, but
-        // reduction-order f.p. noise desyncs mirror entries — and on the
-        // multinomial Firth/Jeffreys path the divided-difference `H_Φ` (plus
-        // its second-order completion) carries an `O(1e10)` curvature scale in
-        // the near-separation regime, so that asymmetry is large enough that
-        // reading the raw lower triangle yields a materially different spectrum
-        // (and logdet) than the symmetrized matrix. Symmetrize so the operator
-        // realizes the penalized joint Hessian its logdet is meant to price.
+        // gam#1395/#1854: `factor_joint_hessian` eigendecomposes via
+        // `eigh(Side::Lower)`, which reads ONLY the lower triangle and assumes the
+        // input is already symmetric. The assembled `H_unpen + S_λ + scale·H_Φ` is
+        // symmetric in exact arithmetic, but reduction-order f.p. noise desyncs
+        // mirror entries — and on the multinomial Firth/Jeffreys path the
+        // divided-difference `H_Φ` (plus its second-order completion) carries an
+        // `O(1e10)` curvature scale in the near-separation regime, so that
+        // asymmetry is large enough that reading the raw lower triangle yields a
+        // materially different spectrum (and logdet) than the symmetrized matrix.
+        // Symmetrize so the operator realizes the penalized joint Hessian its
+        // logdet is meant to price.
         symmetrize_dense_in_place(&mut j_for_traces);
         assembled_joint_operator(j_for_traces, pseudo_logdet_mode)
     };
@@ -1379,10 +1374,8 @@ pub(crate) fn joint_outer_evaluate_efs(
         if let Some(joint) = scaled_joint_penalty.as_ref() {
             j_for_traces += joint;
         }
-        Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(&j_for_traces, pseudo_logdet_mode)
-                .map_err(|e| CustomFamilyError::trial_point(format!("BlockCoupledOperator from joint Hessian: {e}")))?,
-        )
+        factor_joint_hessian(&j_for_traces, pseudo_logdet_mode)
+            .map_err(CustomFamilyError::trial_point)?
     };
 
     // One object, as above (#2765): the corrected value rides on the kernel that
@@ -2589,8 +2582,8 @@ pub(crate) struct CachedInnerMode {
 #[cfg(test)]
 mod assembled_operator_cache_tests {
     use super::{
-        AssembledOperatorCache, AssembledOperatorEntry, BlockCoupledOperator, HessianFactorization,
-        PseudoLogdetMode, assembled_joint_operator,
+        AssembledOperatorCache, AssembledOperatorEntry, PseudoLogdetMode,
+        assembled_joint_operator, factor_joint_hessian,
     };
     use ndarray::array;
     use std::sync::Arc;
@@ -2613,7 +2606,7 @@ mod assembled_operator_cache_tests {
             let second = assembled_joint_operator(coupled.clone(), mode).expect("coupled");
             let again = assembled_joint_operator(uncoupled.clone(), mode).expect("uncoupled again");
             let fresh = |matrix| {
-                BlockCoupledOperator::from_joint_hessian_with_mode(matrix, mode)
+                factor_joint_hessian(matrix, mode)
                     .expect("fresh build")
                     .logdet()
             };
@@ -2632,13 +2625,8 @@ mod assembled_operator_cache_tests {
     #[test]
     fn the_cache_key_is_the_exact_matrix_and_mode_3641() {
         let matrix = array![[3.0, 0.5], [0.5, 1.0]];
-        let operator: Arc<dyn HessianFactorization> = Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(
-                &matrix,
-                PseudoLogdetMode::HardPseudo,
-            )
-            .expect("build"),
-        );
+        let operator =
+            factor_joint_hessian(&matrix, PseudoLogdetMode::HardPseudo).expect("build");
         let mut cache = AssembledOperatorCache {
             entries: Vec::with_capacity(AssembledOperatorCache::CAPACITY),
         };
@@ -2657,13 +2645,8 @@ mod assembled_operator_cache_tests {
         perturbed[[1, 0]] = f64::from_bits(perturbed[[1, 0]].to_bits() + 1);
         assert!(cache.get(&perturbed, PseudoLogdetMode::HardPseudo).is_none());
         let mut signed_zero = array![[3.0, 0.0], [0.0, 1.0]];
-        let zero_operator: Arc<dyn HessianFactorization> = Arc::new(
-            BlockCoupledOperator::from_joint_hessian_with_mode(
-                &signed_zero,
-                PseudoLogdetMode::HardPseudo,
-            )
-            .expect("build"),
-        );
+        let zero_operator =
+            factor_joint_hessian(&signed_zero, PseudoLogdetMode::HardPseudo).expect("build");
         cache.insert(AssembledOperatorEntry {
             mode: PseudoLogdetMode::HardPseudo,
             matrix: signed_zero.clone(),
