@@ -3847,7 +3847,6 @@ name = "gam-runtime"
 version = "0.3.157"
 dependencies = [
  "gam-workspace-hack",
- "libc",
  "log",
  "ndarray 0.17.2",
  "rayon",
