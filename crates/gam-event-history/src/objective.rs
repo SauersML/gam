@@ -1,7 +1,7 @@
 //! Total derivatives of the reference-normalised likelihood.
 use super::*;
 use crate::scalar::{Rows, TANGENT_WIDTH};
-use gam_model_api::families::custom_family::ExactNewtonJointHessianWorkspace;
+use gam_problem::custom_family::ExactNewtonJointHessianWorkspace;
 use gam_problem::EvalMode;
 use std::ops::Range;
 
@@ -1243,7 +1243,7 @@ mod tests {
     /// break an equality.
     #[test]
     fn the_computed_workspace_streams_the_block_sweep_curvature_2965() {
-        use gam_model_api::families::custom_family::{JointHessianSourcePreference, MaterializationIntent};
+        use gam_problem::custom_family::{JointHessianSourcePreference, MaterializationIntent};
         let (family, states) = wide_reference_family(16);
         let total = family.total_width();
         assert!(family.differentiates_the_computed_path());

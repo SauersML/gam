@@ -904,11 +904,11 @@ pub fn lawley_lr_correction_estimated_lambda(
 /// (#939). The per-term LR Bartlett path (#1063) needs the dispersion for the
 /// estimated-scale Gaussian/Gamma families whose ε depends on φ.
 pub fn known_scale_expected_jets_with_dispersion(
-    family: &gam_spec::LikelihoodSpec,
+    family: &gam_problem::LikelihoodSpec,
     eta: f64,
     dispersion: f64,
 ) -> Option<RowExpectedJets> {
-    use gam_spec::{InverseLink, ResponseFamily, StandardLink};
+    use gam_problem::{InverseLink, ResponseFamily, StandardLink};
     match (&family.response, &family.link) {
         (ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log)) => {
             Some(RowExpectedJets::poisson_log(eta))

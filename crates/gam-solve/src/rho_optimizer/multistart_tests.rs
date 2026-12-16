@@ -624,8 +624,8 @@ fn the_winner_is_the_same_on_every_pool_width_and_pool_2359() {
     }
 }
 
-fn warm_start(theta: f64, value: f64, same_inputs: bool) -> gam_model_api::WarmStart {
-    gam_model_api::WarmStart {
+fn warm_start(theta: f64, value: f64, same_inputs: bool) -> gam_problem::custom_family::WarmStart {
+    gam_problem::custom_family::WarmStart {
         theta: array![theta],
         beta: array![0.0],
         value,
@@ -697,7 +697,7 @@ fn a_warm_start_from_other_inputs_joins_the_multistart_and_never_raises_v_3002()
     );
     assert_eq!(
         parent.recorded(),
-        Some(gam_model_api::WarmStartOutcome::JoinedMultistart)
+        Some(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart)
     );
 }
 
@@ -720,7 +720,7 @@ fn a_warm_start_on_the_parents_inputs_resumes_with_no_outer_iteration_3002() {
     assert_eq!(single.rho()[0].to_bits(), parent.rho()[0].to_bits());
     assert_eq!(
         resume.recorded(),
-        Some(gam_model_api::WarmStartOutcome::Resumed)
+        Some(gam_problem::custom_family::WarmStartOutcome::Resumed)
     );
 
     let (seeds, rho, _, iterations) = published_two_basin(&problem, &levels);
@@ -771,7 +771,7 @@ fn a_prior_certificate_for_another_criterion_is_declined_and_the_search_runs_col
     );
     assert!(matches!(
         other.recorded(),
-        Some(gam_model_api::WarmStartOutcome::NotUsed(_))
+        Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(_))
     ));
 
     let (_, cold_rho, cold_v, _) = published_two_basin(&problem, &levels);
@@ -818,7 +818,7 @@ fn a_single_search_does_not_use_a_warm_start_from_other_inputs_3002() {
     );
     assert!(matches!(
         other.recorded(),
-        Some(gam_model_api::WarmStartOutcome::NotUsed(_))
+        Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(_))
     ));
 }
 
