@@ -49,7 +49,7 @@ def test_quick_plan_has_no_failures(tmp_path: Path) -> None:
     ]
     assert len(records) == len(PLANS["quick"]())
     failed = {
-        " ".join(map(str, (r["kind"], r["case"], r["family"], r["n"], r["seed"]))): r["causes"]
+        " ".join(map(str, (r["kind"], r["case"], r["family"], r["n"], r["seed"]))): [r["causes"], r.get("errors")]
         for r in records
         if r["causes"]
     }

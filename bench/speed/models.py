@@ -1,6 +1,7 @@
 """The models of the speed benchmark: one row per model, with its formula for every tool."""
 
-from math import comb
+import csv
+from pathlib import Path
 from typing import NamedTuple
 
 
@@ -9,8 +10,14 @@ class Model(NamedTuple):
     truth: str  # a key of simulate.TRUTHS
     covariates: int
     gam: str
-    mgcv: str
-    pygam: str | None  # None: pyGAM has no such model
+    mgcv: str | None  # None: the tool has no such model
+    pygam: str | None
+    rows: int | None = None  # None: as many as --rows says
+    options: dict | None = None  # more arguments of gamfit.fit
+    last: dict[str, str] | None = None  # its row of hard.tsv, with the last known result
+
+    def has(self, tool: str) -> bool:
+        return getattr(self, tool.split("_")[0]) is not None
 
     @property
     def columns(self) -> list[str]:
@@ -43,38 +50,29 @@ EVERYDAY = {
 }  # fmt: skip
 
 
-def spatial(truth: str, d: int, basis: str, k: int) -> tuple[str, Model]:
-    """One joint smooth over d components with the same basis and basis size in gam and mgcv."""
+def hard(row: dict[str, str]) -> tuple[str, Model]:
+    """A row of hard.tsv: one smooth over all covariates, with the same basis and k in gam and mgcv."""
+    truth, basis, k, d, rows = row["truth"], row["basis"], row["k"], int(row["covariates"]), int(row["rows"])
+    if basis == "additive":
+        return truth, Model("gaussian", truth, *additive(d), rows, last=row)
     x = ", ".join(f"x{j}" for j in range(1, d + 1))
-    gam, mgcv = {
-        "thin plate": (f"thinplate({x}, centers={k})", f's({x}, bs = "tp", k = {k})'),
-        # The spline that mgcv's m = c(1, 0) stands for: it raises s from 0 to d/2 - 1/2.
-        "duchon": (f"duchon({x}, rank={k}, order=0, power={d / 2 - 0.5:g})", f's({x}, bs = "ds", m = c(1, 0), k = {k})'),
-        "matern": (f"matern({x}, centers={k})", f's({x}, bs = "gp", m = c(-4, 1), k = {k})'),
-    }[basis]
-    return f"{truth}, {d}-D {basis} k={k}", Model("binomial", truth, d, f"y ~ {gam}", f"y ~ {mgcv}", None)
+    # The spline that mgcv's m = c(1, 0) stands for: it raises s from 0 to d/2 - 1/2.
+    duchon = "duchon({}, rank={}, order=0, power={:g})".format
+    gam, mgcv, options = {
+        "thin plate": (f"thinplate({x}, centers={k})", f's({x}, bs = "tp", k = {k})', None),
+        "duchon": (duchon(x, k, d / 2 - 0.5), f's({x}, bs = "ds", m = c(1, 0), k = {k})', None),
+        "matern": (f"matern({x}, centers={k})", f's({x}, bs = "gp"{", m = c(-4, 1)" * (d > 1)}, k = {k})', None),
+        "marginal slope": (slope := duchon(x[4:], k, (d - 1) / 2 - 0.5), "", {
+            "family": "bernoulli-marginal-slope", "z_column": "x1", "slope_formula": slope, "scale_dimensions": True,
+        }),
+    }[basis]  # fmt: skip
+    mgcv = None if row["mgcv_k"] == "none" else f"y ~ {mgcv}"
+    family = "gaussian" if d == 1 else "binomial"
+    name = f"{truth}, {d}-D {basis} k={k}, {rows:,} rows"
+    return name, Model(family, truth, d, f"y ~ {gam}", mgcv, None, rows, options, row)
 
 
-def smallest(basis: str, d: int) -> int:
-    """The smallest k mgcv takes at its word. Below it, mgcv fits a larger basis than it was asked for."""
-    return {"thin plate": comb((d + 1) // 2 + d, d) + 1, "duchon": 2, "matern": d + 2}[basis]
-
-
-SIZES = (6, 12, 24)
-HARD = dict(
-    spatial(truth, d, basis, k)
-    for truth, d, sizes in (
-        ("disease", 16, (24,)), ("one region", 16, (4, *SIZES)), ("one region", 3, SIZES), ("clusters", 16, (24,)),
-        ("clusters", 4, SIZES), ("by population", 16, (*SIZES, 50)), ("by latitude", 6, SIZES),
-        ("by longitude", 6, SIZES), ("cliff", 16, (24,)),
-    )
-    for basis in ("thin plate", "duchon", "matern")
-    for k in sizes
-    if k >= smallest(basis, d)
-)  # fmt: skip
-for truth in ("fractional", "random walk", "sine"):
-    HARD[f"{truth}, 1-D matern"] = Model("gaussian", truth, 1, "y ~ matern(x1)", 'y ~ s(x1, bs = "gp")', None)
-for truth in ("demand, 48 rows", "demand, 360 rows"):  # whatever --rows says
-    HARD[truth] = Model("gaussian", truth, *additive(4))
+with open(Path(__file__).with_name("hard.tsv")) as table:
+    HARD = dict(map(hard, csv.DictReader(table, delimiter="\t")))
 
 MODELS = EVERYDAY | HARD

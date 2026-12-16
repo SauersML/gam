@@ -69,7 +69,7 @@ jobs:
 
       - name: Measure the hard models
         if: ${{ !cancelled() && !inputs.options }}
-        run: python bench/speed/run.py --hard --rows 1000 --repeats 1 --tools gam,mgcv_gam --limit 120 --out results/hard.jsonl
+        run: python bench/speed/run.py --hard --repeats 1 --tools gam,mgcv_gam --limit 120 --out results/hard.jsonl
 
       - name: Report
         if: always()

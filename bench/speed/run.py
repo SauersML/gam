@@ -3,7 +3,7 @@
     python bench/speed/run.py                               1,000 to 100,000 rows
     python bench/speed/run.py --rows 1000000 --repeats 1    a million rows
     python bench/speed/run.py --only logistic --tools gam,mgcv_bam
-    python bench/speed/run.py --hard --rows 1000            the hard models
+    python bench/speed/run.py --hard                        the hard models, each with its own rows
     python bench/speed/run.py --report FILE...              print the report of earlier runs
 
 Each measurement is a fresh process that loads the data, fits once and predicts once. The
@@ -34,6 +34,11 @@ TOOLS = {
     "pygam_grid": "pyGAM `gridsearch()`, its way of choosing the smoothing",
     "pygam_fixed": "pyGAM `fit()`, which does not choose the smoothing (every penalty is 0.6)",
 }
+LAST_KNOWN = (
+    "Log loss of a new observation, and the time of the fit. The old numbers (hard.tsv) are cross-validated on other draws "
+    "of the same kind of data, so only clear differences mean something."
+)
+KNOWN = (("gam", "log_loss"), ("mgcv_gam", "log_loss"), ("gam", "fit_s"))
 THREADS = ("RAYON", "MATMUL", "OMP", "OPENBLAS", "MKL", "VECLIB", "NUMEXPR", "BLIS")
 
 
@@ -77,7 +82,7 @@ def measure(tool: str, name: str, folder: Path, threads: int, limit: float) -> d
     scored = subprocess.run(
         [sys.executable, str(HERE / "simulate.py"), "score", str(folder)], capture_output=True, text=True, check=True
     )
-    return result | json.loads((folder / "out.json").read_text()) | {"error": json.loads(scored.stdout)}
+    return result | json.loads((folder / "out.json").read_text()) | json.loads(scored.stdout)
 
 
 def machine() -> str:
@@ -94,26 +99,25 @@ def run(args: argparse.Namespace) -> list[dict]:
     records, too_slow = [], set()
     host = {"machine": machine(), "threads": args.threads, "date": time.strftime("%Y-%m-%d")}
     with tempfile.TemporaryDirectory() as folder, open(args.out, "a") as out:
-        for rows in sorted(args.rows):
-            for name in names:
-                for seed in range(args.repeats):
-                    todo = [t for t in tools if (t, name) not in too_slow and (MODELS[name].pygam or "pygam" not in t)]
-                    if not todo:
-                        continue
-                    make = [sys.executable, str(HERE / "simulate.py"), "make", name, str(rows), str(seed), folder]
-                    subprocess.run(make, check=True)
-                    for tool in todo:
-                        got = measure(tool, name, Path(folder), args.threads, args.limit)
-                        if got.get("failed", "").startswith("over"):
-                            too_slow.add((tool, name))  # a larger n would not finish either
-                        record = {"tool": tool, "model": name, "rows": rows, "seed": seed} | got | host
-                        records.append(record)
-                        print(json.dumps(record), file=out, flush=True)
-                        shown = got.get("failed") or (
-                            f"fit {got['fit_s']:.3g} s, predict {got['predict_s']:.3g} s, "
-                            f"{got['peak_mb']:.0f} MB, error {got['error']:.3f}"
-                        )
-                        print(f"{rows:>9,}  {name:28} {tool:12} {shown}", flush=True)
+        for rows, name in dict.fromkeys((MODELS[name].rows or rows, name) for rows in sorted(args.rows) for name in names):
+            for seed in range(args.repeats):
+                todo = [t for t in tools if (t, name) not in too_slow and MODELS[name].has(t)]
+                if not todo:
+                    continue
+                make = [sys.executable, str(HERE / "simulate.py"), "make", name, str(rows), str(seed), folder]
+                subprocess.run(make, check=True)
+                for tool in todo:
+                    got = measure(tool, name, Path(folder), args.threads, args.limit)
+                    if got.get("failed", "").startswith("over"):
+                        too_slow.add((tool, name))  # a larger n would not finish either
+                    record = {"tool": tool, "model": name, "rows": rows, "seed": seed} | got | host
+                    records.append(record)
+                    print(json.dumps(record), file=out, flush=True)
+                    shown = got.get("failed") or (
+                        f"fit {got['fit_s']:.3g} s, predict {got['predict_s']:.3g} s, "
+                        f"{got['peak_mb']:.0f} MB, error {got['error']:.3f}"
+                    )
+                    print(f"{rows:>9,}  {name:28} {tool:12} {shown}", flush=True)
     return records
 
 
@@ -126,7 +130,7 @@ def report(records: list[dict]) -> str:
     keys = sorted({key[:2] for key in cells}, key=lambda key: (list(MODELS).index(key[0]), key[1]))
 
     def median(model: str, rows: int, tool: str, measure: str) -> float | None:
-        got = [r[measure] for r in cells.get((model, rows, tool), []) if "failed" not in r]
+        got = [r[measure] for r in cells.get((model, rows, tool), []) if measure in r and "failed" not in r]
         return statistics.median(got) if got else None
 
     def table(measure: str, digits: str) -> list[str]:
@@ -179,6 +183,20 @@ def report(records: list[dict]) -> str:
         ("Error: RMSE to the true mean, as a share of its standard deviation", "error", ".3f"),
     ):
         lines += ["", f"## {title}", "", *table(measure, digits)]
+    known = [(model, rows) for model, rows in keys if MODELS[model].last]
+    if known:
+        lines += ["", "## Against the last known result", "", LAST_KNOWN, ""]
+        lines += ["| model | gam | mgcv | gam then | mgcv then | gam, s | gam then, s | |", "|---|--:|--:|--:|--:|--:|--:|---|"]
+    for model, rows in known:
+        last, tried = MODELS[model].last, cells.get((model, rows, "gam"), [])
+        failed = sum("failed" in r for r in tried)
+        notes = [f"gam failed {failed} of {len(tried)}"] * bool(failed)
+        notes += [f"mgcv uses {last['mgcv_k']} functions"] * last["mgcv_k"].isdigit() + [last["note"]] * bool(last["note"])
+        now = [median(model, rows, tool, measure) for tool, measure in KNOWN]
+        shown = ["" if value is None else format(value, ".4f") for value in now[:2]]
+        seconds = "" if now[2] is None else format(now[2], ".3g")
+        row = [model, *shown, last["gam_loss"], last["mgcv_loss"], seconds, last["gam_s"], "; ".join(notes)]
+        lines.append("| " + " | ".join(row) + " |")
     failures = [r for r in records if "failed" in r]
     if failures:
         lines += ["", "## Fits that did not finish", ""]

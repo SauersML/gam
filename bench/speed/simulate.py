@@ -192,13 +192,22 @@ TRUTHS = {
     "by longitude": by_longitude, "fractional": line(fractional, 0.2),
     "random walk": line(lambda rng, x: rng.normal(size=x.size).cumsum(), 0.3),
     "sine": line(lambda rng, x: 1.4 * np.sin(2 * np.pi * (x + 0.1)) + 0.8 * np.cos(np.pi / 2 * (x - 0.2)), 0.03),
-    "demand, 48 rows": demand("five_day.csv"), "demand, 360 rows": demand("31_day.csv"),
+    "demand, 5 days": demand("five_day.csv"), "demand, 31 days": demand("31_day.csv"),
 }  # fmt: skip
+
+
+def few(rng, y, rows):
+    """Two small samples, one after the other, each with at least 4 events and 4 others."""
+    events, others = rng.permutation(np.flatnonzero(y)), rng.permutation(np.flatnonzero(y == 0))
+    k = int(np.clip(round(y.mean() * rows), 4, rows - 4))
+    halves = np.concatenate([events[: 2 * k].reshape(2, -1), others[: 2 * (rows - k)].reshape(2, -1)], axis=1)
+    return rng.permuted(halves, axis=1).T.ravel()
 
 
 def make(model: Model, rows: int, seed: int, out: Path) -> None:
     rng = np.random.default_rng(seed)
-    x, eta, *given = TRUTHS[model.truth](rng, 2 * rows, model.covariates)
+    small = model.rows is not None and rows < 1000 and model.family == "binomial"
+    x, eta, *given = TRUTHS[model.truth](rng, max(6000, 2 * rows) if small else 2 * rows, model.covariates)
     if given:
         mean, y = eta, given[0]
     elif model.family == "gaussian":
@@ -213,6 +222,11 @@ def make(model: Model, rows: int, seed: int, out: Path) -> None:
             "gamma": lambda: rng.gamma(3, mean / 3),
             "negbin": lambda: rng.negative_binomial(2, 2 / (2 + mean)),
         }[model.family]().astype(float)
+    if small:
+        pick = few(rng, y, rows)
+        x, mean, y = x[:, pick], mean[pick], y[pick]
+    if model.rows and model.covariates > 1:
+        x = (x - x[:, ::2].mean(1, keepdims=True)) / x[:, ::2].std(1, keepdims=True)
     # Every other row trains. Column-major doubles: numpy and R both read them without a parser.
     np.concatenate([x, y[None]])[:, ::2].tofile(out / "train.bin")
     x[:, 1::2].tofile(out / "test.bin")
@@ -220,11 +234,18 @@ def make(model: Model, rows: int, seed: int, out: Path) -> None:
 
 
 def score(folder: Path) -> None:
-    """RMSE of the predicted mean on the test rows, as a share of the true mean's spread."""
+    """RMSE of the predicted mean on the test rows, as a share of the true mean's spread.
+
+    For probabilities also the expected log loss of a new observation.
+    """
     truth, pred = np.fromfile(folder / "truth.bin"), np.fromfile(folder / "pred.bin")
     if truth.shape != pred.shape:
         raise SystemExit(f"{pred.size} predictions for {truth.size} rows")
-    print(json.dumps(float(np.sqrt(np.mean((pred - truth) ** 2)) / truth.std())))
+    result = {"error": float(np.sqrt(np.mean((pred - truth) ** 2)) / truth.std())}
+    if 0 < truth.min() and truth.max() < 1 and 0 <= pred.min() and pred.max() <= 1:
+        p = np.clip(pred, 1e-15, 1 - 1e-15)
+        result["log_loss"] = float(-np.mean(truth * np.log(p) + (1 - truth) * np.log1p(-p)))
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

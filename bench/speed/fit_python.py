@@ -27,7 +27,7 @@ if tool == "gam":
     family = {"negbin": "negative-binomial"}.get(model.family, model.family)
     fit_data, new_data = frame(train, [*names, "y"]), frame(test, names)
     start = perf_counter()
-    fitted = gamfit.fit(fit_data, model.gam, family=family)
+    fitted = gamfit.fit(fit_data, model.gam, **{"family": family} | (model.options or {}))
     fit_s = perf_counter() - start
     version = gamfit.__version__
 else:
