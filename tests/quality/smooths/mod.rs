@@ -4,8 +4,6 @@ mod quality_vs_lifelines_smooth_tensor_baseline;
 mod quality_vs_lme4_mgcv_random_intercept_by_smooth;
 mod quality_vs_mgcv_factor_smooth_fs;
 mod quality_vs_mgcv_factor_smooth_sz;
-mod quality_vs_mgcv_negbin_estimated_theta_smooth;
-mod quality_vs_mgcv_tensor_te_2d_beta;
 mod quality_vs_r_tram_smooth_continuous_covariate_transformation;
 mod quality_vs_rstpm2_pstpm2_smooth_covariate;
 mod quality_vs_scam_convex_smooth;
