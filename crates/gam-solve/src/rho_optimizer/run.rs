@@ -5401,77 +5401,25 @@ pub(crate) fn run_outer(
         );
         result = polished;
     }
-    // Mandatory analytic optimality certificate (#934): once at the selected
-    // point, outside every hot loop, for every solver path and every iteration
-    // budget. Missing or failed evidence is typed non-convergence; there is no
-    // max-iteration or logging-level bypass.
+    // Mandatory analytic optimality certificate (#934): once at the selected point,
+    // for every solver path and every iteration budget. Missing or failed evidence
+    // is typed non-convergence.
     //
-    // #2273 STALE-TOLERANCE DESYNC RETRY.
-    //
-    // HISTORY, because the mechanism this was written for no longer exists.
-    // The solver's in-loop threshold used to be resolved ONCE from the SEED's
-    // cost scale (`rel_cost·(1+|seed_cost|)`) while this certificate re-derived
-    // the same formula at the terminal point's own, often far smaller, cost. On
-    // a perfectly-separated binomial the score plunges between the oversmoothed
-    // heuristic seed and the first accepted step, so the solver declared
-    // victory against a bound orders of magnitude looser than the one that then
-    // refused it here (measured: |g|=8.1e-1 accepted in-loop vs bound 8.3e-3 at
-    // certification, "NOT STATIONARY after 1 outer iteration"; the pass/fail
-    // pattern was non-monotone in n because it tracked the seed-to-terminus
-    // cost ratio, not identifiability). The retry removed that by construction:
-    // re-seeded AT the refused checkpoint, the retry's seed cost IS the
-    // certificate's cost.
-    //
-    // #2613 removed the anchor desync itself. The solver's band
-    // (`outer_gradient_tolerance`) is now a function of the declared problem
-    // and of nothing else, and this certificate's band
-    // (`outer_certificate_band_at`, #2954) gives coordinate `j` the band
-    // `τ_j − ε_j ≥ tolerance` whenever its rounding `ε_j` is below the
-    // requested resolution `tolerance·s_j` of its own scale, so a point the
-    // solver legitimately converged at is not refused here for being above
-    // its band. Where rounding exceeds that resolution the band is the
-    // arithmetic's own `ε_j`, labelled `arithmetic-limited`, rather than the
-    // solver's band borrowed.
-    //
-    // What the retry still covers is a different desync with the same shape: a
-    // FIDELITY one. Search-time evaluations may run under the inner-PIRLS cap,
-    // so the gradient the solver stopped on and the gradient re-measured here
-    // at full inner fidelity are not the same number. Re-seeding at the refused
-    // checkpoint still collapses that difference, for the same reason. Bounded
-    // to a single retry; only fires when the solver CLAIMED convergence (a
-    // budget-exhausted result is not a desync — its refusal is genuine).
-    // CERTIFICATION-LAST FIT OWNERSHIP. The terminal reinstallation
-    // re-evaluates at `result.rho`, so any certificate measured BEFORE it
-    // describes a state the caller never receives: on a nonconvex profile the
-    // certificate-time inner mode and the finally-installed inner mode can sit
-    // in different coefficient basins (measured on the cause-specific survival
-    // gate as a stable bitwise mismatch, terminal 9.1931e2 vs certified
-    // 9.1671e2, because the two paths prime the inner solve under different
-    // eval orders). Running the terminal installation FIRST and certifying
-    // LAST makes the certificate's own evaluation the final objective-state
-    // installer, so the sealed terminal identity fit assembly binds against IS
-    // the certified evidence — bitwise, by construction, independent of basin
-    // multiplicity.
+    // The selected point is installed first and certified last, so the certificate's
+    // own evaluation is the final installer and the coefficient mode fit assembly
+    // binds to IS the certified one: on a nonconvex profile two evaluations at one
+    // ρ can settle in different basins (#2334).
     let certify_and_install = |obj: &mut dyn OuterObjective,
                                result: &mut OuterResult|
      -> Result<OuterCriterionCertificate, EstimationError> {
-        // Reinstall the selected point so the certificate below measures the
-        // state belonging to `result.rho`, not whatever search evaluation last
-        // touched the objective (seeding beta alone does not restore weights,
-        // factors, or link state). The reset, gated by
-        // `terminal_state_is_reset`, forces a real installation from the same
-        // clean baseline the certifying re-eval uses instead of an LRU value
-        // hit. It is not unconditional: stateful objectives outside that gate
-        // (reactive-domain entries among them) retain the very state their
-        // evaluation at `result.rho` depends on, and an unconditional reset
-        // made the certification evaluation non-finite on the reactive fixture.
+        // The reset, gated by `terminal_state_is_reset`, makes the install start from
+        // the baseline the certificate uses. Objectives outside that gate retain the
+        // very state their evaluation at `result.rho` depends on.
         if terminal_state_is_reset(obj, config) {
             obj.reset();
         }
-        let terminal_installation = obj.finalize_outer_result(&result.rho, &result.plan_used);
-        let terminal_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
-        terminal_installation?;
-        if !terminal_inner_converged {
+        obj.finalize_outer_result(&result.rho, &result.plan_used)?;
+        if !inner_solve_converged(config.inner_progress.as_ref()) {
             return Err(outer_nonconvergence_error(
                 context,
                 "final outer state installation did not converge at full inner fidelity",

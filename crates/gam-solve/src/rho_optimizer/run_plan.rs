@@ -513,9 +513,8 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
 
 /// Execute a single plan attempt (derived start → solver loop → best result).
 ///
-/// `allow_certify_reseed` gates the one-shot retries from a refused
-/// certificate's saddle-escape reseed and from a dominating incumbent; the
-/// retry pass itself runs with it `false` so a reseed can never recurse.
+/// `allow_certify_reseed` gates the one-shot retry from a dominating incumbent;
+/// the retry itself runs with it `false`, so it cannot recurse.
 pub(crate) fn run_outer_with_plan(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -548,11 +547,6 @@ pub(crate) fn run_outer_with_plan(
     // it publishes (#2596, #2627). An earlier plan attempt's lowest state starts
     // it (#2953).
     let mut best_checkpoint: Option<OuterResult> = config.carried_checkpoint.clone();
-    // Negative-curvature escape reseed published by a refused certification
-    // whose interior reduced Hessian is a certified strict saddle (#2357).
-    // Consumed once, after the search, for a single retry seeded off the saddle
-    // ridge so the outer search descends to the true PSD minimum.
-    let mut saddle_escape_reseed_point: Option<Array1<f64>> = None;
     // A reactive domain-entry path is created only after the objective's exact
     // start cost is non-finite. An already-feasible start therefore stays on
     // the zero-heavy-entry path.
@@ -2559,7 +2553,6 @@ pub(crate) fn run_outer_with_plan(
                             "[OUTER] {context}: solver convergence claim failed analytic \
                              certification: {error}; retaining only a resume checkpoint"
                         );
-                        saddle_escape_reseed_point = checkpoint.saddle_escape_reseed.clone();
                         retain_best_outer_checkpoint(&mut best_checkpoint, checkpoint);
                         seed_rejections.push(SeedRejection::from_estimation_error(
                             seed_idx,
@@ -2775,70 +2768,9 @@ pub(crate) fn run_outer_with_plan(
         // Certification attaches a certificate and changes no count, so the
         // winner's total is the ledger, its own run included.
         result.iterations = spent_seed_iterations;
-        // NO mint audit here (#2359). Every candidate above was screened at
-        // order three, and the winner's order-four audit is paid EXACTLY ONCE —
-        // but it is paid by `run_outer`, not here.
-        //
-        // The three production paths into this function
-        // (`run.rs:5034`, and the two retries at `:1962`/`:1993` below) are all
-        // reached from `run_outer_uncertified`, whose only callers are inside
-        // `run_outer` — and `run_outer` finishes with
-        // `certify_diagnose_and_install`, a `CertificationFidelity::Mint`
-        // certification that must run LAST so the certificate's own evaluation
-        // is the final objective-state installer (that is what makes the sealed
-        // terminal fit bind bitwise on a bimodal inner solve). Minting here as
-        // well spent the order-four derivative tower TWICE on every
-        // analytic-Hessian fit, and on the sampled-pilot path three times —
-        // which is exactly what #2359 exists to prevent. Measured on
-        // `optimize_three_certify_four_exactly_once_at_mint_2359`:
-        // `ValueGradientHessian` calls 2 → 1, and the last order seen is the
-        // mint's, by construction.
-        //
-        // The winner therefore leaves this function carrying its SCREENING
-        // certificate, which is first-order evidence only. That is the correct
-        // provenance: nothing downstream of here treats a plan result as minted
-        // until `run_outer` replaces the certificate with its own.
-        // The finalize evaluation re-installs the selected outer result by
-        // re-running the inner P-IRLS at θ̂.
-        if config.inner_progress.is_some() {
-            // Certification evaluated trial points after the search ended.
-            // Clear every search-state cache before installing the selected
-            // point so a rho-only hit cannot leave the objective owning the
-            // last trial's inner mode.
-            obj.reset();
-        }
-        obj.finalize_outer_result(&result.rho, the_plan)?;
+        // The winner leaves with its screening certificate, first-order evidence
+        // only. `run_outer` installs and mints it, so nothing is evaluated here (#2359).
         return Ok(PlanRunOutcome::Converged(result));
-    }
-
-    // #2357 — saddle escape. A refused certification identified an interior
-    // strict saddle (first-order stationary, indefinite curvature, no rail) and
-    // published a negative-curvature escape point strictly below it. Retry ONCE
-    // seeded there: the outer search resumes off the saddle ridge and descends
-    // to the true PSD minimum — the deterministic form of the identical
-    // warm-started resume that converges where the cold run refuses. The retry
-    // pass runs with the reseed gate closed (`allow_certify_reseed = false`),
-    // so it can never recurse; a failed retry falls back to the original
-    // exhaustion accounting.
-    if allow_certify_reseed && let Some(reseed) = saddle_escape_reseed_point {
-        log::debug!(
-            "[OUTER] {context}: retrying once from the negative-curvature saddle-escape \
-             reseed {reseed} (#2357)"
-        );
-        let mut retry_config = config.clone();
-        retry_config.initial_rho = Some(reseed);
-        obj.reset();
-        match run_outer_with_plan(obj, &retry_config, context, cap, the_plan, false) {
-            Ok(outcome) => {
-                return Ok(with_enclosing_attempt_ledger(outcome, spent_seed_iterations));
-            }
-            Err(retry_error) => {
-                log::debug!(
-                    "[OUTER] {context}: saddle-escape reseed retry failed ({retry_error}); \
-                     falling through to the original exhaustion accounting"
-                );
-            }
-        }
     }
 
     if let Some(mut checkpoint) = best_checkpoint {
@@ -3022,8 +2954,8 @@ fn claim_prior_terminal_certificate(
 /// The point is accepted exactly as the seed loop accepts a still-stationary
 /// terminal certificate, with no outer iteration: certified for this search's
 /// criterion (`claim_prior_terminal_certificate`), then screened by the
-/// analytic certificate and installed as the terminal state, and `run_outer`
-/// mints it as it mints every plan's winner. Anything else declines with an
+/// analytic certificate, and `run_outer` mints it as it mints every plan's
+/// winner. Anything else declines with an
 /// error. No plan runs, so no reseed, fallback or retry can search from the
 /// point: a declined attempt costs one evaluation, and the caller runs the cold
 /// search from a reset objective.
@@ -3053,13 +2985,7 @@ pub(crate) fn resume_prior_certificate(
             })?;
     let mut candidate = OuterResult::new(seed, cost, 0, true, the_plan);
     candidate.origin = OuterResultOrigin::SeedAcceptedWithoutIteration;
-    let result = CertifiedOuterCandidate::from_solver_claim(obj, config, context, candidate)
-        .map_err(|(_, error)| declined(format!("the analytic certificate refused it: {error}")))?
-        .into_result();
-    // Install the accepted point as the seed loop's winner is installed.
-    if config.inner_progress.is_some() {
-        obj.reset();
-    }
-    obj.finalize_outer_result(&result.rho, &the_plan)?;
-    Ok(result)
+    CertifiedOuterCandidate::from_solver_claim(obj, config, context, candidate)
+        .map(CertifiedOuterCandidate::into_result)
+        .map_err(|(_, error)| declined(format!("the analytic certificate refused it: {error}")))
 }
