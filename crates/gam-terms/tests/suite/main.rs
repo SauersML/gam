@@ -5,8 +5,7 @@
 mod average_derivative_design;
 mod basis_scale_recovery;
 mod basis_storage_recovery;
-mod duchon_anisotropic_derivatives_2735;
-mod duchon_lazy_anisotropic_reparam_1818;
+mod duchon_axis_scales;
 mod duchon_single_design_build_1718;
 mod factor_by_level_null_ridge_replays_the_fit;
 mod latent_collision_design_gradient;
