@@ -27,7 +27,8 @@ fn contrast(rho: f64, estimate_sq: f64, variance: f64) -> (f64, f64, f64) {
 
 /// Hand `run` the sum of `contrasts` (`θ̂²` and `s²` of each) on `rows` observations, started
 /// from `start`, and return its answer with the number of derivative evaluations. The
-/// criterion refuses the points where `refuses` holds, and none without it.
+/// criterion refuses the points where `refuses` holds, and none without it. A refusal leaves
+/// the inner problem in a mode whose values are 3000 higher, until a reset.
 fn on_contrasts<R>(
     contrasts: Vec<(f64, f64)>,
     rows: usize,
@@ -50,18 +51,19 @@ fn on_contrasts<R>(
     };
     let value_terms = terms.clone();
     let mut obj = problem.build_objective(
-        0usize,
-        move |_: &mut usize, rho: &Array1<f64>| {
-            Ok(value_terms(rho).iter().map(|term| term.0).sum::<f64>())
+        (0usize, 0.0_f64),
+        move |state: &mut (usize, f64), rho: &Array1<f64>| {
+            Ok(state.1 + value_terms(rho).iter().map(|term| term.0).sum::<f64>())
         },
-        move |evaluations: &mut usize, rho: &Array1<f64>| {
-            *evaluations += 1;
+        move |state: &mut (usize, f64), rho: &Array1<f64>| {
+            state.0 += 1;
             if refuses.is_some_and(|refuses| refuses(rho)) {
+                state.1 = 3000.0;
                 return Ok(OuterEval::infeasible(rho.len()));
             }
             let terms = terms(rho);
             Ok(OuterEval {
-                cost: terms.iter().map(|term| term.0).sum::<f64>(),
+                cost: state.1 + terms.iter().map(|term| term.0).sum::<f64>(),
                 gradient: terms.iter().map(|term| term.1).collect(),
                 hessian: HessianValue::Dense(ndarray::Array2::from_diag(
                     &terms.iter().map(|term| term.2).collect::<Array1<f64>>(),
@@ -69,11 +71,14 @@ fn on_contrasts<R>(
                 inner_beta_hint: None,
             })
         },
-        None::<fn(&mut usize)>,
-        None::<fn(&mut usize, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        Some(|state: &mut (usize, f64)| state.1 = 0.0),
+        None::<fn(&mut (usize, f64), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
+    if refuses.is_some() {
+        obj = obj.with_terminal_eval_order(OuterEvalOrder::ValueAndGradient);
+    }
     let answer = run(&problem, &mut obj);
-    (answer, obj.state)
+    (answer, obj.state.0)
 }
 
 /// Search the same criterion from `start` to a certified point.
@@ -191,14 +196,19 @@ fn a_small_gain_on_one_tail_does_not_hide_a_large_one_on_another() {
     );
 }
 
-/// The criterion refuses every point where the first coordinate has left its place, so it
-/// refuses every trial that moves both. The second one's fall of 2000 still has to be found.
+/// The criterion refuses every point where one coordinate has left its place, so it refuses
+/// every trial that moves both, and leaves the inner problem 3000 higher. The other one's fall
+/// of 2000 still has to be found, whichever of the two walks first.
 #[test]
 fn a_refused_trial_does_not_hide_the_fall_along_another_coordinate() {
-    let contrasts = vec![(5.0e-4, 1.0e-3), (4.0, 1.0e-3)];
-    let look = one_look(contrasts, array![28.0, 28.0], Some(|rho| rho[0] != 28.0));
-    let (rho, fall) = look.expect("a fall");
-    assert!(fall > 1900.0 && rho[0] == 28.0, "lowest state rho={rho:?}, {fall} below the start");
+    let (within, falls) = ((5.0e-4, 1.0e-3), (4.0, 1.0e-3));
+    let start = array![28.0, 28.0];
+    let first = one_look(vec![within, falls], start.clone(), Some(|rho| rho[0] != 28.0));
+    let second = one_look(vec![falls, within], start, Some(|rho| rho[1] != 28.0));
+    for (stays, look) in [(0, first), (1, second)] {
+        let (rho, fall) = look.expect("a fall");
+        assert!(fall > 1900.0 && rho[stays] == 28.0, "rho={rho:?}, {fall} below the start");
+    }
 }
 
 /// Every value on the way states an error. The criterion falls by 2000: a fall when the values
