@@ -276,9 +276,13 @@ pub fn fit_penalized_vector_glm<L: VectorLikelihood>(
             eta,
         })
     };
-    // The error of a computed objective: `n·(m+1)` row terms and `m·p²` penalty products.
-    let rounding = |objective: f64| {
-        gam_linalg::roundoff::accumulation_growth(n_obs * (m + 1) + m * p * p) * objective.abs()
+    // A bound on the error of a computed objective, from the size of its terms: they can cancel.
+    let (penalty_size, metric_size) = (penalty.mapv(f64::abs), class_metric.mapv(f64::abs));
+    let rounding = |at: &Iterate| -> Result<f64, EstimationError> {
+        let beta_size = at.beta.mapv(f64::abs);
+        let penalty_terms = class_penalty(&beta_size, penalty_size.view(), metric_size.view()).0;
+        let growth = gam_linalg::roundoff::accumulation_growth(m * p * (m + p));
+        Ok(likelihood.log_lik_rounding(at.eta.view(), y)? + growth * penalty_terms)
     };
     // The Newton step `−H⁺∇F`, the decrease `½∇FᵀH⁺∇F` that the quadratic model promises for it,
     // and `H`. The promise is in objective units, does not change with the scale of a column, and
@@ -315,7 +319,7 @@ pub fn fit_penalized_vector_glm<L: VectorLikelihood>(
     while iterations < max_iter {
         iterations += 1;
         let (step, promise, _) = newton(&current)?;
-        let band = rounding(current.objective());
+        let band = rounding(&current)?;
         let ceiling = current.objective() + band;
         let accepted = backtracking_line_search::<_, EstimationError>(
             BacktrackConfig::default(),
@@ -341,7 +345,7 @@ pub fn fit_penalized_vector_glm<L: VectorLikelihood>(
 
     // The loop judged the iterate before its last step; the certificate is about this one.
     let (_, promise, curvature) = newton(&current)?;
-    let bound = rounding(current.objective());
+    let bound = rounding(&current)?;
     let certified =
         reason == FixedLambdaStallReason::StationarityCertificateFailed && promise <= bound;
     if !certified {

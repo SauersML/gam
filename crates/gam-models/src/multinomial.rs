@@ -1121,7 +1121,7 @@ pub fn fit_penalized_multinomial(
                     "fit_penalized_multinomial (Firth-penalized objective)",
                 )?;
                 let (_, _, blocks) = softmax.value_gradient_hessian(fit.eta.view(), y_one_hot)?;
-                let log_det_information = firth.information(blocks.view())?.logdet();
+                let log_det_information = firth.information(blocks.view())?.1.logdet();
                 let objective = MultinomialFixedLambdaObjective::FirthPenalizedLikelihood {
                     separation,
                     log_det_information,
@@ -1156,18 +1156,18 @@ struct FirthLikelihood<'a> {
 }
 
 impl FirthLikelihood<'_> {
-    /// Factor `I(β)` from the Fisher blocks at `β`.
+    /// `I(β)` and its factor, from the Fisher blocks at `β`.
     fn information(
         &self,
         blocks: ArrayView3<'_, f64>,
-    ) -> Result<FaerCholeskyFactor, EstimationError> {
-        gam_solve::pirls::dense_block_xtwx(self.design, blocks, None)?
-            .cholesky(Side::Lower)
-            .map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "multinomial Firth solve: the Fisher information is not positive definite: {error}"
-                ))
-            })
+    ) -> Result<(Array2<f64>, FaerCholeskyFactor), EstimationError> {
+        let information = gam_solve::pirls::dense_block_xtwx(self.design, blocks, None)?;
+        let factor = information.cholesky(Side::Lower).map_err(|error| {
+            EstimationError::InvalidInput(format!(
+                "multinomial Firth solve: the Fisher information is not positive definite: {error}"
+            ))
+        })?;
+        Ok((information, factor))
     }
 }
 
@@ -1177,8 +1177,29 @@ impl VectorLikelihood for FirthLikelihood<'_> {
         let (value, _, blocks) = self.softmax.value_gradient_hessian(eta, y)?;
         let log_det = self
             .information(blocks.view())
-            .map_or(f64::NEG_INFINITY, |factor| factor.logdet());
+            .map_or(f64::NEG_INFINITY, |(_, factor)| factor.logdet());
         Ok(value + 0.5 * log_det)
+    }
+
+    /// Summing `I` over the rows and factoring it moves an entry by at most `γ √(I_ii I_jj)`, so
+    /// `log det I` moves by at most `γ Σ_ij |I⁻¹_ij| √(I_ii I_jj)`: more for collinear columns,
+    /// and independent of a column's scale.
+    fn log_lik_rounding(
+        &self,
+        eta: ArrayView2<f64>,
+        y: ArrayView2<f64>,
+    ) -> Result<f64, EstimationError> {
+        let (_, _, blocks) = self.softmax.value_gradient_hessian(eta, y)?;
+        let (information, factor) = self.information(blocks.view())?;
+        let scale = information.diag().mapv(f64::sqrt);
+        let sensitivity: f64 = factor
+            .solve_mat(&Array2::eye(scale.len()))
+            .indexed_iter()
+            .map(|((i, j), entry)| entry.abs() * scale[i] * scale[j])
+            .sum();
+        // `n` products of three factors in an entry, then at most one elimination per column.
+        let growth = gam_linalg::roundoff::accumulation_growth(eta.nrows() + scale.len() + 4);
+        Ok(self.softmax.log_lik_rounding(eta, y)? + 0.5 * growth * sensitivity)
     }
 
     /// With the leverage blocks `Q_ab = xᵀ[I⁻¹]_ab x` of a row and `r = Q p`, the Jeffreys term
@@ -1190,7 +1211,7 @@ impl VectorLikelihood for FirthLikelihood<'_> {
         y: ArrayView2<f64>,
     ) -> Result<(f64, Array2<f64>, Array3<f64>), EstimationError> {
         let (value, mut score, blocks) = self.softmax.value_gradient_hessian(eta, y)?;
-        let factor = self.information(blocks.view())?;
+        let (_, factor) = self.information(blocks.view())?;
         let (n, m) = eta.dim();
         let p = self.design.ncols();
         let inverse = factor.solve_mat(&Array2::eye(p * m));

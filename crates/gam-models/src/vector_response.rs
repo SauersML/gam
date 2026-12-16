@@ -89,6 +89,17 @@ pub trait VectorLikelihood {
     /// `log p(Y | η)`.
     fn log_lik(&self, eta: ArrayView2<f64>, y: ArrayView2<f64>) -> Result<f64, EstimationError>;
 
+    /// A bound on the rounding error of [`Self::log_lik`]. The default is for a sum of row terms
+    /// that all have one sign.
+    fn log_lik_rounding(
+        &self,
+        eta: ArrayView2<f64>,
+        y: ArrayView2<f64>,
+    ) -> Result<f64, EstimationError> {
+        let growth = gam_linalg::roundoff::accumulation_growth(eta.len() + y.len());
+        Ok(growth * self.log_lik(eta, y)?.abs())
+    }
+
     /// `log p(Y | η)`, its gradient `(N, M)` and its negative Hessian, one `(M, M)` block per
     /// row, all in `η`.
     fn value_gradient_hessian(
