@@ -23,7 +23,7 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.results` | prediction, summary, diagnostics, and posterior-sample result types |
 | `gamfit.smooth` | smooth terms and their bases (`BSpline`, `Duchon`, ...) |
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
-| `gamfit.topology` | topology selection |
+| `gamfit.topology` | choice between topologies |
 | `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
 | `gamfit.inference` | one precision shared by several fits |
 | `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
