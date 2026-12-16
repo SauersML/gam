@@ -9,7 +9,6 @@ pub struct VarianceJet {
     pub v1: f64,
     pub v2: f64,
     pub v3: f64,
-    pub v4: f64,
 }
 
 impl VarianceJet {
@@ -42,7 +41,6 @@ impl VarianceJet {
             v1: 1.0 - 2.0 * mu,
             v2: -2.0,
             v3: 0.0,
-            v4: 0.0,
         }
     }
 
@@ -54,7 +52,6 @@ impl VarianceJet {
             v1: 1.0,
             v2: 0.0,
             v3: 0.0,
-            v4: 0.0,
         }
     }
 
@@ -66,7 +63,6 @@ impl VarianceJet {
             v1: 2.0 * mu,
             v2: 2.0,
             v3: 0.0,
-            v4: 0.0,
         }
     }
 
@@ -78,7 +74,6 @@ impl VarianceJet {
             v1: 3.0 * mu * mu,
             v2: 6.0 * mu,
             v3: 6.0,
-            v4: 0.0,
         }
     }
 
@@ -90,7 +85,6 @@ impl VarianceJet {
             v1: p * mu.powf(p - 1.0),
             v2: p * (p - 1.0) * mu.powf(p - 2.0),
             v3: p * (p - 1.0) * (p - 2.0) * mu.powf(p - 3.0),
-            v4: p * (p - 1.0) * (p - 2.0) * (p - 3.0) * mu.powf(p - 4.0),
         }
     }
 
@@ -107,7 +101,6 @@ impl VarianceJet {
             v1: 1.0 + 2.0 * mu * inv_theta,
             v2: 2.0 * inv_theta,
             v3: 0.0,
-            v4: 0.0,
         }
     }
 
@@ -119,7 +112,6 @@ impl VarianceJet {
             v1: 0.0,
             v2: 0.0,
             v3: 0.0,
-            v4: 0.0,
         }
     }
 
@@ -143,7 +135,6 @@ impl VarianceJet {
             v1: base.v1 * scale,
             v2: base.v2 * scale,
             v3: 0.0,
-            v4: 0.0,
         }
     }
 }
@@ -669,14 +660,8 @@ pub(crate) fn observed_weight_noncanonical(
     // `η = 5.26` a cloglog row has `V = 3.6e-84`, so `V⁴ = 1.7e-334` is zero in
     // f64 and `B_ηη` came out NaN, refusing the row as "not representable" —
     // when the correct `B_ηη` is a perfectly ordinary number. The tower never
-    // forms a power of `V`, so the same row evaluates. It is also the identical
-    // derivation `e_obs_from_jets` uses one order higher, so the third and
-    // fourth derivatives of one object are now built by one recurrence instead
-    // of two independently-maintained algebraic expansions.
-    //
-    // `h5` is not needed for orders <= 3, so `T₄` is not read.
-    let t = weight_ratio_tower(h1, h2, h3, h4, 0.0, vj, phi);
-    let (t0, t1, t2, t3) = (t[0], t[1], t[2], t[3]);
+    // forms a power of `V`, so the same row evaluates.
+    let [t0, t1, t2, t3] = weight_ratio_tower(h1, h2, h3, h4, vj, phi);
 
     // W_F = h₁·T and its derivatives by the product rule.
     let w_f = h1 * t0;
@@ -696,110 +681,43 @@ pub(crate) fn observed_weight_noncanonical(
     (pw * w_obs, pw * c_obs, pw * d_obs)
 }
 
-/// `T = h₁/(φV)` and its first four η-derivatives, by Leibniz on `T·Q = h₁`
+/// `T = h₁/(φV)` and its first three η-derivatives, by Leibniz on `T·Q = h₁`
 /// with `Q = φ·V(μ(η))`.
 ///
 /// One recurrence, dividing by `Q` once per order and never forming a power of
 /// `V`. Every noncanonical observed-information quantity is a polynomial in this
 /// tower and the inverse-link jet, so this is the single place the algebra
 /// lives.
-///
-/// `T₄` requires `h5`; callers that only need orders up to 3 may pass any value
-/// for it and ignore the last entry.
 #[inline]
 pub(crate) fn weight_ratio_tower(
     h1: f64,
     h2: f64,
     h3: f64,
     h4: f64,
-    h5: f64,
     vj: VarianceJet,
     phi: f64,
-) -> [f64; 5] {
-    let VarianceJet { v, v1, v2, v3, v4 } = vj;
+) -> [f64; 4] {
+    let VarianceJet { v, v1, v2, v3 } = vj;
     let q = phi * v;
     let h1_sq = h1 * h1;
     let h1_cu = h1_sq * h1;
-    let h1_qu = h1_sq * h1_sq;
 
     // Q = phi*V and its eta-derivatives (chain rule d/deta = h1 * d/dmu on V):
     //   Q'    = phi V1 h1
     //   Q''   = phi (V1 h2 + V2 h1^2)
     //   Q'''  = phi (V1 h3 + 3 V2 h1 h2 + V3 h1^3)
-    //   Q'''' = phi (V1 h4 + 4 V2 h1 h3 + 3 V2 h2^2 + 6 V3 h1^2 h2 + V4 h1^4)
     let q1 = phi * v1 * h1;
     let q2 = phi * (v1 * h2 + v2 * h1_sq);
     let q3 = phi * (v1 * h3 + 3.0 * v2 * h1 * h2 + v3 * h1_cu);
-    let q4 = phi
-        * (v1 * h4 + 4.0 * v2 * h1 * h3 + 3.0 * v2 * h2 * h2 + 6.0 * v3 * h1_sq * h2 + v4 * h1_qu);
 
     //   T'    = (h2 - T Q')/Q
     //   T''   = (h3 - 2 T' Q' - T Q'')/Q
     //   T'''  = (h4 - 3 T'' Q' - 3 T' Q'' - T Q''')/Q
-    //   T'''' = (h5 - 4 T''' Q' - 6 T'' Q'' - 4 T' Q''' - T Q'''')/Q
     let t0 = h1 / q;
     let t1 = (h2 - t0 * q1) / q;
     let t2 = (h3 - 2.0 * t1 * q1 - t0 * q2) / q;
     let t3 = (h4 - 3.0 * t2 * q1 - 3.0 * t1 * q2 - t0 * q3) / q;
-    let t4 = (h5 - 4.0 * t3 * q1 - 6.0 * t2 * q2 - 4.0 * t1 * q3 - t0 * q4) / q;
-    [t0, t1, t2, t3, t4]
-}
-
-/// Per-observation third η-derivative of the observed-information weight,
-/// `e_obs := ∂³W_obs/∂η³`, for a general exponential-dispersion family with
-/// any (canonical or non-canonical) link.
-///
-/// Closed-form derivation:
-///   Define `T(η) := h₁(η)/(φ V(μ(η)))`. Then
-///   * Fisher weight `W_F = h₁ · T`
-///   * Observed correction `B = T'`, so `B_η = T''`, `B_ηη = T'''`,
-///     `B_ηηη = T''''`
-///   * `W_obs = W_F − (y−μ) · T'`
-///
-/// Differentiating three times:
-///   `∂³W_obs/∂η³ = W_F''' + h₃·T' + 3 h₂·T'' + 3 h₁·T''' − (y−μ)·T''''`
-///
-/// `T` is computed via Leibniz on `T·Q = h₁` with `Q = φV`; `W_F` via
-/// Leibniz on `W_F·1 = h₁·T` (product rule).
-///
-/// All inverse-link derivatives `h₁..h₅` and variance-function derivatives
-/// `V..V₄` are required as inputs. Caller supplies them.
-///
-/// Returns `pw * e_obs` (pre-multiplied by the prior weight) so the result
-/// scales identically to `(w_obs, c_obs, d_obs)` from
-/// `observed_weight_noncanonical`.
-#[inline]
-pub(crate) fn e_obs_from_jets(
-    resid: f64,
-    h1: f64,
-    h2: f64,
-    h3: f64,
-    h4: f64,
-    h5: f64,
-    vj: VarianceJet,
-    phi: f64,
-    pw: f64,
-) -> f64 {
-    // One recurrence, shared with `observed_weight_noncanonical` (#2273): the
-    // two used to expand the same `T`-tower independently, and the lower-order
-    // one expanded it into `φV²/φV³/φV⁴` closed forms that underflow on a
-    // saturated Bernoulli row while this one does not.
-    let t = weight_ratio_tower(h1, h2, h3, h4, h5, vj, phi);
-    let (t0, t1, t2, t3, t4) = (t[0], t[1], t[2], t[3], t[4]);
-
-    // Fisher weight derivatives via product rule on W_F = h₁·T.
-    //   W_F^(0) = h₁ T
-    //   W_F^(1) = h₁ T₁ + h₂ T
-    //   W_F^(2) = h₁ T₂ + 2 h₂ T₁ + h₃ T
-    //   W_F^(3) = h₁ T₃ + 3 h₂ T₂ + 3 h₃ T₁ + h₄ T
-    let w_f3 = h1 * t3 + 3.0 * h2 * t2 + 3.0 * h3 * t1 + h4 * t0;
-
-    // Observed third derivative: differentiate W_obs = W_F − (y−μ)·T₁ thrice.
-    // (resid)' = −h₁, so iterating product rule yields
-    //   ∂³((y−μ)·T₁)/∂η³ = −h₃·T₁ − 3 h₂·T₂ − 3 h₁·T₃ + (y−μ)·T₄
-    let e_obs = w_f3 + h3 * t1 + 3.0 * h2 * t2 + 3.0 * h1 * t3 - resid * t4;
-
-    pw * e_obs
+    [t0, t1, t2, t3]
 }
 
 // Closed-form observed-information weights for the log-link Gamma, Tweedie
@@ -1057,7 +975,7 @@ pub(crate) fn bernoulli_pair_residual(family: WeightFamily, y: f64, mu: f64, one
 /// log-probability, so no division by the variance `μ(1−μ)` occurs and a side
 /// whose coefficient is exactly zero contributes nothing, even where its
 /// log-probability is `−∞`. This is the same information the ratio tower
-/// `observed_weight_noncanonical`/`e_obs_from_jets` computes, but it stays
+/// `observed_weight_noncanonical` computes, but it stays
 /// representable where `μ'` and `1−μ` underflow together.
 pub(crate) fn bernoulli_observed_information_jet(
     inverse_link: &InverseLink,

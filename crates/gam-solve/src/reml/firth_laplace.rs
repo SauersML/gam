@@ -29,13 +29,13 @@ use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb, fast_atv, fast_av};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::sync::OnceLock;
 
-/// `W` and its `η`-derivatives at the mode. `f = ∂⁴W/∂η⁴` enters the outer Hessian alone.
+/// `W` and its first four `η`-derivatives at the mode.
 pub(crate) struct ObservedWeightJets {
     pub(crate) w: Array1<f64>,
     pub(crate) c: Array1<f64>,
     pub(crate) d: Array1<f64>,
     pub(crate) e: Array1<f64>,
-    pub(crate) f: Option<Array1<f64>>,
+    pub(crate) f: Array1<f64>,
 }
 
 pub(crate) struct FirthLaplace {
@@ -43,7 +43,7 @@ pub(crate) struct FirthLaplace {
     /// `Y`, with the weights `W, c, d`.
     observed: WhitenedRows,
     e: Array1<f64>,
-    f: Option<Array1<f64>>,
+    f: Array1<f64>,
     a: Array1<f64>,
     q: Array1<f64>,
     /// `y·q`.
@@ -216,13 +216,13 @@ impl FirthLaplace {
         tau: &Array2<f64>,
         observed: &RowMotion,
         fisher: &RowMotion,
-        f: &Array1<f64>,
     ) -> Slopes {
         let (y, u) = (&self.observed.rows, &self.jeffreys.fisher.rows);
         let (y_dot, u_dot, eta) = (&observed.rows, &fisher.rows, &observed.eta);
         let [_, c, d] = &self.observed.weight;
         let [_, w1, w2] = &self.jeffreys.fisher.weight;
-        let (a, m, q, yq, e) = (&self.a, &self.jeffreys.leverage, &self.q, &self.yq, &self.e);
+        let (a, m, q, yq) = (&self.a, &self.jeffreys.leverage, &self.q, &self.yq);
+        let (e, f) = (&self.e, &self.f);
         let (w3, w4) = (&self.jeffreys.w3, &self.jeffreys.w4);
         let (c_dot, d_dot, w1_dot, w2_dot) = (d * eta, e * eta, w2 * eta, w3 * eta);
 
@@ -357,10 +357,6 @@ impl FirthLaplace {
             .collect();
         let pairs = second_order
             .then(|| -> Result<Array2<f64>, String> {
-                let f = self
-                    .f
-                    .as_ref()
-                    .ok_or("the Firth Laplace remainder was built without its fourth weight jet")?;
                 let motions: Vec<(RowMotion, RowMotion)> = directions
                     .iter()
                     .map(|to| {
@@ -376,7 +372,7 @@ impl FirthLaplace {
                     .map(|j| {
                         gam_problem::with_nested_parallel(|| {
                             let (observed_j, fisher_j) = &motions[j];
-                            let moved = self.slope_motion(&tau, observed_j, fisher_j, f);
+                            let moved = self.slope_motion(&tau, observed_j, fisher_j);
                             motions[..=j]
                                 .iter()
                                 .map(|(observed_i, fisher_i)| {

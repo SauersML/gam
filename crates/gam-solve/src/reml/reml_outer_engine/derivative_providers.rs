@@ -284,8 +284,7 @@ impl HessianDerivativeProvider for GaussianDerivatives {
 /// binomial, log for Poisson), B = 0 so observed = Fisher and the arrays
 /// are populated with the Fisher values unchanged. These arrays are carried
 /// out of PIRLS as the accepted Hessian-side curvature surface and passed
-/// through `RemlState::hessian_cd_arrays` at the construction sites in
-/// `runtime.rs`.
+/// through `RemlState::hessian_surface_arrays`.
 ///
 /// The link-parameter ext_coord path (build_sas_link_ext_coords /
 /// build_mixture_link_ext_coords) independently uses observed weight
