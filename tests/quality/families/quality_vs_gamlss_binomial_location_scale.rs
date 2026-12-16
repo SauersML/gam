@@ -49,7 +49,7 @@ fn gam_binomial_location_scale_rejects_smooth_log_sigma_on_bernoulli_data() {
     );
     assert!(
         msg.contains(
-            "log_sigma must be intercept-only/fixed or a parametric-linear scale, \
+            "log_sigma must be a parametric-linear scale, \
              not a smooth, a random effect or a term with a factor"
         ),
         "unexpected error: {msg}"
