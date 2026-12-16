@@ -1561,6 +1561,62 @@ fn build_duchon_probit_setup() -> DuchonProbitSetup {
     }
 }
 
+/// The gradient at a point is the same whether or not a value trial came first.
+#[test]
+fn a_latent_value_trial_does_not_answer_for_the_gradient_at_its_point() {
+    use gam_solve::rho_optimizer::OuterEvalOrder;
+
+    let setup = build_duchon_probit_setup();
+    let options = external_opts_for_design(
+        &LikelihoodSpec::binomial_probit(),
+        &setup.frozen_design,
+        &FitOptions { compute_inference: false, tol: 1e-12, ..FitOptions::default() },
+    );
+    let points = gam_terms::latent::LatentCoordValues::new(
+        setup.data.view(),
+        gam_terms::latent::LatentIdMode::None,
+    )
+    .expect("the latent points");
+    let latent = StandardLatentCoordConfig {
+        values: Arc::new(points),
+        term_index: gam_problem::types::SmoothTermIdx::new(0),
+        feature_cols: vec![0],
+        analytic_penalties: None,
+    };
+    let context = || LatentJointContext {
+        rho_dim: setup.rho_dim,
+        cache: SingleBlockLatentCoordDesignCache::new(
+            setup.data.clone(), setup.frozen.clone(), setup.frozen_design.clone(),
+            &latent, setup.rho_dim,
+        ).expect("latent cache"),
+        evaluator: gam_solve::estimate::ExternalJointHyperEvaluator::new(
+            setup.y.view(), setup.weights.view(), &setup.frozen_design.design,
+            setup.offset.view(), &setup.frozen_design.penalties, &options,
+            "latent value trial",
+        ).expect("joint evaluator"),
+    };
+    let mut theta = Array1::zeros(setup.rho_dim + latent.values.len());
+    theta.slice_mut(s![setup.rho_dim..]).assign(latent.values.as_flat());
+
+    let (cost, gradient, _) = context()
+        .eval_full(&theta, OuterEvalOrder::ValueAndGradient)
+        .expect("the gradient");
+    let mut probed = context();
+    let (value, _, _) = probed
+        .eval_full(&theta, OuterEvalOrder::Value)
+        .expect("the value trial");
+    let (_, after_trial, _) = probed
+        .eval_full(&theta, OuterEvalOrder::ValueAndGradient)
+        .expect("the gradient after the trial");
+    assert!((value - cost).abs() < 1e-8 * (1.0 + cost.abs()));
+    let largest = |values: &Array1<f64>| values.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    assert!(largest(&gradient) > 1e-3, "the point is not stationary: {gradient}");
+    assert!(
+        largest(&(&after_trial - &gradient)) < 1e-6 * largest(&gradient),
+        "{after_trial} after a value trial, {gradient} without one"
+    );
+}
+
 /// Value probes must preserve the exact objective without doing derivative work.
 #[test]
 fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
@@ -1593,7 +1649,7 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
     let value = context.eval_full(&theta, OuterEvalOrder::Value, false)
         .expect("value-only trial").0;
     assert!(value.is_finite());
-    assert!(context.cache.memoized_eval(&theta).is_none(),
+    assert!(context.cache.memo.eval(&theta, OuterEvalOrder::ValueAndGradient).is_none(),
         "a value trial must not populate the derivative cache");
     let full = context.eval_full(&theta, OuterEvalOrder::ValueAndGradient, false)
         .expect("accepted-point gradient");
@@ -1611,7 +1667,7 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
         .expect("positive value probe").0;
     let vm = context.eval_full(&minus, OuterEvalOrder::Value, false)
         .expect("negative value probe").0;
-    assert!(context.cache.memoized_eval(&minus).is_none());
+    assert!(context.cache.memo.eval(&minus, OuterEvalOrder::ValueAndGradient).is_none());
     let fd = (vp - vm) / (2.0 * h);
     let analytic = full.1[setup.rho_dim];
     assert!((fd - analytic).abs() < 1e-4 * (1.0 + analytic.abs()),

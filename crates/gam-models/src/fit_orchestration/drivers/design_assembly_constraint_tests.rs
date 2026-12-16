@@ -3145,16 +3145,19 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "n-block cache", e));
 
     cache.ensure_theta(&theta0).unwrap_or_else(|e| panic!("{} failed: {:?}", "initial theta", e));
-    assert!(cache.memoized_cost(&theta0).is_none());
-    assert!(cache.memoized_eval(&theta0).is_none());
+    assert!(cache.memo.cost(&theta0).is_none());
+    assert!(cache.memo.eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let eval = (
         2.25,
         Array1::<f64>::ones(theta0.len()),
         gam_problem::HessianValue::Dense(Array2::<f64>::eye(theta0.len())),
     );
-    cache.store_eval(eval.clone());
-    let cached_eval = cache.memoized_eval(&theta0).unwrap_or_else(|| panic!("{} failed", "cached eval"));
+    cache.memo.store_eval(&theta0, eval.clone());
+    let cached_eval = cache
+        .memo
+        .eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian)
+        .unwrap_or_else(|| panic!("{} failed", "cached eval"));
     assert!((cached_eval.0 - eval.0).abs() <= 1e-12);
     assert_eq!(cached_eval.1, eval.1);
     assert_eq!(
@@ -3170,8 +3173,8 @@ fn two_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     let mut theta1 = theta0.clone();
     theta1[joint_setup.rho_dim()] += 0.25;
     cache.ensure_theta(&theta1).unwrap_or_else(|e| panic!("{} failed: {:?}", "updated theta", e));
-    assert!(cache.memoized_cost(&theta1).is_none());
-    assert!(cache.memoized_eval(&theta1).is_none());
+    assert!(cache.memo.cost(&theta1).is_none());
+    assert!(cache.memo.eval(&theta1, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let log_kappa = SpatialLogKappaCoords::from_theta_tail_with_dims(
         &theta1,
@@ -3269,16 +3272,19 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     .unwrap_or_else(|e| panic!("{} failed: {:?}", "single-block cache", e));
 
     cache.ensure_theta(&theta0).unwrap_or_else(|e| panic!("{} failed: {:?}", "initial theta", e));
-    assert!(cache.memoized_cost(&theta0).is_none());
-    assert!(cache.memoized_eval(&theta0).is_none());
+    assert!(cache.memo.cost(&theta0).is_none());
+    assert!(cache.memo.eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let eval = (
         0.5,
         Array1::<f64>::ones(theta0.len()),
         gam_problem::HessianValue::Dense(Array2::<f64>::eye(theta0.len())),
     );
-    cache.store_eval_at(&theta0, eval.clone());
-    let cached_eval = cache.memoized_eval(&theta0).unwrap_or_else(|| panic!("{} failed", "cached eval"));
+    cache.memo.store_eval(&theta0, eval.clone());
+    let cached_eval = cache
+        .memo
+        .eval(&theta0, gam_solve::rho_optimizer::OuterEvalOrder::ValueGradientHessian)
+        .unwrap_or_else(|| panic!("{} failed", "cached eval"));
     assert!((cached_eval.0 - eval.0).abs() <= 1e-12);
     assert_eq!(cached_eval.1, eval.1);
     assert_eq!(
@@ -3294,8 +3300,8 @@ fn single_block_exact_joint_design_cache_clears_memo_on_theta_change() {
     let mut theta1 = theta0.clone();
     theta1[rho_dim] += 0.35;
     cache.ensure_theta(&theta1).unwrap_or_else(|e| panic!("{} failed: {:?}", "updated theta", e));
-    assert!(cache.memoized_cost(&theta1).is_none());
-    assert!(cache.memoized_eval(&theta1).is_none());
+    assert!(cache.memo.cost(&theta1).is_none());
+    assert!(cache.memo.eval(&theta1, gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient).is_none());
 
     let updated_log_kappa =
         SpatialLogKappaCoords::from_theta_tail_with_dims(&theta1, rho_dim, dims_per_term);

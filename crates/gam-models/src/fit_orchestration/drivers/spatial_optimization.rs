@@ -709,17 +709,13 @@ impl<'d> SpatialJointContext<'d> {
                 (cost, Array1::zeros(theta.len()), gam_problem::HessianValue::Unavailable)
             });
         }
-        let allow_second_order = matches!(order, OuterEvalOrder::ValueGradientHessian)
-            && analytic_outer_hessian_available;
-        // An armed certificate capture is answered by evaluating again, never from the memo,
-        // which publishes no evidence (gam#3331).
-        if !gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled()
-            && let Some(eval) = self.cache.memoized_eval(theta)
-        {
-            let cached_satisfies_order = !allow_second_order || eval.2.is_analytic();
-            if cached_satisfies_order {
-                return Ok(eval);
-            }
+        let order = if analytic_outer_hessian_available {
+            order
+        } else {
+            OuterEvalOrder::ValueAndGradient
+        };
+        if let Some(eval) = self.cache.memo.eval(theta, order) {
+            return Ok(eval);
         }
         let kind = self.kind;
         self.cache.ensure_theta(theta)?;
@@ -735,15 +731,11 @@ impl<'d> SpatialJointContext<'d> {
             self.rho_dim,
             hyper_dirs,
             warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
-            if allow_second_order {
-                order
-            } else {
-                OuterEvalOrder::ValueAndGradient
-            },
+            order,
             design_revision,
         );
         if let Ok(ref value) = eval {
-            self.cache.store_eval_at(theta, value.clone());
+            self.cache.memo.store_eval(theta, value.clone());
         }
         eval
     }
@@ -783,7 +775,7 @@ impl<'d> SpatialJointContext<'d> {
     /// the line search will discard. Split-borrow on `self.cache` +
     /// `self.evaluator` matches the pattern already used by `eval_full`.
     fn eval_cost(&mut self, theta: &Array1<f64>) -> Result<f64, EstimationError> {
-        if let Some(cost) = self.cache.memoized_cost(theta) {
+        if let Some(cost) = self.cache.memo.cost(theta) {
             return Ok(cost);
         }
         // #1029: a BFGS line-search VALUE probe. It converges the inner PIRLS to
@@ -853,7 +845,7 @@ impl<'d> SpatialJointContext<'d> {
                      cost={cost:.6e} trial_theta_distance={psi_distance:.3e}",
                     probe_start.elapsed().as_secs_f64(),
                 );
-                self.cache.store_cost_at(theta, cost);
+                self.cache.memo.store_cost(theta, cost);
                 Ok(cost)
             }
             // #2481: cost-evaluator failures use the same classifier as
@@ -873,9 +865,7 @@ impl<'d> SpatialJointContext<'d> {
 
     fn reset(&mut self) {
         self.cache.current_theta = None;
-        self.cache.last_eval_theta = None;
-        self.cache.last_cost = None;
-        self.cache.last_eval = None;
+        self.cache.memo = EvalMemo::default();
     }
 }
 
@@ -3234,8 +3224,7 @@ struct ExactJointDesignCache<'d> {
     realizers: Vec<FrozenTermCollectionIncrementalRealizer<'d>>,
     block_term_indices: Vec<Vec<usize>>,
     current_theta: Option<Array1<f64>>,
-    last_cost: Option<f64>,
-    last_eval: Option<(f64, Array1<f64>, gam_problem::HessianValue)>,
+    memo: EvalMemo,
     rho_dim: usize,
     all_dims: Vec<usize>,
     log_kappa_dim: usize,
@@ -3266,8 +3255,7 @@ impl<'d> ExactJointDesignCache<'d> {
             realizers,
             block_term_indices,
             current_theta: None,
-            last_cost: None,
-            last_eval: None,
+            memo: EvalMemo::default(),
             rho_dim,
             log_kappa_dim: all_dims.iter().sum(),
             all_dims,
@@ -3335,33 +3323,8 @@ impl<'d> ExactJointDesignCache<'d> {
             t_ensure.elapsed().as_secs_f64(),
         );
         self.current_theta = Some(theta.clone());
-        self.last_cost = None;
-        self.last_eval = None;
+        self.memo = EvalMemo::default();
         Ok(())
-    }
-
-    impl_exact_joint_theta_memo!();
-
-    /// Cache a cost-only result. Called after `ensure_theta(theta)` for
-    /// literal-seed and line-search cost probes. We
-    /// intentionally do not populate `last_eval` because no gradient was
-    /// computed; the next outer evaluation at this θ will recompute
-    /// (V, ∇V) via `evaluate_with_order` if the optimizer asks for it.
-    fn store_cost_only(&mut self, theta: &Array1<f64>, cost: f64) {
-        if self
-            .current_theta
-            .as_ref()
-            .is_some_and(|cached| theta_values_match(cached, theta))
-        {
-            self.last_cost = Some(cost);
-        }
-    }
-
-    /// Revoke objective values when the row measure changes while retaining
-    /// the realized design at the current theta.
-    fn invalidate_objective_memo(&mut self) {
-        self.last_cost = None;
-        self.last_eval = None;
     }
 
     fn specs(&self) -> Vec<&TermCollectionSpec> {
@@ -3765,6 +3728,22 @@ mod joint_rho_resolvability_domain_tests {
         assert_eq!(upper[1], box_hi);
         assert!(lower[0] <= lower[1] && upper[1] <= upper[0]);
     }
+}
+
+/// A criterion evaluation as the outer search takes it. A cost or a gradient that
+/// is not finite marks `theta` as infeasible: the search rejects the step and
+/// shrinks its trust region, and the fit goes on. Tied survival times, for
+/// example, drive the analytic exact-joint gradient to NaN.
+fn finite_eval_or_infeasible(
+    theta: &Array1<f64>,
+    cost: f64,
+    gradient: Array1<f64>,
+    hessian: gam_problem::HessianValue,
+) -> gam_problem::OuterEval {
+    if !cost.is_finite() || gradient.iter().any(|value| !value.is_finite()) {
+        return gam_problem::OuterEval::infeasible(theta.len());
+    }
+    gam_problem::OuterEval { cost, gradient, hessian, inner_beta_hint: None }
 }
 
 pub(crate) fn exact_joint_outer_problem(
@@ -4240,47 +4219,10 @@ where
                           theta: &Array1<f64>,
                           order: OuterEvalOrder|
          -> Result<OuterEval, EstimationError> {
-            // A memoized answer publishes none of the evidence its evaluation did, so a
-            // certificate listening for it (armed capture) is answered by evaluating again: the
-            // terminal certificate of this route read an empty window, derived no standard and
-            // judged every BMS spatial fit against the solver's 1e-4 band (gam#3331).
-            if !gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled()
-                && let Some((cost, grad, hess)) = ctx.cache.memoized_eval(theta)
+            if let Some((cost, gradient, hessian)) = ctx.cache.memo.eval(theta, order)
                 && ctx.terminal_mode_matches(theta, cost)
             {
-                let cached_satisfies_order = match order {
-                    OuterEvalOrder::Value => true,
-                    OuterEvalOrder::ValueAndGradient => grad.len() == theta.len(),
-                    OuterEvalOrder::ValueGradientHessian => {
-                        grad.len() == theta.len() && hess.is_analytic()
-                    }
-                };
-                if cached_satisfies_order {
-                    if !cost.is_finite() {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    // Symmetric with the non-finite-cost guard above: a non-finite
-                    // gradient marks this θ as infeasible just as a non-finite cost
-                    // does (e.g. degenerate tied / zero-gap survival times drive the
-                    // analytic exact-joint gradient channel to NaN/Inf). Return the
-                    // bounded infeasible sentinel so the outer optimizer rejects the
-                    // step and shrinks its trust region — instead of hard-failing the
-                    // entire REML fit and handing the driver an unbroken stream of
-                    // objective failures whose recovery path deepens once per outer
-                    // step until the worker stack overflows (the survival
-                    // location-scale path is the one that routes through this analytic
-                    // gradient, which is why it crashed where the cost-only paths only
-                    // stall).
-                    if grad.iter().any(|v| !v.is_finite()) {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    return Ok(OuterEval {
-                        cost,
-                        gradient: grad,
-                        hessian: hess,
-                        inner_beta_hint: None,
-                    });
-                }
+                return Ok(finite_eval_or_infeasible(theta, cost, gradient, hessian));
             }
             ctx.ensure_theta(theta)?;
             let design_revision = Some(ctx.cache.design_revision());
@@ -4339,34 +4281,11 @@ where
                 }) => {
                     ctx.install_terminal_mode(theta, cost, mode);
                     if value_only {
-                        ctx.cache.store_cost_only(theta, cost);
+                        ctx.cache.memo.store_cost(theta, cost);
                     } else {
-                        ctx.cache.store_eval((cost, grad.clone(), hess.clone()));
+                        ctx.cache.memo.store_eval(theta, (cost, grad.clone(), hess.clone()));
                     }
-                    if !cost.is_finite() {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    // Symmetric with the non-finite-cost guard above: a non-finite
-                    // gradient marks this θ as infeasible just as a non-finite cost
-                    // does (e.g. degenerate tied / zero-gap survival times drive the
-                    // analytic exact-joint gradient channel to NaN/Inf). Return the
-                    // bounded infeasible sentinel so the outer optimizer rejects the
-                    // step and shrinks its trust region — instead of hard-failing the
-                    // entire REML fit and handing the driver an unbroken stream of
-                    // objective failures whose recovery path deepens once per outer
-                    // step until the worker stack overflows (the survival
-                    // location-scale path is the one that routes through this analytic
-                    // gradient, which is why it crashed where the cost-only paths only
-                    // stall).
-                    if grad.iter().any(|v| !v.is_finite()) {
-                        return Ok(OuterEval::infeasible(theta.len()));
-                    }
-                    Ok(OuterEval {
-                        cost,
-                        gradient: grad,
-                        hessian: hess,
-                        inner_beta_hint: None,
-                    })
+                    Ok(finite_eval_or_infeasible(theta, cost, grad, hess))
                 }
                 // A refusal from the exact-joint evaluator is a refusal AT
                 // THIS theta -- the same class the sibling `SpatialJointContext`
@@ -4382,7 +4301,7 @@ where
         let obj = problem.build_objective_with_eval_order(
             &mut state,
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                if let Some(cost) = ctx.cache.memoized_cost(theta)
+                if let Some(cost) = ctx.cache.memo.cost(theta)
                     && ctx.terminal_mode_matches(theta, cost)
                 {
                     return Ok(cost);
@@ -4427,9 +4346,9 @@ where
                         // Don't `store_eval`: that path is only valid when the
                         // closure produced a real gradient. The next outer-eval
                         // call will recompute (V, ∇V) at this θ if needed; the
-                        // memoized_cost path covers the common case where the
+                        // memoized cost covers the common case where the
                         // line search returns to an accepted iterate.
-                        ctx.cache.store_cost_only(theta, cost);
+                        ctx.cache.memo.store_cost(theta, cost);
                         Ok(cost)
                     }
                     Err(err) => Err(err.into_trial_error(
@@ -4482,8 +4401,7 @@ where
                     // a later analytic certification must then re-evaluate and
                     // replace both the derivative payload and the owned mode
                     // atomically.
-                    ctx.cache.invalidate_objective_memo();
-                    ctx.cache.store_cost_only(theta, evaluation.cost);
+                    ctx.cache.memo.store_cost(theta, evaluation.cost);
                     ctx.install_terminal_mode(theta, evaluation.cost, mode);
                     Ok(evaluation)
                 },
@@ -5081,6 +4999,153 @@ mod latent_joint_efs_criterion_tests {
     }
 }
 
+/// The criterion of the latent-coordinate search: REML over `[ρ | t]`, plus the
+/// identifiability and analytic-penalty terms its latent block carries.
+struct LatentJointContext<'d> {
+    rho_dim: usize,
+    cache: SingleBlockLatentCoordDesignCache,
+    evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
+}
+
+impl<'d> LatentJointContext<'d> {
+    fn eval_full(
+        &mut self,
+        theta: &Array1<f64>,
+        order: gam_solve::rho_optimizer::OuterEvalOrder,
+    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+        if matches!(order, gam_solve::rho_optimizer::OuterEvalOrder::Value) {
+            return self.eval_cost(theta).map(|cost| {
+                (cost, Array1::zeros(theta.len()), gam_problem::HessianValue::Unavailable)
+            });
+        }
+        if let Some(eval) = self.cache.memo.eval(theta, order) {
+            return Ok(eval);
+        }
+        self.cache.ensure_theta(theta)?;
+        let hyper_dirs = self
+            .cache
+            .hyper_dirs()
+            .map_err(EstimationError::InvalidInput)?;
+        let design_revision = Some(self.cache.design_revision());
+        let registry_for_key = self.cache.analytic_penalties();
+        self.evaluator
+            .set_analytic_penalty_registry(registry_for_key.as_deref());
+        let mut eval = evaluate_joint_reml_outer_eval_at_theta(
+            &mut self.evaluator,
+            self.cache.design(),
+            theta,
+            self.rho_dim,
+            hyper_dirs,
+            None,
+            order,
+            design_revision,
+        )?;
+        let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
+        if let Some(registry) = registry_for_key {
+            add_analytic_penalty_objective_to_eval(
+                theta,
+                self.rho_dim,
+                latent.as_ref(),
+                registry.as_ref(),
+                &mut eval,
+            )?;
+        }
+        add_latent_id_objective_to_eval(
+            theta,
+            self.rho_dim,
+            self.cache.analytic_penalty_rho_count(),
+            latent.as_ref(),
+            &mut eval,
+        )?;
+        self.cache.memo.store_eval(theta, eval.clone());
+        Ok(eval)
+    }
+
+    fn eval_efs(
+        &mut self,
+        theta: &Array1<f64>,
+    ) -> Result<gam_problem::EfsEval, EstimationError> {
+        self.cache.ensure_theta(theta)?;
+        let registry_for_key = self.cache.analytic_penalties();
+        let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
+        if latent_joint_criterion_has_driver_terms(
+            latent.id_mode(),
+            registry_for_key.is_some(),
+        ) {
+            // The outer problem disables the fixed point for this
+            // criterion (see `latent_joint_criterion_has_driver_terms`),
+            // so reaching here is a construction defect, not a trial point.
+            crate::bail_invalid_estim!(
+                "latent-coordinate joint EFS was asked to step a criterion carrying \
+                 driver-side identifiability or analytic-penalty terms, which its \
+                 base-REML steps cannot see"
+            );
+        }
+        let hyper_dirs = self
+            .cache
+            .hyper_dirs()
+            .map_err(EstimationError::InvalidInput)?;
+        self.evaluator
+            .set_analytic_penalty_registry(registry_for_key.as_deref());
+        evaluate_joint_reml_efs_at_theta(
+            &mut self.evaluator,
+            self.cache.design(),
+            theta,
+            self.rho_dim,
+            hyper_dirs,
+            None,
+            Some(self.cache.design_revision()),
+        )
+    }
+
+    fn eval_cost(&mut self, theta: &Array1<f64>) -> Result<f64, EstimationError> {
+        if let Some(cost) = self.cache.memo.cost(theta) {
+            return Ok(cost);
+        }
+        self.cache
+            .ensure_theta(theta)
+            .map_err(classify_spatial_value_probe_failure)?;
+        let design_revision = Some(self.cache.design_revision());
+        let registry_for_key = self.cache.analytic_penalties();
+        self.evaluator
+            .set_analytic_penalty_registry(registry_for_key.as_deref());
+        let design = self.cache.design();
+        let mut cost = self
+            .evaluator
+            .evaluate_cost_only(
+                &design.design,
+                &design.penalties,
+                &design.nullspace_dims,
+                design.linear_constraints.clone(),
+                theta,
+                self.rho_dim,
+                None,
+                "latent-coordinate-joint cost-only",
+                design_revision,
+            )
+            .map_err(classify_spatial_value_probe_failure)?;
+        let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
+        if let Some(registry) = registry_for_key {
+            cost += analytic_penalty_objective_contribution(
+                theta,
+                self.rho_dim,
+                latent.as_ref(),
+                registry.as_ref(),
+            )?
+            .cost;
+        }
+        cost += latent_id_objective_contribution(
+            theta,
+            self.rho_dim,
+            self.cache.analytic_penalty_rho_count(),
+            latent.as_ref(),
+        )?
+        .cost;
+        self.cache.memo.store_cost(theta, cost);
+        Ok(cost)
+    }
+}
+
 fn try_exact_joint_latent_coord_optimization(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -5151,168 +5216,6 @@ fn try_exact_joint_latent_coord_optimization(
             direct_slots.len(),
             direct_hypers.len()
         );
-    }
-
-    struct LatentJointContext<'d> {
-        rho_dim: usize,
-        cache: SingleBlockLatentCoordDesignCache,
-        evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
-    }
-
-    impl<'d> LatentJointContext<'d> {
-        fn eval_full(
-            &mut self,
-            theta: &Array1<f64>,
-            order: OuterEvalOrder,
-        ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
-            // An armed certificate capture is answered by evaluating again, never from the
-            // memo, which publishes no evidence (gam#3331).
-            if !gam_solve::estimate::outer_eval_capture::certificate_parts_capture_enabled()
-                && let Some(eval) = self.cache.memoized_eval(theta)
-            {
-                return Ok(eval);
-            }
-            self.cache
-                .ensure_theta(theta)
-                .map_err(EstimationError::InvalidInput)?;
-            let hyper_dirs = self
-                .cache
-                .hyper_dirs()
-                .map_err(EstimationError::InvalidInput)?;
-            let design_revision = Some(self.cache.design_revision());
-            let registry_for_key = self.cache.analytic_penalties();
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
-            let mut eval = evaluate_joint_reml_outer_eval_at_theta(
-                &mut self.evaluator,
-                self.cache.design(),
-                theta,
-                self.rho_dim,
-                hyper_dirs,
-                None,
-                order,
-                design_revision,
-            )?;
-            let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-            if let Some(registry) = registry_for_key {
-                add_analytic_penalty_objective_to_eval(
-                    theta,
-                    self.rho_dim,
-                    latent.as_ref(),
-                    registry.as_ref(),
-                    &mut eval,
-                )?;
-            }
-            add_latent_id_objective_to_eval(
-                theta,
-                self.rho_dim,
-                self.cache.analytic_penalty_rho_count(),
-                latent.as_ref(),
-                &mut eval,
-            )?;
-            self.cache.store_eval(eval.clone());
-            Ok(eval)
-        }
-
-        fn eval_efs(
-            &mut self,
-            theta: &Array1<f64>,
-        ) -> Result<gam_problem::EfsEval, EstimationError> {
-            self.cache
-                .ensure_theta(theta)
-                .map_err(EstimationError::InvalidInput)?;
-            let registry_for_key = self.cache.analytic_penalties();
-            let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-            if latent_joint_criterion_has_driver_terms(
-                latent.id_mode(),
-                registry_for_key.is_some(),
-            ) {
-                // The outer problem disables the fixed point for this
-                // criterion (see `latent_joint_criterion_has_driver_terms`),
-                // so reaching here is a construction defect, not a trial point.
-                crate::bail_invalid_estim!(
-                    "latent-coordinate joint EFS was asked to step a criterion carrying \
-                     driver-side identifiability or analytic-penalty terms, which its \
-                     base-REML steps cannot see"
-                );
-            }
-            let hyper_dirs = self
-                .cache
-                .hyper_dirs()
-                .map_err(EstimationError::InvalidInput)?;
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
-            evaluate_joint_reml_efs_at_theta(
-                &mut self.evaluator,
-                self.cache.design(),
-                theta,
-                self.rho_dim,
-                hyper_dirs,
-                None,
-                Some(self.cache.design_revision()),
-            )
-        }
-
-        fn eval_cost(&mut self, theta: &Array1<f64>) -> f64 {
-            if let Some(cost) = self.cache.memoized_cost(theta) {
-                return cost;
-            }
-            if self.cache.ensure_theta(theta).is_err() {
-                return f64::INFINITY;
-            }
-            let design_revision = Some(self.cache.design_revision());
-            let registry_for_key = self.cache.analytic_penalties();
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
-            let result = {
-                let design = self.cache.design();
-                self.evaluator.evaluate_cost_only(
-                    &design.design,
-                    &design.penalties,
-                    &design.nullspace_dims,
-                    design.linear_constraints.clone(),
-                    theta,
-                    self.rho_dim,
-                    None,
-                    "latent-coordinate-joint cost-only",
-                    design_revision,
-                )
-            };
-            match result {
-                Ok(cost) => {
-                    let latent = match self.cache.latent() {
-                        Ok(latent) => latent,
-                        Err(_) => return f64::INFINITY,
-                    };
-                    let contribution = match latent_id_objective_contribution(
-                        theta,
-                        self.rho_dim,
-                        self.cache.analytic_penalty_rho_count(),
-                        latent.as_ref(),
-                    ) {
-                        Ok(contribution) => contribution,
-                        Err(_) => return f64::INFINITY,
-                    };
-                    let cost = cost + contribution.cost;
-                    let cost = if let Some(registry) = registry_for_key {
-                        match analytic_penalty_objective_contribution(
-                            theta,
-                            self.rho_dim,
-                            latent.as_ref(),
-                            registry.as_ref(),
-                        ) {
-                            Ok(contribution) => cost + contribution.cost,
-                            Err(_) => return f64::INFINITY,
-                        }
-                    } else {
-                        cost
-                    };
-                    self.cache.store_cost(cost);
-                    cost
-                }
-                Err(_) => f64::INFINITY,
-            }
-        }
     }
 
     let effective_offset = best
@@ -5412,7 +5315,7 @@ fn try_exact_joint_latent_coord_optimization(
     let result = {
         let obj = problem.build_objective_with_eval_order(
             &mut ctx,
-            |ctx: &mut &mut LatentJointContext<'_>, theta: &Array1<f64>| Ok(ctx.eval_cost(theta)),
+            |ctx: &mut &mut LatentJointContext<'_>, theta: &Array1<f64>| ctx.eval_cost(theta),
             |ctx: &mut &mut LatentJointContext<'_>, theta: &Array1<f64>| {
                 eval_outer(ctx, theta, OuterEvalOrder::ValueAndGradient)
             },

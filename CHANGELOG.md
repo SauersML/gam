@@ -140,6 +140,9 @@
   scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`. The default power,
   whole powers and even dimensions do not change.
 
+- **A latent-coordinate search follows the gradient of its criterion after a value trial.** With an
+  identifiability or analytic penalty, a line-search trial stored a zero REML gradient, and the
+  search took it as the gradient of the point it then moved to. A trial now stores its value only.
 - **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
   dimensions.** The default power is fractional there (one half in two dimensions), and the
   derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
