@@ -80,7 +80,7 @@ def _fit_and_survival(entry: float, seed: int) -> "np.ndarray":
         "event": event.tolist(),
         "x": x.tolist(),
     }
-    model = _quiet(gamfit.fit, data, "Surv(entry, exit, event) ~ s(x)", family="survival")
+    model = _quiet(gamfit.fit, data, "Surv(entry, exit, event) ~ s(x)")
     pred = _quiet(
         model.predict,
         {"entry": [0, 0], "exit": [1, 1], "event": [1, 1], "x": [_X_LOW, _X_HIGH]},

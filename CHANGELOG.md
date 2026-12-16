@@ -1,7 +1,7 @@
 ## Unreleased
 
-- **Each family has one name.** `bernoulli` is `binomial`, `softmax` and `categorical` are
-  `multinomial`, and a link goes in parentheses or in `link=`: `gamma(log)`, no longer `gamma-log`.
+- **Each family has one name.** `bernoulli` is `binomial`, `survival` is `royston-parmar`, `softmax`
+  and `categorical` are `multinomial`, and a link goes in parentheses or in `link=`: `gamma(log)`, no longer `gamma-log`.
   Nor does a link take a family's name (`--link binomial-probit`). The error names the accepted form.
 - **Predictions of a marginal-slope model with a score warp or a link deviation are much faster.**
   The saved deviation block was checked again for every evaluated value, which took 94 % of the

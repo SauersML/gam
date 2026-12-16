@@ -1056,7 +1056,7 @@ fn family_transformation_normal_routes_to_ctn_materializer() {
 fn family_transformation_normal_uses_ctn_conflict_validation() {
     let data = workflow_test_dataset();
     let config = FitConfig {
-        family: Some("transformation_normal".to_string()),
+        family: Some("transformation-normal".to_string()),
         // An auxiliary formula is its right-hand side alone; "~ 1" is refused by the
         // formula service before any model is selected, so it cannot reach the conflict.
         noise_formula: Some("1".to_string()),

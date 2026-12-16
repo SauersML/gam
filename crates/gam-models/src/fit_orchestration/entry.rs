@@ -205,10 +205,7 @@ pub fn drop_zero_weight_rows<'a>(
 
 /// Parse a formula, resolve it against a dataset, and produce a ready-to-fit `FitRequest`.
 pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> bool {
-    family
-        .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
-        .as_deref()
-        == Some("transformation-normal")
+    family.is_some_and(|name| name.trim().eq_ignore_ascii_case("transformation-normal"))
 }
 
 /// Refuse the settings only the standard route reads. A `noise_formula` models the
@@ -235,8 +232,7 @@ pub(super) fn refuse_family_of_the_other_response(
     let Some(family) = config.family.as_deref() else {
         return Ok(());
     };
-    let name = family.trim().to_ascii_lowercase().replace('_', "-");
-    let names_survival = matches!(name.as_str(), "survival" | "royston-parmar");
+    let names_survival = family.trim().eq_ignore_ascii_case("royston-parmar");
     if names_survival == survival {
         return Ok(());
     }
@@ -591,7 +587,7 @@ mod unread_firth_and_family_refusal_tests {
         let message = refusal("e ~ x", config(Some("gaussian")));
         assert!(message.contains("family `gaussian` conflicts with slope_formula"), "{message}");
         let data = dataset();
-        for family in [None, Some("auto"), Some("bernoulli_marginal_slope")] {
+        for family in [None, Some("auto"), Some("Bernoulli-Marginal-Slope")] {
             let fitted = materialize("e ~ x", &data, &config(family))
                 .unwrap_or_else(|error| panic!("{family:?} names this fit: {error}"));
             assert!(matches!(fitted.request, FitRequest::BernoulliMarginalSlope(_)));
@@ -676,7 +672,7 @@ mod unread_firth_and_family_refusal_tests {
             &data,
             &FitConfig {
                 transformation_normal: true,
-                family: Some("transformation_normal".to_string()),
+                family: Some("transformation-normal".to_string()),
                 ..FitConfig::default()
             },
         )

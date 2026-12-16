@@ -1,7 +1,7 @@
 //! Regression #1790 — left-truncated survival `Surv(entry, exit, event)` with a
 //! positive delayed entry must NOT collapse to a covariate-independent fit.
 //!
-//! The default `family="survival"` transformation (Royston-Parmar) model centers
+//! The default survival transformation (Royston-Parmar) model centers
 //! its baseline-hazard I-spline time basis at a chosen anchor. Under left
 //! truncation the earliest entry age is a genuine positive left-tail point far
 //! below the exit mass; anchoring there leaves the unpenalized linear-trend
