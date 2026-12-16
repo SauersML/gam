@@ -38,7 +38,8 @@ pub enum SurvivalSurfaceKind {
 impl SurvivalSurfaceKind {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
-            "survival" => Ok(Self::Survival),
+            // Each end of a survival band is itself a survival curve.
+            "survival" | "survival_lower" | "survival_upper" => Ok(Self::Survival),
             "cumulative_hazard" => Ok(Self::CumulativeHazard),
             "hazard" => Ok(Self::Hazard),
             "survival_se" => Ok(Self::StandardError),
