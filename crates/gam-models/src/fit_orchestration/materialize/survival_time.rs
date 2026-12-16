@@ -37,6 +37,38 @@ impl PreparedSurvivalTimeStack {
             initial_beta,
         }
     }
+
+    /// Fill the wiggle's zero placeholder columns with the warp evaluated at the
+    /// baseline, for a likelihood that is linear in its time coefficients. A family
+    /// that evaluates the warp at its own moving time predictor keeps the zeros.
+    pub(crate) fn realize_timewiggle(&mut self) -> Result<(), String> {
+        let Some(TimeWiggleBlockInput { knots, degree, ncols }) = self.timewiggle_block.as_ref()
+        else {
+            return Ok(());
+        };
+        let warp = |eta: &Array1<f64>| {
+            crate::wiggle::monotone_wiggle_basis_with_derivative_order(eta.view(), knots, *degree, 0)
+        };
+        let entry = warp(&self.eta_offset_entry)?;
+        let exit = warp(&self.eta_offset_exit)?;
+        let derivative = crate::survival::construction::build_survival_timewiggle_derivative_design(
+            &self.eta_offset_exit,
+            &self.derivative_offset_exit,
+            knots,
+            *degree,
+        )?;
+        for (design, columns) in [
+            (&mut self.time_design_entry, entry),
+            (&mut self.time_design_exit, exit),
+            (&mut self.time_design_derivative_exit, derivative),
+        ] {
+            let mut dense = design.to_dense();
+            let base = dense.ncols() - ncols;
+            dense.slice_mut(s![.., base..]).assign(&columns);
+            *design = gam_linalg::matrix::DesignMatrix::from(dense);
+        }
+        Ok(())
+    }
 }
 
 pub fn prepare_survival_time_stack(
