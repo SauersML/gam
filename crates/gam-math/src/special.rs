@@ -919,8 +919,8 @@ pub fn ln_1p_and_remainder(x: f64) -> (f64, f64) {
 /// `z^17/(35(1 − z))`, below half a unit roundoff of the sum, which is at least
 /// `z/3`. The sixteen kept terms are summed in Estrin's order, whose dependency
 /// chain is four steps long where Horner's is sixteen. Up to `z = 1/81` the
-/// terms past `j = 8` add at most `z^9/(19(1 − z))`, again below half a unit
-/// roundoff, and are left out.
+/// terms past `j = 8` add at most `z^9/(19(1 − z))`, below one unit roundoff,
+/// and are left out.
 #[inline(always)]
 pub(crate) fn atanh_excess(z: f64) -> f64 {
     const TERMS: [f64; 16] = {
