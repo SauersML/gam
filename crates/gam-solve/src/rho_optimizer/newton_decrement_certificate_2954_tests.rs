@@ -397,6 +397,30 @@ fn certify_scripted_2954(
     Result<OuterCriterionCertificate, EstimationError>,
     Array1<f64>,
 ) {
+    certify_scripted_beside_a_parent_2954(
+        n_obs,
+        theta,
+        (lower, upper),
+        limit_faces,
+        f,
+        inner_residual_energy,
+        None,
+    )
+}
+
+/// The same, in a search that was offered `parent`, the certified point of an earlier fit.
+fn certify_scripted_beside_a_parent_2954(
+    n_obs: usize,
+    theta: f64,
+    (lower, upper): (f64, f64),
+    limit_faces: Option<(bool, bool)>,
+    f: fn(f64) -> [f64; 3],
+    inner_residual_energy: Option<f64>,
+    parent: Option<f64>,
+) -> (
+    Result<OuterCriterionCertificate, EstimationError>,
+    Array1<f64>,
+) {
     let n = n_obs as f64;
     let config = OuterConfig {
         tolerance: OUTER_TOL_2954,
@@ -407,6 +431,8 @@ fn certify_scripted_2954(
         },
         model_domain_bounds: Some((array![lower], array![upper])),
         model_domain_limit_faces: limit_faces.map(|(lower, upper)| (vec![lower], vec![upper])),
+        initial_rho: parent.map(|rho| array![rho]),
+        initial_rho_is_prior_terminal_certificate: parent.is_some(),
         ..OuterConfig::default()
     };
     let publish = move |rho: f64| {
@@ -614,6 +640,8 @@ fn a_railed_coordinate_with_resolvable_inward_descent_is_released_2954() {
 /// energy `½rᵀH_β⁻¹r = 1e-4`, its value is uncertain by that much, the tolerance
 /// left to the decrement is `τ_stat − 1e-4 ≈ 1.5e-4`, and the point is not
 /// certified where it stands: the polish takes the step that reaches the optimum.
+/// The point is the parent's own of a resumed fit, because only there does a
+/// certified point keep the Newton step it still has.
 #[test]
 fn the_inner_residual_energy_is_charged_to_the_objective_band_2954() {
     const QUADRATIC_2954: fn(f64) -> [f64; 3] = |rho| [0.6 + 0.5 * rho * rho, rho, 1.0];
@@ -624,8 +652,18 @@ fn the_inner_residual_energy_is_charged_to_the_objective_band_2954() {
         lambda_sq < TAU_STAT_2954 && lambda_sq > TAU_STAT_2954 - energy,
         "control: λ̂²={lambda_sq:.3e} sits between τ_stat − E and τ_stat",
     );
-    let (rounding_only, standing) =
-        certify_scripted_2954(2_000, theta, (-20.0, 20.0), None, QUADRATIC_2954, None);
+    let at_the_parents_point = |energy| {
+        certify_scripted_beside_a_parent_2954(
+            2_000,
+            theta,
+            (-20.0, 20.0),
+            None,
+            QUADRATIC_2954,
+            energy,
+            Some(theta),
+        )
+    };
+    let (rounding_only, standing) = at_the_parents_point(None);
     let rounding_only = rounding_only.expect("against rounding alone the point certifies");
     assert_eq!(rounding_only.stationarity.rung().label, "newton-decrement");
     assert!(
@@ -634,14 +672,7 @@ fn the_inner_residual_energy_is_charged_to_the_objective_band_2954() {
         rounding_only.newton_polish,
     );
     assert_eq!(standing[0].to_bits(), theta.to_bits());
-    let (charged, polished) = certify_scripted_2954(
-        2_000,
-        theta,
-        (-20.0, 20.0),
-        None,
-        QUADRATIC_2954,
-        Some(energy),
-    );
+    let (charged, polished) = at_the_parents_point(Some(energy));
     let charged = charged.expect("the polish reaches the optimum");
     assert_eq!(charged.stationarity.rung().label, "newton-decrement");
     assert_eq!(
