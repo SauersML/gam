@@ -256,19 +256,18 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
                          + multinomial_class_row_is_calibrated_when_only_another_class_moves \
                          + multinomial_joint_row_is_invariant_to_the_reference_class)",
         },
-        // ---- Posterior surfaces ------------------------------------------
-        // The ρ-posterior (smoothing-hyperparameter) adequacy diagnostic is a posterior
-        // surface; SBC rank uniformity is its ideal audit. Today it is gated by
-        // its consumed form — the ρ-quadrature MIXTURE must move a truth-known
-        // smooth band's coverage toward nominal (the #938 tier-1 gate) — which
-        // is why the mode is CoverageSweep, not SBC. A bespoke ρ|data SBC
-        // rank-uniformity gate is the noted stronger form (see report).
+        // ---- Posterior draws ---------------------------------------------
+        // The GLM sampler behind `sample()`: coefficients drawn from their prior and
+        // responses from the model, so the true value's rank among the draws is
+        // uniform. The two designs are the ones a Laplace-guided sampler finds hardest.
         CalibrationTarget {
-            name: "rho_posterior_adequacy",
+            name: "glm_posterior_draws",
             kind: SurfaceKind::PosteriorSample,
-            mode: AuditMode::CoverageSweep,
-            guards: &[1810, 938],
-            audited_by: "perf_scale::sae::rho_posterior_tier1_sae_coverage",
+            mode: AuditMode::RankUniformity,
+            guards: &[3380],
+            audited_by: "gam-inference glm_posterior::calibration_tests \
+                         (draws_for_nearly_separated_logits_are_calibrated \
+                         + draws_for_sparse_counts_in_few_groups_are_calibrated)",
         },
         // ---- Multinomial mean-probability prediction interval -------------
         // A completeness sweep of the library's public payload structs (#1891

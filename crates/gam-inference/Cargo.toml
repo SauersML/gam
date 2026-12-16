@@ -27,9 +27,6 @@ libm = "0.2.16"
 log = "0.4.29"
 serde = { version = "1.0.228", features = ["derive"] }
 
-[dependencies.general-mcmc]
-workspace = true
-
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 approx = "0.5.1"

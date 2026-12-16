@@ -1682,16 +1682,11 @@ where
             canonical_shared.as_slice(),
         )
         .map_err(EstimationError::LayoutError)?;
-    // The domain is a numerical device, not the prior: the ρ-posterior
-    // integrates over all of ℝ^K and continues the criterion past each
-    // saturated face (#2812).
-    let rho_continuation = rho_resolvability.continuation();
     let crate::estimate::rho_domain::ResolvabilityDomain {
         lower: rho_domain_lower,
         upper: rho_domain_upper,
         lower_is_limit: rho_lower_is_limit,
         upper_is_limit: rho_upper_is_limit,
-        ..
     } = rho_resolvability;
     if let Some(store) = opts.persistent_warm_start_store.clone() {
         // Attach only after the canonical nuisance anchor so cache history
@@ -2900,11 +2895,6 @@ where
         0.0
     };
 
-    // Default solver policy stays on the REML/Laplace path. Joint HMC remains
-    // available through explicit sampling flows, but fitting does not
-    // automatically densify the Hessian or escalate into NUTS.
-    let (final_rho, pirls_res) = (final_rho, pirls_res);
-
     // Recompute beta in the finalized basis/parameterization.
     let beta_orig_internal = pirls_res
         .reparam_result
@@ -2959,13 +2949,6 @@ where
     // Factorization of stabilized Hessian in transformed basis, reused for
     // SE computation via solve-on-demand after dispersion is determined.
     let mut edf_factor: Option<InferenceHessianFactor> = None;
-    // The Tier-0 seam runs only inside the inference pass below, and only when the
-    // caller requested rho-posterior inference (#3010); any other fit keeps this
-    // typed reason instead of an unexplained absence (#2627).
-    let mut rho_posterior = gam_problem::rho_posterior::RhoPosteriorOutcome::NotComputed(
-        gam_problem::rho_posterior::RhoPosteriorNotComputed::InferenceNotRequested,
-    );
-    let mut rho_posterior_escalation = None;
     // Hold the governor charge across every dense inference allocation in this
     // fit. A refusal selects the factorized/diagonal path before any optional
     // covariance, influence, or smoothing-correction matrix is built.
@@ -4156,38 +4139,6 @@ where
             drop(smoothing_workspace_reservation);
         }
 
-        // Tier-0 marginal-smoothing adequacy diagnostic (#938): while the REML
-        // objective is still live, sample the outer criterion around the
-        // converged ρ̂ to read the PSIS k̂ that says whether the plug-in +
-        // first-order V_ρ correction is adequate. It runs against the SAME
-        // objective the fit converged on, so its criterion is the fit's own
-        // bit-for-bit.
-        //
-        // The returned fit does not need it: the covariance above is complete
-        // without it, and the diagnostic costs 2155 inner solves plus a
-        // fresh ρ-Hessian. So it runs only when the caller requests ρ-posterior
-        // inference (`skip_rho_posterior_inference = false`), together with the
-        // escalation tier it grades for (quadrature or NUTS over ρ, whichever
-        // needs fewer criterion evaluations). Every other fit keeps the typed
-        // `NotComputed(InferenceNotRequested)` set above. A requested run is not
-        // charged to the search (#3010), so the fitted model, its search-work
-        // counters included, is the same either way.
-        if !opts.skip_rho_posterior_inference {
-            (rho_posterior, rho_posterior_escalation) =
-                reml_state.arena.without_charging_the_search(|| {
-                    reml_state.rho_posterior_inference(
-                        &final_rho,
-                        // The box is where λ is numerically resolvable, not the
-                        // posterior's support: a draw past a saturated face is
-                        // valued by the criterion's exact affine limit from that
-                        // face, so no posterior mass is dropped when the box
-                        // edge moves.
-                        &rho_continuation,
-                        &certified_railed_rho,
-                    )
-                });
-        }
-
         // Standard errors: prefer the diagonal of the full inverse when
         // available; otherwise use the factorised Hessian from the EDF pass
         // (in transformed basis) to compute exact diagonal of H_orig⁻¹ =
@@ -4768,8 +4719,6 @@ where
             pirls: Some(pirls_res),
             criterion_certificate: outer_result.criterion_certificate.clone(),
             lower_face_probe,
-            rho_posterior,
-            rho_posterior_escalation,
             rho_covariance,
             // Persist the optimized target's Firth state so saved-model
             // sampling reconstructs the same posterior (#2245 finding 16).
