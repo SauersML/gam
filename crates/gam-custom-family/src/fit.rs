@@ -391,7 +391,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                     force_cold,
                     accepted_steps,
                 )
-                .with_outer_derivative_pilot(family.outer_derivative_pilot_schedule())
                 .with_fixed_starts(fixed_starts.clone()),
                 |outer: &mut CustomOuterState, rho: &Array1<f64>| {
                     let eval = criterion.evaluate(family, outer, rho, OuterEvalOrder::Value)?;
@@ -411,7 +410,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             .with_seed_inner_state(|outer: &mut CustomOuterState, beta: &Array1<f64>| {
                 outer.seed_cached_beta(n_rho, specs, beta)
             })
-            .with_exact_polish(CustomOuterState::begin_exact_polish)
             // The projected criterion prices a determinant over a rank that moves with the
             // mode's face, so the search keeps each run on one rank (#2765).
             .with_criterion_rank(|outer: &CustomOuterState| {

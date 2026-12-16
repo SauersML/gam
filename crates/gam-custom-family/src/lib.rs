@@ -108,7 +108,6 @@ pub use gam_problem::custom_family::{
     CoefficientModeRefusal,
     CustomFamily,
     FamilyEvaluation,
-    OuterDerivativePilotSchedule,
 };
 pub use gam_problem::{
     AdditiveBlockJacobian,

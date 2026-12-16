@@ -213,12 +213,9 @@ fn joint_operator(
 /// floor dropped `M`'s material negative eigenvalues (gam#2765, gam#3303).
 pub(crate) fn criterion_is_projected(
     inner: &BlockwiseInnerResult,
-    project_hessian_logdet: bool,
     pseudo_logdet_mode: PseudoLogdetMode,
 ) -> bool {
-    project_hessian_logdet
-        && pseudo_logdet_mode == PseudoLogdetMode::Smooth
-        && inner.cone_normalizer.is_none()
+    pseudo_logdet_mode == PseudoLogdetMode::Smooth && inner.cone_normalizer.is_none()
 }
 
 /// Price one inner mode: the criterion, its outer gradient and, when asked, its Hessian.
@@ -237,7 +234,6 @@ pub(crate) fn joint_outer_evaluate(
     likelihood: LikelihoodCurvature,
     drifts: JointDerivProvider,
     specs: &[ParameterBlockSpec],
-    project_hessian_logdet: bool,
     eval_mode: EvalMode,
     options: &BlockwiseFitOptions,
     rho_prior: gam_problem::RhoPrior,
@@ -268,11 +264,7 @@ pub(crate) fn joint_outer_evaluate(
         })
         .transpose()?;
 
-    let projected = criterion_is_projected(
-        inner,
-        project_hessian_logdet,
-        pseudo_logdet_mode,
-    );
+    let projected = criterion_is_projected(inner, pseudo_logdet_mode);
     let kernel = if projected {
         let priced = match jeffreys.as_ref() {
             Some(jeffreys) if jeffreys.completion_priced => Some(&jeffreys.complete),
@@ -424,7 +416,7 @@ pub(crate) fn joint_outer_evaluate_efs(
     let (penalty, precision) =
         penalized_curvature(inner, &likelihood, ranges, beta_flat.len(), options);
     let hessian_op = joint_operator(&precision, pseudo_logdet_mode)?;
-    let kernel = if criterion_is_projected(inner, true, pseudo_logdet_mode) {
+    let kernel = if criterion_is_projected(inner, pseudo_logdet_mode) {
         projected_kernel(inner, precision, &penalty, hessian_op.as_ref())?
     } else {
         None

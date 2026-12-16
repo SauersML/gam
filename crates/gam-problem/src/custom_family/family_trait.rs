@@ -13,8 +13,7 @@ use crate::custom_family::options::{
     BlockwiseFitOptions, OuterDerivativePolicy, assert_block_index_matches_spec,
     assert_block_local_beta_direction, assert_block_local_eta_direction,
     assert_blockstates_are_a_point, assert_hyper_layout_matches_specs, assert_psi_index_in_layout,
-    assert_rho_matches_specs, assert_states_match_specs, assert_valid_blockspecs,
-    assert_valid_options, validate_hessian_workspace_ready,
+    assert_states_match_specs, assert_valid_blockspecs, assert_valid_options,
 };
 use crate::custom_family::psi_design::{
     CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
@@ -30,7 +29,6 @@ use crate::{
 pub use crate::CoefficientCoordinate;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `sym(Uᵀ A U)` for an information derivative `A` and a Jeffreys drift basis `U`:
 /// the congruence every drift contraction reads. Both triangles are replaced by
@@ -103,90 +101,12 @@ pub struct ExactNewtonJointGradientEvaluation {
 /// outside a custom family carries the same record (#2822).
 pub use gam_linalg::roundoff::GradientAccumulation;
 
-/// Batched contributions used to assemble the profiled REML/LAML gradient.
-///
-/// Each vector uses the unified outer-coordinate order (smoothing coordinates
-/// followed by family hyperparameters) and must therefore have the same length.
-pub struct BatchedOuterGradientTerms {
-    /// Explicit ∂J/∂θ_j contributions evaluated at the converged β̂ holding
-    /// β fixed (i.e. the part that does NOT flow through H or S):
-    ///
-    /// * For ρ-coords: `½ β̂ᵀ A_k β̂` (penalty quadratic).
-    /// * For ψ-coords: `V_i^explicit + g_i^explicit · β̂` style contributions.
-    pub objective_theta: Array1<f64>,
-    /// `tr(H⁻¹ · ∂H/∂θ_j)` for each j, with H = -∇²log L + S the full
-    /// penalized Hessian at the mode.
-    pub trace_h_inv_hdot: Array1<f64>,
-    /// `tr(S⁺ · ∂S/∂θ_j)` for each j (penalty pseudo-logdet first derivative).
-    pub trace_s_pinv_sdot: Array1<f64>,
-}
-
 /// Scale-aware exact joint curvature payload for the outer REML evaluator.
 /// The neutral definition lives in `gam-problem`; re-exported here so the
 /// `custom_family::ExactNewtonOuterCurvature` path keeps resolving without a
 /// duplicate definition.
 pub use crate::ExactNewtonOuterCurvature;
 pub use crate::{ConstraintSet, KhatriRaoConeConstraints, PlacedConstraintBlock};
-
-/// Shared lifecycle for an unbiased sampled outer-derivative pilot.
-///
-/// Large marginal-slope objectives may use a deterministic
-/// Horvitz--Thompson row sample while the outer iterate is moving rapidly, but
-/// a fit may only be certified after optimizing the exact full-data measure.
-/// The family owns the evaluation counter; the generic outer runner owns the
-/// stage transition.  Keeping that transition explicit prevents a solver that
-/// converges before the nominal pilot budget from attempting to certify the
-/// sampled objective as though it were the exact REML/LAML criterion (#979).
-#[derive(Clone, Debug)]
-pub struct OuterDerivativePilotSchedule {
-    phase_counter: Arc<AtomicUsize>,
-    sampled_phase_budget: usize,
-}
-
-impl OuterDerivativePilotSchedule {
-    /// Create a pilot/exact-phase schedule around a shared evaluation counter.
-    ///
-    /// `sampled_phase_budget` is the largest counter value belonging to the
-    /// sampled phase. The constructor is infallible; callers must share this
-    /// same counter with the family evaluation that increments it.
-    pub fn new(phase_counter: Arc<AtomicUsize>, sampled_phase_budget: usize) -> Self {
-        Self {
-            phase_counter,
-            sampled_phase_budget,
-        }
-    }
-
-    /// Enter the exact full-data phase iff at least one sampled derivative
-    /// evaluation actually ran and the family has not already transitioned.
-    ///
-    /// A compare/exchange loop makes the stage boundary single-shot even if a
-    /// future evaluator invokes the hook concurrently.  A zero counter is left
-    /// untouched: it means the problem was too small to install a sample (or a
-    /// caller supplied its own explicit measure), so no second optimization is
-    /// needed.
-    pub fn enter_exact_phase(&self) -> bool {
-        let mut observed = self.phase_counter.load(Ordering::SeqCst);
-        // `0..=budget` records how many sampled derivative points have run.
-        // `budget + 1` is the unambiguous exact-phase sentinel. In particular,
-        // `observed == budget` still means the solver may have stopped exactly
-        // after its last sampled point, before any full-data evaluation.
-        let exact_phase_sentinel = self.sampled_phase_budget.saturating_add(1);
-        loop {
-            if observed == 0 || observed >= exact_phase_sentinel {
-                return false;
-            }
-            match self.phase_counter.compare_exchange(
-                observed,
-                exact_phase_sentinel,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(current) => observed = current,
-            }
-        }
-    }
-}
 
 /// A one-pass contraction of a family's all-axes second information derivative against the
 /// Jeffreys drift base's ambient kernels, without forming any `p × p` axis matrix. A family
@@ -369,15 +289,6 @@ pub enum CoefficientModeRefusal {
 
 /// User-defined family contract for multi-block generalized models.
 pub trait CustomFamily {
-    /// Optional sampled-derivative pilot owned by this family.
-    ///
-    /// Returning a schedule opts the family into the generic two-stage outer
-    /// solve: a cheap unbiased pilot followed unconditionally by an exact
-    /// full-data polish whenever the pilot actually installed a sample.
-    fn outer_derivative_pilot_schedule(&self) -> Option<OuterDerivativePilotSchedule> {
-        None
-    }
-
     /// Family-owned fingerprint for persistent coefficient warm-starts.
     ///
     /// The generic block specs contain design matrices, offsets, penalties,
@@ -1057,55 +968,6 @@ pub trait CustomFamily {
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
         assert_valid_options(options, "exact Newton joint Hessian workspace");
         self.exact_newton_joint_hessian_workspace(states, specs)
-    }
-
-    /// Optional batched analytic-gradient hook.
-    ///
-    /// Returns the K per-θ_j gradient contributions ([`BatchedOuterGradientTerms`])
-    /// in one amortized pass when the family can factor its joint Hessian
-    /// once and stream row-block leverages instead of computing each
-    /// `tr(H⁻¹ · ∂H/∂θ_j)` independently.
-    ///
-    /// # Cost amortization
-    ///
-    /// Generic per-θ_j path: `O(K · n · p²)` (K independent dense traces).
-    /// Batched path: `O(n · p²)` (single factor + leverage stream)
-    ///                 + `O(K · n · m²)` (per-row block-diagonal accumulators
-    ///                   with `m` = per-row predictor dimension; m = 2 for
-    ///                   GAMLSS location-scale, 1 for scalar GLMs).
-    ///
-    /// At large scale with K ≈ 15, p ≈ 64, m = 2 the batched path is
-    /// ≈ K·p²/(p² + K·m²) ≈ 15× cheaper.
-    ///
-    /// # Default
-    ///
-    /// Returns `Ok(None)`. The unified outer gradient evaluator falls back
-    /// to its generic per-coordinate path. Families with row-coupled
-    /// likelihoods (GAMLSS location-scale, marginal-slope) should override.
-    ///
-    /// Implementations may return `Ok(None)` for ψ-coordinates whose
-    /// design-drift is too involved for a batched leverage form, letting
-    /// the generic path handle those cases.
-    fn batched_outer_gradient_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        rho: &Array1<f64>,
-        options: &BlockwiseFitOptions,
-        hessian_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    ) -> Result<Option<BatchedOuterGradientTerms>, String> {
-        assert_valid_blockspecs(specs, "batched outer gradient terms");
-        assert_states_match_specs(block_states, specs, "batched outer gradient terms");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "batched outer gradient terms");
-        assert_rho_matches_specs(rho, specs, "batched outer gradient terms");
-        assert_valid_options(options, "batched outer gradient terms");
-        validate_hessian_workspace_ready(
-            &hessian_workspace,
-            "batched outer gradient terms",
-            crate::EvalMode::ValueAndGradient,
-        )?;
-        Ok(None)
     }
 
     /// Explicit name for the inner coefficient-space Hessian HVP capability.
