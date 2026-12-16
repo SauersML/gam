@@ -15,20 +15,25 @@
 //! Both operators interpolate a logarithm. Forward ([`ForwardKernel`]), the
 //! operand is a density, carried by its logarithm: `ln(density / envelope)`
 //! is interpolated by the tensor Lagrange polynomial on the nodes (continued
-//! beyond the hull by the quadratic through the end nodes) and exponentiated
-//! at the inner points, so every predicted density is a sum of positive terms
-//! and exact for any Gaussian density. Backward, the operand
-//! is the logarithm of a smoother residual, bounded and smooth, carried by
-//! the not-a-knot cubic spline through the nodes, continued linearly beyond
+//! beyond the hull by the quadratic through the end nodes), held to the bounds
+//! below, and exponentiated at the inner points, so every predicted density is
+//! a sum of positive terms and exact for any Gaussian density. Backward, the
+//! operand is the logarithm of a smoother residual, bounded and smooth, carried
+//! by the not-a-knot cubic spline through the nodes, continued linearly beyond
 //! the hull with the end slope. No density is ever a signed interpolant, so
 //! neither pass can lose positivity at any order.
 //!
-//! A conditional expectation of a carried function (not a density) given the
-//! next state is a Lagrange interpolant of its values averaged under the
-//! forward inner weights. The Lebesgue constant of that interpolant on
-//! Hermite nodes grows exponentially with the order, so the rule records it
-//! and the fit refuses an order whose roundoff amplification would exceed the
-//! certificate's tolerance.
+//! On Hermite nodes the interpolating polynomial's error grows like `e^{x²/2}`
+//! towards the hull edge. A density falls like `e^{−x²}`, so an error of that
+//! size in a carried function is harmless, but in the logarithm of a density
+//! it is exponentiated, and a tail that comes back too heavy makes the filter
+//! diverge (gam#4594). The density has a shape that rules this out. Every
+//! chain starts at the stationary law `γ` of the atoms and every node factor
+//! `y η − Δ e^η` is concave in the state. The Ornstein-Uhlenbeck transition maps
+//! `h = density / γ` to `∫ h(φz + √q u) γ(u) du`, which keeps a log-concave `h`
+//! log-concave (Prékopa). So `ln h` is concave, which bounds it between its
+//! nodal values from both sides ([`ConcaveBounds`]). The interpolant is spectral
+//! where the grid resolves the density, and the bounds hold it where it does not.
 //!
 //! Everything is generic over a [`JetField`] scalar so the same code yields
 //! the value, one directional derivative, or a mixed second directional
@@ -37,6 +42,7 @@
 use super::cohort::EventHistoryError;
 use super::scalar::{add_real, div, exp, ln, recip, sqrt, square};
 use gam_math::nested_dual::JetField;
+use gam_math::roundoff::accumulation_growth;
 
 /// Physicists' Gauss-Hermite rule with the derived constants the chain uses.
 #[derive(Clone, Debug)]
@@ -57,10 +63,11 @@ pub(crate) struct GaussHermite {
     /// that is one at node `j` and zero at every other node (all zero below
     /// order four, where the spline is the broken line).
     pub spline_second: Vec<f64>,
-    /// The Lebesgue constant `max_x Σ_i |L_i(x)|` of Lagrange interpolation
-    /// on the nodes over their hull: the factor by which nodal roundoff is
-    /// amplified by the forward operator's interpolant.
-    pub lebesgue_constant: f64,
+    /// `max_x Σ_i |B_i(x)| e^{(x_i² − x²)/2}` of [`Self::forward_basis`] over the
+    /// reach `|x| ≤ √2·x_{G−1}` of the forward inner points: how much one
+    /// interpolation amplifies nodal errors that are measured against the
+    /// square root of the envelope `e^{−x²}`.
+    pub interpolation_norm: f64,
 }
 
 impl GaussHermite {
@@ -164,39 +171,42 @@ impl GaussHermite {
             plain_weights,
             lagrange_weights,
             spline_second,
-            lebesgue_constant: 1.0,
+            interpolation_norm: 1.0,
         };
-        rule.lebesgue_constant = rule.lebesgue_function_maximum();
+        rule.interpolation_norm = rule.weighted_norm();
         Ok(rule)
     }
 
-    /// The Lebesgue constant of the tensor-product Lagrange interpolant over
-    /// `axes` axes of this rule (gam#4585).
+    /// The rounding noise `operators` forward kernels over `axes` interpolated
+    /// axes leave in the square root of a density, relative to its peak.
     ///
-    /// The tensor basis is `Π_k L_{i_k}(x_k)`, so its Lebesgue function is the
-    /// product of the per-axis ones and its maximum is `Λ^axes`. The forward
-    /// kernel interpolates `ln r` over every latent axis at once, so a filter
-    /// over `K` atoms amplifies nodal roundoff by `Λ^K`, not `Λ`: at order 33
-    /// the per-axis maximum near the hull edge is about 8e9, and on a two-atom
-    /// grid rounding-level nodal values came back from the interpolant as a
-    /// log density of +2.0e3, which the filter then compounded into grid axes
-    /// of 1e80 within eighteen nodes. No axes means nothing is interpolated.
-    pub(crate) fn tensor_lebesgue_constant(&self, axes: usize) -> f64 {
-        (0..axes).fold(1.0, |constant, _| constant * self.lebesgue_constant)
+    /// Each kernel rounds its nodal values by a relative `ε` and interpolates
+    /// them. Its inner weights are a convex combination, which amplifies
+    /// nothing, and the filter renormalises after every kernel, so the
+    /// contributions add along the chain. The noise in the logarithm of a density
+    /// that stands at `f` of its peak is this over `√f`.
+    pub(crate) fn rounding_noise(&self, axes: usize, operators: usize) -> f64 {
+        (0..axes).fold(f64::EPSILON * operators as f64, |noise, _| noise * self.interpolation_norm)
     }
 
-    /// `max_x Σ_i |L_i(x)|` over the node hull, sampled densely between
-    /// consecutive nodes (the Lebesgue function of a Lagrange basis has one
-    /// local maximum per interior interval, so a fine sample per interval
-    /// resolves the maximum to the sampling resolution, which is all the
-    /// certificate needs: it reads the order of magnitude).
-    fn lebesgue_function_maximum(&self) -> f64 {
+    /// [`Self::interpolation_norm`], sampled densely between consecutive nodes
+    /// and over the reach beyond the hull.
+    fn weighted_norm(&self) -> f64 {
         const SAMPLES_PER_INTERVAL: usize = 32;
+        let reach = std::f64::consts::SQRT_2 * self.nodes[self.order - 1];
+        let mut stops = vec![-reach];
+        stops.extend(&self.nodes);
+        stops.push(reach);
         let mut maximum = 1.0_f64;
-        for pair in self.nodes.windows(2) {
-            for s in 1..SAMPLES_PER_INTERVAL {
+        for pair in stops.windows(2) {
+            for s in 1..=SAMPLES_PER_INTERVAL {
                 let x = pair[0] + (pair[1] - pair[0]) * s as f64 / SAMPLES_PER_INTERVAL as f64;
-                let total: f64 = self.lagrange_basis(&x).iter().map(|l| l.abs()).sum();
+                let total: f64 = self
+                    .forward_basis(&x)
+                    .iter()
+                    .zip(&self.nodes)
+                    .map(|(b, node)| b.abs() * (0.5 * (node * node - x * x)).exp())
+                    .sum();
                 maximum = maximum.max(total);
             }
         }
@@ -311,8 +321,7 @@ impl GaussHermite {
     /// grows like the leading coefficient times the distance to the power
     /// `G−1`. The end quadratic reads three nodal values with bounded
     /// coefficients, so it is exact for every quadratic (every Gaussian
-    /// `ln r`) and amplifies nodal errors by no more than the in-hull Lebesgue
-    /// constant across the whole reach. The two pieces agree in value at the
+    /// `ln r`). The two pieces agree in value at the
     /// hull edge (both interpolate the end node), so the basis is continuous
     /// in `xi`. The side is selected by the value alone, and every derivative
     /// channel passes through each piece as through a polynomial.
@@ -563,12 +572,11 @@ pub(crate) fn log_standard_prior<S: JetField>(grid: &Grid<S>, like: &S) -> Vec<S
 /// Lagrange interpolant, exact whenever `ln r` is a polynomial of degree
 /// below the order. The inner points reach past the last node (up to
 /// `√2·x_{G−1}`), and there each axis continues by the quadratic through its
-/// three end nodes instead of extrapolating the degree-`G−1` polynomial,
-/// whose overshoot beyond the hull `exp` turns into spurious mass (a
-/// predicted density far above `sup α / Π φ`). The prediction is exact for
-/// every Gaussian `α` (`ln r` is then quadratic) whatever its centre and
-/// spread relative to the grid, and the continuation amplifies nodal errors
-/// by no more than the in-hull Lebesgue constant.
+/// three end nodes instead of extrapolating the degree-`G−1` polynomial.
+/// Everywhere the interpolant is held to the bounds the log-concavity of the
+/// density puts on it ([`ConcaveBounds`]). The prediction is exact for every
+/// Gaussian `α` no wider than the stationary law (`ln r` is then quadratic),
+/// whatever its centre and spread relative to the grid.
 ///
 /// Normalising the inner weights of target point `z'_j` gives `ŵ_{jl}`, the
 /// quadrature rule of the law of `z` given `z'_j` and the data so far. A
@@ -586,6 +594,7 @@ pub(crate) struct ForwardKernel<S> {
     /// basis of `from` ([`GaussHermite::forward_basis`]) at the inner points
     /// of target coordinate `j_k`.
     bases: Vec<Vec<S>>,
+    bounds: ConcaveBounds<S>,
     /// `ln N(z'_{j_k}; φμ, τ²)` per axis, `[k][j_k]`.
     log_gauss: Vec<Vec<S>>,
     /// The standardised innovation `u = (z' − φz)/√q` at every inner point,
@@ -598,6 +607,94 @@ pub(crate) struct ForwardKernel<S> {
     /// The explicit factor `f` of the source density, evaluated at the inner
     /// points of each row.
     factor: LogFactor<S>,
+}
+
+/// The bounds a log-concave density puts on its interpolated log ratio.
+///
+/// `ln h = ln(α/γ)` is concave (see the module docs). Along one axis, at `x`
+/// between the nodes `x_i` and `x_{i+1}`, it lies on or above their chord and on
+/// or below the lines through the two node pairs beside them; beyond an end node
+/// it lies on or below the line through the end pair. The kernel interpolates
+/// `ln r = ln h + ln(γ/e)`, and `ln(γ/e)` is a quadratic with coefficient
+/// `κ = 1 − σ²` in the standardised coordinate, so in terms of `ln r` the line
+/// through a pair becomes the parabola `line(x) + κ (x − x_i)(x − x_{i+1})`. A
+/// concave function restricted to a line is concave, so the bounds hold at
+/// every stage of an axis-by-axis interpolation.
+pub(crate) struct ConcaveBounds<S> {
+    nodes: Vec<f64>,
+    /// The standardised source coordinate of every inner point,
+    /// `[k][j_k G + l]`.
+    standardised: Vec<Vec<S>>,
+    /// `κ` per axis.
+    curvature: Vec<S>,
+}
+
+impl<S: JetField> ConcaveBounds<S> {
+    /// `interpolant = Σ_i basis_i f_i` at inner point `row` of `axis`, moved to
+    /// the bound it breaks.
+    ///
+    /// Where the grid resolves the density nothing is moved. A function that is
+    /// linear along the axis meets its bounds with equality, so a breach within
+    /// the rounding of the interpolant is left alone: moving it would replace the
+    /// derivative channels of a resolved value by those of a line. That
+    /// allowance is capped at `√ε`, because near the hull edge at a high order
+    /// the rounding itself is large enough to matter.
+    fn hold<'f>(
+        &self,
+        axis: usize,
+        row: usize,
+        basis: &[S],
+        f: impl Fn(usize) -> &'f S,
+        interpolant: S,
+    ) -> S
+    where
+        S: 'f,
+    {
+        let nodes = &self.nodes;
+        let g = nodes.len();
+        if g < 2 {
+            return interpolant;
+        }
+        let x = &self.standardised[axis][row];
+        let curvature = &self.curvature[axis];
+        let at = x.value();
+        let through = |i: usize| {
+            let (left, right) = (at - nodes[i], at - nodes[i + 1]);
+            let (a, b) = (f(i).value(), f(i + 1).value());
+            a + (b - a) * left / (nodes[i + 1] - nodes[i]) + curvature.value() * left * right
+        };
+        let i = nodes[1..g - 1].partition_point(|&node| node <= at);
+        let own = through(i);
+        let (lower, upper) = if at < nodes[0] || at > nodes[g - 1] {
+            (f64::NEG_INFINITY, (own, i))
+        } else {
+            let beside = [i.checked_sub(1), (i + 2 < g).then_some(i + 1)]
+                .into_iter()
+                .flatten()
+                .map(|pair| (through(pair), pair))
+                .fold((f64::INFINITY, i), |least, bound| if bound.0 < least.0 { bound } else { least });
+            // Nodal values that rounding left short of concave leave no room.
+            (own, if beside.0 < own { (own, i) } else { beside })
+        };
+        let value = interpolant.value();
+        if value >= lower && value <= upper.0 {
+            return interpolant;
+        }
+        let magnitude: f64 =
+            basis.iter().enumerate().map(|(j, b)| (b.value() * f(j).value()).abs()).sum();
+        let allowance = (accumulation_growth(4 * g) * magnitude).min(f64::EPSILON.sqrt());
+        let pair = if value > upper.0 + allowance {
+            upper.1
+        } else if value < lower - allowance {
+            i
+        } else {
+            return interpolant;
+        };
+        let left = add_real(x, -nodes[pair]);
+        let right = add_real(x, -nodes[pair + 1]);
+        let rise = f(pair + 1).sub(f(pair)).scale(1.0 / (nodes[pair + 1] - nodes[pair]));
+        f(pair).add(&rise.mul(&left)).add(&curvature.mul(&left).mul(&right))
+    }
 }
 
 /// One target point of a [`ForwardKernel`]: the log predicted density there
@@ -724,6 +821,8 @@ impl<S: JetField> ForwardKernel<S> {
         let mut log_gauss = Vec::with_capacity(atoms);
         let mut innovations = Vec::with_capacity(atoms);
         let mut coordinates = Vec::with_capacity(atoms);
+        let mut standardised = Vec::with_capacity(atoms);
+        let mut curvature = Vec::with_capacity(atoms);
         for (axis, transition) in transitions.iter().enumerate() {
             let old = &from.axes[axis];
             let new = &to.axes[axis];
@@ -751,6 +850,7 @@ impl<S: JetField> ForwardKernel<S> {
             let mut axis_gauss = Vec::with_capacity(g);
             let mut axis_innovations = Vec::with_capacity(g * g);
             let mut axis_coordinates = Vec::with_capacity(g * g);
+            let mut axis_standardised = Vec::with_capacity(g * g);
             for j in 0..g {
                 let d = new.points[j].sub(&phi_mu);
                 axis_gauss.push(log_normal_density(&new.points[j], &phi_mu, &tau2));
@@ -765,12 +865,15 @@ impl<S: JetField> ForwardKernel<S> {
                     axis_bases.extend(gh.forward_basis(&raw));
                     axis_innovations.push(u_offset.add(&u_slope.scale(x)));
                     axis_coordinates.push(old.mu.add(&spread.mul(&raw)));
+                    axis_standardised.push(raw);
                 }
             }
             bases.push(axis_bases);
             log_gauss.push(axis_gauss);
             innovations.push(axis_innovations);
             coordinates.push(axis_coordinates);
+            standardised.push(axis_standardised);
+            curvature.push(add_real(&square(&old.sigma).neg(), 1.0));
         }
         let log_inner_weights = (0..from.size())
             .map(|l| {
@@ -787,6 +890,7 @@ impl<S: JetField> ForwardKernel<S> {
             order: g,
             log_ratio,
             bases,
+            bounds: ConcaveBounds { nodes: gh.nodes.clone(), standardised, curvature },
             log_gauss,
             innovations,
             coordinates,
@@ -804,7 +908,7 @@ impl<S: JetField> ForwardKernel<S> {
     /// inner weights.
     pub fn row(&self, j: usize) -> KernelRow<S> {
         let g = self.order;
-        let at_inner = interpolate_at_inner_points(g, &self.bases, &self.log_ratio, j);
+        let at_inner = interpolate_at_inner_points(g, &self.bases, &self.log_ratio, j, Some(&self.bounds));
         let inner_axes: Vec<&[S]> = self
             .coordinates
             .iter()
@@ -947,12 +1051,12 @@ pub(crate) fn backward_axis_bases<S: JetField>(
         .collect()
 }
 
-/// The tensor-product Lagrange interpolant of `values` (on the target grid,
-/// axis 0 fastest) at the backward inner points of one source point.
-/// The output indexes the inner point, axis 0 fastest. One axis is
+/// The tensor-product interpolant of `values` (on a grid, axis 0 fastest) at
+/// the inner points of grid point `source`, held to `bounds` where the function
+/// has them. The output indexes the inner point, axis 0 fastest. One axis is
 /// contracted at a time, using O(G^K) transient storage.
 pub(crate) fn interpolate_at_inner_points<S: JetField>(
-    order: usize, bases: &[Vec<S>], values: &[S], source: usize,
+    order: usize, bases: &[Vec<S>], values: &[S], source: usize, bounds: Option<&ConcaveBounds<S>>,
 ) -> Vec<S> {
     let g = order;
     let zero = values[0].constant_like(0.0);
@@ -960,19 +1064,24 @@ pub(crate) fn interpolate_at_inner_points<S: JetField>(
     let mut stride = 1;
     // Contract one source row at a time. Every intermediate has G^K
     // entries; no all-source G^(2K) kernel is ever materialised.
-    for basis in bases {
+    for (axis, basis) in bases.iter().enumerate() {
         let source_axis = (source / stride) % g;
         let blocks = values.len() / (stride * g);
         let mut next = vec![zero.clone(); values.len()];
         for block in 0..blocks {
             for l in 0..g {
+                let row = source_axis * g + l;
+                let row_basis = &basis[row * g..(row + 1) * g];
                 for inner in 0..stride {
-                    let mut acc = zero.clone();
-                    for j in 0..g {
-                        acc = acc.add(&basis[(source_axis * g + l) * g + j]
-                            .mul(&cur[inner + stride * (j + g * block)]));
-                    }
-                    next[inner + stride * (l + g * block)] = acc;
+                    let line = |j: usize| &cur[inner + stride * (j + g * block)];
+                    let interpolant = row_basis
+                        .iter()
+                        .enumerate()
+                        .fold(zero.clone(), |acc, (j, b)| acc.add(&b.mul(line(j))));
+                    next[inner + stride * (l + g * block)] = match bounds {
+                        Some(bounds) => bounds.hold(axis, row, row_basis, line, interpolant),
+                        None => interpolant,
+                    };
                 }
             }
         }
@@ -1013,7 +1122,6 @@ pub(crate) fn log_sum_exp<S: JetField>(terms: &[S]) -> S {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_math::roundoff::accumulation_growth;
 
     /// A sum of no mass is `-inf`, and a sum of some mass is unchanged by the
     /// empty case being handled.

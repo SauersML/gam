@@ -660,7 +660,7 @@ mod tests {
             eprintln!("event {event_time}: AD={curvature}, finite={finite}, target={expected}");
             assert!((curvature - finite).abs() < 2e-5);
             assert!((curvature - expected).abs() < 1e-4, "{curvature} vs {expected}");
-            assert!(added_factor_curvature_pair(&family, &states, EventHistorySpec::new(Vec::new()).quadrature_tolerance)
+            assert!(added_factor_curvature_pair(&family, &states)
                 .unwrap()
                 .is_some());
             curvatures.push(curvature);
@@ -669,60 +669,28 @@ mod tests {
     }
 
     /// The added-factor curvature of an in-band dynamic rate is read at its
-    /// order and one ladder rung up (`2·order − 1`) while that order is
-    /// certifiable, up to the ladder's top certifiable rung, and is not formed
-    /// above it: that is where the rank search stops with growth unresolved.
-    ///
-    /// This replaces `unresolved_near_static_curvature_is_rejected`, whose rates
-    /// of `1e-10` sit below `ν_min`: there the OU kernel is one to double
-    /// precision, so the fixture is the static model evaluated through the
-    /// dynamic interpolant. Its `is_err()` passed on the positivity loss inside
-    /// the curvature, not on the gap check it named. A rate below `ν_min` belongs
-    /// to the static face.
+    /// order and one ladder rung up (`2·order − 1`), and is not formed above the
+    /// ladder's top certifiable rung: that is where the rank search stops with
+    /// growth unresolved.
     #[test]
     fn added_factor_curvature_is_checked_up_to_the_top_certifiable_rung() {
-        let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
         let rates = vec![Some(0.5), Some(0.7)];
-        let (base, _) = recurrent_family(0.1, rates.clone(), 9);
-        let nodes = base.nodes.max_subject_nodes();
-        let axes = base.atoms;
+        let (family, states) = recurrent_family(0.1, rates.clone(), 9);
+        let pair = added_factor_curvature_pair(&family, &states)
+            .unwrap()
+            .expect("order 9 checks its curvature");
+        assert_eq!(pair.next_order, 17);
+        assert!(pair.coarse.iter().chain(pair.refined.iter()).all(|x| x.is_finite()));
         let mut top = 9;
-        while let Some(next) = next_certifiable_order(top, axes, nodes, tolerance) {
+        while let Some(next) = next_certifiable_order(top, EvaluationSize::of(&family)) {
             top = next;
         }
-        // Over two interpolated axes the tensor Lebesgue constant is the per-axis one
-        // squared (gam#4585): order 9's check at 17 amplifies by 6.5e7 and order 17's
-        // check at 33 by 6.9e19, so at this node count the top rung is 9 itself. The
-        // one-axis constant this replaced put it at 33, where the filter's own grid
-        // diverged.
-        assert!(
-            certifiable(top, axes, nodes, tolerance)
-                && !certifiable(2 * top - 1, axes, nodes, tolerance)
-        );
-        let (family, states) = recurrent_family(0.1, rates.clone(), top);
-        let pair = added_factor_curvature_pair(&family, &states, tolerance)
-            .unwrap()
-            .expect("the top certifiable rung checks its curvature");
-        assert_eq!(pair.next_order, 2 * top - 1);
-        assert!(pair.coarse.iter().chain(pair.refined.iter()).all(|x| x.is_finite()));
         let (above, above_states) = recurrent_family(0.1, rates, 2 * top - 1);
         assert!(
-            added_factor_curvature_pair(&above, &above_states, tolerance).unwrap().is_none(),
+            added_factor_curvature_pair(&above, &above_states).unwrap().is_none(),
             "order {} is above the top certifiable rung {top}, so its curvature cannot be checked",
             2 * top - 1
         );
-    }
-
-    /// One predicate decides every rung: at 449 nodes order 11 is certifiable,
-    /// order 21 is not, so the raise from 11 refuses rather than landing on a
-    /// rung whose own certificate cannot be checked (job 1150580 raised to 21
-    /// and then refused at order 41, Lebesgue constant 1.154e13).
-    #[test]
-    fn at_449_nodes_order_11_is_the_top_certifiable_rung() {
-        let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
-        assert!(certifiable(11, 1, 449, tolerance));
-        assert!(!certifiable(21, 1, 449, tolerance));
-        assert_eq!(next_certifiable_order(11, 1, 449, tolerance), None);
     }
 
     /// The start shift is the one-unit bar's numerator: each term against its

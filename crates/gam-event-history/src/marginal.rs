@@ -117,28 +117,11 @@ pub(crate) enum Evaluation {
     Derivatives { tolerance: f64 },
 }
 
-/// The relative noise of a density carried on a grid it reached through
-/// `operators` interpolating forward kernels.
-///
-/// A kernel interpolates `ln r` on the nodes of its source grid and averages
-/// the interpolant under the row's normalised inner weights
-/// ([`ForwardKernel`]). The nodal rounding of its operand is a relative `ε`
-/// on the density, so an absolute `ε` on `ln r`; the interpolant amplifies
-/// it by at most its sup-norm over the reach, the Lebesgue constant `Λ_G`
-/// ([`GaussHermite::lebesgue_constant`]), and the inner average is a convex
-/// combination, which amplifies nothing further. The filter renormalises
-/// after every kernel, which removes the part of the error field common to
-/// the whole grid, so each kernel leaves its own `Λ_G ε` and the
-/// contributions add along the chain instead of compounding.
-///
-/// This is the model the fit already chooses its Gauss-Hermite order by:
-/// `super::family`'s `certifiable` admits a rung only while that rung's
-/// `Λ · ε · max_subject_nodes` stays at or under the quadrature tolerance.
-/// The product is the same one, over a rule no coarser and a count no larger,
-/// so a chain fitted at an admitted rung carries a noise this function reports
-/// under that tolerance.
-fn interpolation_noise_relative(gh: &GaussHermite, axes: usize, operators: usize) -> f64 {
-    gh.tensor_lebesgue_constant(axes) * f64::EPSILON * operators as f64
+/// The share of its peak above which a density that reached its grid through
+/// `operators` forward kernels is resolved to `tolerance`: the noise in its
+/// logarithm at `f` of the peak is [`GaussHermite::rounding_noise`] over `√f`.
+fn resolved_share(gh: &GaussHermite, axes: usize, operators: usize, tolerance: f64) -> f64 {
+    (gh.rounding_noise(axes, operators) / tolerance).powi(2)
 }
 
 fn numerical(reason: impl Into<String>) -> EventHistoryError {
@@ -1664,14 +1647,11 @@ impl<S> Smoothed<S> {
 /// took its mass with it unmeasured.
 ///
 /// What the log domain cannot repair is a point whose `raw` is the noise the
-/// `operators` interpolating kernels left in the density
-/// ([`interpolation_noise_relative`]): `β` there is finite and the product is
-/// a number, but the number stands on nothing. A point is resolved when its
-/// density stands `1/tolerance` above that noise, so that its own relative
-/// error is inside the accuracy the fit certifies. The share of the
-/// marginal's mass the unresolved points hold is measured, and a share above
-/// `tolerance` is refused: a smoothed marginal most of whose mass is
-/// roundoff is a typed failure, not a renormalised answer.
+/// `operators` interpolating kernels left in the density: `β` there is finite
+/// and the product is a number, but the number stands on nothing. The mass on
+/// points under [`resolved_share`] of the peak is measured, and a share of the
+/// marginal's mass above `tolerance` is refused: a smoothed marginal most of
+/// whose mass is roundoff is a typed failure, not a renormalised answer.
 fn smoothed_marginal<S: JetField>(
     grid: &Grid<S>,
     log_raw: &[S],
@@ -1704,8 +1684,8 @@ fn smoothed_marginal<S: JetField>(
             log_total.value()
         )));
     }
-    let noise = interpolation_noise_relative(gh, grid.dimension(), operators);
-    let resolved_above = log_peak + (noise / tolerance).ln();
+    let share = resolved_share(gh, grid.dimension(), operators, tolerance);
+    let resolved_above = log_peak + share.ln();
     // Every share is at most one, since `log_total` dominates each term, so
     // the sum needs no shift and cannot overflow.
     let mut unresolved_points = 0usize;
@@ -1719,9 +1699,8 @@ fn smoothed_marginal<S: JetField>(
     if !(unresolved_share <= tolerance) {
         return Err(numerical(format!(
             "{label}: {unresolved_share:.3e} of the smoothed marginal's mass sits on {unresolved_points} of \
-             {} grid points whose filtered density is under {noise:.3e} of the grid's peak, the noise \
-             {operators} interpolating forward kernels leave in it; the quadrature is certified to \
-             {tolerance:.3e}",
+             {} grid points whose filtered density is under {share:.3e} of the grid's peak, where the \
+             rounding of {operators} interpolating forward kernels exceeds {tolerance:.3e}",
             grid.size()
         )));
     }
@@ -1784,7 +1763,7 @@ fn backward_smoother<S: JetField>(
     let n_gaps = n_nodes.saturating_sub(1);
     // How many interpolating forward kernels each node's FILTERED density
     // came through, so the smoother can say what noise it carries
-    // ([`interpolation_noise_relative`]). The first node's density is the
+    // ([`resolved_share`]). The first node's density is the
     // standard prior evaluated on its own grid, which interpolates nothing,
     // and a gap whose atoms all have zero innovation is one [`filter_step`]
     // carries the previous density across unchanged.
@@ -1939,7 +1918,7 @@ fn backward_smoother<S: JetField>(
             .map(|e| (e.clone(), Vec::with_capacity(size)))
             .collect();
         for i in 0..size {
-            let at_inner = interpolate_at_inner_points(gh.order, &bases, &log_beta[n + 1], i);
+            let at_inner = interpolate_at_inner_points(gh.order, &bases, &log_beta[n + 1], i, None);
             let terms: Vec<S> = (0..inner_count)
                 .map(|l| {
                     let mut rest_i = i;
@@ -2365,7 +2344,7 @@ mod tests {
     /// every other point at a density `f` of it; the residual `log β` at one
     /// off-peak point is set so that point carries exactly the peak's mass,
     /// which is half the total — ten times the tolerance. The arms differ
-    /// only in `f`: a tenth of the resolution bar `noise / tolerance` in the
+    /// only in `f`: a tenth of the resolution bar ([`resolved_share`]) in the
     /// first and ten times it in the second. So the refusal is about what the
     /// representation resolves, not about where the mass sits.
     #[test]
@@ -2375,7 +2354,7 @@ mod tests {
         let size = grid.size();
         let operators = 3;
         let tolerance = default_quadrature_tolerance();
-        let bar = interpolation_noise_relative(&gh, grid.dimension(), operators) / tolerance;
+        let bar = resolved_share(&gh, grid.dimension(), operators, tolerance);
         assert!(
             bar > 0.0 && bar < 1.0,
             "the resolution bar {bar:e} must sit between the grid's noise and its peak"

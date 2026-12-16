@@ -93,17 +93,6 @@
 //! censored. The predictive mark probabilities at each event complete the
 //! diagnostic for marked processes.
 //!
-//! One scope limit under the risk-set centring: [`population_forecast`] opens
-//! its window at the *stationary prior*, which is the law of the latent state
-//! over the cohort as it started, not over those still at risk at the window's
-//! start. The two agree at the first age the reference population is run from
-//! and separate as the risk set is selected, so a population tier taken late
-//! in follow-up reads above the incidence its own baseline names. A
-//! history-conditioned forecast is unaffected: it opens at the state that
-//! history implies. Opening the population tier at the reference population's
-//! own risk-set law is the fix, and it needs that law carried out of the
-//! reference filter, which is not yet done.
-//!
 //! A forecast can be made for any history, not only a training subject's:
 //! [`forecast_history`] takes a history with its own covariate rows, and
 //! [`SubjectHistory::prefix`] cuts a history at an assessment time, so that
@@ -613,11 +602,9 @@ struct WindowIntegrand<'a> {
     gl_weights: &'a [f64],
     gh: &'a GaussHermite,
     /// Whether the filter interpolates its density onto a new grid at every
-    /// node. A dynamic factor's does: `marginal::filter_step` carries the
-    /// log density through `chain::ForwardKernel`, which evaluates the rule's
-    /// Lagrange basis at every target point (`gh.lagrange_basis(&raw)`). A
-    /// static factor's grid is conditioned in place (`static_state::filter`),
-    /// and a rank-zero window has no grid.
+    /// node. A dynamic factor's does (`chain::ForwardKernel`). A static
+    /// factor's grid is conditioned in place (`static_state::filter`), and a
+    /// rank-zero window has no grid.
     interpolates: bool,
     runs: &'a [KilledRun],
 }
@@ -740,21 +727,12 @@ impl KilledProcess for WindowIntegrand<'_> {
         self.cell_under(self.gh, left, right, from)
     }
 
-    /// `ε · Λ · nodes`, over the nodes a halved cell's chronology filters. A
-    /// dynamic factor's filter carries its density onto a new grid at every
-    /// node through the rule's Lagrange interpolant, which amplifies nodal
-    /// roundoff by the rule's Lebesgue constant `Λ_G`: the charge the fit's own
-    /// certificate reads for the same route. It is this rule's constant, the
-    /// rule whose values the window returns. A companion's values enter only its
-    /// measured gap, so the next rung's constant, which grows exponentially with
-    /// the order, is never charged to them. A static factor's grid is
-    /// conditioned in place and a rank-zero window has no grid: nothing is
-    /// interpolated, and `Λ` is one.
+    /// The rounding noise of the nodes a halved cell's chronology filters
+    /// ([`GaussHermite::rounding_noise`]). A static factor's grid is conditioned
+    /// in place and a rank-zero window has no grid: nothing is interpolated.
     fn roundoff(&self) -> f64 {
-        // The kernel interpolates over every latent axis at once (gam#4585).
-        let amplification =
-            if self.interpolates { self.gh.tensor_lebesgue_constant(self.model.atoms) } else { 1.0 };
-        f64::EPSILON * amplification * (2 * self.gl_nodes.len() + 1) as f64
+        let axes = if self.interpolates { self.model.atoms } else { 0 };
+        self.gh.rounding_noise(axes, 2 * self.gl_nodes.len() + 1)
     }
 }
 

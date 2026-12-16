@@ -1,9 +1,9 @@
-//! The joint latent-signature event model (#2961).
+//! The joint latent-signature event model.
 //!
 //! The design is one continuous-time latent state with positive signature
 //! contributions, genetics-dependent trajectories, learned disease-associated
 //! transitions and marginally anchored posterior-predictive risks
-//! (`docs/latent-signatures.md`). The production path is: fit a cohort,
+//! (gam#2961). The production path is: fit a cohort,
 //! condition on a new history, forecast, save and reload. gam-cli, gam-pyffi
 //! and gamfit call that path.
 //!

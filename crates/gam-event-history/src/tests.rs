@@ -48,8 +48,7 @@ fn gaussian(x: f64, mean: f64, variance: f64) -> f64 {
 fn rank_stop_explanation(
     path: &[RankStep],
     certified_order: usize,
-    max_nodes: usize,
-    tolerance: f64,
+    size: crate::family::EvaluationSize,
 ) -> Result<String, String> {
     let Some(last) = path.last() else {
         return Ok("no proposal at rank 0".to_string());
@@ -68,15 +67,10 @@ fn rank_stop_explanation(
                     growth.gauss_hermite_order
                 ));
             }
-            // The raised rung `2·order − 1` is certifiable iff its own check,
-            // `2·(2·order − 1) − 1`, keeps the interpolant's roundoff within the
-            // tolerance over the longest subject.
             let raised = 2 * certified_order - 1;
-            // Over the incumbent's axes and the proposed factor's (gam#4585).
-            let checkable = crate::family::certifiable(raised, last.rank + 1, max_nodes, tolerance);
-            if checkable {
+            if crate::family::certifiable(raised, size) {
                 return Err(format!(
-                    "order {raised} is certifiable over {max_nodes} nodes, so growth did not stop at the top rung"
+                    "order {raised} is certifiable, so growth did not stop at the top rung"
                 ));
             }
             Ok(format!(
@@ -101,12 +95,11 @@ fn rank_stop_explanation(
 }
 
 /// The fit's stop is explained, and the fit-level accessor agrees with its path.
-fn assert_rank_stop_explained(fit: &EventHistoryFit, spec: &EventHistorySpec) -> String {
+fn assert_rank_stop_explained(fit: &EventHistoryFit) -> String {
     let stop = rank_stop_explanation(
         &fit.rank_path,
         fit.quadrature.gauss_hermite_order,
-        fit.nodes.max_subject_nodes(),
-        spec.quadrature_tolerance,
+        crate::family::EvaluationSize::grown(&fit.family),
     )
     .expect("the rank path's stop must be explained");
     assert_eq!(
@@ -119,14 +112,15 @@ fn assert_rank_stop_explained(fit: &EventHistoryFit, spec: &EventHistorySpec) ->
 
 /// The mutant control for [`rank_stop_explanation`]: a stop at the top
 /// certifiable rung with its verdict is explained, and the same step with the
-/// verdict dropped is not. At 449 nodes order 11 is the top certifiable rung
-/// (job 1150580: its check at order 21 held, and order 21's check at order 41,
-/// Lebesgue constant 1.154e13, did not).
+/// verdict dropped is not. The size is grown until order 11 is the top
+/// certifiable rung: order 21's check, at order 41, is over the memory budget,
+/// and order 17's, at order 33, is not.
 #[test]
 fn a_rank_stop_with_its_verdict_dropped_is_unexplained() {
-    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
-    // Rank 0: the rank-1 proposal's curvature is read over one latent axis, the axis
-    // count at which order 11 is the top certifiable rung at 449 nodes (gam#4585).
+    let mut size = crate::family::EvaluationSize { axes: 1, nodes: 1, marks: 1, width: 3 };
+    while crate::family::certifiable(21, size) {
+        size.nodes += size.nodes / 10 + 1;
+    }
     let step = RankStep {
         rank: 0,
         score_eigenvalue: 2.9636,
@@ -145,15 +139,15 @@ fn a_rank_stop_with_its_verdict_dropped_is_unexplained() {
             reason: "no Gauss-Hermite rung above order 11 checks the added-factor curvature".to_string(),
         }),
     };
-    assert!(rank_stop_explanation(std::slice::from_ref(&step), 11, 449, tolerance).is_ok());
+    assert!(rank_stop_explanation(std::slice::from_ref(&step), 11, size).is_ok());
     let mut dropped = step.clone();
     dropped.growth_unresolved = None;
-    assert!(rank_stop_explanation(&[dropped], 11, 449, tolerance).is_err());
+    assert!(rank_stop_explanation(&[dropped], 11, size).is_err());
     let mut wrong_rung = step;
     if let Some(growth) = wrong_rung.growth_unresolved.as_mut() {
         growth.gauss_hermite_order = 9;
     }
-    assert!(rank_stop_explanation(&[wrong_rung], 9, 449, tolerance).is_err());
+    assert!(rank_stop_explanation(&[wrong_rung], 9, size).is_err());
 }
 
 fn subject(times: &[f64], exposures: &[f64], counts: &[Vec<f64>]) -> SubjectNodes {
@@ -305,7 +299,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     let bases = backward_axis_bases(&gh, &from, &to, &[transition]);
     let ones = vec![1.0; to.size()];
     for i in 0..from.size() {
-        let at_inner = interpolate_at_inner_points(gh.order, &bases, &ones, i);
+        let at_inner = interpolate_at_inner_points(gh.order, &bases, &ones, i, None);
         assert_eq!(at_inner.len(), to.size());
         for v in at_inner {
             assert!((v - 1.0).abs() < 1e-9, "constant at inner point {i}: {v}");
@@ -317,7 +311,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     let spread = (2.0 * q).sqrt();
     let hull = gh.nodes[gh.order - 1] * std::f64::consts::SQRT_2 * to.axes[0].sigma;
     for i in 0..from.size() {
-        let at_inner = interpolate_at_inner_points(gh.order, &bases, &linear, i);
+        let at_inner = interpolate_at_inner_points(gh.order, &bases, &linear, i, None);
         for (l, &x) in gh.nodes.iter().enumerate() {
             let zeta = phi * from.coordinate(i, 0) + spread * x;
             if (zeta - to.axes[0].mu).abs() < hull {
@@ -1183,7 +1177,7 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
-    assert_rank_stop_explained(&fit, &spec);
+    assert_rank_stop_explained(&fit);
     let beta = fit.mark_coefficients(0);
     println!(
         "[fit] {:.1}s outer_iterations={} gh_order={} beta={:?} loading={} rate={} log_lambda={:?}",
@@ -2029,7 +2023,7 @@ fn the_smoothed_latent_state_tracks_the_simulated_path() {
     let mut spec = EventHistorySpec::new(vec![linear_spec()]);
     spec.gauss_hermite_order = 11;
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
-    assert_rank_stop_explained(&fit, &spec);
+    assert_rank_stop_explained(&fit);
     assert!(
         fit.rank() >= 1,
         "the shared risk was not grown: {:?}",
@@ -2685,7 +2679,6 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
         lagrange_norm > 100.0,
         "Lagrange operator norm {lagrange_norm}"
     );
-    assert!((gh.lebesgue_constant - lagrange_norm).abs() < 0.05 * lagrange_norm);
     let steep: Vec<f64> = gh
         .nodes
         .iter()
@@ -2733,28 +2726,99 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     );
 }
 
-#[test]
-fn lebesgue_constant_grows_with_the_order_and_is_recorded() {
-    let mut previous = 0.0;
-    for order in [5usize, 9, 17, 33] {
-        let gh = GaussHermite::new(order).expect("rule");
-        assert!(
-            gh.lebesgue_constant > previous,
-            "order {order}: {}",
-            gh.lebesgue_constant
-        );
-        previous = gh.lebesgue_constant;
+/// The log-likelihood of one mark's chain with constant gaps, by dense
+/// trapezoid quadrature: every atom has loading `loading`, an event node has no
+/// exposure and every other node has `exposure`.
+fn dense_chain_loglik(atoms: usize, loading: f64, kappa: f64, events: &[bool], exposure: f64) -> f64 {
+    let points = if atoms == 1 { 801 } else { 161 };
+    let h = 18.0 / (points - 1) as f64;
+    let z: Vec<f64> = (0..points).map(|i| -9.0 + h * i as f64).collect();
+    let phi = (-kappa).exp();
+    let q = 1.0 - phi * phi;
+    let step: Vec<f64> = z
+        .iter()
+        .flat_map(|&to| z.iter().map(move |&from| gaussian(to, phi * from, q) * h))
+        .collect();
+    let size = points.pow(atoms as u32);
+    let state = |flat: usize| (0..atoms).map(move |k| (flat / points.pow(k as u32)) % points);
+    let mut p: Vec<f64> =
+        (0..size).map(|i| state(i).map(|j| gaussian(z[j], 0.0, 1.0) * h).product()).collect();
+    let mut total = 0.0;
+    for (n, &event) in events.iter().enumerate() {
+        for k in (0..atoms).filter(|_| n > 0) {
+            let stride = points.pow(k as u32);
+            p = (0..size)
+                .map(|i| {
+                    let j = (i / stride) % points;
+                    let line = i - j * stride;
+                    (0..points).map(|from| step[j * points + from] * p[line + from * stride]).sum()
+                })
+                .collect();
+        }
+        for (i, value) in p.iter_mut().enumerate() {
+            let eta = state(i).map(|j| loading * z[j]).sum::<f64>()
+                - 0.5 * atoms as f64 * loading * loading;
+            *value *= if event { eta.exp() } else { (-exposure * eta.exp()).exp() };
+        }
+        let mass: f64 = p.iter().sum();
+        total += mass.ln();
+        p.iter_mut().for_each(|value| *value /= mass);
     }
-    assert!(
-        previous > 1e3,
-        "the Lebesgue constant at order 33 is {previous}"
-    );
-    let g9 = GaussHermite::new(9).expect("rule");
-    assert!(
-        g9.lebesgue_constant < 50.0,
-        "order 9: {}",
-        g9.lebesgue_constant
-    );
+    total
+}
+
+/// The filter converges to the dense integral as the order grows, on chains
+/// whose predicted density falls off a compensator wall and is carried from
+/// grid to grid across short gaps (gam#4594). Interpolating the log density
+/// without its concavity bounds diverged on the one-atom chains at order 33.
+#[test]
+fn a_long_chain_converges_to_the_dense_integral_as_the_order_grows_4594() {
+    for (atoms, loading, kappa, exposure, orders) in [
+        (1, 2.0, 0.005, 0.05, &[9, 17, 33, 65][..]),
+        (1, 2.0, 0.02, 1.0, &[9, 17, 33, 65]),
+        (1, 3.0, 0.1, 0.3, &[9, 17, 33, 65]),
+        (2, 1.5, 0.1, 0.3, &[9, 17]),
+    ] {
+        let events: Vec<bool> = (0..30).map(|n| n % 7 == 3).collect();
+        let times: Vec<f64> = (0..events.len()).map(|n| n as f64).collect();
+        let exposures: Vec<f64> = events.iter().map(|&e| if e { 0.0 } else { exposure }).collect();
+        let counts: Vec<Vec<f64>> = events.iter().map(|&e| vec![f64::from(u8::from(e))]).collect();
+        let nodes = subject(&times, &exposures, &counts);
+        let exact = dense_chain_loglik(atoms, loading, kappa, &events, exposure);
+        let errors: Vec<f64> = orders
+            .iter()
+            .map(|&order| {
+                let inputs = SubjectInputs {
+                    nodes: &nodes,
+                    eta0: &vec![0.0; events.len()],
+                    loadings: &vec![loading; atoms],
+                    rates: &vec![kappa; atoms],
+                    time_scale: 1.0,
+                    gh: &GaussHermite::new(order).expect("rule"),
+                    continuation_gap: 0.0,
+                    designs: None,
+                    log_normaliser: None,
+                };
+                let loglik = subject_marginal(&inputs, Evaluation::Value).expect("marginal").loglik;
+                (loglik - exact).abs()
+            })
+            .collect();
+        emit(&format!("[4594] atoms {atoms} loading {loading} kappa {kappa}: errors {errors:?}"));
+        assert!(errors[1] < errors[0], "order 17 is no better than order 9: {errors:?}");
+        assert!(errors[1..].iter().all(|error| *error < 0.05), "{errors:?}");
+    }
+}
+
+/// Measured against the square root of the envelope, one interpolation on
+/// Hermite nodes amplifies nodal errors by a small factor at every order, where
+/// its plain norm grows exponentially.
+#[test]
+fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
+    for order in [5usize, 9, 17, 33, 65] {
+        let norm = GaussHermite::new(order).expect("rule").interpolation_norm;
+        emit(&format!("[4594] order {order}: weighted interpolation norm {norm}"));
+        assert!(norm < 10.0, "order {order}: {norm}");
+    }
 }
 
 #[test]
@@ -3378,7 +3442,7 @@ fn forecast_tiers_population_score_and_history_are_one_model_conditioned_on_more
     spec.gauss_hermite_order = 11;
     let started = std::time::Instant::now();
     let fit = fit_event_history(&mut cohort, &spec).expect("fit");
-    assert_rank_stop_explained(&fit, &spec);
+    assert_rank_stop_explained(&fit);
     let beta = fit.mark_coefficients(0);
     emit(&format!(
         "[tiers] {:.1}s beta={:?} loading={} rate={}",
@@ -6401,12 +6465,9 @@ fn a_finer_rule_resolves_a_static_factor_forecasts_change_from_the_coarser_one()
 }
 
 /// A dynamic factor's order-17 forecast stays within the order-9 checked
-/// error of the oracle. Probe 1230171 measured the defect this pins: charged
-/// order 33's roundoff floor, the order-17 window stopped refining its mesh
-/// while time dominated, 5.1e-6 from the oracle where order 9 was 4.4e-8. Its
-/// own checked error is not asserted to resolve the change: the dynamic
-/// filter's roundoff is charged at order 17's Lebesgue constant, as the fit's
-/// certificate charges it, and that model is the certificate's question.
+/// error of the oracle. Charged order 33's roundoff floor, the order-17 window
+/// once stopped refining its mesh while time dominated, 5.1e-6 from the oracle
+/// where order 9 was 4.4e-8.
 #[test]
 fn a_finer_rule_keeps_a_dynamic_factor_forecast_within_the_coarser_ones_error() {
     install_test_logger();
