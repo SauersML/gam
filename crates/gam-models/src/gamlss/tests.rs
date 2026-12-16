@@ -10,6 +10,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::custom_family::evaluate_custom_family_joint_hyper;
 // Helpers exercised only by these tests; imported here (not at module scope)
 // so they are not flagged unused in a non-test `--lib` build.
 use super::binomial_q_derivs::{
