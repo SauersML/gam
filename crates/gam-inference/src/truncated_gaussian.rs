@@ -14,6 +14,9 @@
 //!   the chain's stationary law.
 //! * For any other posterior the energy error comes from `R` alone, so a nearly
 //!   Gaussian posterior takes one gradient per nearly independent draw.
+//! * Where the posterior is wider than the curvature at its mode, `R` cancels the
+//!   harmonic pull and the kicks grow with the distance. Without walls, burn-in
+//!   therefore refits the reference to the draws once they tell the two apart.
 //!
 //! Every draw satisfies the constraints: the arcs stop at a wall and never cross
 //! it.
@@ -36,14 +39,17 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use gam_linalg::faer_ndarray::{FaerCholesky, fast_av_into};
-use gam_linalg::triangular::back_substitution_lower_transpose_matrix;
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_solve::active_set::solve_quadratic_with_linear_constraints;
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_solve::pirls::LinearInequalityConstraints;
+use general_mcmc::stats::split_rhat_mean_ess;
 
 use crate::hmc_io::{
-    NUTS_CHAINS, NutsResult, PosteriorSampler, burn_in_until_mixed, compute_split_rhat_and_ess,
-    mixing_converged,
+    MIN_NUTS_SAMPLES, NUTS_CHAINS, NUTS_CONVERGENCE, NutsResult, PosteriorSampler,
+    compute_split_rhat_and_ess, mixing_converged,
 };
 
 /// Quarter-period travel time between velocity refreshes.
@@ -191,11 +197,9 @@ pub(crate) fn sample_reflective_hmc<'a>(
         .lower_triangular();
     let coloring =
         back_substitution_lower_transpose_matrix(&lower, &Array2::<f64>::eye(p)) * sqrt_scale;
-    let kernel = Kernel {
-        center,
+    let mut kernel = Kernel {
         walls: Walls::new(constraints, center, &coloring),
-        coloring_t: coloring.t().as_standard_layout().into_owned(),
-        coloring: coloring.as_standard_layout().into_owned(),
+        frame: Frame::new(center.clone(), &coloring, &(&lower.t() / sqrt_scale)),
     };
 
     let mut chains = Vec::with_capacity(NUTS_CHAINS);
@@ -204,7 +208,7 @@ pub(crate) fn sample_reflective_hmc<'a>(
             seed ^ ((chain as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         );
         let draw = Array1::from_shape_fn(p, |_| standard_normal(&mut rng));
-        let unconstrained = center + &kernel.coloring.dot(&draw);
+        let unconstrained = center + &kernel.frame.coloring.dot(&draw);
         let start = match constraints {
             None => unconstrained,
             Some(constraints) => {
@@ -225,23 +229,16 @@ pub(crate) fn sample_reflective_hmc<'a>(
                 projected
             }
         };
-        let whiten = |beta: &Array1<f64>| lower.t().dot(&(beta - center)) / sqrt_scale;
         chains.push(Chain::new(
             &kernel,
             rng,
-            &whiten(&start),
-            &whiten(feasible_start),
+            &kernel.frame.whiten(&start),
+            &kernel.frame.whiten(feasible_start),
             log_density.map(|make| make()),
         )?);
     }
 
-    let mut steps = 1;
-    let warmup_transitions = burn_in_until_mixed(p, |window| {
-        let transitions = (window.len() / p) as f64;
-        let (acceptance, _) = kernel.run(&mut chains, steps, window)?;
-        steps = cheapest_steps(steps, acceptance / transitions);
-        Ok(())
-    })?;
+    let (steps, warmup_transitions) = burn_in(&mut kernel, &mut chains)?;
     let mut draws = Array3::<f64>::zeros((NUTS_CHAINS, n_samples, p));
     let (_, accepted) = kernel.run(&mut chains, steps, draws.view_mut())?;
     Ok(HmcDraws {
@@ -251,16 +248,129 @@ pub(crate) fn sample_reflective_hmc<'a>(
     })
 }
 
-/// The number of kicks per transition that costs the fewest gradients per
-/// effective draw, given the mean acceptance probability at `steps`.
+/// Runs the chains until they mix, and returns the kicks per transition to go on
+/// with and the transitions each chain ran.
 ///
-/// The energy error of the splitting is second order in the step, so the
-/// rejection probability is `x = κ/s²` at `s` steps. A chain that otherwise draws
-/// independently and rejects with probability `x` has effective sample size
-/// `(1 − x)/(1 + x)` per draw, so `s` steps cost `s(1 + x)/(1 − x)`, least at
-/// `x = √5 − 2`.
-fn cheapest_steps(steps: usize, acceptance: f64) -> usize {
-    let kappa = (1.0 - acceptance).max(0.0) * (steps * steps) as f64;
+/// Windows double from the fewest draws split R-hat needs until one meets
+/// [`NUTS_CONVERGENCE`]. Each window sets the number of kicks and, without walls,
+/// the reference. Behind walls the draws' covariance is that of the truncated law,
+/// not of its reference. When a window that mixed moves the reference, another one
+/// has to mix with the new reference.
+///
+/// When the chains reach the ESS target one by one but disagree in two windows in
+/// a row, they sample different regions and more burn-in cannot join them.
+fn burn_in(kernel: &mut Kernel, chains: &mut [Chain<'_>]) -> Result<(usize, usize), String> {
+    let p = kernel.frame.center.len();
+    let refits =
+        kernel.walls.offsets.is_empty() && chains.iter().all(|chain| chain.residual.is_some());
+    let laplace = kernel.frame.clone();
+    let mut at_laplace = true;
+    let mut mixed_before = false;
+    let mut disagreeing_windows = 0;
+    let mut steps = 1;
+    let mut window_len = MIN_NUTS_SAMPLES;
+    let mut transitions = 0;
+    loop {
+        let mut window = Array3::<f64>::zeros((NUTS_CHAINS, window_len, p));
+        let (repeats, _) = kernel.run(chains, steps, window.view_mut())?;
+        transitions += window_len;
+        steps = cheapest_steps(steps, repeats);
+        let (rhat, ess) = compute_split_rhat_and_ess(&window);
+        let mixed = mixing_converged(rhat, ess);
+        if mixed && mixed_before {
+            return Ok((steps, transitions));
+        }
+        let fitted = if refits {
+            fit_reference(&laplace, &window, ess)
+        } else {
+            None
+        };
+        if fitted.is_some() || !at_laplace {
+            at_laplace = fitted.is_none();
+            kernel.frame = fitted.unwrap_or_else(|| laplace.clone());
+            for chain in chains.iter_mut() {
+                chain.rebase(kernel)?;
+            }
+        } else if mixed {
+            return Ok((steps, transitions));
+        }
+        mixed_before |= mixed;
+
+        let own_ess = window
+            .axis_chunks_iter(Axis(0), 1)
+            .fold(Array1::<f64>::zeros(p), |sum, chain| sum + split_rhat_mean_ess(chain).1);
+        if rhat >= NUTS_CONVERGENCE.max_rhat
+            && own_ess.iter().all(|&ess| ess > NUTS_CONVERGENCE.min_ess)
+        {
+            disagreeing_windows += 1;
+            if disagreeing_windows == 2 {
+                return Err(format!(
+                    "HMC chains disagree after {transitions} burn-in transitions per chain: split \
+                     R-hat {rhat} stayed at or above {} in two consecutive windows whose chains \
+                     each met the ESS target",
+                    NUTS_CONVERGENCE.max_rhat
+                ));
+            }
+        } else {
+            disagreeing_windows = 0;
+        }
+        window_len = window_len.checked_mul(2).ok_or_else(|| {
+            format!("HMC burn-in window cannot double after {transitions} transitions per chain")
+        })?;
+    }
+}
+
+/// The Gaussian with the mean and covariance of a window of draws, or `None` when
+/// the window cannot tell it from `laplace`.
+///
+/// In `laplace`'s coordinates its own covariance is the identity, and the
+/// covariance `S` of `ess` independent draws from it misses the identity by
+/// `E‖S − I‖² = p(p + 1)/ess`. The mean of `S` and `I` with the least squared error
+/// weighs `I` by the share of that noise in `‖S − I‖²` (Ledoit & Wolf 2004,
+/// *J. Multivariate Anal.*). A share of a half or more leaves `laplace` as it is,
+/// so a nearly Gaussian posterior keeps the reference that is nearly exact.
+fn fit_reference(laplace: &Frame, window: &Array3<f64>, ess: f64) -> Option<Frame> {
+    let (chains, len, p) = window.dim();
+    let draws = window
+        .view()
+        .into_shape_with_order((chains * len, p))
+        .expect("a standard-layout window stacks chain-major");
+    let mut z = (&draws - &laplace.center).dot(&laplace.inverse.t());
+    let mean = z.mean_axis(Axis(0))?;
+    z -= &mean;
+    let mut covariance = z.t().dot(&z) / (chains * len) as f64;
+    let departure = covariance
+        .indexed_iter()
+        .map(|((i, j), value)| (value - f64::from(u8::from(i == j))).powi(2))
+        .sum::<f64>();
+    let noise = (p * (p + 1)) as f64 / ess;
+    if !(2.0 * noise < departure) {
+        return None;
+    }
+    let share = noise / departure;
+    covariance *= 1.0 - share;
+    covariance.diag_mut().mapv_inplace(|value| value + share);
+    let lower = covariance.cholesky(faer::Side::Lower).ok()?.lower_triangular();
+    let inverse = forward_substitution_lower_matrix(&lower, &laplace.inverse);
+    Some(Frame::new(
+        &laplace.center + &laplace.coloring.dot(&mean),
+        &laplace.coloring.dot(&lower),
+        &inverse,
+    ))
+}
+
+/// The number of kicks per transition that costs the fewest gradients per
+/// effective draw, given what repeated states cost at `steps`: the mean of `r²`
+/// over the mean of `r` for runs of `r` equal states, the factor by which repeats
+/// thin out the draws.
+///
+/// A chain that otherwise draws independently and rejects with probability `x` has
+/// `(1 + x)/(1 − x)` repeats. Reading `x` from the runs counts a rejection where it
+/// costs most, in a tail the chain cannot leave. The energy error of the splitting
+/// is second order in the step, so `x = κ/s²` at `s` steps, which cost
+/// `s(1 + x)/(1 − x)`, least at `x = √5 − 2`.
+fn cheapest_steps(steps: usize, repeats: f64) -> usize {
+    let kappa = (repeats - 1.0) / (repeats + 1.0) * (steps * steps) as f64;
     let cost = |s: f64| {
         let x = kappa / (s * s);
         if x < 1.0 {
@@ -278,11 +388,40 @@ fn cheapest_steps(steps: usize, acceptance: f64) -> usize {
     best as usize
 }
 
-struct Kernel<'a> {
-    center: &'a Array1<f64>,
-    /// `W`, with `β = center + W z`.
+/// Coordinates `β = center + W z` in which the reference `N(center, W Wᵀ)` is
+/// standard normal.
+#[derive(Clone)]
+struct Frame {
+    center: Array1<f64>,
+    /// `W`.
     coloring: Array2<f64>,
     coloring_t: Array2<f64>,
+    /// `W⁻¹`.
+    inverse: Array2<f64>,
+}
+
+impl Frame {
+    fn new(center: Array1<f64>, coloring: &Array2<f64>, inverse: &Array2<f64>) -> Self {
+        Self {
+            center,
+            coloring: coloring.as_standard_layout().into_owned(),
+            coloring_t: coloring.t().as_standard_layout().into_owned(),
+            inverse: inverse.as_standard_layout().into_owned(),
+        }
+    }
+
+    fn whiten(&self, beta: &Array1<f64>) -> Array1<f64> {
+        self.inverse.dot(&(beta - &self.center))
+    }
+
+    fn coefficients(&self, z: &Array1<f64>, beta: &mut Array1<f64>) {
+        fast_av_into(&self.coloring, z, beta);
+        *beta += &self.center;
+    }
+}
+
+struct Kernel {
+    frame: Frame,
     walls: Walls,
 }
 
@@ -313,13 +452,13 @@ impl Residual<'_> {
     /// `proposal_force`.
     fn evaluate(
         &mut self,
-        kernel: &Kernel<'_>,
+        kernel: &Kernel,
         z: &Array1<f64>,
         beta: &mut Array1<f64>,
     ) -> Option<f64> {
-        kernel.coefficients(z, beta);
+        kernel.frame.coefficients(z, beta);
         let value = (self.log_density)(beta, &mut self.beta_gradient)?;
-        fast_av_into(&kernel.coloring_t, &self.beta_gradient, &mut self.proposal_force);
+        fast_av_into(&kernel.frame.coloring_t, &self.beta_gradient, &mut self.proposal_force);
         self.proposal_force += z;
         (value.is_finite() && self.proposal_force.iter().all(|f| f.is_finite())).then_some(value)
     }
@@ -329,7 +468,7 @@ impl<'a> Chain<'a> {
     /// A chain at `start`, or as far towards `fallback` as it takes to reach a
     /// finite density.
     fn new(
-        kernel: &Kernel<'_>,
+        kernel: &Kernel,
         rng: StdRng,
         start: &Array1<f64>,
         fallback: &Array1<f64>,
@@ -374,44 +513,57 @@ impl<'a> Chain<'a> {
         }
         Ok(chain)
     }
+
+    /// Restate the chain's current coefficients in the frame `kernel` has now.
+    fn rebase(&mut self, kernel: &Kernel) -> Result<(), String> {
+        self.position = kernel.frame.whiten(&self.beta);
+        if let Some(residual) = self.residual.as_mut() {
+            residual.value = residual
+                .evaluate(kernel, &self.position, &mut self.beta)
+                .ok_or("reflective HMC: the log posterior is not finite at a chain's own state")?;
+            residual.force.assign(&residual.proposal_force);
+        }
+        Ok(())
+    }
 }
 
-impl Kernel<'_> {
-    fn coefficients(&self, z: &Array1<f64>, beta: &mut Array1<f64>) {
-        fast_av_into(&self.coloring, z, beta);
-        *beta += self.center;
-    }
-
-    /// Fill `out` `(chain, draw, coefficient)` with successive states. Returns the
-    /// summed acceptance probabilities and the number of accepted proposals.
+impl Kernel {
+    /// Fill `out` `(chain, draw, coefficient)` with successive states. Returns
+    /// `Σr²/Σr` over its runs of `r` equal states, and the number of accepted
+    /// proposals.
     fn run(
         &self,
         chains: &mut [Chain<'_>],
         steps: usize,
         mut out: ArrayViewMut3<'_, f64>,
     ) -> Result<(f64, usize), String> {
+        let transitions = out.len_of(Axis(0)) * out.len_of(Axis(1));
         let per_chain = chains
             .par_iter_mut()
             .zip(out.axis_iter_mut(Axis(0)).into_par_iter())
             .map(|(chain, mut draws)| {
-                let mut totals = (0.0, 0);
+                let (mut squares, mut accepted, mut run) = (0.0, 0, 0.0_f64);
                 for mut draw in draws.axis_iter_mut(Axis(0)) {
-                    let (probability, accepted) = self.transition(chain, steps)?;
-                    totals.0 += probability;
-                    totals.1 += usize::from(accepted);
-                    self.coefficients(&chain.position, &mut chain.beta);
+                    if self.transition(chain, steps)? {
+                        accepted += 1;
+                        squares += run * run;
+                        run = 0.0;
+                    }
+                    run += 1.0;
+                    self.frame.coefficients(&chain.position, &mut chain.beta);
                     draw.assign(&chain.beta);
                 }
-                Ok(totals)
+                Ok((squares + run * run, accepted))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok(per_chain
+        let (squares, accepted) = per_chain
             .into_iter()
-            .fold((0.0, 0), |sum, chain| (sum.0 + chain.0, sum.1 + chain.1)))
+            .fold((0.0, 0), |sum, chain| (sum.0 + chain.0, sum.1 + chain.1));
+        Ok((squares / transitions as f64, accepted))
     }
 
-    /// One transition, with its acceptance probability and whether it moved.
-    fn transition(&self, chain: &mut Chain<'_>, steps: usize) -> Result<(f64, bool), String> {
+    /// One transition. Returns whether its proposal was accepted.
+    fn transition(&self, chain: &mut Chain<'_>, steps: usize) -> Result<bool, String> {
         let Chain {
             rng,
             position,
@@ -424,7 +576,7 @@ impl Kernel<'_> {
         velocity.mapv_inplace(|_| standard_normal(rng));
         let Some(residual) = residual else {
             self.walls.travel(position, velocity, levels, rates, TRAVEL_TIME)?;
-            return Ok((1.0, true));
+            return Ok(true);
         };
         let jitter = TRAVEL_JITTER * (2.0 * rng.random::<f64>() - 1.0);
         let step = TRAVEL_TIME * (1.0 + jitter) / steps as f64;
@@ -440,20 +592,20 @@ impl Kernel<'_> {
             residual.proposal = proposal;
             // A path that leaves the support is rejected whole, as is its reverse.
             let Some(evaluated) = evaluated else {
-                return Ok((0.0, false));
+                return Ok(false);
             };
             value = evaluated;
             let weight = if kick == steps { 0.5 } else { 1.0 };
             velocity.scaled_add(weight * step, &residual.proposal_force);
         }
-        let probability = (energy - 0.5 * velocity.dot(&*velocity) + value).exp().min(1.0);
-        let accepted = rng.random::<f64>() < probability;
+        let accepted =
+            rng.random::<f64>() < (energy - 0.5 * velocity.dot(&*velocity) + value).exp();
         if accepted {
             residual.value = value;
             std::mem::swap(position, &mut residual.proposal);
             std::mem::swap(&mut residual.force, &mut residual.proposal_force);
         }
-        Ok((probability, accepted))
+        Ok(accepted)
     }
 }
 
@@ -1150,8 +1302,8 @@ mod tests {
     #[test]
     fn the_cheapest_step_count_minimizes_gradients_per_effective_draw() {
         assert_eq!(cheapest_steps(1, 1.0), 1);
-        for (steps, acceptance) in [(1, 0.9), (1, 0.4), (4, 0.99), (3, 0.6), (8, 0.0)] {
-            let kappa = (1.0 - acceptance) * (steps * steps) as f64;
+        for (steps, rejection) in [(1, 0.1), (1, 0.6), (4, 0.01), (3, 0.4), (8, 0.99)] {
+            let kappa = rejection * (steps * steps) as f64;
             let cost = |s: usize| {
                 let x = kappa / (s * s) as f64;
                 if x < 1.0 {
@@ -1161,7 +1313,53 @@ mod tests {
                 }
             };
             let best = (1..100).min_by(|&a, &b| cost(a).total_cmp(&cost(b)));
-            assert_eq!(Some(cheapest_steps(steps, acceptance)), best);
+            let repeats = (1.0 + rejection) / (1.0 - rejection);
+            assert_eq!(Some(cheapest_steps(steps, repeats)), best);
+        }
+    }
+
+    /// Draws of the reference leave it alone, and draws of a wider, shifted Gaussian
+    /// move it there.
+    #[test]
+    fn a_window_moves_the_reference_only_when_it_tells_them_apart() {
+        let coloring = array![[2.0, 0.0], [-1.0, 0.5]];
+        let inverse = array![[0.5, 0.0], [1.0, 2.0]];
+        let laplace = Frame::new(array![3.0, -4.0], &coloring, &inverse);
+        let mut rng = StdRng::seed_from_u64(5);
+        let len = 2000;
+        let mut window = |stretch: &Array2<f64>, shift: &Array1<f64>| {
+            let mut draws = Array3::<f64>::zeros((NUTS_CHAINS, len, 2));
+            for mut draw in draws.lanes_mut(Axis(2)) {
+                let normal = Array1::from_shape_fn(2, |_| standard_normal(&mut rng));
+                let z = stretch.dot(&normal) + shift;
+                draw.assign(&(&laplace.center + &coloring.dot(&z)));
+            }
+            draws
+        };
+        let ess = (NUTS_CHAINS * len) as f64;
+        let same = window(&Array2::eye(2), &Array1::zeros(2));
+        assert!(fit_reference(&laplace, &same, ess).is_none());
+
+        let (stretch, shift) = (array![[3.0, 0.0], [1.0, 0.5]], array![1.5, -0.5]);
+        let fitted = fit_reference(&laplace, &window(&stretch, &shift), ess).expect("a new frame");
+        let factor = coloring.dot(&stretch);
+        let covariance = factor.dot(&factor.t());
+        let got = fitted.coloring.dot(&fitted.coloring_t);
+        for ((i, j), value) in covariance.indexed_iter() {
+            let scale = (covariance[[i, i]] * covariance[[j, j]]).sqrt();
+            assert!(
+                (got[[i, j]] - value).abs() < 0.12 * scale,
+                "{got} against {covariance}"
+            );
+        }
+        let center = &laplace.center + &coloring.dot(&shift);
+        for j in 0..2 {
+            let error = (covariance[[j, j]] / ess).sqrt();
+            assert!((fitted.center[j] - center[j]).abs() < 5.0 * error);
+        }
+        let identity = fitted.inverse.dot(&fitted.coloring);
+        for ((i, j), value) in identity.indexed_iter() {
+            assert!((value - f64::from(u8::from(i == j))).abs() < 1e-12);
         }
     }
 }

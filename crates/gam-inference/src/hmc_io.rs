@@ -39,9 +39,6 @@ pub enum HmcError {
     /// Firth/Jeffreys correction was requested for a family that does not
     /// support it.
     FirthUnsupported { reason: String },
-    /// Sampling produced no usable output (empty kept set, non-finite
-    /// summary statistic, etc.).
-    SamplingFailed { reason: String },
 }
 
 impl fmt::Display for HmcError {
@@ -50,8 +47,7 @@ impl fmt::Display for HmcError {
             HmcError::NonFiniteState { reason }
             | HmcError::InvalidConfig { reason }
             | HmcError::DimensionMismatch { reason }
-            | HmcError::FirthUnsupported { reason }
-            | HmcError::SamplingFailed { reason } => f.write_str(reason),
+            | HmcError::FirthUnsupported { reason } => f.write_str(reason),
         }
     }
 }
@@ -2182,7 +2178,7 @@ fn default_nuts_seed() -> u64 {
 
 /// The fewest draws per chain for which split R-hat and ESS are defined: each chain
 /// is split in half, and each half needs two draws.
-const MIN_NUTS_SAMPLES: usize = 4;
+pub(crate) const MIN_NUTS_SAMPLES: usize = 4;
 
 /// Chains per sampler run: two, the fewest from which a between-chain variance
 /// exists, which split R-hat needs to tell chains that sample different regions
@@ -2329,7 +2325,7 @@ pub struct NutsResult {
 
 /// Every coordinate's split R-hat below 1.1 and ESS above 100: when a sampler run
 /// counts as converged, and when its burn-in hands over to collecting draws.
-const NUTS_CONVERGENCE: MixingTargets = MixingTargets {
+pub(crate) const NUTS_CONVERGENCE: MixingTargets = MixingTargets {
     max_rhat: 1.1,
     min_ess: 100.0,
 };
@@ -2337,61 +2333,6 @@ const NUTS_CONVERGENCE: MixingTargets = MixingTargets {
 #[inline]
 pub(crate) fn mixing_converged(rhat: f64, ess: f64) -> bool {
     rhat < NUTS_CONVERGENCE.max_rhat && ess > NUTS_CONVERGENCE.min_ess
-}
-
-/// Runs [`NUTS_CHAINS`] Markov chains of dimension `p` until they mix, and returns the
-/// transitions each chain ran. `advance` fills a `(chain, draw, coefficient)`
-/// window with each chain's next states.
-///
-/// Burn-in runs in windows that double from the fewest draws split R-hat needs,
-/// and ends at the first window whose chains meet [`NUTS_CONVERGENCE`]. When every
-/// chain meets the ESS target on its own but the chains disagree in two windows
-/// in a row, they sample different regions and more burn-in cannot join them.
-pub(crate) fn burn_in_until_mixed(
-    p: usize,
-    mut advance: impl FnMut(ndarray::ArrayViewMut3<'_, f64>) -> Result<(), String>,
-) -> Result<usize, String> {
-    let mut window_len = MIN_NUTS_SAMPLES;
-    let mut burn_in = 0usize;
-    let mut disagreeing_windows = 0usize;
-    loop {
-        let mut window = Array3::<f64>::zeros((NUTS_CHAINS, window_len, p));
-        advance(window.view_mut())?;
-        burn_in += window_len;
-        let (rhat, ess) = compute_split_rhat_and_ess(&window);
-        if mixing_converged(rhat, ess) {
-            return Ok(burn_in);
-        }
-        let mut within_ess = Array1::<f64>::zeros(p);
-        for chain in 0..NUTS_CHAINS {
-            let (_, chain_ess) = split_rhat_mean_ess(window.slice(s![chain..chain + 1, .., ..]));
-            within_ess += &chain_ess;
-        }
-        if within_ess
-            .iter()
-            .all(|value| *value > NUTS_CONVERGENCE.min_ess)
-        {
-            disagreeing_windows += 1;
-            if disagreeing_windows == 2 {
-                return Err(HmcError::SamplingFailed {
-                    reason: format!(
-                        "HMC chains disagree after {burn_in} burn-in transitions per chain: split R-hat {rhat} \
-                         stayed at or above {} in two consecutive windows whose chains each met the \
-                         ESS target",
-                        NUTS_CONVERGENCE.max_rhat
-                    ),
-                }
-                .into());
-            }
-        } else {
-            disagreeing_windows = 0;
-        }
-        window_len = window_len.checked_mul(2).ok_or_else(|| {
-            format!(
-                "HMC burn-in window cannot double again after {burn_in} transitions per chain"
-            )
-        })?;
-    }
 }
 
 /// Fewer criterion value+gradient evaluations than any converged
