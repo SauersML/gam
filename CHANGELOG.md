@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
+  wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
+  threw away the lowest range it had visited when no search could certify it. On five test curves
+  the fitted range moved by at most 2% on four, and from 1.59 to 2.73 on the fifth; the error
+  changed by at most 0.2%, and fell from 0.0120 to 0.0109. The fits of four more tests stopped with
+  an error and now finish. The damping floor of a short range is set by the number of centers and
+  can be about 20 times higher than before, so such a fit can change more; none of the five curves
+  has a short range.
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
