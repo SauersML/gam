@@ -15,226 +15,17 @@
 
 use std::ops::Range;
 
-use ndarray::{ArrayView1, Axis};
+use ndarray::Axis;
 
+use super::channels::*;
 use super::surface::*;
 use super::*;
 use crate::sigma_link::exp_sigma_inverse_from_eta_scalar;
-use crate::survival::construction::{
-    SURVIVAL_TIME_FLOOR, SlopeTimeMarginRows, TimeMarginAbscissa, slope_time_margin_rows,
-};
+use crate::survival::construction::{SURVIVAL_TIME_FLOOR, SlopeTimeMarginRows};
 use crate::survival::location_scale::{
     SurvivalLocationScaleTimeParameterization, inverse_link_log_survival_checked,
-    inverse_link_survival_prob_checked, replay_survival_covariate_channels, survival_q0_from_eta,
-    validate_predict_inverse_link,
+    inverse_link_survival_prob_checked, survival_q0_from_eta, validate_predict_inverse_link,
 };
-
-/// A monotone wiggle and its place in the joint coefficient vector.
-struct Wiggle {
-    knots: Array1<f64>,
-    degree: usize,
-    block: Range<usize>,
-}
-
-impl Wiggle {
-    /// `(w, w')` at every entry of `at` under the joint coefficients `node`.
-    fn value_and_slope(
-        &self,
-        at: ArrayView1<'_, f64>,
-        node: ArrayView1<'_, f64>,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let coefficients = node.slice(s![self.block.clone()]);
-        let derivative = |order| -> Result<Array1<f64>, String> {
-            let rows = monotone_wiggle_basis_with_derivative_order(
-                at,
-                &self.knots,
-                self.degree,
-                order,
-            )?;
-            if rows.ncols() != coefficients.len() {
-                return Err(format!(
-                    "saved wiggle has {} coefficients but its basis has {} columns",
-                    coefficients.len(),
-                    rows.ncols()
-                ));
-            }
-            Ok(rows.dot(&coefficients))
-        };
-        Ok((derivative(0)?, derivative(1)?))
-    }
-}
-
-/// The location or the log scale: a covariate block, tensored with a margin in time when it varies
-/// along follow-up.
-struct Channel {
-    design: DesignMatrix,
-    offset: Array1<f64>,
-    margin: Option<SurvivalCovariateTimeBasis>,
-    block: Range<usize>,
-}
-
-/// A channel's covariate rows of one chunk.
-struct ChannelRows {
-    design: Array2<f64>,
-    offset: Array1<f64>,
-}
-
-/// A channel at a block of coefficient nodes.
-enum ChannelTable {
-    /// Node × data row.
-    Static(Array2<f64>),
-    /// The value and its time derivative, node × cell.
-    Varying(Array2<f64>, Array2<f64>),
-}
-
-impl ChannelTable {
-    #[inline]
-    fn at(&self, node: usize, row: usize, cell: usize) -> (f64, f64) {
-        match self {
-            Self::Static(value) => (value[[node, row]], 0.0),
-            Self::Varying(value, rate) => (value[[node, cell]], rate[[node, cell]]),
-        }
-    }
-}
-
-impl Channel {
-    fn new(
-        req: &SurvivalPredictRequest<'_>,
-        saved: &Option<TermCollectionSpec>,
-        name: &str,
-        offset: &Array1<f64>,
-        margin: Option<SurvivalCovariateTimeBasis>,
-        block: Range<usize>,
-    ) -> Result<Self, SurvivalPredictError> {
-        let (design, composed) = covariate_block(req, saved, name, offset)?;
-        if margin.is_some() && composed != *offset {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "saved time-varying location-scale {name} cannot carry a non-zero smooth anchor"
-                ),
-            });
-        }
-        let margin_width = margin
-            .as_ref()
-            .map_or(1, |margin| margin.knots.len().saturating_sub(margin.degree + 1));
-        if design.ncols() * margin_width != block.len() {
-            return Err(SurvivalPredictError::IncompatibleSchema {
-                reason: format!(
-                    "saved location-scale {name} has {} coefficients but its design has {} columns",
-                    block.len(),
-                    design.ncols() * margin_width
-                ),
-            });
-        }
-        Ok(Self {
-            design,
-            offset: composed,
-            margin,
-            block,
-        })
-    }
-
-    fn rows(&self, rows: Range<usize>) -> Result<ChannelRows, SurvivalPredictError> {
-        Ok(ChannelRows {
-            design: design_rows(&self.design, rows.clone())?,
-            offset: self.offset.slice(s![rows]).to_owned(),
-        })
-    }
-
-    /// The channel over one window per row.
-    fn window(&self, entry: &Array1<f64>, exit: &Array1<f64>) -> Result<EntryExitBlock, String> {
-        let replay = replay_survival_covariate_channels(
-            &self.design,
-            &self.offset,
-            entry,
-            exit,
-            self.margin.as_ref(),
-            "saved location-scale survival",
-        )?;
-        let rows = exit.len();
-        Ok(EntryExitBlock {
-            entry: replay.design_entry.unwrap_or_else(|| replay.design_exit.clone()),
-            exit_rate: replay
-                .design_derivative_exit
-                .unwrap_or_else(|| Array2::<f64>::zeros((rows, replay.design_exit.ncols())).into()),
-            exit: replay.design_exit,
-            entry_offset: replay.offset.clone(),
-            exit_offset: replay.offset,
-            exit_rate_offset: Array1::zeros(rows),
-        })
-    }
-
-    fn margin_rows(&self, times: &[f64]) -> Result<Option<SlopeTimeMarginRows>, String> {
-        self.margin
-            .as_ref()
-            .map(|margin| {
-                slope_time_margin_rows(margin, ArrayView1::from(times), TimeMarginAbscissa::Exit)
-            })
-            .transpose()
-    }
-
-    fn table(
-        &self,
-        nodes: ArrayView2<'_, f64>,
-        rows: &ChannelRows,
-        margin: Option<&SlopeTimeMarginRows>,
-        layout: CellLayout,
-    ) -> Result<ChannelTable, String> {
-        let block = nodes.slice(s![.., self.block.clone()]);
-        let Some(margin) = margin else {
-            return Ok(ChannelTable::Static(block.dot(&rows.design.t()) + &rows.offset));
-        };
-        let mut value = Array2::zeros((nodes.nrows(), layout.cells()));
-        let mut rate = value.clone();
-        for (node, coefficients) in block.outer_iter().enumerate() {
-            // The tensor product's column `i·width + j` is covariate column `i` times margin
-            // column `j`.
-            let coefficients = coefficients
-                .to_shape((rows.design.ncols(), margin.value.ncols()))
-                .map_err(|error| format!("time-varying coefficient layout: {error}"))?;
-            let by_margin = rows.design.dot(&coefficients);
-            for (cell, row, time) in layout.iter() {
-                let by_margin = by_margin.row(row);
-                value[[node, cell]] = by_margin.dot(&margin.value.row(time)) + rows.offset[row];
-                rate[[node, cell]] = by_margin.dot(&margin.derivative.row(time));
-            }
-        }
-        Ok(ChannelTable::Varying(value, rate))
-    }
-}
-
-/// Which `(data row, time row)` each cell of a chunk is.
-#[derive(Clone, Copy)]
-enum CellLayout {
-    /// Every data row at each of `times` shared times.
-    Grid { rows: usize, times: usize },
-    /// Every data row at its own time.
-    OwnRow { rows: usize },
-}
-
-impl CellLayout {
-    fn cells(self) -> usize {
-        match self {
-            Self::Grid { rows, times } => rows * times,
-            Self::OwnRow { rows } => rows,
-        }
-    }
-
-    fn cell(self, row: usize, column: usize) -> usize {
-        match self {
-            Self::Grid { times, .. } => row * times + column,
-            Self::OwnRow { .. } => row,
-        }
-    }
-
-    /// `(cell, data row, time row)` in cell order.
-    fn iter(self) -> impl Iterator<Item = (usize, usize, usize)> {
-        (0..self.cells()).map(move |cell| match self {
-            Self::Grid { times, .. } => (cell, cell / times, cell % times),
-            Self::OwnRow { .. } => (cell, cell, cell),
-        })
-    }
-}
 
 /// Everything that depends only on time, at a set of times.
 struct Times {
@@ -356,21 +147,34 @@ impl LocationScaleModel {
                 }
             }
         };
-        let location = Channel::new(
-            req,
-            &model.resolved_termspec,
+        let channel = |name: &str, saved, offset, margin: &Option<_>, role| {
+            let coefficients = block(role);
+            let channel =
+                Channel::new(req, saved, name, offset, margin.clone(), coefficients.start)?;
+            channel.require_end(name, &coefficients)?;
+            if margin.is_some() && channel.offset != *offset {
+                return Err(SurvivalPredictError::IncompatibleSchema {
+                    reason: format!(
+                        "the saved {name} varies along follow-up and cannot carry a non-zero \
+                         smooth anchor"
+                    ),
+                });
+            }
+            Ok(channel)
+        };
+        let location = channel(
             "location",
+            &model.resolved_termspec,
             req.primary_offset,
-            structure.threshold_time_basis.clone(),
-            block(BlockRole::Threshold),
+            &structure.threshold_time_basis,
+            BlockRole::Threshold,
         )?;
-        let log_scale = Channel::new(
-            req,
-            &model.resolved_termspec_noise,
+        let log_scale = channel(
             "log-scale",
+            &model.resolved_termspec_noise,
             req.noise_offset,
-            structure.log_sigma_time_basis.clone(),
-            block(BlockRole::Scale),
+            &structure.log_sigma_time_basis,
+            BlockRole::Scale,
         )?;
         let mut model = Self {
             fit,

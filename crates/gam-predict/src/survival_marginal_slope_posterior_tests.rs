@@ -8,13 +8,12 @@
 //! law — and `gam_models::survival::predict::predict_survival` under
 //! `SurvivalPredictEstimand::PosteriorMean` publishes the posterior-predictive
 //! law: `E_θ[S(t; θ)]`, and the hazard of that law, `E_θ[f(t; θ)]/E_θ[S(t; θ)]`.
-//! Both integrations it can run are measured here against Monte Carlo over the
-//! full coefficient posterior, every draw evaluated by the per-coefficient law
-//! both integrations sum (`predict_survival_coefficient_law`, anchor re-solved
-//! per draw): the `2·rank` sigma-point rule, exact
-//! for cubic functionals of `θ` only, and the exact integration over the
-//! bivariate Gaussian law of `(q(t), b(t))` (both affine in `θ`) with the anchor
-//! re-solved at every node, which is what the pass publishes. The event density
+//! It is measured here against Monte Carlo over the full coefficient posterior,
+//! every draw evaluated by the per-coefficient law it integrates
+//! (`predict_survival_coefficient_law`, anchor re-solved per draw), beside the
+//! `2·rank` sigma-point rule, exact for cubic functionals of `θ` only. What the
+//! pass publishes is the exact integral over the bivariate Gaussian law of
+//! `(q(t), b(t))` (both affine in `θ`), the anchor re-solved at every node. The event density
 //! `f(t) = S(t)·h(t)` and the predictive hazard are measured the same way,
 //! because the exact rule reaches them through the conditional law of the
 //! tangents `(q′(t), b′(t))` rather than by replaying draws. The Monte Carlo

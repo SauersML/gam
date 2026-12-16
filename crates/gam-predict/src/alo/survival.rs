@@ -5,7 +5,6 @@ use gam_models::quadrature::QuadratureContext;
 use gam_models::survival::latent::{
     LATENT_SURVIVAL_EVENT_INTERVAL, fixed_latent_hazard_frailty,
 };
-use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use gam_models::survival::predict::{
     FittedSurvivalBlocks, LatentWindowRows, LocationScaleRows, LogHazardRows, MarginalSlopeRows,
 };
@@ -517,22 +516,12 @@ fn marginal_slope_alo(
             )
         }
     };
-    let gaussian_frailty_sd = match payload.family_state.frailty() {
-        Some(FrailtySpec::None) => None,
-        Some(FrailtySpec::GaussianShift {
-            scale: FrailtyScale::Fixed { sigma },
-        }) => Some(*sigma),
-        Some(frailty) => {
-            return Err(invalid(format!(
-                "saved survival marginal-slope ALO has a fitted frailty state forbidden by the marginal-slope schema: {frailty:?}"
-            )));
-        }
-        None => {
-            return Err(invalid(
-                "saved survival marginal-slope ALO is missing its fitted frailty state",
-            ));
-        }
-    };
+    let gaussian_frailty_sd = payload
+        .family_state
+        .frailty()
+        .ok_or_else(|| invalid("saved survival marginal-slope ALO is missing its fitted frailty state"))?
+        .fixed_gaussian_shift_sd()
+        .map_err(invalid)?;
 
     let replay =
         replay_saved_survival_marginal_slope_alo(SurvivalMarginalSlopeSavedAloReplayInput {

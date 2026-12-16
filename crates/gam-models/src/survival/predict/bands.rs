@@ -3,13 +3,10 @@
 //! `mean ± z·sd` clamped to the surface's range. [`super::predict_survival_with_band`] and
 //! [`super::predict_competing_risks_with_band`] publish them; this module forms them.
 //!
-//! - The exact anchored marginal-slope rule inverts the bivariate Gaussian law of its primaries
+//! - A marginal-slope cell whose two primaries are jointly normal inverts their law
 //!   ([`probit_survival_band`]).
-//! - The sigma-point rule carries each marginal-slope cell's probit index at its posterior mean
-//!   and standard deviation and publishes the image of the index's interval
-//!   ([`SurvivalIndexCell`]).
-//! - The transformation, Weibull and location-scale bands, single-event and competing-risks, are
-//!   quantiles of the coefficient law itself ([`crate::coefficient_law::CoefficientLaw`]).
+//! - Every other band, single-event and competing-risks, is a pair of quantiles of the coefficient
+//!   law itself ([`crate::coefficient_law::CoefficientLaw`]).
 
 use super::*;
 
@@ -79,82 +76,6 @@ pub(super) fn bivariate_central_interval(
 /// signed-probit log-CDF.
 pub(super) fn probit_survival(eta: f64) -> f64 {
     signed_probit_logcdf_and_mills_ratio(-eta).0.exp()
-}
-
-/// The probit index `η` of a marginal-slope survival cell `S = Φ(−η)`, read back
-/// from its cumulative hazard so that it keeps the resolution `H` carries in
-/// either tail; `None` at a rail, `H = 0` (`S = 1`) or `H = ∞` (`S = 0`).
-pub(super) fn probit_index(cumulative_hazard: f64) -> Result<Option<f64>, SurvivalPredictError> {
-    if cumulative_hazard == 0.0 || cumulative_hazard == f64::INFINITY {
-        return Ok(None);
-    }
-    if !(cumulative_hazard.is_finite() && cumulative_hazard > 0.0) {
-        return Err(SurvivalPredictError::NumericalFailure {
-            reason: format!(
-                "survival band index needs a cumulative hazard in [0, ∞]; got {cumulative_hazard}"
-            ),
-        });
-    }
-    // `log Φ(−η) = −H`, so `−η` is the normal quantile of log-CDF `−H`.
-    Ok(Some(
-        -gam_math::probability::standard_normal_quantile_from_log_cdf(-cumulative_hazard)?,
-    ))
-}
-
-/// One cell's index over the sigma-point nodes: the moments of the nodes whose
-/// index is finite, and whether any node sat at either rail.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SurvivalIndexCell {
-    pub(super) moment: PosteriorMoment,
-    pub(super) resolved: bool,
-    pub(super) at_one: bool,
-    pub(super) at_zero: bool,
-}
-
-impl SurvivalIndexCell {
-    pub(super) const EMPTY: Self = Self {
-        moment: PosteriorMoment::EMPTY,
-        resolved: false,
-        at_one: false,
-        at_zero: false,
-    };
-
-    /// The central interval of the cell's survival at the normal quantile `z`:
-    /// the image of the index's interval, or the rail every node sat at. A cell
-    /// whose nodes are split between a rail and finite indices has an atom at
-    /// the rail that no normal law of the index carries, and it is refused.
-    pub(super) fn band(
-        self,
-        z: f64,
-        cell: (usize, usize),
-    ) -> Result<(f64, f64), SurvivalPredictError> {
-        match (self.resolved, self.at_one, self.at_zero) {
-            (true, false, false) => {
-                let (mean, variance) = (self.moment.mean(), self.moment.variance());
-                if !(mean.is_finite() && variance.is_finite()) {
-                    return Err(SurvivalPredictError::NumericalFailure {
-                        reason: format!(
-                            "survival band index moments are not finite at row {}, time column {}: \
-                             mean={mean}, variance={variance}",
-                            cell.0, cell.1
-                        ),
-                    });
-                }
-                let spread = z * variance.sqrt();
-                Ok((probit_survival(mean + spread), probit_survival(mean - spread)))
-            }
-            (false, true, false) => Ok((1.0, 1.0)),
-            (false, false, true) => Ok((0.0, 0.0)),
-            _ => Err(SurvivalPredictError::NumericalFailure {
-                reason: format!(
-                    "survival band at row {}, time column {}: some posterior nodes put the survival \
-                     at a rail and others inside (0, 1), so the index has an atom no normal law \
-                     carries and the band is not the image of an index interval (gam#3560)",
-                    cell.0, cell.1
-                ),
-            }),
-        }
-    }
 }
 
 /// Central posterior intervals of the competing-risks surfaces (gam#3560): per
@@ -320,59 +241,5 @@ mod tests {
                 &format!("marginal slope at eta {eta_mean}"),
             );
         }
-    }
-
-    /// gam#3560: on the sigma-point rule the survival band is the image of the
-    /// index interval under the decreasing survival map, read from the nodes'
-    /// cumulative hazards. A cell every node puts at `S = 1` is that point, and a
-    /// cell split between the rail and the interior is refused by name.
-    #[test]
-    fn sigma_point_survival_band_is_the_image_of_the_index_interval_3560() {
-        let level = 0.95;
-        let z = gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level)
-            .expect("normal quantile");
-        for (eta_mean, near_upper_rail) in [(-2.5, true), (2.5, false)] {
-            let mut cell = SurvivalIndexCell::EMPTY;
-            let mut survival = PosteriorMoment::EMPTY;
-            for eta in [eta_mean - 1.0, eta_mean + 1.0] {
-                let cumulative_hazard = -signed_probit_logcdf_and_mills_ratio(-eta).0;
-                let value = probit_index(cumulative_hazard)
-                    .expect("index")
-                    .expect("an interior survival has a finite index");
-                cell.moment.merge(0.5, PosteriorMoment::point(value));
-                cell.resolved = true;
-                survival.merge(0.5, PosteriorMoment::point(probit_survival(eta)));
-            }
-            let band = cell.band(z, (0, 0)).expect("sigma-point band");
-            assert_skewed_band_against_clamp(
-                band,
-                survival,
-                z,
-                (0.0, 1.0),
-                near_upper_rail,
-                &format!("sigma point at eta {eta_mean}"),
-            );
-        }
-        let origin = SurvivalIndexCell {
-            at_one: true,
-            ..SurvivalIndexCell::EMPTY
-        };
-        assert_eq!(
-            origin
-                .band(z, (0, 0))
-                .expect("a point mass at S = 1"),
-            (1.0, 1.0)
-        );
-        let split = SurvivalIndexCell {
-            resolved: true,
-            at_one: true,
-            ..SurvivalIndexCell::EMPTY
-        };
-        assert!(
-            split
-                .band(z, (0, 0))
-                .is_err(),
-            "a cell split between the rail and the interior has no normal index law"
-        );
     }
 }

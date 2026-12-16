@@ -509,8 +509,6 @@ impl<'a> LogHazardModel<'a> {
         let shape = plugin.survival.dim();
         let mut moments = SurvivalPosteriorMoments::zeros(shape.0, shape.1);
         moments.survival.fill(PosteriorMoment::point(1.0));
-        // Only whether the hazard is zero is read, where the survival itself underflows.
-        moments.hazard_mean.assign(&plugin.hazard);
         let mut band = band_level.map(|_| Array2::from_elem(shape, (1.0, 1.0)));
         let z = band_level
             .map(|level| gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level))

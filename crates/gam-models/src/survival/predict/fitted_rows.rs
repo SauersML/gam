@@ -8,7 +8,6 @@ use ndarray::ArrayView1;
 use super::latent_window::LatentWindows;
 use super::*;
 use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
-use crate::survival::construction::replay_slope_follow_up_designs;
 
 /// An affine block at each row's entry and exit, and its time derivative at the exit.
 pub struct EntryExitBlock {
@@ -124,9 +123,9 @@ pub fn fitted_survival_rows(
         SurvivalLikelihoodMode::LocationScale => FittedSurvivalBlocks::LocationScale(
             LocationScaleModel::new(req)?.fitted_rows(&entry, &exit)?,
         ),
-        SurvivalLikelihoodMode::MarginalSlope => {
-            FittedSurvivalBlocks::MarginalSlope(marginal_slope_rows(req, &entry, &exit)?)
-        }
+        SurvivalLikelihoodMode::MarginalSlope => FittedSurvivalBlocks::MarginalSlope(
+            MarginalSlopeModel::new(req)?.fitted_rows(&entry, &exit)?,
+        ),
         SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => {
             FittedSurvivalBlocks::Latent(LatentWindows::new(req)?.fitted_rows(req)?)
         }
@@ -134,60 +133,5 @@ pub fn fitted_survival_rows(
     Ok(FittedSurvivalRows {
         entry_at_origin: entry.map(|entry| *entry <= ENTRY_AT_ORIGIN_THRESHOLD),
         blocks,
-    })
-}
-
-fn marginal_slope_rows(
-    req: &SurvivalPredictRequest<'_>,
-    entry: &Array1<f64>,
-    exit: &Array1<f64>,
-) -> Result<MarginalSlopeRows, SurvivalPredictError> {
-    let model = req.model;
-    let missing = |what: &str| SurvivalPredictError::MissingFitMetadata {
-        reason: format!("saved survival marginal-slope model is missing its {what}"),
-    };
-    let mut time = TimeDesign::of_model(model, SurvivalLikelihoodMode::MarginalSlope, None)?
-        .window(entry, exit)?;
-    if let Some(wiggle) = &model.beta_baseline_timewiggle {
-        let zeros = DesignMatrix::from(Array2::<f64>::zeros((exit.len(), wiggle.len())));
-        time.append(zeros.clone(), zeros.clone(), zeros)?;
-    }
-    let (marginal, marginal_offset) = covariate_block(
-        req,
-        &model.resolved_termspec,
-        "resolved_termspec",
-        req.primary_offset,
-    )?;
-    let (slope, slope_offset) = covariate_block(
-        req,
-        &model.resolved_slopespec().cloned(),
-        "resolved_slopespec",
-        req.noise_offset,
-    )?;
-    let slope_offset =
-        slope_offset + model.baseline_slope.ok_or_else(|| missing("slope baseline"))?;
-    let (slope, slope_follow_up) = match &model.slope_time_basis {
-        None => (slope, None),
-        Some(basis) => {
-            let replay = replay_slope_follow_up_designs(entry, exit, basis, &slope)?;
-            (replay.exit, Some((replay.entry, replay.derivative_exit)))
-        }
-    };
-    let score = model.z_column().ok_or_else(|| missing("score column"))?;
-    Ok(MarginalSlopeRows {
-        time,
-        marginal,
-        marginal_offset,
-        slope,
-        slope_follow_up,
-        slope_offset,
-        score: req.data.column(resolve_role_col(req.col_map, score, "z")?).to_owned(),
-        local_law_conditioning:
-            crate::inference::predict_input::build_marginal_slope_local_auxiliary_matrix(
-                model,
-                req.data,
-                req.col_map,
-            )
-            .map_err(|error| error.to_string())?,
     })
 }

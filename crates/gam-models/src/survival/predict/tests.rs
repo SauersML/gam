@@ -1,127 +1,27 @@
+use super::marginal_slope::cell_node_moments;
 use super::*;
 use crate::bms::LatentMeasureKind;
 use crate::coefficient_law::{CoefficientLaw, FunctionalScale, Functionals};
 use crate::inference::model::SavedLatentZNormalization;
+use crate::inference::predict_io::{
+    BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
+};
 use crate::probability::{normal_cdf, normal_pdf};
 
+/// gam#4086: a functional that is constant over the nodes has zero posterior variance at any node
+/// count. The raw `E f² − (E f)²` of the same nodes cancels to a negative number.
 #[test]
-fn competing_risks_covariance_mode_selects_exact_requested_matrix() {
-    let conditional = ndarray::array![[1.0, 0.2], [0.2, 2.0]];
-    let corrected = ndarray::array![[1.5, 0.4], [0.4, 3.0]];
-
-    let selected_conditional = select_survival_prediction_covariance(
-        Some(&conditional),
-        Some(&corrected),
-        InferenceCovarianceMode::Conditional,
-    )
-    .expect("conditional covariance");
-    let selected_corrected = select_survival_prediction_covariance(
-        Some(&conditional),
-        Some(&corrected),
-        InferenceCovarianceMode::SmoothingCorrected,
-    )
-    .expect("smoothing-corrected covariance");
-
-    assert_eq!(selected_conditional, &conditional);
-    assert_eq!(selected_corrected, &corrected);
-}
-
-#[test]
-fn competing_risks_smoothing_covariance_never_falls_back() {
-    let conditional = ndarray::array![[1.0]];
-    let error = select_survival_prediction_covariance(
-        Some(&conditional),
-        None,
-        InferenceCovarianceMode::SmoothingCorrected,
-    )
-    .expect_err("a corrected request must not substitute conditional covariance");
-    assert_eq!(
-        error.to_string(),
-        "fit result does not contain smoothing-corrected covariance"
-    );
-}
-
-#[test]
-fn posterior_quadrature_second_moment_honors_cross_coordinate_covariance() {
-    let posterior_mean = ndarray::array![0.4, -0.2];
-    let covariance = ndarray::array![[0.9, 0.35], [0.35, 0.6]];
-    let mut functional = Array2::from_elem((1, 1), PosteriorMoment::EMPTY);
-    let mut recovered_cross_covariance = 0.0_f64;
-
-    for_each_survival_posterior_node(&posterior_mean, &covariance, |node, weight| {
-        functional[[0, 0]].merge(weight, PosteriorMoment::point(node[0] + 2.0 * node[1]));
-        recovered_cross_covariance +=
-            weight * (node[0] - posterior_mean[0]) * (node[1] - posterior_mean[1]);
-        Ok(())
-    })
-    .expect("joint posterior quadrature");
-
-    let expected_mean = posterior_mean[0] + 2.0 * posterior_mean[1];
-    let expected_variance =
-        covariance[[0, 0]] + 4.0 * covariance[[1, 1]] + 4.0 * covariance[[0, 1]];
-    assert!((functional[[0, 0]].mean() - expected_mean).abs() <= 1e-12);
-    assert!((recovered_cross_covariance - covariance[[0, 1]]).abs() <= 1e-12);
-
-    let standard_error = posterior_standard_errors(&functional, "joint-covariance witness")
-        .expect("posterior standard error");
-    assert!((standard_error[[0, 0]].powi(2) - expected_variance).abs() <= 1e-11);
-}
-
-#[test]
-fn posterior_quadrature_zero_covariance_has_zero_standard_error() {
-    let posterior_mean = ndarray::array![0.25, -0.75];
-    let covariance = Array2::<f64>::zeros((2, 2));
-    let mut functional = Array2::from_elem((1, 1), PosteriorMoment::EMPTY);
-    let mut node_count = 0usize;
-
-    for_each_survival_posterior_node(&posterior_mean, &covariance, |node, weight| {
-        functional[[0, 0]].merge(weight, PosteriorMoment::point(node[0].exp() + node[1].sin()));
-        node_count += 1;
-        Ok(())
-    })
-    .expect("rank-zero posterior quadrature");
-
-    assert_eq!(node_count, 1, "rank-zero covariance has one exact node");
-    let standard_error = posterior_standard_errors(&functional, "rank-zero witness")
-        .expect("rank-zero posterior standard error");
-    assert_eq!(standard_error[[0, 0]], 0.0);
-}
-
-/// gam#4086: a functional that is constant over the sigma points has zero
-/// posterior variance at any rank. The raw `E f² − (E f)²` of the same
-/// nodes cancels to a negative number beyond `128·eps` at rank 530, which
-/// the removed round-off gate refused as a numerical failure; the centred
-/// moments give exactly zero.
-#[test]
-fn posterior_quadrature_constant_functional_has_exactly_zero_standard_error_at_high_rank() {
-    let rank = 530;
-    let posterior_mean = Array1::<f64>::zeros(rank);
-    let covariance = Array2::<f64>::eye(rank);
-    let mut functional = Array2::from_elem((1, 1), PosteriorMoment::EMPTY);
-    let mut raw_first = 0.0_f64;
-    let mut raw_second = 0.0_f64;
-    let mut node_count = 0usize;
-
-    for_each_survival_posterior_node(&posterior_mean, &covariance, |_, weight| {
-        let value = 1.0_f64;
-        functional[[0, 0]].merge(weight, PosteriorMoment::point(value));
-        raw_first += weight * value;
-        raw_second += weight * value * value;
-        node_count += 1;
-        Ok(())
-    })
-    .expect("rank-530 posterior quadrature");
-
-    assert_eq!(node_count, 2 * rank);
-    assert!(
-        raw_second - raw_first * raw_first < -128.0 * f64::EPSILON,
-        "the raw moments no longer witness the cancellation: {:e}",
-        raw_second - raw_first * raw_first
-    );
-    assert_eq!(functional[[0, 0]].mean(), 1.0);
-    let standard_error = posterior_standard_errors(&functional, "constant witness")
-        .expect("a constant functional's posterior standard error");
-    assert_eq!(standard_error[[0, 0]], 0.0);
+fn a_constant_functional_has_exactly_zero_spread_at_many_nodes_4086() {
+    let nodes = 1060;
+    let weight = 1.0 / nodes as f64;
+    let mut moment = PosteriorMoment::EMPTY;
+    let mut raw = 0.0_f64;
+    for _ in 0..nodes {
+        moment.merge(weight, PosteriorMoment::point(1.0));
+        raw += weight;
+    }
+    assert!(raw - raw * raw < -128.0 * f64::EPSILON, "the raw moments no longer cancel: {raw}");
+    assert_eq!((moment.mean(), moment.variance()), (1.0, 0.0));
 }
 
 /// The pairwise merge is the exact weighted mean and centred second moment
@@ -218,55 +118,34 @@ fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
     let b = 0.65;
     let q_t = 0.31;
     let b_t = 0.22;
-    let input_at = |q_value: f64, b_value: f64| PredictInput {
-        design: DesignMatrix::from(ndarray::array![[q_value]]),
+    let input = PredictInput {
+        design: DesignMatrix::from(ndarray::array![[q]]),
         offset: ndarray::array![0.0],
-        design_noise: Some(DesignMatrix::from(ndarray::array![[b_value]])),
+        design_noise: Some(DesignMatrix::from(ndarray::array![[b]])),
         offset_noise: Some(ndarray::array![0.0]),
         auxiliary_scalar: Some(ndarray::array![z]),
         auxiliary_matrix: None,
     };
-
-    let (eta, eta_t) = predictor
-        .predict_eta_and_time_tangent(
-            &input_at(q, b),
-            &ndarray::array![q_t],
-            &ndarray::array![b_t],
-        )
-        .expect("saved value+tangent replay");
+    let kernel = predictor.anchored_row_kernels(&input).expect("row kernel").remove(0);
+    let (eta, by_q, by_b) = kernel.eta_and_partials(q, b).expect("index and partials");
+    let eta_t = by_q * q_t + by_b * b_t;
     let step = 1e-6;
-    let eta_plus = predictor
-        .predict_eta_and_time_tangent(
-            &input_at(q + step * q_t, b + step * b_t),
-            &ndarray::array![0.0],
-            &ndarray::array![0.0],
-        )
-        .expect("positive saved replay")
-        .0[0];
-    let eta_minus = predictor
-        .predict_eta_and_time_tangent(
-            &input_at(q - step * q_t, b - step * b_t),
-            &ndarray::array![0.0],
-            &ndarray::array![0.0],
-        )
-        .expect("negative saved replay")
-        .0[0];
-    let eta_t_fd = (eta_plus - eta_minus) / (2.0 * step);
+    let at = |s: f64| kernel.eta(q + s * q_t, b + s * b_t).expect("index along follow-up");
+    let eta_t_fd = (at(step) - at(-step)) / (2.0 * step);
     assert!(
-        (eta_t[0] - eta_t_fd).abs() <= 2e-9 * (1.0 + eta_t_fd.abs()),
-        "complete saved eta tangent {} != centered FD {eta_t_fd}",
-        eta_t[0]
+        (eta_t - eta_t_fd).abs() <= 2e-9 * (1.0 + eta_t_fd.abs()),
+        "complete saved eta tangent {eta_t} != centered FD {eta_t_fd}"
     );
 
     let eta_q = (1.0_f64 + b * b).sqrt();
     let omitted_slope_chain = eta_q * q_t;
     assert!(
-        (eta_t[0] - omitted_slope_chain).abs() > 0.1,
+        (eta_t - omitted_slope_chain).abs() > 0.1,
         "fixture must detect omission of eta_b*b_t"
     );
-    let (_, analytic_hazard) = probit_survival_hazard_components(eta[0], eta_t[0])
+    let (_, analytic_hazard) = probit_survival_hazard_components(eta, eta_t)
         .expect("positive analytic hazard");
-    let (_, fd_hazard) = probit_survival_hazard_components(eta[0], eta_t_fd)
+    let (_, fd_hazard) = probit_survival_hazard_components(eta, eta_t_fd)
         .expect("positive finite-difference hazard");
     assert!(
         (analytic_hazard - fd_hazard).abs() <= 2e-9 * (1.0 + fd_hazard.abs()),
@@ -403,7 +282,7 @@ fn exact_anchor_node_density_is_the_derivative_of_the_posterior_survival_3026() 
                 let sd = var_v_given_q.max(0.0).sqrt();
                 (v_mean * normal_cdf(v_mean / sd) + sd * normal_pdf(v_mean / sd)) / t
             };
-            let moments = exact_anchor_node_moments(q, 1.0, 0.0, [rate, 0.0]);
+            let moments = cell_node_moments(q, [1.0, 0.0], [rate, 0.0]);
             survival += weight * moments.survival.mean();
             density += weight * moments.density;
         }
@@ -1185,8 +1064,18 @@ fn fitted_model(
     formula: &str,
     config: &crate::fit_orchestration::FitConfig,
 ) -> (SavedModel, HashMap<String, usize>, Vec<String>) {
-    let columns = ["entry", "time", "event", "x"].map(str::to_string);
-    let headers = columns[columns.len() - records[0].len()..].to_vec();
+    let columns = ["entry", "time", "event", "x"];
+    fitted_table(&columns[columns.len() - records[0].len()..], records, formula, config)
+}
+
+/// A model fitted to `records` of `columns`.
+fn fitted_table(
+    columns: &[&str],
+    records: Vec<csv::StringRecord>,
+    formula: &str,
+    config: &crate::fit_orchestration::FitConfig,
+) -> (SavedModel, HashMap<String, usize>, Vec<String>) {
+    let headers = columns.iter().map(|name| name.to_string()).collect();
     let data = gam_data::encode_recordswith_inferred_schema(headers, records)
         .expect("encode the survival fixture");
     let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
@@ -1204,6 +1093,27 @@ fn record(time: f64, event: u8, x: f64) -> csv::StringRecord {
         event.to_string(),
         format!("{x:.17e}"),
     ])
+}
+
+/// `model` with the joint coefficient vector `coefficients`.
+fn with_coefficients(model: &SavedModel, coefficients: &Array1<f64>) -> SavedModel {
+    let mut model = model.clone();
+    let payload = &mut *model;
+    let fit = payload.fit_result.as_mut().expect("saved fit");
+    fit.beta.assign(coefficients);
+    let mut start = 0;
+    for block in &mut fit.blocks {
+        let end = start + block.beta.len();
+        block.beta.assign(&coefficients.slice(s![start..end]));
+        start = end;
+    }
+    assert_eq!(start, coefficients.len());
+    if let (Some(wiggle), Some(time)) =
+        (&mut payload.beta_baseline_timewiggle, fit.block_by_role(BlockRole::Time))
+    {
+        *wiggle = time.beta.slice(s![time.beta.len() - wiggle.len()..]).to_vec();
+    }
+    model
 }
 
 /// 4000 draws of a saved fit's cone-truncated coefficient posterior by exact Hamiltonian dynamics
@@ -1289,14 +1199,13 @@ fn cone_draws(
                     z = moved;
                     if time < left {
                         let row = cone.row(wall);
-                        velocity.scaled_add(-2.0 * row.dot(&velocity) / row.dot(&row), &row);
+                        let reflection = -2.0 * row.dot(&velocity) / row.dot(&row);
+                        velocity.scaled_add(reflection, &row);
                     }
                     left -= time;
                 }
                 if leg > 5 * LEGS_PER_DRAW && leg % LEGS_PER_DRAW == 0 {
-                    let draw =
-                        saved_model_with_survival_coefficients(model, &(&center + &factor.dot(&z)))
-                            .expect("draw model");
+                    let draw = with_coefficients(model, &(&center + &factor.dot(&z)));
                     kept.push(surfaces(&draw));
                 }
             }
@@ -1526,6 +1435,178 @@ fn royston_parmar_posterior_mean_integrates_the_cone_truncated_law_3575() {
         let sd = covariance[[j, j]].sqrt();
         assert!((moment.mean() - corrected.mean()[j]).abs() <= 4.0e-2 * sd, "mean {j}");
         assert!((moment.variance().sqrt() - sd).abs() <= 4.0e-2 * sd, "spread {j}");
+    }
+}
+
+/// `count` scores `1 + 2g` whose standard scores `g` are the normal quantiles of a regular grid, in
+/// an order unrelated to the rows.
+fn regular_scores(count: usize) -> Vec<f64> {
+    (0..count)
+        .map(|row| {
+            let rank = (row * 89) % count;
+            let quantile = gam_math::probability::standard_normal_quantile(
+                (rank as f64 + 0.5) / count as f64,
+            );
+            1.0 + 2.0 * quantile.expect("a normal quantile")
+        })
+        .collect()
+}
+
+fn text_record(values: &[f64]) -> csv::StringRecord {
+    values.iter().map(|value| format!("{value:.17e}")).collect()
+}
+
+/// The slope offset and the score of a marginal-slope model are given on the axis of the score as
+/// recorded, and the fit reads the score standardized. The likelihood rows and the prediction both
+/// read `b = w·β + b₀ + sd·offset` and `η = √(1 + b²)·q + b·(z − m)/sd`. The rows took the offset
+/// without its factor, so leave-one-out scored a different model from the fitted one.
+#[test]
+fn marginal_slope_rows_and_predictions_read_the_fitted_index() {
+    let mut rng = Lcg3038(0x3477);
+    let scores = regular_scores(300);
+    let records = scores
+        .iter()
+        .map(|&z| {
+            let (x, offset) = (rng.normal(), 0.2 * rng.normal());
+            let (slope, score) = (0.4 + 2.0 * offset, (z - 1.0) / 2.0);
+            // `Φ(−η(T))` is uniform at the event, with `q = log t − 0.3x`.
+            let index = (rng.normal() - slope * score) / (1.0 + slope * slope).sqrt();
+            let (event, censor) = ((index + 0.3 * x).exp(), (2.0 * rng.unit()).exp());
+            text_record(&[event.min(censor), f64::from(event <= censor), x, z, offset])
+        })
+        .collect::<Vec<_>>();
+    let (model, col_map, headers) = fitted_table(
+        &["time", "event", "x", "z", "o"],
+        records.clone(),
+        "Surv(time, event) ~ x",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("marginal-slope".to_string()),
+            slope_formula: Some("1".to_string()),
+            z_column: Some("z".to_string()),
+            noise_offset_column: Some("o".to_string()),
+            baseline_target: "weibull".to_string(),
+            time_num_internal_knots: 3,
+            ..Default::default()
+        },
+    );
+    assert!(
+        matches!(model.latent_measure, Some(LatentMeasureKind::StandardNormal))
+            && model.latent_z_conditional_calibration.is_none(),
+        "the fixture's score is standard normal and unrelated to x"
+    );
+    let data = Array2::from_shape_fn((records.len(), 5), |(row, column)| {
+        records[row][column].parse::<f64>().expect("a number")
+    });
+    let (offset, zeros) = (data.column(4).to_owned(), Array1::zeros(data.nrows()));
+    let request = SurvivalPredictRequest {
+        model: &model,
+        data: data.view(),
+        col_map: &col_map,
+        training_headers: Some(&headers),
+        primary_offset: &zeros,
+        noise_offset: &offset,
+        time_grid: None,
+        with_uncertainty: false,
+        estimand: SurvivalPredictEstimand::Plugin,
+    };
+    let FittedSurvivalBlocks::MarginalSlope(rows) =
+        fitted_survival_rows(&request).expect("likelihood rows").blocks
+    else {
+        panic!("a marginal-slope model has marginal-slope rows");
+    };
+    let scale = model.latent_z_normalization.expect("score normalization");
+    assert!((scale.sd - 2.0).abs() < 0.1 && (scale.mean - 1.0).abs() < 0.1, "{scale:?}");
+    let baseline = model.baseline_slope.expect("slope baseline");
+    let fit = saved_fit_result(&model).expect("saved fit");
+    let predicted = predict_survival(request, InferenceCovarianceMode::Conditional)
+        .expect("plug-in prediction")
+        .linear_predictor;
+    let level = &rows.time.at(fit.blocks[0].beta.view())[1]
+        + &rows.marginal.dot(&fit.blocks[1].beta)
+        + &rows.marginal_offset;
+    let slope = rows.slope.dot(&fit.blocks[2].beta) + &rows.slope_offset;
+    for row in 0..data.nrows() {
+        let want = scale.sd * offset[row] + baseline;
+        assert!((rows.slope_offset[row] - want).abs() <= 1e-12 * (1.0 + want.abs()), "row {row}");
+        let (q, b) = (level[row], slope[row]);
+        let index = (1.0 + b * b).sqrt() * q + b * (data[[row, 3]] - scale.mean) / scale.sd;
+        assert!(
+            (predicted[row] - index).abs() <= 1e-10 * (1.0 + index.abs()),
+            "row {row}: predicted index {} against {index}",
+            predicted[row]
+        );
+    }
+}
+
+/// A marginal-slope fit whose monotone baseline has a flat segment pins time coefficients on their
+/// bound. Its surfaces integrate the truncated law, as every other survival family's do, and not the
+/// normal law of the same mean and covariance.
+#[test]
+fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
+    // Events early and late, with subjects censored across the gap between them.
+    let mut rng = Lcg3038(0x2765);
+    let records = regular_scores(300)
+        .into_iter()
+        .map(|z| {
+            let early = rng.normal() < -0.3 * (z - 1.0);
+            let event = if early { 0.1 + 0.2 * rng.unit() } else { 8.0 + 4.0 * rng.unit() };
+            let censor = if rng.unit() < 0.3 { 0.3 + 7.7 * rng.unit() } else { 15.0 };
+            text_record(&[event.min(censor), f64::from(event <= censor), z])
+        })
+        .collect();
+    let (model, col_map, headers) = fitted_table(
+        &["time", "event", "z"],
+        records,
+        "Surv(time, event) ~ 1",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("marginal-slope".to_string()),
+            slope_formula: Some("1".to_string()),
+            z_column: Some("z".to_string()),
+            ..Default::default()
+        },
+    );
+    let frame = ndarray::array![[1.0, 0.0, -2.0], [1.0, 0.0, 1.0], [1.0, 0.0, 4.0]];
+    let zeros = Array1::<f64>::zeros(frame.nrows());
+    let times = [0.15, 0.25, 1.0, 4.0, 9.0, 11.0];
+    let request = SurvivalPredictRequest {
+        model: &model,
+        data: frame.view(),
+        col_map: &col_map,
+        training_headers: Some(&headers),
+        primary_offset: &zeros,
+        noise_offset: &zeros,
+        time_grid: Some(&times),
+        with_uncertainty: true,
+        estimand: SurvivalPredictEstimand::PosteriorMean,
+    };
+    let published = predict_survival(request, InferenceCovarianceMode::Conditional)
+        .expect("the posterior-mean surfaces integrate the truncated law");
+    let cells = published.survival.len();
+    let draws = cone_draws(&model, 0x5eed_2765, |draw| {
+        let law = predict_survival_coefficient_law(SurvivalPredictRequest {
+            model: draw,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+            ..request
+        })
+        .expect("the survival law at a feasible coefficient vector");
+        let density = &law.survival * &law.hazard;
+        law.survival.iter().chain(&density).copied().collect()
+    });
+    let flat = |surface: &Array2<f64>| surface.iter().copied().collect::<Vec<_>>();
+    let survival: Vec<_> = draws.iter().map(|draw| draw[..cells].to_vec()).collect();
+    let spread = published.survival_se.as_ref().expect("survival SE");
+    moments_match_draws(&survival, &flat(&published.survival), &flat(spread))
+        .expect("the published moments are those of the truncated law");
+    let count = draws.len() as f64;
+    for (cell, density) in (&published.survival * &published.hazard).iter().enumerate() {
+        let values = || draws.iter().map(|draw| draw[cells + cell]);
+        let mean = values().sum::<f64>() / count;
+        let sd = (values().map(|f| (f - mean).powi(2)).sum::<f64>() / count).sqrt();
+        assert!(
+            (density - mean).abs() <= (4.0 / count.sqrt() + 4.0e-2) * sd,
+            "cell {cell}: density {density} against Monte Carlo {mean} (sd {sd})"
+        );
     }
 }
 

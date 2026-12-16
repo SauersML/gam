@@ -306,16 +306,16 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
     let (eta, _) = predictor
         .final_eta_and_gradient_from_theta(&input, &predictor.theta(), true)
         .expect("local empirical prediction");
-    let (chain_eta, eta_q) = predictor
-        .predict_eta_and_time_tangent(&input, &Array1::ones(2), &Array1::zeros(2))
-        .expect("local empirical q tangent");
+    let kernels = predictor.anchored_row_kernels(&input).expect("local empirical row kernels");
 
     for (row, grid) in grids.iter().enumerate() {
         let expected_intercept = empirical_intercept(0.2, 0.9, 1.0, &grid.nodes, &grid.weights)
             .expect("expected empirical intercept");
         assert!((eta[row] - expected_intercept).abs() <= 1e-10);
-        assert!((chain_eta[row] - eta[row]).abs() <= 1e-12);
-        assert!(eta_q[row].is_finite() && eta_q[row] > 0.0);
+        let (chain_eta, eta_q, _) =
+            kernels[row].eta_and_partials(0.2, 0.9).expect("local empirical q tangent");
+        assert!((chain_eta - eta[row]).abs() <= 1e-12);
+        assert!(eta_q.is_finite() && eta_q > 0.0);
     }
 }
 
@@ -466,8 +466,8 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
 /// although the root was correct to every representable digit (gam#2932). Both
 /// production kernels must accept them: `final_eta_and_gradient_from_theta`,
 /// which `final_eta_from_theta` and the #1049 Laplace-draw path map every draw
-/// through, and `predict_eta_and_time_tangent`, which the survival
-/// marginal-slope prediction replays. Every row is predicted on its own so that
+/// through, and `AnchoredRowKernel::eta_and_partials`, which the survival
+/// marginal-slope prediction evaluates. Every row is predicted on its own so that
 /// every refusal is reported; each accepted root is checked against an
 /// independent bisection of `Σ wᵢ Φ(a + s·b·zᵢ) = μ★` in linear space; and
 /// wherever the fit's own tolerance is attainable the production row must carry
@@ -532,10 +532,11 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
                 .expect("probit link map");
             let target_mu = marginal.mu;
             let production = predictor.final_eta_and_gradient_from_theta(&input, &theta, false);
-            let replay =
-                predictor.predict_eta_and_time_tangent(&input, &Array1::ones(1), &Array1::zeros(1));
+            let replay = predictor
+                .anchored_row_kernels(&input)
+                .and_then(|kernels| kernels[0].eta_and_partials(q, b));
             let (eta, chain_eta) = match (production, replay) {
-                (Ok((eta, _)), Ok((chain_eta, _))) => (eta[0], chain_eta[0]),
+                (Ok((eta, _)), Ok((chain_eta, _, _))) => (eta[0], chain_eta),
                 (production, replay) => {
                     let reason = [production.err(), replay.err()]
                         .into_iter()

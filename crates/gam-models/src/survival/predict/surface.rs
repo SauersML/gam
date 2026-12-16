@@ -470,8 +470,6 @@ pub(super) fn integrate_family<C: Sync, T: Send + Sync>(
 ) -> Result<SurvivalPosteriorMoments, SurvivalPredictError> {
     let (rows, columns) = plugin.survival.dim();
     let mut moments = SurvivalPosteriorMoments::zeros(rows, columns);
-    // Only whether the hazard is zero is read, where the survival itself underflows.
-    moments.hazard_mean.assign(&plugin.hazard);
     let mut band = band_level.map(|_| Array2::from_elem((rows, columns), (1.0, 1.0)));
     // Of the density only the mean is published, as the numerator of the hazard.
     let mut scales = [FunctionalScale::Bounded, FunctionalScale::Unbounded].repeat(columns);
