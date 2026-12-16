@@ -291,7 +291,8 @@ gamfit.fit(df, "claim ~ te(age, year)", family="tweedie(p=1.5)", link="log")
 ```
 
 `negative_binomial_theta` / `--negative-binomial-theta` fixes the
-negative-binomial size parameter when a constant-size model is desired.
+negative-binomial size parameter when a constant-size model is desired. A
+`noise_formula` models that parameter, so the two together are refused.
 
 ### Student-t
 

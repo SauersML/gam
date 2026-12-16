@@ -361,7 +361,7 @@ pub(super) fn reject_too_few_rows_for_formula(
 /// fields, so without this check the fit would run with the default flat
 /// smoothing-parameter prior while the caller believes the requested prior was
 /// used.
-pub(super) fn reject_unrealized_precision_priors(
+pub(crate) fn reject_unrealized_precision_priors(
     config: &FitConfig,
     model: &str,
     realizes_penalty_block_priors: bool,

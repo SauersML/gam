@@ -3277,6 +3277,13 @@ fn build_formula_design_for_multinomial(
         .and_then(|()| {
             crate::fit_orchestration::reject_survival_only_config_for_nonsurvival(config)
         })
+        .and_then(|()| {
+            crate::fit_orchestration::reject_unrealized_precision_priors(
+                config,
+                "the multinomial family",
+                false,
+            )
+        })
         .map_err(|err| EstimationError::InvalidInput(err.to_string()))?;
     // The softmax link is fixed and has no deviation to fit, so every link
     // spelling and a `linkwiggle(...)` are refused here, for every frontend,
@@ -3426,6 +3433,11 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
     }
     if config.expectile_tau.is_some() {
         crate::bail_invalid_estim!("expectile_tau requires the expectile family");
+    }
+    if config.negative_binomial_theta.is_some() {
+        crate::bail_invalid_estim!(
+            "negative_binomial_theta requires the negative-binomial family"
+        );
     }
     if config.firth {
         crate::bail_invalid_estim!(

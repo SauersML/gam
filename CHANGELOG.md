@@ -21,8 +21,10 @@
 - **More settings a fit would ignore are refused.** Each of these fitted a different model than
   asked: coefficient groups or precision priors beside `bounded()` or a link wiggle; a family
   beside a `Surv(...)` response other than `royston-parmar` and `survival`; another family, or
-  `firth`, beside `slope_formula` or `z_column`; survival settings or `timewiggle(...)` beside
-  `family="multinomial"`; and a warm start on a route that reads none.
+  `firth`, beside `slope_formula` or `z_column`; survival settings, `timewiggle(...)`, coefficient
+  groups or precision priors beside `family="multinomial"`; `negative_binomial_theta` anywhere but
+  in a standard negative-binomial fit, also beside a `noise_formula`, which models that parameter;
+  and a warm start on a route that reads none.
 
 - **A survival setting the fit does not read is refused.** These were accepted and ignored: a
   residual distribution (`survival_distribution` or `survmodel(distribution=...)`) outside a
