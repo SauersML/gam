@@ -69,7 +69,8 @@ pub fn project_to_model_schema(
     source: &EncodedDataset,
 ) -> Result<EncodedDataset, ModelFrameError> {
     let consumable = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
-    project_columns(model, source, &consumable)
+    let required = model.prediction_required_columns().map_err(ModelFrameError::Other)?;
+    project_columns(model, source, &required, &consumable)
 }
 
 /// [`project_to_model_schema`] for a reader of the observed likelihood (a posterior sample, the
@@ -80,18 +81,7 @@ pub fn project_observed_to_model_schema(
 ) -> Result<EncodedDataset, ModelFrameError> {
     let mut consumable = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
     consumable.extend(model.diagnostic_extra_columns().map_err(ModelFrameError::Other)?);
-    project_columns(model, source, &consumable)
-}
-
-fn project_columns(
-    model: &FittedModel,
-    source: &EncodedDataset,
-    consumable: &BTreeSet<String>,
-) -> Result<EncodedDataset, ModelFrameError> {
-    let required = model
-        .prediction_required_columns()
-        .map_err(ModelFrameError::Other)?;
-    let consumable = prediction_consumable_columns(model).map_err(ModelFrameError::Other)?;
+    let required = model.prediction_required_columns().map_err(ModelFrameError::Other)?;
     project_columns(model, source, &required, &consumable)
 }
 
