@@ -1,9 +1,19 @@
 ## Unreleased
 
-- **A default smooth keeps growing when its first basis is far too small** (gam#3993). The best
-  smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a
-  larger basis was then skipped. One row with a covariate value far from all others could leave
-  the whole curve nearly straight.
+- **A default `s(x)` goes straight to the size its data ask for** (gam#4595). It used to double its
+  knots level by level with a refit each time, and gave up at the first level that brought nothing,
+  which could miss a fast wave altogether. Now every size is compared on the working data of the
+  fit at hand, and the smooth is refitted at the smallest one with the best evidence.
+
+- **A default tensor smooth grows only along the covariates that need it.** `te(x, z)` used to
+  double the knots of all covariates at once, which multiplies its coefficients by four each time.
+  Each covariate is now refined alone first, and all of them together only when none helps alone
+  and the residuals still show structure.
+
+- **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
+  a fit recorded no error for its criterion, so it was never compared with a larger basis and
+  stayed at its first, coarse one. `te(x, z)` on data of `x * sin(z)` could miss most of the
+  surface, and one row far from all others could leave a whole curve nearly straight.
 
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also

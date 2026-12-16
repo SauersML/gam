@@ -154,7 +154,7 @@ pub use result_types::{
     FitOptions, FittedBlock,
     FittedLinkState, IdentifiedCoefficientSubspace, IdentifiedRankConstancy,
     InferenceCovarianceMode, FaceProbe, FaceSearch, FaceValue,
-    NEGLIGIBLE_MOVE, NO_CRITERION_AT_EXACT_FIT,
+    NO_CRITERION_AT_EXACT_FIT,
     NewtonPolishRail, NewtonPolishRecord,
     CriterionErrorBound, OuterCriterionCertificate,
     FacePositivityRoute, RailFaceKind,

@@ -13,8 +13,16 @@
 //! so every call site is untouched.
 
 use super::*;
-use crate::model_types::NEGLIGIBLE_MOVE;
 use ndarray::ShapeBuilder;
+
+/// The move of a curve below which two fits are the same fit: a share of the
+/// mean posterior variance of the curve. A fit that stays short of another by
+/// this move adds it to its mean squared error: `√1.02 − 1 = 1 %` in root mean
+/// square, and `1.96·φ(1.96)·0.02 = 0.23` points of a 95 % interval's coverage.
+/// Where a shift of the strengths makes the move, it also changes the posterior
+/// variance itself, to first order in the shift where the move is second: by
+/// 5 to 7 % for one smooth at its optimum, 0.6 to 0.8 points of coverage.
+const NEGLIGIBLE_MOVE: f64 = 0.02;
 
 impl<'a> RemlState<'a> {
     /// Adaptive, block-local Laplace-to-sampling fallback for the inner

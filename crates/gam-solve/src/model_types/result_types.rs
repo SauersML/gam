@@ -1407,14 +1407,6 @@ pub struct CriterionErrorBound {
     pub value_band: f64,
 }
 
-impl CriterionErrorBound {
-    /// The reported value's error below its exact minimum is at most
-    /// `value_band`; above it, at most `decrease_left + value_band`.
-    pub fn above_minimum(&self) -> f64 {
-        self.decrease_left + self.value_band
-    }
-}
-
 /// The Newton polish a mint took before certifying (#2954).
 ///
 /// The mint's Newton-decrement verdict is stricter than any search stop, so the
@@ -2019,15 +2011,6 @@ pub struct FitOptions {
     /// basis of another size shares and the normalized `λ` does not.
     pub start_log_strengths: Option<Vec<f64>>,
 }
-
-/// The move of a curve below which two fits are the same fit: a share of the
-/// mean posterior variance of the curve. A fit that stays short of another by
-/// this move adds it to its mean squared error: `√1.02 − 1 = 1 %` in root mean
-/// square, and `1.96·φ(1.96)·0.02 = 0.23` points of a 95 % interval's coverage.
-/// Where a shift of the strengths makes the move, it also changes the posterior
-/// variance itself, to first order in the shift where the move is second: by
-/// 5 to 7 % for one smooth at its optimum, 0.6 to 0.8 points of coverage.
-pub const NEGLIGIBLE_MOVE: f64 = 0.02;
 
 impl Default for FitOptions {
     fn default() -> Self {

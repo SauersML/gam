@@ -5,7 +5,6 @@ use crate::inference::model_payload_builders::standard_fit_comparable_reml_score
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
-use gam_solve::model_types::NEGLIGIBLE_MOVE;
 use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
 use gam_terms::smooth::AdaptiveResolution;
 
@@ -35,14 +34,15 @@ use gam_terms::smooth::AdaptiveResolution;
 ///   for: this loop proposes every level unconditionally, so a refusal there is
 ///   the outcome of an experiment the engine chose to run.
 ///
-/// Every refinement proposes the whole chain level at once, jointly for the
-/// terms that fit the residual rank together, then alone in formula order. A
-/// term whose single refinement is not certified better, whose refit did not
-/// converge, or whose realized refinement is not nested, is closed and never
-/// proposed again. A number of knots declined that way closes only itself and
-/// what lies above it: the working model may have asked for more than one level,
-/// and the best size below is still open. No size of a term is refitted alone
-/// after it was declined, so the loop terminates.
+/// The refinements are tried jointly for the terms that fit the residual rank
+/// together, then alone in formula order. A tensor smooth has several
+/// ([`growth_directions`]) and joins no other term. A term none of whose
+/// refinements is certified better or converges, or one of whose realized
+/// refinements is not nested, is closed and never proposed again. A number of
+/// knots declined that way closes only itself and what lies above it: the
+/// working model may have asked for more than one level, and the best size
+/// below is still open. No size of a term is refitted alone after it was
+/// declined, so the loop terminates.
 ///
 /// The sizes are compared by their Laplace evidence. The model returned is one
 /// complete fit at the size they settle on; where that fit does not converge,
@@ -130,10 +130,23 @@ fn certified_refinement(
     let Some(current_standard) = standard_result(current) else {
         return Ok(None);
     };
+    let mut refinements =
+        adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
+    if refinements.is_empty() {
+        return Ok(None);
+    }
     // Without a floor under the current criterion there is no honest
     // comparison to make, so the basis stays where it is.
     let current_bounds = fit_criterion_bounds(current_standard)?;
     let Some(current_bounds) = current_bounds.filter(|bounds| bounds.floor.is_finite()) else {
+        let kept = |refinement: &AdaptiveRefinement| {
+            format!("'{}' at {}", refinement.term_name, refinement.current)
+        };
+        notes.advisories.push(format!(
+            "Adaptive resolution: kept {}, because this fit states no error for its criterion \
+             and so cannot be compared with a larger basis. Choose a size with k= to check.",
+            refinements.iter().filter(|level| level.last).map(kept).collect::<Vec<_>>().join(", ")
+        ));
         return Ok(None);
     };
     // A coordinate that ran to a face of its domain left no strength to
@@ -151,11 +164,10 @@ fn certified_refinement(
     let term_count = current_standard.adaptive_bases.len();
     let spare_rank = spare_design_rank(current_standard, data);
 
-    let mut refinements =
-        adaptive_refinements(current_standard, data, open, &mut notes.informational)?;
     while !refinements.is_empty() {
         let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
-        let joint = joint_refinement_prefix(&refinements, spare_rank);
+        let single_direction = refinements.iter().filter(|refinement| refinement.only);
+        let joint = joint_refinement_prefix(single_direction, spare_rank);
         if joint.len() > 1 {
             attempts.push(joint);
         }
@@ -166,6 +178,14 @@ fn certified_refinement(
                 .iter()
                 .any(|refinement| open[refinement.term_index] == 0)
             {
+                continue;
+            }
+            if let [single] = attempt.as_slice()
+                && single.splits_several_margins()
+                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
+            {
+                log_refinements(&attempt, "not tried, the residuals show nothing");
+                open[single.term_index] = 0;
                 continue;
             }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
@@ -186,14 +206,7 @@ fn certified_refinement(
                 Err(error) => {
                     let note = refinement_declined_note(&attempt, &error.to_string());
                     notes.advisories.push(note);
-                    for refinement in &attempt {
-                        log::debug!(
-                            "[growth] '{}' {} -> {}: the refit failed, certified false",
-                            refinement.term_name,
-                            refinement.current,
-                            refinement.proposed,
-                        );
-                    }
+                    log_refinements(&attempt, "the refit failed");
                     if let [single] = attempt.as_slice() {
                         open[single.term_index] = single.sizes_left();
                     }
@@ -221,16 +234,14 @@ fn certified_refinement(
             }
             let ceiling = fit_criterion_bounds(candidate_standard)?.map(|bounds| bounds.ceiling);
             let improves = ceiling.is_some_and(|ceiling| ceiling < current_bounds.floor);
-            for refinement in &attempt {
-                log::debug!(
-                    "[growth] '{}' {} -> {}: {} coefficients in the model, gain {:.6}, certified {improves}",
-                    refinement.term_name,
-                    refinement.current,
-                    refinement.proposed,
-                    candidate_standard.design.design.ncols(),
-                    ceiling.map_or(f64::NAN, |ceiling| current_bounds.floor - ceiling),
-                );
-            }
+            let verdict = format!(
+                "{} -> {} columns, criterion at least {} -> at most {ceiling:?}: {}",
+                current_standard.design.design.ncols(),
+                candidate_standard.design.design.ncols(),
+                current_bounds.floor,
+                if improves { "certified better" } else { "not better" },
+            );
+            log_refinements(&attempt, &verdict);
             if improves {
                 return Ok(Some((candidate_config, candidate)));
             }
@@ -238,10 +249,26 @@ fn certified_refinement(
                 open[single.term_index] = single.sizes_left();
             }
         }
-        refinements =
-            adaptive_refinements(current_standard, data, open, &mut notes.informational)?;
+        refinements = adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
     }
     Ok(None)
+}
+
+/// Whether the residuals of a fit show, or were not tested for, structure that
+/// the basis of `term` cannot represent.
+fn may_lack_fit(
+    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+    term: usize,
+) -> bool {
+    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
+    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
+    !tested || lacking.any(|row| row.term_idx == term)
+}
+
+fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
+    for AdaptiveRefinement { term_name, current, proposed, .. } in attempt {
+        log::debug!("[growth] '{term_name}' {current} -> {proposed}, {verdict}");
+    }
 }
 
 /// The size smooth term `term` needs by the evidence of the working model at
@@ -264,16 +291,15 @@ fn needed_resolution(
     own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
     let response =
         result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
-    let profiled = matches!(
-        result.fit.likelihood_scale,
-        gam_problem::types::LikelihoodScaleMetadata::ProfiledGaussian
-    );
     let working = gam_terms::smooth::WorkingData {
         response: response.view(),
         weights: mode.solveweights.view(),
-        scale: (!profiled).then_some(1.0),
+        // An estimated scale still holds the signal that this basis is too small for, so
+        // every size profiles its own. The weights' own estimate is a constant factor.
+        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
     };
-    gam_terms::smooth::needed_internal_knots(basis, data.values.view(), *limit, &working, NEGLIGIBLE_MOVE)
+    let values = data.values.view();
+    gam_terms::smooth::needed_internal_knots(basis, values, *limit, &working)
         .map(|needed| needed.map(AdaptiveResolution::InternalKnots))
         .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
 }
@@ -303,22 +329,14 @@ fn criterion_bounds(
 ) -> Option<CriterionBounds> {
     let error = certificate.criterion_error;
     let band = error.map(|error| error.value_band).or(certificate.value_band)?;
-    let slopes = |norm: &f64| (strengths as f64).sqrt() * norm;
     let decrease_left = match (error, &certificate.stationarity) {
         (Some(error), _) => error.decrease_left,
-        (None, OuterStationarityCertificate::AnalyticGradient { grad_norm, .. }) => {
-            slopes(grad_norm)
-        }
-        (
-            None,
-            OuterStationarityCertificate::AsymptoteRail {
-                interior_projected_grad_norm, rails, ..
-            },
-        ) => {
-            slopes(interior_projected_grad_norm)
-                + rails.iter().map(|rail| rail.value_gap).sum::<f64>()
-        }
+        // Its residual is not the criterion's slope.
         (None, OuterStationarityCertificate::FixedPoint { .. }) => f64::INFINITY,
+        (None, slopes) => {
+            (strengths as f64).sqrt() * slopes.raw_norm()
+                + slopes.rails().iter().map(|rail| rail.value_gap).sum::<f64>()
+        }
     };
     let bounds = CriterionBounds { floor: value - band - decrease_left, ceiling: value + band };
     bounds.ceiling.is_finite().then_some(bounds)
@@ -390,10 +408,10 @@ fn non_nested_refinements(
 
 /// The formula-order prefix of `refinements` whose added coefficients fit the
 /// design's residual rank together.
-fn joint_refinement_prefix(
-    refinements: &[AdaptiveRefinement],
+fn joint_refinement_prefix<'a>(
+    refinements: impl IntoIterator<Item = &'a AdaptiveRefinement>,
     spare_rank: usize,
-) -> Vec<&AdaptiveRefinement> {
+) -> Vec<&'a AdaptiveRefinement> {
     let mut used = 0usize;
     let mut prefix = Vec::new();
     for refinement in refinements {
@@ -477,6 +495,10 @@ struct AdaptiveRefinement {
     proposed: AdaptiveResolution,
     /// Raw coefficients the refinement adds to the design.
     added_width: usize,
+    /// Whether the term has no other refinement of `current`.
+    only: bool,
+    /// Whether the term's other refinements of `current` come before this one.
+    last: bool,
 }
 
 impl AdaptiveRefinement {
@@ -484,9 +506,47 @@ impl AdaptiveRefinement {
     fn sizes_left(&self) -> usize {
         match self.proposed {
             AdaptiveResolution::InternalKnots(size) => size,
-            _ => 0,
+            _ if self.last => 0,
+            _ => usize::MAX,
         }
     }
+
+    fn splits_several_margins(&self) -> bool {
+        let resolutions = (&self.current, &self.proposed);
+        let (AdaptiveResolution::TensorIntervals(from), AdaptiveResolution::TensorIntervals(to)) =
+            resolutions
+        else {
+            return false;
+        };
+        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
+    }
+}
+
+/// The supports the next level of a term is looked for in, in their order.
+///
+/// Splitting every interval of a tensor smooth multiplies its coefficients by
+/// two for each margin, and a surface is often rough along one covariate only.
+/// So each margin is split alone first, the finest one before the others, since
+/// it is the one the data have asked for so far. All margins together come last,
+/// for a ridge across the covariates, which no margin shows alone. That is the
+/// largest refit of all and usually declined, so it is made only when the
+/// residuals show such structure ([`may_lack_fit`]).
+fn growth_directions(
+    current: &AdaptiveResolution,
+    support: AdaptiveResolution,
+) -> Vec<AdaptiveResolution> {
+    use AdaptiveResolution::TensorIntervals;
+    let (TensorIntervals(now), TensorIntervals(most)) = (current, &support) else {
+        return vec![support];
+    };
+    let mut margins: Vec<usize> = (0..now.len()).collect();
+    margins.sort_by_key(|&margin| std::cmp::Reverse(now[margin]));
+    let alone = margins.into_iter().map(|margin| {
+        let mut bounds = now.clone();
+        bounds[margin] = most[margin];
+        TensorIntervals(bounds)
+    });
+    alone.chain([support.clone()]).collect()
 }
 
 /// The furthest point of `current`'s nested refinement chain one proposal
@@ -547,9 +607,9 @@ fn widest_dense_hessian() -> usize {
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
-/// `result`, in formula order. A term with no identifiable next level is
-/// closed. `notes` is left saying where this machine's memory ended the sizes
-/// compared.
+/// `result`, in formula order, in each of its [`growth_directions`]. A term with
+/// no identifiable next level is closed. `notes` says where this machine's memory
+/// ends the sizes compared.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
@@ -574,8 +634,6 @@ fn adaptive_refinements(
     }
     let values = data.values.view();
     let spare_rank = spare_design_rank(result, data);
-    let memory_binds = widest_dense_hessian() + 1 < data.values.nrows();
-    notes.clear();
     let mut refinements = Vec::new();
     for (term_index, basis) in result.adaptive_bases.iter().enumerate() {
         let Some(basis) = basis.as_ref().filter(|_| open[term_index] > 0) else {
@@ -592,12 +650,6 @@ fn adaptive_refinements(
             .ok_or_else(|| invariant("lost its adaptive provenance"))?;
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
             .ok_or_else(|| invariant("references covariates the data does not carry"))?;
-        let compared_up_to = match (&current, &support) {
-            (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
-                Some(now + spare_rank).filter(|limit| memory_binds && limit < most)
-            }
-            _ => None,
-        };
         let support = match support {
             AdaptiveResolution::InternalKnots(most) => {
                 AdaptiveResolution::InternalKnots(most.min(open[term_index] - 1))
@@ -623,38 +675,47 @@ fn adaptive_refinements(
             }
             _ => support.clone(),
         };
+        let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
         if let Some(proposed) = needed_resolution(result, basis, term_index, data, &limit)? {
             // The term stays open where it needs no more: another term's
             // growth can uncover what this one is short of.
+            let added = |to: &AdaptiveResolution| width(to).saturating_sub(width(&current));
+            let next = gam_terms::smooth::refined_adaptive_resolution(&current, &support);
             if proposed.exceeds(&current) {
-                let added_width = width(&proposed).saturating_sub(width(&current));
-                refinements.push(AdaptiveRefinement {
-                    term_index,
-                    term_name: term_name.clone(),
-                    current,
-                    proposed,
-                    added_width,
-                });
+                let added_width = added(&proposed);
+                levels.push((proposed, added_width));
+            } else if next.exceeds(&current)
+                && added(&next) > spare_rank
+                && result.design.design.ncols() + added(&next) < data.values.nrows()
+            {
+                let note = format!(
+                    "Adaptive resolution: '{term_name}' stays at {current}. Larger sizes were not \
+                     compared, because their dense matrix would exceed this machine's memory limit."
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
             }
-            if let Some(limit) = compared_up_to {
-                notes.push(format!(
-                    "Adaptive resolution: '{term_name}' was compared at sizes up to {limit} \
-                     internal knots. The dense matrix of a larger one would exceed this \
-                     machine's memory limit."
-                ));
+        } else {
+            for support in growth_directions(&current, support) {
+                let level = chain_proposal(&current, &support, directions, spare_rank, width);
+                levels.extend(level.filter(|level| !levels.contains(level)));
             }
-            continue;
+            if levels.is_empty() {
+                open[term_index] = 0;
+            }
         }
-        match chain_proposal(&current, &support, directions, spare_rank, width) {
-            Some((proposed, added_width)) => refinements.push(AdaptiveRefinement {
-                term_index,
-                term_name: term_name.clone(),
-                current,
-                proposed,
-                added_width,
-            }),
-            None => open[term_index] = 0,
-        }
+        let count = levels.len();
+        let numbered = levels.into_iter().enumerate();
+        refinements.extend(numbered.map(|(i, (proposed, added_width))| AdaptiveRefinement {
+            term_index,
+            term_name: term_name.clone(),
+            current: current.clone(),
+            proposed,
+            added_width,
+            only: count == 1,
+            last: i + 1 == count,
+        }));
     }
     Ok(refinements)
 }
@@ -664,7 +725,7 @@ mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, FitConfig, OuterCriterionCertificate,
         OuterStationarityCertificate, adaptive_refinements, chain_proposal, criterion_bounds,
-        fit_once, joint_refinement_prefix, standard_result,
+        fit_once, growth_directions, joint_refinement_prefix, standard_result,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -685,6 +746,8 @@ mod adaptive_spatial_resolution_tests {
             current: AdaptiveResolution::InternalKnots(8),
             proposed: AdaptiveResolution::InternalKnots(17),
             added_width,
+            only: true,
+            last: true,
         }
     }
 
@@ -786,6 +849,21 @@ mod adaptive_spatial_resolution_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_tensor_grows_its_finest_margin_first_and_all_together_last() {
+        use AdaptiveResolution::{InternalKnots, TensorIntervals};
+        let current = TensorIntervals(vec![4, 8]);
+        let supports = growth_directions(&current, TensorIntervals(vec![99, 99]));
+        let levels: Vec<_> = supports
+            .iter()
+            .filter_map(|support| chain_proposal(&current, support, 0, 1000, width))
+            .map(|(level, _)| level)
+            .collect();
+        assert_eq!(levels, [vec![4, 16], vec![8, 8], vec![8, 16]].map(TensorIntervals));
+        let one = growth_directions(&InternalKnots(8), InternalKnots(99));
+        assert_eq!(one, [InternalKnots(99)]);
     }
 
     #[test]
