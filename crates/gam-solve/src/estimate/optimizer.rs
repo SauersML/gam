@@ -4700,6 +4700,21 @@ where
         )
     };
 
+    let mut reml_score = outer_result.final_value;
+    let mut criterion_certificate = outer_result.criterion_certificate.clone();
+    if let Some(correction) = reml_state.negligible_block_correction() {
+        reml_score += correction.cost;
+        if let Some(certificate) = criterion_certificate.as_mut() {
+            if let Some(band) = certificate.value_band.as_mut() {
+                *band += correction.error;
+            }
+            if let Some(error) = certificate.criterion_error.as_mut() {
+                error.value_band += correction.error;
+                error.decrease_left += correction.decrease_left;
+            }
+        }
+    }
+
     let result = ExternalOptimResult {
         beta: reported_beta_orig_internal,
         log_lambdas,
@@ -4737,7 +4752,7 @@ where
         }),
         artifacts: FitArtifacts {
             pirls: Some(pirls_res),
-            criterion_certificate: outer_result.criterion_certificate.clone(),
+            criterion_certificate,
             lower_face_probe,
             rho_posterior,
             rho_posterior_escalation,
@@ -4751,7 +4766,7 @@ where
         inference,
         covariance_conditional: beta_covariance.map(Array2::from),
         covariance_corrected: beta_covariance_corrected,
-        reml_score: (!zero_covariance_boundary).then_some(outer_result.final_value),
+        reml_score: (!zero_covariance_boundary).then_some(reml_score),
         outer_cost_evals: usize::try_from(
             // A panic elsewhere can poison this lock, but the count it guards is
             // a diagnostic that is still perfectly readable; recover it rather

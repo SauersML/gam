@@ -41,7 +41,9 @@
 
 use csv::StringRecord;
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
-use gam::estimate::{ExternalOptimOptions, optimize_external_designwith_heuristic_log_lambdas};
+use gam::estimate::{
+    ExternalOptimOptions, evaluate_externalcost, optimize_external_designwith_heuristic_log_lambdas,
+};
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitRequest, encode_recordswith_inferred_schema, init_parallelism};
@@ -242,6 +244,25 @@ fn block_correction_admission_does_not_depend_on_the_start_1082() {
             3.0 * tau_stat,
             listed(&low.log_lambdas),
             listed(&high.log_lambdas)
+        );
+        // An evaluation at a given ρ carries the correction wherever the verdict
+        // engages there. The published value is that criterion's, also where the
+        // correction moves the curve too little for the search to follow it.
+        let at_optimum = evaluate_externalcost(
+            fixture.y.view(),
+            fixture.weights.view(),
+            fixture.x.clone(),
+            fixture.offset.view(),
+            &fixture.penalties,
+            &fixture.opts,
+            &Array1::from(high.log_lambdas.clone()),
+        )
+        .expect("the criterion evaluates at the published optimum");
+        assert!(
+            (at_optimum - high.criterion).abs() <= tau_stat,
+            "seed {seed} `{formula}`: the fit published {:.15e}, and the criterion at its \
+             log_lambdas is {at_optimum:.15e}",
+            high.criterion
         );
     }
 }
