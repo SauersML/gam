@@ -26,7 +26,7 @@ class CurvatureEstimate:
     #: Positive for a sphere, zero for flat space, negative for hyperbolic space, in one over
     #: the squared unit of the responses. Times ``spread**2`` it has no unit.
     curvature: float
-    #: The profile-likelihood interval. The lower end is ``-inf`` when the responses do not
+    #: The likelihood-ratio interval. The lower end is ``-inf`` when the responses do not
     #: bound the curvature from below.
     interval: tuple[float, float]
     #: The likelihood-ratio test of zero curvature, on one degree of freedom.

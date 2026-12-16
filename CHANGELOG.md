@@ -109,8 +109,9 @@
   over much of the sphere: 1.06 for 2.5, held by 1 interval of 20. A fit now asks for the
   curvature, as in `constant_curvature(curvature=-1)`; before, a given one was silently replaced
   by the estimate. `gamfit.response_geometry.estimate_curvature` estimates it from responses that
-  scatter around one point. It has no upper bound on the curvature, finds the center together
-  with it, counts `weights`, and refuses responses that reach around the sphere.
+  scatter around one point. It has no upper bound on the curvature, integrates the unknown center
+  out of the likelihood, counts `weights`, and refuses responses that reach around the sphere or
+  to the end of hyperbolic space.
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,

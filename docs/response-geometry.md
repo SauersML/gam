@@ -61,6 +61,7 @@ A row with a weight in `weights=` has its residual variance divided by it.
 responses that scatter around one point:
 
 ```python
+import numpy as np
 from gamfit.response_geometry import estimate_curvature
 
 rng = np.random.default_rng(1)
@@ -70,7 +71,7 @@ points = np.tan(lengths) / lengths * tangents   # a sphere of curvature 1
 
 estimate = estimate_curvature(points)
 estimate.curvature                              # near 1
-estimate.interval                               # 95% profile-likelihood interval
+estimate.interval                               # 95% likelihood-ratio interval
 estimate.flatness_p_value                       # small: the space is not flat
 ```
 
@@ -87,8 +88,10 @@ fit needs, so take a group near the mean.
 The curvature is positive for a sphere, zero for flat space and negative for hyperbolic space.
 Its unit is one over the squared unit of the columns; `estimate.curvature * estimate.spread**2`
 says without a unit how curved the space is at the scale of the data. A few responses may not
-bound the curvature from below, and then the interval starts at `-inf`. Responses that reach
-around the sphere, past the point opposite their center, are refused.
+bound the curvature from below, and then the interval starts at `-inf`. Two kinds of responses
+are refused: those that reach around the sphere, past the point opposite their center, and those
+that reach so near the end of hyperbolic space that the place of their center, as far as it is
+known, decides whether the space holds them all.
 
 ## Fisher-Rao weights
 
