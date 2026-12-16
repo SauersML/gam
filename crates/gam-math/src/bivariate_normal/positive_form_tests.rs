@@ -26,8 +26,7 @@
 //! # Truncation
 //!
 //! If `G` is analytic in the Bernstein ellipse `E_r` of `[0, L]` with `|G| ≤ M` there, the `n`-point Gauss-Legendre
-//! rule misses `I` by at most `T = (64/15)·(L/2)·M·r^{−2n}/(1 − r^{−2})` (Trefethen 2008, Thm 4.5, which
-//! counts `n + 1` points).
+//! rule misses `I` by at most `T = (64/15)·(L/2)·M·r^{−2n}/(r² − 1)` (Trefethen 2008, Thm 4.5).
 //! [`PositiveForm::ellipse_bound`] bounds `M` by region.
 //! - Its lever is the radial form: for `θ = p + iq` with `Re B > 0`,
 //!   `|g(θ)| ≤ ∫₀^∞ w e^{−Re(A)w − Re(B)w²/2} dw = N(Re A/√Re B)/Re B`,
@@ -585,7 +584,7 @@ impl PositiveForm {
         Some(quotient(point(top), denominator)?.hi)
     }
 
-    /// Trefethen's `(64/15)·H·M·r^{−2n}/(1 − r^{−2})` from above, or infinity when `r ≤ 1`.
+    /// Trefethen's `(64/15)·H·M·r^{−2n}/(r² − 1)` from above, or infinity when `r ≤ 1`.
     fn truncation(&self, radius: f64, bound: f64, order: usize) -> f64 {
         let r = point(radius);
         let squared = r.mul(r);
@@ -600,7 +599,7 @@ impl PositiveForm {
             remaining /= 2;
         }
         let numerator = quotient(point(64.0), point(15.0))
-            .map(|constant| constant.mul(point(self.half_length.hi)).mul(point(bound)).mul(squared));
+            .map(|constant| constant.mul(point(self.half_length.hi)).mul(point(bound)));
         numerator
             .and_then(|numerator| quotient(numerator, power.mul(squared.sub(point(1.0)))))
             .map_or(f64::INFINITY, |value| value.hi)
@@ -626,7 +625,7 @@ impl PositiveForm {
     }
 
     /// The radius `r`, the bound `M` on its ellipse, and the certified order `n`.
-    /// - `r` minimizes the order proposed by logarithms, `ln((64/15)·H·M/((1 − r^{−2})·η·I_low))/(2 ln r)`, by golden
+    /// - `r` minimizes the order proposed by logarithms, `ln((64/15)·H·M/((r² − 1)·η·I_low))/(2 ln r)`, by golden
     ///   section on `ln r` (see [`golden_section_minimum`]). `y_m = H·b < π/2` caps `b` at `π/(2H)`, so the bracket is
     ///   `(0, ln(b_cap + √(b_cap² + 1))]`. An inadmissible `r` scores `+∞`.
     /// - The anchor [`ANCHOR_LOG_RADIUS`] is always a candidate. A finite proposal is at most `ln(f64::MAX)/(2 ln r)`, so
@@ -642,7 +641,7 @@ impl PositiveForm {
             match self.ellipse_bound(radius) {
                 Some(bound) => {
                     let ratio = 64.0 / 15.0 * self.half_length.hi * bound
-                        / ((1.0 - (radius * radius).recip()) * floor * TRUNCATION_TARGET);
+                        / ((radius * radius - 1.0) * floor * TRUNCATION_TARGET);
                     let order = libm::log(ratio) / (2.0 * log_radius);
                     if order.is_nan() { f64::INFINITY } else { order }
                 }

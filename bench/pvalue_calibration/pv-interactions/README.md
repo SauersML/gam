@@ -208,5 +208,5 @@ scope:
 | by_gauss_300 | 157 | a certified optimum was beaten by an uncertified checkpoint |
 | te_gauss_300_power | 115 | Newton decrement 3.5e-6 above the band 2.2e-6 after polish |
 
-A rerun writes `results.jsonl`, one line per cell: the summary above plus every
+`results.jsonl` holds one line per cell: the summary above plus every
 replicate's `edf`, `ref_df`, `chi_sq` and `p_value` for each term.

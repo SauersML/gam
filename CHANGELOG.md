@@ -1,14 +1,5 @@
 ## Unreleased
 
-- **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
-  wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
-  threw away the lowest range it had visited when no search could certify it. On five test curves
-  the fitted range moved by at most 2% on four, and from 1.59 to 2.73 on the fifth; the error
-  changed by at most 0.2%, and fell from 0.0120 to 0.0109. The fits of four more tests stopped with
-  an error and now finish. The damping floor of a short range is set by the number of centers and
-  can be about 20 times higher than before, so such a fit can change more; none of the five curves
-  has a short range.
-
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
@@ -30,39 +21,13 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
-- **A Duchon smooth with a half-integer power works in an odd number of dimensions**, for example
-  `duchon(x, y, z, power=0.5)`. Its kernel is `r² log r` there, and gam left out the logarithm:
-  what remained was a multiple of `r²`, about 10¹⁴ times too large, which the smooth's side
-  conditions remove, so its curved part was rounding error. Affected are smooths without a length
-  scale in `d` = 3, 5, 7, … dimensions with `power` = 0.5, 1.5, … below `d/2`. The default power,
-  whole powers and even dimensions do not change.
+- **A Gaussian response without noise is fitted, not refused.** Where the smooths reproduce the
+  response to its last digits, the search for the smoothing parameters kept gaining from digits that
+  are only rounding and ended without an optimum. A residual sum of squares below 1e-8 of what the
+  smooths have to explain now counts as an exact fit. An offset and terms without a penalty are left
+  out of that measure, so a large one no longer flattens the smooth beside it. A steep trend inside
+  `s(x)` does count: detail smaller than about 1e-4 of it is lost, and `x + s(x)` keeps it.
 
-- **A latent-coordinate Duchon smooth follows the gradient of its own kernel in an even number of
-  dimensions.** The default power is fractional there (one half in two dimensions), and the
-  derivative with respect to the latent coordinates rounded the kernel's order down to an integer.
-  In two dimensions the design used `r³` while its gradient was that of `r² log r`.
-
-- **A periodic one-dimensional Duchon smooth predicts with the kernel it was fitted with.**
-  `duchon(x, periodic=true)` fits with the periodic spline kernel of the requested order (2 by
-  default), but the fitted model recorded order 1, so every prediction evaluated a different
-  kernel under the fitted coefficients. The wrong curve still wrapped at the seam, which is all
-  the existing tests checked. Models saved before this fix must be refitted.
-
-- **The curvature of a response space is no longer estimated beside predictors.**
-  `response_geometry="constant_curvature"` read the curve that the responses follow as noise: in
-  60 simulated fits each, true curvatures of -2, 0 and 2.5 all gave a median estimate near -20,
-  no 95% interval held the truth, and flatness was always rejected. Such a fit now asks for the
-  curvature, as in `constant_curvature(kappa=-1)`; a given curvature was silently replaced by the
-  estimate before. With the formula `y ~ 1` it is still estimated.
-
-- **A search with smoothing parameters at their lower bound keeps its best point.** With two or
-  more of them held there, each accepted step lowered the criterion but was not recorded, so a
-  search that had to stop resumed from its start. A Gaussian fit with four penalties went back to
-  a criterion of -12888.11 after it had reached -13001.93, twice, and was refused. Such steps now
-  follow the same rule as all others.
-
-  In the tails their 95% intervals still cover the truth less often than stated, in simulations
-  71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -637,12 +602,14 @@
   With several scores the anchor reads the drive `rᵀz`, whose law is the joint latent law,
   so the one-score moving-law certificate could not score the arms and the fit threw the
   whole decision away: every column was forced back to the closed form and the primary
-  recorded `gaussian-uncertified`, naming the moving score. An anchor reads the scores only
-  through the drive, so each joint law is one law of the drive per row, and the one-score
-  rule applies to it unchanged. The converged fit now certifies its arm, for the whole score
-  vector, against the closed form on the scores as given, the closed form on the calibrated
-  scores and the finite joint law of the calibrated scores, and re-solves where another arm is
-  preferred. No arm follows a joint law whose shape moves with the covariates.
+  recorded `gaussian-uncertified`, naming the moving score. That was more than the
+  certificate's absence required. The joint law transports one pooled residual law by
+  `μ + L(a)·ε`, and a location-scale arm's map is divided out of the score BEFORE the law is
+  built, so what the law compresses is the standardised residual: every arm but the LOCAL one
+  — the gate's finding that a column's SHAPE moves on the span — is carried exactly. The fit
+  now keeps the fitted arm for those columns and labels it through `uncertified`, the field
+  that exists for an anchor the certificate does not evaluate; a local column still sends
+  every column back to the closed form.
   Carrying the arm means carrying its map: `SurvivalJointLatentLaw` gains one
   `Option<LatentZConditionalCalibration>` per coordinate (`#[serde(default)]`, so every law
   written before this reads back as "no coordinate was calibrated"), prediction applies each
@@ -651,9 +618,9 @@
   coordinate whose map the law does NOT carry is still refused at the point of loss, and so
   is a scalar map beside the law's.
   **Behavior change:** a K >= 2 fit whose score's conditional law moves in mean or variance
-  now anchors on that law instead of the closed form. Its label is `estimated-moving-law`
-  with a certificate, not `gaussian-uncertified`. It saves where the finite joint law is
-  chosen; a closed form over several scores is still refused at save time.
+  now anchors on that law instead of the closed form, and saves. Its label is
+  `estimated-moving-law` with `uncertified` set, not `gaussian-uncertified`. A score whose
+  law moves in SHAPE is unchanged.
 
 
 - **Every binomial `flexible(...)` link fit panicked with `capacity overflow`** (gam#4570). The mean-wiggle
@@ -733,6 +700,17 @@
   structurally cannot reach: that one builds from a `FrozenTransform` spec, which is the arm
   that holds `Z` fixed.
 
+- **The measure-jet range screen's jet is judged against a band the differences measure, not
+  a relative tolerance** (#2902). `range_screen_jet_matches_central_differences_2902` accepted
+  `V′` and `V″` within `1e-3·(1 + |value|)` of a single central difference. That bar is
+  denominated in the criterion's own scale, not in anything the comparison costs, so it
+  measured how large `V′` happens to be: it passed the frozen-`Z` jet whose error was `1.5e-3`
+  relative and would have passed a larger error at a larger range. Each derivative is now
+  differenced at two steps, `h` and `2h`. The observed gap between them IS the `3C·h²`
+  truncation of the `h` difference, so the truncation is measured on this fixture at this
+  range rather than named, and the bar is that whole gap plus Wilkinson's `γ_{n+p}` on the
+  differenced values amplified by `1/(2h)`. The window-containment check trades its `1e-9`
+  for the `exp`/`ln` round trip it is actually owed. No production code moves.
 - **A criterion that DECLARES it has no outer ρ-Hessian was read as an assembly failure, and the
   fit refused** (gam#1561, gam#3234, gam#3203). A term priced on a PROFILED posterior -- every
   shape-constrained smooth at estimated scale -- declares no outer Hessian on purpose: its second

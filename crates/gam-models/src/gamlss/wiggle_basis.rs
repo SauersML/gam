@@ -33,34 +33,6 @@ pub(crate) trait MonotoneWiggleFamily {
         self.wiggle_basiswith_options(q0, BasisOptions::value())
     }
 
-    /// The bases `B, B′, …` through derivative `channels − 1`, and at every row
-    /// the derivatives of `q` in `q0` of orders one to `channels`, zero past them.
-    fn wiggle_taylor(
-        &self,
-        q0: ArrayView1<'_, f64>,
-        beta_link_wiggle: ArrayView1<'_, f64>,
-        channels: usize,
-    ) -> Result<(Vec<Array2<f64>>, Vec<[f64; 4]>), String> {
-        let mut basis = vec![self.wiggle_design(q0)?];
-        let mut warp = vec![[1.0, 0.0, 0.0, 0.0]; q0.len()];
-        for order in 1..=channels {
-            let derivative = monotone_wiggle_basis_with_derivative_order(
-                q0,
-                self.wiggle_knots(),
-                self.wiggle_degree(),
-                order,
-            )?;
-            wiggle_contraction_columns_match("basis", derivative.ncols(), beta_link_wiggle.len())?;
-            for (warp, along) in warp.iter_mut().zip(derivative.dot(&beta_link_wiggle)) {
-                warp[order - 1] += along;
-            }
-            if order < channels {
-                basis.push(derivative);
-            }
-        }
-        Ok((basis, warp))
-    }
-
     /// `dq/dq0 = 1 + B'(q0)·β`.
     fn wiggle_dq_dq0(
         &self,
