@@ -3777,6 +3777,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         }
     }
 
+    // The trials below may refuse the point. They start from the terminal state's own
+    // baseline and not from the last probe, as a certified point does at the end.
+    if probes_ran && terminal_state_is_reset(obj, config) {
+        obj.reset();
+    }
+
     let mut certificate = OuterCriterionCertificate {
         stationarity: OuterStationarityCertificate::AnalyticGradient {
             grad_norm,
