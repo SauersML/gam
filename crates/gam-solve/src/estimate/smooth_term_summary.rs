@@ -328,9 +328,8 @@ impl<'a> ScoreTestFit<'a> {
 }
 
 /// A smooth's active structural penalties, at the scale their bases were built
-/// at; the test puts each on its own null scale. A penalty that is neither a
-/// dense `m × m` block nor an operator of that dimension cannot be read, and the
-/// term is refused rather than tested against part of its penalty.
+/// at; the test puts each on its own null scale. A term with a penalty of another
+/// size is refused rather than tested against part of its penalty.
 fn structural_penalties(term: &SmoothTerm, m: usize) -> Result<Vec<Array2<f64>>, PValueUnavailable> {
     if term.active_penalties.is_empty() {
         return Err(PValueUnavailable::UnpenalizedDirection);
@@ -338,15 +337,14 @@ fn structural_penalties(term: &SmoothTerm, m: usize) -> Result<Vec<Array2<f64>>,
     term.active_penalties
         .iter()
         .map(|penalty| {
-            let matrix = match &penalty.op {
-                _ if penalty.matrix.dim() == (m, m) => penalty.matrix.clone(),
-                Some(op) if op.dim() == m => op.as_dense(),
-                _ => return Err(PValueUnavailable::FitCurvatureUnavailable),
-            };
-            if matrix.iter().all(|v| *v == 0.0) || matrix.iter().any(|v| !v.is_finite()) {
+            let matrix = &penalty.matrix;
+            if matrix.dim() != (m, m)
+                || matrix.iter().all(|v| *v == 0.0)
+                || matrix.iter().any(|v| !v.is_finite())
+            {
                 return Err(PValueUnavailable::FitCurvatureUnavailable);
             }
-            Ok(matrix)
+            Ok(matrix.clone())
         })
         .collect()
 }

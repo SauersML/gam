@@ -1154,6 +1154,7 @@ mod tests {
         let shift = 100.0 * fitted.gram.diag().sum();
         for k in term {
             fitted.gram[[k, k]] -= shift;
+            fitted.score_gram[[k, k]] -= shift;
         }
         let refused = test_with(
             &design,

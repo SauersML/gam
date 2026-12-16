@@ -3398,7 +3398,6 @@ impl WorkingModelSurvival {
                 local: b.matrix.clone(),
                 col_range: b.range.clone(),
                 structure_hint: None,
-                op: None,
             })
             .collect();
         let nullspace_dims: Vec<usize> = active_penalty_blocks

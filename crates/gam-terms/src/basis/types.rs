@@ -1864,13 +1864,12 @@ pub struct DroppedPenaltyInfo {
 ///
 /// Every field describes the same retained candidate. Consumers may reorder,
 /// transform, or remove a penalty only by moving the whole record, which makes
-/// matrix/role/nullity/operator skew unrepresentable.
+/// matrix/role/nullity skew unrepresentable.
 #[derive(Clone)]
 pub struct ActivePenalty {
     pub matrix: Array2<f64>,
     pub nullity: usize,
     pub null_eigenvectors: Option<Array2<f64>>,
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
     pub info: ActivePenaltyInfo,
 }
 
@@ -1889,7 +1888,6 @@ impl std::fmt::Debug for ActivePenalty {
                     .as_ref()
                     .map(|basis| format!("{}×{}", basis.nrows(), basis.ncols())),
             )
-            .field("op_dim", &self.op.as_ref().map(|op| op.dim()))
             .field("info", &self.info)
             .finish()
     }
@@ -2299,12 +2297,6 @@ pub struct PenaltyCandidate {
     /// When present, spectral decomposition can be done per-factor
     /// (O(Σ q_j³) instead of O((Π q_j)³)).
     pub kronecker_factors: Option<Vec<Array2<f64>>>,
-    /// Optional operator-form handle whose `as_dense()` matches `matrix`. When
-    /// populated by the closed-form factories, this is propagated through to
-    /// `CanonicalPenaltyBlock` so downstream consumers can use exact matvec
-    /// algebra without rebuilding the dense Gram. When `None`, only the dense
-    /// `matrix` path is available.
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
 }
 
 impl std::fmt::Debug for PenaltyCandidate {
@@ -2320,7 +2312,6 @@ impl std::fmt::Debug for PenaltyCandidate {
                 "kronecker_factors",
                 &self.kronecker_factors.as_ref().map(|v| v.len()),
             )
-            .field("op", &self.op.as_ref().map(|o| o.dim()))
             .finish()
     }
 }
@@ -2341,10 +2332,6 @@ pub struct CanonicalPenaltyBlock {
     pub rank_tol: f64,
     pub noise_tol: f64,
     pub iszero: bool,
-    /// Optional operator-form handle that is bit-equivalent to `sym_penalty`.
-    /// Propagated from `PenaltyCandidate.op` when present so downstream
-    /// consumers can use matvec without rebuilding the dense Gram.
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
 }
 
 impl std::fmt::Debug for CanonicalPenaltyBlock {
@@ -2369,7 +2356,6 @@ impl std::fmt::Debug for CanonicalPenaltyBlock {
             .field("rank_tol", &self.rank_tol)
             .field("noise_tol", &self.noise_tol)
             .field("iszero", &self.iszero)
-            .field("op", &self.op.as_ref().map(|o| o.dim()))
             .finish()
     }
 }

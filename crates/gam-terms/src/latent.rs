@@ -53,7 +53,7 @@
 //!   2020).
 //! * [`LatentIdMode::DimSelection`] — ARD on each latent axis. One ridge
 //!   penalty per axis; REML drives unused axes' precision to infinity only
-//!   after `AuxPrior` or a future isometry prior fixes the gauge.
+//!   after `AuxPrior` or `IsometryToReference` fixes the gauge.
 //! * [`LatentIdMode::None`] — no gauge fix. Useful only as an explicit
 //!   opt-out; the caller is responsible for separately providing a unique
 //!   inner minimum (e.g. via a custom penalty).
@@ -70,7 +70,7 @@ use gam_problem::LatentRetractionRegistry;
 use gam_problem::riemannian_retraction::RetractionKind;
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::{AnalyticPenaltyRegistry, IsometryEvaluationOrder};
+use crate::AnalyticPenaltyRegistry;
 use ndarray::s;
 static NEXT_LATENT_COORD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -953,12 +953,12 @@ impl LatentIdMode {
     pub fn validate(&self) -> Result<(), String> {
         if matches!(self, Self::DimSelection { .. }) {
             // `DimSelection` alone is rotation-symmetric — not a valid
-            // gauge fix; callers must pair ARD with `AuxPrior`/`Isometry`.
+            // gauge fix; callers must pair ARD with `AuxPrior` or `IsometryToReference`.
             // Beautiful unification: return a proper error instead of a
             // panic guard (removes the tracked ban stub while keeping the
             // gate).
             return Err("LatentIdMode::DimSelection is not a standalone gauge fix; \
-                 pair ARD with AuxPrior or Isometry"
+                 pair ARD with AuxPrior or IsometryToReference"
                 .to_string());
         }
         if let Self::AuxOutcome { head, .. } = self
@@ -1741,27 +1741,6 @@ pub fn latent_prior_score_and_aux_state_for_t(
         latent_prior_score += precisions.prior_score(t_mat)?;
     }
     Ok((latent_prior_score, aux_strength_state))
-}
-
-/// The registry energy a latent REML score adds, at descriptor-pinned weights
-/// (ρ = 0 on every owned axis).
-///
-/// These fits declare only the latent block `t` and install no decoder jets, so
-/// a β-tier penalty and an isometry penalty are refused instead of scored as zero
-/// (#2933).
-pub fn latent_analytic_penalty_value(
-    registry: &AnalyticPenaltyRegistry,
-    t: ArrayView1<'_, f64>,
-) -> Result<f64, String> {
-    registry.require_latent_targets()?;
-    registry.isometry_evaluation_precondition(IsometryEvaluationOrder::Value, t.len())?;
-    let rho = Array1::<f64>::zeros(registry.total_rho_count());
-    registry.validate_rho(rho.view())?;
-    let mut value = 0.0_f64;
-    for (penalty, (rho_slice, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
-        value += penalty.value(t, rho.slice(s![rho_slice]));
-    }
-    Ok(value)
 }
 
 #[cfg(test)]

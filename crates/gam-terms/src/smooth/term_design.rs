@@ -414,7 +414,6 @@ fn build_term_collection_design_inner_with_policy_and_plan(
             (bp_smooth.col_range.start + smooth_start)..(bp_smooth.col_range.end + smooth_start);
         let bp = if let Some(factors) = localinfo.penalty.kronecker_factors.as_ref() {
             BlockwisePenalty::kronecker(offset_range, bp_smooth.local.clone(), factors.clone())
-                .with_op(bp_smooth.op.clone())
         } else if matches!(
             localinfo.penalty.source,
             PenaltySource::Other(ref s) if s.starts_with("RandomEffectRidge")
@@ -422,7 +421,6 @@ fn build_term_collection_design_inner_with_policy_and_plan(
             BlockwisePenalty::ridge(offset_range, 1.0)
         } else {
             BlockwisePenalty::new(offset_range, bp_smooth.local.clone())
-                .with_op(bp_smooth.op.clone())
         };
         penalties.push(bp);
         nullspace_dims.push(ns);
@@ -3116,7 +3114,6 @@ fn penalty_candidates_under_collection_gauge(
                 source: penalty.info.source.clone(),
                 normalization_scale: penalty.info.normalization_scale * c_new,
                 kronecker_factors: None,
-                op: None,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -3255,7 +3252,6 @@ fn penalty_candidates_under_collection_gauge(
                         .scaled(1.0 / scale, "normalized embedded global smooth null ridge")?;
                     candidate.normalization_scale = scale;
                     candidate.kronecker_factors = None;
-                    candidate.op = None;
                 }
                 // Constrained bending block is full rank: no null space to
                 // shrink. Zero the ridge; the filter drops it.
@@ -3263,7 +3259,6 @@ fn penalty_candidates_under_collection_gauge(
                     candidate.matrix = ConstructiveQuadratic::zero(q);
                     candidate.normalization_scale = 1.0;
                     candidate.kronecker_factors = None;
-                    candidate.op = None;
                 }
             }
         }

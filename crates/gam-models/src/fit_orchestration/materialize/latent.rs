@@ -1042,25 +1042,6 @@ pub(super) fn prepare_standard_latent_coord(
             spec.n
         ));
     }
-    // This route evaluates the analytic penalties on the latent coordinates alone
-    // and installs no decoder jets, so a penalty on the coefficients and one on
-    // the decoder Jacobian (isometry) have no value here and are refused by name.
-    analytic_penalties
-        .require_latent_targets()
-        .map_err(|reason| format!("latent '{}': {reason}", spec.target))?;
-    analytic_penalties
-        .isometry_evaluation_precondition(
-            gam_terms::IsometryEvaluationOrder::Hessian,
-            spec.n * spec.d,
-        )
-        .map_err(|reason| {
-            format!(
-                "latent '{}': the latent-coordinate REML route supplies no decoder jets for an \
-                 isometry penalty ({reason})",
-                spec.target
-            )
-        })?;
-
     let matrix = initial_latent_matrix(&spec, y)?;
     let id_mode = latent_id_mode(&spec)?;
     let latent_values = Arc::new(LatentCoordValues::from_matrix_with_manifold_and_retraction(

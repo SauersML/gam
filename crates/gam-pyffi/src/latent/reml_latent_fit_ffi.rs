@@ -305,7 +305,7 @@ fn glm_reml_fit_latent_impl(
         dim_selection_precision,
     )?;
     if let Some(registry) = analytic_penalties {
-        latent_prior_score += latent_analytic_penalty_value(registry, t_flat)?;
+        latent_prior_score += registry.stated_value(t_flat)?;
     }
     // The latent prior is an additive term on the criterion, so it moves a
     // criterion that exists and does not create one that does not (#2595).
@@ -478,7 +478,7 @@ fn glm_reml_fit_latent<'py>(
         )
         .map_err(py_value_error)?;
         let analytic_score =
-            latent_analytic_penalty_value(&registry, t_values.view()).map_err(py_value_error)?;
+            registry.stated_value(t_values.view()).map_err(py_value_error)?;
         return latent_multi_output_fit_to_pydict(
             py,
             design.view(),
@@ -636,17 +636,6 @@ fn latent_analytic_penalty_registry(
     build_analytic_penalty_registry_from_json(Some(&latent_payload), descriptors.as_ref())
 }
 
-/// `∂/∂t` of [`latent_analytic_penalty_value`], which both latent backward
-/// companions add into `grad_t` so it stays the gradient of the reported
-/// `reml_score` (#2933 F02).
-fn latent_analytic_penalty_grad(
-    registry: &AnalyticPenaltyRegistry,
-    t: ArrayView1<'_, f64>,
-) -> Result<Array1<f64>, String> {
-    let rho = Array1::<f64>::zeros(registry.total_rho_count());
-    registry.target_grad(t, rho.view())
-}
-
 /// Outputs of [`glm_reml_fit_latent_backward_impl`].
 struct GlmLatentBackward {
     grad_t: Array2<f64>,
@@ -787,7 +776,7 @@ fn glm_reml_fit_latent_backward_impl(
     // so its gradient enters here too.
     grad_t.scaled_add(
         grad_reml_score,
-        &latent_analytic_penalty_grad(analytic_penalties, t)?,
+        &analytic_penalties.stated_grad(t)?,
     );
     let mut grad_t_matrix = Array2::<f64>::zeros((n_obs, latent_dim));
     for n in 0..n_obs {
@@ -4752,42 +4741,6 @@ mod latent_analytic_penalty_gradient_tests {
                  {fd:.9e} (tol {tolerance:.3e})"
             );
         }
-    }
-
-    /// A β-tier descriptor has no coefficient block on a latent REML fit and an
-    /// isometry descriptor no decoder jet: the forwards refuse them instead of
-    /// scoring zero, and the backward refuses the β-tier gradient it cannot form.
-    #[test]
-    fn latent_fits_refuse_penalties_they_cannot_price_2933() {
-        let f = fixture();
-        let beta_tier = registry(Some(
-            r#"[{"kind": "mechanism_sparsity", "target": "t", "feature_groups": [[0]]}]"#,
-        ));
-        let isometry = registry(Some(r#"[{"kind": "isometry", "target": "t", "weight": 1.0}]"#));
-        let beta_gaussian = gaussian_forward(&f, f.t.view(), &beta_tier);
-        let beta_poisson = glm_forward(&f, f.t.view(), &beta_tier);
-        let beta_backward = gaussian_backward(&f, &beta_tier);
-        let isometry_gaussian = gaussian_forward(&f, f.t.view(), &isometry);
-        eprintln!(
-            "[#2933 F02 latent refusals] β-tier gaussian = {beta_gaussian:?}; β-tier poisson = \
-             {beta_poisson:?}; β-tier backward = {:?}; isometry gaussian = {isometry_gaussian:?}",
-            beta_backward.as_ref().map(|grad| grad.len())
-        );
-        for (label, result) in [("gaussian", &beta_gaussian), ("poisson", &beta_poisson)] {
-            assert!(
-                result.as_ref().is_err_and(|reason| reason.contains("β-tier")),
-                "{label}: a β-tier descriptor must be refused, not priced; got {result:?}"
-            );
-        }
-        assert!(
-            beta_backward.as_ref().is_err_and(|reason| reason.contains("β-tier")),
-            "the backward must refuse a β-tier gradient it cannot form; got {:?}",
-            beta_backward.as_ref().map(|grad| grad.len())
-        );
-        assert!(
-            isometry_gaussian.as_ref().is_err_and(|reason| reason.contains("decoder Jacobian J")),
-            "an isometry descriptor must be refused on a latent fit; got {isometry_gaussian:?}"
-        );
     }
 }
 

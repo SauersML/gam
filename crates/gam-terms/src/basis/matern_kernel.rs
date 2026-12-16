@@ -346,7 +346,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
             kronecker_factors: None,
-            op: None,
         }];
         if let Some(penalty_ridge) = penalty_ridge {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -358,7 +357,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
                 kronecker_factors: None,
-                op: None,
             });
         }
         (
@@ -411,7 +409,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             source: PenaltySource::Primary,
             normalization_scale: c_bending,
             kronecker_factors: None,
-            op: None,
         }];
         if spec.double_penalty {
             let (penalty_ridge_norm, c_ridge) = normalize_penalty(&tps.penalty_ridge);
@@ -423,7 +420,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
                 kronecker_factors: None,
-                op: None,
             });
         }
         let radial_reparam_meta = Some(tps.radial_reparam.clone());
@@ -449,7 +445,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
                     kronecker_factors: None,
-                    op: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -482,7 +477,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                                     .scaled(1.0 / scale, "normalized thin-plate null ridge")?;
                                 candidate.normalization_scale = scale;
                                 candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                             // Constrained bending penalty is full rank: no null
                             // space to shrink. Zero the block; the filter drops it.
@@ -490,7 +484,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                                 candidate.matrix = ConstructiveQuadratic::zero(p);
                                 candidate.normalization_scale = 1.0;
                                 candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                         }
                     }
@@ -572,7 +565,6 @@ pub fn thin_plate_penalties_at_length_scale(
         source: PenaltySource::Primary,
         normalization_scale: c_bending,
         kronecker_factors: None,
-        op: None,
     }];
     if let Some(penalty_ridge) = penalty_ridge {
         let (penalty_ridge_norm, c_ridge) = normalize_penalty(&penalty_ridge);
@@ -584,7 +576,6 @@ pub fn thin_plate_penalties_at_length_scale(
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_ridge,
             kronecker_factors: None,
-            op: None,
         });
     }
     if let Some(gauge) =
@@ -601,7 +592,6 @@ pub fn thin_plate_penalties_at_length_scale(
                     source: candidate.source,
                     normalization_scale: candidate.normalization_scale,
                     kronecker_factors: None,
-                    op: None,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -634,13 +624,11 @@ pub fn thin_plate_penalties_at_length_scale(
                                 )?;
                                 candidate.normalization_scale = scale;
                                 candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                             None => {
                                 candidate.matrix = ConstructiveQuadratic::zero(p);
                                 candidate.normalization_scale = 1.0;
                                 candidate.kronecker_factors = None;
-                                candidate.op = None;
                             }
                         }
                     }
@@ -2109,7 +2097,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
             kronecker_factors: None,
-            op: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2119,7 +2106,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
             kronecker_factors: None,
-            op: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2129,7 +2115,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
             kronecker_factors: None,
-            op: None,
         },
     ];
     if let Some((_, _, info)) = op3.as_ref() {
@@ -2146,7 +2131,6 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale: c3,
             kronecker_factors: None,
-            op: None,
         });
     }
     let filtered = filter_penalty_candidates(candidates)?;
@@ -3010,52 +2994,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
     // `D_q^T D_q` Gram remains the mathematically different object.
     let d = centers.ncols();
 
-    // Threshold for emitting an operator-form handle alongside the dense
-    // matrix. Above this raw kernel size, the closed-form factory attaches
-    // a `ClosedFormPenaltyOperator` so downstream consumers (PCG-against-
-    // implicit-H, Hutchinson EDF) can reuse the operator's matvec without
-    // rebuilding the dense Gram. Below threshold, dense-only is preserved
-    // (Cholesky on the small materialized H is faster).
-    let emit_operator = centers.nrows() > CLOSED_FORM_OPERATOR_THRESHOLD;
-
-    use crate::analytic_penalties::{PenaltyOp, ScaledPenaltyOp};
-
-    // `diagonal_lag` is read ONCE per order, by the caller below, and handed to
-    // both the dense Gram and the operator handle, so the two cannot form a
-    // diagonal on different rules. The read is what refuses a centre set with no
-    // separation, and it happens before either of them is built on it.
-    let make_op = |q: usize, c: f64, diagonal_lag: f64| -> Option<std::sync::Arc<dyn PenaltyOp>> {
-        if !emit_operator {
-            return None;
-        }
-        if !duchon_closed_form_operator_penalty_converges(q, p_order, s_order as f64, d) {
-            return None;
-        }
-        let raw_op = std::sync::Arc::new(
-            crate::basis::closed_form_operator::ClosedFormPenaltyOperator::new(
-                centers,
-                q,
-                p_order,
-                s_order,
-                kappa,
-                aniso_log_scales,
-                kernel_nullspace,
-                polynomial_block_cols,
-                outer_identifiability,
-                diagonal_lag,
-            ),
-        );
-        // The candidate's `matrix` is the closed-form Gram divided by its
-        // Frobenius norm `c`. Wrap in `ScaledPenaltyOp` with factor `1/c`
-        // so `op.as_dense()` matches the candidate's dense matrix.
-        // The raw operator is the un-amplified closed form; the dense matrix
-        // it stands in for is `amp2 · raw / c`.
-        let scale = if c.is_finite() && c > 0.0 { amp2 / c } else { amp2 };
-        let scaled: std::sync::Arc<dyn PenaltyOp> =
-            std::sync::Arc::new(ScaledPenaltyOp::new(raw_op, scale));
-        Some(scaled)
-    };
-
     // Each order is materialized ONLY when its spec is active, so a disabled
     // order never touches its `d_q` operand (lets the caller build `D_q` with
     // `max_op = max active order` and skip the `O(d²)`-row Hessian — the
@@ -3072,15 +3010,12 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
             kronecker_factors: None,
-            op: None,
         });
     }
     if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
         let tension_closed_form =
             duchon_closed_form_operator_penalty_converges(1, p_order, s_order as f64, d);
-        // Read the diagonal lag before anything is built on it. Outside the
-        // closed-form regime nothing reads it, and `make_op` refuses the handle
-        // on the same predicate, so no lag is derived for a route that has none.
+        // Outside the closed-form regime nothing reads the diagonal lag.
         let tension_lag = if tension_closed_form {
             closed_form_diagonal_lag(centers, 1, p_order, s_order, kappa, aniso_log_scales)?
         } else {
@@ -3103,7 +3038,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             symmetrize(&fast_ata(d1))
         };
         let (s1, c1) = normalize_penalty(&s1_raw);
-        let op = make_op(1, c1, tension_lag);
         out.push(PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
                 s1,
@@ -3112,15 +3046,12 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
             kronecker_factors: None,
-            op,
         });
     }
     if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
         let stiffness_closed_form =
             duchon_closed_form_operator_penalty_converges(2, p_order, s_order as f64, d);
-        // Read the diagonal lag before anything is built on it. Outside the
-        // closed-form regime nothing reads it, and `make_op` refuses the handle
-        // on the same predicate, so no lag is derived for a route that has none.
+        // Outside the closed-form regime nothing reads the diagonal lag.
         let stiffness_lag = if stiffness_closed_form {
             closed_form_diagonal_lag(centers, 2, p_order, s_order, kappa, aniso_log_scales)?
         } else {
@@ -3143,7 +3074,6 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             symmetrize(&fast_ata(d2))
         };
         let (s2, c2) = normalize_penalty(&s2_raw);
-        let op = make_op(2, c2, stiffness_lag);
         out.push(PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
                 s2,
@@ -3152,21 +3082,10 @@ pub(crate) fn operator_penalty_candidates_closed_form(
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
             kronecker_factors: None,
-            op,
         });
     }
     Ok(out)
 }
-
-/// Threshold above which the closed-form factory emits an operator-form `op`
-/// handle alongside the dense matrix. Above 1500 raw kernel rows, downstream
-/// consumers (PCG-against-implicit-H, Hutchinson EDF) reuse the operator's
-/// matvec without rebuilding the dense Gram. Below it, only the dense form is
-/// emitted — direct Cholesky on the small materialized H is faster than
-/// PCG-against-implicit-H. The crossover was measured by
-/// `bench_hessian_solve_dense_vs_implicit` in `benches/closed_form_criterion.rs`
-/// against the synthetic SPD-with-coupled-penalty fixture there.
-pub(crate) const CLOSED_FORM_OPERATOR_THRESHOLD: usize = 1500;
 
 /// Pure-Duchon (κ=0 / `length_scale = None`) counterpart of
 /// [`closed_form_operator_penalty_in_total_basis`]. Uses
@@ -3298,7 +3217,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
             kronecker_factors: None,
-            op: None,
         });
     }
     if matches!(spec.tension, OperatorPenaltySpec::Active { .. }) {
@@ -3325,7 +3243,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
             kronecker_factors: None,
-            op: None,
         });
     }
     if matches!(spec.stiffness, OperatorPenaltySpec::Active { .. }) {
@@ -3352,7 +3269,6 @@ pub(crate) fn operator_penalty_candidates_closed_form_pure(
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
             kronecker_factors: None,
-            op: None,
         });
     }
     Ok(out)
@@ -3380,7 +3296,6 @@ pub(crate) fn collocation_operator_penalty_candidate(
         source,
         normalization_scale,
         kronecker_factors: None,
-        op: None,
     })
 }
 
@@ -3435,7 +3350,6 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale: c3,
             kronecker_factors: None,
-            op: None,
         });
     }
     Ok(out)
@@ -4006,7 +3920,6 @@ pub(crate) fn normalize_constructive_penalty_candidate(
         source,
         normalization_scale,
         kronecker_factors: None,
-        op: None,
     })
 }
 

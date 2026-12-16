@@ -2,18 +2,6 @@ use super::*;
 
 pub(crate) use gam_problem::{LOG_STRENGTH_MAX, LOG_STRENGTH_MIN, checked_exp_log_strength};
 
-// ---------------------------------------------------------------------------
-// Common trait
-// ---------------------------------------------------------------------------
-
-/// Whether a penalty's target is a slice of `β` (decoder coefficients) or of
-/// the per-observation latent coordinates (`LatentCoordValues`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PenaltyTier {
-    Beta,
-    Psi,
-}
-
 /// The unit one analytic-penalty ρ coordinate is measured in (#4266).
 ///
 /// A consumer that intersects a published face with a search domain of its own
@@ -34,17 +22,11 @@ pub enum RhoCoordinateKind {
     Location,
 }
 
-/// Reference for the column / coordinate range a penalty operates over.
-///
-/// Mirrors `BlockwisePenalty::col_range` for the β tier and is the natural
-/// per-observation flat index for the extension-coordinate tier (matching the
-/// `LatentCoordValues` row-major flat layout: `n * d + a`).
+/// The flat range of latent coordinates a penalty acts on, row-major: `n * d + a`.
 #[derive(Debug, Clone)]
 pub struct PsiSlice {
-    /// Inclusive-start, exclusive-end flat range into the underlying ext-coordinate vector.
     pub range: std::ops::Range<usize>,
-    /// For latent-coordinate slices: the latent dimensionality, used to
-    /// reshape the flat slice into per-row `(n_obs, d)` blocks.
+    /// The number of latent axes, when the caller knows it.
     pub latent_dim: Option<usize>,
 }
 
@@ -63,6 +45,89 @@ impl PsiSlice {
 
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
+    }
+}
+
+/// Refuse a parameter that is not a positive number.
+pub(crate) fn require_positive(penalty: &str, what: &str, value: f64) -> Result<(), String> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{penalty} needs a finite {what} > 0, got {value}"))
+    }
+}
+
+/// Check the weight and the target of a penalty on `rows` rows, and return the number of
+/// axes.
+pub(crate) fn block_axes(
+    penalty: &str,
+    target: &PsiSlice,
+    rows: usize,
+    weight: f64,
+) -> Result<usize, String> {
+    require_positive(penalty, "weight", weight)?;
+    let len = target.len();
+    if len == 0 || rows == 0 || !len.is_multiple_of(rows) {
+        return Err(format!(
+            "{penalty} needs whole rows; {len} coordinates do not make n_eff = {rows} of them"
+        ));
+    }
+    let axes = len / rows;
+    match target.latent_dim {
+        Some(stated) if stated != axes => Err(format!(
+            "{penalty}: {len} coordinates in {rows} rows have {axes} axes, not {stated}"
+        )),
+        _ => Ok(axes),
+    }
+}
+
+/// Refuse groups that do not hold each of the `axes` latent axes exactly once.
+pub(crate) fn require_axis_partition(
+    penalty: &str,
+    groups: &[Vec<usize>],
+    axes: usize,
+) -> Result<(), String> {
+    let mut seen = vec![false; axes];
+    for (index, group) in groups.iter().enumerate() {
+        if group.is_empty() {
+            return Err(format!("{penalty}: groups[{index}] must not be empty"));
+        }
+        for &axis in group {
+            if axis >= axes {
+                return Err(format!(
+                    "{penalty}: groups[{index}] names axis {axis}, but there are {axes} axes"
+                ));
+            }
+            if std::mem::replace(&mut seen[axis], true) {
+                return Err(format!("{penalty}: axis {axis} is in more than one group"));
+            }
+        }
+    }
+    match seen.iter().position(|present| !present) {
+        Some(axis) => Err(format!(
+            "{penalty}: groups must partition the latent axes; missing axis {axis}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The flat row-major `x` as a matrix of `rows` rows.
+pub(crate) fn as_rows(x: ArrayView1<'_, f64>, rows: usize) -> Array2<f64> {
+    Array2::from_shape_vec((rows, x.len() / rows), x.to_vec())
+        .expect("the target of a penalty holds whole rows")
+}
+
+/// The inverse of [`as_rows`].
+pub(crate) fn flatten_matrix(m: &Array2<f64>) -> Array1<f64> {
+    m.iter().copied().collect()
+}
+
+/// The strength of a penalty with one weight: `weight`, times `exp(rho[0])` when learned.
+pub(crate) fn strength(weight: f64, learnable: bool, rho: ArrayView1<'_, f64>) -> f64 {
+    if learnable {
+        validated_learnable_weight(weight, rho[0])
+    } else {
+        weight
     }
 }
 
@@ -108,6 +173,8 @@ pub fn resolve_learnable_weight(base_weight: f64, rho: f64) -> Result<f64, Strin
         .map_err(|error| error.to_string())?
         .copysign(base_weight))
 }
+
+/// The interval of `rho` that [`resolve_learnable_weight`] accepts.
 pub fn learnable_weight_coordinate_domain(base_weight: f64) -> Result<Option<(f64, f64)>, String> {
     if base_weight == 0.0 {
         return Ok(None);
@@ -137,223 +204,81 @@ pub(crate) fn validated_exp_log_strength(log_strength: f64) -> f64 {
         .expect("analytic-penalty rho must be validated before precision evaluation")
 }
 
-/// Uniform interface implemented by every analytic penalty in this module.
-///
-/// `target` is the relevant slice of the β or extension-coordinate vector, viewed as
-/// a flat `ArrayView1`. The owning REML driver is responsible for slicing the
-/// global parameter vector before calling, and for routing the returned
-/// gradient back into the correct global indices.
+/// A penalty on a flat slice of latent coordinates, with closed-form derivatives.
 pub trait AnalyticPenalty: Send + Sync {
-    /// Tier the target lives in (β or ext-coord).
-    fn tier(&self) -> PenaltyTier;
+    /// Refuse a `rho` that [`Self::value`] and its derivatives cannot evaluate.
+    fn validate_rho(&self, rho: ArrayView1<'_, f64>) -> Result<(), String>;
 
-    /// Validate the penalty-local outer-rho vector before any value or
-    /// derivative method consumes it. Implementations with a multiplicative
-    /// base weight override this to validate `ln|base| + rho`; the default is
-    /// the unit-base log-strength domain.
-    fn validate_rho(&self, rho: ArrayView1<'_, f64>) -> Result<(), String> {
-        if rho.len() != self.rho_count() {
-            return Err(format!(
-                "analytic penalty `{}` rho length {} != declared {}",
-                self.name(),
-                rho.len(),
-                self.rho_count()
-            ));
-        }
-        for (axis, &value) in rho.iter().enumerate() {
-            checked_exp_log_strength(value).map_err(|error| {
-                format!(
-                    "analytic penalty `{}` rho axis {axis}: {error}",
-                    self.name()
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Per-local-coordinate legal intervals, one per ρ coordinate.
+    /// The legal interval of each owned coordinate.
     ///
-    /// Every face is finite (#4266). A penalty owns the units of its own
-    /// coordinates, so it is the only place a face can be derived; a consumer
-    /// handed an infinite face has to invent a finite one, and the invented
-    /// one is a hand-supplied box. A coordinate whose own arithmetic bounds it
-    /// nowhere still has the face where the quantity it feeds stops being a
-    /// representable strength, which is what [`LOG_STRENGTH_MIN`] and
-    /// [`LOG_STRENGTH_MAX`] state for the default log-strength coordinate.
-    fn rho_coordinate_domains(&self) -> Result<Vec<(f64, f64)>, String> {
-        Ok(vec![(LOG_STRENGTH_MIN, LOG_STRENGTH_MAX); self.rho_count()])
-    }
+    /// Every face is finite (#4266). A penalty owns the units of its coordinates, so it is
+    /// the only place a face can be derived: a consumer handed an infinite one would have to
+    /// invent its own. A coordinate that its own arithmetic does not bound still has the
+    /// face where the quantity it feeds stops being a representable strength.
+    fn rho_coordinate_domains(&self) -> Result<Vec<(f64, f64)>, String>;
 
-    /// The unit of each local ρ coordinate, in the order
-    /// [`Self::rho_coordinate_domains`] publishes their faces (#4266). The
-    /// default is [`RhoCoordinateKind::LogStrength`] throughout, matching the
-    /// default face `[LOG_STRENGTH_MIN, LOG_STRENGTH_MAX]`.
+    /// The unit of each owned coordinate, in the order of [`Self::rho_coordinate_domains`].
     fn rho_coordinate_kinds(&self) -> Vec<RhoCoordinateKind> {
         vec![RhoCoordinateKind::LogStrength; self.rho_count()]
     }
 
-    /// Scalar penalty contribution `P(target; ρ)`. The strength factor
-    /// `exp(ρ)` (or whatever parameterization the penalty uses) is folded in.
+    /// The penalty `P(target; rho)`, strength included.
     fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64;
 
-    /// Gradient `∂P/∂target`, same length as `target`.
+    /// `∂P/∂target`.
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64>;
 
-    /// Diagonal of the Hessian `diag(∂²P/∂target²)` when the Hessian is
-    /// block-diagonal. Returns `None` for penalties whose Hessian is dense
-    /// (Isometry); those implement [`Self::hvp`] instead. The default
-    /// signals "no closed-form diagonal" by returning `None` for any
-    /// non-empty target — concrete penalties either override with their
-    /// own analytic diagonal or rely on the matrix-free `hvp` path.
-    fn hessian_diag(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-    ) -> Option<Array1<f64>> {
-        assert!(
-            rho.iter().all(|value| value.is_finite()),
-            "analytic-penalty rho must be finite"
-        );
-        if target.is_empty() {
-            Some(Array1::zeros(0))
-        } else {
-            None
-        }
-    }
-
-    /// Hessian-vector product `H v = (∂²P/∂target²) v`, in closed form.
-    ///
-    /// The default covers every penalty whose Hessian is diagonal: it reads the
-    /// analytic [`Self::hessian_diag`] and forms `diag ⊙ v`. Penalties with a
-    /// dense (non-diagonal) Hessian — e.g. `IsometryPenalty`, the
-    /// orthogonality / nuclear-norm family — return `None` from `hessian_diag` and supply their own analytic `hvp`
-    /// override (Laplacian/Gram-vector products). There is no finite-difference
-    /// path: a penalty that reaches the default without a closed-form diagonal
-    /// is a programming error and panics rather than silently differencing its
-    /// own gradient (SPEC: finite differences are never used outside tests).
+    /// `(∂²P/∂target²) v`, exact: it is not positive semidefinite for a penalty that is not
+    /// convex.
     fn hvp(
         &self,
         target: ArrayView1<'_, f64>,
         rho: ArrayView1<'_, f64>,
         v: ArrayView1<'_, f64>,
-    ) -> Array1<f64> {
-        let diag = self.hessian_diag(target, rho).unwrap_or_else(|| {
-            // SAFETY: programming-error invariant, never a runtime/data condition.
-            // A penalty whose Hessian is non-diagonal MUST override `hvp` with its
-            // closed-form Hessian-vector product; reaching this default means the
-            // impl is missing that override. SPEC forbids a finite-difference
-            // fallback outside tests, so there is no recoverable path — failing
-            // loud here is the contract.
-            panic!(
-                "AnalyticPenalty::hvp default reached for `{}`, whose Hessian is \
-                 not diagonal (hessian_diag returned None). Such a penalty must \
-                 override `hvp` with its closed-form Hessian-vector product; the \
-                 default never finite-differences.",
-                self.name()
-            )
-        });
-        assert_eq!(diag.len(), v.len(), "hvp dimension mismatch");
-        let mut out = Array1::<f64>::zeros(v.len());
-        for i in 0..v.len() {
-            out[i] = diag[i] * v[i];
-        }
-        out
-    }
+    ) -> Array1<f64>;
 
-    /// Diagonal of a **PSD majorizer** of the Hessian — the positive
-    /// re-weighted-ℓ₂ / MM surrogate `diag(B(target; ρ))` with
-    /// `B ⪰ ∂²P/∂target²` everywhere and `B ⪰ 0`. This is a *different*
-    /// operator from [`Self::hessian_diag`]: for nonconvex penalties (log
-    /// sparsity, smooth-threshold) the exact Hessian is indefinite, but the inner
-    /// Newton / PIRLS solve and the log-det / preconditioner pipeline require
-    /// a PSD curvature block. For convex penalties the majorizer coincides
-    /// with the exact Hessian, so the default simply delegates to
-    /// [`Self::hessian_diag`]; nonconvex penalties override.
-    fn psd_majorizer_diag(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-    ) -> Option<Array1<f64>> {
-        self.hessian_diag(target, rho)
-    }
-
-    /// Matrix-vector product against the **PSD majorizer** `B(target; ρ) v`
-    /// (see [`Self::psd_majorizer_diag`]). For convex penalties this is the
-    /// exact Hessian-vector product, so the default delegates to
-    /// [`Self::hvp`]; nonconvex penalties override to return their PSD
-    /// surrogate instead of the indefinite true Hessian.
-    fn psd_majorizer_hvp(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-        v: ArrayView1<'_, f64>,
-    ) -> Array1<f64> {
-        if let Some(diag) = self.psd_majorizer_diag(target, rho) {
-            assert_eq!(diag.len(), v.len(), "psd_majorizer_hvp dimension mismatch");
-            let mut out = Array1::<f64>::zeros(v.len());
-            for i in 0..v.len() {
-                out[i] = diag[i] * v[i];
-            }
-            return out;
-        }
-        self.hvp(target, rho, v)
-    }
-
-    /// Gradient of the penalty value w.r.t. each owned ρ-axis. Length equals
-    /// [`Self::rho_count`].
+    /// `∂P/∂rho`.
     fn grad_rho(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64>;
 
-    /// Number of REML-selectable hyperparameter axes this penalty contributes
-    /// to the outer ρ vector.
+    /// The number of coordinates this penalty adds to the outer search.
     fn rho_count(&self) -> usize;
 
-    /// Human-readable identifier for diagnostics / logging.
     fn name(&self) -> &str;
 }
 
-/// Emit the standard learnable-scalar-weight [`AnalyticPenalty::grad_rho`] for a
-/// penalty whose single owned ρ-axis is the (optionally learnable) log-weight at
-/// `self.rho_index`, gated by `self.learnable_weight`. Invoke inside the `impl
-/// AnalyticPenalty for …` block.
-macro_rules! impl_learnable_weight_grad_rho {
+/// `grad_rho` of a penalty that is its strength times a function of the target.
+macro_rules! impl_proportional_grad_rho {
     () => {
         fn grad_rho(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-            if !self.learnable_weight {
-                return Array1::<f64>::zeros(0);
+            if self.learnable_weight {
+                Array1::from_elem(1, self.value(target, rho))
+            } else {
+                Array1::zeros(0)
             }
-            let mut out = Array1::<f64>::zeros(1);
-            out[self.rho_index] = self.value(target, rho);
-            out
         }
     };
 }
 
-/// Emit the standard learnable-scalar-weight [`AnalyticPenalty::rho_count`]:
-/// one ρ-axis when the weight is learnable, none otherwise. Invoke inside the
-/// `impl AnalyticPenalty for …` block.
-macro_rules! impl_learnable_weight_rho_count {
+/// The coordinate of a penalty with one weight: `rho[0]` scales `self.weight` when
+/// `self.learnable_weight` is set, and there is no coordinate otherwise.
+macro_rules! impl_one_learnable_weight {
     () => {
         fn rho_count(&self) -> usize {
             usize::from(self.learnable_weight)
         }
-    };
-}
 
-macro_rules! impl_learnable_weight_domain {
-    ($field:ident) => {
         fn validate_rho(&self, rho: ArrayView1<'_, f64>) -> Result<(), String> {
             if rho.len() != self.rho_count() {
                 return Err(format!(
-                    "analytic penalty `{}` rho length {} != declared {}",
+                    "`{}` has {} coordinates, got {}",
                     self.name(),
-                    rho.len(),
-                    self.rho_count()
+                    self.rho_count(),
+                    rho.len()
                 ));
             }
-            if self.learnable_weight {
-                resolve_learnable_weight(self.$field, rho[self.rho_index]).map_err(|error| {
-                    format!("analytic penalty `{}`: {error}", self.name())
-                })?;
+            for &value in rho {
+                resolve_learnable_weight(self.weight, value)
+                    .map_err(|error| format!("`{}`: {error}", self.name()))?;
             }
             Ok(())
         }
@@ -362,13 +287,9 @@ macro_rules! impl_learnable_weight_domain {
             if !self.learnable_weight {
                 return Ok(Vec::new());
             }
-            let domain = learnable_weight_coordinate_domain(self.$field)?.ok_or_else(|| {
-                format!(
-                    "analytic penalty `{}` cannot expose a learnable coordinate with zero base weight",
-                    self.name()
-                )
-            })?;
-            Ok(vec![domain])
+            learnable_weight_coordinate_domain(self.weight)?
+                .map(|domain| vec![domain])
+                .ok_or_else(|| format!("`{}` cannot learn a zero weight", self.name()))
         }
     };
 }

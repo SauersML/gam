@@ -1,52 +1,24 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Nuclear norm penalty
-// ---------------------------------------------------------------------------
-
-/// Basis-free low-rank penalty for a row-major `(n_eff, d)` latent block.
-///
-/// Lives on the extension-coordinate tier. The target is viewed as
-/// `T ∈ ℝ^{n_eff × d}` and penalized by the smoothed nuclear norm
+/// Favours a target of low rank: the smoothed nuclear norm
 ///
 /// ```text
-///   P(T) = w · Σ_{i < r} (sqrt(σ_i(T)^2 + ε^2) - ε),
+///   P(T) = w · Σ_i (√(σ_i(T)² + ε²) − ε)
 /// ```
 ///
-/// where `σ_i(T)` are singular values and `r` is either the full thin-SVD rank
-/// or `max_rank` when a spectral cap is supplied. The penalty is basis-free:
-/// it selects the rank of the decoder/latent embedding used by SAE wiring
-/// without first committing to a canonical coordinate axis.
-///
-/// In the SAE objective this is the decoder embedding-rank selection lever
-/// (#672): it shrinks unused singular directions of the matrix-valued latent
-/// block while allowing the active subspace to rotate. It complements ARD
-/// (axis-wise pruning after a gauge fix) and orthogonality/isometry terms
-/// (basis and metric identification).
-///
-/// Gotchas:
-///
-/// * The Hessian is spectral and dense; callers should use the analytic HVP,
-///   not a row-block diagonal shortcut.
-/// * `max_rank` truncates the active singular spectrum. If the cutoff splits a
-///   tied smoothed Gram eigenvalue, the HVP is undefined and the implementation
-///   treats that as a caller contract violation.
-/// * `ε > 0` smooths the zero singular-value kink. Very small `ε` makes rank
-///   selection sharper but increases curvature around nearly-null directions.
+/// over the singular values of the matrix of `n_eff` rows, or over the largest `max_rank` of
+/// them. It does not depend on the choice of axes. With `max_rank` the second derivative does
+/// not exist where the cut falls between two equal singular values, and `hvp` refuses such a
+/// target.
 #[derive(Debug, Clone)]
 pub struct NuclearNormPenalty {
     pub target: PsiSlice,
-    /// Base strength. If `learnable_weight` is true, the resolved strength is
-    /// `weight * exp(rho[rho_index])`; otherwise it is fixed at `weight`.
+    /// The strength, times `exp(rho[0])` when `learnable_weight` is set.
     pub weight: f64,
-    /// Number of rows in the row-major matrix-valued latent block.
     pub n_eff: usize,
     pub smoothing_eps: f64,
-    /// Optional spectrum cap. The implementation computes faer's full thin SVD
-    /// and retains the leading `max_rank` singular triplets when present.
     pub max_rank: Option<usize>,
     pub learnable_weight: bool,
-    pub rho_index: usize,
 }
 
 /// Relative eigenvalue gap `|Δλ|/λ̄` below which the Fréchet coefficient of the
@@ -82,10 +54,16 @@ pub(crate) fn joint_row_space_basis(t: ArrayView2<'_, f64>, v: ArrayView2<'_, f6
     basis.into_directions()
 }
 
-struct NuclearSvdCache {
-    u: Array2<f64>,
-    singular: Array1<f64>,
-    vt: Array2<f64>,
+/// The thin singular value decomposition `(U, σ, Vᵀ)`.
+fn thin_svd(t: &Array2<f64>) -> (Array2<f64>, Array1<f64>, Array2<f64>) {
+    let (u, singular, vt) = t
+        .svd(true, true)
+        .expect("NuclearNormPenalty SVD failed to converge");
+    (
+        u.expect("NuclearNormPenalty requested left singular vectors"),
+        singular,
+        vt.expect("NuclearNormPenalty requested right singular vectors"),
+    )
 }
 
 impl NuclearNormPenalty {
@@ -98,42 +76,9 @@ impl NuclearNormPenalty {
         max_rank: Option<usize>,
         learnable_weight: bool,
     ) -> Result<Self, String> {
-        if target.is_empty() {
-            return Err("NuclearNormPenalty::new requires a non-empty target".to_string());
-        }
-        if !(weight.is_finite() && weight > 0.0) {
-            return Err(format!(
-                "NuclearNormPenalty::new requires finite weight > 0, got {weight}"
-            ));
-        }
-        if n_eff == 0 {
-            return Err("NuclearNormPenalty::new requires n_eff > 0".to_string());
-        }
-        if !target.len().is_multiple_of(n_eff) {
-            return Err(format!(
-                "NuclearNormPenalty::new target length {} is not divisible by n_eff {}",
-                target.len(),
-                n_eff
-            ));
-        }
-        if let Some(latent_dim) = target.latent_dim {
-            let expected = n_eff.checked_mul(latent_dim).ok_or_else(|| {
-                "NuclearNormPenalty::new target shape overflows usize".to_string()
-            })?;
-            if expected != target.len() {
-                return Err(format!(
-                    "NuclearNormPenalty::new target length {} does not match n_eff {} × latent_dim {}",
-                    target.len(),
-                    n_eff,
-                    latent_dim
-                ));
-            }
-        }
-        if !(smoothing_eps.is_finite() && smoothing_eps > 0.0) {
-            return Err(format!(
-                "NuclearNormPenalty::new requires finite smoothing_eps > 0, got {smoothing_eps}"
-            ));
-        }
+        let name = "NuclearNormPenalty";
+        block_axes(name, &target, n_eff, weight)?;
+        require_positive(name, "smoothing_eps", smoothing_eps)?;
         // The HVP filter's curvature `−½(σ²+ε²)^{-3/2}` is largest at `σ = 0`, where
         // it is `−½ε^{-3}`: an ε whose `ε^{-3}` is not representable has no finite
         // curvature to report.
@@ -153,33 +98,7 @@ impl NuclearNormPenalty {
             smoothing_eps,
             max_rank,
             learnable_weight,
-            rho_index: 0,
         })
-    }
-
-    fn resolved_weight(&self, rho: ArrayView1<'_, f64>) -> f64 {
-        if self.learnable_weight {
-            validated_learnable_weight(self.weight, rho[self.rho_index])
-        } else {
-            self.weight
-        }
-    }
-
-    fn latent_dim(&self, target_len: usize) -> Option<usize> {
-        if self.n_eff == 0 || !target_len.is_multiple_of(self.n_eff) {
-            assert_eq!(
-                target_len % self.n_eff.max(1),
-                0,
-                "target length must be divisible by n_eff"
-            );
-            return None;
-        }
-        Some(target_len / self.n_eff)
-    }
-
-    fn target_matrix<'a>(&self, target: ArrayView1<'a, f64>) -> Option<ArrayView2<'a, f64>> {
-        let d = self.latent_dim(target.len())?;
-        target.into_shape_with_order((self.n_eff, d)).ok()
     }
 
     fn rank_limit(&self, thin_rank: usize) -> usize {
@@ -394,14 +313,7 @@ impl NuclearNormPenalty {
             }
         }
         // V·R = f₀·V·(I − SSᵀ) [zero-class active only] + (V S) Q̂ f̂ Q̂ᵀ Sᵀ.
-        let qf = {
-            let mut qf = q.clone();
-            for i in 0..s_dim {
-                let fi = f[i];
-                qf.column_mut(i).mapv_inplace(|x| x * fi);
-            }
-            qf.dot(&q.t()) // Q̂ diag(f̂) Q̂ᵀ, s×s
-        };
+        let qf = (&q * &f).dot(&q.t()); // Q̂ diag(f̂) Q̂ᵀ, s×s
         let mut vr = vs.dot(&qf).dot(&s.t());
         if zero_class_active {
             let f0 = self.regularized_sigma_sq(0.0).powf(-0.5);
@@ -413,19 +325,6 @@ impl NuclearNormPenalty {
         let w = q.dot(&deriv_basis).dot(&q.t());
         let tdr = ts.dot(&w).dot(&s.t());
         Ok((vr, tdr))
-    }
-
-    fn compute_svd_cached(&self, t: ArrayView2<'_, f64>) -> NuclearSvdCache {
-        // Existing faer wrapper calls `faer::linalg::svd::svd(..., Thin, Thin, ...)`.
-        let owned = t.to_owned();
-        let (u, singular, vt) = owned
-            .svd(true, true)
-            .expect("NuclearNormPenalty SVD failed to converge");
-        NuclearSvdCache {
-            u: u.expect("NuclearNormPenalty requested left singular vectors"),
-            singular,
-            vt: vt.expect("NuclearNormPenalty requested right singular vectors"),
-        }
     }
 
     pub(crate) fn right_spectral_inverse_sqrt_derivative(
@@ -440,20 +339,8 @@ impl NuclearNormPenalty {
         let d = t.ncols();
         let active_count = self.right_filter_active_count(t.nrows(), d);
         let active_start = d.saturating_sub(active_count);
-        let mut gram = Array2::<f64>::zeros((d, d));
-        let mut tangent_gram = Array2::<f64>::zeros((d, d));
-        for a in 0..d {
-            for b in 0..d {
-                let mut g = 0.0;
-                let mut dg = 0.0;
-                for n in 0..t.nrows() {
-                    g += t[[n, a]] * t[[n, b]];
-                    dg += t[[n, a]] * v[[n, b]] + v[[n, a]] * t[[n, b]];
-                }
-                gram[[a, b]] = g;
-                tangent_gram[[a, b]] = dg;
-            }
-        }
+        let gram = t.t().dot(&t);
+        let tangent_gram = t.t().dot(&v) + v.t().dot(&t);
 
         let (evals, q) = gram.eigh(Side::Lower).map_err(|err| {
             format!("NuclearNormPenalty right-Gram eigendecomposition failed: {err}")
@@ -515,29 +402,8 @@ impl NuclearNormPenalty {
             }
         }
 
-        let mut right_filter = Array2::<f64>::zeros((d, d));
-        for a in 0..d {
-            for b in 0..d {
-                let mut s = 0.0;
-                for i in 0..d {
-                    s += q[[a, i]] * f[i] * q[[b, i]];
-                }
-                right_filter[[a, b]] = s;
-            }
-        }
-
-        let mut b_basis = Array2::<f64>::zeros((d, d));
-        for i in 0..d {
-            for j in 0..d {
-                let mut s = 0.0;
-                for a in 0..d {
-                    for b in 0..d {
-                        s += q[[a, i]] * tangent_gram[[a, b]] * q[[b, j]];
-                    }
-                }
-                b_basis[[i, j]] = s;
-            }
-        }
+        let right_filter = (&q * &f).dot(&q.t());
+        let b_basis = q.t().dot(&tangent_gram).dot(&q);
 
         let balance = frechet_route_balance();
         let mut derivative_basis = Array2::<f64>::zeros((d, d));
@@ -557,65 +423,36 @@ impl NuclearNormPenalty {
             }
         }
 
-        let mut right_filter_derivative = Array2::<f64>::zeros((d, d));
-        for a in 0..d {
-            for b in 0..d {
-                let mut s = 0.0;
-                for i in 0..d {
-                    for j in 0..d {
-                        s += q[[a, i]] * derivative_basis[[i, j]] * q[[b, j]];
-                    }
-                }
-                right_filter_derivative[[a, b]] = s;
-            }
-        }
-
+        let right_filter_derivative = q.dot(&derivative_basis).dot(&q.t());
         Ok((right_filter, right_filter_derivative))
     }
 }
 
 impl AnalyticPenalty for NuclearNormPenalty {
-    fn tier(&self) -> PenaltyTier {
-        PenaltyTier::Psi
-    }
-
     fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64 {
-        let Some(t) = self.target_matrix(target) else {
-            return 0.0;
-        };
-        let svd = self.compute_svd_cached(t);
-        let rank = self.rank_limit(svd.singular.len());
-        let eps = self.smoothing_eps;
-        let mut acc = 0.0;
-        for i in 0..rank {
-            let sigma = svd.singular[i];
-            // Floored on the shared regularized spectrum so the value matches the
-            // HVP's right-Gram filter (see `regularized_sigma_sq`).
-            acc += self.regularized_sigma_sq(sigma * sigma).sqrt() - eps;
-        }
-        self.resolved_weight(rho) * acc
+        let (_, singular, _) = thin_svd(&as_rows(target, self.n_eff));
+        let sum: f64 = singular
+            .iter()
+            .take(self.rank_limit(singular.len()))
+            .map(|&sigma| self.regularized_sigma_sq(sigma * sigma).sqrt() - self.smoothing_eps)
+            .sum();
+        strength(self.weight, self.learnable_weight, rho) * sum
     }
 
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let svd = self.compute_svd_cached(t);
-        let rank = self.rank_limit(svd.singular.len());
-        let weight = self.resolved_weight(rho);
-        let mut grad = Array2::<f64>::zeros(t.dim());
-        for i in 0..rank {
-            let sigma = svd.singular[i];
-            // d/dσ (√(σ²+ε²) − ε) = σ/√(σ²+ε²), floored on the shared regularized
-            // spectrum so grad↔value↔HVP stay mutually consistent (#737).
-            let spectral_grad = sigma / self.regularized_sigma_sq(sigma * sigma).sqrt();
-            for n in 0..t.nrows() {
-                for a in 0..t.ncols() {
-                    grad[[n, a]] += weight * svd.u[[n, i]] * spectral_grad * svd.vt[[i, a]];
-                }
-            }
+        let (mut u, singular, vt) = thin_svd(&as_rows(target, self.n_eff));
+        let weight = strength(self.weight, self.learnable_weight, rho);
+        let rank = self.rank_limit(singular.len());
+        for (i, mut column) in u.columns_mut().into_iter().enumerate() {
+            // d/dσ (√(σ² + ε²) − ε) = σ/√(σ² + ε²).
+            let slope = if i < rank {
+                singular[i] / self.regularized_sigma_sq(singular[i] * singular[i]).sqrt()
+            } else {
+                0.0
+            };
+            column *= weight * slope;
         }
-        super::flatten_matrix(&grad)
+        flatten_matrix(&u.dot(&vt))
     }
 
     fn hvp(
@@ -624,30 +461,19 @@ impl AnalyticPenalty for NuclearNormPenalty {
         rho: ArrayView1<'_, f64>,
         v: ArrayView1<'_, f64>,
     ) -> Array1<f64> {
-        assert_eq!(target.len(), v.len(), "hvp dimension mismatch");
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let Some(v_mat) = self.target_matrix(v) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        // `AnalyticPenalty::hvp_target` has no Result channel; decomposition
-        // or active-rank cutoff failures from the spectral helper are upstream
-        // contract violations that must surface loudly.
         let (vr, tdr) = self
-            .right_spectral_filters_applied(t.view(), v_mat.view())
-            // SAFETY: error path is a caller contract violation; the upstream
-            // helper already formatted a diagnostic message.
-            .unwrap_or_else(|message| panic!("{}", message));
-        let weight = self.resolved_weight(rho);
-        let out = (vr + tdr) * weight;
-        super::flatten_matrix(&out)
+            .right_spectral_filters_applied(
+                as_rows(target, self.n_eff).view(),
+                as_rows(v, self.n_eff).view(),
+            )
+            // SAFETY: a target on a tie of the rank cut has no second derivative; the message
+            // says so, and this method has no error channel.
+            .unwrap_or_else(|message| panic!("{message}"));
+        flatten_matrix(&((vr + tdr) * strength(self.weight, self.learnable_weight, rho)))
     }
 
-    impl_learnable_weight_grad_rho!();
-
-    impl_learnable_weight_rho_count!();
-    impl_learnable_weight_domain!(weight);
+    impl_proportional_grad_rho!();
+    impl_one_learnable_weight!();
 
     fn name(&self) -> &str {
         "nuclear_norm"

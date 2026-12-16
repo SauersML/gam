@@ -961,7 +961,8 @@ fn analytic_penalty_objective_contribution(
         .map_err(EstimationError::InvalidInput)?;
     let mut cost = 0.0_f64;
     let mut gradient = Array1::<f64>::zeros(theta.len());
-    for (penalty, (rho_slice, _, name)) in registry.penalties.iter().zip(registry.rho_layout()) {
+    for (rho_slice, penalty) in registry.rho_layout() {
+        let name = penalty.name();
         let rho_local = rho.slice(s![rho_slice.clone()]);
         cost += penalty.value(target_t.view(), rho_local);
         let grad = penalty.grad_target(target_t.view(), rho_local);
@@ -1007,11 +1008,9 @@ fn add_analytic_penalty_objective_to_eval(
         );
     }
     eval.1 += &contribution.gradient;
-    // The penalty's second derivative is not assembled here: `hessian_diag` is
-    // the exact diagonal even for penalties whose Hessian is dense, and the
-    // t-rho / rho-rho blocks of learnable penalty rho have no trait API. The
-    // latent joint problem is declared gradient-only, so an analytic Hessian
-    // from the REML core no longer describes this objective.
+    // The second derivative of the penalties is not assembled here. The latent joint problem
+    // is declared gradient-only, so an analytic Hessian from the REML core no longer
+    // describes this objective.
     if eval.2.is_analytic() {
         eval.2 = gam_problem::HessianValue::Unavailable;
     }

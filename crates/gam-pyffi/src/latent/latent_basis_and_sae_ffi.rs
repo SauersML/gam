@@ -913,7 +913,7 @@ fn gaussian_reml_fit_latent<'py>(
             )
             .map_err(py_value_error)?;
             let analytic_score =
-                latent_analytic_penalty_value(&registry, t_values.view()).map_err(py_value_error)?;
+                registry.stated_value(t_values.view()).map_err(py_value_error)?;
             return dense_fisher_gaussian_fit_to_pydict(
                 py,
                 design.view(),

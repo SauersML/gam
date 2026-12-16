@@ -4608,18 +4608,13 @@ pub fn fit_penalized_multinomial_formula(
             continue;
         }
         let width = col_end - col_start;
-        let local = if bp.local.dim() == (width, width) {
-            bp.local.clone()
-        } else {
-            match &bp.op {
-                Some(op) if op.dim() == width => op.as_dense(),
-                _ => crate::bail_invalid_estim!(
-                    "multinomial penalty {pen_idx} on columns {col_start}..{col_end} is neither a \
-                     {width}x{width} block nor an operator of that dimension"
-                ),
-            }
-        };
-        let structural: Vec<f64> = local.iter().copied().collect();
+        if bp.local.dim() != (width, width) {
+            crate::bail_invalid_estim!(
+                "multinomial penalty {pen_idx} on columns {col_start}..{col_end} is not a \
+                 {width}x{width} block"
+            );
+        }
+        let structural: Vec<f64> = bp.local.iter().copied().collect();
         if let Some(span) = smooth_term_spans
             .iter_mut()
             .find(|s| s.col_start == col_start && s.col_end == col_end)

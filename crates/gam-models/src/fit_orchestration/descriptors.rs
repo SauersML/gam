@@ -1,9 +1,8 @@
 //! Shared analytic-penalty descriptor parser.
 //!
 //! A single source of truth for the analytic-penalty descriptor schema:
-//! weight schedules, temperature schedules, dense flattened arrays, the
-//! per-kind descriptor fields, and the final `AnalyticPenaltyRegistry`
-//! construction. Both entry points — the in-process `solver::fit_orchestration`
+//! dense flattened arrays, the per-kind descriptor fields, and the final
+//! `AnalyticPenaltyRegistry` construction. Both entry points — the in-process `solver::fit_orchestration`
 //! pipeline and the Python FFI (`gam-pyffi`) — parse descriptors here, so
 //! workflow and Python users see the same accepted JSON, the same defaults,
 //! the same shape checks, and byte-identical error messages for the same
@@ -17,15 +16,11 @@ use ndarray::{Array1, Array2, Array3};
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
-use gam_problem::schedule::{GumbelTemperatureSchedule, ScheduleKind};
 use gam_terms::{
     ARDPenalty, AnalyticPenaltyKind, AnalyticPenaltyRegistry, BlockOrthogonalityPenalty,
-    BlockSparsityPenalty, DecoderIncoherencePenalty, DifferenceOpKind, HarmonicRoughnessPenalty,
-    IsometryPenalty, IvaeRidgeMeanGauge, MechanismSparsityPenalty,
-    NuclearNormPenalty, OrderedBetaBernoulliPenalty, OrthogonalityPenalty,
-    ParametricRowPrecisionPriorPenalty, PenaltyConcavity, PenaltyTier, PsiSlice,
-    RowPrecisionPriorPenalty, ScadMcpPenalty, ShapeMonotonicityPenalty, SmoothThresholdPenalty,
-    SoftmaxAssignmentSparsityPenalty, SparsityPenalty,
+    BlockSparsityPenalty, DifferenceOpKind, IvaeRidgeMeanGauge, NuclearNormPenalty,
+    OrthogonalityPenalty, ParametricRowPrecisionPriorPenalty, PenaltyConcavity,
+    PsiSlice, RowPrecisionPriorPenalty, ScadMcpPenalty, ShapeMonotonicityPenalty, SparsityPenalty,
     TotalVariationPenalty,
 };
 
@@ -220,142 +215,6 @@ fn descriptor_no_unknown_keys(
         }
     }
     Ok(())
-}
-
-fn descriptor_weight_scalar(
-    descriptor: &serde_json::Map<String, JsonValue>,
-    context: &str,
-) -> Result<f64, String> {
-    let Some(value) = descriptor.get("weight") else {
-        return Ok(1.0);
-    };
-    if value.as_str() == Some("auto") {
-        return Ok(1.0);
-    }
-    let Some(weight) = value.as_f64() else {
-        return Err(format!(
-            "{context}.weight must be 'auto' or a finite positive float"
-        ));
-    };
-    if !(weight.is_finite() && weight > 0.0) {
-        return Err(format!("{context}.weight must be finite and > 0"));
-    }
-    Ok(weight)
-}
-
-fn descriptor_temperature_schedule(
-    descriptor: &serde_json::Map<String, JsonValue>,
-    context: &str,
-) -> Result<Option<GumbelTemperatureSchedule>, String> {
-    match descriptor_present(descriptor, "temperature_schedule") {
-        None => Ok(None),
-        Some(raw_schedule) => gumbel_temperature_schedule_from_json(
-            raw_schedule,
-            &format!("{context}.temperature_schedule"),
-        )
-        .map(Some),
-    }
-}
-
-/// Parse a Gumbel temperature schedule descriptor object
-/// (`tau_start`, `tau_min` or its alias `tau_end`, `decay`, and `rate` or
-/// `steps` as the decay requires, plus an optional `iter_count`).
-///
-/// This is the single parser for the schedule descriptor: the analytic
-/// penalty registry reads `temperature_schedule` through it, and the Python
-/// bindings (`gumbel_schedule_tau` and the SAE `gumbel_schedule` argument)
-/// convert their dict to JSON and call it, so every surface accepts and
-/// refuses exactly the same schedules. `context` prefixes every error.
-pub fn gumbel_temperature_schedule_from_json(
-    raw_schedule: &JsonValue,
-    context: &str,
-) -> Result<GumbelTemperatureSchedule, String> {
-    let schedule = raw_schedule
-        .as_object()
-        .ok_or_else(|| format!("{context} must be an object"))?;
-    let tau_start = schedule
-        .get("tau_start")
-        .and_then(JsonValue::as_f64)
-        .ok_or_else(|| format!("{context}.tau_start must be a finite number"))?;
-    let tau_min_raw = match (
-        descriptor_present(schedule, "tau_min"),
-        descriptor_present(schedule, "tau_end"),
-    ) {
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "{context} sets both tau_min and its alias tau_end; pass exactly one"
-            ));
-        }
-        (Some(raw), None) | (None, Some(raw)) => Some(raw),
-        (None, None) => None,
-    };
-    let tau_min = tau_min_raw
-        .and_then(JsonValue::as_f64)
-        .ok_or_else(|| format!("{context}.tau_min must be a finite number"))?;
-    let decay_name = schedule
-        .get("decay")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| format!("{context}.decay is required"))?
-        .to_ascii_lowercase()
-        .replace('-', "_");
-    let decay = match decay_name.as_str() {
-        "geometric" | "exponential" => {
-            // A geometric schedule is specified either by an explicit `rate` or
-            // by the `(tau_start, tau_min, steps)` endpoints, from which the
-            // rate is derived by the single-source
-            // `ScheduleKind::geometric_rate_from_steps`. There is no default
-            // rate: an unspecified decay law is an error.
-            let rate = match (
-                descriptor_present(schedule, "rate"),
-                descriptor_present(schedule, "steps"),
-            ) {
-                (Some(_), Some(_)) => {
-                    return Err(format!(
-                        "{context} sets both rate and steps for geometric decay; pass exactly one"
-                    ));
-                }
-                (Some(raw_rate), None) => raw_rate.as_f64().ok_or_else(|| {
-                    format!("{context}.rate must be a finite number")
-                })?,
-                (None, Some(raw_steps)) => {
-                    let steps = raw_steps.as_u64().ok_or_else(|| {
-                        format!("{context}.steps must be a positive integer")
-                    })?;
-                    let steps = json_positive_u64_to_usize(steps, &format!("{context}.steps"))?;
-                    ScheduleKind::geometric_rate_from_steps(tau_start, tau_min, steps)
-                }
-                (None, None) => {
-                    return Err(format!("{context} requires rate or steps for geometric decay"));
-                }
-            };
-            ScheduleKind::Geometric { rate }
-        }
-        "linear" => {
-            let steps = schedule
-                .get("steps")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| format!("{context}.steps is required for linear"))?;
-            ScheduleKind::Linear {
-                steps: json_u64_to_usize(steps, &format!("{context}.steps"))?,
-            }
-        }
-        "reciprocal_iter" => ScheduleKind::ReciprocalIter,
-        other => {
-            return Err(format!(
-                "{context}.decay must be geometric, exponential, linear, or reciprocal_iter; got {other:?}"
-            ));
-        }
-    };
-    let mut parsed = GumbelTemperatureSchedule::new(tau_start, tau_min, decay)
-        .map_err(|err| format!("{context}: {err}"))?;
-    if let Some(iter_count) = schedule.get("iter_count") {
-        let raw_iter_count = iter_count.as_u64().ok_or_else(|| {
-            format!("{context}.iter_count must be a non-negative integer")
-        })?;
-        parsed.iter_count = json_u64_to_usize(raw_iter_count, &format!("{context}.iter_count"))?;
-        parsed.validate().map_err(|err| format!("{context}: {err}"))?;
-    }
-    Ok(parsed)
 }
 
 fn descriptor_difference_op(
@@ -565,61 +424,11 @@ pub fn build_analytic_penalty_registry_from_descriptors(
             .to_ascii_lowercase()
             .replace('-', "_");
         match kind.as_str() {
-            "isometry" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &["kind", "target", "weight", "p_out", "learnable"],
-                )?;
-                let weight = descriptor_weight_scalar(descriptor, &context)?;
-                let p_out = descriptor_usize(descriptor, "p_out", target.d)?;
-                let mut penalty = IsometryPenalty::new_euclidean(slice, p_out);
-                penalty.scalar_weight = weight;
-                // `learnable` is accepted so the refusal names the mathematics
-                // rather than the key. The isometry strength has no prior
-                // normalizer, so it is never an outer coordinate (#4291).
-                if descriptor_learnable(descriptor, &context)? {
-                    penalty = penalty
-                        .with_learnable_weight()
-                        .map_err(|err| format!("{context}: {err}"))?;
-                }
-                registry.push(AnalyticPenaltyKind::Isometry(Arc::new(penalty)));
-            }
             "ard" => {
                 descriptor_no_unknown_keys(descriptor, &context, &["kind", "target", "weight"])?;
                 let mut penalty = ARDPenalty::new(slice, target.d);
                 penalty.weight = descriptor_f64(descriptor, "weight", 1.0)?;
                 registry.push(AnalyticPenaltyKind::Ard(Arc::new(penalty)));
-            }
-            "smooth_threshold" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &[
-                        "kind",
-                        "target",
-                        "thresholds",
-                        "weight",
-                        "smoothing_eps",
-                        "learnable",
-                    ],
-                )?;
-                let thresholds = descriptor_array1_flat(descriptor, "thresholds", &context)?;
-                let weight = descriptor_f64(descriptor, "weight", 1.0)?;
-                let smoothing_eps = descriptor_f64(descriptor, "smoothing_eps", 1.0e-3)?;
-                let mut penalty =
-                    SmoothThresholdPenalty::new(slice, thresholds, weight, smoothing_eps)
-                        .map_err(|err| format!("{context}: {err}"))?;
-                // The thresholds were outer coordinates unconditionally until
-                // #4291; they are now fixed at what the caller wrote, and asking
-                // for them back is refused by name because the gate energy is
-                // bounded and its prior has no mass.
-                if descriptor_learnable(descriptor, &context)? {
-                    penalty = penalty
-                        .with_learnable_thresholds()
-                        .map_err(|err| format!("{context}: {err}"))?;
-                }
-                registry.push(AnalyticPenaltyKind::SmoothThreshold(Arc::new(penalty)));
             }
             "orthogonality" => {
                 descriptor_no_unknown_keys(
@@ -648,17 +457,17 @@ pub fn build_analytic_penalty_registry_from_descriptors(
                         "learnable",
                     ],
                 )?;
-                let weight = descriptor_weight_scalar(descriptor, &context)?;
+                let weight = descriptor_f64(descriptor, "weight", 1.0)?;
                 let sparsity_kind =
                     descriptor_name(descriptor, "sparsity_kind", "smooth_l1", &context)?;
                 let eps = descriptor_f64(descriptor, "eps", 1.0e-3)?;
                 let eps_weight = descriptor_name(descriptor, "eps_weight", "fixed", &context)?;
                 let mut penalty = match sparsity_kind.as_str() {
                     "smooth_l1" | "smoothed_l1" => {
-                        SparsityPenalty::smoothed_l1(PenaltyTier::Psi, eps)
+                        SparsityPenalty::smoothed_l1(eps)
                     }
-                    "log" => SparsityPenalty::log(PenaltyTier::Psi, eps),
-                    "hoyer" => Ok(SparsityPenalty::hoyer(PenaltyTier::Psi)),
+                    "log" => SparsityPenalty::log(eps),
+                    "hoyer" => Ok(SparsityPenalty::hoyer()),
                     other => Err(format!(
                         "{context}.sparsity_kind must be smooth_l1, hoyer, or log; got {other:?}"
                     )),
@@ -757,141 +566,6 @@ pub fn build_analytic_penalty_registry_from_descriptors(
                         .map_err(|err| format!("{context}: {err}"))?;
                 registry.push(AnalyticPenaltyKind::BlockOrthogonality(Arc::new(penalty)));
             }
-            "decoder_incoherence" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &[
-                        "kind",
-                        "target",
-                        "block_sizes",
-                        "p_out",
-                        "weight",
-                        "learnable",
-                        "coactivation",
-                        "coactivation_shape",
-                    ],
-                )?;
-                // Parse the per-atom decoder basis-function counts M_k. These are
-                // a placeholder shape: the real M_k / p_out / target / coactivation
-                // are injected at fit time from the live SAE in
-                // `SaeManifoldTerm::add_sae_beta_penalty` (#671). The descriptor
-                // still constructs a well-formed penalty so the registry / FFI
-                // round-trips and the Python smoke test can confirm the descriptor
-                // is recognized.
-                let raw_block_sizes = descriptor
-                    .get("block_sizes")
-                    .and_then(JsonValue::as_array)
-                    .ok_or_else(|| format!("{context}.block_sizes is required"))?;
-                let mut block_sizes = Vec::with_capacity(raw_block_sizes.len());
-                for (atom_idx, raw_m) in raw_block_sizes.iter().enumerate() {
-                    let raw_m = raw_m.as_u64().ok_or_else(|| {
-                        format!("{context}.block_sizes[{atom_idx}] must be a positive integer")
-                    })?;
-                    let m = json_positive_u64_to_usize(
-                        raw_m,
-                        &format!("{context}.block_sizes[{atom_idx}]"),
-                    )?;
-                    block_sizes.push(m);
-                }
-                let p_out = descriptor_usize(descriptor, "p_out", target.n)?;
-                let weight = descriptor_f64(descriptor, "weight", 1.0)?;
-                let learnable = descriptor_learnable(descriptor, &context)?;
-                let total: usize = block_sizes.iter().map(|&m| m * p_out).sum();
-                let decoder_slice = PsiSlice {
-                    range: 0..total,
-                    latent_dim: Some(block_sizes.len()),
-                };
-                let k = block_sizes.len();
-                let coactivation = if descriptor.contains_key("coactivation") {
-                    descriptor_array2_flat(
-                        descriptor,
-                        "coactivation",
-                        "coactivation_shape",
-                        &context,
-                    )?
-                } else {
-                    // Uniform off-diagonal placeholder co-activation (1.0
-                    // off-diag, 0.0 diag); overwritten with the live mean gate
-                    // product at SAE fit time.
-                    let mut placeholder = Array2::<f64>::from_elem((k, k), 1.0);
-                    for d in 0..k {
-                        placeholder[[d, d]] = 0.0;
-                    }
-                    placeholder
-                };
-                let penalty = DecoderIncoherencePenalty::new(
-                    decoder_slice,
-                    block_sizes,
-                    p_out,
-                    coactivation,
-                    weight,
-                    learnable,
-                )
-                .map_err(|err| format!("{context}: {err}"))?;
-                registry.push(AnalyticPenaltyKind::DecoderIncoherence(Arc::new(penalty)));
-            }
-            "ordered_beta_bernoulli" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &[
-                        "kind",
-                        "target",
-                        "k_max",
-                        "alpha",
-                        "tau",
-                        "learnable",
-                        "learnable_alpha",
-                        "temperature_schedule",
-                    ],
-                )?;
-                let k_max = descriptor_usize(descriptor, "k_max", target.d)?;
-                let alpha = descriptor_f64(descriptor, "alpha", 1.0)?;
-                let tau = descriptor_f64(descriptor, "tau", 1.0)?;
-                let temperature_schedule = descriptor_temperature_schedule(descriptor, &context)?;
-                let learnable = match (
-                    descriptor_bool(descriptor, "learnable", &context)?,
-                    descriptor_bool(descriptor, "learnable_alpha", &context)?,
-                ) {
-                    (Some(_), Some(_)) => {
-                        return Err(format!(
-                            "{context} sets both learnable and its alias learnable_alpha; pass exactly one"
-                        ));
-                    }
-                    (Some(flag), None) | (None, Some(flag)) => flag,
-                    (None, None) => false,
-                };
-                let penalty = OrderedBetaBernoulliPenalty::new(k_max, alpha, tau, learnable);
-                let penalty = match temperature_schedule {
-                    Some(schedule) => penalty.with_temperature_schedule(schedule),
-                    None => penalty,
-                };
-                registry.push(AnalyticPenaltyKind::OrderedBetaBernoulli(Arc::new(penalty)));
-            }
-            "softmax_assignment_sparsity" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &["kind", "target", "k_atoms", "temperature", "learnable"],
-                )?;
-                let k_atoms = descriptor_usize(descriptor, "k_atoms", target.d)?;
-                let temperature = descriptor_f64(descriptor, "temperature", 1.0)?;
-                let penalty = SoftmaxAssignmentSparsityPenalty::new(k_atoms, temperature);
-                // The entropy strength was an outer coordinate unconditionally
-                // until #4291; on this chart the prior is improper, so asking
-                // for it is refused by name (#4291).
-                let penalty = if descriptor_learnable(descriptor, &context)? {
-                    penalty
-                        .with_learnable_weight()
-                        .map_err(|err| format!("{context}: {err}"))?
-                } else {
-                    penalty
-                };
-                registry.push(AnalyticPenaltyKind::SoftmaxAssignmentSparsity(Arc::new(
-                    penalty,
-                )));
-            }
             "total_variation" => {
                 descriptor_no_unknown_keys(
                     descriptor,
@@ -921,27 +595,6 @@ pub fn build_analytic_penalty_registry_from_descriptors(
                 )
                 .map_err(|err| format!("{context}: {err}"))?;
                 registry.push(AnalyticPenaltyKind::TotalVariation(Arc::new(penalty)));
-            }
-            "harmonic_roughness" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &[
-                        "kind",
-                        "target",
-                        "weight",
-                        "n_eff",
-                        "row_weights",
-                        "learnable",
-                    ],
-                )?;
-                let weight = descriptor_f64(descriptor, "weight", 1.0)?;
-                let n_eff = descriptor_usize(descriptor, "n_eff", target.n)?;
-                let row_weights = descriptor_array1_flat(descriptor, "row_weights", &context)?;
-                let learnable = descriptor_learnable(descriptor, &context)?;
-                let penalty = HarmonicRoughnessPenalty::new(weight, n_eff, row_weights, learnable)
-                    .map_err(|err| format!("{context}: {err}"))?;
-                registry.push(AnalyticPenaltyKind::HarmonicRoughness(Arc::new(penalty)));
             }
             "monotonicity" => {
                 descriptor_no_unknown_keys(
@@ -1047,69 +700,6 @@ pub fn build_analytic_penalty_registry_from_descriptors(
                 )
                 .map_err(|err| format!("{context}: {err}"))?;
                 registry.push(AnalyticPenaltyKind::BlockSparsity(Arc::new(penalty)));
-            }
-            "mechanism_sparsity" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &[
-                        "kind",
-                        "target",
-                        "feature_groups",
-                        "weight",
-                        "smoothing_eps",
-                        "n_eff",
-                        "learnable",
-                    ],
-                )?;
-                let raw_groups = descriptor
-                    .get("feature_groups")
-                    .and_then(JsonValue::as_array)
-                    .ok_or_else(|| format!("{context}.feature_groups is required"))?;
-                let mut feature_groups = Vec::with_capacity(raw_groups.len());
-                let mut max_feature = None::<usize>;
-                for (group_idx, raw_group) in raw_groups.iter().enumerate() {
-                    let raw_features = raw_group.as_array().ok_or_else(|| {
-                        format!("{context}.feature_groups[{group_idx}] must be a list of feature indices")
-                    })?;
-                    let mut group = Vec::with_capacity(raw_features.len());
-                    for (feature_idx, raw_feature) in raw_features.iter().enumerate() {
-                        let raw_feature = raw_feature.as_u64().ok_or_else(|| {
-                            format!(
-                                "{context}.feature_groups[{group_idx}][{feature_idx}] must be a non-negative integer"
-                            )
-                        })?;
-                        let feature = json_u64_to_usize(
-                            raw_feature,
-                            &format!("{context}.feature_groups[{group_idx}][{feature_idx}]"),
-                        )?;
-                        max_feature =
-                            Some(max_feature.map_or(feature, |current| current.max(feature)));
-                        group.push(feature);
-                    }
-                    feature_groups.push(group);
-                }
-                let feature_count = max_feature
-                    .and_then(|feature| feature.checked_add(1))
-                    .ok_or_else(|| format!("{context}.feature_groups must not be empty"))?;
-                let target_len = target.d.checked_mul(feature_count).ok_or_else(|| {
-                    format!("{context}.target latent_dim × feature_count overflows usize")
-                })?;
-                let mechanism_slice = PsiSlice::full(target_len, Some(target.d));
-                let weight = descriptor_f64(descriptor, "weight", 1.0)?;
-                let smoothing_eps = descriptor_f64(descriptor, "smoothing_eps", 1.0e-6)?;
-                let n_eff = descriptor_f64(descriptor, "n_eff", target.n as f64)?;
-                let learnable = descriptor_learnable(descriptor, &context)?;
-                let penalty = MechanismSparsityPenalty::new(
-                    mechanism_slice,
-                    feature_groups,
-                    weight,
-                    smoothing_eps,
-                    n_eff,
-                    learnable,
-                )
-                .map_err(|err| format!("{context}: {err}"))?;
-                registry.push(AnalyticPenaltyKind::MechanismSparsity(Arc::new(penalty)));
             }
             "row_precision_prior" | "aux_conditional_prior" => {
                 descriptor_no_unknown_keys(
@@ -1282,12 +872,8 @@ mod tests {
 
     #[test]
     fn accepts_the_full_kind_surface() {
-        // One descriptor per dispatch arm, including the kinds that previously
-        // existed only in the PyFFI parser (monotonicity) and the
-        // richer fields the workflow parser used to drop (isometry.p_out,
-        // sparsity.eps_weight). Every arm must round-trip to its canonical tag.
+        // Every arm must round-trip to its canonical tag.
         let penalties = json!([
-            { "kind": "isometry", "target": "z", "weight": 2.0, "p_out": 3 },
             { "kind": "ard", "target": "z" },
             {
                 "kind": "sparsity",
@@ -1303,27 +889,17 @@ mod tests {
                 "target": "z",
                 "groups": [[0, 1], [2]]
             },
-            {
-                "kind": "decoder_incoherence",
-                "target": "z",
-                "block_sizes": [2, 1],
-                "p_out": 3,
-                "coactivation": [0.0, 0.25, 0.75, 0.0],
-                "coactivation_shape": [2, 2]
-            },
             { "kind": "monotonicity", "target": "z", "direction": -1.0 },
             { "kind": "total_variation", "target": "z" },
         ]);
         assert_eq!(
             kind_tags(&penalties),
             vec![
-                "isometry",
                 "ard",
                 "sparsity",
                 "scad_mcp",
                 "orthogonality",
                 "block_orthogonality",
-                "decoder_incoherence",
                 "monotonicity",
                 "total_variation",
             ]
@@ -1363,7 +939,7 @@ mod tests {
     #[test]
     fn rejects_unknown_field_with_canonical_message() {
         let penalties = json!([
-            { "kind": "isometry", "target": "z", "nonsense": 1 }
+            { "kind": "ard", "target": "z", "nonsense": 1 }
         ]);
         assert_eq!(
             reject(&penalties),
@@ -1392,7 +968,7 @@ mod tests {
         // log-weight. No outer loop ever advanced a schedule, so the field was
         // an inert knob, and it has been removed from every kind.
         let schedule = json!({ "w_start": 10.0, "w_end": 1.0, "kind": "geometric", "rate": 0.5 });
-        for kind in ["isometry", "ard", "block_orthogonality"] {
+        for kind in ["ard", "block_orthogonality"] {
             let mut descriptor =
                 json!({ "kind": kind, "target": "z", "weight_schedule": schedule });
             if kind == "block_orthogonality" {
@@ -1439,24 +1015,6 @@ mod tests {
         assert_eq!(
             reject(&penalties),
             "penalties[0].eps_weight='auto' is not meaningful for Hoyer sparsity"
-        );
-    }
-
-    #[test]
-    fn decoder_incoherence_rejects_negative_coactivation_descriptor() {
-        let penalties = json!([
-            {
-                "kind": "decoder_incoherence",
-                "target": "z",
-                "block_sizes": [1, 1],
-                "p_out": 3,
-                "coactivation": [0.0, -0.1, 0.0, 0.0],
-                "coactivation_shape": [2, 2]
-            }
-        ]);
-        assert_eq!(
-            reject(&penalties),
-            "penalties[0]: DecoderIncoherencePenalty::new requires finite non-negative coactivation entries"
         );
     }
 
@@ -1522,108 +1080,4 @@ mod tests {
         assert_eq!(err, "latents['z'].name must be a string; got 7");
     }
 
-    #[test]
-    fn learnable_alias_pair_is_ambiguous() {
-        assert_eq!(
-            reject(&json!([{
-                "kind": "ordered_beta_bernoulli",
-                "target": "z",
-                "learnable": true,
-                "learnable_alpha": false
-            }])),
-            "penalties[0] sets both learnable and its alias learnable_alpha; pass exactly one"
-        );
-    }
-
-    fn ordered_beta_bernoulli_with_schedule(schedule: serde_json::Value) -> serde_json::Value {
-        json!([{
-            "kind": "ordered_beta_bernoulli",
-            "target": "z",
-            "temperature_schedule": schedule
-        }])
-    }
-
-    #[test]
-    fn geometric_temperature_schedule_requires_rate_or_steps() {
-        assert_eq!(
-            reject(&ordered_beta_bernoulli_with_schedule(json!({
-                "tau_start": 1.0,
-                "tau_min": 0.01,
-                "decay": "geometric"
-            }))),
-            "penalties[0].temperature_schedule requires rate or steps for geometric decay"
-        );
-        assert_eq!(
-            reject(&ordered_beta_bernoulli_with_schedule(json!({
-                "tau_start": 1.0,
-                "tau_min": 0.01,
-                "decay": "geometric",
-                "rate": 0.5,
-                "steps": 10
-            }))),
-            "penalties[0].temperature_schedule sets both rate and steps for geometric decay; pass exactly one"
-        );
-        assert_eq!(
-            reject(&ordered_beta_bernoulli_with_schedule(json!({
-                "tau_start": 1.0,
-                "tau_min": 0.01,
-                "tau_end": 0.01,
-                "decay": "geometric",
-                "rate": 0.5
-            }))),
-            "penalties[0].temperature_schedule sets both tau_min and its alias tau_end; pass exactly one"
-        );
-    }
-
-    #[test]
-    fn geometric_temperature_schedule_derives_rate_from_steps() {
-        // `(tau_start, tau_min, steps)` must anneal exactly like the explicit
-        // single-source rate `(tau_min / tau_start)^(1/steps)`, never a
-        // default rate that ignores `steps`.
-        let derived = super::descriptor_temperature_schedule(
-            ordered_beta_bernoulli_with_schedule(json!({
-                "tau_start": 1.0,
-                "tau_min": 0.01,
-                "decay": "geometric",
-                "steps": 10
-            }))[0]
-                .as_object()
-                .expect("descriptor object"),
-            "penalties[0]",
-        )
-        .expect("steps-specified geometric schedule parses")
-        .expect("schedule present");
-        let expected_rate = super::ScheduleKind::geometric_rate_from_steps(1.0, 0.01, 10);
-        match derived.decay {
-            super::ScheduleKind::Geometric { rate } => {
-                assert_eq!(rate.to_bits(), expected_rate.to_bits());
-            }
-            other => panic!("expected geometric decay, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn shared_schedule_parser_refuses_rate_and_steps_together() {
-        // The Python `gumbel_schedule` surface parses through this function;
-        // it must refuse an over-specified geometric schedule instead of
-        // silently preferring one field, and prefix errors with its context.
-        let err = super::gumbel_temperature_schedule_from_json(
-            &json!({
-                "tau_start": 1.0,
-                "tau_min": 0.1,
-                "decay": "geometric",
-                "rate": 0.5,
-                "steps": 4
-            }),
-            "gumbel_schedule",
-        )
-        .expect_err("rate and steps together are ambiguous");
-        assert!(err.starts_with("gumbel_schedule sets both rate and steps"), "{err}");
-        let err = super::gumbel_temperature_schedule_from_json(
-            &json!({"tau_start": 1.0, "tau_min": 0.1, "decay": "geometric"}),
-            "gumbel_schedule",
-        )
-        .expect_err("geometric schedule without rate or steps has no decay law");
-        assert!(err.contains("requires rate or steps"), "{err}");
-    }
 }

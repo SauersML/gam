@@ -1895,11 +1895,6 @@ pub struct BlockwisePenalty {
     /// Optional structural hint so downstream spectral/logdet code can stay
     /// block-local or factorized without reverse-engineering the matrix.
     pub structure_hint: Option<PenaltyStructureHint>,
-    /// Optional operator-form handle bit-equivalent to `local`. Populated when
-    /// the originating closed-form factory emitted an op-form penalty so exact
-    /// operator algebra can use matvec instead of materializing the dense
-    /// `block_p × block_p` Gram. `None` for ordinary dense penalties.
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
 }
 
 impl std::fmt::Debug for BlockwisePenalty {
@@ -1911,7 +1906,6 @@ impl std::fmt::Debug for BlockwisePenalty {
                 &format_args!("{}×{}", self.local.nrows(), self.local.ncols()),
             )
             .field("structure_hint", &self.structure_hint)
-            .field("op", &self.op.as_ref().map(|o| o.dim()))
             .finish()
     }
 }
@@ -1925,7 +1919,6 @@ impl BlockwisePenalty {
             col_range,
             local,
             structure_hint: None,
-            op: None,
         }
     }
 
@@ -1940,15 +1933,6 @@ impl BlockwisePenalty {
         self
     }
 
-    /// Attach an op-form penalty handle bit-equivalent to `local`.
-    pub(crate) fn with_op(
-        mut self,
-        op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
-    ) -> Self {
-        self.op = op;
-        self
-    }
-
     pub fn ridge(col_range: Range<usize>, scale: f64) -> Self {
         let block_size = col_range.len();
         let mut local = Array2::<f64>::zeros((block_size, block_size));
@@ -1959,7 +1943,6 @@ impl BlockwisePenalty {
             col_range,
             local,
             structure_hint: Some(PenaltyStructureHint::Ridge(scale)),
-            op: None,
         }
     }
 
@@ -1974,7 +1957,6 @@ impl BlockwisePenalty {
             col_range,
             local,
             structure_hint: Some(PenaltyStructureHint::Kronecker(factors)),
-            op: None,
         }
     }
 
@@ -5173,7 +5155,6 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale,
             kronecker_factors: None,
-            op: None,
         });
     }
     filter_penalty_candidates(candidates)
@@ -6127,7 +6108,6 @@ pub(crate) fn build_tensor_bspline_basis(
                             source: PenaltySource::TensorMarginal { dim, range_margins },
                             normalization_scale,
                             kronecker_factors: Some(factors),
-                            op: None,
                         });
                     }
                 }
@@ -6185,7 +6165,6 @@ pub(crate) fn build_tensor_bspline_basis(
                         source: PenaltySource::TensorSeparable { penalized_margins },
                         normalization_scale,
                         kronecker_factors: Some(factors),
-                        op: None,
                     });
                 }
             }
@@ -6289,7 +6268,6 @@ pub(crate) fn build_tensor_bspline_basis(
                     // block-local eigendecomposition path, which operates on the
                     // transformed matrix and is correct.
                     kronecker_factors: None,
-                    op: candidate.op.clone(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -6310,7 +6288,6 @@ pub(crate) fn build_tensor_bspline_basis(
                 source: PenaltySource::TensorGlobalRidge,
                 normalization_scale: scale,
                 kronecker_factors: None,
-                op: None,
             });
         }
     }
@@ -7038,7 +7015,6 @@ pub fn build_pca_smooth_basis(
             source: PenaltySource::OperatorMass,
             normalization_scale: 1.0,
             kronecker_factors: None,
-            op: None,
         }])?;
         return Ok(BasisBuildResult {
             design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))),
@@ -7085,7 +7061,6 @@ pub fn build_pca_smooth_basis(
         source: PenaltySource::OperatorMass,
         normalization_scale: 1.0,
         kronecker_factors: None,
-        op: None,
     }])?;
     Ok(BasisBuildResult {
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
@@ -7541,7 +7516,6 @@ pub(crate) fn build_factor_smooth(
             source,
             normalization_scale: scale * replication_scale,
             kronecker_factors: None,
-            op: None,
         });
         Ok(())
     };
@@ -8216,26 +8190,12 @@ pub(crate) fn build_single_local_smooth_term_for(
         .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
             let ActivePenalty {
                 matrix,
-                op: op_in,
                 info,
                 ..
             } = penalty;
             let (matrix, c_new) = normalize_penalty_in_constrained_space(&matrix)?;
             let normalization_scale = info.normalization_scale * c_new;
-            let op_scale = 1.0 / c_new;
             let kronecker_scale = 1.0 / c_new;
-            // Frobenius rescale: wrap inner op in `ScaledPenaltyOp(1/c_new)`
-            // so `op.as_dense() == matrix` post-normalization.
-            let scaled_op = if op_scale > 0.0 && op_scale.is_finite() {
-                op_in.map(|op| {
-                    std::sync::Arc::new(crate::analytic_penalties::ScaledPenaltyOp::new(
-                        op, op_scale,
-                    ))
-                        as std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>
-                })
-            } else {
-                None
-            };
             let kronecker_factors = info.kronecker_factors.map(|mut factors| {
                 if let Some(first) = factors.first_mut() {
                     first.mapv_inplace(|v| v * kronecker_scale);
@@ -8271,7 +8231,6 @@ pub(crate) fn build_single_local_smooth_term_for(
                 source: info.source,
                 normalization_scale,
                 kronecker_factors,
-                op: scaled_op,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -8457,7 +8416,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
                         .structural_null_frame
                         .as_ref()
                         .map(|frame| gam_linalg::faer_ndarray::fast_atb(q, frame));
-                    penalty.op = None;
                     penalty.info.kronecker_factors = None;
                 }
                 Some(rot)
@@ -8470,7 +8428,6 @@ pub(crate) fn build_smooth_design_from_planned_terms(
             let global_index = penalties_global.len();
             penalties_global.push(
                 BlockwisePenalty::new(col_start..col_end, active_penalty.matrix.clone())
-                    .with_op(active_penalty.op.clone())
                     .with_energy_factor(active_penalty.info.energy_factor.clone()),
             );
             nullspace_dims_global.push(active_penalty.nullity);

@@ -80,6 +80,8 @@
   A response in backticks works with `.`, `noise_formula`, `slope_formula` and `ctn_stage1`, and
   `.` quotes a column name that needs it. `x^2` is refused: it meant just `x`. `a*b + a*c` is
   accepted, with `a` once, and a period can start at `origin=-pi`.
+  `penalty_order=` of `linkwiggle()` and `timewiggle()` takes `1`, `2`, `3` or a list such as
+  `[1, 2]`, not `slope`, `curvature`, `curvature-change` or `all`.
 
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
@@ -89,9 +91,13 @@
   `SheafConsistencyPenalty` and `GatedSAEDecoder`, which described autoencoders and which no gam fit
   needed, and the `nested_prefix` descriptor.
 
-- **A latent-coordinate fit refuses a penalty it does not apply.** `gamfit.fit(latents=...,
-  penalties=[MechanismSparsityPenalty(...)])` accepted the penalty and fitted without it: that
-  penalty acts on fitted coefficients, and the fit prices penalties on the latent coordinates only.
+- **The penalties that only autoencoders used are gone.** `IsometryPenalty`,
+  `MechanismSparsityPenalty`, `OrderedBetaBernoulliPenalty`, `SoftmaxAssignmentSparsityPenalty`,
+  `SmoothThresholdPenalty` and the kinds `harmonic_roughness` and `decoder_incoherence` acted on
+  decoder weights or assignment logits, which no gam fit has: a fit with `latents=` accepted some of
+  them and left them out of its criterion. `gamfit._rust.register_analytic_penalties` is removed, and
+  `analytic_penalty_value_grad` returns `(value, grad, grad_rho)`. The other twelve kinds are
+  unchanged.
 
 - **A multinomial formula fit declares its exact outer Hessian at every smoothing dimension**
   (gam#3201). The formula path withheld that Hessian above 24 outer coordinates, so those fits

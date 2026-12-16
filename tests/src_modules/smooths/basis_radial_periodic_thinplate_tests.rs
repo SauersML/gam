@@ -1250,7 +1250,7 @@ fn test_build_bspline_basis_1d_double_penalty() {
     // (never inflate) the null space (#1266), and with rank(S_c)+rank(P) = 8+1 = 9
     // every direction is penalized once.
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("assembled double penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(joint_rank, p_constrained);
@@ -1361,9 +1361,9 @@ fn assert_double_penalty_projector_contract(
     let p_null = &result.active_penalties[1].matrix;
     let p_constrained = result.design.ncols();
 
-    let s_c_block = analyze_penalty_block_with_op(s_c, None)
+    let s_c_block = analyze_penalty_block(s_c)
         .unwrap_or_else(|e| panic!("{label}: S_c analyzes failed: {e:?}"));
-    let p_block = analyze_penalty_block_with_op(p_null, None)
+    let p_block = analyze_penalty_block(p_null)
         .unwrap_or_else(|e| panic!("{label}: P analyzes failed: {e:?}"));
 
     assert_eq!(
@@ -1404,7 +1404,7 @@ fn assert_double_penalty_projector_contract(
     // The two blocks together leave NO unpenalized direction: rank(S_c)+rank(P)
     // = p_constrained, the clean partition that lets REML shrink (#1266).
     let summed = s_c + p_null;
-    let joint_rank = analyze_penalty_block_with_op(&summed, None)
+    let joint_rank = analyze_penalty_block(&summed)
         .unwrap_or_else(|e| panic!("{label}: summed penalty analyzes failed: {e:?}"))
         .rank;
     assert_eq!(
@@ -4166,6 +4166,18 @@ fn assert_matrix_close(lhs: &Array2<f64>, rhs: &Array2<f64>, tol: f64) {
     );
 }
 
+/// Coincident centres have no distance at which the diagonal of the closed-form Gram
+/// can be read, and the error says so.
+#[test]
+fn closed_form_diagonal_refuses_centres_without_separation() {
+    let coincident = Array2::<f64>::from_elem((5, 2), 0.3);
+    let refusal = closed_form_diagonal_lag(coincident.view(), 1, 2, 1, 0.0, None)
+        .expect_err("coincident centres have no lag");
+    assert!(refusal.to_string().contains("no separation"), "{refusal}");
+    let separated = Array2::from_shape_fn((5, 2), |(i, j)| 0.1 + 0.17 * (i * (j + 1)) as f64);
+    assert!(closed_form_diagonal_lag(separated.view(), 1, 2, 1, 0.0, None).is_ok());
+}
+
 #[test]
 fn test_hybrid_duchon_candidate_factory_admits_log_riesz_closed_form() {
     // (d=4, m=1, s=2, q=1) is an even-dimensional log-Riesz case:
@@ -4617,7 +4629,6 @@ fn filter_penalty_candidates_preserves_matching_kronecker_factors() {
         },
         normalization_scale: 1.0,
         kronecker_factors: Some(vec![s.clone(), identity.clone()]),
-        op: None,
     }])
     .unwrap_or_else(|e| {
         panic!(
@@ -4656,7 +4667,6 @@ fn filter_penalty_candidates_drops_stale_kronecker_factors_after_projection() {
         },
         normalization_scale: 1.0,
         kronecker_factors: Some(vec![s, identity]),
-        op: None,
     }])
     .unwrap_or_else(|e| {
         panic!(

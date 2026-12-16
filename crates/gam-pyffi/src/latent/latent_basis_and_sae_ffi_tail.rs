@@ -19,8 +19,7 @@
 /// REML loop sees a *unique* minimum because the inner Hessian on t is
 /// now bounded below by `μI` (auxiliary). Fixes the audit-revised claim:
 /// dim-selection/ARD alone is not a rotation-gauge fix and must be paired
-/// with AuxPrior for identifiability; the forward fit installs no decoder jets,
-/// so it refuses an isometry descriptor by name.
+/// with AuxPrior for identifiability.
 #[pyfunction(signature = (
     t,
     y,
@@ -258,7 +257,7 @@ fn gaussian_reml_fit_latent_backward_impl(
     // so its gradient enters here too.
     grad_t.scaled_add(
         grad_reml_score,
-        &latent_analytic_penalty_grad(analytic_penalties, t)?,
+        &analytic_penalties.stated_grad(t)?,
     );
     let mut grad_t_matrix = Array2::<f64>::zeros((n_obs, latent_dim));
     for n in 0..n_obs {

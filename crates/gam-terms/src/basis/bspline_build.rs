@@ -277,7 +277,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                 source: PenaltySource::Primary,
                 normalization_scale: s_bend_scale,
                 kronecker_factors: None,
-                op: None,
             }];
             if spec.double_penalty {
                 // Same function-space ridge the open path builds (SPEC rule 5): the
@@ -301,7 +300,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                         source: PenaltySource::DoublePenaltyNullspace,
                         normalization_scale: ridge_scale,
                         kronecker_factors: None,
-                        op: None,
                     });
                 }
             }
@@ -666,7 +664,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
                                 source: candidate.source,
                                 normalization_scale: candidate.normalization_scale,
                                 kronecker_factors: None,
-                                op: None,
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
@@ -829,7 +826,6 @@ pub(crate) fn build_cubic_regression_basis_1d(
             source: PenaltySource::Primary,
             normalization_scale: bend_scale,
             kronecker_factors: None,
-            op: None,
         }];
         // The cr basis is piecewise cubic between its knots, so its exact L² Gram
         // supplies the function metric for the null-component shrinkage (SPEC 5).
@@ -849,7 +845,6 @@ pub(crate) fn build_cubic_regression_basis_1d(
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: ridge_scale,
                 kronecker_factors: None,
-                op: None,
             });
         }
         penalties_raw
@@ -2032,7 +2027,7 @@ pub(crate) fn validate_psd_penalty(
             min_eigenvalue: 0.0,
             max_abs_eigenvalue: 0.0,
             // An empty block has no spectrum to scale against; carry the noise
-            // convention itself, as `analyze_penalty_block_with_op` does.
+            // convention itself, as `analyze_penalty_block` does.
             tolerance: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
             effective_rank: 0,
         });
@@ -2069,13 +2064,6 @@ pub(crate) fn validate_psd_penalty(
 }
 
 pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBlock, BasisError> {
-    analyze_penalty_block_with_op(penalty, None)
-}
-
-pub(crate) fn analyze_penalty_block_with_op(
-    penalty: &Array2<f64>,
-    op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
-) -> Result<CanonicalPenaltyBlock, BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("penalty matrix must be square when analyzing penalty");
     }
@@ -2095,7 +2083,6 @@ pub(crate) fn analyze_penalty_block_with_op(
             rank_tol: f64::EPSILON,
             noise_tol: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
             iszero: true,
-            op,
         });
     }
 
@@ -2119,7 +2106,6 @@ pub(crate) fn analyze_penalty_block_with_op(
         rank_tol: tol,
         noise_tol,
         iszero: classes.iszero(),
-        op,
     })
 }
 
@@ -2236,11 +2222,10 @@ pub fn filter_penalty_candidates(
             source,
             normalization_scale,
             kronecker_factors,
-            op,
         } = candidate;
         let structural_null_frame = matrix.structural_null_frame().cloned();
         let energy_factor = matrix.factor().clone();
-        let analysis = analyze_penalty_block_with_op(&matrix, op)?;
+        let analysis = analyze_penalty_block(&matrix)?;
         // A declared frame as wide as the chart says the seminorm vanishes on
         // EVERY representable function: the cyclic harmonic roughness on three
         // translates, whose discrete frequency-zero and frequency-one modes
@@ -2325,20 +2310,18 @@ pub fn filter_penalty_candidates(
             };
             log::trace!(
                 "Retained penalty block source={:?} original_index={} rank={} \
-                 nullity={} declared={} has_op={} has_null_basis={}",
+                 nullity={} declared={} has_null_basis={}",
                 source,
                 original_index,
                 rank,
                 nullity,
                 declared_null_dim,
-                analysis.op.is_some(),
                 null_basis.is_some(),
             );
             active.push(ActivePenalty {
                 matrix: analysis.sym_penalty,
                 nullity,
                 null_eigenvectors: null_basis,
-                op: analysis.op,
                 info: ActivePenaltyInfo {
                     source,
                     original_index,
@@ -2370,11 +2353,7 @@ pub fn filter_penalty_candidates(
 
 #[cfg(test)]
 mod atomic_penalty_record_tests {
-    use std::sync::Arc;
-
     use ndarray::array;
-
-    use crate::analytic_penalties::PenaltyOp;
 
     use super::*;
 
@@ -2449,7 +2428,6 @@ mod atomic_penalty_record_tests {
             source: PenaltySource::Primary,
             normalization_scale: 1.0,
             kronecker_factors: None,
-            op: None,
         };
 
         let three = filter_penalty_candidates(vec![candidate(3)]).expect("three translates");
@@ -2471,7 +2449,6 @@ mod atomic_penalty_record_tests {
     #[test]
     fn dropped_candidate_cannot_shift_atomic_active_penalty_identity_2315() {
         let primary_matrix = array![[4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-        let primary_op: Arc<dyn PenaltyOp> = Arc::new(primary_matrix.clone());
         let secondary_matrix = array![[0.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
 
         let filtered = filter_penalty_candidates(vec![
@@ -2480,7 +2457,6 @@ mod atomic_penalty_record_tests {
                 source: PenaltySource::Other("dropped-before-active".to_string()),
                 normalization_scale: 11.0,
                 kronecker_factors: None,
-                op: None,
             },
             PenaltyCandidate {
                 matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2491,7 +2467,6 @@ mod atomic_penalty_record_tests {
                 source: PenaltySource::Primary,
                 normalization_scale: 13.0,
                 kronecker_factors: None,
-                op: Some(Arc::clone(&primary_op)),
             },
             PenaltyCandidate {
                 matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2502,7 +2477,6 @@ mod atomic_penalty_record_tests {
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: 17.0,
                 kronecker_factors: None,
-                op: None,
             },
         ])
         .expect("canonical penalty filtering");
@@ -2533,9 +2507,6 @@ mod atomic_penalty_record_tests {
                 .ncols(),
             primary.nullity
         );
-        let retained_op = primary.op.as_ref().expect("primary operator retained");
-        assert!(Arc::ptr_eq(retained_op, &primary_op));
-        assert_eq!(retained_op.as_dense(), primary.matrix);
 
         let secondary = &filtered.active[1];
         assert_eq!(secondary.info.original_index, 2);
@@ -2552,7 +2523,6 @@ mod atomic_penalty_record_tests {
                 .ncols(),
             secondary.nullity
         );
-        assert!(secondary.op.is_none());
     }
 }
 
@@ -2654,14 +2624,12 @@ fn restrict_penalty_candidates(
                 source,
                 normalization_scale,
                 kronecker_factors: _,
-                op: _,
             } = candidate;
             Ok(PenaltyCandidate {
                 matrix: matrix.restricted(&gauge, context)?,
                 source,
                 normalization_scale,
                 kronecker_factors: None,
-                op: None,
             })
         })
         .collect()
@@ -2745,7 +2713,6 @@ fn rebuild_double_penalty_nullspace_in_constrained_chart(
                 rebuild_metric_consistent_ridge(&primary_constrained, &ridge_constrained)?
                     .unwrap_or_else(|| ConstructiveQuadratic::zero(p));
             candidate.normalization_scale = 1.0;
-            candidate.op = None;
         }
     }
     Ok(candidates)
@@ -2843,7 +2810,6 @@ fn bspline_penalty_candidates(
             source: PenaltySource::Primary,
             normalization_scale: bend_scale,
             kronecker_factors: None,
-            op: None,
         }]);
     };
 
@@ -2855,7 +2821,6 @@ fn bspline_penalty_candidates(
             source: PenaltySource::Primary,
             normalization_scale: bend_scale,
             kronecker_factors: None,
-            op: None,
         },
         PenaltyCandidate {
             matrix: ConstructiveQuadratic::try_from_dense_psd(
@@ -2865,7 +2830,6 @@ fn bspline_penalty_candidates(
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: ridge_scale,
             kronecker_factors: None,
-            op: None,
         },
     ])
 }
@@ -3306,7 +3270,7 @@ pub(crate) fn constructive_ridge_from_null_metric_factor(
 /// convention — [`spectral_tolerance`] — not machine epsilon. This is the
 /// #1425 single-classifier rule applied to the constructive representation: a
 /// direction is unpenalized exactly when its penalty eigenvalue is at or below
-/// `p · 1e-10 · λ_max`, which is what [`analyze_penalty_block_with_op`] reports
+/// `p · 1e-10 · λ_max`, which is what [`analyze_penalty_block`] reports
 /// as `nullity` for the very same block. The energy factor's singular values
 /// are `√λ`, so the cutoff transfers as `√tol`.
 ///
@@ -3336,7 +3300,7 @@ pub(crate) fn constructive_nullspace_basis(
         return Ok(Some(Array2::eye(coefficient_dim)));
     }
     // Canonical eigenvalue-unit cutoff, read off the same dense Gram and with
-    // the same helper `analyze_penalty_block_with_op` uses, so the two can
+    // the same helper `analyze_penalty_block` uses, so the two can
     // never disagree about this block's nullity.
     let sym = symmetrize_penalty(quadratic.dense());
     let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;

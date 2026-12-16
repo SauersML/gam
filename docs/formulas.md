@@ -919,7 +919,7 @@ data can correct for link misspecification.
 | --- | --- | --- |
 | `internal_knots` | 8 | Interior knots for the offset spline (must be > 0). |
 | `degree` | 3 | Polynomial degree (>= 1). |
-| `penalty_order` | `all` (1, 2, 3) | Which derivatives to penalise. Comma-separated `slope`, `curvature`, `curvature-change` (or `1`, `2`, `3`), or `all`. |
+| `penalty_order` | `[1, 2, 3]` | Which derivatives to penalise, such as `[1, 2]` (1 = slope, 2 = curvature). |
 | `double_penalty` | `true` | Ridge + main penalty. |
 
 Compatible base links: `identity`, `log`, `logit`, `probit`,

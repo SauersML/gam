@@ -899,10 +899,6 @@ pub struct CanonicalPenalty {
     /// Positive eigenvalues of the local penalty matrix (length = rank).
     /// Cached at construction time for REML logdet block-factored paths.
     pub positive_eigenvalues: Vec<f64>,
-    /// Optional operator-form handle bit-equivalent to `local`. Propagated
-    /// from `PenaltySpec::Block.op`. Downstream PIRLS and REML exact operator
-    /// algebra route through this for dense-Gram-free matvec when present.
-    pub op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
 }
 
 impl std::fmt::Debug for CanonicalPenalty {
@@ -920,7 +916,6 @@ impl std::fmt::Debug for CanonicalPenalty {
                 &format_args!("{}×{}", self.local.nrows(), self.local.ncols()),
             )
             .field("positive_eigenvalues", &self.positive_eigenvalues)
-            .field("op", &self.op.as_ref().map(|o| o.dim()))
             .finish()
     }
 }
@@ -939,12 +934,11 @@ impl CanonicalPenalty {
             nullity: 0,
             local: local.into_shared(),
             positive_eigenvalues,
-            op: None,
         }
     }
 
     /// Bytes this penalty owns on the heap: its root, its cached `local` Gram,
-    /// and its eigenvalues. A shared `op` handle is not owned here.
+    /// and its eigenvalues.
     /// A dense (reparam-rotated) penalty's `local` is a full `p × p` matrix.
     pub fn resident_bytes(&self) -> usize {
         (self.root.len() + self.local.len() + self.positive_eigenvalues.len())
@@ -1022,7 +1016,7 @@ impl CanonicalPenalty {
     /// is the `CanonicalPenalty` face of [`gam_problem::PenaltyCoordinate::
     /// project_out_null_directions`]; both go through the same root primitive.
     ///
-    /// Returns `self` unchanged — `op` handle, cached spectrum and all — when
+    /// Returns `self` unchanged, cached spectrum and all, when
     /// the projection is below the root's own representation noise
     /// (`‖R N‖_max ≤ ‖R‖_max · ε · p`). That is not a shortcut but a statement
     /// of exactness: a null direction the root does not resolve carries no
@@ -1036,9 +1030,7 @@ impl CanonicalPenalty {
     /// basis is itself block-local, `local` is rebuilt as `RᵀR` from the
     /// projected root, and `positive_eigenvalues` becomes the projected root's
     /// squared singular values — so `Σ positive_eigenvalues = tr(Π S_k Π)`
-    /// stays exact for the consumers that read it as a trace. The `op` handle
-    /// is dropped: it is declared bit-equivalent to `local`, and the projected
-    /// `local` is a different operator.
+    /// stays exact for the consumers that read it as a trace.
     pub fn project_out_null_directions(
         &self,
         null_basis: ndarray::ArrayView2<'_, f64>,
@@ -1115,7 +1107,6 @@ impl CanonicalPenalty {
             nullity: self.nullity,
             local: local.into_shared(),
             positive_eigenvalues,
-            op: None,
         }))
     }
 
@@ -1418,19 +1409,13 @@ pub fn canonicalize_penalty_spec_declared(
 
     crate::validate_penalty_spec_shape(idx, spec, p, context)?;
 
-    let (local_matrix, col_range, hint, op) = match spec {
+    let (local_matrix, col_range, hint) = match spec {
         PenaltySpec::Block {
             local,
             col_range,
             structure_hint,
-            op,
-        } => (
-            local.view(),
-            col_range.clone(),
-            structure_hint.as_ref(),
-            op.clone(),
-        ),
-        PenaltySpec::Dense(m) => (m.view(), 0..p, None, None),
+        } => (local.view(), col_range.clone(), structure_hint.as_ref()),
+        PenaltySpec::Dense(m) => (m.view(), 0..p, None),
     };
 
     let block_dim = col_range.len();
@@ -1457,7 +1442,6 @@ pub fn canonicalize_penalty_spec_declared(
             nullity: 0,
             local: local_sym.into_shared(),
             positive_eigenvalues: vec![*scale; block_dim],
-            op,
         }));
     }
 
@@ -1486,7 +1470,6 @@ pub fn canonicalize_penalty_spec_declared(
             nullity,
             local: local.into_shared(),
             positive_eigenvalues,
-            op,
         }));
     }
 
@@ -1602,7 +1585,6 @@ pub fn canonicalize_penalty_spec_declared(
         nullity,
         local: local.into_shared(),
         positive_eigenvalues,
-        op,
     }))
 }
 
@@ -1832,10 +1814,7 @@ fn canonicalize_penalty_spec_at_frozen_rank(
     if frozen_rank == 0 {
         return Ok(None);
     }
-    let (col_range, op) = match spec {
-        crate::PenaltySpec::Block { col_range, op, .. } => (col_range.clone(), op.clone()),
-        crate::PenaltySpec::Dense(_) => (0..p, None),
-    };
+    let col_range = spec.col_range(p);
     let block_dim = col_range.len();
     if frozen_rank > block_dim {
         crate::bail_invalid_estim!(
@@ -1890,7 +1869,6 @@ fn canonicalize_penalty_spec_at_frozen_rank(
             nullity: block_dim - frozen_rank,
             local: local.into_shared(),
             positive_eigenvalues,
-            op,
         }));
     }
     let analysis = analyze_penalty_block(&penalty_spec_local_matrix(spec)).map_err(|err| {
@@ -1966,7 +1944,6 @@ fn canonicalize_penalty_spec_at_frozen_rank(
         nullity: block_dim - frozen_rank,
         local: local.into_shared(),
         positive_eigenvalues,
-        op,
     }))
 }
 
@@ -3684,13 +3661,11 @@ mod tests {
             structure_hint: Some(crate::smooth::PenaltyStructureHint::EnergyFactor(
                 factor.clone(),
             )),
-            op: None,
         };
         let without_factor = crate::PenaltySpec::Block {
             local: local.clone(),
             col_range: 0..dim,
             structure_hint: None,
-            op: None,
         };
 
         let factor_ranks = super::penalty_structural_ranks_at_rounding_band(
@@ -3763,7 +3738,6 @@ mod tests {
                 local: rotation.dot(&diagonal).dot(&rotation.t()),
                 col_range: 0..3,
                 structure_hint: None,
-                op: None,
             }
         };
         for tail in [3.0e-17, -3.0e-17] {
@@ -3898,7 +3872,6 @@ mod tests {
                     nullity: 0,
                     local: local.into_shared(),
                     positive_eigenvalues: Vec::new(),
-                    op: None,
                 }
             })
             .collect()
@@ -4184,7 +4157,6 @@ mod tests {
             nullity: 0,
             local: local.into_shared(),
             positive_eigenvalues: Vec::new(),
-            op: None,
         }
     }
 
@@ -4604,7 +4576,6 @@ mod tests {
             nullity: 0,
             local: local.into_shared(),
             positive_eigenvalues: Vec::new(),
-            op: None,
         }
     }
 
@@ -4728,7 +4699,6 @@ mod tests {
             ],
             col_range: 0..3,
             structure_hint: None,
-            op: None,
         }
     }
 
@@ -4802,7 +4772,6 @@ mod tests {
             local: ndarray::array![[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
             col_range: 0..3,
             structure_hint: None,
-            op: None,
         };
         let (active, _) =
             super::canonicalize_penalty_specs(&[spec], &[1], 3, "under-declared block")

@@ -351,73 +351,6 @@ pub(crate) fn hash_psi_slice(
     }
 }
 
-pub(crate) fn hash_gumbel_temperature_schedule(
-    hasher: &mut Fingerprinter,
-    schedule: &gam_problem::schedule::GumbelTemperatureSchedule,
-) {
-    use gam_problem::schedule::ScheduleKind;
-
-    hasher.write_f64(schedule.tau_start);
-    hasher.write_f64(schedule.tau_min);
-    match &schedule.decay {
-        ScheduleKind::Geometric { rate } => {
-            hasher.write_str("geometric");
-            hasher.write_f64(*rate);
-        }
-        ScheduleKind::Linear { steps } => {
-            hasher.write_str("linear");
-            hasher.write_usize(*steps);
-        }
-        ScheduleKind::ReciprocalIter => hasher.write_str("reciprocal-iter"),
-    }
-    hasher.write_usize(schedule.iter_count);
-}
-
-pub(crate) fn hash_gumbel_schedule_option(
-    hasher: &mut Fingerprinter,
-    schedule: &Option<gam_problem::schedule::GumbelTemperatureSchedule>,
-) {
-    match schedule {
-        Some(schedule) => {
-            hasher.write_bool(true);
-            hash_gumbel_temperature_schedule(hasher, schedule);
-        }
-        None => hasher.write_bool(false),
-    }
-}
-
-pub(crate) fn hash_isometry_reference(
-    hasher: &mut Fingerprinter,
-    reference: &gam_terms::analytic_penalties::IsometryReference,
-) {
-    use gam_terms::analytic_penalties::IsometryReference;
-
-    match reference {
-        IsometryReference::Euclidean => hasher.write_str("euclidean"),
-        IsometryReference::UserSupplied(values) => {
-            hasher.write_str("user-supplied");
-            hash_array2(hasher, values.as_ref());
-        }
-    }
-}
-
-pub(crate) fn hash_weight_field(
-    hasher: &mut Fingerprinter,
-    field: &gam_terms::analytic_penalties::WeightField,
-) {
-    use gam_terms::analytic_penalties::WeightField;
-
-    match field {
-        WeightField::Identity => hasher.write_str("identity"),
-        WeightField::Factored { u, rank, p_out } => {
-            hasher.write_str("factored");
-            hash_array2(hasher, u.as_ref());
-            hasher.write_usize(*rank);
-            hasher.write_usize(*p_out);
-        }
-    }
-}
-
 pub(crate) fn hash_sparsity_kind(
     hasher: &mut Fingerprinter,
     kind: gam_terms::analytic_penalties::SparsityKind,
@@ -473,75 +406,20 @@ pub(crate) fn hash_analytic_penalty_kind(
     use gam_terms::analytic_penalties::{AnalyticPenaltyKind, PenaltyConcavity};
 
     hasher.write_str(penalty.name());
-    hasher.write_str(&format!("{:?}", penalty.tier()));
     hasher.write_usize(penalty.rho_count());
     match penalty {
-        AnalyticPenaltyKind::Isometry(p) => {
-            hasher.write_str("isometry");
-            hash_psi_slice(hasher, &p.target);
-            hash_isometry_reference(hasher, &p.reference);
-            hasher.write_usize(p.rho_index);
-            hasher.write_usize(p.p_out);
-            hash_weight_field(hasher, &p.weight);
-            hasher.write_f64(p.scalar_weight);
-            // The `jacobian_cache` / `jacobian_second_cache` /
-            // `third_decoder_derivative` slots are interior-mutable
-            // (`RwLock<Option<Arc<…>>>`), lazily populated, and θ-DEPENDENT:
-            // the SAE/IFT driver calls `refresh_caches` each outer step so the
-            // cached J / H / K reflect the Jacobian at the *current* outer θ.
-            // They are NOT part of this penalty's identity — they are a pure
-            // (recomputable) function of the basis + θ, and the basis identity
-            // is already captured exactly by the hashed design matrix / latent
-            // fingerprint. Hashing the live cache snapshot made
-            // the persistent warm-start key non-reproducible across otherwise
-            // identical fits: a cold fit opens its session with the slots empty
-            // (`None`), while a repeat fit sees them populated from the prior
-            // run's converged θ, so the key drifted and the `skip-outer-
-            // validation` warm hit was lost (issue #1048). The stored payload is
-            // the converged (ρ, β) — equivalence to recomputing is unaffected by
-            // dropping these derived snapshots from the key, so we deliberately
-            // do NOT hash them.
-        }
         AnalyticPenaltyKind::Sparsity(p) => {
             hasher.write_str("sparsity");
-            hasher.write_str(&format!("{:?}", p.target_tier));
             hash_sparsity_kind(hasher, p.kind);
             hasher.write_f64(p.weight);
             hasher.write_bool(p.learns_smoothing());
-        }
-        AnalyticPenaltyKind::SoftmaxAssignmentSparsity(p) => {
-            hasher.write_str("softmax-assignment-sparsity");
-            hasher.write_usize(p.k_atoms);
-            hasher.write_f64(p.temperature);
-            hasher.write_f64(p.weight);
-        }
-        AnalyticPenaltyKind::OrderedBetaBernoulli(p) => {
-            hasher.write_str("ibp-assignment");
-            hasher.write_usize(p.k_max);
-            hasher.write_f64(p.alpha);
-            hasher.write_f64(p.tau);
-            hash_gumbel_schedule_option(hasher, &p.temperature_schedule);
-            hasher.write_bool(p.learnable_alpha);
-            hasher.write_f64(p.weight);
         }
         AnalyticPenaltyKind::Ard(p) => {
             hasher.write_str("ard");
             hash_psi_slice(hasher, &p.target);
             hasher.write_usize(p.latent_dim);
             hasher.write_f64(p.weight);
-            hasher.write_usize(p.rho_indices.len());
-            for &idx in &p.rho_indices {
-                hasher.write_usize(idx);
-            }
             hasher.write_f64(p.n_eff);
-        }
-        AnalyticPenaltyKind::SmoothThreshold(p) => {
-            hasher.write_str("smooth_threshold");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.latent_dim);
-            hash_array_view(hasher, p.thresholds.view());
-            hasher.write_f64(p.weight);
-            hasher.write_f64(p.smoothing_eps);
         }
         AnalyticPenaltyKind::TotalVariation(p) => {
             hasher.write_str("total-variation");
@@ -550,7 +428,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hash_difference_op_kind(hasher, &p.difference_op);
             hasher.write_f64(p.smoothing_eps);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
         AnalyticPenaltyKind::NuclearNorm(p) => {
             hasher.write_str("nuclear-norm");
@@ -566,7 +443,6 @@ pub(crate) fn hash_analytic_penalty_kind(
                 None => hasher.write_bool(false),
             }
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
         AnalyticPenaltyKind::BlockSparsity(p) => {
             hasher.write_str("block-sparsity");
@@ -576,17 +452,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_usize(p.n_eff);
             hasher.write_f64(p.smoothing_eps);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::MechanismSparsity(p) => {
-            hasher.write_str("mechanism-sparsity");
-            hash_psi_slice(hasher, &p.target);
-            hash_groups(hasher, &p.feature_groups);
-            hasher.write_f64(p.weight);
-            hasher.write_f64(p.smoothing_eps);
-            hasher.write_f64(p.n_eff);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
         AnalyticPenaltyKind::RowPrecisionPrior(p) => {
             hasher.write_str("row-precision-prior");
@@ -594,7 +459,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_f64(p.weight);
             hasher.write_usize(p.n_eff);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
             hash_psi_slice(hasher, &p.target);
         }
         AnalyticPenaltyKind::IvaeRidgeMeanGauge(p) => {
@@ -605,7 +469,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_f64(p.weight);
             hasher.write_usize(p.n_eff);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
             hash_psi_slice(hasher, &p.target);
         }
         AnalyticPenaltyKind::ParametricRowPrecisionPrior(p) => {
@@ -631,7 +494,6 @@ pub(crate) fn hash_analytic_penalty_kind(
                 PenaltyConcavity::Scad => hasher.write_str("scad"),
             }
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
         AnalyticPenaltyKind::BlockOrthogonality(p) => {
             hasher.write_str("block-orthogonality");
@@ -640,26 +502,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_f64(p.weight);
             hasher.write_usize(p.n_eff);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::DecoderIncoherence(p) => {
-            hasher.write_str("decoder-incoherence");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.block_sizes.len());
-            for &m in &p.block_sizes {
-                hasher.write_usize(m);
-            }
-            hasher.write_usize(p.p_out);
-            hasher.write_usize(p.k_atoms);
-            hasher.write_usize(p.pairs.len());
-            for &(j, k, w) in &p.pairs {
-                hasher.write_usize(j);
-                hasher.write_usize(k);
-                hasher.write_f64(w);
-            }
-            hasher.write_f64(p.weight);
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
         AnalyticPenaltyKind::Orthogonality(p) => {
             hasher.write_str("orthogonality");
@@ -668,7 +510,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_f64(p.weight);
             hasher.write_usize(p.n_eff);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
         AnalyticPenaltyKind::Monotonicity(p) => {
             hasher.write_str("monotonicity");
@@ -677,22 +518,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_f64(p.direction);
             hasher.write_f64(p.smoothing_eps);
             hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::HarmonicRoughness(p) => {
-            hasher.write_str("harmonic-roughness");
-            hasher.write_f64(p.weight);
-            hasher.write_usize(p.n_eff);
-            // Per-period diagonal weights are the penalty's identity: the
-            // resolved operator tiles them across the `n_eff` rows, so two
-            // penalties with equal (weight, n_eff, rho_index) but different
-            // row_weights are distinct and must not share a warm-start key.
-            hasher.write_usize(p.row_weights.len());
-            for &w in &p.row_weights {
-                hasher.write_f64(w);
-            }
-            hasher.write_bool(p.learnable_weight);
-            hasher.write_usize(p.rho_index);
         }
     }
 }
@@ -758,7 +583,6 @@ pub(crate) fn hash_canonical_penalties(
         for &value in &penalty.positive_eigenvalues {
             hasher.write_f64(value);
         }
-        hasher.write_bool(penalty.op.is_some());
     }
 }
 

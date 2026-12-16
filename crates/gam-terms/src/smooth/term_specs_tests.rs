@@ -20,7 +20,6 @@ mod joint_unpenalized_dim_tests {
             matrix,
             nullity,
             null_eigenvectors: None,
-            op: None,
             info: ActivePenaltyInfo {
                 source,
                 original_index,

@@ -1010,17 +1010,13 @@ pub fn parse_linkwiggle_formulaspec(
         return Err(format!("{name}() requires internal_knots > 0: {raw}"));
     }
     let mut penalty_orders = Vec::<usize>::new();
-    let requested = options.get("penalty_order").map_or("", String::as_str);
-    for token in requested.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-        match token.to_ascii_lowercase().as_str() {
-            "all" => penalty_orders.extend([1, 2, 3]),
-            "slope" | "1" => penalty_orders.push(1),
-            "curvature" | "2" => penalty_orders.push(2),
-            "curvature-change" | "curvature_change" | "3" => penalty_orders.push(3),
+    for entry in options.get("penalty_order").map_or(Vec::new(), |raw| option_entries(raw)) {
+        match entry.parse() {
+            Ok(order @ 1..=3) => penalty_orders.push(order),
             _ => {
                 return Err(format!(
-                    "invalid {name} penalty_order '{token}'; use \
-                     all|slope|curvature|curvature-change or 1/2/3: {raw}"
+                    "{name}() penalizes derivatives of order 1, 2 or 3, such as \
+                     penalty_order=[1, 2], not '{entry}': {raw}"
                 ));
             }
         }
@@ -1490,7 +1486,7 @@ fn parse_smooth(
         fix_function_basis(&mut options, name, basis, raw)?;
     }
     if let Some(by) = options.get_mut("by") {
-        *by = unquote_column(by);
+        *by = column_name(by, raw)?;
     }
     // One factor with `bs="re"` is a random intercept; `s(x, g, bs="re")` is a
     // random slope and stays a smooth.

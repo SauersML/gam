@@ -2673,12 +2673,11 @@ fn rho_gradient_part_ladder_family_2454(
                 )
                 .expect("single-penalty balanced rank");
                 println!(
-                    "[2454-DIAG] k={k} col_range={:?} local={}x{} local_frob={frob:.3e} local_rank={local_rank} hint={:?} op={}",
+                    "[2454-DIAG] k={k} col_range={:?} local={}x{} local_frob={frob:.3e} local_rank={local_rank} hint={:?}",
                     cp.col_range,
                     cp.local.nrows(),
                     cp.local.ncols(),
-                    cp.structure_hint,
-                    cp.op.is_some()
+                    cp.structure_hint
                 );
             }
             let balanced = gam_terms::construction::balanced_penalty_structural_rank(

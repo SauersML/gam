@@ -54,7 +54,6 @@ pub mod rho_posterior;
 pub mod roundoff;
 pub mod row_measure;
 pub mod row_metric;
-pub mod schedule;
 // JSON-representation contracts for numeric payloads: `serde_extended_real`
 // gives `+∞` an encoding (JSON has none), and `serde_finite` refuses every
 // OTHER non-finite float structurally, naming its path (#2601).
@@ -214,7 +213,6 @@ pub use row_metric::{
     RowMetric,
     WeightField,
 };
-pub use schedule::{GumbelTemperatureSchedule, ScheduleKind};
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     DeclaredHessianForm,

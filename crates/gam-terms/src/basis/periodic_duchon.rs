@@ -2208,7 +2208,6 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
                 }
             }
             candidate.kronecker_factors = None;
-            candidate.op = None;
         }
     }
     Ok(out)

@@ -359,6 +359,7 @@ fn a_formula_that_cannot_be_read_says_what_to_write() {
         ("y ~ h\u{f6}he", "backticks"),
         ("y ~ s(x, k=5, k=10)", "sets option `k` more than once"),
         ("y ~ s(log(x))", "`log(x)` is not a column name"),
+        ("y ~ s(x, by=log(z))", "`log(z)` is not a column name"),
         ("y ~ log(x)", "compute the column in the data"),
         ("y ~ s(x):z", "te(x, z)"),
         ("y ~ s(x)*z", "te(x, z)"),

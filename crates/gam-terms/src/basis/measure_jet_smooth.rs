@@ -2950,7 +2950,6 @@ pub fn build_measure_jet_basis(
                 source: PenaltySource::Other(format!("measure_jet_scale_{level}")),
                 normalization_scale: c_l,
                 kronecker_factors: None,
-                op: None,
             });
         }
     } else {
@@ -2987,7 +2986,6 @@ pub fn build_measure_jet_basis(
             source: PenaltySource::Primary,
             normalization_scale: c_primary,
             kronecker_factors: None,
-            op: None,
         });
     }
     // Explicit null recovery is a genuine statistical component: penalize the
@@ -3004,7 +3002,6 @@ pub fn build_measure_jet_basis(
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_null,
             kronecker_factors: None,
-            op: None,
         });
         // Decide the ridge's fate in THIS chart, the way the term-collection
         // chokepoint decides it in its own (#2433's repair, which periodic
@@ -3060,7 +3057,6 @@ pub fn build_measure_jet_basis(
                     }
                 }
                 candidate.kronecker_factors = None;
-                candidate.op = None;
             }
         }
     }

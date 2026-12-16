@@ -70,10 +70,7 @@
 //! Gauss–Newton step*. The block-diagonality of `H_tt` is the property
 //! that makes per-row elimination cheap; this is correct as long as
 //! penalty contributions to `H_tt` are themselves row-block-diagonal
-//! (true for [`gam_terms::analytic_penalties::ARDPenalty`] — diagonal —
-//! and for [`gam_terms::analytic_penalties::IsometryPenalty`] in its
-//! metric-residual Gauss–Newton form — per-row `d × d` blocks through
-//! `∂(J_n^T W_n J_n)/∂t_n`).
+//! (true for [`gam_terms::analytic_penalties::ARDPenalty`], which is diagonal).
 //!
 //! **Out of scope (do not confuse).** The REML *outer-loop* gradient of
 //! `log|H|` with respect to `t` carries a shared `Schur⁻¹` factor; only

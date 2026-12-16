@@ -125,7 +125,6 @@ mod matern_nfree_rekey_topology_tests {
                 local: b.local.clone(),
                 col_range: b.col_range.clone(),
                 structure_hint: b.structure_hint.clone(),
-                op: b.op.clone(),
             })
             .collect()
     }

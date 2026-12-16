@@ -557,11 +557,7 @@ fn curvature_and_measurejet_explicit_count_aliases_remain_pinned() {
     );
 
     for selector in ["curv", "mjs"] {
-        for alias in [
-            "centers",
-            "k",
-            "knots",
-        ] {
+        for alias in ["centers", "k"] {
             let basis = build_two_dimensional_spatial_basis(&ds, selector, Some(alias));
             let strategy = curvature_or_measurejet_center_strategy(&basis);
             assert!(
@@ -4291,24 +4287,11 @@ fn by_level_radial_univariate_floor_sizes_from_the_smallest_level_3179() {
             })
             .collect(),
     );
-    let start = |data: &Dataset, with_by: bool| -> Option<crate::smooth::AdaptiveResolution> {
-        let mut options = BTreeMap::new();
-        options.insert("bs".to_string(), "duchon".to_string());
-        if with_by {
-            inject_by_level_sizing_rows(&mut options, &ds, 2);
-        }
-        let mut notes = Vec::new();
-        let basis = build_smooth_basis(
-            SmoothKind::S,
-            &["x".to_string()],
-            &[1],
-            &options,
-            data,
-            &mut notes,
-        )
-        .unwrap_or_else(|e| panic!("s(x, bs=duchon) builds: {e}"));
-        crate::smooth::starting_resolution(&basis, data.values.view(), None)
+    let start = |data: &Dataset, formula: &str| {
+        let spec = build_formula(formula, data);
+        crate::smooth::starting_resolution(&spec.smooth_terms[0].basis, data.values.view(), None)
     };
+    let by_level = start(&ds, "y ~ s(x, by=g, bs=duchon)");
     let col = ds.values.column(1);
     let level_floor = pilot_univariate_spline_basis_dim(col, n_a);
     let pooled_floor = pilot_univariate_spline_basis_dim(col, n);
@@ -4319,12 +4302,12 @@ fn by_level_radial_univariate_floor_sizes_from_the_smallest_level_3179() {
         "fixture must separate the pooled floor {pooled_floor} from the level floor {level_floor}"
     );
     assert!(
-        start(&ds, true).is_some(),
+        by_level.is_some(),
         "a default by-level duchon(x) is a resolution the loop grows"
     );
     assert_eq!(
-        start(&ds, true),
-        start(&ds_small, false),
+        by_level,
+        start(&ds_small, "y ~ s(x, bs=duchon)"),
         "the loop must start a by-level duchon(x) where the smallest level's own starts"
     );
 }

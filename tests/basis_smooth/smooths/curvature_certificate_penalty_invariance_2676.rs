@@ -148,7 +148,6 @@ fn canonicalize(design: &TermCollectionDesign) -> (Vec<CanonicalPenalty>, usize)
             local: penalty.local.clone(),
             col_range: penalty.col_range.clone(),
             structure_hint: penalty.structure_hint.clone(),
-            op: penalty.op.clone(),
         })
         .collect();
     let p = design.design.ncols();

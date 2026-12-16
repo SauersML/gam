@@ -2743,7 +2743,6 @@ fn wrap_local_build_as_realization(
                     .energy_factor
                     .as_ref()
                     .map(|factor| gam_linalg::faer_ndarray::fast_ab(factor, q));
-                penalty.op = None;
                 penalty.info.kronecker_factors = None;
             }
             Some(rot)
@@ -3769,15 +3768,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         // would read a rank for a penalty nobody is pricing — a plausible wrong
         // answer instead of a refusal, which is strictly worse than the refusal
         // this exists to remove.
-        //
-        // `op` is left on the template deliberately and is NOT part of this
-        // change. It is the same class of staleness — the type documents it as
-        // "bit-equivalent to `local`", and the template's is equivalent to the
-        // template's `local`, not to this one — but it is inert here, because
-        // this path ships dense Grams and nothing on it consults the op instead
-        // of the matrix. Moving it needs its own measurement of what reads it,
-        // and pairing that with this change would make one gate answer two
-        // questions.
         let specs: Vec<gam_solve::estimate::PenaltySpec> = templates
             .iter()
             .zip(locals.into_iter())
@@ -3788,7 +3778,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                     col_range: tmpl.col_range.clone(),
                     structure_hint: factor
                         .map(gam_terms::smooth::PenaltyStructureHint::EnergyFactor),
-                    op: tmpl.op.clone(),
                 },
             )
             .collect();
@@ -4641,7 +4630,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             // With per-term block-local penalties, col_range already targets
             // this specific term, so .local is p_k × p_k.
             smooth_penalty.local.assign(penalty_local);
-            smooth_penalty.op = active_penalty.op.clone();
 
             let full_bp = self
                 .design
@@ -4656,7 +4644,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             // With per-term block-local penalties, col_range already targets
             // this specific term, so .local is p_k × p_k.
             full_bp.local.assign(penalty_local);
-            full_bp.op = active_penalty.op.clone();
 
             self.design.smooth.nullspace_dims[smooth_penalty_idx] = active_penalty.nullity;
             self.design.nullspace_dims[full_penalty_idx] = active_penalty.nullity;
@@ -6644,8 +6631,7 @@ fn latent_joint_auxiliary_domain(
 mod latent_joint_auxiliary_domain_tests {
     use super::*;
     use gam_terms::analytic_penalties::{
-        AnalyticPenaltyKind, OrderedBetaBernoulliPenalty, ParametricRowPrecisionPriorPenalty,
-        PsiSlice,
+        ARDPenalty, AnalyticPenaltyKind, ParametricRowPrecisionPriorPenalty, PsiSlice,
     };
     use std::sync::Arc;
 
@@ -6822,9 +6808,10 @@ mod latent_joint_auxiliary_domain_tests {
     fn analytic_log_strengths_search_registry_faces_within_the_precision_box_4266() {
         use gam_terms::latent::CoordinatePriorSupport;
         let mut registry = gam_terms::AnalyticPenaltyRegistry::new();
-        registry.push(AnalyticPenaltyKind::OrderedBetaBernoulli(Arc::new(
-            OrderedBetaBernoulliPenalty::new(3, 1.7, 0.8, true),
-        )));
+        registry.push(AnalyticPenaltyKind::Ard(Arc::new(ARDPenalty::new(
+            PsiSlice::full(4, Some(1)),
+            1,
+        ))));
         registry.push(AnalyticPenaltyKind::ParametricRowPrecisionPrior(Arc::new(
             ParametricRowPrecisionPriorPenalty::new(
                 PsiSlice::full(4, Some(2)),
@@ -6858,7 +6845,7 @@ mod latent_joint_auxiliary_domain_tests {
         for axis in 0..latent_flat_dim {
             assert_eq!((lower[axis], upper[axis]), (-reach, reach));
         }
-        // Ordered-beta alpha, both row-precision log-alphas, row-precision weight.
+        // ARD precision, both row-precision log-alphas, row-precision weight.
         for local in [0, 1, 2, 7] {
             let axis = latent_flat_dim + local;
             assert_eq!((lower[axis], upper[axis]), (box_lo, box_hi), "coordinate {local}");

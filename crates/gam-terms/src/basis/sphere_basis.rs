@@ -122,7 +122,6 @@ pub fn build_spherical_spline_basis(
         source: PenaltySource::Primary,
         normalization_scale: c_primary,
         kronecker_factors: None,
-        op: None,
     }];
     if spec.double_penalty {
         if let Some(ridge) = function_space_nullspace_shrinkage(penalty.dense(), &function_gram)? {
@@ -135,7 +134,6 @@ pub fn build_spherical_spline_basis(
                 source: PenaltySource::DoublePenaltyNullspace,
                 normalization_scale: c_ridge,
                 kronecker_factors: None,
-                op: None,
             });
         }
     }
@@ -837,7 +835,6 @@ pub(crate) fn build_spherical_harmonic_basis(
         source: PenaltySource::Primary,
         normalization_scale: 1.0,
         kronecker_factors: None,
-        op: None,
     }];
     if spec.double_penalty {
         let (_, c_ridge) = normalize_penalty(ridge.dense());
@@ -847,7 +844,6 @@ pub(crate) fn build_spherical_harmonic_basis(
             source: PenaltySource::DoublePenaltyNullspace,
             normalization_scale: c_ridge,
             kronecker_factors: None,
-            op: None,
         });
     }
     let filtered = filter_penalty_candidates(candidates)?;
@@ -1955,7 +1951,6 @@ pub fn build_matern_operator_penalty_psi_derivatives(
             source: PenaltySource::OperatorThirdOrder,
             normalization_scale: c3,
             kronecker_factors: None,
-            op: None,
         });
         first_blocks.push(s3_norm_psi);
         second_blocks.push(s3_norm_psi_psi);
@@ -2552,7 +2547,6 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
             source: PenaltySource::OperatorMass,
             normalization_scale: c0,
             kronecker_factors: None,
-            op: None,
         });
         first_derivs.push(s0_norm_psi);
         second_derivs.push(s0_norm_psi_psi);
@@ -2579,7 +2573,6 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
                 source: PenaltySource::OperatorRelevance { axis },
                 normalization_scale: scale,
                 kronecker_factors: None,
-                op: None,
             });
             first_derivs.push(norm_psi);
             second_derivs.push(norm_psi_psi);
@@ -2613,7 +2606,6 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
             source: PenaltySource::OperatorTension,
             normalization_scale: c1,
             kronecker_factors: None,
-            op: None,
         });
         first_derivs.push(s1_norm_psi);
         second_derivs.push(s1_norm_psi_psi);
@@ -2647,7 +2639,6 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
             source: PenaltySource::OperatorStiffness,
             normalization_scale: c2,
             kronecker_factors: None,
-            op: None,
         });
         first_derivs.push(s2_norm_psi);
         second_derivs.push(s2_norm_psi_psi);

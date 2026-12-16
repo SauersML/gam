@@ -140,7 +140,6 @@ pub(crate) fn stripe_score_warp_across_z_coords(
                     local,
                     col_range: col_range.clone(),
                     structure_hint: None,
-                    op: None,
                 });
             // An empty base list means eigenvalue rank detection; defaulting a
             // missing entry to 0 would instead declare the copy full rank.

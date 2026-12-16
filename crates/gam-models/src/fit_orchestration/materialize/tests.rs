@@ -1999,13 +1999,13 @@ fn workflow_survival_marginal_slope_routes_slope_linkwiggle_into_score_warp_only
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some(
-            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")".to_string(),
+            "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=[2, 3])".to_string(),
         ),
         z_column: Some("z".to_string()),
         ..FitConfig::default()
     };
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ s(bmi) + linkwiggle(degree=3, internal_knots=9, penalty_order=1)",
             &data,
             &config,
         )
@@ -2661,7 +2661,7 @@ fn survival_marginal_slope_accepts_explicit_probit_link() {
 fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
     let data = workflow_test_dataset();
     let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=\"1\")",
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=1)",
             &data,
             &FitConfig::default(),
         )
@@ -4575,7 +4575,7 @@ fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
             "link={link:?} flexible_link={flexible_link} must build linkwiggle()'s block"
         );
     }
-    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1\")";
+    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
     assert_eq!(
         link_dev(explicit, None, true),
         link_dev(explicit, None, false),

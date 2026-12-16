@@ -136,7 +136,6 @@ fn fixture(family: &ResponseFamily) -> (Array2<f64>, Array1<f64>, Vec<PenaltySpe
                 local,
                 col_range: start..start + BASIS,
                 structure_hint: None,
-                op: None,
             });
         }
     }

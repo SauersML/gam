@@ -5,7 +5,7 @@ use gam_solve::gaussian_reml::{gaussian_reml_multi_closed_form_backward_from_fit
 use gam_terms::AnalyticPenaltyRegistry;
 use gam_terms::basis::input_loc_derivatives::contract_input_loc_gradient;
 use gam_terms::basis::latent_design::build_latent_forward_design;
-use gam_terms::latent::{aux_prior_targets, AuxPriorFamily, latent_analytic_penalty_value, latent_aux_prior_stats, latent_prior_score_and_aux_state_for_t, LatentAuxStrengthState, ValidatedDimSelectionPrecisions};
+use gam_terms::latent::{aux_prior_targets, AuxPriorFamily, latent_aux_prior_stats, latent_prior_score_and_aux_state_for_t, LatentAuxStrengthState, ValidatedDimSelectionPrecisions};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3};
 
 /// Owned inputs for the latent outer-optimization objective.
@@ -608,7 +608,7 @@ pub fn gaussian_reml_fit_latent_impl(
         dim_selection_precision,
     )?;
     if let Some(registry) = analytic_penalties {
-        latent_prior_score += latent_analytic_penalty_value(registry, t_flat)?;
+        latent_prior_score += registry.stated_value(t_flat)?;
     }
     fit.reml_score += latent_prior_score;
     Ok((fit, design, aux_strength_state))

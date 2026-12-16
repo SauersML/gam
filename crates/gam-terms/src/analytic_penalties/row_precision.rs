@@ -1,27 +1,18 @@
 use super::*;
 use gam_problem::{LOG_STRENGTH_MAX, LOG_STRENGTH_MIN, checked_exp_log_strength};
 
-// ---------------------------------------------------------------------------
-// Row-precision prior penalty
-// ---------------------------------------------------------------------------
-
-/// Fixed zero-mean Gaussian row-precision prior on the latent block.
+/// The Gaussian prior `P(T) = ½ w Σ_n t_nᵀ Λ_n t_n − ½ · len · log w` on the rows of the
+/// target, with one stated positive definite precision matrix per row.
 ///
-/// Evaluates the row-wise precision energy `½ μ Σ_n t_nᵀ Λ_n t_n`, with the
-/// `ρ`-dependent Gaussian precision normalizer when `μ` is learnable. Callers
-/// pass one positive-definite precision matrix per row. This is not the iVAE
-/// conditional-mean gauge `½ μ ||t - h(u)||²`; use `LatentIdMode::AuxPrior`
-/// for the ridge/linear projection-residual gauge.
+/// The prior mean is zero. For a mean that auxiliary columns predict, use
+/// [`IvaeRidgeMeanGauge`] or `LatentIdMode::AuxPrior`.
 #[derive(Debug, Clone)]
 pub struct RowPrecisionPriorPenalty {
     pub lambda_per_row: Array3<f64>,
-    /// Base strength. If `learnable_weight` is true, the resolved strength is
-    /// `weight * exp(rho[rho_index])`; otherwise it is fixed at `weight`.
+    /// The strength, times `exp(rho[0])` when `learnable_weight` is set.
     pub weight: f64,
-    /// Number of rows in the row-major matrix-valued latent block.
     pub n_eff: usize,
     pub learnable_weight: bool,
-    pub rho_index: usize,
     pub target: PsiSlice,
 }
 
@@ -34,75 +25,31 @@ impl RowPrecisionPriorPenalty {
         n_eff: usize,
         learnable_weight: bool,
     ) -> Result<Self, String> {
-        if target.is_empty() {
-            return Err("RowPrecisionPriorPenalty::new requires a non-empty target".to_string());
-        }
-        if !(weight.is_finite() && weight > 0.0) {
+        let name = "RowPrecisionPriorPenalty";
+        let axes = block_axes(name, &target, n_eff, weight)?;
+        if lambda_per_row.dim() != (n_eff, axes, axes) {
             return Err(format!(
-                "RowPrecisionPriorPenalty::new requires finite weight > 0, got {weight}"
+                "{name}: lambda_per_row must have shape ({n_eff}, {axes}, {axes}), got {:?}",
+                lambda_per_row.dim()
             ));
         }
-        if n_eff == 0 {
-            return Err("RowPrecisionPriorPenalty::new requires n_eff > 0".to_string());
-        }
-        if !target.len().is_multiple_of(n_eff) {
-            return Err(format!(
-                "RowPrecisionPriorPenalty::new target length {} is not divisible by n_eff {}",
-                target.len(),
-                n_eff
-            ));
-        }
-        let latent_dim = target.len() / n_eff;
-        if let Some(expected_dim) = target.latent_dim {
-            let expected = n_eff.checked_mul(expected_dim).ok_or_else(|| {
-                "RowPrecisionPriorPenalty::new target shape overflows usize".to_string()
-            })?;
-            if expected != target.len() {
-                return Err(format!(
-                    "RowPrecisionPriorPenalty::new target length {} does not match n_eff {} × latent_dim {}",
-                    target.len(),
-                    n_eff,
-                    expected_dim
-                ));
-            }
-            if expected_dim != latent_dim {
-                return Err(format!(
-                    "RowPrecisionPriorPenalty::new inferred latent_dim {latent_dim} does not match target latent_dim {expected_dim}"
-                ));
-            }
-        }
-        let (lambda_n, lambda_rows, lambda_cols) = lambda_per_row.dim();
-        if lambda_n != n_eff || lambda_rows != latent_dim || lambda_cols != latent_dim {
-            return Err(format!(
-                "RowPrecisionPriorPenalty::new lambda_per_row shape must be ({n_eff}, {latent_dim}, {latent_dim}), got ({lambda_n}, {lambda_rows}, {lambda_cols})"
-            ));
-        }
-        if let Some(((n, i, j), _)) = lambda_per_row
-            .indexed_iter()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(format!(
-                "RowPrecisionPriorPenalty::new lambda_per_row[{n},{i},{j}] must be finite"
-            ));
-        }
-        // The energy ½ tᵀΛt, its gradient Λt and its Hessian Λ are those of the
-        // quadratic form, which reads only (Λ + Λᵀ)/2. Storing that part keeps
-        // every consumer, and the eigendecomposition that reads one triangle,
-        // on the same matrix. A symmetric Λ is stored unchanged, since
-        // (a + a)·½ = a.
+        // The energy ½ tᵀΛt and its derivatives read only (Λ + Λᵀ)/2. Storing that part keeps
+        // the eigendecomposition, which reads one triangle, on the same matrix.
         let lambda_per_row = Array3::from_shape_fn(lambda_per_row.dim(), |(n, i, j)| {
             0.5 * (lambda_per_row[[n, i, j]] + lambda_per_row[[n, j, i]])
         });
-        for n in 0..n_eff {
-            let matrix =
-                Array2::from_shape_fn((latent_dim, latent_dim), |(i, j)| lambda_per_row[[n, i, j]]);
-            let (evals, _) = matrix.eigh(Side::Lower).map_err(|err| {
-                format!("RowPrecisionPriorPenalty::new lambda_per_row[{n}] eigendecomposition failed: {err}")
-            })?;
-            let min_eval = evals.iter().fold(f64::INFINITY, |acc, &v| acc.min(v));
-            if !(min_eval.is_finite() && min_eval > 0.0) {
+        for (n, matrix) in lambda_per_row.outer_iter().enumerate() {
+            if matrix.iter().any(|value| !value.is_finite()) {
+                return Err(format!("{name}: lambda_per_row[{n}] must be finite"));
+            }
+            let (eigenvalues, _) = matrix
+                .eigh(Side::Lower)
+                .map_err(|err| format!("{name}: lambda_per_row[{n}]: {err}"))?;
+            let least = eigenvalues.iter().fold(f64::INFINITY, |acc, &v| acc.min(v));
+            if !(least > 0.0) {
                 return Err(format!(
-                    "RowPrecisionPriorPenalty::new lambda_per_row[{n}] must be positive definite; minimum eigenvalue {min_eval:.3e}"
+                    "{name}: lambda_per_row[{n}] must be positive definite; its smallest \
+                     eigenvalue is {least:.3e}"
                 ));
             }
         }
@@ -111,183 +58,30 @@ impl RowPrecisionPriorPenalty {
             weight,
             n_eff,
             learnable_weight,
-            rho_index: 0,
             target,
         })
     }
 
-    fn resolved_weight(&self, rho: ArrayView1<'_, f64>) -> f64 {
-        if self.learnable_weight {
-            validated_learnable_weight(self.weight, rho[self.rho_index])
-        } else {
-            self.weight
+    /// `Λ_n x_n` for every row.
+    fn times_precision(&self, x: ArrayView1<'_, f64>) -> Array1<f64> {
+        let x = as_rows(x, self.n_eff);
+        let mut out = Array2::<f64>::zeros(x.dim());
+        for (n, lambda) in self.lambda_per_row.outer_iter().enumerate() {
+            out.row_mut(n).assign(&lambda.dot(&x.row(n)));
         }
-    }
-
-    fn latent_dim(&self, target_len: usize) -> Option<usize> {
-        if self.n_eff == 0 || !target_len.is_multiple_of(self.n_eff) {
-            assert_eq!(
-                target_len % self.n_eff.max(1),
-                0,
-                "target length must be divisible by n_eff"
-            );
-            return None;
-        }
-        Some(target_len / self.n_eff)
-    }
-
-    fn target_matrix<'a>(&self, target: ArrayView1<'a, f64>) -> Option<ArrayView2<'a, f64>> {
-        let d = self.latent_dim(target.len())?;
-        target.into_shape_with_order((self.n_eff, d)).ok()
-    }
-
-    fn flatten_matrix(m: &Array2<f64>) -> Array1<f64> {
-        let n_obs = m.nrows();
-        let d = m.ncols();
-        let mut out = Array1::<f64>::zeros(n_obs * d);
-        for n in 0..n_obs {
-            for a in 0..d {
-                out[n * d + a] = m[[n, a]];
-            }
-        }
-        out
-    }
-
-    pub fn diag_target(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-    ) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut out = Array1::<f64>::zeros(target.len());
-        for n in 0..t.nrows() {
-            for i in 0..t.ncols() {
-                out[n * t.ncols() + i] = weight * self.lambda_per_row[[n, i, i]];
-            }
-        }
-        out
-    }
-
-    /// Materialize the row-block-diagonal Hessian for exact spectral paths.
-    pub fn as_dense(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array2<f64> {
-        let n_total = target.len();
-        let Some(t) = self.target_matrix(target) else {
-            return Array2::<f64>::zeros((n_total, n_total));
-        };
-        let d = t.ncols();
-        let weight = self.resolved_weight(rho);
-        let mut dense = Array2::<f64>::zeros((n_total, n_total));
-        for n in 0..t.nrows() {
-            for i in 0..d {
-                let row = n * d + i;
-                for j in 0..d {
-                    dense[[row, n * d + j]] = weight * self.lambda_per_row[[n, i, j]];
-                }
-            }
-        }
-        dense
-    }
-
-    pub fn log_det_plus_lambda_i(
-        &self,
-        rho: ArrayView1<'_, f64>,
-        lambda: f64,
-    ) -> Result<f64, String> {
-        if !(lambda.is_finite() && lambda > 0.0) {
-            return Err(format!(
-                "RowPrecisionPriorPenalty::log_det_plus_lambda_i requires finite λ > 0; got {lambda}"
-            ));
-        }
-        let (n_obs, d, _) = self.lambda_per_row.dim();
-        let weight = self.resolved_weight(rho);
-        let mut sum = 0.0;
-        for n in 0..n_obs {
-            let mut matrix = Array2::<f64>::zeros((d, d));
-            for i in 0..d {
-                for j in 0..d {
-                    matrix[[i, j]] = self.lambda_per_row[[n, i, j]];
-                }
-            }
-            let (evals, _) = matrix.eigh(Side::Lower).map_err(|err| {
-                format!("RowPrecisionPriorPenalty::log_det_plus_lambda_i lambda_per_row[{n}] eigendecomposition failed: {err}")
-            })?;
-            for &eval in evals.iter() {
-                let shifted = weight * eval + lambda;
-                if !(shifted.is_finite() && shifted > 0.0) {
-                    return Err(format!(
-                        "RowPrecisionPriorPenalty::log_det_plus_lambda_i non-positive shifted eigenvalue {shifted:.3e}"
-                    ));
-                }
-                sum += shifted.ln();
-            }
-        }
-        Ok(sum)
+        flatten_matrix(&out)
     }
 }
 
 impl AnalyticPenalty for RowPrecisionPriorPenalty {
-    fn tier(&self) -> PenaltyTier {
-        PenaltyTier::Psi
-    }
-
     fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64 {
-        let Some(t) = self.target_matrix(target) else {
-            return 0.0;
-        };
-        let mut acc = 0.0;
-        for n in 0..t.nrows() {
-            for i in 0..t.ncols() {
-                let mut row_dot = 0.0;
-                for j in 0..t.ncols() {
-                    row_dot += self.lambda_per_row[[n, i, j]] * t[[n, j]];
-                }
-                acc += t[[n, i]] * row_dot;
-            }
-        }
-        let weight = self.resolved_weight(rho);
-        let log_weight_normalizer = -0.5 * target.len() as f64 * weight.ln();
-        0.5 * weight * acc + log_weight_normalizer
+        let weight = strength(self.weight, self.learnable_weight, rho);
+        0.5 * weight * target.dot(&self.times_precision(target))
+            - 0.5 * target.len() as f64 * weight.ln()
     }
 
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut grad = Array2::<f64>::zeros(t.dim());
-        for n in 0..t.nrows() {
-            for i in 0..t.ncols() {
-                let mut acc = 0.0;
-                for j in 0..t.ncols() {
-                    acc += self.lambda_per_row[[n, i, j]] * t[[n, j]];
-                }
-                grad[[n, i]] = weight * acc;
-            }
-        }
-        Self::flatten_matrix(&grad)
-    }
-
-    fn hessian_diag(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-    ) -> Option<Array1<f64>> {
-        let Some(t) = self.target_matrix(target) else {
-            return Some(Array1::<f64>::zeros(target.len()));
-        };
-        for n in 0..t.nrows() {
-            for i in 0..t.ncols() {
-                for j in 0..t.ncols() {
-                    if i != j && self.lambda_per_row[[n, i, j]] != 0.0 {
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(self.diag_target(target, rho))
+        self.times_precision(target) * strength(self.weight, self.learnable_weight, rho)
     }
 
     fn hvp(
@@ -297,87 +91,43 @@ impl AnalyticPenalty for RowPrecisionPriorPenalty {
         v: ArrayView1<'_, f64>,
     ) -> Array1<f64> {
         assert_eq!(target.len(), v.len(), "hvp dimension mismatch");
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let Some(v_mat) = self.target_matrix(v) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut out = Array2::<f64>::zeros(t.dim());
-        for n in 0..v_mat.nrows() {
-            for i in 0..v_mat.ncols() {
-                let mut acc = 0.0;
-                for j in 0..v_mat.ncols() {
-                    acc += self.lambda_per_row[[n, i, j]] * v_mat[[n, j]];
-                }
-                out[[n, i]] = weight * acc;
-            }
-        }
-        Self::flatten_matrix(&out)
+        self.grad_target(v, rho)
     }
 
     fn grad_rho(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
         if !self.learnable_weight {
-            return Array1::<f64>::zeros(0);
+            return Array1::zeros(0);
         }
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(1);
-        };
-        let mut quad = 0.0;
-        for n in 0..t.nrows() {
-            for i in 0..t.ncols() {
-                let mut row_dot = 0.0;
-                for j in 0..t.ncols() {
-                    row_dot += self.lambda_per_row[[n, i, j]] * t[[n, j]];
-                }
-                quad += t[[n, i]] * row_dot;
-            }
-        }
-        let weight = self.resolved_weight(rho);
-        let mut out = Array1::<f64>::zeros(1);
-        out[self.rho_index] = 0.5 * weight * quad - 0.5 * target.len() as f64;
-        out
+        let energy = target.dot(&self.grad_target(target, rho));
+        Array1::from_elem(1, 0.5 * (energy - target.len() as f64))
     }
 
-    impl_learnable_weight_rho_count!();
-    impl_learnable_weight_domain!(weight);
+    impl_one_learnable_weight!();
 
     fn name(&self) -> &str {
         "row_precision_prior"
     }
 }
 
-// ---------------------------------------------------------------------------
-// iVAE ridge conditional-mean gauge penalty
-// ---------------------------------------------------------------------------
-
-/// iVAE conditional-mean gauge penalty on the latent block.
+/// Favours axes that a ridge fit on the auxiliary columns `U` explains, which fixes the gauge
+/// of an iVAE (Khemakhem et al. 2020): for every axis `t`
 ///
-/// Khemakhem et al. (2020) identify nonlinear ICA/iVAE latent factors from
-/// auxiliary-variable variation up to an affine transform under sufficient
-/// variation in `u`. This penalty implements the conditional-mean side of that
-/// signal. Per latent axis `t` it is `0.5 * μ * tᵀ(I - P)t` with ridge hat
-/// matrix `P = U(UᵀU + εI)⁻¹Uᵀ`. This equals the minimized ridge objective
-/// `0.5 * μ * min_B (||t - UB||² + ε||B||²)`, so it penalizes the component of
-/// each axis not explained by a ridge linear fit to `u`. It is not the squared
-/// residual `||t - Pt||² = tᵀ(I - P)²t`: `P` is not idempotent when `ε > 0`.
-/// By Woodbury, `I - P = (I + UUᵀ/ε)⁻¹`. So `μ(I - P)` is the precision of the
-/// Gaussian marginal of `t = UB + e` with `B ~ N(0, I/(με))` and
-/// `e ~ N(0, I/μ)`. That is why the learnable-weight normalizer is
-/// `-0.5 * len * ln μ`.
+/// ```text
+///   ½ w · tᵀ(I − P)t = ½ w · min_b (‖t − Ub‖² + ε‖b‖²),    P = U(UᵀU + εI)⁻¹Uᵀ
+/// ```
+///
+/// This is not `½ w ‖t − Pt‖²`: `P` is not idempotent when `ε > 0`. As
+/// `I − P = (I + UUᵀ/ε)⁻¹` has no zero eigenvalue, the penalty is the negative log density of
+/// a proper Gaussian, whose normalizer `−½ · len · log w` it carries when `w` is learned.
 #[derive(Debug, Clone)]
 pub struct IvaeRidgeMeanGauge {
     pub aux: Array2<f64>,
     pub ridge_inv: Array2<f64>,
     pub ridge_eps: f64,
-    /// Base strength. If `learnable_weight` is true, the resolved strength is
-    /// `weight * exp(rho[rho_index])`; otherwise it is fixed at `weight`.
+    /// The strength, times `exp(rho[0])` when `learnable_weight` is set.
     pub weight: f64,
-    /// Number of rows in the row-major matrix-valued latent block.
     pub n_eff: usize,
     pub learnable_weight: bool,
-    pub rho_index: usize,
     pub target: PsiSlice,
 }
 
@@ -391,74 +141,21 @@ impl IvaeRidgeMeanGauge {
         n_eff: usize,
         learnable_weight: bool,
     ) -> Result<Self, String> {
-        if target.is_empty() {
-            return Err("IvaeRidgeMeanGauge::new requires a non-empty target".to_string());
-        }
-        if !(weight.is_finite() && weight > 0.0) {
+        let name = "IvaeRidgeMeanGauge";
+        block_axes(name, &target, n_eff, weight)?;
+        require_positive(name, "ridge_eps", ridge_eps)?;
+        require_auxiliary(name, &aux, n_eff)?;
+        let gram = aux.t().dot(&aux) + Array2::<f64>::eye(aux.ncols()) * ridge_eps;
+        let (eigenvalues, vectors) = gram
+            .eigh(Side::Lower)
+            .map_err(|err| format!("{name}: ridge Gram: {err}"))?;
+        if eigenvalues.iter().any(|&value| !(value.is_finite() && value > 0.0)) {
             return Err(format!(
-                "IvaeRidgeMeanGauge::new requires finite weight > 0, got {weight}"
+                "{name}: ridge_eps = {ridge_eps} does not make the Gram matrix of aux positive \
+                 definite"
             ));
         }
-        if !(ridge_eps.is_finite() && ridge_eps > 0.0) {
-            return Err(format!(
-                "IvaeRidgeMeanGauge::new requires finite ridge_eps > 0, got {ridge_eps}"
-            ));
-        }
-        if n_eff == 0 {
-            return Err("IvaeRidgeMeanGauge::new requires n_eff > 0".to_string());
-        }
-        if !target.len().is_multiple_of(n_eff) {
-            return Err(format!(
-                "IvaeRidgeMeanGauge::new target length {} is not divisible by n_eff {}",
-                target.len(),
-                n_eff
-            ));
-        }
-        let latent_dim = target.len() / n_eff;
-        if let Some(expected_dim) = target.latent_dim {
-            let expected = n_eff.checked_mul(expected_dim).ok_or_else(|| {
-                "IvaeRidgeMeanGauge::new target shape overflows usize".to_string()
-            })?;
-            if expected != target.len() {
-                return Err(format!(
-                    "IvaeRidgeMeanGauge::new target length {} does not match n_eff {} × latent_dim {}",
-                    target.len(),
-                    n_eff,
-                    expected_dim
-                ));
-            }
-            if expected_dim != latent_dim {
-                return Err(format!(
-                    "IvaeRidgeMeanGauge::new inferred latent_dim {latent_dim} does not match target latent_dim {expected_dim}"
-                ));
-            }
-        }
-        let (aux_n, aux_dim) = aux.dim();
-        if aux_n != n_eff {
-            return Err(format!(
-                "IvaeRidgeMeanGauge::new aux rows must equal n_eff {n_eff}, got {aux_n}"
-            ));
-        }
-        if aux_dim == 0 {
-            return Err("IvaeRidgeMeanGauge::new requires aux dimension > 0".to_string());
-        }
-        for (idx, &value) in aux.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!("IvaeRidgeMeanGauge::new aux[{idx}] must be finite"));
-            }
-        }
-        let mut gram = Array2::<f64>::zeros((aux_dim, aux_dim));
-        for n in 0..n_eff {
-            for i in 0..aux_dim {
-                for j in 0..aux_dim {
-                    gram[[i, j]] += aux[[n, i]] * aux[[n, j]];
-                }
-            }
-        }
-        for i in 0..aux_dim {
-            gram[[i, i]] += ridge_eps;
-        }
-        let ridge_inv = Self::invert_spd_gram(gram)?;
+        let ridge_inv = (&vectors / &eigenvalues).dot(&vectors.t());
         Ok(Self {
             aux,
             ridge_inv,
@@ -466,201 +163,45 @@ impl IvaeRidgeMeanGauge {
             weight,
             n_eff,
             learnable_weight,
-            rho_index: 0,
             target,
         })
     }
 
-    fn invert_spd_gram(gram: Array2<f64>) -> Result<Array2<f64>, String> {
-        let q = gram.nrows();
-        let (evals, evecs) = gram.eigh(Side::Lower).map_err(|err| {
-            format!("IvaeRidgeMeanGauge::new ridge Gram eigendecomposition failed: {err}")
-        })?;
-        let mut inv = Array2::<f64>::zeros((q, q));
-        for k in 0..q {
-            let eval = evals[k];
-            if !(eval.is_finite() && eval > 0.0) {
-                return Err(format!(
-                    "IvaeRidgeMeanGauge::new ridge Gram must be positive definite; eigenvalue {k} is {eval:.3e}"
-                ));
-            }
-            let inv_eval = 1.0 / eval;
-            for i in 0..q {
-                for j in 0..q {
-                    inv[[i, j]] += evecs[[i, k]] * evecs[[j, k]] * inv_eval;
-                }
-            }
-        }
-        Ok(inv)
-    }
-
-    fn resolved_weight(&self, rho: ArrayView1<'_, f64>) -> f64 {
-        if self.learnable_weight {
-            validated_learnable_weight(self.weight, rho[self.rho_index])
-        } else {
-            self.weight
-        }
-    }
-
-    fn latent_dim(&self, target_len: usize) -> Option<usize> {
-        if self.n_eff == 0 || !target_len.is_multiple_of(self.n_eff) {
-            assert_eq!(
-                target_len % self.n_eff.max(1),
-                0,
-                "target length must be divisible by n_eff"
-            );
-            return None;
-        }
-        Some(target_len / self.n_eff)
-    }
-
-    fn target_matrix<'a>(&self, target: ArrayView1<'a, f64>) -> Option<ArrayView2<'a, f64>> {
-        let d = self.latent_dim(target.len())?;
-        target.into_shape_with_order((self.n_eff, d)).ok()
-    }
-
-    fn flatten_matrix(m: &Array2<f64>) -> Array1<f64> {
-        let n_obs = m.nrows();
-        let d = m.ncols();
-        let mut out = Array1::<f64>::zeros(n_obs * d);
-        for n in 0..n_obs {
-            for a in 0..d {
-                out[n * d + a] = m[[n, a]];
-            }
-        }
-        out
-    }
-
-    fn projected_matrix(&self, x: ArrayView2<'_, f64>) -> Array2<f64> {
-        let q = self.aux.ncols();
-        let d = x.ncols();
-        let mut u_t_x = Array2::<f64>::zeros((q, d));
-        for n in 0..x.nrows() {
-            for i in 0..q {
-                let u_ni = self.aux[[n, i]];
-                for a in 0..d {
-                    u_t_x[[i, a]] += u_ni * x[[n, a]];
-                }
-            }
-        }
-        let mut coeff = Array2::<f64>::zeros((q, d));
-        for i in 0..q {
-            for j in 0..q {
-                let inv_ij = self.ridge_inv[[i, j]];
-                for a in 0..d {
-                    coeff[[i, a]] += inv_ij * u_t_x[[j, a]];
-                }
-            }
-        }
-        let mut projected = Array2::<f64>::zeros(x.dim());
-        for n in 0..x.nrows() {
-            for i in 0..q {
-                let u_ni = self.aux[[n, i]];
-                for a in 0..d {
-                    projected[[n, a]] += u_ni * coeff[[i, a]];
-                }
-            }
-        }
-        projected
-    }
-
-    fn residual_matrix(&self, x: ArrayView2<'_, f64>) -> Array2<f64> {
-        let projected = self.projected_matrix(x);
-        let mut residual = Array2::<f64>::zeros(x.dim());
-        for n in 0..x.nrows() {
-            for a in 0..x.ncols() {
-                residual[[n, a]] = x[[n, a]] - projected[[n, a]];
-            }
-        }
-        residual
-    }
-
-    pub fn diag_target(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-    ) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut out = Array1::<f64>::zeros(target.len());
-        for n in 0..t.nrows() {
-            let mut p_nn = 0.0;
-            for i in 0..self.aux.ncols() {
-                for j in 0..self.aux.ncols() {
-                    p_nn += self.aux[[n, i]] * self.ridge_inv[[i, j]] * self.aux[[n, j]];
-                }
-            }
-            let diag = weight * (1.0 - p_nn);
-            for a in 0..t.ncols() {
-                out[n * t.ncols() + a] = diag;
-            }
-        }
-        out
-    }
-
-    /// Materialize `μ(I - U(UᵀU + εI)⁻¹Uᵀ)` repeated per latent axis.
-    pub fn as_dense(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array2<f64> {
-        let n_total = target.len();
-        let Some(t) = self.target_matrix(target) else {
-            return Array2::<f64>::zeros((n_total, n_total));
-        };
-        let d = t.ncols();
-        let weight = self.resolved_weight(rho);
-        let mut dense = Array2::<f64>::zeros((n_total, n_total));
-        for n in 0..t.nrows() {
-            for m in 0..t.nrows() {
-                let mut p_nm = 0.0;
-                for i in 0..self.aux.ncols() {
-                    for j in 0..self.aux.ncols() {
-                        p_nm += self.aux[[n, i]] * self.ridge_inv[[i, j]] * self.aux[[m, j]];
-                    }
-                }
-                let entry = weight * (if n == m { 1.0 } else { 0.0 } - p_nm);
-                for a in 0..d {
-                    dense[[n * d + a, m * d + a]] = entry;
-                }
-            }
-        }
-        dense
+    /// `(I − P)x` for every axis.
+    fn residual(&self, x: ArrayView1<'_, f64>) -> Array1<f64> {
+        let x = as_rows(x, self.n_eff);
+        let coefficients = self.ridge_inv.dot(&self.aux.t().dot(&x));
+        flatten_matrix(&(&x - &self.aux.dot(&coefficients)))
     }
 }
 
-impl AnalyticPenalty for IvaeRidgeMeanGauge {
-    fn tier(&self) -> PenaltyTier {
-        PenaltyTier::Psi
+/// Refuse auxiliary columns that are not `rows` rows of finite numbers.
+fn require_auxiliary(penalty: &str, aux: &Array2<f64>, rows: usize) -> Result<(), String> {
+    if aux.nrows() != rows || aux.ncols() == 0 {
+        return Err(format!(
+            "{penalty}: aux must have {rows} rows and at least one column, got {:?}",
+            aux.dim()
+        ));
     }
+    if aux.iter().any(|value| !value.is_finite()) {
+        return Err(format!("{penalty}: aux must be finite"));
+    }
+    Ok(())
+}
 
+impl AnalyticPenalty for IvaeRidgeMeanGauge {
     fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64 {
-        let Some(t) = self.target_matrix(target) else {
-            return 0.0;
-        };
-        let residual = self.residual_matrix(t.view());
-        let mut acc = 0.0;
-        for n in 0..t.nrows() {
-            for a in 0..t.ncols() {
-                acc += t[[n, a]] * residual[[n, a]];
-            }
-        }
-        let weight = self.resolved_weight(rho);
-        let mut value = 0.5 * weight * acc;
+        let weight = strength(self.weight, self.learnable_weight, rho);
+        let energy = 0.5 * weight * target.dot(&self.residual(target));
         if self.learnable_weight {
-            value -= 0.5 * target.len() as f64 * weight.ln();
+            energy - 0.5 * target.len() as f64 * weight.ln()
+        } else {
+            energy
         }
-        value
     }
 
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut grad = self.residual_matrix(t.view());
-        for value in grad.iter_mut() {
-            *value *= weight;
-        }
-        Self::flatten_matrix(&grad)
+        self.residual(target) * strength(self.weight, self.learnable_weight, rho)
     }
 
     fn hvp(
@@ -670,60 +211,38 @@ impl AnalyticPenalty for IvaeRidgeMeanGauge {
         v: ArrayView1<'_, f64>,
     ) -> Array1<f64> {
         assert_eq!(target.len(), v.len(), "hvp dimension mismatch");
-        let Some(v_mat) = self.target_matrix(v) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut hv = self.residual_matrix(v_mat.view());
-        for value in hv.iter_mut() {
-            *value *= weight;
-        }
-        Self::flatten_matrix(&hv)
+        self.grad_target(v, rho)
     }
 
     fn grad_rho(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
         if !self.learnable_weight {
-            return Array1::<f64>::zeros(0);
+            return Array1::zeros(0);
         }
-        if self.target_matrix(target).is_none() {
-            return Array1::<f64>::zeros(1);
-        }
-        let mut out = Array1::<f64>::zeros(1);
-        let weight = self.resolved_weight(rho);
-        out[self.rho_index] =
-            self.value(target, rho) + 0.5 * target.len() as f64 * (weight.ln() - 1.0);
-        out
+        let energy = target.dot(&self.grad_target(target, rho));
+        Array1::from_elem(1, 0.5 * (energy - target.len() as f64))
     }
 
-    impl_learnable_weight_rho_count!();
-    impl_learnable_weight_domain!(weight);
+    impl_one_learnable_weight!();
 
     fn name(&self) -> &str {
         "ivae_ridge_mean_gauge"
     }
 }
 
-// ---------------------------------------------------------------------------
-// Parametric row-precision prior penalty
-// ---------------------------------------------------------------------------
-
-/// Parametric zero-mean Gaussian row-precision prior on the latent block.
+/// A zero-mean Gaussian prior on the rows whose diagonal precision depends on the auxiliary
+/// columns `u`: `λ_k(u_n) = exp(log_alpha_k) + softplus(raw_beta_k) · ‖u_n − μ_k‖²`.
 ///
-/// Uses a diagonal precision
-/// `λ_k(u_n) = exp(log_alpha_k) + softplus(raw_beta_k) ||u_n - μ_k||²`.
-/// REML may learn that conditional precision map, including the Gaussian
-/// precision normalizer derivatives. This is not a learnable conditional
-/// mean map and does not implement the iVAE projection-residual gauge.
+/// `rho` holds offsets on `log_alpha`, `raw_beta` and `mu`, then the log strength when the
+/// weight is learned.
 #[derive(Debug, Clone)]
 pub struct ParametricRowPrecisionPriorPenalty {
     pub aux: Array2<f64>,
     pub log_alpha: Array1<f64>,
     pub raw_beta: Array1<f64>,
     pub mu: Array2<f64>,
-    /// Base strength. If `learnable_weight` is true, the resolved strength is
-    /// `weight * exp(rho[weight_rho_index])`; otherwise it is fixed at `weight`.
+    /// The strength, times the exponential of the last coordinate when `learnable_weight` is
+    /// set.
     pub weight: f64,
-    /// Number of rows in the row-major matrix-valued latent block.
     pub n_eff: usize,
     pub learnable_weight: bool,
     pub target: PsiSlice,
@@ -741,115 +260,25 @@ impl ParametricRowPrecisionPriorPenalty {
         n_eff: usize,
         learnable_weight: bool,
     ) -> Result<Self, String> {
-        if target.is_empty() {
-            return Err(
-                "ParametricRowPrecisionPriorPenalty::new requires a non-empty target".to_string(),
-            );
-        }
-        if !(weight.is_finite() && weight > 0.0) {
+        let name = "ParametricRowPrecisionPriorPenalty";
+        let axes = block_axes(name, &target, n_eff, weight)?;
+        require_auxiliary(name, &aux, n_eff)?;
+        if log_alpha.len() != axes || raw_beta.len() != axes || mu.dim() != (axes, aux.ncols()) {
             return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::new requires finite weight > 0, got {weight}"
+                "{name}: with {axes} latent axes and {} auxiliary columns, log_alpha and \
+                 raw_beta need length {axes} and mu shape ({axes}, {}); got {}, {} and {:?}",
+                aux.ncols(),
+                aux.ncols(),
+                log_alpha.len(),
+                raw_beta.len(),
+                mu.dim()
             ));
         }
-        if n_eff == 0 {
-            return Err("ParametricRowPrecisionPriorPenalty::new requires n_eff > 0".to_string());
+        for &value in &log_alpha {
+            checked_exp_log_strength(value).map_err(|error| format!("{name}: log_alpha: {error}"))?;
         }
-        if !target.len().is_multiple_of(n_eff) {
-            return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::new target length {} is not divisible by n_eff {}",
-                target.len(),
-                n_eff
-            ));
-        }
-        let latent_dim = target.len() / n_eff;
-        if latent_dim == 0 {
-            return Err(
-                "ParametricRowPrecisionPriorPenalty::new requires latent_dim > 0".to_string(),
-            );
-        }
-        if let Some(expected_dim) = target.latent_dim {
-            let expected = n_eff.checked_mul(expected_dim).ok_or_else(|| {
-                "ParametricRowPrecisionPriorPenalty::new target shape overflows usize".to_string()
-            })?;
-            if expected != target.len() {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new target length {} does not match n_eff {} × latent_dim {}",
-                    target.len(),
-                    n_eff,
-                    expected_dim
-                ));
-            }
-            if expected_dim != latent_dim {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new inferred latent_dim {latent_dim} does not match target latent_dim {expected_dim}"
-                ));
-            }
-        }
-        let (aux_n, aux_dim) = aux.dim();
-        if aux_n != n_eff {
-            return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::new aux rows must equal n_eff {n_eff}, got {aux_n}"
-            ));
-        }
-        if aux_dim == 0 {
-            return Err(
-                "ParametricRowPrecisionPriorPenalty::new requires aux dimension > 0".to_string(),
-            );
-        }
-        if log_alpha.len() != latent_dim {
-            return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::new log_alpha length must equal latent_dim {latent_dim}, got {}",
-                log_alpha.len()
-            ));
-        }
-        if raw_beta.len() != latent_dim {
-            return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::new raw_beta length must equal latent_dim {latent_dim}, got {}",
-                raw_beta.len()
-            ));
-        }
-        let (mu_rows, mu_cols) = mu.dim();
-        if mu_rows != latent_dim || mu_cols != aux_dim {
-            return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::new mu shape must be ({latent_dim}, {aux_dim}), got ({mu_rows}, {mu_cols})"
-            ));
-        }
-        for (idx, &value) in aux.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new aux[{idx}] must be finite"
-                ));
-            }
-        }
-        for k in 0..latent_dim {
-            let log_alpha_k = log_alpha[k];
-            if !log_alpha_k.is_finite() {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new log_alpha[{k}] must be finite"
-                ));
-            }
-            checked_exp_log_strength(log_alpha_k).map_err(|error| {
-                format!("ParametricRowPrecisionPriorPenalty::new invalid log_alpha[{k}]: {error}")
-            })?;
-            let raw_beta_k = raw_beta[k];
-            if !raw_beta_k.is_finite() {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new raw_beta[{k}] must be finite"
-                ));
-            }
-            let beta_k = gam_math::special::softplus(raw_beta_k);
-            if !(beta_k.is_finite() && beta_k >= 0.0) {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new softplus(raw_beta[{k}]) must be finite and >= 0"
-                ));
-            }
-        }
-        for (idx, &value) in mu.iter().enumerate() {
-            if !value.is_finite() {
-                return Err(format!(
-                    "ParametricRowPrecisionPriorPenalty::new mu[{idx}] must be finite"
-                ));
-            }
+        if raw_beta.iter().chain(&mu).any(|value| !value.is_finite()) {
+            return Err(format!("{name}: raw_beta and mu must be finite"));
         }
         Ok(Self {
             aux,
@@ -861,35 +290,6 @@ impl ParametricRowPrecisionPriorPenalty {
             learnable_weight,
             target,
         })
-    }
-
-    fn latent_dim(&self, target_len: usize) -> Option<usize> {
-        if self.n_eff == 0 || !target_len.is_multiple_of(self.n_eff) {
-            assert_eq!(
-                target_len % self.n_eff.max(1),
-                0,
-                "target length must be divisible by n_eff"
-            );
-            return None;
-        }
-        Some(target_len / self.n_eff)
-    }
-
-    fn target_matrix<'a>(&self, target: ArrayView1<'a, f64>) -> Option<ArrayView2<'a, f64>> {
-        let d = self.latent_dim(target.len())?;
-        target.into_shape_with_order((self.n_eff, d)).ok()
-    }
-
-    fn flatten_matrix(m: &Array2<f64>) -> Array1<f64> {
-        let n_obs = m.nrows();
-        let d = m.ncols();
-        let mut out = Array1::<f64>::zeros(n_obs * d);
-        for n in 0..n_obs {
-            for a in 0..d {
-                out[n * d + a] = m[[n, a]];
-            }
-        }
-        out
     }
 
     fn log_alpha_offset(&self) -> usize {
@@ -936,6 +336,15 @@ impl ParametricRowPrecisionPriorPenalty {
         alpha + beta * self.dist2(n, k, rho)
     }
 
+    /// `w · λ_k(u_n)` for every coordinate of the target.
+    fn precisions(&self, rho: ArrayView1<'_, f64>) -> Array1<f64> {
+        let weight = self.resolved_weight(rho);
+        let axes = self.log_alpha.len();
+        Array1::from_shape_fn(self.n_eff * axes, |i| {
+            weight * self.lambda_at(i / axes, i % axes, rho)
+        })
+    }
+
     /// The largest `d²(n, k)` the DECLARED map forms, i.e. at ρ = 0. It is the
     /// factor the slope `softplus(b_k)` is multiplied by inside λ, so it is
     /// what carries λ's strength face back onto the slope coordinate (#4266).
@@ -962,68 +371,9 @@ impl ParametricRowPrecisionPriorPenalty {
         }
         r2
     }
-
-    pub fn diag_target(
-        &self,
-        target: ArrayView1<'_, f64>,
-        rho: ArrayView1<'_, f64>,
-    ) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut out = Array1::<f64>::zeros(target.len());
-        for n in 0..t.nrows() {
-            for k in 0..t.ncols() {
-                out[n * t.ncols() + k] = weight * self.lambda_at(n, k, rho);
-            }
-        }
-        out
-    }
-
-    /// Materialize the row-block-diagonal Hessian for exact spectral paths.
-    pub fn as_dense(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array2<f64> {
-        let n_total = target.len();
-        let diag = self.diag_target(target, rho);
-        let mut dense = Array2::<f64>::zeros((n_total, n_total));
-        for i in 0..n_total {
-            dense[[i, i]] = diag[i];
-        }
-        dense
-    }
-
-    pub fn log_det_plus_lambda_i(
-        &self,
-        rho: ArrayView1<'_, f64>,
-        lambda: f64,
-    ) -> Result<f64, String> {
-        if !(lambda.is_finite() && lambda > 0.0) {
-            return Err(format!(
-                "ParametricRowPrecisionPriorPenalty::log_det_plus_lambda_i requires finite λ > 0; got {lambda}"
-            ));
-        }
-        let weight = self.resolved_weight(rho);
-        let mut sum = 0.0;
-        for n in 0..self.n_eff {
-            for k in 0..self.log_alpha.len() {
-                let shifted = lambda + weight * self.lambda_at(n, k, rho);
-                if !(shifted.is_finite() && shifted > 0.0) {
-                    return Err(format!(
-                        "ParametricRowPrecisionPriorPenalty::log_det_plus_lambda_i non-positive shifted diagonal {shifted:.3e}"
-                    ));
-                }
-                sum += shifted.ln();
-            }
-        }
-        Ok(sum)
-    }
 }
 
 impl AnalyticPenalty for ParametricRowPrecisionPriorPenalty {
-    fn tier(&self) -> PenaltyTier {
-        PenaltyTier::Psi
-    }
-
     fn validate_rho(&self, rho: ArrayView1<'_, f64>) -> Result<(), String> {
         if rho.len() != self.rho_count() {
             return Err(format!(
@@ -1175,48 +525,26 @@ impl AnalyticPenalty for ParametricRowPrecisionPriorPenalty {
     }
 
     fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64 {
-        let Some(t) = self.target_matrix(target) else {
-            return 0.0;
-        };
-        let weight = self.resolved_weight(rho);
-        let mut quadratic = 0.0;
-        let mut log_det = 0.0;
-        for n in 0..t.nrows() {
-            for k in 0..t.ncols() {
-                let lambda = self.lambda_at(n, k, rho);
-                quadratic += lambda * t[[n, k]] * t[[n, k]];
-                log_det += (weight * lambda).ln();
-            }
-        }
-        0.5 * weight * quadratic - 0.5 * log_det
+        let precisions = self.precisions(rho);
+        0.5 * ((&precisions * &target * target).sum() - precisions.mapv(f64::ln).sum())
     }
 
     fn grad_target(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(target.len());
-        };
-        let weight = self.resolved_weight(rho);
-        let mut grad = Array2::<f64>::zeros(t.dim());
-        for n in 0..t.nrows() {
-            for k in 0..t.ncols() {
-                grad[[n, k]] = weight * self.lambda_at(n, k, rho) * t[[n, k]];
-            }
-        }
-        Self::flatten_matrix(&grad)
+        self.precisions(rho) * target
     }
 
-    fn hessian_diag(
+    fn hvp(
         &self,
         target: ArrayView1<'_, f64>,
         rho: ArrayView1<'_, f64>,
-    ) -> Option<Array1<f64>> {
-        Some(self.diag_target(target, rho))
+        v: ArrayView1<'_, f64>,
+    ) -> Array1<f64> {
+        assert_eq!(target.len(), v.len(), "hvp dimension mismatch");
+        self.precisions(rho) * v
     }
 
     fn grad_rho(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> Array1<f64> {
-        let Some(t) = self.target_matrix(target) else {
-            return Array1::<f64>::zeros(self.rho_count());
-        };
+        let t = as_rows(target, self.n_eff);
         let weight = self.resolved_weight(rho);
         let mut out = Array1::<f64>::zeros(self.rho_count());
         let d = t.ncols();

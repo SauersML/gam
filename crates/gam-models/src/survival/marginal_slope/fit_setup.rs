@@ -1051,7 +1051,6 @@ pub(crate) fn tensorize_slope_design_over_time(
             col_range: start..end,
             local,
             structure_hint: None,
-            op: None,
         });
         // `Ḡ_t` is positive definite, so `null(S ⊗ Ḡ_t) = null(S) ⊗ R^{p_t}` and
         // the declared null dimension scales exactly by the time width.
@@ -1082,7 +1081,6 @@ pub(crate) fn tensorize_slope_design_over_time(
             col_range: 0..p_cov * p_time,
             local,
             structure_hint: None,
-            op: None,
         });
     }
 
