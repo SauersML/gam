@@ -143,7 +143,7 @@ nav:
     - API reference: api-reference.md
     - Exceptions: exceptions.md
     - Cookbook: cookbook.md
-    - Benchmarks against pyGAM: benchmarks.md
+    - Speed against mgcv and pyGAM: benchmarks.md
     - GPU acceleration: gpu_acceleration.md
     - Threads: threads.md
   - Changelog: changelog.md

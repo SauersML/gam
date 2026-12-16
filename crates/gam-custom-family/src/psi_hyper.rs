@@ -3159,29 +3159,8 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             )
         };
 
-        // Build the exact pseudologdet eigenspace for each penalty block so
-        // the value, ψ gradient, ψψ Hessian, and ρψ mixed block all
-        // differentiate the same log|S|_+ objective.
         let s_logdet_blocks = if include_logdet_s {
-            use rayon::iter::{IntoParallelIterator, ParallelIterator};
-            let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs
-                .len())
-                .into_par_iter()
-                .map(|b| {
-                    let spec = &specs[b];
-                    // The block curvature every other consumer reads, on the
-                    // roots (#2954).
-                    let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                    // No metadata-based structural-nullity hint: the
-                    // PenaltyPseudologdet classifier derives the positive
-                    // eigenspace from the assembled spectrum alone (issues
-                    // #192/#318).
-                    PenaltyPseudologdet::from_assembled(s_lambda, None)
-                        .map_err(CustomFamilyError::trial_point)
-                })
-                .collect();
-            let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-            Some(blocks?)
+            Some(penalty_pseudologdets(specs, &per_block)?)
         } else {
             None
         };
@@ -5382,24 +5361,7 @@ pub(crate) fn evaluate_custom_family_joint_hyper_efs_internal_shared<
     };
 
     let s_logdet_blocks = if include_logdet_s {
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let block_results: Vec<Result<PenaltyPseudologdet, CustomFamilyError>> = (0..specs.len())
-            .into_par_iter()
-            .map(|b| {
-                let spec = &specs[b];
-                // The block curvature every other consumer reads, on the roots
-                // (#2954).
-                let s_lambda = crate::blockwise_solve::block_s_lambda(b, spec, &per_block[b])?;
-                // No metadata-based structural-nullity hint: the
-                // PenaltyPseudologdet classifier derives the positive
-                // eigenspace from the assembled spectrum alone (issues
-                // #192/#318).
-                PenaltyPseudologdet::from_assembled(s_lambda, None)
-                    .map_err(CustomFamilyError::trial_point)
-            })
-            .collect();
-        let blocks: Result<Vec<_>, _> = block_results.into_iter().collect();
-        Some(blocks?)
+        Some(penalty_pseudologdets(specs, &per_block)?)
     } else {
         None
     };

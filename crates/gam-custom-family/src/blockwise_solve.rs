@@ -37,9 +37,6 @@ pub(crate) fn aggregate_labeled_hessian(
     hessian: &Array2<f64>,
     layout: &PenaltyLabelLayout,
 ) -> Result<Array2<f64>, CustomFamilyError> {
-    // gam#1587: the evaluator Hessian indexes the per-block physical coords
-    // followed by the appended joint coords. Build the unified physical→outer map
-    // over both ranges (joint always maps to a concrete outer coord).
     let n_joint = layout.joint_specs.len();
     let expected = layout.physical_count() + n_joint;
     if hessian.nrows() != expected || hessian.ncols() != expected {
@@ -55,12 +52,7 @@ pub(crate) fn aggregate_labeled_hessian(
             ),
         });
     }
-    let to_outer: Vec<Option<usize>> = layout
-        .physical_to_outer
-        .iter()
-        .copied()
-        .chain(layout.joint_to_outer.iter().map(|&o| Some(o)))
-        .collect();
+    let to_outer = layout.evaluator_to_outer();
     let mut out = Array2::<f64>::zeros((layout.initial_rho.len(), layout.initial_rho.len()));
     for (i, oi) in to_outer.iter().enumerate() {
         let Some(oi) = *oi else { continue };
@@ -170,6 +162,10 @@ pub(crate) fn pullback_labeled_outer_eval(
         let raw_len = result.gradient.len();
         let raw_head: Vec<f64> = result.gradient.iter().take(6).copied().collect();
         result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
+        gam_solve::estimate::outer_eval_capture::fold_certificate_parts(
+            &layout.evaluator_to_outer(),
+            layout.initial_rho.len(),
+        );
         log::trace!(
             "[LABELED-EVAL] mode={eval_mode:?} rho0={:.4} |g_physical|={raw:.6e} len={raw_len} \
              head={raw_head:?} |g_outer|={:.6e}",
@@ -2421,6 +2417,36 @@ pub(crate) fn block_s_lambda(
     block_penalty_roots(b, spec, log_lambdas).map(|(s_lambda, _)| s_lambda)
 }
 
+/// `log|S_λ|₊` of a block with `width` columns, from the terms [`block_penalty_roots`] gives.
+///
+/// The criterion's value and its ψ derivatives both read this. The rank is the penalties' own, not
+/// that of the assembled `S_λ`, whose weak modes fall below its rounding when the λ lie far apart.
+pub(crate) fn block_penalty_pseudologdet(
+    terms: &[PenaltyRootTerm],
+    width: usize,
+) -> Result<PenaltyPseudologdet, CustomFamilyError> {
+    let penalties: Vec<_> = terms.iter().map(|term| term.embedded_penalty(width)).collect();
+    let lambdas: Vec<f64> = terms.iter().map(|term| term.lambda).collect();
+    PenaltyPseudologdet::from_components(&penalties, &lambdas, 0.0)
+        .map_err(CustomFamilyError::trial_point)
+}
+
+/// [`block_penalty_pseudologdet`] of every block.
+pub(crate) fn penalty_pseudologdets(
+    specs: &[ParameterBlockSpec],
+    per_block_log_lambdas: &[Array1<f64>],
+) -> Result<Vec<PenaltyPseudologdet>, CustomFamilyError> {
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+    let blocks: Vec<Result<_, _>> = (0..specs.len())
+        .into_par_iter()
+        .map(|b| {
+            let (s_lambda, terms) = block_penalty_roots(b, &specs[b], &per_block_log_lambdas[b])?;
+            block_penalty_pseudologdet(&terms, s_lambda.nrows())
+        })
+        .collect();
+    blocks.into_iter().collect()
+}
+
 /// `½λ‖Rβ − c‖²` for one term, with its accumulation, by the error model at
 /// [`BlockPenaltyRoots::value`].
 fn root_term_value(term: &PenaltyRootTerm, beta: ndarray::ArrayView1<'_, f64>) -> PenaltyValue {
@@ -3579,14 +3605,8 @@ mod penalty_logdet_unify_tests {
     use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
     use ndarray::array;
 
-    /// The penalty-logdet fallback was collapsed onto `strict_exact_pseudo_logdet`
-    /// (deleting the ridge-escalating `penalty_logdet_cholesky_fallback`). This
-    /// pins that the strict path computes the SAME quantity as the canonical
-    /// `PenaltyPseudologdet::value()` the analytic REML gradient differentiates:
-    /// the exact positive-eigenspace pseudo-logdet `Σ_{σ>tol} log σ`, so the
-    /// fallback can never re-introduce a ridge-biased, gradient-inconsistent
-    /// value. Covers both the rank-deficient (null space present) and the
-    /// full-rank SPD case.
+    /// The strict pseudo-determinant and `PenaltyPseudologdet::value()` are the same sum of logs,
+    /// with a null space and at full rank.
     #[test]
     fn strict_pseudo_logdet_matches_canonical_penalty_value() {
         // Rank-deficient PSD penalty: 2×2 active block + a structural null dim.
@@ -3622,5 +3642,45 @@ mod penalty_logdet_unify_tests {
             (strict_spd - canonical_spd).abs() < 1e-10,
             "strict SPD logdet {strict_spd} != canonical value {canonical_spd}"
         );
+    }
+
+    /// Two penalties with the disjoint ranges of 18 and 2 rotated directions, moving as `1 + 4ψ`
+    /// and `1 + 2ψ`: at every λ the derivatives of `log|S_λ|₊` at `ψ = 0` are `4·18 + 2·2` and
+    /// `−(4²·18 + 2²·2)`. Their bounds are the rounding of the assembled `∂S_λ/∂ψ`, which the ratio
+    /// of the λ magnifies; the value comes from the roots, whose ratio is the square root of it.
+    #[test]
+    fn the_psi_derivative_of_a_block_keeps_every_penalized_mode() {
+        let width = 20;
+        let reflection = Array2::from_shape_fn((width, width), |(i, j)| {
+            f64::from(u8::from(i == j)) - 2.0 / width as f64
+        });
+        for (bend, shrink) in
+            [(30.0, 30.0), (3.0e14, 30.0), (30.0, 3.0e14), (3.0e9, 30.0), (30.0, 3.0e9)]
+        {
+            let term = |rows: std::ops::Range<usize>, lambda: f64| PenaltyRootTerm {
+                block: Some(0),
+                columns: 0..width,
+                lambda,
+                root: Arc::new(reflection.slice(ndarray::s![rows, ..]).to_owned()),
+            };
+            let terms = [term(0..18, bend), term(18..width, shrink)];
+            let mut s_psi = Array2::<f64>::zeros((width, width));
+            for (term, rate) in terms.iter().zip([4.0, 2.0]) {
+                s_psi.scaled_add(rate * term.lambda, &term.embedded_penalty(width));
+            }
+            let logdet = block_penalty_pseudologdet(&terms, width).expect("block log-determinant");
+            let ratio = f64::max(bend / shrink, shrink / bend);
+            let gap = logdet.value() - (18.0 * bend.ln() + 2.0 * shrink.ln());
+            let first = logdet.tau_gradient_component(&s_psi);
+            let second = logdet.tau_hessian_component(&s_psi, &s_psi, None);
+            let band = 1e-10 + 100.0 * f64::EPSILON * ratio;
+            assert!(
+                gap.abs() < 1e-9 + 1000.0 * f64::EPSILON * ratio.sqrt()
+                    && (first - 76.0).abs() < band
+                    && (second + 296.0).abs() < 8.0 * band,
+                "λ = ({bend:e}, {shrink:e}): log|S|₊ is off by {gap:.3e}, \
+                 the ψ derivatives are {first:.3} and {second:.3}, not 76 and -296"
+            );
+        }
     }
 }
