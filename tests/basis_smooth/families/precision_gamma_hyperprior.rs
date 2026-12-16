@@ -8,20 +8,11 @@ use ndarray::{Array1, Array2};
 
 fn fit_options() -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         compute_inference: false,
         max_iter: 160,
         tol: 1e-10,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
         rho_prior: RhoPrior::Flat,
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 

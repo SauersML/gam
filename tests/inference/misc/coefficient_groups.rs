@@ -10,20 +10,11 @@ use ndarray::{Array1, Array2, array};
 
 fn fit_options(rho_prior: RhoPrior) -> FitOptions {
     FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
         compute_inference: false,
         max_iter: 80,
         tol: 1e-7,
-        nullspace_dims: Vec::new(),
-        linear_constraints: None,
-        firth_bias_reduction: false,
         rho_prior,
-        persistent_warm_start_store: None,
+        ..FitOptions::default()
     }
 }
 

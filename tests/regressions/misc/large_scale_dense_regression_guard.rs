@@ -126,20 +126,8 @@ fn large_scale_dense_logit_regression_guard() {
             InverseLink::Standard(StandardLink::Logit),
         ),
         &FitOptions {
-            resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            latent_cloglog: None,
-            mixture_link: None,
-            optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
-            compute_inference: true,
-            max_iter: 100,
-            tol: 1e-6,
             nullspace_dims: vec![2, 2],
-            linear_constraints: None,
-            firth_bias_reduction: false,
-            rho_prior: Default::default(),
-            persistent_warm_start_store: None,
+            ..FitOptions::default()
         },
     )
     .expect("large-scale dense Bernoulli-logit fit must succeed");

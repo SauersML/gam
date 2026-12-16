@@ -211,20 +211,9 @@ fn r_squared(y: &Array1<f64>, yhat: &Array1<f64>) -> f64 {
 
 fn standard_fit_options(max_iter: usize) -> FitOptions {
     FitOptions {
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
         max_iter,
         tol: 1e-7,
-        nullspace_dims: vec![],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
+        ..FitOptions::default()
     }
 }
 

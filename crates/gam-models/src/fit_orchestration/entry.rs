@@ -3,6 +3,7 @@ use crate::inference::model_payload_builders::standard_fit_comparable_reml_score
 use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
+use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
 use gam_terms::smooth::AdaptiveResolution;
 
 /// Request-specific inputs to the canonical standard-fit `FitOptions`.
@@ -2273,25 +2274,21 @@ pub(crate) fn fit_materialized_standard_with_notes(
 ///   not on the request), so the evidence difference is a Bayes factor between
 ///   two smoothing priors on nested spaces rather than a difference of two
 ///   unrelated improper-prior normalizers;
-/// * the candidate's ceiling, its returned value plus that value's band,
-///   lies below the floor the incumbent's Newton decrement certifies for its
-///   minimum ([`certified_evidence_gain`]); a difference inside those errors is
-///   not evidence and the smaller basis stands. The candidate needs no
-///   decrement verdict of its own to win (its unfinished decrease only helps
-///   it), but it needs one to be compared against in turn, so growth stops at
-///   an accepted candidate that has none;
+/// * the candidate's ceiling lies below the incumbent's floor
+///   ([`CriterionBounds`]); a difference inside their errors is not evidence
+///   and the smaller basis stands;
 /// * a refit that does not CONVERGE certifies nothing either, so it closes the
 ///   attempt on that same rule and the certified incumbent stands (#4529). It
 ///   is the absence of evidence, not a verdict on the model the caller asked
 ///   for: this loop proposes every level unconditionally, so a refusal there is
 ///   the outcome of an experiment the engine chose to run.
 ///
-/// Every refinement proposes the whole chain level at once, jointly for the
-/// terms that fit the residual rank together, then alone in formula order. A
-/// term whose single refinement is not certified better, whose refit did not
-/// converge, or whose realized refinement is not nested, is closed and never
-/// proposed again, so the loop terminates after at most one rejected refit per
-/// term plus one accepted refit per level grown.
+/// The refinements are tried jointly for the terms that fit the residual rank
+/// together, then alone in formula order. A tensor smooth has several
+/// ([`growth_directions`]) and joins no other term. A term none of whose
+/// refinements is certified better or converges, or one of whose realized
+/// refinements is not nested, is closed and never proposed again, so the loop
+/// terminates.
 fn finish_adaptive_spatial_fit(
     formula: &str,
     data: &Dataset,
@@ -2319,16 +2316,26 @@ fn finish_adaptive_spatial_fit(
         if refinements.is_empty() {
             return Ok(with_declined_refinements(current, &mut declined));
         }
-        // Without a certified error bar on the current criterion there is no
-        // honest comparison to make, so the basis stays where it is.
-        let Some(current_evidence) = certified_evidence(current_standard)? else {
+        // Without a floor under the current criterion there is no honest
+        // comparison to make, so the basis stays where it is.
+        let current_bounds = fit_criterion_bounds(current_standard)?;
+        let Some(current_bounds) = current_bounds.filter(|bounds| bounds.floor.is_finite()) else {
+            let kept = |refinement: &AdaptiveRefinement| {
+                format!("'{}' at {}", refinement.term_name, refinement.current)
+            };
+            declined.push(format!(
+                "Adaptive resolution: kept {}, because this fit states no error for its criterion \
+                 and so cannot be compared with a larger basis. Choose a size with k= to check.",
+                refinements.iter().filter(|level| level.last).map(kept).collect::<Vec<_>>().join(", ")
+            ));
             return Ok(with_declined_refinements(current, &mut declined));
         };
         let term_count = current_standard.adaptive_bases.len();
         let spare_rank = spare_design_rank(current_standard, data);
 
         let mut attempts: Vec<Vec<&AdaptiveRefinement>> = Vec::new();
-        let joint = joint_refinement_prefix(&refinements, spare_rank);
+        let single_direction = refinements.iter().filter(|refinement| refinement.only);
+        let joint = joint_refinement_prefix(single_direction, spare_rank);
         if joint.len() > 1 {
             attempts.push(joint);
         }
@@ -2340,6 +2347,14 @@ fn finish_adaptive_spatial_fit(
                 .iter()
                 .any(|refinement| !open[refinement.term_index])
             {
+                continue;
+            }
+            if let [single] = attempt.as_slice()
+                && single.splits_several_margins()
+                && !may_lack_fit(&current_standard.basis_adequacy, single.term_index)
+            {
+                log_refinements(&attempt, "not tried, the residuals show nothing");
+                open[single.term_index] = false;
                 continue;
             }
             let candidate_config = config_with_refinements(&config, term_count, &attempt);
@@ -2360,8 +2375,9 @@ fn finish_adaptive_spatial_fit(
                 Ok(candidate) => candidate,
                 Err(error) => {
                     declined.push(refinement_declined_note(&attempt, &error.to_string()));
+                    log_refinements(&attempt, "the refit failed");
                     if let [single] = attempt.as_slice() {
-                        open[single.term_index] = false;
+                        open[single.term_index] = !single.last;
                     }
                     continue;
                 }
@@ -2385,16 +2401,22 @@ fn finish_adaptive_spatial_fit(
                 }
                 continue;
             }
-            let improves = match criterion_ceiling(candidate_standard)? {
-                Some(ceiling) => certified_evidence_gain(current_evidence, ceiling),
-                None => false,
-            };
+            let ceiling = fit_criterion_bounds(candidate_standard)?.map(|bounds| bounds.ceiling);
+            let improves = ceiling.is_some_and(|ceiling| ceiling < current_bounds.floor);
+            let verdict = format!(
+                "{} -> {} columns, criterion at least {} -> at most {ceiling:?}: {}",
+                current_standard.design.design.ncols(),
+                candidate_standard.design.design.ncols(),
+                current_bounds.floor,
+                if improves { "certified better" } else { "not better" },
+            );
+            log_refinements(&attempt, &verdict);
             if improves {
                 accepted = Some((candidate_config, candidate));
                 break;
             }
             if let [single] = attempt.as_slice() {
-                open[single.term_index] = false;
+                open[single.term_index] = !single.last;
             }
         }
         match accepted {
@@ -2404,6 +2426,23 @@ fn finish_adaptive_spatial_fit(
             }
             None => return Ok(with_declined_refinements(current, &mut declined)),
         }
+    }
+}
+
+/// Whether the residuals of a fit show, or were not tested for, structure that
+/// the basis of `term` cannot represent.
+fn may_lack_fit(
+    rows: &[crate::fit_orchestration::drivers::BasisAdequacyRow],
+    term: usize,
+) -> bool {
+    let mut lacking = crate::fit_orchestration::drivers::basis_adequacy_rows_lacking_fit(rows);
+    let tested = rows.iter().any(|row| row.term_idx == term && row.p_value.is_some());
+    !tested || lacking.any(|row| row.term_idx == term)
+}
+
+fn log_refinements(attempt: &[&AdaptiveRefinement], verdict: &str) {
+    for AdaptiveRefinement { term_name, current, proposed, .. } in attempt {
+        log::debug!("[growth] '{term_name}' {current} -> {proposed}, {verdict}");
     }
 }
 
@@ -2422,88 +2461,57 @@ fn with_declined_refinements(
     current
 }
 
-/// A fit's comparable REML/LAML criterion (lower is better) together with the
-/// error its own outer certificate bounds it by.
+/// Where the minimum of a fit's comparable REML/LAML criterion lies (lower is
+/// better). A larger basis whose ceiling is below this basis' floor is better.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CertifiedEvidence {
-    score: f64,
-    error: gam_solve::rho_optimizer::CriterionErrorBound,
+struct CriterionBounds {
+    floor: f64,
+    /// Holds wherever the search stopped.
+    ceiling: f64,
 }
 
-/// The certified evidence of a converged standard fit, or `None` when the fit
-/// has no finite criterion or its outer certificate did not certify a
-/// decrement bound (#3331). The Tierney-Kadane null-space normalizer added by
-/// [`standard_fit_comparable_reml_score`] is a closed-form determinant of the
+/// The bounds of a fit with `strengths` smoothing parameters that returned the
+/// criterion `value`, or `None` where the rounding of that value is unknown.
+///
+/// The Newton decrement bounds how far the minimum lies below the value. A
+/// smoothing parameter that ends at an edge of its range gets none, and an edge
+/// is where a basis too small for the signal sends it (#3993). The criterion
+/// settles exponentially there, so its slope is the distance left. At an inner
+/// point without a decrement the slope is no bound: what lies below this floor is
+/// then better than the fit in hand, which may not be the best of its basis.
+fn criterion_bounds(
+    value: f64,
+    certificate: &OuterCriterionCertificate,
+    strengths: usize,
+) -> Option<CriterionBounds> {
+    let error = certificate.criterion_error;
+    let band = error.map(|error| error.value_band).or(certificate.value_band)?;
+    let decrease_left = match (error, &certificate.stationarity) {
+        (Some(error), _) => error.decrease_left,
+        // Its residual is not the criterion's slope.
+        (None, OuterStationarityCertificate::FixedPoint { .. }) => f64::INFINITY,
+        (None, slopes) => {
+            (strengths as f64).sqrt() * slopes.raw_norm()
+                + slopes.rails().iter().map(|rail| rail.value_gap).sum::<f64>()
+        }
+    };
+    let bounds = CriterionBounds { floor: value - band - decrease_left, ceiling: value + band };
+    bounds.ceiling.is_finite().then_some(bounds)
+}
+
+/// [`criterion_bounds`] of a converged standard fit. The null-space normalizer
+/// in [`standard_fit_comparable_reml_score`] is a closed-form determinant of the
 /// realized penalties and carries no optimization error of its own.
-fn certified_evidence(
+fn fit_criterion_bounds(
     result: &StandardFitResult,
-) -> Result<Option<CertifiedEvidence>, WorkflowError> {
-    let Some(error) = result
-        .fit
-        .artifacts
-        .criterion_certificate
-        .as_ref()
-        .and_then(|certificate| certificate.criterion_error)
-    else {
+) -> Result<Option<CriterionBounds>, WorkflowError> {
+    let Some(certificate) = result.fit.artifacts.criterion_certificate.as_ref() else {
         return Ok(None);
     };
-    let score = standard_fit_comparable_reml_score(result)
+    let value = standard_fit_comparable_reml_score(result)
         .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
-    Ok(score
-        .filter(|score| score.is_finite())
-        .filter(|_| error.decrease_left.is_finite() && error.value_band.is_finite())
-        .map(|score| CertifiedEvidence { score, error }))
-}
-
-/// An upper bound on a converged fit's criterion minimum: the comparable
-/// criterion value `S` it returned plus the rounding band of that value.
-///
-/// The true minimum `M` lies at or below the true value at the returned `ρ̂`,
-/// which lies within the band of `S`, so `M ≤ S + value_band` wherever the
-/// outer search stopped. Unlike [`certified_evidence`] this needs no decrement
-/// verdict: how much decrease is left only lowers `M` further. The band is the
-/// decrement-certified one when the certificate has it, otherwise the band the
-/// certificate measured at the point. `None` when the fit reports neither.
-fn criterion_ceiling(result: &StandardFitResult) -> Result<Option<f64>, WorkflowError> {
-    let Some(band) = result
-        .fit
-        .artifacts
-        .criterion_certificate
-        .as_ref()
-        .and_then(|certificate| {
-            certificate
-                .criterion_error
-                .map(|error| error.value_band)
-                .or(certificate.value_band)
-        })
-        .filter(|band| band.is_finite())
-    else {
-        return Ok(None);
-    };
-    let score = standard_fit_comparable_reml_score(result)
-        .map_err(|reason| raised_fit_failure(FailureCategory::Invariant, reason))?;
-    Ok(score
-        .filter(|score| score.is_finite())
-        .map(|score| score + band))
-}
-
-/// Whether a candidate whose criterion minimum is at most `candidate_ceiling`
-/// ([`criterion_ceiling`]) is certified better than `current`.
-///
-/// The current fit returned the criterion value `S` at its converged `ρ̂`,
-/// evaluated to within `value_band`, and certifies by its Newton decrement that
-/// its true minimum `M` lies at most `decrease_left` below it:
-/// `M ≥ S − value_band − decrease_left`. The candidate is better only when its
-/// ceiling lies below that floor, so a difference inside the certified
-/// evaluation error is never read as evidence. The candidate's unfinished
-/// decrease only lowers its minimum, so it is not charged against the gain.
-///
-/// The comparison is meaningful only between nested bases with the same null
-/// space and penalty order; callers establish that with
-/// [`non_nested_refinements`] before asking.
-fn certified_evidence_gain(current: CertifiedEvidence, candidate_ceiling: f64) -> bool {
-    let current_lower = current.score - current.error.above_minimum();
-    candidate_ceiling < current_lower
+    let strengths = result.fit.lambdas.len();
+    Ok(value.and_then(|value| criterion_bounds(value, certificate, strengths)))
 }
 
 /// The terms of `attempt` whose realized refinement in `candidate` does not
@@ -2557,10 +2565,10 @@ fn non_nested_refinements(
 
 /// The formula-order prefix of `refinements` whose added coefficients fit the
 /// design's residual rank together.
-fn joint_refinement_prefix(
-    refinements: &[AdaptiveRefinement],
+fn joint_refinement_prefix<'a>(
+    refinements: impl IntoIterator<Item = &'a AdaptiveRefinement>,
     spare_rank: usize,
-) -> Vec<&AdaptiveRefinement> {
+) -> Vec<&'a AdaptiveRefinement> {
     let mut used = 0usize;
     let mut prefix = Vec::new();
     for refinement in refinements {
@@ -2644,6 +2652,49 @@ struct AdaptiveRefinement {
     proposed: AdaptiveResolution,
     /// Raw coefficients the refinement adds to the design.
     added_width: usize,
+    /// Whether the term has no other refinement of `current`.
+    only: bool,
+    /// Whether the term's other refinements of `current` come before this one.
+    last: bool,
+}
+
+impl AdaptiveRefinement {
+    fn splits_several_margins(&self) -> bool {
+        let resolutions = (&self.current, &self.proposed);
+        let (AdaptiveResolution::TensorIntervals(from), AdaptiveResolution::TensorIntervals(to)) =
+            resolutions
+        else {
+            return false;
+        };
+        from.iter().zip(to).filter(|(from, to)| to > from).count() > 1
+    }
+}
+
+/// The supports the next level of a term is looked for in, in their order.
+///
+/// Splitting every interval of a tensor smooth multiplies its coefficients by
+/// two for each margin, and a surface is often rough along one covariate only.
+/// So each margin is split alone first, the finest one before the others, since
+/// it is the one the data have asked for so far. All margins together come last,
+/// for a ridge across the covariates, which no margin shows alone. That is the
+/// largest refit of all and usually declined, so it is made only when the
+/// residuals show such structure ([`may_lack_fit`]).
+fn growth_directions(
+    current: &AdaptiveResolution,
+    support: AdaptiveResolution,
+) -> Vec<AdaptiveResolution> {
+    use AdaptiveResolution::TensorIntervals;
+    let (TensorIntervals(now), TensorIntervals(most)) = (current, &support) else {
+        return vec![support];
+    };
+    let mut margins: Vec<usize> = (0..now.len()).collect();
+    margins.sort_by_key(|&margin| std::cmp::Reverse(now[margin]));
+    let alone = margins.into_iter().map(|margin| {
+        let mut bounds = now.clone();
+        bounds[margin] = most[margin];
+        TensorIntervals(bounds)
+    });
+    alone.chain([support.clone()]).collect()
 }
 
 /// The furthest point of `current`'s nested refinement chain one proposal
@@ -2700,8 +2751,8 @@ fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
-/// `result`, in formula order. A term with no identifiable next level is
-/// closed.
+/// `result`, in formula order, in each of its [`growth_directions`]. A term with
+/// no identifiable next level is closed.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
@@ -2751,18 +2802,26 @@ fn adaptive_refinements(
                 .unwrap_or(0),
             _ => 0,
         };
-        match chain_proposal(&current, &support, directions, spare_rank, |resolution| {
+        let width = |resolution: &AdaptiveResolution| {
             gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
-        }) {
-            Some((proposed, added_width)) => refinements.push(AdaptiveRefinement {
-                term_index,
-                term_name: term_name.clone(),
-                current,
-                proposed,
-                added_width,
-            }),
-            None => open[term_index] = false,
+        };
+        let mut levels: Vec<(AdaptiveResolution, usize)> = Vec::new();
+        for support in growth_directions(&current, support) {
+            let level = chain_proposal(&current, &support, directions, spare_rank, width);
+            levels.extend(level.filter(|level| !levels.contains(level)));
         }
+        open[term_index] = !levels.is_empty();
+        let count = levels.len();
+        let numbered = levels.into_iter().enumerate();
+        refinements.extend(numbered.map(|(i, (proposed, added_width))| AdaptiveRefinement {
+            term_index,
+            term_name: term_name.clone(),
+            current: current.clone(),
+            proposed,
+            added_width,
+            only: count == 1,
+            last: i + 1 == count,
+        }));
     }
     Ok(refinements)
 }
@@ -2770,10 +2829,11 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, CertifiedEvidence, certified_evidence_gain,
-        chain_proposal, joint_refinement_prefix,
+        AdaptiveRefinement, AdaptiveResolution, OuterCriterionCertificate,
+        OuterStationarityCertificate, chain_proposal, criterion_bounds, growth_directions,
+        joint_refinement_prefix,
     };
-    use gam_solve::rho_optimizer::CriterionErrorBound;
+    use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
 
     fn width(resolution: &AdaptiveResolution) -> usize {
         match resolution {
@@ -2791,6 +2851,8 @@ mod adaptive_spatial_resolution_tests {
             current: AdaptiveResolution::InternalKnots(8),
             proposed: AdaptiveResolution::InternalKnots(17),
             added_width,
+            only: true,
+            last: true,
         }
     }
 
@@ -2855,6 +2917,21 @@ mod adaptive_spatial_resolution_tests {
     }
 
     #[test]
+    fn a_tensor_grows_its_finest_margin_first_and_all_together_last() {
+        use AdaptiveResolution::{InternalKnots, TensorIntervals};
+        let current = TensorIntervals(vec![4, 8]);
+        let supports = growth_directions(&current, TensorIntervals(vec![99, 99]));
+        let levels: Vec<_> = supports
+            .iter()
+            .filter_map(|support| chain_proposal(&current, support, 0, 1000, width))
+            .map(|(level, _)| level)
+            .collect();
+        assert_eq!(levels, [vec![4, 16], vec![8, 8], vec![8, 16]].map(TensorIntervals));
+        let one = growth_directions(&InternalKnots(8), InternalKnots(99));
+        assert_eq!(one, [InternalKnots(99)]);
+    }
+
+    #[test]
     fn harmonic_chain_spans_the_screen_alternative() {
         use AdaptiveResolution::HarmonicDegree;
         // Degree 3 spans 15 directions; the chain is 3 -> 5 -> 8. A 60-direction
@@ -2881,30 +2958,48 @@ mod adaptive_spatial_resolution_tests {
         assert!(joint_refinement_prefix(&refinements, 8).is_empty());
     }
 
-    fn evidence(score: f64, decrease_left: f64, value_band: f64) -> CertifiedEvidence {
-        CertifiedEvidence {
-            score,
-            error: CriterionErrorBound {
-                decrease_left,
-                value_band,
+    fn certificate(slope: f64, value_band: f64) -> OuterCriterionCertificate {
+        OuterCriterionCertificate {
+            stationarity: OuterStationarityCertificate::AnalyticGradient {
+                grad_norm: slope,
+                projected_grad_norm: 0.0,
+                bound: 0.0,
+                rung: gam_problem::StationarityRung::EMPTY_ESTIMAND.into(),
             },
+            curvature: CurvatureEvidence::NotAvailable,
+            lambdas_railed: Vec::new(),
+            railed_facts: Vec::new(),
+            newton_polish: None,
+            curvature_floor: None,
+            criterion_error: None,
+            value_band: Some(value_band),
         }
     }
 
     #[test]
-    fn growth_requires_a_gain_beyond_both_certified_errors() {
-        let current = evidence(1000.0, 1.0e-6, 1.0e-8);
-        // A clear gain is accepted.
-        assert!(certified_evidence_gain(current, 999.0 + 1.0e-8));
-        // A gain smaller than what the current fit may still decrease is not.
-        assert!(!certified_evidence_gain(current, 1000.0 - 5.0e-7));
-        // A gain smaller than the candidate's own evaluation band is not.
-        assert!(!certified_evidence_gain(current, 1000.0 - 1.0e-5 + 2.0e-5));
-        // The candidate's ceiling needs no decrement verdict: its unfinished
-        // decrease only lowers its minimum.
-        assert!(certified_evidence_gain(current, 1000.0 - 1.0e-5 + 1.0e-8));
-        // A loss is never a gain.
-        assert!(!certified_evidence_gain(current, 1000.5));
+    fn growth_requires_a_gain_beyond_both_fits_errors() {
+        // One fit has a decrement, the other ends at an edge with a slope.
+        let mut decided = certificate(0.0, 1.0e-8);
+        decided.criterion_error =
+            Some(CriterionErrorBound { decrease_left: 1.0e-6, value_band: 1.0e-8 });
+        for current in [decided, certificate(1.0e-6, 1.0e-8)] {
+            let current = criterion_bounds(1000.0, &current, 1).expect("bounds");
+            let gains = |value: f64, band: f64| {
+                let candidate = criterion_bounds(value, &certificate(1.0, band), 1);
+                candidate.expect("bounds").ceiling < current.floor
+            };
+            assert!(gains(999.0, 1.0e-8));
+            // The candidate's own slope only lowers its minimum.
+            assert!(gains(1000.0 - 1.0e-5, 1.0e-8));
+            // Less than the current fit may still decrease.
+            assert!(!gains(1000.0 - 5.0e-7, 1.0e-8));
+            // Less than the candidate's rounding.
+            assert!(!gains(1000.0 - 1.0e-5, 2.0e-5));
+            assert!(!gains(1000.5, 1.0e-8));
+        }
+        let mut unknown = certificate(0.0, 0.0);
+        unknown.value_band = None;
+        assert_eq!(criterion_bounds(1000.0, &unknown, 1), None);
     }
 }
 

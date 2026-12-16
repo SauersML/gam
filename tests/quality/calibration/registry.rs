@@ -1,8 +1,7 @@
 //! The UQ-surface registry and completeness lint (issue #1891).
 //!
-//! This is the *contract* half of the standing calibration harness. The engine
-//! (SBC rank uniformity + coverage sweep + Wilson verdict) and the registry
-//! TYPES live in `gam_test_support::calibration`; here we (a) enumerate every
+//! This is the *contract* half of the standing calibration harness. The coverage
+//! verdict and the registry TYPES live in `gam_test_support::calibration`; here we (a) enumerate every
 //! uncertainty surface the library exposes as a [`CalibrationTarget`], and (b)
 //! run the completeness lint that walks the public result payloads field by
 //! field and asserts each uncertainty-bearing field maps to a registered target.
@@ -264,7 +263,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
         CalibrationTarget {
             name: "glm_posterior_draws",
             kind: SurfaceKind::PosteriorSample,
-            mode: AuditMode::SbcRankUniformity,
+            mode: AuditMode::RankUniformity,
             guards: &[3380],
             audited_by: "gam-inference glm_posterior::calibration_tests \
                          (draws_for_nearly_separated_logits_are_calibrated \

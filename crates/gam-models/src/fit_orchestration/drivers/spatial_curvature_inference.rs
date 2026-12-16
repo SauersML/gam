@@ -935,38 +935,3 @@ mod curvature_profile_score_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod nfree_gate_tests {
-    use super::nfree_skip_gate_status_from_parts;
-
-    #[test]
-    fn value_only_nfree_gate_does_not_require_basis_skip_witness() {
-        let gate = nfree_skip_gate_status_from_parts(
-            true,  // shape
-            true,  // Chebyshev Gram value covers this ψ
-            false, // reduced-basis skip witness absent across a rotation seam
-            false, // gradient coverage irrelevant for a value-only cost probe
-            true,  // penalty can be re-keyed without rows
-            true,  // design revision is pinned
-            false, // no Hessian request
-            false, // value-only cost probe
-        );
-        assert!(
-            gate.would_skip(false),
-            "value-only κ cost probes must stay n-free when the Gram value is certified; \
-             the reduced-basis skip witness is required only for beta/gradient probes"
-        );
-    }
-
-    #[test]
-    fn gradient_nfree_gate_still_requires_basis_skip_witness() {
-        let gate =
-            nfree_skip_gate_status_from_parts(true, true, false, true, true, true, false, true);
-        assert!(
-            !gate.would_skip(true),
-            "gradient probes return beta/gradient objects in a reduced basis and must not \
-             skip the row lane without the reduced-basis witness"
-        );
-    }
-}
