@@ -5,17 +5,6 @@
 
 use super::*;
 
-/// `form(index)` for every index: the first alone, the others in parallel. The first one forms the
-/// products with the design that the others read from the cache, and has the whole pool for it.
-pub(crate) fn first_then_parallel<T: Send>(
-    count: usize,
-    form: impl Fn(usize) -> T + Sync,
-) -> Vec<T> {
-    let mut formed: Vec<T> = (0..count.min(1)).map(&form).collect();
-    formed.par_extend((1..count).into_par_iter().map(&form));
-    formed
-}
-
 //   C[u]            = Xᵀ diag(c ⊙ Xu) X
 //   h^G             = diag(X G_ε(H) Xᵀ)
 //   v               = Xᵀ (c ⊙ h^G)

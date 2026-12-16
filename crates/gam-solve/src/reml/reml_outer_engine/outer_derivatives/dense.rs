@@ -641,134 +641,137 @@ pub(crate) fn compute_outer_hessian(
             (batched, _) => batched,
         };
 
-    let rho_pair_values: Vec<(usize, usize, f64)> =
-        first_then_parallel(rho_pair_count, |pair_idx| -> Result<(usize, usize, f64), String> {
-            let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
-            let pair_a = if kk == ll { rho_a_vals[kk] } else { 0.0 };
+    let rho_pair_values: Vec<(usize, usize, f64)> = {
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+        (0..rho_pair_count)
+            .into_par_iter()
+            .map(|pair_idx| -> Result<(usize, usize, f64), String> {
+                let (kk, ll) = upper_triangle_pair_from_index(pair_idx, k);
+                let pair_a = if kk == ll { rho_a_vals[kk] } else { 0.0 };
 
-            // Cancellation-free FUSED diagonal for a pure block-local penalty
-            // coordinate on the exact-dense-spectral path: at the
-            // over-smoothing rail the diagonal `base = tr(G_ε A_k)` and
-            // `cross = Γ-cross(Ḣ_k, Ḣ_k)` each approach ±rank(S_k) and their
-            // sum's true O(1/λ_k) tail curvature drowns in summation-order
-            // noise — the second-order instance of the #2298 rail
-            // cancellation (#2348: deep-λ H_kk came back ≈ g with the
-            // gradient's sign). `fused_logdet_hessian_diagonal_block` is
-            // value-identical to `base + cross`, reassociated per eigenpair.
-            // Gating mirrors the fused gradient: full active rank (complete
-            // eigenbasis), no projected subspace, and no drift correction on
-            // the coordinate (`Ḣ_k = A_k`, so the pure-A fusion covers the
-            // whole logdet pair).
-            let fused_diag: Option<f64> = if kk == ll
-                && incl_logdet_h
-                && subspace.is_none()
-                && !upper_active_rho[kk]
-                && a_k_matrices[kk].is_none()
-                && solution.penalty_coords[kk].is_block_local()
-            {
-                hop.as_exact_dense_spectral().and_then(|ds| {
-                    (ds.active_rank() == ds.dim()).then(|| {
+                // Cancellation-free FUSED diagonal for a pure block-local penalty
+                // coordinate on the exact-dense-spectral path: at the
+                // over-smoothing rail the diagonal `base = tr(G_ε A_k)` and
+                // `cross = Γ-cross(Ḣ_k, Ḣ_k)` each approach ±rank(S_k) and their
+                // sum's true O(1/λ_k) tail curvature drowns in summation-order
+                // noise — the second-order instance of the #2298 rail
+                // cancellation (#2348: deep-λ H_kk came back ≈ g with the
+                // gradient's sign). `fused_logdet_hessian_diagonal_block` is
+                // value-identical to `base + cross`, reassociated per eigenpair.
+                // Gating mirrors the fused gradient: full active rank (complete
+                // eigenbasis), no projected subspace, and no drift correction on
+                // the coordinate (`Ḣ_k = A_k`, so the pure-A fusion covers the
+                // whole logdet pair).
+                let fused_diag: Option<f64> = if kk == ll
+                    && incl_logdet_h
+                    && subspace.is_none()
+                    && !upper_active_rho[kk]
+                    && a_k_matrices[kk].is_none()
+                    && solution.penalty_coords[kk].is_block_local()
+                {
+                    hop.as_exact_dense_spectral().and_then(|ds| {
+                        (ds.active_rank() == ds.dim()).then(|| {
+                            let (block, start, end) =
+                                solution.penalty_coords[kk].scaled_block_local(1.0);
+                            ds.fused_logdet_hessian_diagonal_block(
+                                &block,
+                                start,
+                                end,
+                                curvature_lambdas[kk],
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+
+                let cross_trace = if fused_diag.is_some() {
+                    // Folded into the fused diagonal below.
+                    0.0
+                } else if let Some(ref exact) = exact_logdet_cross_traces {
+                    exact[[kk, ll]]
+                } else {
+                    rho_logdet_cross(kk, ll)
+                };
+
+                // Second Hessian drift trace via shared helpers.
+                //
+                // RHS = Ḣ_l v_k + B_k v_l − δ_{kl} g_k
+                // base = δ_{kl} tr(K A_k)
+                // correction = compute_ift_correction_trace(RHS, v_k, v_l)
+                //
+                // `K` is the full-space `G_ε(H)` unless the rank-deficient LAML
+                // fix is active, in which case every trace routes through the
+                // projected kernel so the outer Hessian matches the projected
+                // `½ log|U_Sᵀ H U_S|_+` cost.
+                let base = if let Some(fused) = fused_diag {
+                    fused
+                } else if kk == ll {
+                    // Pure Aₖ for the diagonal base term: the stored override when
+                    // a correction made Aₖ ≠ Ḣₖ, else Ḣₖ itself (they coincide).
+                    let a_kk = || a_k_matrices[kk].as_ref().unwrap_or_else(|| dense_h_k(kk));
+                    if let Some(kernel) = subspace {
+                        kernel.trace_projected_logdet(a_kk())
+                    } else if h_k_matrices[kk].is_none() {
+                        let drift = root_drift(kk);
+                        drift.scale * hop.trace_logdet_block_root(drift.root, drift.start, drift.end)
+                    } else if solution.penalty_coords[kk].is_block_local() {
                         let (block, start, end) =
                             solution.penalty_coords[kk].scaled_block_local(1.0);
-                        ds.fused_logdet_hessian_diagonal_block(
-                            &block,
-                            start,
-                            end,
-                            curvature_lambdas[kk],
-                        )
-                    })
-                })
-            } else {
-                None
-            };
-
-            let cross_trace = if fused_diag.is_some() {
-                // Folded into the fused diagonal below.
-                0.0
-            } else if let Some(ref exact) = exact_logdet_cross_traces {
-                exact[[kk, ll]]
-            } else {
-                rho_logdet_cross(kk, ll)
-            };
-
-            // Second Hessian drift trace via shared helpers.
-            //
-            // RHS = Ḣ_l v_k + B_k v_l − δ_{kl} g_k
-            // base = δ_{kl} tr(K A_k)
-            // correction = compute_ift_correction_trace(RHS, v_k, v_l)
-            //
-            // `K` is the full-space `G_ε(H)` unless the rank-deficient LAML
-            // fix is active, in which case every trace routes through the
-            // projected kernel so the outer Hessian matches the projected
-            // `½ log|U_Sᵀ H U_S|_+` cost.
-            let base = if let Some(fused) = fused_diag {
-                fused
-            } else if kk == ll {
-                // Pure Aₖ for the diagonal base term: the stored override when
-                // a correction made Aₖ ≠ Ḣₖ, else Ḣₖ itself (they coincide).
-                let a_kk = || a_k_matrices[kk].as_ref().unwrap_or_else(|| dense_h_k(kk));
-                if let Some(kernel) = subspace {
-                    kernel.trace_projected_logdet(a_kk())
-                } else if h_k_matrices[kk].is_none() {
-                    let drift = root_drift(kk);
-                    drift.scale * hop.trace_logdet_block_root(drift.root, drift.start, drift.end)
-                } else if solution.penalty_coords[kk].is_block_local() {
-                    let (block, start, end) =
-                        solution.penalty_coords[kk].scaled_block_local(1.0);
-                    hop.trace_logdet_block_local(&block, curvature_lambdas[kk], start, end)
+                        hop.trace_logdet_block_local(&block, curvature_lambdas[kk], start, end)
+                    } else {
+                        hop.trace_logdet_gradient(a_kk())
+                    }
                 } else {
-                    hop.trace_logdet_gradient(a_kk())
-                }
-            } else {
-                0.0
-            };
+                    0.0
+                };
 
-            let correction = if let Some(corrections) = batched_rho_pair_corrections.as_ref() {
-                corrections[pair_idx]
-            } else if !effective_deriv.has_corrections() {
-                // Fixed curvature (Gaussian identity): the second mode
-                // response has no drift to trace, so the pair RHS is never
-                // formed.
-                0.0
-            } else {
-                let rhs = build_rho_pair_rhs(kk, ll)?;
-                compute_ift_correction_trace(
-                    hop,
-                    second_mode_kernel,
-                    &rhs,
-                    &v_ks[kk],
-                    &v_ks[ll],
-                    effective_deriv,
-                    adjoint_z_c.as_ref(),
-                    glm_ingredients.as_ref(),
-                    leverage.as_ref(),
-                    fourth_trace_matrix.as_ref().map(|trace| trace[[kk, ll]]),
-                    subspace,
-                )?
-            };
+                let correction = if let Some(corrections) = batched_rho_pair_corrections.as_ref() {
+                    corrections[pair_idx]
+                } else if !effective_deriv.has_corrections() {
+                    // Fixed curvature (Gaussian identity): the second mode
+                    // response has no drift to trace, so the pair RHS is never
+                    // formed.
+                    0.0
+                } else {
+                    let rhs = build_rho_pair_rhs(kk, ll)?;
+                    compute_ift_correction_trace(
+                        hop,
+                        second_mode_kernel,
+                        &rhs,
+                        &v_ks[kk],
+                        &v_ks[ll],
+                        effective_deriv,
+                        adjoint_z_c.as_ref(),
+                        glm_ingredients.as_ref(),
+                        leverage.as_ref(),
+                        fourth_trace_matrix.as_ref().map(|trace| trace[[kk, ll]]),
+                        subspace,
+                    )?
+                };
 
-            let h_kl_trace = base + correction;
+                let h_kl_trace = base + correction;
 
-            let h_val = outer_hessian_entry(
-                rho_a_vals[kk],
-                rho_a_vals[ll],
-                penalty_a_k_betas[ll].dot(&v_ks[kk]),
-                pair_a,
-                cross_trace,
-                h_kl_trace,
-                det2[[kk, ll]],
-                profiled_phi,
-                profiled_nu,
-                profiled_dp_cgrad,
-                profiled_dp_cgrad2,
-                is_profiled,
-                incl_logdet_h,
-                incl_logdet_s,
-            );
-            Ok((kk, ll, h_val))
-        })
-        .into_iter()
-        .collect::<Result<_, String>>()?;
+                let h_val = outer_hessian_entry(
+                    rho_a_vals[kk],
+                    rho_a_vals[ll],
+                    penalty_a_k_betas[ll].dot(&v_ks[kk]),
+                    pair_a,
+                    cross_trace,
+                    h_kl_trace,
+                    det2[[kk, ll]],
+                    profiled_phi,
+                    profiled_nu,
+                    profiled_dp_cgrad,
+                    profiled_dp_cgrad2,
+                    is_profiled,
+                    incl_logdet_h,
+                    incl_logdet_s,
+                );
+                Ok((kk, ll, h_val))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
 
     for (kk, ll, h_val) in rho_pair_values {
         hess[[kk, ll]] = h_val;

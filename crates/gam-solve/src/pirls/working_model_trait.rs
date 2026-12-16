@@ -1,5 +1,5 @@
 //! The `WorkingModel` / `WorkingLikelihood` trait surface plus the shared
-//! working-buffer machinery: trial evaluations, the accepted-state cache
+//! working-buffer machinery: candidate-screen results, the accepted-state cache
 //! key, and the contiguous mu/weights/z and Newton-derivative buffer slices that
 //! every per-family working-state writer routes through.
 
@@ -24,26 +24,25 @@ pub trait WorkingModel {
         self.update_with_curvature(beta, curvature)
     }
 
-    /// Evaluate a trial point. A model that can stop once the objective is known
-    /// returns [`CandidateEvaluation::Rows`]; the step search then either drops the
-    /// trial or hands it to [`Self::complete_candidate`].
-    fn evaluate_candidate(
+    fn screen_candidate(
         &mut self,
         beta: &Coefficients,
+        arr: &Array1<f64>,
+        current_eta: &LinearPredictor,
         curvature: HessianCurvatureKind,
     ) -> Result<CandidateEvaluation, EstimationError> {
+        assert!(arr.iter().all(|v| !v.is_nan()));
+        // A screen is defined relative to the accepted linear predictor it
+        // steps away from. This default impl re-runs a full update rather than
+        // stepping η itself, so it would otherwise be the one path that accepts
+        // a corrupt base η silently; refuse it here instead.
+        if !current_eta.as_ref().iter().all(|v| v.is_finite()) {
+            crate::bail_invalid_estim!(
+                "PIRLS candidate screen requires a finite current linear predictor"
+            );
+        }
         self.update_candidate(beta, curvature)
             .map(CandidateEvaluation::Full)
-    }
-
-    /// Assemble the state of the trial point `evaluate_candidate` was last called
-    /// at, from the row quantities that call left in the model.
-    fn complete_candidate(
-        &mut self,
-        beta: &Coefficients,
-        curvature: HessianCurvatureKind,
-    ) -> Result<WorkingState, EstimationError> {
-        self.update_with_curvature(beta, curvature)
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
@@ -147,7 +146,7 @@ pub trait WorkingModel {
     }
 
     /// Dispersion factor `k` the inner working weight carries but the reported
-    /// deviance (`state.deviance` / `CandidateRows::deviance`) does not, so the
+    /// deviance (`state.deviance` / `CandidateScreen::deviance`) does not, so the
     /// LM gain-ratio / stall-detection objective must be
     /// `½(k·deviance + penalty)`
     /// to stay consistent with the `k`-scaled gradient and Hessian the step is
@@ -159,18 +158,20 @@ pub trait WorkingModel {
     }
 }
 
-/// The objective of a trial point whose gradient and Hessian are not assembled.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CandidateRows {
+/// Result of a cheap LM-candidate screen: penalized objective + arithmetic
+/// finiteness, without the gradient/Hessian needed for an accepted step.
+#[derive(Debug, Clone)]
+pub struct CandidateScreen {
     pub deviance: f64,
-    pub log_likelihood: f64,
     pub penalty_term: f64,
     pub arithmetic_finite: bool,
 }
 
-/// Outcome of [`WorkingModel::evaluate_candidate`].
+/// Outcome of `WorkingModel::screen_candidate`: either a cheap screen result
+/// (LM loop must upgrade with `update_with_curvature` on acceptance) or the
+/// full state when screening was not applicable.
 pub enum CandidateEvaluation {
-    Rows(CandidateRows),
+    Screen(CandidateScreen),
     Full(WorkingState),
 }
 
@@ -183,7 +184,7 @@ impl CandidateEvaluation {
     #[inline]
     pub(crate) fn penalized_objective(&self, firth_bias_reduction: bool, dev_scale: f64) -> f64 {
         match self {
-            Self::Rows(rows) => 0.5 * (dev_scale * rows.deviance + rows.penalty_term),
+            Self::Screen(s) => 0.5 * (dev_scale * s.deviance + s.penalty_term),
             Self::Full(state) => {
                 let mut value = 0.5 * (dev_scale * state.deviance + state.penalty_term);
                 if firth_bias_reduction && let Some(j) = state.jeffreys_logdet() {
@@ -197,8 +198,16 @@ impl CandidateEvaluation {
     #[inline]
     pub(crate) fn arithmetic_finite(&self) -> bool {
         match self {
-            Self::Rows(rows) => rows.arithmetic_finite,
+            Self::Screen(s) => s.arithmetic_finite,
             Self::Full(state) => state.gradient.iter().all(|g| g.is_finite()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_full(self) -> Option<WorkingState> {
+        match self {
+            Self::Full(state) => Some(state),
+            Self::Screen(_) => None,
         }
     }
 }

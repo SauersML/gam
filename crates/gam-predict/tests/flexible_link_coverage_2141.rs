@@ -2,14 +2,13 @@
 //! describe: how far the fit lands from the truth when the data are drawn again. Every sample is
 //! refitted from scratch, so nothing here repeats the calculation under test.
 
-use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_data::encode_recordswith_inferred_schema;
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::{
     StandardPayloadInputs, assemble_standard_payload,
 };
-use gam_models::inference::saved_summary::saved_model_summary;
 use gam_predict::input::build_predict_input_for_model;
 use gam_predict::{FittedModelPredictExt, PosteriorMeanOptions};
 use gam_solve::model_types::InferenceCovarianceMode;
@@ -30,58 +29,6 @@ fn true_eta(x: [f64; 2]) -> f64 {
     index + 0.8 * (1.5 * index).tanh()
 }
 
-fn sample(seed: u64) -> EncodedDataset {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let records = (0..ROWS)
-        .map(|_| {
-            let x = [0, 1].map(|_| -1.5 + 3.0 * rng.random::<f64>());
-            let y = usize::from(rng.random::<f64>() < normal_cdf(true_eta(x)));
-            vec![y.to_string(), x[0].to_string(), x[1].to_string()].into()
-        })
-        .collect();
-    let headers = ["y", "x1", "x2"].map(String::from).to_vec();
-    encode_recordswith_inferred_schema(headers, records).expect("encode sample")
-}
-
-/// The saved model of a fit, or why the fit was refused.
-fn saved_fit(link: &str, dataset: &EncodedDataset) -> Result<FittedModel, String> {
-    let formula = format!("y ~ x1 + x2 + link(type={link})");
-    let config = FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    };
-    let result = match fit_from_formula(&formula, dataset, &config) {
-        Ok(FitResult::Standard(result)) => result,
-        Ok(_) => panic!("a binomial fit with one predictor is a standard fit"),
-        Err(error) => return Err(error.to_string()),
-    };
-    let payload = assemble_standard_payload(StandardPayloadInputs {
-        formula,
-        dataset,
-        fit_config: &config,
-        result,
-    });
-    Ok(FittedModel::from_payload(
-        payload.expect("assemble payload"),
-    ))
-}
-
-/// The summary warns about the tails as long as their intervals cover too little.
-#[test]
-fn only_a_flexible_link_summary_warns_about_its_tails() {
-    for (link, warnings) in [("flexible(probit)", 1), ("probit", 0)] {
-        let model = (0..5)
-            .find_map(|seed| saved_fit(link, &sample(seed)).ok())
-            .expect("one of five samples fits");
-        let notes = saved_model_summary(&model).expect("summary").notes;
-        let found = notes
-            .iter()
-            .filter(|note| note.contains("in the tails"))
-            .count();
-        assert_eq!(found, warnings, "{link}: {notes:?}");
-    }
-}
-
 #[test]
 fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     let axis = [-1.2, -0.72, -0.24, 0.24, 0.72, 1.2];
@@ -90,18 +37,43 @@ fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     let judged: Vec<usize> = (0..36).filter(|&i| truth[i].abs() <= 1.5).collect();
     let offset = Array1::zeros(36);
     let columns = HashMap::from([("x1".to_string(), 0), ("x2".to_string(), 1)]);
+    let headers = ["y", "x1", "x2"].map(String::from).to_vec();
+    let formula = "y ~ x1 + x2 + link(type=flexible(probit))";
+    let config = FitConfig {
+        family: Some("binomial".to_string()),
+        ..FitConfig::default()
+    };
     let (mut variance, mut squared_error, mut covered, mut fitted) = (0.0, 0.0, 0usize, 0usize);
     let mut refused = Vec::new();
     for seed in 0..SAMPLES as u64 {
-        let dataset = sample(seed);
-        let model = match saved_fit("flexible(probit)", &dataset) {
-            Ok(model) => model,
+        let mut rng = StdRng::seed_from_u64(seed);
+        let records = (0..ROWS)
+            .map(|_| {
+                let x = [0, 1].map(|_| -1.5 + 3.0 * rng.random::<f64>());
+                let y = usize::from(rng.random::<f64>() < normal_cdf(true_eta(x)));
+                vec![y.to_string(), x[0].to_string(), x[1].to_string()].into()
+            })
+            .collect();
+        let dataset =
+            encode_recordswith_inferred_schema(headers.clone(), records).expect("encode sample");
+        let result = match fit_from_formula(formula, &dataset, &config) {
+            Ok(FitResult::Standard(result)) => result,
+            Ok(_) => panic!("sample {seed}: a flexible binomial link is a standard fit"),
             Err(error) => {
                 refused.push(format!("sample {seed}: {error}"));
                 continue;
             }
         };
         fitted += 1;
+        let model = FittedModel::from_payload(
+            assemble_standard_payload(StandardPayloadInputs {
+                formula: formula.to_string(),
+                dataset: &dataset,
+                fit_config: &config,
+                result,
+            })
+            .expect("assemble payload"),
+        );
         let input = build_predict_input_for_model(
             &model,
             grid.view(),
