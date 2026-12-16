@@ -1506,17 +1506,27 @@ pub(crate) struct FaceModeResponse {
 /// the whole objective. Otherwise the mode moves there at a rate nothing resolves.
 pub struct UnresolvedTangent {
     basis: Array2<f64>,
-    /// The sine of the angle rounding can turn `basis` by.
-    angle: f64,
+    /// The norm of the rounding error `E` in `ZᵀMZ`.
+    band: f64,
     fold: InnerModeFold,
 }
 
 impl UnresolvedTangent {
     /// The fold `rhs` exposes by reaching along an unresolved direction further than rounding
-    /// turns that direction.
-    pub(crate) fn exposed_by(&self, rhs: &Array1<f64>) -> Option<InnerModeFold> {
-        let along = self.basis.t().dot(rhs);
-        (along.dot(&along).sqrt() > self.angle * rhs.dot(rhs).sqrt()).then(|| self.fold.clone())
+    /// puts it there, given the resolved `response = K·rhs`.
+    ///
+    /// A resolved eigenpair `(σ, b)` of the rounded matrix and an exact null direction `d` satisfy
+    /// `bᵀd = bᵀEd/σ`. A right-hand side with `dᵀrhs = 0` therefore reads at most `‖E‖·‖K·rhs‖`
+    /// along the computed direction, besides the rounding of the products. A stiff component
+    /// normal to the face enters only the latter.
+    pub(crate) fn exposed_by(
+        &self,
+        rhs: &Array1<f64>,
+        response: &Array1<f64>,
+    ) -> Option<InnerModeFold> {
+        let norm = |v: &Array1<f64>| v.dot(v).sqrt();
+        let rounding = self.band * norm(response) + rhs.len() as f64 * f64::EPSILON * norm(rhs);
+        (norm(&self.basis.t().dot(rhs)) > rounding).then(|| self.fold.clone())
     }
 }
 
@@ -1575,13 +1585,9 @@ impl FaceModeResponse {
             if dropped.eigenvalues.iter().any(|&sigma| sigma < -band) {
                 return Err(RemlLamlError::InnerModeFold(fold));
             }
-            // A perturbation of norm `band` turns the null space by at most `band/gap`
-            // (Davis–Kahan). With nothing resolved beside it, the null space is the tangent.
-            let gap = span.eigenvalues.iter().copied().reduce(f64::min);
-            let angle = gap.map_or(z.nrows() as f64 * f64::EPSILON, |gap| band / gap);
             Some(UnresolvedTangent {
                 basis: dropped.basis,
-                angle,
+                band,
                 fold,
             })
         };

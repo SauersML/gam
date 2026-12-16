@@ -483,7 +483,8 @@ pub(crate) fn reml_laml_evaluate(
         let scores =
             PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
         let mut pulls = scores.iter().chain(solution.ext_coords.iter().map(|coord| &coord.g));
-        if let Some(fold) = pulls.find_map(|pull| unresolved.exposed_by(pull)) {
+        let exposed = pulls.find_map(|pull| unresolved.exposed_by(pull, &mode_kernel.solve(pull)));
+        if let Some(fold) = exposed {
             log::debug!("[inner-mode fold] the mode moves along an unresolved direction: {fold}");
             return Err(RemlLamlError::InnerModeFold(fold));
         }

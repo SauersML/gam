@@ -8307,11 +8307,14 @@ fn stiffness_normal_to_the_face_leaves_a_tangent_zero_unresolved() {
             "seed {seed}: the unresolved direction answered with {null_response:?}"
         );
         let unresolved = response.unresolved_tangent().expect("one direction is left out");
-        assert!(unresolved.exposed_by(&hessian.dot(&v)).is_none(), "seed {seed}");
-        let fold = unresolved
-            .exposed_by(&rotation.column(1).to_owned())
-            .expect("a right-hand side along the unresolved direction");
-        assert!(!fold.is_valid(), "seed {seed}: {fold}");
+        let exposed = |rhs: &Array1<f64>| unresolved.exposed_by(rhs, &response.solve(rhs));
+        let (flat, pull) = (hessian.dot(&v), rotation.column(1).to_owned());
+        assert!(exposed(&flat).is_none(), "seed {seed}");
+        // The stiff normal component of `flat` must not hide a unit pull along the zero.
+        for rhs in [&flat + &pull, pull] {
+            let fold = exposed(&rhs).expect("a right-hand side along the unresolved direction");
+            assert!(!fold.is_valid(), "seed {seed}: {fold}");
+        }
     }
 }
 
