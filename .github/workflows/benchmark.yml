@@ -42,7 +42,15 @@ env:
   BENCH_BINARY_CACHE_VERSION: v1
 
 jobs:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
   prepare:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     name: Prepare benchmark matrix
     runs-on: ubuntu-latest
     outputs:
@@ -453,6 +461,7 @@ jobs:
       actions: read
     name: Aggregate benchmark results
     needs:
+      - changed
       - bench-shard
       - bench-shard-serial
     # #2623: the default `needs` gate refuses as soon as ONE per-scenario leg
@@ -462,7 +471,7 @@ jobs:
     # scenarios in silence). `!cancelled()` aggregates whatever legs did
     # succeed, while still declining to publish a cancelled run's partial
     # numbers as if they were a verdict.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.changed.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Set up Python

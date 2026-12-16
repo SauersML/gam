@@ -139,12 +139,20 @@ env:
   NEXTEST_SHARD_FILTERSET: "not test(python_rust_ffi_parity_gaussian) and not binary(=quality)"
 
 jobs:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
   # ---------------------------------------------------------------------------
   # Plan the run-shard matrix. `shards` (workflow_dispatch input, default 10)
   # becomes a JSON array [1..N] consumed by the rust-test matrix, and `total`
   # feeds the `count:i/N` partition denominator.
   # ---------------------------------------------------------------------------
   setup:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     name: Plan run shards
     runs-on: ubuntu-latest
     outputs:
@@ -168,6 +176,8 @@ jobs:
   # uploaded as an artifact for the run-shards to download and execute.
   # ---------------------------------------------------------------------------
   build:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     name: Build & archive workspace tests
     runs-on: ubuntu-latest
     # The archive build is the long pole (it compiles + links every test binary
@@ -538,8 +548,8 @@ jobs:
   # ---------------------------------------------------------------------------
   pyffi-test:
     name: gam-pyffi unit tests
-    needs: [build]
-    if: ${{ always() }}
+    needs: [changed, build]
+    if: ${{ always() && needs.changed.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -635,8 +645,8 @@ jobs:
       contents: write
       actions: read
     name: Aggregate failures (MASTER_FAILURES.md)
-    needs: [setup, build, rust-test, pyffi-test, python-tests, python-populations]
-    if: ${{ always() }}
+    needs: [changed, setup, build, rust-test, pyffi-test, python-tests, python-populations]
+    if: ${{ always() && needs.changed.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     steps:
       # The publisher below is a repository-local composite action. Aggregate
@@ -1222,6 +1232,8 @@ jobs:
   # parity test to run regardless. It builds its own wheel, so it is independent.
   # ---------------------------------------------------------------------------
   python-tests:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     name: Python API tests
     runs-on: ubuntu-latest
     steps:
@@ -1486,7 +1498,9 @@ jobs:
   # tests by construction: a wedged fixture costs only this job.
   # ---------------------------------------------------------------------------
   python-populations:
-    name: Python slow tests
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    name: Python populations (slow + torch)
     runs-on: ubuntu-latest
     # Below `python-tests`' 360-minute default on purpose: this job exists to
     # produce a verdict, and a verdict at 300 minutes with the collection step
