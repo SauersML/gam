@@ -100,7 +100,10 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 // v42 stores no such mixture. A constrained fit's smoothing-corrected law is one Gaussian of
 // covariance `Σ + C` truncated to the fit's constraints, which the stored centre, penalized Hessian
 // and correction `C` define. The corrected covariance in a v41 document is another law's.
-pub const MODEL_PAYLOAD_VERSION: u32 = 42;
+// v43 stores every constraint row that a truncated law reaches: the rows beside the retained ones
+// are walls `c·u ≥ t` on their coordinates. A v42 document has upper limits only, and its moments
+// are those of a law without the other rows.
+pub const MODEL_PAYLOAD_VERSION: u32 = 43;
 
 /// Coefficient parameterization of a saved transformation-normal (CTN) fit.
 ///

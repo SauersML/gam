@@ -24,7 +24,7 @@
 //! Peak storage is [`ROWS_PER_GROUP`]`·`[`BINS`] numbers, independent of the node
 //! count and of the number of prediction rows.
 
-use super::orthant_rule::{OrthantRule, certified_orthant_moments};
+use super::orthant_rule::{OrthantRule, certified_orthant_moments, interval_on_a_line};
 use super::{
     ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, scalar_truncated_quantile,
 };
@@ -68,7 +68,6 @@ struct ProjectionTruncation<'a> {
     correction: &'a ConstrainedPosteriorCorrection,
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
-    upper_limits: Vec<f64>,
     /// Built on the first contrast that needs it.
     cubature: OnceLock<Result<ProjectionCubature, String>>,
 }
@@ -130,24 +129,15 @@ impl<'a> ConstrainedProjectionLaw<'a> {
         let truncation = match geometry.correction()? {
             None => None,
             Some(correction) => {
-                let q = correction.rows.len();
                 let rows = geometry.constraints.a.select(Axis(0), &correction.rows);
                 let bounds = geometry.constraints.b.select(Axis(0), &correction.rows);
                 let normal_center = rows.dot(unconstrained_center) - bounds;
                 let mut normal_covariance = rows.dot(&ambient_covariance.dot(&rows.t()));
                 gam_linalg::matrix::symmetrize_in_place(&mut normal_covariance);
-                let upper_limits = correction.upper_limits();
-                if upper_limits.len() != q {
-                    return Err(format!(
-                        "constrained projection: {q} retained rows carry {} upper limits",
-                        upper_limits.len()
-                    ));
-                }
                 Some(ProjectionTruncation {
                     correction,
                     normal_center,
                     normal_covariance,
-                    upper_limits,
                     cubature: OnceLock::new(),
                 })
             }
@@ -233,12 +223,14 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 removable[row],
             )?;
             if lift.len() == 1 && residual_variance == 0.0 && lift[0] != 0.0 {
+                // Measured from the lower end of what the walls leave.
+                let (low, high) = interval_on_a_line(&truncation.correction.walls)?;
                 laws.push(ProjectedLaw::Scalar {
                     ambient_mean,
                     lift: lift[0],
-                    center: truncation.normal_center[0],
+                    center: truncation.normal_center[0] - low,
                     variance: truncation.normal_covariance[[0, 0]],
-                    upper: truncation.upper_limits[0],
+                    upper: high - low,
                 });
                 continue;
             }
@@ -328,7 +320,7 @@ impl ProjectionTruncation<'_> {
             .get_or_init(|| {
                 let rule = OrthantRule::new(
                     &self.normal_center,
-                    &self.upper_limits,
+                    &self.correction.walls,
                     &self.normal_covariance,
                 )?;
                 let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;

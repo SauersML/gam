@@ -139,7 +139,7 @@ pub(crate) struct TruncatedCoefficientDraws {
     /// `L_res` with `L_res L_resᵀ = Σ_res`, raw × rank.
     residual_factor: Array2<f64>,
     /// The fit's WHOLE cone in raw coordinates, `rows·β ≥ bounds`: every
-    /// constraint row, retained or not (gam#3575).
+    /// constraint row, in the rule or not (gam#3575).
     cone: LinearInequalityConstraints,
     bounds: CoefficientBounds,
 }
@@ -170,13 +170,12 @@ impl TruncatedCoefficientDraws {
     /// Whether a raw coefficient vector lies in the fit's cone, on every
     /// constraint row (gam#3575).
     ///
-    /// The rule's nodes are feasible on the RETAINED rows by construction, and
-    /// its tangent block is Gaussian with `AΣ_resAᵀ = 0` on those rows only. A
-    /// row the retention walk left out — beyond the mass horizon, or dropped as
-    /// nearly dependent on the retained ones — constrains nothing in the rule,
-    /// so a node can cross it. The law is `N(β_unc, Σ)` restricted to the whole
+    /// The rule's nodes are feasible on the retained rows and their walls by
+    /// construction. A row out of the law's reach constrains nothing in the rule,
+    /// and neither does the spread that a nearly dependent row keeps beside the
+    /// retained ones, so a node can cross them. The law is `N(β_unc, Σ)` restricted to the whole
     /// cone: its density at such a node is zero. The rule's nodes are a rule
-    /// for the law restricted to the retained rows, a superset of the cone, so
+    /// for the law restricted to the rows it has, a superset of the cone, so
     /// weighting each node by this indicator and normalizing by the kept weight
     /// is exactly the restriction to the whole cone.
     ///
@@ -287,7 +286,7 @@ struct TruncatedLawPieces {
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
     residual_covariance: Array2<f64>,
-    upper_limits: Vec<f64>,
+    walls: LinearInequalityConstraints,
 }
 
 impl TruncatedLawPieces {
@@ -295,7 +294,7 @@ impl TruncatedLawPieces {
         let rule = ConstrainedPosteriorJointRule::new(
             &self.normal_center,
             &self.normal_covariance,
-            &self.upper_limits,
+            &self.walls,
             tangent_dimension,
         )?;
         Ok(TruncatedCoefficientLaw {
@@ -686,7 +685,7 @@ impl<'a> ConeFrame<'a> {
             normal_center,
             normal_covariance,
             residual_covariance,
-            upper_limits: correction.upper_limits(),
+            walls: correction.walls.clone(),
         })
     }
 }

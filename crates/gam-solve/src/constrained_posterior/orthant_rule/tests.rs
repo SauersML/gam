@@ -1,17 +1,17 @@
 //! The rule on the two captured faces, #2601 and #979, against independent
 //! references, and its pieces against closed forms.
 
+use super::super::tests::ceilings;
 use super::*;
 use gam_math::probability::{normal_cdf, normal_pdf};
 use ndarray::array;
 
 impl OrthantRule {
-    /// The rule in the caller's coordinate order and without a tilt: the
-    /// estimator the module ran before the ordering and the saddle point
-    /// existed. Kept so the tests can measure both against it.
+    /// The rule in the caller's coordinate order and without a tilt, which the tests measure
+    /// both against. Each wall bounds one coordinate.
     fn in_given_order_untilted(
         mean: &Array1<f64>,
-        upper: &[f64],
+        walls: &LinearInequalityConstraints,
         covariance: &Array2<f64>,
     ) -> Result<Self, String> {
         let q = mean.len();
@@ -22,11 +22,27 @@ impl OrthantRule {
         .ok_or_else(|| {
             "the constraint-normal covariance is not numerically positive definite".to_string()
         })?;
+        let (mut rows, mut offset) = (Vec::new(), Vec::new());
+        let (mut coordinate, mut ends) = (Vec::new(), Vec::new());
+        for k in 0..q {
+            coordinate.push(offset.len());
+            rows.push(factor.row(k).to_owned());
+            offset.push(mean[k]);
+            for (wall, bound) in walls.a.rows().into_iter().zip(&walls.b) {
+                if wall[k] != 0.0 {
+                    rows.push(&factor.row(k) * wall[k]);
+                    offset.push(wall[k] * mean[k] - bound);
+                }
+            }
+            ends.push(offset.len());
+        }
+        let rows: Vec<_> = rows.iter().map(|row| row.view()).collect();
         let face = OrderedFace {
-            order: (0..q).collect(),
-            mean: mean.clone(),
-            upper: upper.to_vec(),
-            factor,
+            rows: ndarray::stack(Axis(0), &rows).expect("rows of one length"),
+            offset: Array1::from_vec(offset),
+            ends,
+            coordinate,
+            start: Array1::zeros(q),
         };
         Ok(Self {
             nodes: TiltedFace {
@@ -34,13 +50,8 @@ impl OrthantRule {
                 tilt: Array1::zeros(q),
                 tilt_status: TiltStatus::Untilted { reason: "test rule".to_string() },
             },
-            ..Self::new(mean, upper, covariance)?
+            ..Self::new(mean, walls, covariance)?
         })
-    }
-
-    /// The caller's index of the coordinate integrated at `position`.
-    fn original_index(&self, position: usize) -> usize {
-        self.nodes.face.order[position]
     }
 }
 
@@ -79,7 +90,6 @@ fn moment_relative_change(
     }
     worst
 }
-
 
 /// The face that #2601's `monotone_decreasing` fit actually produces,
 /// captured from the failing fit rather than guessed at.
@@ -183,11 +193,11 @@ fn weight_efficiency(rule: &OrthantRule, nodes: usize) -> (f64, f64) {
 fn the_tilt_turns_a_monte_carlo_draw_back_into_a_cubature_2601() {
     let (mean, w) = refusing_face();
     let q = mean.len();
-    let upper = vec![f64::INFINITY; q];
+    let walls = ceilings(&vec![f64::INFINITY; q]);
 
-    let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
+    let previous = OrthantRule::in_given_order_untilted(&mean, &walls, &w).expect("factor");
     let (untilted_ess, untilted_decades) = weight_efficiency(&previous, 1 << 16);
-    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
     assert!(
         matches!(rule.nodes.tilt_status, TiltStatus::Converged { .. }),
         "this face is tilted: {}",
@@ -235,7 +245,7 @@ fn the_tilt_turns_a_monte_carlo_draw_back_into_a_cubature_2601() {
 fn the_face_that_refuses_2601_produces_the_right_moments() {
     let (mean, w) = refusing_face();
     let q = mean.len();
-    let upper = vec![f64::INFINITY; q];
+    let walls = ceilings(&vec![f64::INFINITY; q]);
 
     // Pin the geometry, so a future capture that drifts cannot silently
     // inherit the conclusion drawn from this one.
@@ -261,9 +271,9 @@ fn the_face_that_refuses_2601_produces_the_right_moments() {
     );
 
     let (produced_mean, produced_cov) =
-        box_truncated_moments(&mean, &upper, &w).expect("the face #2601 reports must produce moments");
+        truncated_moments(&mean, &walls, &w).expect("the face #2601 reports must produce moments");
 
-    let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
+    let previous = OrthantRule::in_given_order_untilted(&mean, &walls, &w).expect("factor");
     let mut reference = OrthantAccumulator::new(q);
     fold_nodes(&previous, &mut reference, 0, 1 << 20);
     let truth = reference.moments().expect("reference moments");
@@ -297,13 +307,13 @@ fn the_tilt_resolves_every_correlated_face_the_sweep_could_not() {
                     }
                 }
                 let mean = Array1::<f64>::from_elem(q, -c);
-                let upper = vec![f64::INFINITY; q];
+                let walls = ceilings(&vec![f64::INFINITY; q]);
                 let previous =
-                    OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
+                    OrthantRule::in_given_order_untilted(&mean, &walls, &w).expect("factor");
                 let (ess, decades) = weight_efficiency(&previous, 1 << 14);
-                let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+                let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
                 let (tilted_ess, tilted_decades) = weight_efficiency(&rule, 1 << 14);
-                let outcome = box_truncated_moments(&mean, &upper, &w);
+                let outcome = truncated_moments(&mean, &walls, &w);
                 println!(
                     "MEASURE2601 q={q} depth={c} corr={corr} \
                      ess {:.2}%->{:.2}% decades {decades:.1}->{tilted_decades:.1} {} ({})",
@@ -328,7 +338,6 @@ fn the_tilt_resolves_every_correlated_face_the_sweep_could_not() {
         }
     }
 }
-
 
 #[derive(serde::Deserialize)]
 struct FaceReference {
@@ -395,7 +404,7 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
     let (mean, w, reference) = face_979();
     let q = mean.len();
     assert_eq!(q, 120, "the captured face has 120 retained rows");
-    let upper = vec![f64::INFINITY; q];
+    let walls = ceilings(&vec![f64::INFINITY; q]);
     let (sd, depth_min, depth_max, corr_max) = face_geometry(&mean, &w);
     assert!(
         depth_min < -0.5 && depth_max > 3.0 && corr_max > 0.9,
@@ -403,9 +412,9 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
          (depth {depth_min:.2}..{depth_max:.2}, max |corr| {corr_max:.3})"
     );
 
-    let previous = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
+    let previous = OrthantRule::in_given_order_untilted(&mean, &walls, &w).expect("factor");
     let (previous_ess, previous_decades) = weight_efficiency(&previous, 1 << 14);
-    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
     let (ess, decades) = weight_efficiency(&rule, 1 << 14);
     println!(
         "MEASURE979 caller-order untilted ess={:.4}% over {previous_decades:.0} decades; \
@@ -431,7 +440,7 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
     );
 
     let (moments_mean, moments_cov) =
-        box_truncated_moments(&mean, &upper, &w).expect("the #979 face certifies");
+        truncated_moments(&mean, &walls, &w).expect("the #979 face certifies");
     let mut worst_mean_gap = 0.0f64;
     let mut worst_variance_gap = 0.0f64;
     for i in 0..q {
@@ -476,8 +485,8 @@ fn the_979_face_is_certified_and_matches_an_independent_reference() {
 #[test]
 fn the_saddle_point_is_stationary_on_the_captured_faces() {
     let (mean, w, _) = face_979();
-    let upper = vec![f64::INFINITY; mean.len()];
-    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+    let walls = ceilings(&vec![f64::INFINITY; mean.len()]);
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
     match &rule.nodes.tilt_status {
         TiltStatus::Converged {
             iterations,
@@ -490,8 +499,8 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
         TiltStatus::Untilted { reason } => panic!("the #979 face must be tilted: {reason}"),
     }
     let (mean, w) = refusing_face();
-    let upper = vec![f64::INFINITY; mean.len()];
-    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+    let walls = ceilings(&vec![f64::INFINITY; mean.len()]);
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
     assert!(
         matches!(rule.nodes.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
         "the #2601 face must be tilted: {}",
@@ -499,14 +508,13 @@ fn the_saddle_point_is_stationary_on_the_captured_faces() {
     );
 }
 
-/// A two-sided coordinate is tilted like any other: the previous solver
-/// refused any face with a finite upper limit.
+/// A two-sided coordinate is tilted like any other.
 #[test]
 fn a_box_face_is_tilted() {
     let mean = array![-1.5, -0.8, 0.3];
     let w = array![[1.0, 0.7, 0.4], [0.7, 1.0, 0.6], [0.4, 0.6, 1.0]];
-    let upper = vec![1.0, f64::INFINITY, 2.5];
-    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+    let walls = ceilings(&[1.0, f64::INFINITY, 2.5]);
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
     assert!(
         matches!(rule.nodes.tilt_status, TiltStatus::Converged { residual, .. } if residual < 1e-8),
         "a box face reaches its saddle point: {}",
@@ -517,7 +525,7 @@ fn a_box_face_is_tilted() {
         "a face with infeasible ambient centre carries a nonzero tilt, got {:?}",
         rule.nodes.tilt
     );
-    let untilted = OrthantRule::in_given_order_untilted(&mean, &upper, &w).expect("factor");
+    let untilted = OrthantRule::in_given_order_untilted(&mean, &walls, &w).expect("factor");
     let (plain, _) = weight_efficiency(&untilted, 1 << 14);
     let (tilted, _) = weight_efficiency(&rule, 1 << 14);
     assert!(
@@ -527,8 +535,8 @@ fn a_box_face_is_tilted() {
 }
 
 /// The interval law the ordering and the saddle point read, against the
-/// textbook forms evaluated directly through `Φ` and `φ`, and its wall
-/// derivative against a central difference of its own mean.
+/// textbook forms evaluated directly through `Φ` and `φ`, and its end
+/// derivatives against central differences of its own mean.
 #[test]
 fn the_truncated_standard_normal_matches_its_closed_forms() {
     let direct = |low: f64, high: f64| -> (f64, f64) {
@@ -559,71 +567,74 @@ fn the_truncated_standard_normal_matches_its_closed_forms() {
             law.log_mass
         );
         let h = 1e-5;
-        let up = truncated_standard_normal(low + h, high + h).expect("shifted");
-        let down = truncated_standard_normal(low - h, high - h).expect("shifted");
-        let difference = (up.mean - down.mean) / (2.0 * h);
-        assert!(
-            (law.mean_wall_derivative - difference).abs() < 1e-7,
-            "[{low}, {high}] wall derivative {} vs central difference {difference}",
-            law.mean_wall_derivative
-        );
+        let mean_at = |low: f64, high: f64| truncated_standard_normal(low, high).expect("shifted").mean;
+        let [with_low, with_high] = law.end_derivatives(low, high);
+        for (name, analytic, difference) in [
+            ("low", with_low, mean_at(low + h, high) - mean_at(low - h, high)),
+            ("high", with_high, mean_at(low, high + h) - mean_at(low, high - h)),
+        ] {
+            assert!(
+                (analytic - difference / (2.0 * h)).abs() < 1e-7,
+                "[{low}, {high}] {name} end: {analytic} vs central difference {}",
+                difference / (2.0 * h)
+            );
+        }
     }
     // Reflection: the slab `[−3, −1]` is the mirror of `[1, 3]`.
     let left = truncated_standard_normal(-3.0, -1.0).expect("left slab");
     let right = truncated_standard_normal(1.0, 3.0).expect("right slab");
     assert!((left.mean + right.mean).abs() < 1e-14);
     assert!((left.log_mass - right.log_mass).abs() < 1e-14);
-    assert!((left.mean_wall_derivative - right.mean_wall_derivative).abs() < 1e-12);
+    let ([near, far], [far_mirrored, near_mirrored]) =
+        (right.end_derivatives(1.0, 3.0), left.end_derivatives(-3.0, -1.0));
+    assert!((near - near_mirrored).abs() < 1e-12 && (far - far_mirrored).abs() < 1e-12);
     // Deep tail: the half-line at 30 sd has the Mills mean `30 + 1/30 − …`
     // and a finite log mass; nothing here goes through `1 − Φ`.
     let deep = truncated_standard_normal(30.0, f64::INFINITY).expect("deep half-line");
     assert!(deep.log_mass.is_finite() && deep.log_mass < -400.0, "{}", deep.log_mass);
     assert!((deep.mean - 30.033).abs() < 1e-3, "{}", deep.mean);
-    assert!(deep.mean_wall_derivative > 0.99 && deep.mean_wall_derivative < 1.0);
+    let [with_wall, _] = deep.end_derivatives(30.0, f64::INFINITY);
+    assert!(with_wall > 0.99 && with_wall < 1.0, "{with_wall}");
     // A wall at −∞ truncates nothing.
     let none = truncated_standard_normal(f64::NEG_INFINITY, f64::INFINITY).expect("whole line");
     assert_eq!(none.log_mass, 0.0);
     assert_eq!(none.mean, 0.0);
-    assert_eq!(none.mean_wall_derivative, 0.0);
+    assert_eq!(none.end_derivatives(f64::NEG_INFINITY, f64::INFINITY), [0.0, 0.0]);
     // Crossed walls carry no mass.
     assert!(truncated_standard_normal(1.0, 0.5).is_none());
 }
 
-/// The ordering places the least probable coordinate first and factorizes
-/// the covariance it reorders.
+/// The ordering places the least probable coordinate first, and its rows carry the covariance.
 #[test]
 fn the_ordering_integrates_the_most_constraining_coordinate_first() {
     let mean = array![2.0, -1.0, 0.5];
     let w = array![[1.0, 0.5, 0.25], [0.5, 1.0, 0.5], [0.25, 0.5, 1.0]];
-    let face = ordered_face(&mean, &[f64::INFINITY; 3], &w).expect("ordered");
+    let face = ordered_face(&mean, &ceilings(&[f64::INFINITY; 3]), &w).expect("ordered");
     assert_eq!(
-        face.order[0], 1,
+        face.coordinate[1], 0,
         "the coordinate with the least marginal mass (mean −1) goes first, got {:?}",
-        face.order
+        face.coordinate
     );
     for i in 0..3 {
         for j in 0..3 {
-            let mut product = 0.0;
-            for k in 0..3 {
-                product += face.factor[[i, k]] * face.factor[[j, k]];
-            }
-            let expected = w[[face.order[i], face.order[j]]];
+            let product = face.rows.row(face.coordinate[i]).dot(&face.rows.row(face.coordinate[j]));
             assert!(
-                (product - expected).abs() < 1e-12,
-                "L Lᵀ at ({i},{j}) = {product} against the reordered covariance {expected}"
+                (product - w[[i, j]]).abs() < 1e-12,
+                "the rows of coordinates {i} and {j} give {product} against their covariance {}",
+                w[[i, j]]
             );
         }
-        assert_eq!(face.mean[i], mean[face.order[i]]);
+        assert_eq!(face.offset[face.coordinate[i]], mean[i]);
     }
     // Every node the rule produces comes back in the caller's order: with
     // independent coordinates the marginal truncated means are exact and
     // must land on the coordinate they belong to.
     let diagonal = Array2::from_diag(&array![1.0, 4.0, 0.25]);
     let mean = array![-0.5, 1.0, -2.0];
-    let upper = vec![f64::INFINITY; 3];
-    let rule = OrthantRule::new(&mean, &upper, &diagonal).expect("rule");
-    assert_ne!(rule.original_index(0), 0, "the diagonal face is reordered");
-    let (moments_mean, _) = box_truncated_moments(&mean, &upper, &diagonal).expect("moments");
+    let walls = ceilings(&[f64::INFINITY; 3]);
+    let rule = OrthantRule::new(&mean, &walls, &diagonal).expect("rule");
+    assert_ne!(rule.nodes.face.coordinate[0], 0, "the diagonal face is reordered");
+    let (moments_mean, _) = truncated_moments(&mean, &walls, &diagonal).expect("moments");
     for i in 0..3 {
         let (exact, _) =
             scalar_truncated_moments(mean[i], diagonal[[i, i]], f64::INFINITY).expect("scalar");
@@ -641,8 +652,8 @@ fn the_ordering_integrates_the_most_constraining_coordinate_first() {
 fn pooled_accumulators_are_the_union_of_their_nodes() {
     let (mean, w) = refusing_face();
     let q = mean.len();
-    let upper = vec![f64::INFINITY; q];
-    let rule = OrthantRule::new(&mean, &upper, &w).expect("rule");
+    let walls = ceilings(&vec![f64::INFINITY; q]);
+    let rule = OrthantRule::new(&mean, &walls, &w).expect("rule");
     let mut single = OrthantAccumulator::new(q);
     let mut parts: Vec<OrthantAccumulator> = (0..4).map(|_| OrthantAccumulator::new(q)).collect();
     for (replicate, part) in parts.iter_mut().enumerate() {
