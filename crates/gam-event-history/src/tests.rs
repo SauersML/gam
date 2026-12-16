@@ -2627,6 +2627,38 @@ fn the_fixed_lambda_inner_solve_converges_with_and_without_shared_risk() {
     }
 }
 
+/// Two factors over gaps so short that the inner points at the hull's edge fall just
+/// past it, at an order whose polynomial grows fast there. Extrapolated without a lower
+/// bound it pulled one line of readings far down, the next axis read an end pair that
+/// pointed upwards, and the predicted density lost its mass. The values are an
+/// independent implementation's of the same filter.
+#[test]
+fn the_polynomial_past_the_hull_is_bounded_from_below_4594() {
+    let nodes = subject(
+        &[0.0, 0.004, 0.011, 0.016],
+        &[0.3, 0.0, 0.5, 0.2],
+        &[vec![0.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 0.0]],
+    );
+    for (order, expected) in [(9, -2.504029205), (17, -2.504032120), (31, -2.504032121)] {
+        let loglik = subject_marginal(
+            &SubjectInputs {
+                nodes: &nodes,
+                eta0: &[0.2, -0.3].repeat(4),
+                loadings: &[0.8, -0.4, 0.3, 0.6],
+                rates: &[0.82, 1.65],
+                time_scale: 1.0,
+                gh: &GaussHermite::new(order).expect("rule"),
+                continuation_gap: 0.0,
+                log_normaliser: None,
+            },
+            Evaluation::Value,
+        )
+        .expect("marginal")
+        .loglik;
+        assert!((loglik - expected).abs() < 2e-9, "order {order}: {loglik} vs {expected}");
+    }
+}
+
 #[test]
 fn gradient_and_hessian_match_central_differences_at_tiny_gaps() {
     // Gaps of a few thousandths of the time scale drive `1 − φ²` to 1e-3;

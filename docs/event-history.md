@@ -153,8 +153,9 @@ require the dynamic solver's convergence checks.
 
 A moving atom's density is carried between nodes by interpolating the log of
 its ratio to a Gaussian. The log density relative to the stationary law is
-concave, and the interpolant is held to the bounds that gives, so a higher
-order cannot make the filter diverge. The order is raised until the check
+concave, and the interpolant is held to the bounds that gives. A predicted
+density that has gained mass all the same is refused, never turned into a
+likelihood. The order is raised until the check
 passes. Where the next order does not fit in memory, the growth of the rank is
 reported as unresolved.
 
