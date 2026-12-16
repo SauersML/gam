@@ -26,59 +26,89 @@ fn numbers(text: &str, key: &str) -> Vec<f64> {
     serde_json::from_str(&text[start..start + length]).expect("an array of numbers")
 }
 
-#[test]
-fn a_smooths_curve_in_the_report_is_its_share_of_the_linear_predictor() {
+const ROWS: usize = 80;
+/// What starts a smooth's curve in the page's script.
+const CURVE: &str = "Plotly.newPlot('smooth_";
+
+fn covariates(row: usize) -> (f64, f64) {
+    (row as f64 / 79.0, (1.9 * row as f64).sin())
+}
+
+/// Fit `formula` in a new directory and return the report page, the linear predictor
+/// on the same rows, and the coefficients.
+fn report(formula: &str) -> (String, Vec<f64>, Vec<f64>) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let at = |row: usize| (row as f64 / 79.0, (1.9 * row as f64).sin());
     let mut table = String::from("y,x,z\n");
-    for row in 0..80 {
-        let (x, z) = at(row);
+    for row in 0..ROWS {
+        let (x, z) = covariates(row);
         let y = 2.0 + 0.7 * z + (5.0 * x).sin() + 0.1 * (2.7 * row as f64).cos();
         table.push_str(&format!("{y},{x},{z}\n"));
     }
     std::fs::write(dir.path().join("data.csv"), table).expect("write the data");
+    let fit = ["fit", "data.csv", formula, "--family", "gaussian", "--out", "fit.gam"];
+    gam(&fit, dir.path());
+    gam(&["predict", "fit.gam", "data.csv", "--out", "predicted.csv"], dir.path());
+    gam(&["report", "fit.gam", "data.csv", "report.html"], dir.path());
 
-    for (formula, has_z) in [("y ~ s(x, k=8)", false), ("y ~ z + s(x, k=8)", true)] {
-        let fit = ["fit", "data.csv", formula, "--family", "gaussian", "--out", "fit.gam"];
-        gam(&fit, dir.path());
-        gam(&["predict", "fit.gam", "data.csv", "--out", "predicted.csv"], dir.path());
-        gam(&["report", "fit.gam", "data.csv", "report.html"], dir.path());
+    let summary: serde_json::Value =
+        serde_json::from_str(&gam(&["summary", "fit.gam", "--json"], dir.path()))
+            .expect("the summary is JSON");
+    let coefficients = summary["coefficients"].as_array().expect("the coefficients");
+    let coefficients =
+        coefficients.iter().map(|row| row["estimate"].as_f64().expect("a number")).collect();
 
-        let summary: serde_json::Value =
-            serde_json::from_str(&gam(&["summary", "fit.gam", "--json"], dir.path()))
-                .expect("the summary is JSON");
-        let coefficient = |index: usize| {
-            summary["coefficients"][index]["estimate"].as_f64().expect("a coefficient")
-        };
-        let slope = if has_z { coefficient(1) } else { 0.0 };
+    let predicted =
+        std::fs::read_to_string(dir.path().join("predicted.csv")).expect("read the predictions");
+    let mut lines = predicted.lines();
+    let column = lines
+        .next()
+        .and_then(|header| header.split(',').position(|c| c == "linear_predictor_plugin"))
+        .expect("a linear predictor column");
+    let predictor: Vec<f64> = lines
+        .map(|line| line.split(',').nth(column).expect("a cell").parse().expect("a number"))
+        .collect();
+    assert_eq!(predictor.len(), ROWS);
+    let page = std::fs::read_to_string(dir.path().join("report.html")).expect("read the page");
+    (page, predictor, coefficients)
+}
 
-        let predicted = std::fs::read_to_string(dir.path().join("predicted.csv"))
-            .expect("read the predictions");
-        let mut lines = predicted.lines();
-        let column = lines
-            .next()
-            .and_then(|header| header.split(',').position(|c| c == "linear_predictor_plugin"))
-            .expect("a linear predictor column");
-        let expected: Vec<f64> = lines
-            .enumerate()
-            .map(|(row, line)| {
-                let eta: f64 =
-                    line.split(',').nth(column).expect("a cell").parse().expect("a number");
-                eta - coefficient(0) - slope * at(row).1
-            })
-            .collect();
-        assert_eq!(expected.len(), 80);
-
-        let page = std::fs::read_to_string(dir.path().join("report.html")).expect("read the page");
-        let plot = &page[page.find("Plotly.newPlot('smooth_").expect("a smooth's plot")..];
-        let (x, drawn) = (numbers(plot, "{x:"), numbers(plot, ",y:"));
-        assert_eq!((x.len(), drawn.len()), (80, 80));
-        for (row, (drawn, expected)) in drawn.iter().zip(&expected).enumerate() {
-            assert!((x[row] - at(row).0).abs() <= 1.0e-12, "row {row} is drawn at {}", x[row]);
-            assert!(
-                (drawn - expected).abs() <= 1.0e-9,
-                "{formula}, row {row}: the page draws {drawn}, the term adds {expected}"
-            );
-        }
+/// The one curve on `page` is `share`, row by row.
+fn assert_curve(page: &str, share: &[f64], formula: &str) {
+    let plot = &page[page.find(CURVE).expect("a smooth's plot")..];
+    let (x, drawn) = (numbers(plot, "{x:"), numbers(plot, ",y:"));
+    assert_eq!((x.len(), drawn.len()), (ROWS, ROWS));
+    for (row, (drawn, share)) in drawn.iter().zip(share).enumerate() {
+        assert!((x[row] - covariates(row).0).abs() <= 1.0e-12, "row {row} is at {}", x[row]);
+        assert!(
+            (drawn - share).abs() <= 1.0e-9,
+            "{formula}, row {row}: the page draws {drawn}, the term adds {share}"
+        );
     }
+}
+
+#[test]
+fn a_smooths_curve_in_the_report_is_its_share_of_the_linear_predictor() {
+    for (formula, has_z) in [("y ~ s(x, k=8)", false), ("y ~ z + s(x, k=8)", true)] {
+        let (page, predictor, coefficients) = report(formula);
+        let slope = if has_z { coefficients[1] } else { 0.0 };
+        let share: Vec<f64> = (0..ROWS)
+            .map(|row| predictor[row] - coefficients[0] - slope * covariates(row).1)
+            .collect();
+        assert_curve(&page, &share, formula);
+    }
+}
+
+/// A model with an anchored smooth has no intercept, so a lone one is the whole linear
+/// predictor, its fixed part included. Beside a second smooth the fixed part belongs to
+/// no term by name, and the page says that it draws no curve.
+#[test]
+fn a_smooth_anchored_at_a_nonzero_value_is_drawn_whole_or_not_at_all() {
+    let anchored = "y ~ s(x, bc_left=anchored, anchor_left=1.0)";
+    let (page, predictor, _) = report(anchored);
+    assert!((predictor[0] - 1.0).abs() <= 1.0e-4, "the anchor holds: {}", predictor[0]);
+    assert_curve(&page, &predictor, anchored);
+
+    let (page, ..) = report("y ~ s(x, bc_left=anchored, anchor_left=1.0) + s(z)");
+    assert!(!page.contains(CURVE), "no curve is drawn");
+    assert!(page.contains("Smooth curves are not drawn"), "the page says why");
 }
