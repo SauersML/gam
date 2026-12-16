@@ -13,7 +13,7 @@
 use super::{PenaltyBlockInfo, TermCollectionDesign};
 use crate::PenaltySpec;
 use crate::basis::BasisError;
-use gam_spec::CoefficientGroupPrior;
+use gam_problem::CoefficientGroupPrior;
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,7 +53,7 @@ pub struct CoefficientGroupSpec {
 pub struct RealizedCoefficientGroups {
     pub penalty_specs: Vec<PenaltySpec>,
     pub nullspace_dims: Vec<usize>,
-    pub rho_prior: gam_spec::RhoPrior,
+    pub rho_prior: gam_problem::RhoPrior,
     pub group_column_indices: Vec<(String, Vec<usize>)>,
 }
 
@@ -150,27 +150,27 @@ pub(super) fn validate_penalized_complexity_prior(
 pub(crate) fn realize_penalty_block_gamma_priors<F>(
     design: &TermCollectionDesign,
     mut callback: F,
-) -> Result<gam_spec::RhoPrior, BasisError>
+) -> Result<gam_problem::RhoPrior, BasisError>
 where
     F: FnMut(&PenaltyBlockGammaPriorMetadata) -> Option<(f64, f64)>,
 {
-    let mut priors = Vec::<gam_spec::RhoPrior>::with_capacity(design.penaltyinfo.len());
+    let mut priors = Vec::<gam_problem::RhoPrior>::with_capacity(design.penaltyinfo.len());
     for info in &design.penaltyinfo {
         let metadata = penalty_block_metadata(info);
         if let Some((shape, rate)) = callback(&metadata) {
             validate_gamma_precision_prior(&metadata.label, shape, rate)?;
-            priors.push(gam_spec::RhoPrior::GammaPrecision { shape, rate });
+            priors.push(gam_problem::RhoPrior::GammaPrecision { shape, rate });
         } else {
-            priors.push(gam_spec::RhoPrior::Flat);
+            priors.push(gam_problem::RhoPrior::Flat);
         }
     }
-    Ok(gam_spec::RhoPrior::Independent(priors))
+    Ok(gam_problem::RhoPrior::Independent(priors))
 }
 
 pub fn realize_keyed_penalty_block_gamma_priors(
     design: &TermCollectionDesign,
     priors: &[(String, f64, f64)],
-) -> Result<gam_spec::RhoPrior, BasisError> {
+) -> Result<gam_problem::RhoPrior, BasisError> {
     let mut keyed = BTreeMap::<String, (f64, f64)>::new();
     for (label, shape, rate) in priors {
         validate_gamma_precision_prior(label, *shape, *rate)?;
@@ -235,12 +235,12 @@ pub fn realize_keyed_penalty_block_gamma_priors(
 }
 
 fn validate_rho_prior_coordinate(
-    prior: &gam_spec::RhoPrior,
+    prior: &gam_problem::RhoPrior,
     context: &str,
 ) -> Result<(), BasisError> {
     match prior {
-        gam_spec::RhoPrior::Flat => Ok(()),
-        gam_spec::RhoPrior::Normal { mean, sd } => {
+        gam_problem::RhoPrior::Flat => Ok(()),
+        gam_problem::RhoPrior::Normal { mean, sd } => {
             if !mean.is_finite() {
                 crate::bail_invalid_basis!(
                     "{context} Normal log-precision prior requires finite mean, got {mean}"
@@ -253,25 +253,25 @@ fn validate_rho_prior_coordinate(
             }
             Ok(())
         }
-        gam_spec::RhoPrior::GammaPrecision { shape, rate } => {
+        gam_problem::RhoPrior::GammaPrecision { shape, rate } => {
             validate_gamma_precision_prior(context, *shape, *rate)
         }
-        gam_spec::RhoPrior::PenalizedComplexity { upper, tail_prob } => {
+        gam_problem::RhoPrior::PenalizedComplexity { upper, tail_prob } => {
             validate_penalized_complexity_prior(context, *upper, *tail_prob)
         }
-        gam_spec::RhoPrior::Independent(_) => Err(BasisError::InvalidInput(format!(
+        gam_problem::RhoPrior::Independent(_) => Err(BasisError::InvalidInput(format!(
             "{context} must be a scalar rho prior, not a nested Independent prior"
         ))),
     }
 }
 
 fn expand_base_rho_prior(
-    base_prior: &gam_spec::RhoPrior,
+    base_prior: &gam_problem::RhoPrior,
     base_count: usize,
     context: &str,
-) -> Result<Vec<gam_spec::RhoPrior>, BasisError> {
+) -> Result<Vec<gam_problem::RhoPrior>, BasisError> {
     match base_prior {
-        gam_spec::RhoPrior::Independent(priors) => {
+        gam_problem::RhoPrior::Independent(priors) => {
             if priors.len() != base_count {
                 crate::bail_invalid_basis!(
                     "{context} base Independent rho prior length mismatch: got {}, expected {base_count}",
@@ -291,10 +291,10 @@ fn expand_base_rho_prior(
 }
 
 fn combine_group_rho_prior(
-    base_prior: &gam_spec::RhoPrior,
+    base_prior: &gam_problem::RhoPrior,
     base_count: usize,
     groups: &[CoefficientGroupSpec],
-) -> Result<gam_spec::RhoPrior, BasisError> {
+) -> Result<gam_problem::RhoPrior, BasisError> {
     let mut priors = Vec::with_capacity(base_count + groups.len());
     priors.extend(expand_base_rho_prior(
         base_prior,
@@ -315,7 +315,7 @@ fn combine_group_rho_prior(
         };
         priors.push(prior);
     }
-    Ok(gam_spec::RhoPrior::Independent(priors))
+    Ok(gam_problem::RhoPrior::Independent(priors))
 }
 
 fn insert_range(
@@ -444,7 +444,7 @@ fn resolve_group_columns(
 pub fn realize_coefficient_groups(
     design: &TermCollectionDesign,
     groups: &[CoefficientGroupSpec],
-    base_prior: &gam_spec::RhoPrior,
+    base_prior: &gam_problem::RhoPrior,
 ) -> Result<RealizedCoefficientGroups, BasisError> {
     use crate::structure::coefficient_group_resolver::{ResolvedGroup, ResolvedGroupHierarchy};
 

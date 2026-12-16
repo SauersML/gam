@@ -37,7 +37,7 @@ use gam_problem::BlockRole;
 use gam_models::gamlss::DispersionFamilyKind;
 use gam_inference::generative::NoiseModel;
 use gam_terms::smooth::build_term_collection_design;
-use gam_spec::LikelihoodSpec;
+use gam_problem::LikelihoodSpec;
 use crate::test_support::init_parallelism;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{

@@ -4,7 +4,7 @@
 //! constraints, and post-update feasibility).
 
 use super::*;
-use gam_model_api::families::custom_family::CoefficientModeRefusal;
+use gam_problem::custom_family::CoefficientModeRefusal;
 use gam_problem::ConstraintSet;
 
 /// The rigid contracted trace Hessian at one coefficient snapshot (gam#2979). The

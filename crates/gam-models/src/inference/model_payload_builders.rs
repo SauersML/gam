@@ -2065,16 +2065,16 @@ fn fit_expanded_formula_to_payload(
             None => return Err(warm_start_route_refused("this fit's route")),
             // A point that was used is what the caller asked for; one that was
             // not is a fit that differs from the request.
-            Some(gam_model_api::WarmStartOutcome::Resumed) => inference_notes.inform(
+            Some(gam_problem::custom_family::WarmStartOutcome::Resumed) => inference_notes.inform(
                 "warm_start_from: resumed from the model's certified point (same inputs)"
                     .to_string(),
             ),
-            Some(gam_model_api::WarmStartOutcome::JoinedMultistart) => inference_notes.inform(
+            Some(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart) => inference_notes.inform(
                 "warm_start_from: the model's certified point joined the multistart as one \
                  more seed (other inputs)"
                     .to_string(),
             ),
-            Some(gam_model_api::WarmStartOutcome::NotUsed(reason)) => inference_notes.advise(
+            Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(reason)) => inference_notes.advise(
                 format!("warm_start_from: the model's certified point was not used: {reason}"),
             ),
         }
