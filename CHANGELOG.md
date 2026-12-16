@@ -16,6 +16,7 @@
   it out. A transformation fit already has a penalized monotone spline in log time beside its
   `baseline_target`; a Weibull fit that needs more than a Weibull baseline is
   `survival_likelihood="transformation"`. Location-scale and marginal-slope fits keep the term.
+  A saved model of these kinds that carries one is refused when it is loaded.
 
 - **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
   With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
