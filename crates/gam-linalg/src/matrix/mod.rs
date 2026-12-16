@@ -171,6 +171,14 @@ pub(crate) fn panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy
         // refusal readable, but it is no longer alone: at 28,800 bytes it
         // rounds to `0.00 GiB` and hides the very number that would have made
         // the refusal obviously wrong.
+        //
+        // A `limit` at or near zero is not necessarily a defect here. The
+        // governor deliberately fails closed to a zero budget when an active
+        // cgroup controller cannot be parsed exactly — "it never silently
+        // inherits host capacity" — so a zero ceiling is a correct, typed
+        // outcome of an unreadable environment, and the fix for it lives at the
+        // probe, not at this call site. Naming the limit is what lets the next
+        // reader tell those cases apart instead of guessing.
         let gib = dense_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let limit_gib = limit as f64 / (1024.0 * 1024.0 * 1024.0);
         return Err(MatrixError::DensificationRefused {
