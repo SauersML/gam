@@ -4236,7 +4236,7 @@ impl ManifoldSaeCore {
         // The one saved-model reader every surface shares (gam#3054): a
         // filesystem refusal raises the `OSError` subclass its kind names, with
         // the path in its message.
-        let payload_json = gam_model_api::saved_model::read_saved_model_file(&path)
+        let payload_json = gam_problem::saved_model::read_saved_model_file(&path)
             .map_err(crate::saved_document_error_to_pyerr)?;
         Self::from_json(py, &payload_json)
     }
@@ -4260,7 +4260,7 @@ impl ManifoldSaeCore {
         // so a failed save leaves the previous file whole, and durable on Unix
         // before it returns. A filesystem refusal raises the `OSError` subclass
         // its kind names, with the path in its message.
-        gam_model_api::saved_model::write_saved_model(&path, payload.as_bytes())
+        gam_problem::saved_model::write_saved_model(&path, payload.as_bytes())
             .map_err(crate::saved_document_error_to_pyerr)
     }
 

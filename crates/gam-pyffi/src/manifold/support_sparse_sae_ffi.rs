@@ -635,7 +635,7 @@ impl SupportSparseManifoldSaeCore {
         // so a failed save leaves the previous file whole, and durable on Unix
         // before it returns. A filesystem refusal raises the `OSError` subclass
         // its kind names, with the path in its message.
-        gam_model_api::saved_model::write_saved_model(std::path::Path::new(path), text.as_bytes())
+        gam_problem::saved_model::write_saved_model(std::path::Path::new(path), text.as_bytes())
             .map_err(crate::saved_document_error_to_pyerr)
     }
 

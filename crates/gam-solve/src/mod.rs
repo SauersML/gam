@@ -42,7 +42,7 @@ pub mod psi_gram_tensor;
 // adequacy diagnostic and `model_comparison`, and by `gam-problem`.
 pub mod psis;
 // Rho-prior penalty/barrier evaluation (descended #1521): depends only on
-// `gam_spec::RhoPrior`; consumed by `reml::atoms` and (after #1521) the
+// `gam_problem::RhoPrior`; consumed by `reml::atoms` and (after #1521) the
 // extracted `gam-custom-family` crate — promoted `pub(crate)` -> `pub`.
 pub mod rho_prior_eval;
 pub mod residual_cascade;

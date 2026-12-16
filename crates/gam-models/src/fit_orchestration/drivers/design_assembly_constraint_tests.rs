@@ -12,7 +12,7 @@
 // tensor/streamed eval closures) live in this `drivers` module post-carve, and
 // the cross-crate `crate::` paths the fixture used are rewritten to their carved
 // homes (`gam_solve::`, `gam_terms::`, `gam_problem::`, `gam_linalg::`,
-// `gam_model_api::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
+// `gam_problem::custom_family::`). Self-contained `#[cfg(test)] mod`, so it adds nothing to
 // the non-test build.
 #[cfg(test)]
 mod design_assembly_constraint_tests {
@@ -23,7 +23,7 @@ mod design_assembly_constraint_tests {
     // explicit `gam_terms::basis` import), so re-listing them here would collide
     // (E0252); every other name is pulled in explicitly.
     use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, SphericalSplineBasisSpec, ThinPlateBasisSpec, build_bspline_basis_1d};
-    use gam_model_api::OuterEvalOrder;
+    use gam_problem::OuterEvalOrder;
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
@@ -2357,7 +2357,7 @@ pub(super) fn run_two_block_exact_joint_optimize(
 
     let mean_terms = spatial_length_scale_term_indices(meanspec);
     let noise_terms = spatial_length_scale_term_indices(noisespec);
-    let policy = gam_model_api::families::custom_family::OuterDerivativePolicy {
+    let policy = gam_problem::custom_family::OuterDerivativePolicy {
         capability: gam_problem::ExactOuterDerivativeOrder::Second,
     };
     optimize_spatial_length_scale_exact_joint_typed(
@@ -2581,7 +2581,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
     let eval_at = |theta: &Array1<f64>,
                    cache: &mut SingleBlockExactJointDesignCache<'_>,
                    evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-                   order: gam_model_api::OuterEvalOrder| {
+                   order: gam_problem::OuterEvalOrder| {
         cache.ensure_theta(theta).unwrap_or_else(|e| panic!("{} failed: {:?}", "theta applied", e));
         let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
             data.view(),
@@ -2608,7 +2608,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
         &theta,
         &mut cache,
         &mut evaluator,
-        gam_model_api::OuterEvalOrder::ValueGradientHessian,
+        gam_problem::OuterEvalOrder::ValueGradientHessian,
     );
     let hessian = hessian_result
         .materialize_dense()
@@ -2833,7 +2833,7 @@ fn exact_spatial_joint_engine_aniso_iso_parity_1d() {
 /// actually attaches here (`assert!(attached)`).
 #[test]
 fn psi_gram_tensor_lane_matches_streamed_reml_cost_and_gradient() {
-    use gam_model_api::OuterEvalOrder;
+    use gam_problem::OuterEvalOrder;
 
     // ── 1-D isotropic Duchon Gaussian fixture, n = 600. coord_dim == 1
     // routes through the exact-joint spatial optimizer's tensor gate; the
@@ -4060,7 +4060,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 rho_dim,
                 build_hyper_dirs(),
                 None,
-                gam_model_api::OuterEvalOrder::ValueGradientHessian,
+                gam_problem::OuterEvalOrder::ValueGradientHessian,
                 None,
             )
             .expect("reused eval");
@@ -4087,7 +4087,7 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
                 rho_dim,
                 build_hyper_dirs(),
                 None,
-                gam_model_api::OuterEvalOrder::ValueGradientHessian,
+                gam_problem::OuterEvalOrder::ValueGradientHessian,
                 None,
             )
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "fresh eval", e));

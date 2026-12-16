@@ -1,3 +1,5 @@
+//! Human-readable HTML and text reports of a fit.
+
 pub mod sparkline;
 
 use std::fs;

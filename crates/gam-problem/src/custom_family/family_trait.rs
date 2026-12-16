@@ -2,32 +2,32 @@
 //! (`FamilyEvaluation`, joint-gradient/batched-term carriers) and the eval-scope /
 //! outer-eval-context enums that parameterize trait calls.
 
-use crate::families::custom_family::joint_newton_defaults::{
+use crate::custom_family::joint_newton_defaults::{
     exact_newton_joint_hessian_directional_derivative_from_blocks,
     exact_newton_joint_hessian_directional_derivative_from_working_sets,
     exact_newton_joint_hessian_from_exact_blocks, exact_newton_joint_hessian_from_working_sets,
     exact_newton_joint_hessiansecond_directional_derivative_from_blocks,
     joint_hessian_has_cross_block_coupling,
 };
-use crate::families::custom_family::options::{
+use crate::custom_family::options::{
     BlockwiseFitOptions, OuterDerivativePolicy, assert_block_index_matches_spec,
     assert_block_local_beta_direction, assert_block_local_eta_direction,
     assert_blockstates_are_a_point, assert_hyper_layout_matches_specs, assert_psi_index_in_layout,
     assert_rho_matches_specs, assert_states_match_specs, assert_valid_blockspecs,
     assert_valid_options, validate_hessian_workspace_ready,
 };
-use crate::families::custom_family::psi_design::{
+use crate::custom_family::psi_design::{
     CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
 };
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::{
+use crate::{
     BlockGeometryDirectionalDerivative, BlockWorkingSet, ExactNewtonJointPsiSecondOrderTerms,
     ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ExactNewtonOuterObjective,
     ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
-pub use gam_problem::CoefficientCoordinate;
+pub use crate::CoefficientCoordinate;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -131,7 +131,7 @@ pub use gam_linalg::roundoff::GradientAccumulation;
 pub struct BatchedOuterHessianTerms {
     /// Exact profiled outer Hessian over θ = (ρ, ψ), assembled or exposed in
     /// operator form by the family in one amortized evaluation.
-    pub outer_hessian: gam_problem::HessianValue,
+    pub outer_hessian: crate::HessianValue,
 }
 
 /// Batched contributions used to assemble the profiled REML/LAML gradient.
@@ -156,8 +156,8 @@ pub struct BatchedOuterGradientTerms {
 /// The neutral definition lives in `gam-problem`; re-exported here so the
 /// `custom_family::ExactNewtonOuterCurvature` path keeps resolving without a
 /// duplicate definition.
-pub use gam_problem::ExactNewtonOuterCurvature;
-pub use gam_problem::{ConstraintSet, KhatriRaoConeConstraints, PlacedConstraintBlock};
+pub use crate::ExactNewtonOuterCurvature;
+pub use crate::{ConstraintSet, KhatriRaoConeConstraints, PlacedConstraintBlock};
 
 /// Shared lifecycle for an unbiased sampled outer-derivative pilot.
 ///
@@ -1344,7 +1344,7 @@ pub trait CustomFamily {
         validate_hessian_workspace_ready(
             &hessian_workspace,
             "batched outer gradient terms",
-            gam_problem::EvalMode::ValueAndGradient,
+            crate::EvalMode::ValueAndGradient,
         )?;
         Ok(None)
     }
@@ -1373,12 +1373,12 @@ pub trait CustomFamily {
         validate_hessian_workspace_ready(
             &hessian_workspace,
             "batched outer Hessian terms",
-            gam_problem::EvalMode::ValueGradientHessian,
+            crate::EvalMode::ValueGradientHessian,
         )?;
         Ok(self
             .outer_hyper_hessian_operator(specs)
             .map(|operator| BatchedOuterHessianTerms {
-                outer_hessian: gam_problem::HessianValue::Operator(operator),
+                outer_hessian: crate::HessianValue::Operator(operator),
             }))
     }
 
@@ -1447,7 +1447,7 @@ pub trait CustomFamily {
     fn outer_hyper_hessian_operator(
         &self,
         specs: &[ParameterBlockSpec],
-    ) -> Option<Arc<dyn gam_problem::HessianOperator>> {
+    ) -> Option<Arc<dyn crate::HessianOperator>> {
         assert_valid_blockspecs(specs, "outer hyper-Hessian operator");
         None
     }
@@ -1724,7 +1724,7 @@ pub trait CustomFamily {
     /// The custom-family driver pulls each matrix back through the
     /// identifiability gauge `T_full` (`S_red = T_fullᵀ S_raw T_full`), assigns
     /// the (tied) outer ρ coordinate, threads the current λ through the inner
-    /// solve as a [`gam_problem::JointPenaltyBundle`], and adds the full-width
+    /// solve as a [`crate::JointPenaltyBundle`], and adds the full-width
     /// `DenseRoot` penalty coordinate to the outer REML objective / analytic
     /// gradient / pseudo-logdet so the **same** centered penalty drives the inner
     /// β̂, the LAML logdet, and the smoothing-parameter selection.
@@ -1735,7 +1735,7 @@ pub trait CustomFamily {
     ///
     /// Default: none — every existing family keeps its purely per-block penalty
     /// model and all joint-penalty code paths are skipped.
-    fn joint_penalty_specs(&self) -> Result<Vec<gam_problem::JointPenaltySpec>, String> {
+    fn joint_penalty_specs(&self) -> Result<Vec<crate::JointPenaltySpec>, String> {
         Ok(Vec::new())
     }
 
@@ -1938,7 +1938,7 @@ pub trait CustomFamily {
             .map(|a| {
                 let mut axis = Array1::<f64>::zeros(p);
                 axis[a] = 1.0;
-                gam_problem::with_nested_parallel(|| {
+                crate::with_nested_parallel(|| {
                     self.joint_jeffreys_information_directional_derivative_with_specs(
                         block_states,
                         specs,

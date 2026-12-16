@@ -98,7 +98,6 @@ libm = "0.2.16"
 gam-data = { path = "crates/gam-data", version = "=0.3.157" }
 gam-math = { path = "crates/gam-math", version = "=0.3.157" }
 gam-problem = { path = "crates/gam-problem", version = "=0.3.157" }
-gam-spec = { path = "crates/gam-spec", version = "=0.3.157" }
 gam-runtime = { path = "crates/gam-runtime", version = "=0.3.157" }
 gam-linalg = { path = "crates/gam-linalg", version = "=0.3.157" }
 gam-geometry = { path = "crates/gam-geometry", version = "=0.3.157" }
@@ -110,8 +109,6 @@ gam-models = { path = "crates/gam-models", version = "=0.3.157" }
 gam-event-history = { path = "crates/gam-event-history", version = "=0.3.157" }
 gam-inference = { path = "crates/gam-inference", version = "=0.3.157" }
 gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
-gam-report = { path = "crates/gam-report", version = "=0.3.157" }
-gam-config = { path = "crates/gam-config", version = "=0.3.157" }
 gam-sae = { path = "crates/gam-sae", version = "=0.3.157" }
 # Shared test-support helpers (FD harness, fixtures, reference-tool + CLI
 # harnesses) carved into their own crate under #1521 so the workspace's other

@@ -52,7 +52,7 @@ use gam_linalg::matrix::{DesignBlock, DesignMatrix, RandomEffectOperator, Symmet
 
 use gam_problem::LinearInequalityConstraints;
 
-use gam_spec::{
+use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily,
     SasLinkState, StandardLink,
 };

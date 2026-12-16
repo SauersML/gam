@@ -1,7 +1,7 @@
-use crate::families::custom_family::family_trait::CustomFamily;
+use crate::custom_family::family_trait::CustomFamily;
 use gam_linalg::faer_ndarray::fast_atb;
 use gam_linalg::matrix::{FiniteSignedWeightsView, LinearOperator};
-use gam_problem::{BlockWorkingSet, CustomFamilyError, ParameterBlockSpec, ParameterBlockState};
+use crate::{BlockWorkingSet, CustomFamilyError, ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, s};
 
 pub(crate) fn joint_hessian_has_cross_block_coupling(
@@ -419,7 +419,7 @@ pub(crate) fn validate_flat_direction_length(
 #[cfg(test)]
 mod tests {
     use super::joint_hessian_has_cross_block_coupling;
-    use gam_problem::ParameterBlockState;
+    use crate::ParameterBlockState;
     use ndarray::{Array1, Array2, array};
 
     #[test]

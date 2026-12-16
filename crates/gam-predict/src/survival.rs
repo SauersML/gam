@@ -35,7 +35,7 @@ fn survival_tail_value_from_failure_jet(
     failure_jet: &InverseLinkJet,
 ) -> f64 {
     match inverse_link {
-        InverseLink::Standard(gam_spec::StandardLink::Probit) => {
+        InverseLink::Standard(gam_problem::StandardLink::Probit) => {
             if eta.is_nan() {
                 f64::NAN
             } else if eta == f64::INFINITY {
@@ -46,8 +46,8 @@ fn survival_tail_value_from_failure_jet(
                 gam_math::probability::normal_cdf(-eta)
             }
         }
-        InverseLink::Standard(gam_spec::StandardLink::Logit) => 1.0 / (1.0 + eta.exp()),
-        InverseLink::Standard(gam_spec::StandardLink::CLogLog) => (-(eta.exp())).exp(),
+        InverseLink::Standard(gam_problem::StandardLink::Logit) => 1.0 / (1.0 + eta.exp()),
+        InverseLink::Standard(gam_problem::StandardLink::CLogLog) => (-(eta.exp())).exp(),
         _ => (1.0 - failure_jet.mu).clamp(0.0, 1.0),
     }
 }
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn survival_tail_probit_at_infinity_is_zero() {
-        let link = InverseLink::Standard(gam_spec::StandardLink::Probit);
+        let link = InverseLink::Standard(gam_problem::StandardLink::Probit);
         let jet = InverseLinkJet {
             mu: 0.0,
             d1: 0.0,
@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn survival_tail_probit_at_neg_infinity_is_one() {
-        let link = InverseLink::Standard(gam_spec::StandardLink::Probit);
+        let link = InverseLink::Standard(gam_problem::StandardLink::Probit);
         let jet = InverseLinkJet {
             mu: 1.0,
             d1: 0.0,
@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn survival_tail_logit_at_zero_is_half() {
-        let link = InverseLink::Standard(gam_spec::StandardLink::Logit);
+        let link = InverseLink::Standard(gam_problem::StandardLink::Logit);
         let jet = InverseLinkJet {
             mu: 0.5,
             d1: 0.25,
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn survival_tail_cloglog_at_zero() {
-        let link = InverseLink::Standard(gam_spec::StandardLink::CLogLog);
+        let link = InverseLink::Standard(gam_problem::StandardLink::CLogLog);
         let jet = InverseLinkJet {
             mu: 0.0,
             d1: 0.0,

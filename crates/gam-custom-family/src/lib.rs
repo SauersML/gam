@@ -93,10 +93,10 @@ pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 // `ParameterBlockState`, working sets, channel-Hessians), `CustomFamilyError`,
 // `BlockRole`, `RhoPrior`, `EvalMode`, `PseudoLogdetMode`,
 // `validate_blockspec_consistency`, and the joint-penalty / psi-terms carriers.
-// `pub use gam_model_api::families::custom_family::*` brings `CustomFamily`,
+// `pub use gam_problem::custom_family::*` brings `CustomFamily`,
 // `BlockwiseFitOptions`, `block_offsets_from_specs`, the outer-derivative
 // policy/cost types, and the ψ design-derivative operators.
-pub(crate) use gam_model_api::families::custom_family::*;
+pub(crate) use gam_problem::custom_family::*;
 pub(crate) use gam_problem::*;
 
 // #1521 carve: targeted PUBLIC re-exports so the lifted `fit_orchestration`
@@ -104,9 +104,9 @@ pub(crate) use gam_problem::*;
 // (the `pub(crate)` globs above keep them crate-internal).
 // Explicit named re-exports shadow the broad `*` globs above (glob imports have
 // lower precedence) and — because every name below resolves to the SAME item in
-// gam-models' own `gam_model_api`/`gam_problem` globs — they do not introduce an
+// gam-models' own `gam_problem` globs — they do not introduce an
 // E0659 ambiguity in the gam-models facade.
-pub use gam_model_api::families::custom_family::{
+pub use gam_problem::custom_family::{
     BlockwiseFitOptions,
     CoefficientModeRefusal,
     CustomFamily,

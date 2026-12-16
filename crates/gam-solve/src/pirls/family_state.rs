@@ -745,7 +745,7 @@ pub(crate) fn valid_negbin_theta(theta: f64) -> bool {
     theta.is_finite() && theta > 0.0
 }
 
-/// The row-level count-response contract, [`gam_spec::is_count_value`].
+/// The row-level count-response contract, [`gam_problem::is_count_value`].
 ///
 /// This is `pub` on purpose. `gam-inference` needs the same contract for the
 /// HMC entry points, and while it was unreachable that crate carried a private
@@ -756,7 +756,7 @@ pub(crate) fn valid_negbin_theta(theta: f64) -> bool {
 /// the same definition.
 #[inline]
 pub fn valid_count_response(y: f64) -> bool {
-    gam_spec::is_count_value(y)
+    gam_problem::is_count_value(y)
 }
 
 /// Certify a whole count response against [`valid_count_response`], reporting
@@ -781,7 +781,7 @@ pub fn certify_count_responses(
             // one for every caller matching on text.
             return Err(format!(
                 "{family} response requires {}; positive-weight row {i} has y = {yi}",
-                gam_spec::COUNT_RESPONSE_SUPPORT_REQUIREMENT
+                gam_problem::COUNT_RESPONSE_SUPPORT_REQUIREMENT
             ));
         }
     }
@@ -789,16 +789,16 @@ pub fn certify_count_responses(
 }
 
 /// The Poisson counterpart of [`certify_count_responses`]: finite and
-/// non-negative, integer or not (gam#4572, [`gam_spec::POISSON_RESPONSE_SUPPORT_REQUIREMENT`]).
+/// non-negative, integer or not (gam#4572, [`gam_problem::POISSON_RESPONSE_SUPPORT_REQUIREMENT`]).
 pub fn certify_poisson_responses(
     y: &ArrayView1<'_, f64>,
     weights: &ArrayView1<'_, f64>,
 ) -> Result<(), String> {
     for (i, (&yi, &wi)) in y.iter().zip(weights.iter()).enumerate() {
-        if wi > 0.0 && !gam_spec::is_poisson_response(yi) {
+        if wi > 0.0 && !gam_problem::is_poisson_response(yi) {
             return Err(format!(
                 "Poisson response requires {}; positive-weight row {i} has y = {yi}",
-                gam_spec::POISSON_RESPONSE_SUPPORT_REQUIREMENT
+                gam_problem::POISSON_RESPONSE_SUPPORT_REQUIREMENT
             ));
         }
     }

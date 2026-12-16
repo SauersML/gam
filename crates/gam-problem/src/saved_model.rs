@@ -76,21 +76,21 @@ impl SavedModelError {
     /// Who has to act on this refusal: the one category every front end
     /// classifies it by. A document this reader refuses (another kind or
     /// version, a malformed body, a state its law cannot hold) is a payload
-    /// refusal, [`ErrorCategory::Data`](gam_problem::ErrorCategory::Data),
+    /// refusal, [`ErrorCategory::Data`](crate::ErrorCategory::Data),
     /// remedied by refitting or re-saving the model (gam#3008). A file that
     /// cannot be read or written is the caller's path, so it is
-    /// [`ErrorCategory::Formula`](gam_problem::ErrorCategory::Formula), the
+    /// [`ErrorCategory::Formula`](crate::ErrorCategory::Formula), the
     /// category the CLI gives every path it cannot read or write; Python raises
     /// the `OSError` subclass its kind names instead. Exhaustive with no
     /// wildcard arm.
     #[must_use]
-    pub fn error_category(&self) -> gam_problem::ErrorCategory {
+    pub fn error_category(&self) -> crate::ErrorCategory {
         match self {
             Self::Kind { .. }
             | Self::Version { .. }
             | Self::Malformed { .. }
-            | Self::Inconsistent { .. } => gam_problem::ErrorCategory::Data,
-            Self::Io { .. } => gam_problem::ErrorCategory::Formula,
+            | Self::Inconsistent { .. } => crate::ErrorCategory::Data,
+            Self::Io { .. } => crate::ErrorCategory::Formula,
         }
     }
 }
@@ -111,7 +111,7 @@ pub fn saved_model_text<T: Serialize>(
     version: u64,
     model: &T,
 ) -> Result<String, SavedModelError> {
-    gam_problem::ensure_serialized_floats_are_finite(model).map_err(|found| {
+    crate::ensure_serialized_floats_are_finite(model).map_err(|found| {
         SavedModelError::Inconsistent {
             reason: format!("a saved model cannot hold a non-finite float: {found}").into(),
         }
@@ -552,7 +552,7 @@ mod tests {
     /// caller's, whichever front end reports it.
     #[test]
     fn refusals_name_the_category_every_front_end_reports() {
-        use gam_problem::ErrorCategory;
+        use crate::ErrorCategory;
         let text = saved_model_text("test", 3, &vec![0.5_f64]).unwrap();
         let refusals = [
             read_saved_model_text::<Vec<f64>>(&text, "other", 3).unwrap_err(),

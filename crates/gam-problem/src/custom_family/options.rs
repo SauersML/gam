@@ -2,27 +2,27 @@
 //! outer-derivative policy + order selection, coefficient cost models, and the
 //! argument-validation asserts shared by the solver entry points.
 
-use crate::families::custom_family::psi_design::{
+use crate::custom_family::psi_design::{
     CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
 };
-use gam_problem::{ParameterBlockSpec, ParameterBlockState};
+use crate::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::Array1;
 use std::ops::Range;
 use std::sync::Arc;
 
 // Moved to `gam-problem` (#1521 CustomFamily-cone inversion): the neutral,
 // dependency-free outer-objective + exact-derivative-order capability enums now
-// live in `gam_problem::family_options` and are re-exported here so every
+// live in `crate::family_options` and are re-exported here so every
 // `custom_family::ExactNewtonOuterObjective` / `ExactOuterDerivativeOrder` path
 // keeps resolving byte-for-byte.
-pub use gam_problem::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
+pub use crate::{ExactNewtonOuterObjective, ExactOuterDerivativeOrder};
 
 // The block-spec consistency validator is neutral (no `CustomFamily`
 // dependency), so it lives in `gam-problem`. Coefficient damping
 // deliberately has no model-level default: the custom-family solver derives
 // any transient shift from the current curvature and must converge the
 // undamped score equation.
-pub use gam_problem::validate_blockspec_consistency;
+pub use crate::validate_blockspec_consistency;
 
 /// Precondition check for the family capability / operator hooks (e.g.
 /// `batched_outer_hessian_terms`, `outer_hyper_hessian_operator`).
@@ -232,7 +232,7 @@ pub(crate) fn assert_rho_matches_specs(
 pub(crate) fn validate_hessian_workspace_ready(
     hessian_workspace: &Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     context: &str,
-    eval_mode: gam_problem::EvalMode,
+    eval_mode: crate::EvalMode,
 ) -> Result<(), String> {
     if let Some(workspace) = hessian_workspace.as_ref() {
         workspace
@@ -282,7 +282,7 @@ impl OuterDerivativePolicy {
             OuterEvalOrder::ValueGradientHessian => {
                 if matches!(
                     self.declared_hessian_form(),
-                    gam_problem::DeclaredHessianForm::Unavailable
+                    crate::DeclaredHessianForm::Unavailable
                 ) {
                     OuterEvalOrder::ValueAndGradient
                 } else {
@@ -296,8 +296,8 @@ impl OuterDerivativePolicy {
     ///
     /// `Either` ⇔ capability has Hessian. Representation routing happens later
     /// and must not erase analytic second-order capability from the planner.
-    pub fn declared_hessian_form(&self) -> gam_problem::DeclaredHessianForm {
-        use gam_problem::DeclaredHessianForm;
+    pub fn declared_hessian_form(&self) -> crate::DeclaredHessianForm {
+        use crate::DeclaredHessianForm;
         if !self.capability.has_hessian() {
             return DeclaredHessianForm::Unavailable;
         }

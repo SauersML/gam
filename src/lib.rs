@@ -115,7 +115,7 @@ mod gpu_dispatch_registration_tests {
     }
 }
 
-pub use gam_config as config_resolve;
+pub use gam_models::fit_request as config_resolve;
 pub use gam_runtime::parallel;
 pub use gam_geometry as geometry;
 pub use gam_gpu as gpu;
@@ -129,7 +129,7 @@ pub use gam_models as families;
 /// as a namespace instead of flattening its large API into the `gam` crate root.
 pub use gam_predict as predict;
 pub mod model_types;
-pub use gam_report as report;
+pub use gam_models::report;
 /// Lower-layer Pareto-smoothed importance-sampling primitive. Self-contained
 /// (no solver/inference deps); descended into `gam-solve` (#1521) and
 /// re-exported here so existing `crate::psis` / `gam::psis` callers (including
@@ -228,7 +228,7 @@ pub use gam_runtime::resource;
 // as `gam::warm_start`; keep that path stable by re-exporting the module from
 // the crate that now owns it (a normal, non-cyclic dependency).
 pub use gam_runtime::warm_start;
-pub use gam_spec::{InverseLink, StandardLink};
+pub use gam_problem::{InverseLink, StandardLink};
 pub use gam_problem::outer_subsample::{OuterScoreSubsample, RowSet, WeightedOuterRow};
 // #986 frontier ρ-scaling: the per-atom decoupled EFS outer engine. `run_outer`
 // auto-routes to it at frontier rho dimension.

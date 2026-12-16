@@ -12,7 +12,7 @@ use gam_solve::mixture_link::{
     inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
     inverse_link_pdfthird_derivative_for_inverse_link,
 };
-use gam_spec::{InverseLink, StandardLink};
+use gam_problem::{InverseLink, StandardLink};
 
 /// Natural-coordinate derivative tower for a Bernoulli inverse link.
 ///

@@ -68,7 +68,7 @@ impl FitRequestDocument {
 
 /// Serializable model configuration shared by Rust, Python, and the CLI.
 ///
-/// Optional fields mean "use the core [`gam_models::fit_orchestration::FitConfig`]
+/// Optional fields mean "use the core [`crate::fit_orchestration::FitConfig`]
 /// default". The document deliberately has one spelling for each concept; the
 /// parser does not carry aliases or legacy wire formats.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

@@ -201,7 +201,7 @@ fn fit_options() -> FitOptions {
 /// `default_linkwiggle_formulaspec()` (the cubic triple-operator default) plus
 /// the forced `compute_covariance`.
 fn wiggle_config() -> StandardBinomialWiggleConfig {
-    let cfg = gam_spec::WigglePenaltyConfig::cubic_triple_operator_default();
+    let cfg = gam_problem::WigglePenaltyConfig::cubic_triple_operator_default();
     StandardBinomialWiggleConfig {
         link_kind: InverseLink::Standard(StandardLink::Logit),
         wiggle: LinkWiggleConfig {

@@ -1,19 +1,24 @@
-use gam_inference::model::GroupMetadata;
-use gam_models::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
-use gam_models::fit_orchestration::{CtnStage1Recipe, FitConfig};
-use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
-use gam_models::survival::parse_survival_likelihood_mode;
-use gam_models::transformation_normal::TransformationNormalConfig;
+//! The `gam.fit-request` JSON document and its resolution into a [`FitConfig`].
+//!
+//! The command line, the Python package and `--request` files all describe a fit
+//! with this document, so a setting is parsed and refused in one place.
 
-mod fit_request_document;
+use crate::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
+use crate::fit_orchestration::{CtnStage1Recipe, FitConfig};
+use crate::inference::model::GroupMetadata;
+use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
+use crate::survival::parse_survival_likelihood_mode;
+use crate::transformation_normal::TransformationNormalConfig;
 
-pub use fit_request_document::{
+mod document;
+
+pub use document::{
     AnalyticPenaltiesDocument, CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument,
     FitRequestDocument, LatentCoordinateDocument, LatentCoordinatesDocument,
     PrecisionHyperpriorDocument, SmoothDescriptorsDocument,
 };
 
-pub use gam_models::survival::{
+pub use crate::survival::{
     SurvivalInverseLinkInput, effective_link_to_standard, parse_comma_f64,
     parse_survival_inverse_link,
 };
@@ -207,7 +212,7 @@ pub(crate) fn resolve_fit_request_config(
     fit_config.latent_measure = json_config.latent_measure;
     fit_config.outer_start_levels = json_config.outer_start_levels;
     fit_config.declared_latent_law = json_config.declared_latent_law.map(|law| {
-        gam_models::fit_orchestration::DeclaredLatentLaw {
+        crate::fit_orchestration::DeclaredLatentLaw {
             nodes: law.nodes,
             weights: law.weights,
         }
@@ -227,9 +232,9 @@ pub(crate) fn resolve_fit_request_config(
         // which refuses a foreign envelope by name and runs the save checks.
         let bytes = serde_json::to_vec(&value)
             .map_err(|error| format!("invalid frozen CTN: {error}"))?;
-        let model = gam_models::inference::model::FittedModel::from_saved_bytes(&bytes)
+        let model = crate::inference::model::FittedModel::from_saved_bytes(&bytes)
             .map_err(|error| format!("invalid frozen CTN: {error}"))?;
-        fit_config.frozen_ctn = Some(gam_models::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
+        fit_config.frozen_ctn = Some(crate::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
     }
     fit_config.link = json_config.link;
     if let Some(flag) = json_config.flexible_link {
@@ -377,7 +382,7 @@ fn parse_gpu_policy(raw_gpu: &str) -> Result<gam_gpu::GpuPolicy, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_models::survival::lognormal_kernel::FrailtySpec;
+    use crate::survival::lognormal_kernel::FrailtySpec;
     use serde_json::{Value, json};
 
     struct ParityCase {

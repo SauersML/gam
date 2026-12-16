@@ -338,7 +338,7 @@ pub enum HessianSource {
 ///
 /// Single-sourced on the lower `gam-model-api` crate so the gam-models
 /// fit_orchestration drivers and the gam-solve runner share one type (#1521).
-pub use gam_model_api::OuterEvalOrder;
+pub use gam_problem::OuterEvalOrder;
 
 /// The outer optimization plan. Produced by [`plan`], consumed by the runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
