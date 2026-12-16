@@ -1,6 +1,5 @@
 use crate::cgroup_memory::detect_cgroup_memory;
 use crate::host_memory_pool::{HostLease, HostMemoryPool, warn_host_pool_unusable};
-pub use crate::host_memory_pool::{HostPoolHolder, HostPoolSnapshot};
 pub use crate::cgroup_memory::{
     CgroupMemoryAvailability, CgroupMemoryObservation, CgroupMemoryProbeFailure,
     CgroupMemoryProbeFailureKind,
@@ -585,16 +584,6 @@ impl MemoryGovernor {
         }
     }
 
-    /// Who holds the host-wide pool this governor draws on, for diagnostics;
-    /// `None` when the governor is process-local (a binding cgroup ceiling, or
-    /// a test governor) or the pool cannot be read.
-    pub fn host_pool_snapshot(&self) -> Option<HostPoolSnapshot> {
-        let host = self.ledger.host.as_ref()?;
-        host.snapshot()
-            .map_err(|error| log::warn!("host-wide gam memory pool unreadable: {error}"))
-            .ok()
-    }
-
     /// A governor whose ledger admits `budget_bytes`, for exercising admission
     /// against a budget the host's memory does not set (the process-wide
     /// governor is [`Self::global`]).
@@ -663,47 +652,66 @@ impl MemoryGovernor {
         bytes: usize,
         context: &str,
     ) -> Result<MemoryReservation, MemoryReservationError> {
+        let own = self.admit(bytes, context)?;
+        // The verdict above is this process's alone (#2702). A host-wide pool only
+        // decides when it may proceed.
+        if let Some(host) = &self.ledger.host {
+            host.cover(own, &self.ledger.reserved_bytes, context);
+        }
+        Ok(self.reservation(bytes, context))
+    }
+
+    /// Reserve `bytes` for memory the caller can do without, such as a cache entry
+    /// or an idle scratch buffer: `None` where [`Self::try_reserve`] would refuse,
+    /// and also where it would wait for other processes.
+    pub fn try_reserve_optional(&self, bytes: usize, context: &str) -> Option<MemoryReservation> {
+        let own = self.admit(bytes, context).ok()?;
+        let reservation = self.reservation(bytes, context);
+        let covered = self
+            .ledger
+            .host
+            .as_ref()
+            .is_none_or(|host| host.try_cover(own, &self.ledger.reserved_bytes));
+        covered.then_some(reservation)
+    }
+
+    /// Add `bytes` to the process ledger if its budget admits them, and return the
+    /// ledger's new total.
+    fn admit(&self, bytes: usize, context: &str) -> Result<usize, MemoryReservationError> {
         use std::sync::atomic::Ordering;
-        let mut current = self.ledger.reserved_bytes.load(Ordering::Relaxed);
-        loop {
-            let next = match current.checked_add(bytes) {
-                Some(next) if next <= self.ledger.budget_bytes => next,
-                _ => {
-                    return Err(MemoryReservationError::BudgetExceeded {
-                        context: context.into(),
-                        requested_bytes: bytes,
-                        reserved_bytes: current,
-                        budget_bytes: self.ledger.budget_bytes,
-                        // Read after the refusal is decided, from the same live set
-                        // `current` sums: whoever holds the budget is named here (#4565).
-                        dominant_holder: self.ledger.dominant_holder(),
-                        availability: self.ledger.availability.clone(),
-                    });
-                }
-            };
-            match self.ledger.reserved_bytes.compare_exchange_weak(
-                current,
-                next,
+        self.ledger
+            .reserved_bytes
+            .try_update(
                 // SeqCst, not AcqRel: `HostLease::release_excess` relies on this
                 // increment and the lease load in `cover` being ordered against
                 // its lease store and re-read of the ledger (a Dekker pair).
                 Ordering::SeqCst,
                 Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    // The verdict above is this process's alone (#2702). A
-                    // host-wide pool only decides when it may proceed.
-                    if let Some(host) = &self.ledger.host {
-                        host.cover(next, &self.ledger.reserved_bytes, context);
-                    }
-                    return Ok(MemoryReservation {
-                        holder: self.ledger.register(context, bytes),
-                        ledger: Arc::clone(&self.ledger),
-                        bytes,
-                    });
-                }
-                Err(observed) => current = observed,
-            }
+                |current| {
+                    current
+                        .checked_add(bytes)
+                        .filter(|&next| next <= self.ledger.budget_bytes)
+                },
+            )
+            .map(|before| before + bytes)
+            .map_err(|reserved_bytes| MemoryReservationError::BudgetExceeded {
+                context: context.into(),
+                requested_bytes: bytes,
+                reserved_bytes,
+                budget_bytes: self.ledger.budget_bytes,
+                // Read after the refusal is decided, from the same live set
+                // `reserved_bytes` sums: whoever holds the budget is named here (#4565).
+                dominant_holder: self.ledger.dominant_holder(),
+                availability: self.ledger.availability.clone(),
+            })
+    }
+
+    /// The owner of `bytes` that [`Self::admit`] has added to the ledger.
+    fn reservation(&self, bytes: usize, context: &str) -> MemoryReservation {
+        MemoryReservation {
+            holder: self.ledger.register(context, bytes),
+            ledger: Arc::clone(&self.ledger),
+            bytes,
         }
     }
 
@@ -892,11 +900,12 @@ impl<T> GovernedScratchPool<T> {
             Some(reservation) if reservation.bytes() == bytes => reservation,
             held => {
                 drop(held);
-                match self.governor.try_reserve(bytes, self.context) {
-                    Ok(reservation) => reservation,
-                    // The ledger cannot carry this value idle: free it.
-                    Err(_) => return,
-                }
+                // Without room for this value idle, free it.
+                let Some(reservation) = self.governor.try_reserve_optional(bytes, self.context)
+                else {
+                    return;
+                };
+                reservation
             }
         };
         self.idle
@@ -1208,7 +1217,7 @@ pub struct ByteLruCache<K: Eq + Hash + Clone, V> {
     /// on distinct keys contends `1/shard_count` as often and each shard's
     /// recency `VecDeque` is `1/shard_count` as long (the hit-path rescan is a
     /// linear `position` lookup, so shrinking the per-shard order also cuts
-    /// per-access cost). Sharding is opt-in (`new_sharded`) precisely because
+    /// per-access cost). Sharding is opt-in (`with_max_entries_sharded`) precisely because
     /// the byte budget is split across shards — that is correct for caches of
     /// many small entries (e.g. cell-moment memos) but wrong for caches of a
     /// few multi-GiB entries (distance matrices), which keep `shard_count == 1`.
@@ -1238,16 +1247,10 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
         Self::build(max_bytes, Some(max_entries), 1)
     }
 
-    /// Like [`new`](Self::new) but partitions the cache across `shard_count`
-    /// independently-locked LRU shards to cut lock contention under heavy
+    /// Like [`with_max_entries`](Self::with_max_entries) but partitions the cache across
+    /// `shard_count` independently-locked LRU shards to cut lock contention under heavy
     /// concurrent access. The byte budget is divided evenly across shards, so
     /// this is only appropriate for caches holding many small entries.
-    pub fn new_sharded(max_bytes: usize, shard_count: usize) -> Self {
-        Self::build(max_bytes, None, shard_count)
-    }
-
-    /// Like [`with_max_entries`](Self::with_max_entries) but sharded; see
-    /// [`new_sharded`](Self::new_sharded).
     pub fn with_max_entries_sharded(
         max_bytes: usize,
         max_entries: usize,
@@ -1375,12 +1378,11 @@ impl<K: Eq + Hash + Clone, V: Clone + ResidentBytes> ByteLruCache<K, V> {
             }
         }
 
-        let reservation = match self
+        let Some(reservation) = self
             .governor
-            .try_reserve(charge, "ByteLruCache resident entry")
-        {
-            Ok(reservation) => reservation,
-            Err(_) => return,
+            .try_reserve_optional(charge, "ByteLruCache resident entry")
+        else {
+            return;
         };
         g.map.insert(key.clone(), (value, charge, reservation));
         g.order.push_back(key);
@@ -2175,7 +2177,7 @@ mod host_pool_process_tests {
         let reference = MemoryGovernor::with_budget_bytes((8usize << 30) / 4 * 3);
         assert_eq!(governor.remaining_bytes(), reference.remaining_bytes());
         assert_eq!(governor.remaining_bytes(), (8usize << 30) / 4 * 3);
-        assert!(governor.host_pool_snapshot().is_none());
+        assert!(governor.ledger.host.is_none());
         // A limit at or above the host's total does not bind: the host does.
         let loose = crate::test_support::simulated_cgroup_memory_environment(
             HOST_TOTAL,
@@ -2211,6 +2213,13 @@ mod host_pool_process_tests {
         let snapshot = pool.snapshot().expect("snapshot");
         assert_eq!(snapshot.held_bytes, 0);
         assert!(snapshot.holders.is_empty(), "a process holding nothing leaves no record");
+        let optional = governor.try_reserve_optional(SIXTY_PERCENT, "a cache entry").expect("free");
+        assert_eq!(
+            pool.snapshot().expect("snapshot").held_bytes,
+            SIXTY_PERCENT.div_ceil(quantum) as u64 * quantum as u64
+        );
+        drop(optional);
+        assert_eq!(pool.snapshot().expect("snapshot").held_bytes, 0);
         // The verdict is the process's own: the budget refuses what it always did.
         assert!(matches!(
             governor.try_reserve(POOL_BUDGET + 1, "beyond the budget"),

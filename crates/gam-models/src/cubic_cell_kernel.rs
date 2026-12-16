@@ -594,20 +594,6 @@ impl CellMomentCacheStats {
             self.misses.load(Ordering::Relaxed),
         )
     }
-
-    #[inline]
-    pub fn hit_rate_delta(&self, before: (u64, u64)) -> (u64, u64, f64) {
-        let (hits, misses) = self.snapshot();
-        let dh = hits.saturating_sub(before.0);
-        let dm = misses.saturating_sub(before.1);
-        let total = dh + dm;
-        let rate = if total == 0 {
-            0.0
-        } else {
-            dh as f64 / total as f64
-        };
-        (dh, dm, rate)
-    }
 }
 
 pub type CellMomentLruCache = ByteLruCache<CellFingerprint, CachedCellMoments>;
