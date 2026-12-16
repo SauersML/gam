@@ -448,351 +448,6 @@ impl RadialScalarKind {
     }
 }
 
-/// Shared chunked-operator machinery for the streaming basis evaluators.
-///
-/// `StreamingMaternEvaluator` and `StreamingBSplineEvaluator` differ only in
-/// how a single row chunk of the design is materialized (`for_row_chunk`) and
-/// the chunk size policy (`chunk_rows`); every other operator method — the
-/// chunked matvec, transpose-matvec, weighted Gram and dense materialization —
-/// is identical boilerplate over that one primitive. This trait carries those
-/// shared methods as defaults keyed on `for_row_chunk`, so each evaluator
-/// implements only the per-basis pieces. The `NAME` const bakes the struct
-/// name into the panic/error strings so diagnostics stay per-evaluator.
-trait ChunkedDesign {
-    /// Struct name used in assertion / error messages.
-    const NAME: &'static str;
-
-    /// Number of design rows (observations).
-    fn op_nrows(&self) -> usize;
-
-    /// Number of design columns (basis functions after any transform).
-    fn op_ncols(&self) -> usize;
-
-    /// Row-block size used to bound the per-chunk working set.
-    fn chunk_rows(&self) -> usize;
-
-    /// Materialize the dense design rows `[start, end)` — the only genuinely
-    /// per-evaluator computation.
-    fn for_row_chunk(&self, start: usize, end: usize) -> Array2<f64>;
-
-    /// Chunked matvec `output = X · theta`.
-    fn chunked_gradient_into(&self, theta: ArrayView1<'_, f64>, output: &mut Array1<f64>) {
-        assert_eq!(
-            theta.len(),
-            self.op_ncols(),
-            "{} theta width mismatch",
-            Self::NAME
-        );
-        assert_eq!(
-            output.len(),
-            self.op_nrows(),
-            "{} output length mismatch",
-            Self::NAME
-        );
-        output.fill(0.0);
-        let nrows = self.op_nrows();
-        for start in (0..nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(nrows);
-            let chunk = self.for_row_chunk(start, end);
-            let values = chunk.dot(&theta);
-            output.slice_mut(s![start..end]).assign(&values);
-        }
-    }
-
-    /// Chunked matvec returning a fresh vector (`LinearOperator::apply`).
-    fn chunked_apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(self.op_nrows());
-        self.chunked_gradient_into(vector.view(), &mut out);
-        out
-    }
-
-    /// Chunked transpose-matvec `out = Xᵀ · vector`
-    /// (`LinearOperator::apply_transpose`).
-    fn chunked_apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(
-            vector.len(),
-            self.op_nrows(),
-            "{} transpose vector length mismatch",
-            Self::NAME
-        );
-        let nrows = self.op_nrows();
-        let mut out = Array1::<f64>::zeros(self.op_ncols());
-        for start in (0..nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(nrows);
-            let chunk = self.for_row_chunk(start, end);
-            let partial = chunk.t().dot(&vector.slice(s![start..end]));
-            out += &partial;
-        }
-        out
-    }
-
-    /// Chunked weighted Gram `XᵀWX` (`LinearOperator::diag_xtw_x`).
-    fn chunked_diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String>
-    where
-        Self: Sync,
-    {
-        let nrows = self.op_nrows();
-        if weights.len() != nrows {
-            return Err(format!(
-                "{} diag_xtw_x weight length mismatch: weights={}, nrows={}",
-                Self::NAME,
-                weights.len(),
-                nrows
-            ));
-        }
-        gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(weights)
-            .map_err(|reason| format!("{} diag_xtw_x: {reason}", Self::NAME))?;
-        let p = self.op_ncols();
-        let chunk_rows = self.chunk_rows();
-        let starts = (0..nrows).step_by(chunk_rows).collect::<Vec<_>>();
-        // #2228 reduction doctrine: `into_par_iter().fold(..).reduce(..)` groups
-        // its per-worker partials by rayon's demand-driven work-stealing, so the
-        // `p×p` float accumulation reassociates run-to-run with the thread
-        // schedule. Reduce the fixed row-chunk Grams through the pairwise tree
-        // instead, whose association is a pure function of the chunk count and
-        // the rows each chunk declares — bit-reproducible across thread count and
-        // scheduling, and split on those rows, so a few large chunks still run on
-        // several workers (#979).
-        let n_chunks = starts.len();
-        Ok(gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
-            n_chunks,
-            chunk_rows,
-            |range: core::ops::Range<usize>| {
-                let mut acc = Array2::<f64>::zeros((p, p));
-                for ci in range {
-                    let start = starts[ci];
-                    let end = (start + chunk_rows).min(nrows);
-                    let chunk = self.for_row_chunk(start, end);
-                    let mut weighted = chunk.clone();
-                    for local in 0..(end - start) {
-                        let w = weights[start + local];
-                        weighted.row_mut(local).mapv_inplace(|v| v * w);
-                    }
-                    acc += &chunk.t().dot(&weighted);
-                }
-                acc
-            },
-            |mut a: Array2<f64>, b: Array2<f64>| {
-                a += &b;
-                a
-            },
-        )
-        .unwrap_or_else(|| Array2::<f64>::zeros((p, p))))
-    }
-
-    /// Chunked dense row fill (`DenseDesignOperator::row_chunk_into`).
-    fn chunked_row_chunk_into(
-        &self,
-        rows: Range<usize>,
-        mut out: ArrayViewMut2<'_, f64>,
-    ) -> Result<(), MatrixMaterializationError> {
-        if rows.end > self.op_nrows() || rows.start > rows.end {
-            return Err(MatrixMaterializationError::MissingRowChunk {
-                context: Self::ROW_RANGE_OOB,
-            });
-        }
-        if out.nrows() != rows.end - rows.start || out.ncols() != self.op_ncols() {
-            return Err(MatrixMaterializationError::MissingRowChunk {
-                context: Self::ROW_CHUNK_SHAPE_MISMATCH,
-            });
-        }
-        out.assign(&self.for_row_chunk(rows.start, rows.end));
-        Ok(())
-    }
-
-    /// Full dense materialization (`DenseDesignOperator::to_dense`).
-    fn chunked_to_dense(&self) -> Array2<f64> {
-        self.for_row_chunk(0, self.op_nrows())
-    }
-
-    /// Static `&str` context strings for the row-chunk errors — kept as
-    /// associated consts because `MatrixMaterializationError::MissingRowChunk`
-    /// stores `&'static str`, so a runtime-formatted name cannot be used.
-    const ROW_RANGE_OOB: &'static str;
-    const ROW_CHUNK_SHAPE_MISMATCH: &'static str;
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct StreamingMaternEvaluator {
-    pub(crate) data: Arc<Array2<f64>>,
-    pub(crate) centers: Arc<Array2<f64>>,
-    pub(crate) length_scale: f64,
-    pub(crate) nu: MaternNu,
-    pub(crate) metric_weights: Arc<[f64]>,
-    pub(crate) ident_transform: Option<Arc<Array2<f64>>>,
-    pub(crate) include_intercept: bool,
-    pub(crate) chunk_size: usize,
-    pub(crate) total_cols: usize,
-}
-
-impl StreamingMaternEvaluator {
-    pub(crate) fn new(
-        data: Arc<Array2<f64>>,
-        centers: Arc<Array2<f64>>,
-        length_scale: f64,
-        nu: MaternNu,
-        aniso_log_scales: Option<Vec<f64>>,
-        ident_transform: Option<Arc<Array2<f64>>>,
-        include_intercept: bool,
-        chunk_size: Option<usize>,
-    ) -> Result<Self, String> {
-        if data.ncols() != centers.ncols() {
-            return Err(format!(
-                "StreamingMaternEvaluator: data dim {} != centers dim {}",
-                data.ncols(),
-                centers.ncols()
-            ));
-        }
-        let metric_weights = match aniso_log_scales {
-            Some(eta) => {
-                if eta.len() != data.ncols() {
-                    return Err(format!(
-                        "StreamingMaternEvaluator: aniso_log_scales len {} != data dim {}",
-                        eta.len(),
-                        data.ncols()
-                    ));
-                }
-                eta.into_iter().map(|v| (2.0 * v).exp()).collect::<Vec<_>>()
-            }
-            None => vec![1.0; data.ncols()],
-        };
-        if let Some(z) = ident_transform.as_ref()
-            && z.nrows() != centers.nrows()
-        {
-            return Err(format!(
-                "StreamingMaternEvaluator: identifiability transform rows {} != centers {}",
-                z.nrows(),
-                centers.nrows()
-            ));
-        }
-        let kernel_cols = ident_transform
-            .as_ref()
-            .map_or(centers.nrows(), |z| z.ncols());
-        Ok(Self {
-            data: Arc::new(data.as_standard_layout().to_owned()),
-            centers: Arc::new(centers.as_standard_layout().to_owned()),
-            length_scale,
-            nu,
-            metric_weights: Arc::from(metric_weights),
-            ident_transform,
-            include_intercept,
-            chunk_size: chunk_size.unwrap_or(DEFAULT_STREAMING_CHUNK_ROWS).max(1),
-            total_cols: kernel_cols + usize::from(include_intercept),
-        })
-    }
-
-    pub(crate) fn raw_kernel_chunk(&self, rows: Range<usize>) -> Array2<f64> {
-        let chunk_n = rows.end - rows.start;
-        let k_raw = self.centers.nrows();
-        let dim = self.data.ncols();
-        let data = self
-            .data
-            .as_slice()
-            .expect("StreamingMaternEvaluator stores standard-layout data");
-        let centers = self
-            .centers
-            .as_slice()
-            .expect("StreamingMaternEvaluator stores standard-layout centers");
-        let mut values = vec![0.0_f64; chunk_n * k_raw];
-        values
-            .par_chunks_mut(k_raw)
-            .enumerate()
-            .for_each(|(local, out_row)| {
-                let global = rows.start + local;
-                let x = &data[global * dim..(global + 1) * dim];
-                for j in 0..k_raw {
-                    let c = &centers[j * dim..(j + 1) * dim];
-                    let mut r2 = 0.0_f64;
-                    for axis in 0..dim {
-                        let h = x[axis] - c[axis];
-                        r2 += self.metric_weights[axis] * h * h;
-                    }
-                    out_row[j] = matern_kernel_from_distance(r2.sqrt(), self.length_scale, self.nu)
-                        .expect("validated Matérn inputs should not fail");
-                }
-            });
-        Array2::from_shape_vec((chunk_n, k_raw), values)
-            .expect("StreamingMaternEvaluator chunk shape should match generated values")
-    }
-
-    pub(crate) fn for_row_chunk_impl(&self, start: usize, end: usize) -> Array2<f64> {
-        let raw = self.raw_kernel_chunk(start..end);
-        let kernel = match self.ident_transform.as_ref() {
-            Some(z) => fast_ab(&raw, z),
-            None => raw,
-        };
-        if !self.include_intercept {
-            return kernel;
-        }
-        let mut out = Array2::<f64>::ones((end - start, kernel.ncols() + 1));
-        out.slice_mut(s![.., ..kernel.ncols()]).assign(&kernel);
-        out
-    }
-}
-
-impl ChunkedDesign for StreamingMaternEvaluator {
-    const NAME: &'static str = "StreamingMaternEvaluator";
-    const ROW_RANGE_OOB: &'static str = "StreamingMaternEvaluator row range out of bounds";
-    const ROW_CHUNK_SHAPE_MISMATCH: &'static str =
-        "StreamingMaternEvaluator row_chunk_into shape mismatch";
-
-    fn op_nrows(&self) -> usize {
-        self.data.nrows()
-    }
-
-    fn op_ncols(&self) -> usize {
-        self.total_cols
-    }
-
-    fn chunk_rows(&self) -> usize {
-        self.chunk_size.min(self.data.nrows().max(1))
-    }
-
-    fn for_row_chunk(&self, start: usize, end: usize) -> Array2<f64> {
-        assert!(
-            start <= end && end <= self.data.nrows(),
-            "StreamingMaternEvaluator row chunk out of bounds"
-        );
-        self.for_row_chunk_impl(start, end)
-    }
-}
-
-impl LinearOperator for StreamingMaternEvaluator {
-    fn nrows(&self) -> usize {
-        self.op_nrows()
-    }
-
-    fn ncols(&self) -> usize {
-        self.op_ncols()
-    }
-
-    fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-        self.chunked_apply(vector)
-    }
-
-    fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-        self.chunked_apply_transpose(vector)
-    }
-
-    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        self.chunked_diag_xtw_x(weights)
-    }
-}
-
-impl DenseDesignOperator for StreamingMaternEvaluator {
-    fn row_chunk_into(
-        &self,
-        rows: Range<usize>,
-        out: ArrayViewMut2<'_, f64>,
-    ) -> Result<(), MatrixMaterializationError> {
-        self.chunked_row_chunk_into(rows, out)
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        self.chunked_to_dense()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct StreamingBSplineEvaluator {
     pub(crate) data: Arc<Array1<f64>>,
@@ -834,73 +489,97 @@ impl StreamingBSplineEvaluator {
         })
     }
 
-    pub(crate) fn raw_chunk(&self, start: usize, end: usize) -> Array2<f64> {
-        bspline_raw_row_chunk(
+    /// The dense design rows `rows`.
+    fn rows(&self, rows: Range<usize>) -> Array2<f64> {
+        let raw = bspline_raw_row_chunk(
             self.data.view(),
             self.knots.view(),
             self.degree,
             self.periodic,
-            start,
-            end,
+            rows.start,
+            rows.end,
         )
-        .expect("StreamingBSplineEvaluator validated inputs should build row chunks")
-    }
-
-    pub(crate) fn for_row_chunk_impl(&self, start: usize, end: usize) -> Array2<f64> {
-        let raw = self.raw_chunk(start, end);
+        .expect("StreamingBSplineEvaluator validated inputs should build row chunks");
         match self.transform.as_ref() {
             Some(z) => fast_ab(&raw, z),
             None => raw,
         }
     }
-}
 
-impl ChunkedDesign for StreamingBSplineEvaluator {
-    const NAME: &'static str = "StreamingBSplineEvaluator";
-    const ROW_RANGE_OOB: &'static str = "StreamingBSplineEvaluator row range out of bounds";
-    const ROW_CHUNK_SHAPE_MISMATCH: &'static str =
-        "StreamingBSplineEvaluator row_chunk_into shape mismatch";
-
-    fn op_nrows(&self) -> usize {
-        self.data.len()
-    }
-
-    fn op_ncols(&self) -> usize {
-        self.total_cols
-    }
-
-    fn chunk_rows(&self) -> usize {
-        self.chunk_size.min(self.data.len().max(1))
-    }
-
-    fn for_row_chunk(&self, start: usize, end: usize) -> Array2<f64> {
-        assert!(
-            start <= end && end <= self.data.len(),
-            "StreamingBSplineEvaluator row chunk out of bounds"
-        );
-        self.for_row_chunk_impl(start, end)
+    /// The row ranges the products run over, in order.
+    fn row_chunks(&self) -> impl Iterator<Item = Range<usize>> {
+        let (rows, chunk) = (self.data.len(), self.chunk_size);
+        (0..rows)
+            .step_by(chunk)
+            .map(move |start| start..(start + chunk).min(rows))
     }
 }
 
 impl LinearOperator for StreamingBSplineEvaluator {
     fn nrows(&self) -> usize {
-        self.op_nrows()
+        self.data.len()
     }
 
     fn ncols(&self) -> usize {
-        self.op_ncols()
+        self.total_cols
     }
 
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-        self.chunked_apply(vector)
+        let mut out = Array1::<f64>::zeros(self.nrows());
+        for rows in self.row_chunks() {
+            out.slice_mut(s![rows.clone()])
+                .assign(&self.rows(rows).dot(vector));
+        }
+        out
     }
 
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-        self.chunked_apply_transpose(vector)
+        assert_eq!(
+            vector.len(),
+            self.nrows(),
+            "StreamingBSplineEvaluator transpose vector length mismatch"
+        );
+        let mut out = Array1::<f64>::zeros(self.total_cols);
+        for rows in self.row_chunks() {
+            out += &self.rows(rows.clone()).t().dot(&vector.slice(s![rows]));
+        }
+        out
     }
 
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        self.chunked_diag_xtw_x(weights)
+        if weights.len() != self.nrows() {
+            return Err(format!(
+                "StreamingBSplineEvaluator diag_xtw_x weight length mismatch: weights={}, nrows={}",
+                weights.len(),
+                self.nrows()
+            ));
+        }
+        gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(weights)
+            .map_err(|reason| format!("StreamingBSplineEvaluator diag_xtw_x: {reason}"))?;
+        let p = self.total_cols;
+        let chunks: Vec<Range<usize>> = self.row_chunks().collect();
+        // The pairwise tree's association is a function of the chunk count and the
+        // rows each chunk declares, so the Gram is bit-reproducible across thread
+        // counts (#2228), and a few large chunks still run on several workers (#979).
+        Ok(gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+            chunks.len(),
+            self.chunk_size,
+            |range: Range<usize>| {
+                let mut acc = Array2::<f64>::zeros((p, p));
+                for rows in &chunks[range] {
+                    let chunk = self.rows(rows.clone());
+                    let weighted =
+                        &chunk * &weights.slice(s![rows.clone()]).insert_axis(Axis(1));
+                    acc += &chunk.t().dot(&weighted);
+                }
+                acc
+            },
+            |mut a: Array2<f64>, b: Array2<f64>| {
+                a += &b;
+                a
+            },
+        )
+        .unwrap_or_else(|| Array2::<f64>::zeros((p, p))))
     }
 }
 
@@ -908,13 +587,24 @@ impl DenseDesignOperator for StreamingBSplineEvaluator {
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
-        out: ArrayViewMut2<'_, f64>,
+        mut out: ArrayViewMut2<'_, f64>,
     ) -> Result<(), MatrixMaterializationError> {
-        self.chunked_row_chunk_into(rows, out)
+        if rows.end > self.nrows() || rows.start > rows.end {
+            return Err(MatrixMaterializationError::MissingRowChunk {
+                context: "StreamingBSplineEvaluator row range out of bounds",
+            });
+        }
+        if out.dim() != (rows.len(), self.total_cols) {
+            return Err(MatrixMaterializationError::MissingRowChunk {
+                context: "StreamingBSplineEvaluator row_chunk_into shape mismatch",
+            });
+        }
+        out.assign(&self.rows(rows));
+        Ok(())
     }
 
     fn to_dense(&self) -> Array2<f64> {
-        self.chunked_to_dense()
+        self.rows(0..self.nrows())
     }
 }
 
