@@ -110,3 +110,56 @@ fn evidence_refine_rounds_hold_the_supplied_basis_4611() {
         }
     }
 }
+
+/// Measurement: does a production-seeded open-chart atom keep its coordinate scale?
+#[test]
+fn production_open_charts_keep_their_scale_4611() {
+    let n = 48;
+    let target = Array2::from_shape_fn((n, 4), |(row, o)| {
+        let s = -1.0 + 2.0 * row as f64 / (n - 1) as f64;
+        let noise = 0.02 * (1.7 * row as f64 + 0.9 * o as f64).sin();
+        [s, 0.6 * s * s - 0.2, 0.4 * s, 0.25 * (2.0 * s).sin()][o] + noise
+    });
+    for kind in ["duchon", "euclidean", "linear"] {
+        for log_lambda in [0.0, 4.0] {
+            for budget in [10, 40, 160] {
+                let mut term = super::tests_gauge_posterior_flatness_2720::seeded_term_of_kind(
+                    target.view(),
+                    kind,
+                    1,
+                );
+                term.prepare_entry_stages().expect("entry stages");
+                let rms = |term: &SaeManifoldTerm| {
+                    let coords = term.assignment.coords[0].as_matrix();
+                    (coords.iter().map(|t| t * t).sum::<f64>() / n as f64).sqrt()
+                };
+                let seeded = rms(&term);
+                let rho = SaeManifoldRho::new(0.0, log_lambda, vec![array![0.0]])
+                    .for_assignment(&term.assignment);
+                let started = std::time::Instant::now();
+                let verdict = match term.penalized_quasi_laplace_criterion_with_cache(
+                    target.view(),
+                    &rho,
+                    None,
+                    budget,
+                    0.4,
+                    1.0e-8,
+                    1.0e-8,
+                ) {
+                    Ok((value, _, _)) => format!("value {value:.9e}"),
+                    Err(error) => error.to_string().chars().take(420).collect(),
+                };
+                let decoder = term.atoms[0].decoder_coefficients();
+                let norms: Vec<f64> =
+                    decoder.rows().into_iter().map(|row| row.dot(&row).sqrt()).collect();
+                println!(
+                    "M4611 open {kind} loglam={log_lambda} budget={budget} {:.1}s rms_t \
+                     {seeded:.4e} -> {:.4e} width={} row_norms={norms:.3?} | {verdict}",
+                    started.elapsed().as_secs_f64(),
+                    rms(&term),
+                    term.atoms[0].basis_size(),
+                );
+            }
+        }
+    }
+}
