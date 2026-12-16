@@ -37,7 +37,7 @@ everywhere. A penalized smooth `f_j = X_j β_j` is the random effect
 for `τ` there is a quadratic form in the term's score vector:
 
 ```text
-s = b_j − G_jo H_oo⁻¹ b_o,        b = Hβ̂,        Q = sᵀ K s / φ̂,
+s = b_j − G_jo G_oo⁻ b_o,        b = Hβ̂,        Q = sᵀ K s / φ̂,
 ```
 
 with `G = XᵀWX`, `H = G + S(λ)`, `o` every other coefficient and
@@ -48,11 +48,16 @@ estimated, the tail is the signed weighted chi-square
 `P(Σ w_i χ²₁ − (q/ρ)·χ²_ρ > 0)`. The reported `chi_sq` is scaled so that its
 null mean is `ref_df = (Σw)² / Σw²`.
 
+The other terms are projected out unpenalized, so neither their true curves
+nor their fitted smoothing parameters can move `s`, however strongly the
+covariates are correlated. A true random effect `group(g)` is the exception:
+it keeps its fitted prior, which adds its variance to `C`, so a covariate that
+is constant within groups is judged against the variation between groups.
+
 A Wald statistic on `β̂_j` is a function of the term's own fitted smoothing
 parameter, which under the null runs to its boundary in a large share of
 replicates and leaves an atom of p-values at 1. The score test never reads
-`λ_j`: `s` fits the other terms only, and `K` is fixed by the basis. Its
-reference law is therefore exact at the fitted `λ_o`.
+`λ_j`, and `K` is fixed by the basis.
 
 A random effect `group(g)` carries the score test of its variance component
 `σ²_b = 0` (Lin 1997): `T = ‖u‖²`, `u = X̃_Rᵀ v`, with `v` the working

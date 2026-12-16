@@ -67,8 +67,8 @@ Reference
 - [Exceptions](exceptions.md) — the exception classes and what they mean.
 - [Cookbook](cookbook.md) — runnable examples verified against the test
   suite.
-- [Benchmarks against pyGAM](benchmarks.md) — held-out accuracy and fit
-  time on the audit suite, losses included.
+- [Speed against mgcv and pyGAM](benchmarks.md) — fit time, prediction time,
+  memory and accuracy on everyday models, losses first.
 - [GPU acceleration](gpu_acceleration.md) — CUDA dispatch, probe-time
   thresholds, and CPU fallback.
 - [Changelog](changelog.md) — release history.

@@ -1,3 +1,9 @@
+//! Penalized fits and the search for their smoothing parameters.
+//!
+//! Called directly, without the `gam` crate, a fit whose smoothing criterion should carry the
+//! block correction (#784) gets a correction of zero, unless one is registered through
+//! `gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector`. `gam` registers it.
+
 pub mod active_set;
 pub mod arrow_schur;
 pub mod constrained_gaussian_reml;

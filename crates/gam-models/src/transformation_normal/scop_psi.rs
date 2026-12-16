@@ -213,31 +213,26 @@ impl TransformationNormalFamily {
                 }
                 let mut block = Array2::<f64>::zeros((p_cov, p_cov));
                 gam_problem::with_nested_parallel(|| {
-                    use gam_linalg::faer_ndarray::{
-                        CrossprodAccum, CrossprodStructure, stream_weighted_crossprod_into,
-                    };
+                    use gam_linalg::faer_ndarray::stream_weighted_crossprod_into;
                     stream_weighted_crossprod_into(
                         &sum,
                         &cross_weights,
                         &mut block,
-                        CrossprodStructure::SymmetricLower,
-                        CrossprodAccum::Replace,
+                        faer::Accum::Replace,
                         faer::Par::Seq,
                     );
                     stream_weighted_crossprod_into(
                         cov,
                         &cov_weights,
                         &mut block,
-                        CrossprodStructure::SymmetricLower,
-                        CrossprodAccum::Add,
+                        faer::Accum::Add,
                         faer::Par::Seq,
                     );
                     stream_weighted_crossprod_into(
                         cov_psi,
                         &psi_weights,
                         &mut block,
-                        CrossprodStructure::SymmetricLower,
-                        CrossprodAccum::Add,
+                        faer::Accum::Add,
                         faer::Par::Seq,
                     );
                 });
