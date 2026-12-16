@@ -3066,8 +3066,13 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
         }
         Ok(blocks)
     };
-    let hyper_warm_start_cell =
-        std::cell::RefCell::new(None::<CustomFamilyWarmStart>);
+    // Every evaluation starts from the certified mode of the accepted outer iterate, never from
+    // the last trial's: a trial the optimizer rejected would otherwise choose the inner mode of
+    // the next one, and the criterion would depend on the order of the search.
+    let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let exact_mode_branch = std::cell::RefCell::new(
+        crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
+    );
     let outer_policy = {
         // The family reports its capability on the seed blocks.
         let policy_family = builder.build_family(&mean_boot_design, &noise_boot_design);
@@ -3092,7 +3097,7 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
         &joint_setup,
         analytic_joint_derivatives_available,
         analytic_joint_derivatives_available,
-        None,
+        Some(walk_signals),
         outer_policy,
         // The final coefficient fit: the solver's error is carried whole
         // (#2937). Its blocks are built from designs the engine built
@@ -3199,7 +3204,7 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
                 Vec::new(),
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
-            let warm_start = hyper_warm_start_cell.borrow().clone();
+            let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
             // The spatial driver evaluates every row, so the family sees
             // no inherited pilot mask and no automatic sample.
             let eval_options = crate::outer_subsample::exact_outer_options(options);
@@ -3209,17 +3214,21 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
                 &eval_options,
                 &rho,
                 &hyper_layout,
-                warm_start.as_ref(),
+                start[0].as_ref(),
                 eval_mode,
             )?;
-            // An unconverged inner state is neither a fit nor a seed
-            // (#2902): the next trial warm-starts from the last converged mode.
+            exact_mode_branch.borrow_mut().record_value(
+                eval_mode,
+                theta,
+                owned.result.warm_start.clone(),
+                owned.result.inner_converged,
+            );
+            // An unconverged inner state is neither a fit nor a seed (#2902).
             if !owned.result.inner_converged {
                 return Err(
                     "exact two-block spatial inner solve did not converge".to_string().into(),
                 );
             }
-            *hyper_warm_start_cell.borrow_mut() = Some(owned.result.warm_start.clone());
             if matches!(eval_mode, EvalMode::ValueGradientHessian)
                 && !owned.result.outer_hessian.is_analytic()
             {

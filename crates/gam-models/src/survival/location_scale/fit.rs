@@ -665,7 +665,13 @@ pub(crate) fn fit_survival_location_scale_terms(
             .as_ref()
             .and_then(|w| w.initial_beta.clone()),
     );
-    let exact_warm_start = std::cell::RefCell::new(None::<CustomFamilyWarmStart>);
+    // Every evaluation starts from the certified mode of the accepted outer iterate, never from
+    // the last trial's: a trial the optimizer rejected would otherwise choose the inner mode of
+    // the next one, and the criterion would depend on the order of the search.
+    let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
+    let exact_mode_branch = std::cell::RefCell::new(
+        crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
+    );
     // Outer ρ-cache β-seed staging slot. See BMS/SMS for the contract: stash
     // the flat β here on cache hit, promote to a real `CustomFamilyWarmStart`
     // once per-block widths are known from `prepare_survival_location_scale_model`.
@@ -915,7 +921,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         &joint_setup,
         analytic_joint_gradient_available,
         analytic_joint_hessian_available,
-        None,
+        Some(walk_signals),
         outer_policy,
         // The final fit: the solver's error is carried whole (#2937). Its link and
         // spec are rebuilt at a theta the driver produced, from specs validated
@@ -983,7 +989,11 @@ pub(crate) fn fit_survival_location_scale_terms(
                     .collect();
                 match CustomFamilyWarmStart::from_cached_beta(&widths, &beta_seed) {
                     Ok(ws) => {
-                        exact_warm_start.replace(Some(ws));
+                        if !exact_mode_branch.borrow_mut().install_seed(ws) {
+                            log::trace!(
+                                "[survival-LS] ignored a late outer ρ-cache β seed: an accepted iterate owns the start"
+                            );
+                        }
                     }
                     Err(e) => {
                         log::debug!(
@@ -1028,25 +1038,29 @@ pub(crate) fn fit_survival_location_scale_terms(
             let eval_options = crate::outer_subsample::exact_outer_options(
                 &survival_blockwise_fit_options(&assembled),
             );
+            let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &prepared.family,
                 &prepared.blockspecs,
                 &eval_options,
                 &rho,
                 &hyper_layout,
-                exact_warm_start.borrow().as_ref(),
+                start[0].as_ref(),
                 effective_mode,
-            )
-            ?;
+            )?;
+            exact_mode_branch.borrow_mut().record_value(
+                eval_mode,
+                theta,
+                owned.result.warm_start.clone(),
+                owned.result.inner_converged,
+            );
             // An unconverged inner state (a SlowGeometricRate or stall exit) is
-            // neither a fit nor a seed (#2902): the next trial warm-starts from
-            // the last converged mode.
+            // neither a fit nor a seed (#2902).
             if !owned.result.inner_converged {
                 return Err(
                     "survival location-scale exact joint inner solve did not converge".to_string().into(),
                 );
             }
-            exact_warm_start.replace(Some(owned.result.warm_start.clone()));
             Ok(ExactJointEvaluation {
                 objective: owned.result.objective,
                 gradient: owned.result.gradient,
