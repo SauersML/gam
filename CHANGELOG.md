@@ -21,6 +21,11 @@
   rows was certified before and is refused now, because its search stops at a point that is not a
   minimum.
 
+- **`matern(x1, x2, x3)` fits past about 20,000 rows.** It was refused with "Indefinite penalty
+  matrix". The symmetric eigensolver lost accuracy on matrices with small entries and returned a
+  negative eigenvalue for a positive definite penalty. Every matrix is now decomposed at unit scale.
+
+
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
