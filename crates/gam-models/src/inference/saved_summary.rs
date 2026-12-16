@@ -14,7 +14,7 @@ use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, SavedDeploymentExtension,
 };
 use crate::survival::predict::fit_result_from_saved_model_for_prediction;
-use gam_report::{
+use crate::report::{
     AnisotropicScalesRow, AsymptoteRailRow, BasisCheckRow, CoefficientRow, CriterionCertificateRow,
     CriterionStationarityRow, EdfBlockRow, MeasureJetSpectrumRow, ReportInput,
     SmoothingForensicsRow,
@@ -1161,7 +1161,7 @@ fn deviance_explained(fit: &UnifiedFitResult, model: &FittedModel) -> Result<Fit
     if !(null_deviance > 0.0) {
         return Err("the intercept-only deviance is zero: the response is constant");
     }
-    let adjusted_r_squared = (model.likelihood().response == gam_spec::ResponseFamily::Gaussian)
+    let adjusted_r_squared = (model.likelihood().response == gam_problem::ResponseFamily::Gaussian)
         .then(|| {
             let n = fit.training_sample_size() as f64;
             fit.wald_residual_degrees_of_freedom()
@@ -1799,7 +1799,7 @@ pub fn saved_model_report_input(
         notes.push(format!(
             "Log-likelihood: {:.4}, penalized objective: {}",
             unified.log_likelihood,
-            gam_report::criterion_display(unified.penalized_objective())
+            crate::report::criterion_display(unified.penalized_objective())
         ));
     }
     let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {
