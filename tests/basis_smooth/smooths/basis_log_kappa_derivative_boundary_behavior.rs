@@ -19,9 +19,10 @@ fn log_kappa_derivatives_stay_finite_at_extreme_scales() {
             aniso_log_scales: None,
         };
         let bundle = build_matern_basis_log_kappa_derivatives(data.view(), &spec).unwrap();
+        let operator = bundle.implicit_operator.expect("design derivative operator");
         for (name, m) in [
-            ("first", bundle.first.design_derivative),
-            ("second", bundle.second.designsecond_derivative),
+            ("first", operator.materialize_first(0).unwrap()),
+            ("second", operator.materialize_second_diag(0).unwrap()),
         ] {
             let bad = m.iter().any(|v: &f64| !v.is_finite());
             assert!(

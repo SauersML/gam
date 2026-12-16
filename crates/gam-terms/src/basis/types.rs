@@ -2489,6 +2489,30 @@ pub struct BasisPsiDerivativeBundle {
     pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
 }
 
+impl BasisPsiDerivativeBundle {
+    /// A bundle whose design derivatives live in `design_operator` alone; its
+    /// dense matrices are empty.
+    pub(crate) fn operator_backed(
+        design_operator: ImplicitDesignPsiDerivative,
+        penalties_derivative: Vec<Array2<f64>>,
+        penaltiessecond_derivative: Vec<Array2<f64>>,
+    ) -> Self {
+        Self {
+            first: BasisPsiDerivativeResult {
+                design_derivative: Array2::zeros((0, 0)),
+                penalties_derivative,
+                implicit_operator: None,
+            },
+            second: BasisPsiSecondDerivativeResult {
+                designsecond_derivative: Array2::zeros((0, 0)),
+                penaltiessecond_derivative,
+                implicit_operator: None,
+            },
+            implicit_operator: Some(design_operator),
+        }
+    }
+}
+
 /// Per-axis psi_a derivative package for anisotropic spatial terms.
 ///
 /// For a d-dimensional anisotropic term, the kernel phi(r) depends on
