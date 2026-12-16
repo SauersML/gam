@@ -270,7 +270,7 @@ mod tests {
         residual: Array1<f64>,
     ) -> EvalShared {
         let mut bundle = state
-            .prepare_eval_bundlewithkey(rho, None)
+            .prepare_eval_bundlewithkey(rho, None, super::BundleRows::Observed)
             .expect("inner mode");
         let mut pirls_result = bundle.pirls_result.as_ref().clone();
         pirls_result.lastgradient_norm = residual.dot(&residual).sqrt();

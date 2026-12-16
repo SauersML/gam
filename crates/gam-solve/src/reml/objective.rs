@@ -2373,45 +2373,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lm_lambda_warm_start_tests {
-    use super::lm_lambda_warm_start_hint;
-
-    #[test]
-    pub(crate) fn pathological_cached_lambdas_fall_through_to_the_undamped_start() {
-        // Non-finite or non-positive cached values must return None so PIRLS
-        // starts undamped; a pathological cache slot cannot poison the start.
-        assert_eq!(lm_lambda_warm_start_hint(f64::NAN, 5, true), None);
-        assert_eq!(lm_lambda_warm_start_hint(f64::INFINITY, 5, true), None);
-        assert_eq!(lm_lambda_warm_start_hint(0.0, 5, true), None);
-        assert_eq!(lm_lambda_warm_start_hint(-1e-3, 5, true), None);
-    }
-
-    #[test]
-    pub(crate) fn no_feedback_yet_falls_through_to_the_undamped_start() {
-        // (last_iters == 0, last_converged == false) is the sentinel
-        // `clear_warm_start_adaptive_signals` writes — there is no previous
-        // solve whose damping could be reused.
-        assert_eq!(lm_lambda_warm_start_hint(1e-5, 0, false), None);
-    }
-
-    #[test]
-    pub(crate) fn a_recorded_damping_passes_through_unchanged() {
-        // The hint carries the previous solve's damping as it was; the only
-        // clamp is PIRLS's own arithmetic window, owned by `loop_guard`.
-        for &(lambda, iters, converged) in &[
-            (1e-12, 1, true),
-            (1e-9, 2, true),
-            (1e-5, 5, true),
-            (0.5, 12, true),
-            (2.0, 12, true),
-            (0.5, 5, false),
-        ] {
-            assert_eq!(lm_lambda_warm_start_hint(lambda, iters, converged), Some(lambda));
-        }
-    }
-}
-
-#[cfg(test)]
 mod warm_start_key_stability_tests {
     use super::analytic_penalty_registry_fingerprint;
     use crate::latent_cache::latent_id_mode_fingerprint;

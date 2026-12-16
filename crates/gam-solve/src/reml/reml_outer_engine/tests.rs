@@ -2278,24 +2278,16 @@ fn sparse_operator(h: &Array2<f64>, with_hessian: bool) -> SparseCholeskyOperato
     }
 }
 
-/// The outer Hessian of `solution`, from the mode responses and drift corrections the gradient
-/// stage hands the assembly.
+/// The outer Hessian of `solution`, assembled as the criterion assembles it.
 fn assembled_outer_hessian(
     solution: &InnerSolution<'_>,
     lambdas: &[f64],
 ) -> Result<Array2<f64>, String> {
     let curvature_lambdas: Vec<f64> =
         lambdas.iter().map(|&lambda| rho_curvature_lambda(solution, lambda)).collect();
-    let scores =
-        PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
-    let modes: Vec<Array1<f64>> = scores
-        .iter()
-        .chain(solution.ext_coords.iter().map(|coord| &coord.g))
-        .map(|score| solution.mode_response_operator().solve(score))
-        .collect();
-    let corrections = solution.deriv_provider.hessian_derivative_corrections_result(&modes)?;
-    let modes: Vec<&Array1<f64>> = modes.iter().collect();
-    compute_outer_hessian(solution, lambdas, &modes, &corrections, None)
+    let profiled = solution.profiled_scale()?;
+    let first = OuterFirstOrder::new(solution, lambdas, &curvature_lambdas, profiled.as_ref())?;
+    compute_outer_hessian(&first, None)
 }
 
 /// The outer Hessian by its definition: every drift a dense matrix, every trace and solve on its

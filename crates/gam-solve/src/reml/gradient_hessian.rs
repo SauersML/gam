@@ -1353,19 +1353,11 @@ impl<'a> RemlState<'a> {
         super::rho_key::sanitized_rhokey(rho)
     }
 
-    pub(super) fn prepare_eval_bundlewithkey(
-        &self,
-        rho: &Array1<f64>,
-        key: Option<Vec<u64>>,
-    ) -> Result<EvalShared, EstimationError> {
-        self.prepare_eval_bundlewithkey_and_row_policy(rho, key, BundleRows::Observed)
-    }
-
     /// Build the bundle at `rho`. `rows` is the row policy the caller admits:
     /// `SufficientStatistics` takes the coefficient-space Gaussian solve when
     /// the surface is eligible, and the returned bundle's `rows` records what
     /// the solve actually produced.
-    fn prepare_eval_bundlewithkey_and_row_policy(
+    pub(crate) fn prepare_eval_bundlewithkey(
         &self,
         rho: &Array1<f64>,
         key: Option<Vec<u64>>,
@@ -1454,7 +1446,7 @@ impl<'a> RemlState<'a> {
         }) {
             return Ok(existing);
         }
-        let bundle = Arc::new(self.prepare_eval_bundlewithkey_and_row_policy(rho, key, rows)?);
+        let bundle = Arc::new(self.prepare_eval_bundlewithkey(rho, key, rows)?);
         self.cache_manager.store_eval_bundle(Arc::clone(&bundle));
         Ok(bundle)
     }
@@ -3943,7 +3935,7 @@ fn apply_frozen_search_scale(
 /// writes): PIRLS then starts undamped. Otherwise the value passes through
 /// unchanged; PIRLS clamps it into the damping window the arithmetic resolves
 /// (`loop_guard::MADSEN_DAMPING_FLOOR ..= MADSEN_DAMPING_CAP`).
-pub(crate) fn lm_lambda_warm_start_hint(
+fn lm_lambda_warm_start_hint(
     cached_lambda: f64,
     last_iters: usize,
     last_converged: bool,
@@ -3955,6 +3947,45 @@ pub(crate) fn lm_lambda_warm_start_hint(
         return None;
     }
     Some(cached_lambda)
+}
+
+#[cfg(test)]
+mod lm_lambda_warm_start_tests {
+    use super::lm_lambda_warm_start_hint;
+
+    #[test]
+    pub(crate) fn pathological_cached_lambdas_fall_through_to_the_undamped_start() {
+        // Non-finite or non-positive cached values must return None so PIRLS
+        // starts undamped; a pathological cache slot cannot poison the start.
+        assert_eq!(lm_lambda_warm_start_hint(f64::NAN, 5, true), None);
+        assert_eq!(lm_lambda_warm_start_hint(f64::INFINITY, 5, true), None);
+        assert_eq!(lm_lambda_warm_start_hint(0.0, 5, true), None);
+        assert_eq!(lm_lambda_warm_start_hint(-1e-3, 5, true), None);
+    }
+
+    #[test]
+    pub(crate) fn no_feedback_yet_falls_through_to_the_undamped_start() {
+        // (last_iters == 0, last_converged == false) is the sentinel
+        // `clear_warm_start_adaptive_signals` writes — there is no previous
+        // solve whose damping could be reused.
+        assert_eq!(lm_lambda_warm_start_hint(1e-5, 0, false), None);
+    }
+
+    #[test]
+    pub(crate) fn a_recorded_damping_passes_through_unchanged() {
+        // The hint carries the previous solve's damping as it was; the only
+        // clamp is PIRLS's own arithmetic window, owned by `loop_guard`.
+        for &(lambda, iters, converged) in &[
+            (1e-12, 1, true),
+            (1e-9, 2, true),
+            (1e-5, 5, true),
+            (0.5, 12, true),
+            (2.0, 12, true),
+            (0.5, 5, false),
+        ] {
+            assert_eq!(lm_lambda_warm_start_hint(lambda, iters, converged), Some(lambda));
+        }
+    }
 }
 
 #[cfg(test)]
