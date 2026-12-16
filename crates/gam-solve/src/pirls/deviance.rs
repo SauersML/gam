@@ -10,7 +10,8 @@ use gam_math::special::{
 };
 
 /// Bernoulli log-probabilities and negative-log-likelihood score for a link with
-/// no log-space route, from its mean and complement.
+/// no log-space route, from its mean and complement. Only a side the response
+/// reads has to be representable: a success at `μ = 1` is a row of zero deviance.
 fn mean_binomial_geometry(
     row: usize,
     y: f64,
@@ -29,10 +30,13 @@ fn mean_binomial_geometry(
         .map_err(|_| refused(eta))?;
     let complement =
         crate::mixture_link::inverse_link_complement_for_inverse_link(inverse_link, eta, mu);
-    if !(mu > 0.0 && complement > 0.0 && d1.is_finite() && d1 > 0.0) {
+    if !(d1.is_finite() && d1 >= 0.0 && (y == 0.0 || mu > 0.0) && (y == 1.0 || complement > 0.0)) {
         return Err(refused(mu));
     }
-    let score = (1.0 - y) * (d1 / complement) - y * (d1 / mu);
+    let side = |coefficient: f64, probability: f64| {
+        if coefficient == 0.0 { 0.0 } else { coefficient * (d1 / probability) }
+    };
+    let score = side(1.0 - y, complement) - side(y, mu);
     // The smaller of the pair carries the full relative precision.
     let (log_mu, log_complement) = if mu < 0.5 {
         (mu.ln(), (-mu).ln_1p())
@@ -475,6 +479,20 @@ pub(crate) fn logit_probability_pair(eta: f64) -> (f64, f64) {
         let mu = tail / (1.0 + tail);
         (mu, 1.0 - mu)
     }
+}
+
+/// `KL(y ‖ μ)` of a proportion `0 < y < 1`.
+///
+/// Entropy less cross-entropy rounds below zero where `μ` is close to `y`, the
+/// optimum of a saturated row. The two Poisson divergences sum to the same value,
+/// since `μ + (1 − μ) = 1`, and neither can be negative. The logs are read where
+/// a probability underflows.
+fn proportion_half_deviance_unit(y: f64, log_mu: f64, log_one_minus_mu: f64) -> f64 {
+    let (mu, one_minus_mu) = (log_mu.exp(), log_one_minus_mu.exp());
+    if mu > 0.0 && one_minus_mu > 0.0 {
+        return bd0(y, mu) + bd0(1.0 - y, one_minus_mu);
+    }
+    y * (y.ln() - log_mu) + (1.0 - y) * ((-y).ln_1p() - log_one_minus_mu)
 }
 
 #[inline]
@@ -1135,14 +1153,14 @@ pub fn deviance_eta_row_on_measure(
                         }
                         _ => mean_binomial_geometry(row, y, eta, inverse_link)?,
                     };
-                    let cross_entropy = if y == 1.0 {
+                    let half = if y == 1.0 {
                         -log_mu
                     } else if y == 0.0 {
                         -log_one_minus_mu
                     } else {
-                        -y * log_mu - (1.0 - y) * log_one_minus_mu
+                        proportion_half_deviance_unit(y, log_mu, log_one_minus_mu)
                     };
-                    (xlogy(y, y) + xlogy(1.0 - y, 1.0 - y) + cross_entropy, score)
+                    (half, score)
                 };
             if !(half_unit.is_finite() && half_unit >= 0.0) {
                 return Err(EstimationError::pirls_row_geometry_unrepresentable(

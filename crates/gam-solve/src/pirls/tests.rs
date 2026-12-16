@@ -1776,6 +1776,51 @@ mod tests {
         assert_relative_eq!(dev, expected, epsilon = 1e-12, max_relative = 1e-12);
     }
 
+    fn binomial_with(link: &InverseLink) -> GlmLikelihoodSpec {
+        GlmLikelihoodSpec::canonical(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
+    }
+
+    /// At `μ = y` the entropy less the cross-entropy rounds to about `−5e-17`,
+    /// and a row at its own optimum was refused.
+    #[test]
+    fn a_proportion_at_its_own_mean_is_a_row_of_zero_deviance() {
+        let cauchit = (std::f64::consts::PI * 0.3).tan();
+        for (link, y, eta) in [
+            (StandardLink::Probit, 0.3_f64, standard_normal_quantile(0.3).unwrap()),
+            (StandardLink::CLogLog, 0.3, (-(-0.3_f64).ln_1p()).ln()),
+            (StandardLink::LogLog, 0.3, -(-0.3_f64.ln()).ln()),
+            (StandardLink::Cauchit, 0.8, cauchit),
+        ] {
+            let link = InverseLink::Standard(link);
+            for step in [0.0, 1e-12, -1e-12, 1e-9, -1e-9] {
+                let row = deviance_eta_row(0, y, eta + step, &binomial_with(&link), &link, 1.0)
+                    .expect("a proportion near its own mean is an ordinary row");
+                assert!(
+                    (0.0..=1e-16).contains(&row.half_deviance),
+                    "{link:?} at y={y}, step={step}: half-deviance {}",
+                    row.half_deviance
+                );
+            }
+        }
+    }
+
+    /// The working row calls a success at `μ = 1` weightless; its deviance is
+    /// zero, although the complement it does not read has underflowed.
+    #[test]
+    fn a_saturated_mixture_success_has_zero_deviance() {
+        let link = InverseLink::Mixture(
+            state_fromspec(&MixtureLinkSpec {
+                components: vec![LinkComponent::Probit, LinkComponent::CLogLog],
+                initial_rho: array![0.0],
+            })
+            .unwrap(),
+        );
+        let likelihood = binomial_with(&link);
+        let row = deviance_eta_row(0, 1.0, 39.0, &likelihood, &link, 1.0).unwrap();
+        assert_eq!((row.half_deviance, row.eta_score), (0.0, 0.0));
+        assert!(deviance_eta_row(0, 0.0, 39.0, &likelihood, &link, 1.0).is_err());
+    }
+
     #[test]
     fn null_deviance_preserves_boundaries_dormancy_and_beta_mle_geometry() {
         let poisson = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
