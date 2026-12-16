@@ -4545,7 +4545,7 @@ fn scan_for_cluster_infra_leaks(root: &Path) {
         "\n=== BANNED cluster/SLURM INFRA LEAK in tracked file(s) ===\n\
          No tracked file outside experiments/ may contain the absolute cluster scratch path segment or the \
          SLURM batch directive keyword. These are cluster-local infra leaks; cluster/sbatch \
-         scripts outside experiments/ belong under /Users/user/, not in the repo. Offenders:"
+         scripts outside experiments/ belong outside the repository. Offenders:"
     );
     for (rel, lineno, needle) in &offenders {
         eprintln!(
