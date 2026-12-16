@@ -18,7 +18,8 @@ class Diagnostics:
       and ``_upper`` are its interval if one was asked for.
     - ``metrics``: ``n_obs``, ``mae``, ``rmse``, ``bias`` and, when the response varies,
       ``r_squared``. For a response of 0 and 1: ``n_obs``, ``auc``, ``pr_auc``, ``brier``,
-      ``logloss``, ``nagelkerke_r2`` and ``ece``.
+      ``logloss``, ``nagelkerke_r2`` and ``ece``. Every row counts once, whatever weight
+      the fit would give it.
 
     Examples
     --------
