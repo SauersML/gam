@@ -2768,13 +2768,6 @@ mod block_penalty_roots_tests {
 }
 
 #[cfg(test)]
-mod constrained_hessian_geometry_tests {
-    use super::*;
-    use ndarray::array;
-
-}
-
-#[cfg(test)]
 mod penalty_logdet_unify_tests {
     use super::*;
     use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;

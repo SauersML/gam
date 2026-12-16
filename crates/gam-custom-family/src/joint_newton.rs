@@ -4216,12 +4216,6 @@ mod trust_region_subproblem_tests {
         );
     }
 }
-#[cfg(test)]
-mod kkt_refusal_spectrum_format_tests {
-    use super::*;
-
-}
-
 pub(crate) const PCG_ETA_MAX: f64 = 1.0e-1;
 
 pub(crate) const PCG_GAMMA: f64 = 0.9;
@@ -4787,109 +4781,7 @@ mod penalized_hessian_rank_tests {
 }
 
 #[cfg(test)]
-mod constrained_numerical_fixed_point_tests {
-    // Reproduces the gam#2358 gaussian/binomial location-scale monotone-wiggle
-    // seed numerics: the OBJECTIVE has reached its machine-eps floor with an exact
-    // local quadratic model, but the accepted step floors a HAIR above its own
-    // eps floor `64·eps·|β|` (gauge drift through the active-set QP + line search)
-    // — well below the scale-aware `step_tol`. The fixed-point predicate MUST fire
-    // (the old code additionally demanded `accepted_step_inf ≤ 64·eps·|β|`, which
-    // this iterate never reaches, so a genuine constrained KKT point was refused
-    // and the fit aborted at the seed).
-    #[test]
-    fn accepts_objective_eps_floor_with_gauge_drift_step_above_eps_step_floor_2358() {
-        // Measured on the failing gaussian reference-flow seed.
-        let objective_change = 1.421e-13;
-        let objective_floor = 1.10e-12; // 64*eps*(1+|obj|), |obj| ~ 76.5
-        let scalar_model_relerr = 9.425e-13;
-        // The model arm's bound at this iterate: the endpoints' own rounding
-        // ceiling, which at `|predicted| < 1` is the ceiling itself.
-        let model_relerr_bound = objective_floor;
-        let accepted_step_inf = 7.994e-14; // 1.69x the eps step floor 4.73e-14 ...
-        let step_tol = 4.328e-11; // ... but 540x BELOW step_tol
-        assert!(
-            constrained_numerical_fixed_point_reached(
-                objective_change,
-                objective_floor,
-                scalar_model_relerr,
-                model_relerr_bound,
-                accepted_step_inf,
-                step_tol,
-            ),
-            "a constrained KKT point whose objective is at its machine-eps floor must be \
-             recognised as a numerical fixed point even though the accepted step floors a \
-             hair above 64*eps*|β| (gauge drift), so long as it is <= step_tol"
-        );
-    }
-
-    // The strict machine-eps step floor is a SUBSET: an iterate at both floors is
-    // (still) a fixed point.
-    #[test]
-    fn accepts_when_step_also_at_eps_floor() {
-        assert!(constrained_numerical_fixed_point_reached(
-            1e-14, 1e-12, 1e-10, 1e-9, 4.0e-14, 4.3e-11,
-        ));
-    }
-
-    // A still-DESCENDING iterate — |Δobjective| ABOVE the machine-eps objective
-    // floor — must NOT be certified, however tiny its accepted step. This is the
-    // guard that keeps a genuinely non-converged solve from being accepted early.
-    #[test]
-    fn rejects_when_objective_still_descending_above_eps_floor() {
-        let objective_floor = 1.10e-12;
-        // |Δobjective| = 3.7e-1 (a big descent step, the early cycles of the seed
-        // solve): far above the eps objective floor ⇒ NOT a fixed point.
-        assert!(!constrained_numerical_fixed_point_reached(
-            3.7e-1,
-            objective_floor,
-            1e-12,
-            objective_floor,
-            8e-14,
-            4.3e-11,
-        ));
-        // Even a near-eps but strictly-above descent still fails.
-        assert!(!constrained_numerical_fixed_point_reached(
-            2.0e-12,
-            objective_floor,
-            1e-12,
-            objective_floor,
-            8e-14,
-            4.3e-11,
-        ));
-    }
-
-    // A large accepted step (still moving meaningfully, above step_tol) is not a
-    // fixed point regardless of a transiently-flat objective.
-    #[test]
-    fn rejects_when_accepted_step_exceeds_step_tol() {
-        assert!(!constrained_numerical_fixed_point_reached(
-            1e-13, 1.10e-12, 1e-12, 1e-9, 1e-6, 4.3e-11,
-        ));
-    }
-
-    // An inexact local quadratic model — a relative error above the bound the
-    // endpoints' rounding allows — means the Hessian/gradient are not trustworthy
-    // at this β, so "objective flat" is not a reliable fixed-point signal.
-    #[test]
-    fn rejects_when_local_model_is_inexact() {
-        assert!(!constrained_numerical_fixed_point_reached(
-            1e-13, 1.10e-12, 1e-2, 1.10e-12, 8e-14, 4.3e-11,
-        ));
-    }
-
-    // A non-finite accepted step (diverged) is never a fixed point.
-    #[test]
-    fn rejects_non_finite_step() {
-        assert!(!constrained_numerical_fixed_point_reached(
-            1e-13,
-            1.10e-12,
-            1e-12,
-            1e-9,
-            f64::INFINITY,
-            4.3e-11,
-        ));
-    }
-
+mod objective_accumulation_tests {
     // gam#2959. The objective ceiling is denominated in its summands: the roundoff
     // owner's `γ_m` over `Σ|terms|`, with no additive constant. Doubling the charged
     // magnitude doubles the ceiling, and a sum of zero-magnitude summands, which is

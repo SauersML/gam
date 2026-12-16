@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::face_model::FaceModel;
+use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysTerm;
 
 /// The rounding band of the joint stationarity residual `∇L − Sβ` on this
 /// arithmetic, in the `∞`-norm the certificate measures it in (#2812).
