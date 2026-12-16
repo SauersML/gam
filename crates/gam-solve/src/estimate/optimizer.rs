@@ -292,8 +292,8 @@ pub(crate) fn optimize_external_design_with_specs(
     };
 
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
-    let needs_factors = opts.compute_inference || constraints.is_some();
-    let penalized_hessian = if needs_factors {
+    let keeps_geometry = opts.compute_inference || constraints.is_some();
+    let penalized_hessian = if keeps_geometry {
         map_hessian_to_original_basis(accepted)?
     } else {
         Array2::zeros((0, 0))
@@ -328,12 +328,8 @@ pub(crate) fn optimize_external_design_with_specs(
         hessian: &penalized_hessian,
         railed: &railed,
     };
-    let factors = needs_factors
-        .then(|| ModeFactors::at(&fit, y.len(), dense))
-        .transpose()?;
-    // Without inference or constraints no EDF is formed, and `σ̂²` is the
-    // maximum-likelihood `RSS/n`.
-    let edf = factors.as_ref().map_or(0.0, |factors| factors.edf.edf_total);
+    let factors = ModeFactors::at(&fit, y.len(), dense)?;
+    let edf = factors.edf.edf_total;
     // What the constraints take out of the fit is not noise, so a profiled `σ̂²` is
     // that of the fit without them.
     let free_edf = if gaussian && nearest.is_some() {
@@ -347,8 +343,8 @@ pub(crate) fn optimize_external_design_with_specs(
         accepted_deviance,
         rows as f64 - free_edf,
     )?;
-    let constrained_posterior = match (&constraints, &nearest, &factors) {
-        (Some(constraints), Some(nearest), Some(factors)) => {
+    let constrained_posterior = match (&constraints, &nearest) {
+        (Some(constraints), Some(nearest)) => {
             Some(inference::constrained_posterior(
                 accepted,
                 nearest,
@@ -398,7 +394,7 @@ pub(crate) fn optimize_external_design_with_specs(
         RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
     let mut rho_posterior_escalation = None;
     let mut inference = None;
-    if let Some(factors) = factors.filter(|_| opts.compute_inference) {
+    if opts.compute_inference {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
         // The PSIS grade of the plug-in ρ and the tier it escalates to (#938)
@@ -506,7 +502,7 @@ pub(crate) fn optimize_external_design_with_specs(
         stable_penalty_term: penalty,
         used_device: accepted.used_device,
         max_abs_eta: inf_norm(eta.iter().copied()),
-        geometry: needs_factors.then(|| FitGeometry {
+        geometry: keeps_geometry.then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta.len()]),
             penalized_hessian: penalized_hessian.into(),
             constrained_posterior,

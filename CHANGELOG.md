@@ -29,6 +29,9 @@
     A coefficient with a bound of its own never rounds past it, which refused predictions.
   - *Corrected standard errors* no longer fade with the number of smooths. With 10 independent
     smooths each was 25% too small, with 20 smooths 38%.
+  - *The residual standard deviation* of a Gaussian fit without standard errors is that of the
+    same fit with them. It divided by the number of rows instead of the residual degrees of
+    freedom.
   - *Posterior means* of wide linear predictors come from one error-controlled rule. A Cauchit
     slope was off by 8% to 68%. A link mixture with a logit part keeps its upper tail, and the
     beta-logistic mean is right when the link is close to probit.
