@@ -67,7 +67,7 @@ fn warm_fit(
     slope_formula: &str,
 ) -> (
     Result<FittedModelPayload, WorkflowError>,
-    gam_model_api::WarmStart,
+    gam_problem::custom_family::WarmStart,
 ) {
     let cold = config(slope_formula);
     let warm_start = resolve_warm_start(parent, FORMULA, data, &cold)
@@ -120,7 +120,7 @@ fn a_warm_refit_on_the_parents_inputs_resumes_its_point_with_no_outer_iteration(
     );
     assert_eq!(
         warm_start.recorded(),
-        Some(gam_model_api::WarmStartOutcome::Resumed)
+        Some(gam_problem::custom_family::WarmStartOutcome::Resumed)
     );
     assert_eq!(
         outer_iterations(&warm),
@@ -160,7 +160,7 @@ fn a_warm_start_from_other_data_joins_the_multistart_and_never_raises_the_criter
     );
     assert_eq!(
         warm_start.recorded(),
-        Some(gam_model_api::WarmStartOutcome::JoinedMultistart),
+        Some(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart),
         "the marginal-slope search takes the argmin over its seeds, so the point joins them"
     );
     let (cold_v, warm_v) = (criterion(&cold), criterion(&warm));
@@ -210,7 +210,7 @@ fn a_point_of_another_outer_dimension_leaves_the_fit_cold() {
     let warm = warm.expect("the fit runs cold");
     assert!(matches!(
         warm_start.recorded(),
-        Some(gam_model_api::WarmStartOutcome::NotUsed(_))
+        Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(_))
     ));
     let bits = |theta: Vec<f64>| {
         theta

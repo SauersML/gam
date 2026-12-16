@@ -410,7 +410,7 @@ fn record_null_deviance(
     let nested = design.intercept_range.len() == 1 && offset.iter().all(|&o| o == 0.0);
     fit.artifacts.null_deviance = nested
         .then(|| {
-            let likelihood = gam_spec::GlmLikelihoodSpec {
+            let likelihood = gam_problem::GlmLikelihoodSpec {
                 spec: fit
                     .likelihood_family
                     .clone()

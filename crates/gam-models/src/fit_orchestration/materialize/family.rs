@@ -369,7 +369,7 @@ pub fn scalar_family_from_name(
         .into());
     }
     if let Some(p) = tweedie_p_override
-        && !gam_spec::is_valid_tweedie_power(p)
+        && !gam_problem::is_valid_tweedie_power(p)
     {
         return Err(WorkflowError::InvalidConfig {
             reason: format!("tweedie power p must be finite and strictly between 1 and 2; got {p}"),

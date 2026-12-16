@@ -677,7 +677,6 @@ fn published_evidence_2954(
 ) -> crate::estimate::outer_eval_capture::CertificateEvidence {
     use crate::estimate::outer_eval_capture as capture;
     capture::CertificateEvidence {
-        quadrature: None,
         parts: vec![capture::RhoGradientParts {
             index: 0,
             lambda: 0.5f64.exp(),
@@ -697,6 +696,7 @@ fn published_evidence_2954(
             energy: 0.0,
             source: capture::InnerResidualSource::InnerGradient,
         }),
+        ..Default::default()
     }
 }
 

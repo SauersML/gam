@@ -676,7 +676,7 @@ pub struct FitConfig {
     /// gam#3002). Runtime only: the request document cannot carry a model, so the
     /// front ends resolve one with
     /// [`resolve_warm_start`](crate::fit_orchestration::resolve_warm_start).
-    pub warm_start: Option<gam_model_api::WarmStart>,
+    pub warm_start: Option<gam_problem::custom_family::WarmStart>,
 }
 
 impl Default for FitConfig {

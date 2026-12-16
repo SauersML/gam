@@ -1,7 +1,7 @@
 //! Latent-coordinate designs and their input-location jets: the forward designs the latent REML outer problem
 //! (`gam_models::latent_outer`) differentiates, moved from gam-pyffi (#2899 F6).
 
-use crate::basis::{bspline_tensor_first_derivative, build_duchon_basis, build_duchon_basis_mixed_periodicity_auto, build_matern_basis, build_periodic_bspline_basis_1d, build_spherical_spline_basis, CenterStrategy, create_duchon_basis_1d_derivative_dense, duchon_effective_nullspace_order, duchon_kernel_constraint_nullspace, duchon_nullspace_order_from_m, duchon_polynomial_first_derivative_nd, duchon_pure_kernel_amplification, duchon_radial_first_derivative_nd, DuchonBasisSpec, evaluate_bspline_basis_scalar, matern_radial_first_derivative_nd, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu, OneDimensionalBoundary, periodic_bspline_first_derivative_nd, PeriodicBSplineBasisSpec, resolve_duchon_orders, SpatialIdentifiability, sphere_first_derivative_nd, SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability, SplineScratch};
+use crate::basis::{BandedRows, bspline_tensor_first_derivative, BsplineRows, build_duchon_basis, build_duchon_basis_mixed_periodicity_auto, build_matern_basis, build_periodic_bspline_basis_1d, build_spherical_spline_basis, CenterStrategy, create_duchon_basis_1d_derivative_dense, duchon_effective_nullspace_order, duchon_kernel_constraint_nullspace, duchon_nullspace_order_from_m, duchon_polynomial_first_derivative_nd, duchon_pure_kernel_amplification, duchon_radial_first_derivative_nd, DuchonBasisSpec, for_each_tensor_entry, matern_radial_first_derivative_nd, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu, OneDimensionalBoundary, periodic_bspline_first_derivative_nd, PeriodicBSplineBasisSpec, resolve_duchon_orders, SpatialIdentifiability, sphere_first_derivative_nd, SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability};
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, Axis, s};
 
 pub fn latent_basis_kind(value: &str) -> Result<&'static str, String> {
@@ -508,59 +508,36 @@ pub fn build_latent_tensor_bspline_design(
     }
     let t_mat = t_matrix_from_flat(t_flat, n_obs, latent_dim)?;
     let knots_per_axis = split_tensor_knots_owned(knots_concat, knot_offsets, latent_dim)?;
-    let knot_views = knots_per_axis
+    let axis_rows = knots_per_axis
         .iter()
-        .map(|knots| knots.view())
-        .collect::<Vec<_>>();
-    let mut k_per_axis = Vec::<usize>::with_capacity(latent_dim);
-    let mut total_cols = 1usize;
-    for axis in 0..latent_dim {
-        let k = knot_views[axis]
-            .len()
-            .checked_sub(degrees[axis] + 1)
-            .ok_or_else(|| {
-                format!(
-                    "tensor B-spline axis {axis} knot vector too short for degree {}",
-                    degrees[axis]
-                )
-            })?;
-        k_per_axis.push(k);
-        total_cols = total_cols
-            .checked_mul(k)
-            .ok_or_else(|| "tensor B-spline basis size overflow".to_string())?;
-    }
+        .zip(degrees)
+        .enumerate()
+        .map(|(axis, (knots, &degree))| {
+            BsplineRows::new(knots.view(), degree, 0)
+                .map_err(|err| format!("tensor B-spline latent axis {axis}: {err}"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let ncols: Vec<usize> = axis_rows.iter().map(BandedRows::ncols).collect();
+    let supports: Vec<usize> = axis_rows.iter().map(BandedRows::support).collect();
+    let total_cols = ncols
+        .iter()
+        .try_fold(1usize, |total, &width| total.checked_mul(width))
+        .ok_or_else(|| "tensor B-spline basis size overflow".to_string())?;
 
     let mut design = Array2::<f64>::zeros((n_obs, total_cols));
-    let mut values_per_axis: Vec<Vec<f64>> = k_per_axis.iter().map(|&k| vec![0.0; k]).collect();
-    let mut scratch: Vec<SplineScratch> = (0..latent_dim)
-        .map(|axis| SplineScratch::new(degrees[axis]))
-        .collect();
-    let mut idx = vec![0usize; latent_dim];
-    for n in 0..n_obs {
-        for axis in 0..latent_dim {
-            evaluate_bspline_basis_scalar(
-                t_mat[[n, axis]],
-                knot_views[axis],
-                degrees[axis],
-                &mut values_per_axis[axis],
-                &mut scratch[axis],
-            )
-            .map_err(|err| {
-                format!("failed to evaluate tensor B-spline latent axis {axis}: {err}")
-            })?;
+    let mut values: Vec<Vec<f64>> = supports.iter().map(|&width| vec![0.0; width]).collect();
+    let mut firsts = vec![0usize; latent_dim];
+    for (n, point) in t_mat.rows().into_iter().enumerate() {
+        for (axis, rows) in axis_rows.iter().enumerate() {
+            firsts[axis] = rows.row(point[axis], &mut values[axis]);
         }
-        for col in 0..total_cols {
-            let mut rem = col;
-            for axis in (0..latent_dim).rev() {
-                idx[axis] = rem % k_per_axis[axis];
-                rem /= k_per_axis[axis];
-            }
-            let mut prod = 1.0_f64;
-            for axis in 0..latent_dim {
-                prod *= values_per_axis[axis][idx[axis]];
-            }
-            design[[n, col]] = prod;
-        }
+        for_each_tensor_entry(&ncols, &firsts, &supports, |column, offsets| {
+            design[[n, column]] = values
+                .iter()
+                .zip(offsets)
+                .map(|(row, &offset)| row[offset])
+                .product();
+        });
     }
     Ok((design, t_mat))
 }

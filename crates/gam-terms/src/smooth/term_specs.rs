@@ -2930,7 +2930,7 @@ impl TermCollectionDesign {
     pub fn realize_coefficient_groups(
         &self,
         groups: &[CoefficientGroupSpec],
-        base_prior: &gam_spec::RhoPrior,
+        base_prior: &gam_problem::RhoPrior,
     ) -> Result<RealizedCoefficientGroups, BasisError> {
         realize_coefficient_groups(self, groups, base_prior)
     }
@@ -5853,24 +5853,6 @@ pub(crate) fn tensor_product_design_from_sparse_marginals(
     })
 }
 
-pub(crate) fn dense_local_margin_to_sparse(
-    dense: &Array2<f64>,
-) -> Result<SparseColMat<usize, f64>, BasisError> {
-    let expected_row_nnz = dense.ncols().min(4);
-    let mut triplets =
-        Vec::<Triplet<usize, usize, f64>>::with_capacity(dense.nrows() * expected_row_nnz);
-    for ((row, col), &value) in dense.indexed_iter() {
-        if value != 0.0 {
-            triplets.push(Triplet::new(row, col, value));
-        }
-    }
-    SparseColMat::try_new_from_triplets(dense.nrows(), dense.ncols(), &triplets).map_err(|e| {
-        BasisError::SparseCreation(format!(
-            "failed to convert tensor marginal design to sparse form: {e:?}"
-        ))
-    })
-}
-
 /// One margin's factors in the te and t2 tensor penalties. Every factor is a
 /// functional of the margin's functions, never of its coefficients (SPEC rule 5).
 struct TensorMarginSeparableFactors {
@@ -6483,18 +6465,10 @@ pub(crate) fn build_tensor_bspline_basis(
         // marginal cache used by `tensor_product_design_from_marginals`
         // and `TensorProductDesignOperator`.
         let dense_marginal = built.design.to_dense();
-        let sparse_view: Option<SparseColMat<usize, f64>> = match built.design.as_sparse() {
-            Some(sd) => {
-                let inner: &SparseColMat<usize, f64> = sd;
-                Some(inner.clone())
-            }
-            None => match (&marginalspec.knotspec, marginal_periodic) {
-                (BSplineKnotSpec::PeriodicUniform { .. }, _) | (_, Some(_)) => {
-                    Some(dense_local_margin_to_sparse(&dense_marginal)?)
-                }
-                _ => None,
-            },
-        };
+        let sparse_view = built.design.as_sparse().map(|sparse| {
+            let inner: &SparseColMat<usize, f64> = sparse;
+            inner.clone()
+        });
         marginal_sparse.push(sparse_view);
         marginal_designs.push(dense_marginal);
         // A periodic margin carries the plain derivative roughness `∮(f^{(m)})²`,

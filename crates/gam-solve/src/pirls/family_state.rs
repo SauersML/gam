@@ -237,7 +237,7 @@ pub(crate) fn certify_responses(
     Ok(())
 }
 
-/// Certify a whole count response against [`gam_spec::is_count_value`]. The
+/// Certify a whole count response against [`gam_problem::is_count_value`]. The
 /// message is untyped so that callers in other crates wrap it in their own error.
 pub fn certify_count_responses(
     y: &ArrayView1<'_, f64>,
@@ -245,8 +245,8 @@ pub fn certify_count_responses(
     family: &str,
 ) -> Result<(), String> {
     let contract =
-        format!("{family} response requires {}", gam_spec::COUNT_RESPONSE_SUPPORT_REQUIREMENT);
-    certify_responses(y, weights, &contract, gam_spec::is_count_value)
+        format!("{family} response requires {}", gam_problem::COUNT_RESPONSE_SUPPORT_REQUIREMENT);
+    certify_responses(y, weights, &contract, gam_problem::is_count_value)
 }
 
 #[inline]

@@ -171,7 +171,7 @@ pub(crate) fn certify_edm_response(
 ) -> Result<(), EstimationError> {
     let (in_support, quantity) = match variance {
         EdmVariance::Gaussian => (y.is_finite(), "Gaussian response"),
-        EdmVariance::Poisson => (gam_spec::is_poisson_response(y), "Poisson response"),
+        EdmVariance::Poisson => (gam_problem::is_poisson_response(y), "Poisson response"),
         EdmVariance::Gamma => (y.is_finite() && y > 0.0, "Gamma response"),
         EdmVariance::InverseGaussian => (y.is_finite() && y > 0.0, "inverse-Gaussian response"),
         EdmVariance::Bernoulli => ((0.0..=1.0).contains(&y), "binomial response"),

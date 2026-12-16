@@ -2486,7 +2486,7 @@ pub(crate) fn fit_binomial_mean_wiggle(
     // fit is still binomial with this resolved inverse link. Persist that
     // authority at the producer so every caller retains the response scale
     // after the joint mean/warp refit (issue #2748).
-    let likelihood_family = gam_spec::inverse_link_to_binomial_spec(&spec.link_kind)
+    let likelihood_family = gam_problem::inverse_link_to_binomial_spec(&spec.link_kind)
         .map_err(|err| err.to_string())?;
 
     let family = BinomialMeanWiggleFamily {
@@ -4159,8 +4159,8 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
 /// refuses smooth and random-effect scale formulas), and a linear block never
 /// re-spans the constant once the intercept is gone: a pure-indicator
 /// interaction already drops its reference cell, which is exactly the σ = 1
-/// reference. An intercept-only log-σ therefore becomes a zero-width block,
-/// σ ≡ e^{offset}, which is the whole identified content of that model.
+/// reference. An intercept-only log-σ with a known, varying offset therefore
+/// becomes a zero-width block, σ = e^{offset}.
 pub(crate) fn binomial_log_sigma_gauge_spec(mut spec: TermCollectionSpec) -> TermCollectionSpec {
     spec.level = gam_terms::smooth::ModelLevel::NoIntercept;
     spec

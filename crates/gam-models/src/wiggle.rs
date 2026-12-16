@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn shipped_default_wiggle_topology_is_untouched_by_the_gauge_closure_2647() {
         let seed = Array1::linspace(0.0, 1.0, 60);
-        let cfg = gam_spec::WigglePenaltyConfig::cubic_triple_operator_default();
+        let cfg = gam_problem::WigglePenaltyConfig::cubic_triple_operator_default();
         let knots = initializewiggle_knots_from_seed(seed.view(), cfg.degree, cfg.num_internal_knots)
             .expect("knot init for the shipped default");
         let canonical = canonical_wiggle_function_penalties(

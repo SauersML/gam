@@ -815,7 +815,7 @@ fn negbin_theta_score_and_info_from_means(
             return Ok((0.0, 0.0, 0.0));
         }
         let yi = y[i];
-        if !gam_spec::is_count_value(yi) {
+        if !gam_problem::is_count_value(yi) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
@@ -896,7 +896,7 @@ pub(crate) fn negbin_theta_score_eta_gradient(
             return Ok(0.0);
         }
         let yi = y[i];
-        if !gam_spec::is_count_value(yi) {
+        if !gam_problem::is_count_value(yi) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
@@ -944,7 +944,7 @@ pub(crate) fn estimate_negbin_theta_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !gam_spec::is_count_value(y[i]) {
+        if !gam_problem::is_count_value(y[i]) {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(
                 i,
                 "negative-binomial response",
