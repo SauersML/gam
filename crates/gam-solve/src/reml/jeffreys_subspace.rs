@@ -50,6 +50,8 @@ use super::reml_outer_engine::DenseCholeskyOperator;
 use faer::Side;
 mod mixed;
 mod scalar_third;
+mod traces;
+pub use traces::{JeffreysDriftTraces, JeffreysTraceDirection};
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use ndarray::{Array1, Array2, ArrayView2};
 

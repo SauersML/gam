@@ -339,7 +339,7 @@ impl InverseDividedDifferences {
         }
     }
 
-    fn triples(&self, order: usize) -> &[f64] {
+    pub(super) fn triples(&self, order: usize) -> &[f64] {
         self.triples[order].get_or_init(|| {
             let (m, evals) = (self.m, &self.evals);
             let mut table = vec![0.0; m * m * m];
@@ -385,7 +385,7 @@ impl InverseDividedDifferences {
     }
 
     /// `inverse_difference(&[λ_a, λ_b, λ_c, λ_d], floor, 0)`.
-    fn quadruple(&self, nodes: [usize; 4]) -> f64 {
+    pub(super) fn quadruple(&self, nodes: [usize; 4]) -> f64 {
         let branch = self.pieces[nodes[0]];
         if nodes.iter().all(|&index| self.pieces[index] == branch) {
             let sign = -1.0;
@@ -534,7 +534,7 @@ fn separable_second_frechet_rows(
 }
 
 impl JeffreysHphiDriftBase {
-    fn divided_differences(&self) -> &InverseDividedDifferences {
+    pub(super) fn divided_differences(&self) -> &InverseDividedDifferences {
         self.divided_differences
             .get_or_init(|| InverseDividedDifferences::new(&self.evals, self.floor))
     }
@@ -1443,34 +1443,10 @@ impl JeffreysHphiDriftBase {
         pert_h: &Array2<f64>,
         axes: &JeffreysRotatedAxes,
     ) -> Result<Array2<f64>, String> {
-        if pert_h.dim() != (self.p, self.p) {
-            return Err("Jeffreys drift information dimension mismatch".into());
-        }
-        let e = symmetric_basis_contraction(pert_h.view(), self.ambient_eigenbasis.view());
-        let da = &axes.rows;
-        let mut dw = self.inverse_frechet_rows(&self.a_rows, &[&e], 0);
-        if self.floor_in_relative_regime {
-            let dfloor = REDUCED_INFO_RELATIVE_FLOOR * e[[self.idx_max, self.idx_max]];
-            if dfloor != 0.0 {
-                dw.scaled_add(dfloor, &self.inverse_frechet_rows(&self.a_rows, &[], 1));
-            }
-        }
-        dw += &self.inverse_frechet_rows(&da, &[], 0);
-        let mut result = (dw.dot(&self.a_rows.t()) + self.aw_rows.dot(&da.t()))
-            * (-0.5 * self.gate_weight);
-        let (g_min, g_max) =
-            conditioning_gate_weight_grad(self.evals[self.idx_min], self.evals[self.idx_max]);
-        let dg = g_min * e[[self.idx_min, self.idx_min]]
-            + g_max * e[[self.idx_max, self.idx_max]];
-        if dg != 0.0 {
-            result.scaled_add(-0.5 * dg, self.weighted_gram());
-        }
-        let mut result = result.as_standard_layout().to_owned();
-        symmetrize_contiguous(&mut result);
-        if result.iter().any(|v| !v.is_finite()) {
-            return Err("Jeffreys drift produced nonfinite curvature".into());
-        }
-        Ok(result)
+        self.perturbation_derivative_from_axis_contractions(
+            pert_h,
+            &axes.rows.dot(&self.aw_rows.t()),
+        )
     }
 
     /// The fixed ambient kernels `K_b = U·(Ψ∘Ṽ_b)·Uᵀ`, one per coefficient axis.
@@ -1508,21 +1484,12 @@ impl JeffreysHphiDriftBase {
             return Err("Jeffreys drift contraction dimension mismatch".into());
         }
         let e = symmetric_basis_contraction(pert_h.view(), self.ambient_eigenbasis.view());
-        let mut dw = self.inverse_frechet_rows(&self.a_rows, &[&e], 0);
-        if self.floor_in_relative_regime {
-            let dfloor = REDUCED_INFO_RELATIVE_FLOOR * e[[self.idx_max, self.idx_max]];
-            if dfloor != 0.0 {
-                dw.scaled_add(dfloor, &self.inverse_frechet_rows(&self.a_rows, &[], 1));
-            }
-        }
+        let channels = self.direction_channels(&e);
+        let dw = self.first_frechet_rows(&self.a_rows, &e, channels.floor_motion);
         let mut result = (dw.dot(&self.a_rows.t()) + contractions + &contractions.t())
             * (-0.5 * self.gate_weight);
-        let (g_min, g_max) =
-            conditioning_gate_weight_grad(self.evals[self.idx_min], self.evals[self.idx_max]);
-        let dg = g_min * e[[self.idx_min, self.idx_min]]
-            + g_max * e[[self.idx_max, self.idx_max]];
-        if dg != 0.0 {
-            result.scaled_add(-0.5 * dg, self.weighted_gram());
+        if channels.gate != 0.0 {
+            result.scaled_add(-0.5 * channels.gate, self.weighted_gram());
         }
         let mut result = result.as_standard_layout().to_owned();
         symmetrize_contiguous(&mut result);
@@ -1541,7 +1508,7 @@ impl JeffreysHphiDriftBase {
 
     /// Apply Df, D²f[E,.], or D³f[E,F,.] to every axis matrix.
     /// Storage stays O(p m²); the fourth-order Loewner tensor is never stored.
-    fn inverse_frechet_rows(
+    pub(super) fn inverse_frechet_rows(
         &self,
         rows: &Array2<f64>,
         directions: &[&Array2<f64>],
@@ -1680,18 +1647,8 @@ impl JeffreysHphiDriftBase {
         self.refuse_inverse_kernel_branch_boundary()?;
         let e = symmetric_basis_contraction(pert.view(), self.ambient_eigenbasis.view());
         let rows = axes.rows;
-        let (g_min, g_max) =
-            conditioning_gate_weight_grad(self.evals[self.idx_min], self.evals[self.idx_max]);
-        let min = e[[self.idx_min, self.idx_min]];
-        let max = e[[self.idx_max, self.idx_max]];
-        let floor_scale = if self.moving_relative_floor() {
-            REDUCED_INFO_RELATIVE_FLOOR
-        } else {
-            0.0
-        };
-        let floor_motion = floor_scale * max;
-        let gate = g_min * min + g_max * max;
-        let mut first = self.first_frechet_rows(&self.a_rows, &e, floor_motion);
+        let channels = self.direction_channels(&e);
+        let mut first = self.first_frechet_rows(&self.a_rows, &e, channels.floor_motion);
         first += &self.inverse_frechet_rows(&rows, &[], 0);
         let raw = (first.dot(&self.a_rows.t()) + self.aw_rows.dot(&rows.t())) * -0.5;
         Ok(JeffreysDirectionFrame {
@@ -1699,32 +1656,40 @@ impl JeffreysHphiDriftBase {
             rows,
             first,
             raw,
-            min,
-            max,
-            floor_motion,
-            gate,
+            channels,
         })
     }
 
-    /// `D² H_Φ[u,v]` closed from the two directions' frames. Only the pair's own
-    /// objects — `H_uv`, its rotated coefficient-axis derivatives and the second-order
-    /// spectral rows — are formed here.
-    pub fn mixed_perturbation_derivative_from_frames(
-        &self,
-        u: &JeffreysDirectionFrame,
-        v: &JeffreysDirectionFrame,
-        pert_uv: &Array2<f64>,
-        axes_uv: &JeffreysRotatedAxes,
-    ) -> Result<Array2<f64>, String> {
-        if pert_uv.dim() != (self.p, self.p) {
-            return Err("Jeffreys mixed drift information dimension mismatch".into());
+    /// How the direction with `e = Uᵀ H[u] U` moves the extreme eigenvalues, the floor and
+    /// the gate.
+    pub(super) fn direction_channels(&self, e: &Array2<f64>) -> DirectionChannels {
+        let (g_min, g_max) =
+            conditioning_gate_weight_grad(self.evals[self.idx_min], self.evals[self.idx_max]);
+        let (min, max) = (e[[self.idx_min, self.idx_min]], e[[self.idx_max, self.idx_max]]);
+        DirectionChannels {
+            min,
+            max,
+            floor_motion: self.floor_rate() * max,
+            gate: g_min * min + g_max * max,
         }
-        self.refuse_inverse_kernel_branch_boundary()?;
-        let e = &u.e;
-        let f = &v.e;
-        let ef = symmetric_basis_contraction(pert_uv.view(), self.ambient_eigenbasis.view());
-        let auv = &axes_uv.rows;
-        let a = &self.a_rows;
+    }
+
+    /// `∂floor/∂λ_max`.
+    fn floor_rate(&self) -> f64 {
+        if self.moving_relative_floor() {
+            REDUCED_INFO_RELATIVE_FLOOR
+        } else {
+            0.0
+        }
+    }
+
+    /// The gate's and the floor's mixed second motion along `u` and `v`, given `ef = Uᵀ H²[u, v] U`.
+    pub(super) fn mixed_channels(
+        &self,
+        (e, u): (&Array2<f64>, &DirectionChannels),
+        (f, v): (&Array2<f64>, &DirectionChannels),
+        ef: &Array2<f64>,
+    ) -> Result<(f64, f64), String> {
         let (g_min, g_max) =
             conditioning_gate_weight_grad(self.evals[self.idx_min], self.evals[self.idx_max]);
         let (g_mm, g_mx, g_xx) =
@@ -1751,38 +1716,53 @@ impl JeffreysHphiDriftBase {
             Ok(result)
         };
         let min_uv = eigen_mixed(self.idx_min, g_min != 0.0)?;
-        let moving_floor = self.moving_relative_floor();
-        let max_uv = eigen_mixed(self.idx_max, g_max != 0.0 || moving_floor)?;
-        let floor_scale = if moving_floor {
-            REDUCED_INFO_RELATIVE_FLOOR
-        } else {
-            0.0
-        };
-        let floor_uv = floor_scale * max_uv;
-        let guv = g_min * min_uv
+        let floor_rate = self.floor_rate();
+        let max_uv = eigen_mixed(self.idx_max, g_max != 0.0 || floor_rate != 0.0)?;
+        let gate_uv = g_min * min_uv
             + g_max * max_uv
             + g_mm * u.min * v.min
             + g_mx * (u.min * v.max + u.max * v.min)
             + g_xx * u.max * v.max;
+        Ok((gate_uv, floor_rate * max_uv))
+    }
+
+    /// `D² H_Φ[u,v]` closed from the two directions' frames. Only the pair's own
+    /// objects — `H_uv`, its rotated coefficient-axis derivatives and the second-order
+    /// spectral rows — are formed here.
+    pub fn mixed_perturbation_derivative_from_frames(
+        &self,
+        u: &JeffreysDirectionFrame,
+        v: &JeffreysDirectionFrame,
+        pert_uv: &Array2<f64>,
+        axes_uv: &JeffreysRotatedAxes,
+    ) -> Result<Array2<f64>, String> {
+        if pert_uv.dim() != (self.p, self.p) {
+            return Err("Jeffreys mixed drift information dimension mismatch".into());
+        }
+        self.refuse_inverse_kernel_branch_boundary()?;
+        let e = &u.e;
+        let f = &v.e;
+        let ef = symmetric_basis_contraction(pert_uv.view(), self.ambient_eigenbasis.view());
+        let auv = &axes_uv.rows;
+        let a = &self.a_rows;
+        let (guv, floor_uv) = self.mixed_channels((e, &u.channels), (f, &v.channels), &ef)?;
+        let (floor_u, floor_v) = (u.channels.floor_motion, v.channels.floor_motion);
         let mut wuv = self.inverse_frechet_rows(a, &[e, f], 0);
         wuv += &self.inverse_frechet_rows(a, &[&ef], 0);
-        if v.floor_motion != 0.0 {
-            wuv.scaled_add(v.floor_motion, &self.inverse_frechet_rows(a, &[e], 1));
+        if floor_v != 0.0 {
+            wuv.scaled_add(floor_v, &self.inverse_frechet_rows(a, &[e], 1));
         }
-        if u.floor_motion != 0.0 {
-            wuv.scaled_add(u.floor_motion, &self.inverse_frechet_rows(a, &[f], 1));
+        if floor_u != 0.0 {
+            wuv.scaled_add(floor_u, &self.inverse_frechet_rows(a, &[f], 1));
         }
-        if u.floor_motion * v.floor_motion != 0.0 {
-            wuv.scaled_add(
-                u.floor_motion * v.floor_motion,
-                &self.inverse_frechet_rows(a, &[], 2),
-            );
+        if floor_u * floor_v != 0.0 {
+            wuv.scaled_add(floor_u * floor_v, &self.inverse_frechet_rows(a, &[], 2));
         }
         if floor_uv != 0.0 {
             wuv.scaled_add(floor_uv, &self.inverse_frechet_rows(a, &[], 1));
         }
-        wuv += &self.first_frechet_rows(&v.rows, e, u.floor_motion);
-        wuv += &self.first_frechet_rows(&u.rows, f, v.floor_motion);
+        wuv += &self.first_frechet_rows(&v.rows, e, floor_u);
+        wuv += &self.first_frechet_rows(&u.rows, f, floor_v);
         wuv += &self.inverse_frechet_rows(auv, &[], 0);
         let w = &self.aw_rows;
         let raw = self.weighted_gram() * -0.5;
@@ -1791,8 +1771,8 @@ impl JeffreysHphiDriftBase {
             + v.first.dot(&u.rows.t())
             + w.dot(&auv.t()))
             * (-0.5 * self.gate_weight);
-        result.scaled_add(u.gate, &v.raw);
-        result.scaled_add(v.gate, &u.raw);
+        result.scaled_add(u.channels.gate, &v.raw);
+        result.scaled_add(v.channels.gate, &u.raw);
         result.scaled_add(guv, &raw);
         let mut result = result.as_standard_layout().to_owned();
         symmetrize_contiguous(&mut result);
@@ -1804,7 +1784,7 @@ impl JeffreysHphiDriftBase {
 
     /// `Df[A]` plus the relative-floor motion `dfloor · ∂_floor f[A]` along one
     /// direction, for every axis row.
-    fn first_frechet_rows(
+    pub(super) fn first_frechet_rows(
         &self,
         rows: &Array2<f64>,
         direction: &Array2<f64>,
@@ -1818,13 +1798,13 @@ impl JeffreysHphiDriftBase {
     }
 
     /// The relative spectral floor moves with the information along a direction.
-    fn moving_relative_floor(&self) -> bool {
+    pub(super) fn moving_relative_floor(&self) -> bool {
         self.floor_in_relative_regime
             && (self.evals.iter().any(|&x| x < self.floor)
                 || self.floor > CONDITIONING_GATE_ABSOLUTE_CLEAR)
     }
 
-    fn refuse_inverse_kernel_branch_boundary(&self) -> Result<(), String> {
+    pub(super) fn refuse_inverse_kernel_branch_boundary(&self) -> Result<(), String> {
         let cap = self.floor.max(CONDITIONING_GATE_ABSOLUTE_CLEAR);
         // `λ = 0` is no knot: the bottom saturation joins the plateau C⁴ (gam#2982).
         for &value in &self.evals {
@@ -1885,10 +1865,15 @@ pub struct JeffreysDirectionFrame {
     first: Array2<f64>,
     /// `D H_Φ_raw[u]` before the gate weight.
     raw: Array2<f64>,
+    channels: DirectionChannels,
+}
+
+/// The motion of the extreme eigenvalues, the relative floor and the gate along one direction.
+pub(super) struct DirectionChannels {
     min: f64,
     max: f64,
-    floor_motion: f64,
-    gate: f64,
+    pub(super) floor_motion: f64,
+    pub(super) gate: f64,
 }
 
 #[cfg(test)]
