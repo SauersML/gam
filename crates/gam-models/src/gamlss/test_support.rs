@@ -32,54 +32,14 @@ pub(crate) fn binomial_location_scale_nll_tower(
     d2mu_dq2: f64,
     d3mu_dq3: f64,
     link_kind: &InverseLink,
-    include_fourth: bool,
 ) -> Result<gam_math::jet_tower::Tower4<2>, String> {
-    use gam_math::jet_tower::Tower4;
-
-    binomial_location_scale_nll_in_predictors::<Tower4<2>>(
-        y,
-        weight,
-        eta_t,
-        eta_ls,
-        q_value,
-        mu,
-        dmu_dq,
-        d2mu_dq2,
-        d3mu_dq3,
-        link_kind,
-        include_fourth,
-    )
-}
-
-#[inline]
-fn binomial_location_scale_nll_in_predictors<S: JetScalar<2>>(
-    y: f64,
-    weight: f64,
-    eta_t: f64,
-    eta_ls: f64,
-    q_value: f64,
-    mu: f64,
-    dmu_dq: f64,
-    d2mu_dq2: f64,
-    d3mu_dq3: f64,
-    link_kind: &InverseLink,
-    include_fourth: bool,
-) -> Result<S, String> {
-    let q = S::variable(eta_t, 0)
-        .neg()
-        .mul(&S::variable(eta_ls, 1).scale(-1.0).exp());
+    type Tower = gam_math::jet_tower::Tower4<2>;
+    let q = Tower::variable(eta_t, 0) * -1.0 * (Tower::variable(eta_ls, 1) * -1.0).exp();
     let neg_ll =
         -super::binomial_location_scale_log_likelihood(y, weight, q_value, link_kind, mu)?;
-    let (m1, m2, m3) = super::binomial_neglog_q_derivatives_dispatch(
-        y, weight, q_value, mu, dmu_dq, d2mu_dq2, d3mu_dq3, link_kind,
-    );
-    let m4 = if include_fourth {
-        super::binomial_neglog_q_fourth_derivative_dispatch(
-            y, weight, q_value, mu, dmu_dq, d2mu_dq2, d3mu_dq3, link_kind,
-        )?
-    } else {
-        0.0
-    };
+    let jet = [mu, dmu_dq, d2mu_dq2, d3mu_dq3];
+    let [m1, m2, m3, m4] =
+        super::binomial_neglog_q_derivative_stack(y, weight, q_value, jet, link_kind, true)?;
     Ok(q.compose_unary([neg_ll, m1, m2, m3, m4]))
 }
 

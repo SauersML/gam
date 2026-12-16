@@ -183,7 +183,7 @@ impl BinomialMeanWiggleFamily {
     pub(crate) const BLOCK_WIGGLE: usize = 1;
 
     /// Derivatives one to four of a row's loss in the index, at index `q`. The
-    /// fourth is zero unless `fourth` asks for it.
+    /// fourth is there only if `fourth` asks for it.
     pub(crate) fn loss_derivatives(
         &self,
         y: f64,
@@ -193,19 +193,8 @@ impl BinomialMeanWiggleFamily {
     ) -> Result<[f64; 4], String> {
         let jet = inverse_link_jet_for_inverse_link(&self.link_kind, q)
             .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
-        let (mu, d1, d2, d3) = (jet.mu, jet.d1, jet.d2, jet.d3);
-        // `mu` goes in as it is: the dispatch is exact for every representable
-        // value in (0, 1) and handles the saturated boundary itself (#948).
-        let (m1, m2, m3) =
-            binomial_neglog_q_derivatives_dispatch(y, weight, q, mu, d1, d2, d3, &self.link_kind);
-        let m4 = if fourth {
-            binomial_neglog_q_fourth_derivative_dispatch(
-                y, weight, q, mu, d1, d2, d3, &self.link_kind,
-            )?
-        } else {
-            0.0
-        };
-        Ok([m1, m2, m3, m4])
+        let jet = [jet.mu, jet.d1, jet.d2, jet.d3];
+        binomial_neglog_q_derivative_stack(y, weight, q, jet, &self.link_kind, fourth)
     }
 
     pub(crate) fn dense_eta_design_fromspecs<'a>(

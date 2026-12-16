@@ -18,7 +18,7 @@ pub(crate) struct BinomialLocationScaleCore {
 
 impl BinomialLocationScaleCore {
     /// Derivatives one to four of row `i`'s loss in the index, at index `q`.
-    /// The fourth is zero unless `fourth` asks for it.
+    /// The fourth is there only if `fourth` asks for it.
     pub(crate) fn loss_derivatives(
         &self,
         i: usize,
@@ -28,20 +28,13 @@ impl BinomialLocationScaleCore {
         link_kind: &InverseLink,
         fourth: bool,
     ) -> Result<[f64; 4], String> {
-        let (mu, d1, d2, d3) = (
+        let jet = [
             self.mu[i],
             self.dmu_dq[i],
             self.d2mu_dq2[i],
             self.d3mu_dq3[i],
-        );
-        let (m1, m2, m3) =
-            binomial_neglog_q_derivatives_dispatch(y, weight, q, mu, d1, d2, d3, link_kind);
-        let m4 = if fourth {
-            binomial_neglog_q_fourth_derivative_dispatch(y, weight, q, mu, d1, d2, d3, link_kind)?
-        } else {
-            0.0
-        };
-        Ok([m1, m2, m3, m4])
+        ];
+        binomial_neglog_q_derivative_stack(y, weight, q, jet, link_kind, fourth)
     }
 }
 
@@ -470,15 +463,9 @@ pub(crate) fn binomial_location_scalerow(
     let jet = inverse_link_jet_for_inverse_link(link_kind, q)
         .map_err(|e| format!("location-scale inverse-link evaluation failed: {e}"))?;
     let raw_mu = jet.mu;
-    // μ is stored RAW (unclamped). The q-derivative tower built downstream
-    // (binomial_neglog_q_derivatives_dispatch et al.) is the EXACT derivative
-    // of the loss evaluated here, computed via the per-branch reciprocals in
-    // `binomial_loglik_mu_derivatives` plus the saturation guard in the
-    // `*_from_jet` consumers. Flooring μ at MIN_PROB here would replace every
-    // representable sub-MIN_PROB tail probability with a 1e-10 surrogate,
-    // corrupting the Fisher curvature throughout the saturated tail (#948).
-    // The inverse-link derivatives d1/d2/d3 carry the legitimate gradient
-    // signal and are likewise preserved.
+    // μ stays as it is, however small: the loss derivatives downstream are exact
+    // for every representable μ, and a floor would corrupt the curvature of the
+    // whole saturated tail (#948).
     let inverse_link = jet;
     let ll = binomial_location_scale_log_likelihood(y, weight, q, link_kind, raw_mu)?;
     Ok(BinomialLocationScaleRow {
@@ -1003,7 +990,7 @@ mod packed_scalar_oracle_tests {
                 y, weight, q, inv_sigma, jet.mu, jet.d1, jet.d2, jet.d3, link,
             );
             let tower = binomial_location_scale_nll_tower(
-                y, weight, eta_t, eta_ls, q, jet.mu, jet.d1, jet.d2, jet.d3, link, false,
+                y, weight, eta_t, eta_ls, q, jet.mu, jet.d1, jet.d2, jet.d3, link,
             )
             .expect("tower gradient baseline");
             for axis in 0..2 {
@@ -1045,7 +1032,6 @@ mod packed_scalar_oracle_tests {
                         jet.d2,
                         jet.d3,
                         link,
-                        false,
                     )
                     .expect("tower timing")
                     .g[0]
@@ -1216,31 +1202,11 @@ mod row_program_oracle_tests {
                     core.d2mu_dq2[i],
                     core.d3mu_dq3[i],
                     link,
-                    true,
                 )
                 .expect("row tower");
-                let (m1, m2, m3) = binomial_neglog_q_derivatives_dispatch(
-                    y[i],
-                    weights[i],
-                    core.q0[i],
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                    link,
-                );
-                let m4 = binomial_neglog_q_fourth_derivative_dispatch(
-                    y[i],
-                    weights[i],
-                    core.q0[i],
-                    core.mu[i],
-                    core.dmu_dq[i],
-                    core.d2mu_dq2[i],
-                    core.d3mu_dq3[i],
-                    link,
-                )
-                .expect("fourth loss derivative");
-                let stack = [m1, m2, m3, m4];
+                let stack = core
+                    .loss_derivatives(i, y[i], weights[i], core.q0[i], link, true)
+                    .expect("loss derivatives");
                 let u = [d_eta_t_u[i], d_eta_ls_u[i]];
                 let v = [d_eta_t_v[i], d_eta_ls_v[i]];
                 let mut tower_first = [[0.0_f64; 2]; 2];
@@ -1318,27 +1284,9 @@ mod row_program_oracle_tests {
         let core = binomial_location_scale_core(&y, &weights, &eta_t, &eta_ls, None, &link)
             .expect("core");
         let inv_sigma = core.sigma[0].recip();
-        let (m1, m2, m3) = binomial_neglog_q_derivatives_dispatch(
-            y[0],
-            weights[0],
-            core.q0[0],
-            core.mu[0],
-            core.dmu_dq[0],
-            core.d2mu_dq2[0],
-            core.d3mu_dq3[0],
-            &link,
-        );
-        let m4 = binomial_neglog_q_fourth_derivative_dispatch(
-            y[0],
-            weights[0],
-            core.q0[0],
-            core.mu[0],
-            core.dmu_dq[0],
-            core.d2mu_dq2[0],
-            core.d3mu_dq3[0],
-            &link,
-        )
-        .expect("fourth loss derivative");
+        let stack = core
+            .loss_derivatives(0, y[0], weights[0], core.q0[0], &link, true)
+            .expect("loss derivatives");
         let hessian = binomial_location_scale_row_hessian(
             y[0],
             weights[0],
@@ -1350,8 +1298,7 @@ mod row_program_oracle_tests {
             core.d3mu_dq3[0],
             &link,
         );
-        let majorant =
-            product_majorant([m1, m2, m3, m4], core.q0[0], inv_sigma, [0.0; 2], [0.0; 2]);
+        let majorant = product_majorant(stack, core.q0[0], inv_sigma, [0.0; 2], [0.0; 2]);
         let channel = hessian[0][0];
         assert!(
             channel.abs() > 1.0e6 * 256.0 * f64::EPSILON * majorant,

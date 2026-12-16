@@ -12,14 +12,7 @@
 use super::*;
 // Helpers exercised only by these tests; imported here (not at module scope)
 // so they are not flagged unused in a non-test `--lib` build.
-use super::binomial_q_derivs::{
-    binomial_neglog_q_derivatives_cloglog_closed_form,
-    binomial_neglog_q_derivatives_logit_closed_form,
-    binomial_neglog_q_derivatives_probit_closed_form,
-    binomial_neglog_q_fourth_derivative_cloglog_closed_form,
-    binomial_neglog_q_fourth_derivative_logit_closed_form,
-    binomial_neglog_q_fourth_derivative_probit_closed_form,
-};
+use super::binomial_q_derivs::{cloglog_stack, logit_stack, probit_stack};
 use super::dispersion_family::dispersion_row_kernel;
 
 use super::test_support::{binomial_location_scale_nll_tower, dispersion_tweedie_nll_generic};
@@ -237,7 +230,6 @@ pub(crate) fn binomial_location_scale_joint_hessian_matches_single_sourced_tower
                 jet.d2,
                 jet.d3,
                 &link,
-                true,
             )
             .expect("row tower");
 
@@ -551,13 +543,9 @@ pub(crate) fn gaussian_row_score_ls_carries_logb_chain_rule_factor() {
 
 #[test]
 pub(crate) fn cloglog_binomial_right_tail_derivatives_stay_finite() {
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_cloglog_closed_form(1.0, 1.0, 1000.0);
-    let m4 = binomial_neglog_q_fourth_derivative_cloglog_closed_form(1.0, 1.0, 300.0);
-
-    assert_eq!(m1, 0.0);
-    assert_eq!(m2, 0.0);
-    assert_eq!(m3, 0.0);
-    assert_eq!(m4, 0.0);
+    for q in [300.0, 1000.0] {
+        assert_eq!(cloglog_stack(1.0, 1.0, q), [0.0; 4], "q={q}");
+    }
 }
 
 #[test]
@@ -566,8 +554,7 @@ pub(crate) fn cloglog_binomial_fractional_right_tail_keeps_y0_branch() {
     let weight = 2.0;
     let q = 300.0;
     let expected = weight * (1.0 - y) * q.exp();
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_cloglog_closed_form(y, weight, q);
-    let m4 = binomial_neglog_q_fourth_derivative_cloglog_closed_form(y, weight, q);
+    let [m1, m2, m3, m4] = cloglog_stack(y, weight, q);
 
     assert!(m1.is_finite());
     assert!(m2.is_finite());
@@ -590,8 +577,7 @@ pub(crate) fn logit_binomial_tail_derivatives_are_exact_not_clipped() {
     let denom = 1.0 + t;
     let s_exact = t / (denom * denom);
 
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_logit_closed_form(1.0, 1.0, q);
-    let m4 = binomial_neglog_q_fourth_derivative_logit_closed_form(1.0, 1.0, q);
+    let [m1, m2, m3, m4] = logit_stack(1.0, 1.0, q);
 
     // The clipped surrogate would have reported ~1e-10; the exact value is
     // ~1.9e-22, twelve orders of magnitude smaller.
@@ -621,8 +607,7 @@ pub(crate) fn logit_binomial_tail_derivatives_are_exact_not_clipped() {
 #[test]
 pub(crate) fn probit_binomial_incompatible_tail_keeps_mills_score() {
     let q = 40.0;
-    let (m1, m2, m3) = binomial_neglog_q_derivatives_probit_closed_form(0.0, 1.0, q);
-    let m4 = binomial_neglog_q_fourth_derivative_probit_closed_form(0.0, 1.0, q);
+    let [m1, m2, m3, m4] = probit_stack(0.0, 1.0, q);
 
     assert!(
         m1 > 39.0 && m1 < 41.0,
