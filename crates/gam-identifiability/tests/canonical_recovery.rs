@@ -330,7 +330,6 @@ fn converged_drift_ranks_penalty_covered_aliases_with_the_pilot_audit_2627() {
         "the channel-aware pilot must drop the design-structural alias"
     );
     assert!(!canonical.audit.fatal, "the penalty covers each alias");
-    let beta_pilot = vec![0.0; 8];
     let beta_current: Vec<f64> = (0..8).map(|index| 0.25 + 0.1 * index as f64).collect();
     let flat_audit = audit_identifiability_at(
         &specs,
@@ -402,8 +401,6 @@ fn converged_drift_refuses_a_direction_lost_at_convergence_2627() {
         canonical.audit.dropped_columns.is_empty(),
         "the pilot identifies every column"
     );
-    let beta_pilot = vec![0.0; 6];
-    let beta_current = vec![0.5; 6];
     let verdict = converged_channel_aware_verdict(
         &specs,
         &canonical,
@@ -447,8 +444,6 @@ fn converged_drift_refuses_a_fatal_alias_at_convergence_2627() {
     .expect("independent unpenalized columns canonicalize");
     assert!(canonical.used_channel_aware_audit);
     assert!(!canonical.audit.fatal, "the pilot has no alias");
-    let beta_pilot = vec![0.0; 4];
-    let beta_current = vec![0.5; 4];
     let verdict = converged_channel_aware_verdict(
         &specs,
         &canonical,
@@ -515,8 +510,6 @@ fn converged_verdict_accepts_a_representative_swap_and_refuses_a_gauge_loss_2627
     let scales = vec![vec![1.0; 2]; 3];
     let pilot = operating_point(scales.clone(), false);
     let converged = operating_point(scales, true);
-    let beta_pilot = vec![0.0; 6];
-    let beta_current = vec![0.5; 6];
     let drops = |audit: &IdentifiabilityAudit| {
         audit
             .dropped_columns
@@ -631,8 +624,6 @@ fn converged_verdict_accepts_a_recovery_the_identity_gauge_ran_3304() {
     );
     let pilot = operating_point(vec![vec![1.0; 2], vec![1.0, 0.0]], false);
     let converged = operating_point(vec![vec![1.0; 2], vec![1.0; 2]], false);
-    let beta_pilot = vec![0.0; 4];
-    let beta_current = vec![0.5; 4];
     let verdict_under = |coordinates: &[CoefficientCoordinate]| {
         let canonical = canonicalize_for_identifiability_with_operating_scalars(
             &specs,
