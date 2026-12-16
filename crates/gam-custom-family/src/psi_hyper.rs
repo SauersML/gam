@@ -361,7 +361,7 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         certify_inner_mode(&eval_options, &inner, rho_current.len(), psi_dim)?;
         Ok(inner)
     };
-    let price = |inner: BlockwiseInnerResult| {
+    let price = |inner: BlockwiseInnerResult, eval_mode: EvalMode| {
         evaluate_custom_family_hyper_internal_shared(
             family,
             specs,
@@ -379,7 +379,9 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         evaluation,
         start: selected_candidate,
         refusals,
-    } = evaluate_lowest_mode(family, rho_current, &starts, 0, certify, price)?;
+    } = evaluate_lowest_mode(
+        family, specs, rho_current, &starts, 0, eval_mode, certify, price,
+    )?;
 
     if !matches!(eval_mode, EvalMode::ValueOnly) {
         validate_requested_best_mode_derivatives(

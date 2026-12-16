@@ -692,6 +692,7 @@ fn published_evidence_2954(
     capture::CertificateEvidence {
         quadrature: None,
         missing_curvature: Default::default(),
+        likelier_optimum: None,
         parts: vec![capture::RhoGradientParts {
             index: 0,
             lambda: 0.5f64.exp(),

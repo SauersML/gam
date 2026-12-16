@@ -133,7 +133,8 @@ impl FaceModel {
 
     /// `H + λD` is strictly convex once λ clears the most negative curvature. It
     /// clears it by that curvature's own size, or by the spectrum's resolution if
-    /// that is larger, so the step stays bounded at any radius. The length of its
+    /// that is larger, so the step stays bounded at any radius. A curvature resolved
+    /// as positive needs no λ, however weak it is. The length of the
     /// constrained minimizer falls as λ grows, because δ = 0 is feasible. The
     /// right-hand side is the full one: a wall is left only when that pays for its
     /// multiplier. The rows the step ends on come with it.
@@ -152,7 +153,11 @@ impl FaceModel {
             .fold(f64::INFINITY, f64::min);
         let scale = self.spectrum.median_identified_curvature();
         let clearance = self.spectrum.negative_curvature_fill_bar().max(-lowest);
-        let mut shift = free_shift.max(clearance - lowest);
+        let mut shift = if lowest > self.spectrum.numerical_floor {
+            free_shift
+        } else {
+            free_shift.max(clearance - lowest)
+        };
         let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
         let mut active = self.pinned.clone();
@@ -486,15 +491,17 @@ mod tests {
     #[test]
     fn meeting_a_wall_does_not_stiffen_a_weak_mode_2714() {
         let set = walls(array![[-1.0, 0.0]], array![-0.5]);
-        let (_, step) = solve(
-            &array![[2.0, 0.0], [0.0, 1e-6]],
-            &array![4.0, 1e-6],
-            &Array1::ones(2),
-            &Array1::zeros(2),
-            &set,
-            100.0,
-        );
-        assert_close(&step, &[0.5, 1.0], 1e-6);
+        for weak in [1e-6, 1e-12] {
+            let (_, step) = solve(
+                &array![[2.0, 0.0], [0.0, weak]],
+                &array![4.0, weak],
+                &Array1::ones(2),
+                &Array1::zeros(2),
+                &set,
+                100.0,
+            );
+            assert_close(&step, &[0.5, 1.0], 1e-6);
+        }
     }
 
     /// Three independent walls are met in one step while a fourth stays pinned.
