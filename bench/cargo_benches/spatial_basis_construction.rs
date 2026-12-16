@@ -34,7 +34,7 @@ fn bench_spatial_basis_construction(c: &mut Criterion) {
             identifiability: MaternIdentifiability::None,
             aniso_log_scales: Some(vec![0.15, -0.05, 0.0]),
         };
-        b.iter(|| black_box(build_matern_basis(data.view(), &spec).unwrap()));
+        b.iter(|| black_box(build_matern_basis(data.view(), &spec).expect("basis")));
     });
 
     c.bench_function("duchon_basis_design_kernel_large_nk", |b| {
@@ -50,7 +50,7 @@ fn bench_spatial_basis_construction(c: &mut Criterion) {
             periodic: None,
             boundary: OneDimensionalBoundary::Open,
         };
-        b.iter(|| black_box(build_duchon_basis(data.view(), &spec).unwrap()));
+        b.iter(|| black_box(build_duchon_basis(data.view(), &spec).expect("basis")));
     });
 
     c.bench_function("thin_plate_basis_design_kernel_large_nk", |b| {
@@ -62,7 +62,7 @@ fn bench_spatial_basis_construction(c: &mut Criterion) {
             identifiability: Default::default(),
             radial_reparam: None,
         };
-        b.iter(|| black_box(build_thin_plate_basis(data.view(), &spec).unwrap()));
+        b.iter(|| black_box(build_thin_plate_basis(data.view(), &spec).expect("basis")));
     });
 }
 

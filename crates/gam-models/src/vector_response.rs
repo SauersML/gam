@@ -518,9 +518,7 @@ mod tests {
     use super::*;
     use ndarray::Array2;
 
-    // Macro (not fn) so the assertion / panic tokens are inlined into each
-    // caller's test body, satisfying the build.rs scanner that looks for
-    // `assert!(` / `panic!(` directly in the `#[test]` function.
+    // A macro, so that a failure reports the line of the calling test.
     macro_rules! expect_invalid_input {
         ($result:expr, $needle:expr $(,)?) => {{
             let needle: &str = $needle;

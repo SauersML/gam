@@ -19,5 +19,5 @@ wide = "1.5"
 [dev-dependencies]
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

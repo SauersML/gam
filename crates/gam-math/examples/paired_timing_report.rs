@@ -108,7 +108,7 @@ fn main() {
             canonical_bundle4(x).iter().sum()
         }),
     );
-    println!("{}", timing.summary("compiled_bundle4", "nine_top_channels"));
+    eprintln!("{}", timing.summary("compiled_bundle4", "nine_top_channels"));
     // The two contracts a gate can carry, printed the way a gate prints them.
     let mut gate = SpeedGate::open("PAIRED-TIMING-REPORT");
     gate.faster("order=4 bundle", &timing, "compiled_bundle4", "nine_top_channels");

@@ -104,7 +104,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -377,7 +377,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -426,7 +426,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -473,7 +473,7 @@ jobs:
       - name: Checkout for figure generation
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
           # The aggregate job executes the workflow helper and a repository-local
           # publishing action. Keep its sparse dependency closure explicit: a
           # bench-only checkout makes both paths disappear before they are used.

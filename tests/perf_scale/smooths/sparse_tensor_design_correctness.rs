@@ -38,7 +38,7 @@ use rand_distr::{Distribution, Normal, Uniform};
 use std::f64::consts::TAU;
 
 fn random_beta(rng: &mut StdRng, p: usize) -> Array1<f64> {
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = Normal::new(0.0, 1.0).expect("valid distribution");
     Array1::from_iter((0..p).map(|_| normal.sample(rng)))
 }
 

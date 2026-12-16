@@ -106,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
 
       - name: Install pinned Rust toolchain
         # A moving nightly changes rustc's content hash every day and therefore

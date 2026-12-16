@@ -61,12 +61,6 @@ says a principal-manifold / SAE / SAE-manifold engine needs:
   penalizing latent-axis correlations; pair it with ARD so pruned axes
   are identifiable.
 
-The generated :data:`PENALTY_MANIFEST` may include engine penalty kinds before
-this module binds a top-level Python wrapper for them. In this source tree the
-manifest records ``decoder_incoherence`` /
-``DecoderIncoherencePenalty`` engine support, while this module exposes only
-the wrapper names listed in :data:`__all__`.
-
 All analytic penalties compose with the existing smoothness penalty (`S(ρ)`),
 they slot into the same REML outer loop, and their weights are
 "just another hyperparameter" to that loop. Pass `weight="auto"`
@@ -82,12 +76,10 @@ from typing import Any, TypeAlias
 
 import numpy as np
 
-from ._penalties_manifest import PENALTY_MANIFEST
 from ._binding import rust_module as _rust_module
 from ._protocol import PenaltyDescriptor
 
 __all__ = [
-    "PENALTY_MANIFEST",
     "AnalyticPenaltyKind",
     "IsometryPenalty",
     "SparsityPenalty",
