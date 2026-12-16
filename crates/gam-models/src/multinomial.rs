@@ -2964,6 +2964,16 @@ pub struct MultinomialModelEnvelope {
     pub saved: MultinomialSavedModel,
 }
 
+/// Whether `bytes` are a saved multinomial model, by the document's class tag.
+pub fn is_saved_multinomial(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Tag {
+        model_class: Option<String>,
+    }
+    serde_json::from_slice::<Tag>(bytes)
+        .is_ok_and(|tag| tag.model_class.as_deref() == Some(MULTINOMIAL_MODEL_CLASS))
+}
+
 impl MultinomialModelEnvelope {
     /// Wrap a fitted model with the canonical `model_class` tag.
     pub fn new(saved: MultinomialSavedModel) -> Result<Self, EstimationError> {
@@ -2973,16 +2983,6 @@ impl MultinomialModelEnvelope {
             format_version: MULTINOMIAL_MODEL_FORMAT_VERSION,
             saved,
         })
-    }
-
-    /// Whether `bytes` hold a multinomial model, read from its `model_class` alone.
-    pub fn is_payload(bytes: &[u8]) -> bool {
-        #[derive(Deserialize)]
-        struct ModelClass {
-            model_class: String,
-        }
-        serde_json::from_slice::<ModelClass>(bytes)
-            .is_ok_and(|header| header.model_class == MULTINOMIAL_MODEL_CLASS)
     }
 
     /// Serialize to the canonical JSON byte payload.

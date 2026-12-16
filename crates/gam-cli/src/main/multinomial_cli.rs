@@ -2,14 +2,15 @@ use super::*;
 
 use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialModelEnvelope, MultinomialPredictionIntervals,
-    MultinomialSavedModel, fit_penalized_multinomial_formula, predict_multinomial_formula,
-    predict_multinomial_formula_with_intervals, predict_multinomial_formula_with_intervals_in_mode,
+    MultinomialSavedModel, fit_penalized_multinomial_formula, is_saved_multinomial,
+    predict_multinomial_formula, predict_multinomial_formula_with_intervals,
+    predict_multinomial_formula_with_intervals_in_mode,
 };
 
 /// Whether the file at `path` holds a multinomial model, read from its `model_class` alone. A file
 /// that cannot be read or parsed answers `false`: the caller's own load reports the real error.
 pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| MultinomialModelEnvelope::is_payload(&bytes))
+    std::fs::read(path).is_ok_and(|bytes| is_saved_multinomial(&bytes))
 }
 
 /// Reject a multinomial model at the entry of a post-fit command that has no

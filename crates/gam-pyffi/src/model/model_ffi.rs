@@ -1097,7 +1097,7 @@ fn saved_model_kind(model_bytes: Vec<u8>) -> String {
     {
         return kind;
     }
-    if gam::families::multinomial::MultinomialModelEnvelope::is_payload(&model_bytes) {
+    if gam::families::multinomial::is_saved_multinomial(&model_bytes) {
         return "multinomial".to_string();
     }
     #[derive(Deserialize)]
