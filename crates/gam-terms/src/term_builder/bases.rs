@@ -108,12 +108,11 @@ pub(crate) fn build_smooth_basis(
     cols: &[usize],
     options: &BTreeMap<String, String>,
     ds: &Dataset,
+    default_size: DefaultSize,
     notes: &mut dyn FitNoteSink,
 ) -> Result<SmoothBasisSpec, String> {
     crate::removed_spellings::reject_removed_smooth_spellings("s", options)?;
-    let sizing_rows =
-        option_usize(options, DEFAULT_SIZING_ROWS_OPTION)?.unwrap_or(ds.values.nrows());
-    let smooth = Smooth { kind, vars, cols, options, ds, sizing_rows };
+    let smooth = Smooth { kind, vars, cols, options, ds, default_size };
     let basis = smooth_basis_name(kind, cols.len(), options);
     smooth.refuse_constant_coordinates(basis == "sphere")?;
     match basis.as_str() {
@@ -146,9 +145,7 @@ struct Smooth<'a> {
     cols: &'a [usize],
     options: &'a BTreeMap<String, String>,
     ds: &'a Dataset,
-    /// The rows a default size is chosen for: those of the smallest level under a
-    /// factor `by=`.
-    sizing_rows: usize,
+    default_size: DefaultSize,
 }
 
 /// The size of an open spline and the derivative its penalty takes.
@@ -182,6 +179,11 @@ impl Smooth<'_> {
             ))
             .to_string()),
         }
+    }
+
+    /// A default number of centers, under the cap of a secondary predictor.
+    fn capped(&self, centers: usize) -> usize {
+        self.default_size.center_cap.map_or(centers, |cap| centers.min(cap))
     }
 
     fn double_penalty(&self) -> Result<bool, String> {
@@ -528,7 +530,7 @@ impl Smooth<'_> {
         let penalty_orders = parse_per_margin(options, "penalty_order", dim, whole_number)?;
         let requested_k = parse_per_margin(options, "k", dim, whole_number)?;
         let default_k =
-            default_tensor_margin_sizes(self.ds.values.view(), self.cols, self.sizing_rows);
+            default_tensor_margin_sizes(self.ds.values.view(), self.cols, self.default_size.rows);
         let inferred = requested_k.iter().all(Option::is_none);
         if inferred {
             notes.inform(format!(
@@ -681,7 +683,7 @@ impl Smooth<'_> {
 
     /// The generic number of centers of a smooth of this many variables.
     fn default_centers(&self) -> usize {
-        default_num_centers(self.sizing_rows, self.dim())
+        default_num_centers(self.default_size.rows, self.dim())
     }
 
     /// The least centers of a radial smooth of one variable: the size `s(x)` has on the
@@ -752,7 +754,7 @@ impl Smooth<'_> {
     fn thin_plate(&self) -> Result<SmoothBasisSpec, String> {
         self.refuse_wrap("tps")?;
         validate_known_options("tps", self.options, THINPLATE_SMOOTH_OPTION_KEYS)?;
-        let default = cap_default_spatial_centers(self.options, self.default_centers())?;
+        let default = self.capped(self.default_centers());
         Ok(SmoothBasisSpec::ThinPlate {
             feature_cols: self.cols.to_vec(),
             spec: ThinPlateBasisSpec {
@@ -848,7 +850,7 @@ impl Smooth<'_> {
             (None, Some(k)) => (1..=SPHERICAL_HARMONIC_MAX_DEGREE)
                 .find(|degree| degree * (degree + 2) >= k)
                 .unwrap_or(k),
-            (None, None) => provisioned_spherical_harmonic_degree(self.sizing_rows),
+            (None, None) => provisioned_spherical_harmonic_degree(self.default_size.rows),
         };
         if (1..=SPHERICAL_HARMONIC_MAX_DEGREE).contains(&degree) {
             return Ok(degree);
@@ -920,7 +922,7 @@ impl Smooth<'_> {
         self.refuse_wrap("matern")?;
         validate_known_options("matern", options, MATERN_SMOOTH_OPTION_KEYS)?;
         let default = default_matern_center_count(
-            self.sizing_rows,
+            self.default_size.rows,
             self.dim(),
             self.default_centers(),
             self.univariate_floor(),
@@ -944,7 +946,7 @@ impl Smooth<'_> {
         Ok(SmoothBasisSpec::Matern {
             feature_cols: self.cols.to_vec(),
             spec: MaternBasisSpec {
-                center_strategy: self.centers(cap_default_spatial_centers(options, default)?, 1)?,
+                center_strategy: self.centers(self.capped(default), 1)?,
                 periodic: None,
                 length_scale: length_scale
                     .map_or_else(MaternLengthScale::auto, MaternLengthScale::fixed),
@@ -1006,8 +1008,8 @@ impl Smooth<'_> {
             Some(rank) => self.default_centers().max(rank),
             None => {
                 let floor = self.univariate_floor();
-                let default = default_duchon_center_count(self.sizing_rows, dim, polynomials, floor);
-                cap_default_spatial_centers(options, default)?
+                let rows = self.default_size.rows;
+                self.capped(default_duchon_center_count(rows, dim, polynomials, floor))
             }
         };
         let centers = parse_countwith_basis_alias(options, "centers", default)?;

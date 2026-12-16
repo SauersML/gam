@@ -627,6 +627,10 @@ pub enum ParsedTerm {
         vars: Vec<String>,
         kind: SmoothKind,
         options: BTreeMap<String, String>,
+        /// The most centers a radial basis gets by default. The formula has no say in it:
+        /// a fit sets it on the smooths of a secondary predictor (#501), and may still
+        /// reduce the capped number.
+        center_cap: Option<usize>,
     },
     /// Wilkinson-Rogers interaction term `a:b[:c...]`.
     ///
@@ -1514,6 +1518,7 @@ fn parse_smooth(
         vars,
         kind,
         options,
+        center_cap: None,
     })
 }
 

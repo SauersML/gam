@@ -338,36 +338,33 @@ fn encoded_levels_for_column(ds: &Dataset, col: usize) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// The rows a default basis size is chosen for. Each level of a factor `by=` has a
-/// curve of its own, fitted to its own rows, so the default is that of the smallest
-/// level. Sized for all rows, a thin plate got half as many centers as a level has rows,
-/// and no smoothing parameter could make up for it (#1561).
-const DEFAULT_SIZING_ROWS_OPTION: &str = "__default_sizing_rows";
-
-fn min_categorical_by_level_rows(ds: &Dataset, by_col: usize) -> Option<usize> {
-    let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
-    for value in ds.values.column(by_col) {
-        if value.is_finite() {
-            *counts
-                .entry(gam_data::canonical_level_bits(*value))
-                .or_insert(0) += 1;
-        }
-    }
-    counts.values().copied().min()
+/// What the default size of a smooth is chosen by.
+#[derive(Clone, Copy)]
+pub(crate) struct DefaultSize {
+    /// The rows a curve is fitted to. Each level of a factor `by=` has a curve of its own,
+    /// so these are the rows of the smallest level. Sized for all rows, a thin plate got half
+    /// as many centers as a level has rows, and no smoothing parameter could make up for it
+    /// (#1561).
+    pub(crate) rows: usize,
+    /// The most centers of a radial smooth in a secondary predictor
+    /// ([`ParsedTerm::Smooth`]).
+    pub(crate) center_cap: Option<usize>,
 }
 
-/// Sets [`DEFAULT_SIZING_ROWS_OPTION`] when the `by=` column is a factor.
-fn inject_by_level_sizing_rows(
-    inner_options: &mut BTreeMap<String, String>,
-    ds: &Dataset,
-    by_col: usize,
-) {
-    if matches!(
-        ds.column_kinds.get(by_col).copied(),
-        Some(ColumnKindTag::Categorical)
-    ) && let Some(min_rows) = min_categorical_by_level_rows(ds, by_col)
-    {
-        inner_options.insert(DEFAULT_SIZING_ROWS_OPTION.to_string(), min_rows.to_string());
+impl DefaultSize {
+    /// For a smooth of the rows of `ds`, multiplied by the column `by` if there is one.
+    pub(crate) fn of(ds: &Dataset, by: Option<usize>) -> Self {
+        let factor = by.filter(|col| {
+            matches!(ds.column_kinds.get(*col), Some(ColumnKindTag::Categorical))
+        });
+        let smallest_level = factor.and_then(|col| {
+            let mut counts = BTreeMap::<u64, usize>::new();
+            for value in ds.values.column(col).iter().filter(|value| value.is_finite()) {
+                *counts.entry(gam_data::canonical_level_bits(*value)).or_insert(0) += 1;
+            }
+            counts.into_values().min()
+        });
+        Self { rows: smallest_level.unwrap_or(ds.values.nrows()), center_cap: None }
     }
 }
 
@@ -583,6 +580,7 @@ pub fn build_termspec(
                 vars,
                 kind,
                 options,
+                center_cap,
             } => {
                 let by = match options.get("by") {
                     Some(name) => {
@@ -603,9 +601,6 @@ pub fn build_termspec(
                 if let Some(raw) = &shape {
                     default_shaped_tensor_margins(*kind, vars.len(), raw, &mut inner_options);
                 }
-                if let Some((_, by_col, _)) = by {
-                    inject_by_level_sizing_rows(&mut inner_options, ds, by_col);
-                }
                 reject_categorical_smooth_coordinates(
                     label,
                     *kind,
@@ -620,6 +615,10 @@ pub fn build_termspec(
                     &cols,
                     &inner_options,
                     ds,
+                    DefaultSize {
+                        center_cap: *center_cap,
+                        ..DefaultSize::of(ds, by.map(|(_, col, _)| col))
+                    },
                     inference_notes,
                 )
                 // Name the term: an option error ("penalty_order=3 exceeds
@@ -1880,15 +1879,6 @@ fn resolve_nonperiodic_bspline_knotspec(
     }
 }
 
-/// What the options the pipeline itself adds to a term start with. No basis lists
-/// them, and [`validate_known_options`] passes over them.
-pub(crate) const ENGINE_OPTION_PREFIX: &str = "__";
-
-/// Whether `key` belongs to the engine-injected option namespace.
-pub(crate) fn is_engine_option(key: &str) -> bool {
-    key.starts_with(ENGINE_OPTION_PREFIX)
-}
-
 pub(crate) fn validate_known_options(
     term_name: &str,
     options: &BTreeMap<String, String>,
@@ -1896,9 +1886,6 @@ pub(crate) fn validate_known_options(
 ) -> Result<(), String> {
     let known_set: std::collections::BTreeSet<&&str> = known.iter().collect();
     for key in options.keys() {
-        if is_engine_option(key) {
-            continue;
-        }
         if !known_set.contains(&key.as_str()) {
             // Suggest near-matches (substring or shared prefix ≥ 3).
             let key_l = key.to_ascii_lowercase();
@@ -1939,21 +1926,6 @@ pub(crate) fn validate_known_options(
         }
     }
     Ok(())
-}
-
-/// Caps the default number of centers in a secondary predictor (#501). It is not a
-/// count of the formula's, so the fit may still reduce the capped default.
-pub const SECONDARY_CENTER_CAP_OPTION: &str = "__secondary_center_cap";
-
-/// A default number of centers under the cap of a secondary predictor, if there is one.
-pub(crate) fn cap_default_spatial_centers(
-    options: &BTreeMap<String, String>,
-    default_count: usize,
-) -> Result<usize, String> {
-    Ok(match option_usize(options, SECONDARY_CENTER_CAP_OPTION)? {
-        Some(cap) => default_count.min(cap),
-        None => default_count,
-    })
 }
 
 /// Centers of a default Matern smooth. One of a single variable gets no fewer functions

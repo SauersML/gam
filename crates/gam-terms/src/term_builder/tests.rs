@@ -373,6 +373,7 @@ fn build_two_dimensional_spatial_basis(
         &[1, 2],
         &options,
         ds,
+        DefaultSize::of(ds, None),
         &mut notes,
     )
     .unwrap_or_else(|error| {
@@ -401,6 +402,7 @@ fn build_sphere_over_lat_lon(ds: &Dataset) -> Result<SmoothBasisSpec, String> {
         &[1, 2],
         &options,
         ds,
+        DefaultSize::of(ds, None),
         &mut notes,
     )
 }
@@ -591,6 +593,7 @@ fn default_univariate_thinplate_basis_dim_is_modest() {
         &[1],
         &options,
         &ds,
+        DefaultSize::of(&ds, None),
         &mut notes,
     )
     .expect("build default univariate tp smooth");
@@ -655,6 +658,7 @@ fn default_matern_2d_seeds_resolving_length_scale_not_overscaled_diameter() {
         &[1, 2],
         &options,
         &ds,
+        DefaultSize::of(&ds, None),
         &mut notes,
     )
     .expect("build default 2-D matern smooth");
@@ -750,6 +754,7 @@ fn matern_length_scale_provenance_drives_prebuild_kappa_locking() {
             &[1, 2],
             &options,
             &ds,
+            DefaultSize::of(&ds, None),
             &mut notes,
         )
         .expect("build Matérn provenance fixture")
@@ -811,6 +816,7 @@ fn matern_length_scale_provenance_drives_prebuild_kappa_locking() {
         &[1, 2],
         &options,
         &ds,
+        DefaultSize::of(&ds, None),
         &mut refusal_notes,
     )
     .expect_err("an explicit zero Matérn length_scale is refused");
@@ -919,41 +925,10 @@ fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
         err.contains("Valid options: ["),
         "error should list valid option names, got: {err}"
     );
-}
-
-#[test]
-fn validate_known_options_exempts_the_engine_injected_namespace() {
-    // The pipeline injects `__default_sizing_rows` (factor `by=`) and
-    // `__secondary_center_cap` (secondary-predictor parsimony) into a term's
-    // option map; neither is a user key, so no arm's whitelist has to know them
-    // and none may refuse them.
-    assert!(is_engine_option(SECONDARY_CENTER_CAP_OPTION));
-    assert!(is_engine_option(DEFAULT_SIZING_ROWS_OPTION));
-    assert!(!is_engine_option("by"));
-    for (arm, known) in [
-        ("thinplate", THINPLATE_SMOOTH_OPTION_KEYS),
-        ("matern", MATERN_SMOOTH_OPTION_KEYS),
-        ("bspline", BSPLINE_SMOOTH_OPTION_KEYS),
-        ("cyclic", CYCLIC_SMOOTH_OPTION_KEYS),
-    ] {
-        let mut options = BTreeMap::new();
-        options.insert(DEFAULT_SIZING_ROWS_OPTION.to_string(), "2".to_string());
-        options.insert(SECONDARY_CENTER_CAP_OPTION.to_string(), "12".to_string());
-        validate_known_options(arm, &options, known)
-            .unwrap_or_else(|err| panic!("{arm}: engine-injected options must pass: {err}"));
-        assert!(
-            !known.iter().any(|key| is_engine_option(key)),
-            "{arm}: an engine-injected key is not part of a user-facing vocabulary: {known:?}"
-        );
-
-        // A genuine typo is still refused, and the vocabulary shown to the user
-        // contains no engine key.
-        options.insert("lengt_scale".to_string(), "0.25".to_string());
-        let err = validate_known_options(arm, &options, known)
-            .expect_err("a misspelled user option must still be rejected");
-        assert!(err.contains("does not accept option `lengt_scale`"), "{err}");
-        assert!(!err.contains("__"), "the valid-option list advertised an engine key: {err}");
-    }
+    // No name is let through because of how it is spelled.
+    let underscored = BTreeMap::from([("__default_sizing_rows".to_string(), "2".to_string())]);
+    validate_known_options("matern", &underscored, &["centers"])
+        .expect_err("an unknown option is refused, whatever it starts with");
 }
 
 #[test]
@@ -4114,9 +4089,6 @@ fn by_level_thin_plate_sizes_default_centers_from_the_smallest_level() {
     let build_tp = |with_by: bool| -> SmoothBasisSpec {
         let mut options = BTreeMap::new();
         options.insert("bs".to_string(), "tps".to_string());
-        if with_by {
-            inject_by_level_sizing_rows(&mut options, &ds, 2);
-        }
         let mut notes = Vec::new();
         build_smooth_basis(
             SmoothKind::S,
@@ -4124,6 +4096,7 @@ fn by_level_thin_plate_sizes_default_centers_from_the_smallest_level() {
             &[1],
             &options,
             &ds,
+            DefaultSize::of(&ds, with_by.then_some(2)),
             &mut notes,
         )
         .expect("thin-plate basis builds")
@@ -4163,6 +4136,7 @@ fn by_level_thin_plate_sizes_default_centers_from_the_smallest_level() {
         &[1],
         &small_options,
         &ds_small,
+        DefaultSize::of(&ds_small, None),
         &mut notes,
     )
     .expect("small-level thin-plate basis builds");
