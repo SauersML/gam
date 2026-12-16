@@ -587,8 +587,9 @@ pub(super) trait LatentWindowFamily: Sync {
     ///   D[e_a]_i = X_iᵀ (Σ_γ (X_i e_a)_γ F_{i,γ}) X_i
     /// ```
     ///
-    /// A pass per axis would rebuild every row's jet `p` times (#2714). The lifts are held per
-    /// row and the axes reduced one at a time, so no chunk holds a `p³` accumulator.
+    /// A pass per axis would rebuild every row's jet `p` times (#2714). The lifts of one block of
+    /// rows are held at a time and the axes reduced one by one, so no chunk holds a `p³`
+    /// accumulator.
     fn joint_hessian_axes_from_primary_lifts(
         &self,
         block_states: &[ParameterBlockState],
@@ -610,38 +611,44 @@ pub(super) trait LatentWindowFamily: Sync {
                     && self.time_design(time).row(row).iter().any(|&value| value != 0.0)
             }
         };
-        let row_lifts: Vec<Vec<(usize, Array2<f64>)>> = (0..n)
-            .into_par_iter()
-            .map(|row| -> Result<Vec<(usize, Array2<f64>)>, String> {
-                if weights.at(row) == 0.0 {
-                    return Ok(Vec::new());
-                }
-                let kernel = kernels(row)?;
-                (0..LATENT_SURVIVAL_PRIMARY_DIM)
-                    .filter(|&primary| touches(row, primary))
-                    .map(|primary| {
-                        lift(row, &kernel, &primary_axis(primary)).map(|lifted| (primary, lifted))
-                    })
-                    .collect()
-            })
-            .collect::<Result<_, String>>()?;
-        (0..total)
-            .map(|axis| -> Result<Array2<f64>, String> {
+        // A row's lifts take up to 2 KB.
+        const BLOCK_ROWS: usize = 8192;
+        let mut axes = vec![Array2::<f64>::zeros((total, total)); total];
+        for start in (0..n).step_by(BLOCK_ROWS) {
+            let end = n.min(start + BLOCK_ROWS);
+            let row_lifts: Vec<Vec<(usize, Array2<f64>)>> = (start..end)
+                .into_par_iter()
+                .map(|row| -> Result<Vec<(usize, Array2<f64>)>, String> {
+                    if weights.at(row) == 0.0 {
+                        return Ok(Vec::new());
+                    }
+                    let kernel = kernels(row)?;
+                    (0..LATENT_SURVIVAL_PRIMARY_DIM)
+                        .filter(|&primary| touches(row, primary))
+                        .map(|primary| {
+                            lift(row, &kernel, &primary_axis(primary))
+                                .map(|lifted| (primary, lifted))
+                        })
+                        .collect()
+                })
+                .collect::<Result<_, String>>()?;
+            for (axis, sum) in axes.iter_mut().enumerate() {
                 let mut unit = Array1::<f64>::zeros(total);
                 unit[axis] = 1.0;
-                let sum = deterministic_latent_survival_row_reduction(
-                    n,
+                *sum += &deterministic_latent_survival_row_reduction(
+                    end - start,
                     || Array2::<f64>::zeros((total, total)),
-                    |row, acc| {
-                        if row_lifts[row].is_empty() {
+                    |offset, acc| {
+                        if row_lifts[offset].is_empty() {
                             return Ok(());
                         }
+                        let row = start + offset;
                         let direction = self.row_primary_direction_from_flat(row, &slices, &unit);
                         let mut combined = Array2::<f64>::zeros((
                             LATENT_SURVIVAL_PRIMARY_DIM,
                             LATENT_SURVIVAL_PRIMARY_DIM,
                         ));
-                        for (primary, kernel) in &row_lifts[row] {
+                        for (primary, kernel) in &row_lifts[offset] {
                             if direction[*primary] != 0.0 {
                                 combined.scaled_add(direction[*primary], kernel);
                             }
@@ -652,10 +659,12 @@ pub(super) trait LatentWindowFamily: Sync {
                     },
                     |total, chunk| *total += &chunk,
                 )?;
-                require_finite_likelihood_matrix(&sum, quantity)?;
-                Ok(sum)
-            })
-            .collect()
+            }
+        }
+        for sum in &axes {
+            require_finite_likelihood_matrix(sum, quantity)?;
+        }
+        Ok(axes)
     }
 
     /// `{D_βH[e_a]}` over every coefficient axis.
