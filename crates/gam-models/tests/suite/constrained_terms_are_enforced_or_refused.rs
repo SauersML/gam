@@ -42,9 +42,11 @@ fn family(name: &str) -> FitConfig {
 }
 
 fn survival(likelihood: &str) -> FitConfig {
+    // A location-scale fit with a constant scale has no baseline to choose.
+    let baseline = if likelihood == "location-scale" { "linear" } else { "weibull" };
     FitConfig {
         survival_likelihood: Some(likelihood.to_string()),
-        baseline_target: "weibull".to_string(),
+        baseline_target: baseline.to_string(),
         ..FitConfig::default()
     }
 }
