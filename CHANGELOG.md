@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **`matern(x1, x2)` fits many rows in half the time.** A Gaussian fit of the default size on 16
+  threads went from 90 to 46 seconds at 100,000 rows (one run each), and from 13.4 and 13.5 to
+  7.3 and 7.8 seconds at 20,000. The search for the length scale no longer rebuilds the design to
+  differentiate it, and the design's rows are factored in parallel. Matérn and thin-plate kernels
+  are now evaluated exactly in place of a fitted radial profile. The predictions moved by at most
+  2.5e-8.
+
 - **The smoothing criterion keeps every coefficient direction it can resolve.** At a very small or
   very large smoothing parameter a direction could fall below the rounding of the largest
   eigenvalue and was left out, which moved the criterion. On 300 rows with one outlier at
