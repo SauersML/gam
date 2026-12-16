@@ -18,7 +18,8 @@ use gam_linalg::faer_ndarray::FaerCholesky;
 
 /// The time and marginal coefficients of the pooled baseline. `None` when the marginal block has no
 /// intercept, the baseline is parametric or warped (its offsets already hold a trend), the time
-/// block does not reproduce a trend in `log t`, or the data hold no minimum, as without an event.
+/// block's rates have a singular Gram matrix, or the data hold no minimum, as without an event. A
+/// time block that fits `log t` poorly still gives a start, on the curve it fits.
 pub(crate) fn pooled_baseline_start(
     spec: &SurvivalMarginalSlopeTermSpec,
     marginal_design: &TermCollectionDesign,
