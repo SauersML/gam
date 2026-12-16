@@ -11,32 +11,37 @@ use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 /// What the user of a fit with a falling link is told, within its rows and beyond them.
 ///
 /// With several covariates `L` is not a function of `u` alone. Its slope is then the
-/// least-squares one over the rows.
+/// least-squares one over the rows, and the link falls on average. The slope along a single
+/// covariate says less: it divides by that covariate's share of the index, which is noise where
+/// the covariate has no effect.
 pub(super) fn falling_link_notes(
     fit: &StandardFitResult,
     weights: ArrayView1<'_, f64>,
-) -> Result<Vec<String>, String> {
+) -> Vec<String> {
     let (Some(knots), Some(degree), Some(shift)) = (
         &fit.wiggle_knots,
         fit.wiggle_degree,
         &fit.wiggle_saved_index_shift,
     ) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let [mean, warp] = fit.fit.block_states.as_slice() else {
-        return Err("a fit with a learned link has a mean block and a warp block".to_string());
+        return vec![unchecked("the fit does not have a mean block and a warp block")];
     };
     let index = &mean.eta + &fit.design.design.dot(&Array1::from(shift.clone()));
     let low = index.iter().copied().fold(f64::INFINITY, f64::min);
     let high = index.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if low >= high {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let centred = &index - weights.dot(&index) / weights.sum();
     let weighted = &centred * &weights;
     let slope = weighted.dot(&mean.eta) / weighted.dot(&centred);
 
-    let falling = falling_ranges(knots, degree, &warp.beta, slope)?;
+    let falling = match falling_ranges(knots, degree, &warp.beta, slope) {
+        Ok(falling) => falling,
+        Err(error) => return vec![unchecked(&error)],
+    };
     let between = |from: f64, to: f64| -> Vec<(f64, f64)> {
         let clipped = falling.iter().map(|range| (range.0.max(from), range.1.min(to)));
         clipped.filter(|range| range.0 < range.1).collect()
@@ -49,8 +54,8 @@ pub(super) fn falling_link_notes(
         notes.push(format!(
             "learned link: the fitted link falls where the index is {}, and {} of the {} rows \
              lie there. The index is the linear predictor the link is applied to. A link should \
-             only rise, but in that range this fit gives a lower probability to a row with a \
-             higher index.",
+             only rise, but in that range this fit gives rows with a higher index a lower \
+             probability on average.",
             in_words(&within),
             index.iter().filter(inside).count(),
             index.len(),
@@ -64,7 +69,12 @@ pub(super) fn falling_link_notes(
             in_words(&beyond),
         ));
     }
-    Ok(notes)
+    notes
+}
+
+/// This check only informs, so it never ends a fit.
+fn unchecked(reason: &str) -> String {
+    format!("learned link: it could not be checked whether the fitted link falls ({reason}).")
 }
 
 fn in_words(ranges: &[(f64, f64)]) -> String {

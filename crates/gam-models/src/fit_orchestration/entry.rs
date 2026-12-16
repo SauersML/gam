@@ -3061,8 +3061,9 @@ fn fit_materialized_once_with_notes(
         request => fit_model(request)?,
     };
     if let (FitResult::Standard(fit), Some(inputs)) = (&result, &standard_covariate_frame) {
-        let notes = super::falling_link::falling_link_notes(fit, inputs.prior_weights.view())?;
-        inference_notes.advisories.extend(notes);
+        inference_notes
+            .advisories
+            .extend(falling_link::falling_link_notes(fit, inputs.prior_weights.view()));
     }
     Ok(attach_basis_adequacy(
         result,
