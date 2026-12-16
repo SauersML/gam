@@ -129,7 +129,12 @@ use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_co
 use gam_math::gaussian_reciprocal::half_line_gaussian_log_jet;
 use gam_math::probability::standard_normal_quantile;
 use gam_math::roundoff::accumulation_growth;
-use ndarray::{Array1, Array2, s};
+use ndarray::linalg::general_mat_mul;
+use ndarray::{Array1, Array2, Axis, s};
+
+/// Sites an EP sweep moves between two updates of `Λ⁻¹`. The sites of a block still read each
+/// other's moves; the block only turns the `O(p²)` work per site into matrix products.
+const SWEEP_BLOCK: usize = 32;
 
 /// Why the constrained Laplace term could not be formed at a trial point.
 #[derive(Clone, Debug)]
@@ -368,7 +373,7 @@ struct GaussianPart {
     h: Array1<f64>,
     mean_offset: Array1<f64>,
     normal_solves: Array2<f64>,
-    sigma: Array2<f64>,
+    variance: Array1<f64>,
     posterior_mean: Array1<f64>,
     /// `(max L_ii / min L_ii)²` of `Λ`'s Cholesky: a lower bound on `κ₂(Λ)`.
     condition_floor: f64,
@@ -411,20 +416,10 @@ fn site_precision(
 ) -> Result<SitePrecision, ConeLaplaceRefusal> {
     let p = precision_m.nrows();
     let q = rows.nrows();
-    let mut precision = precision_m.clone();
-    for i in 0..q {
-        if tau[i] == 0.0 {
-            continue;
-        }
-        let row = rows.row(i);
-        for a in 0..p {
-            let scaled = tau[i] * row[a];
-            for b in 0..p {
-                precision[[a, b]] += scaled * row[b];
-            }
-        }
-    }
-    let precision = symmetrized(&precision);
+    let moved: Vec<usize> = (0..q).filter(|&i| tau[i] != 0.0).collect();
+    let moved_rows = rows.select(Axis(0), &moved);
+    let weighted = &moved_rows * &tau.select(Axis(0), &moved).insert_axis(Axis(1));
+    let precision = symmetrized(&(precision_m + &moved_rows.t().dot(&weighted)));
     let factor = precision
         .cholesky(Side::Lower)
         .map_err(|_| ConeLaplaceRefusal::NotPositiveDefinite { sweep })?;
@@ -482,9 +477,9 @@ fn gaussian_part(
     let SitePrecision { precision, inverse, log_det, h, mean_offset, condition_floor, value_forward_error } =
         site_precision(precision_m, gradient, rows, slack, tau, nu, sweep)?;
     let normal_solves = inverse.dot(&rows.t());
-    let sigma = symmetrized(&rows.dot(&normal_solves));
+    let variance = (rows * &normal_solves.t()).sum_axis(Axis(1));
     let posterior_mean = rows.dot(&mean_offset) + slack;
-    if !sigma.iter().all(|value| value.is_finite()) {
+    if !variance.iter().all(|value| value.is_finite()) {
         return Err(ConeLaplaceRefusal::NonFinite { what: "posterior of the sites" });
     }
     Ok(GaussianPart {
@@ -494,7 +489,7 @@ fn gaussian_part(
         h,
         mean_offset,
         normal_solves,
-        sigma,
+        variance,
         posterior_mean,
         condition_floor,
         value_forward_error,
@@ -523,7 +518,7 @@ fn share_and_magnitude(
         let slack_term = -(nu[i] * slack[i] - 0.5 * tau[i] * slack[i] * slack[i]);
         total += slack_term;
         magnitude += slack_term.abs();
-        let s_ii = part.sigma[[i, i]];
+        let s_ii = part.variance[i];
         let tau_p = 1.0 / s_ii;
         let nu_p = part.posterior_mean[i] / s_ii;
         let tau_c = tau_p - tau[i];
@@ -583,13 +578,12 @@ pub struct ConeLaplacePairMotion {
     pub constraint_rate: Option<ConeRowMotion>,
 }
 
-/// A coordinate's row motion on the retained rows at unit scale: `Ȧ`, with the solves the first
-/// and second orders contract it through, `Q = Λ⁻¹Ȧᵀ` (`p × q`) and `C = ȦR` (`q × q`).
+/// A coordinate's row motion on the retained rows at unit scale: `Ȧ`, with the solves
+/// `Q = Λ⁻¹Ȧᵀ` (`p × q`). The `q × q` products of the rows are never formed.
 #[derive(Clone, Debug)]
 struct RetainedRowRate {
     rows: Array2<f64>,
     solved: Array2<f64>,
-    coupling: Array2<f64>,
 }
 
 /// A coordinate's first derivative of `L` less the criterion's own trace `½tr(Λ⁻¹Ṁ)`, with the
@@ -684,7 +678,7 @@ pub struct ConeLaplace {
     inverse: Array2<f64>,
     mean_offset: Array1<f64>,
     normal_solves: Array2<f64>,
-    sigma: Array2<f64>,
+    variance: Array1<f64>,
     posterior_mean: Array1<f64>,
     /// A lower bound on `κ₂(Λ)` at the returned sites, for the cavity band the derivative path's
     /// refusals are read against.
@@ -844,7 +838,7 @@ fn full_update(
     let mut update = Array1::<f64>::zeros(2 * q);
     let mut units = Array1::<f64>::zeros(2 * q);
     for j in 0..q {
-        let s_jj = part.sigma[[j, j]];
+        let s_jj = part.variance[j];
         let tau_c = 1.0 / s_jj - tau[j];
         let nu_c = part.posterior_mean[j] / s_jj - nu[j];
         let site = site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweep)?;
@@ -899,7 +893,7 @@ fn newton_probe(
     let current = scaled_residual(&update, &sites, &units);
     let point = SiteFixedPoint {
         rows: mode.rows,
-        sigma: &part.sigma,
+        variance: &part.variance,
         posterior_mean: &part.posterior_mean,
         normal_solves: &part.normal_solves,
         tau,
@@ -1150,39 +1144,51 @@ impl ConeLaplace {
             // number in the thousands at `p` in the low hundreds.
             let mut inverse = part.inverse.clone();
             let mut offset = part.mean_offset.clone();
-            for j in 0..q {
-                let row = rows.row(j);
-                let solved = inverse.dot(&row);
-                let s_jj = row.dot(&solved);
-                let mean_j = row.dot(&offset) + slack[j];
-                let tau_c = 1.0 / s_jj - tau[j];
-                let nu_c = mean_j / s_jj - nu[j];
-                let update =
-                    site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweeps)?;
-                let tau_rounding = growth * (tau_c.abs() + (tau_c + update.tau).abs());
-                let nu_rounding = growth * (nu_c.abs() + (nu_c + update.nu).abs());
-                step = step
-                    .max(relative(update.tau - tau[j], tau_rounding))
-                    .max(relative(update.nu - nu[j], nu_rounding));
-                let new_tau = (1.0 - fraction) * tau[j] + fraction * update.tau;
-                let new_nu = (1.0 - fraction) * nu[j] + fraction * update.nu;
-                moved |= new_tau != tau[j] || new_nu != nu[j];
-                let (d_tau, d_nu) = (new_tau - tau[j], new_nu - nu[j]);
-                tau[j] = new_tau;
-                nu[j] = new_nu;
-                let denominator = 1.0 + d_tau * s_jj;
-                if !(denominator > 0.0) {
-                    return Err(ConeLaplaceRefusal::NotPositiveDefinite { sweep: sweeps });
-                }
-                let mean_step = (d_nu - d_tau * mean_j) / denominator;
-                offset.scaled_add(mean_step, &solved);
-                let shrink = d_tau / denominator;
-                for a in 0..p {
-                    let scaled = shrink * solved[a];
-                    for b in 0..p {
-                        inverse[[a, b]] -= scaled * solved[b];
+            // Within a block the later sites' `w` and `Σ_jk` take each move at once, and `Λ⁻¹` takes
+            // the block's moves together.
+            for start in (0..q).step_by(SWEEP_BLOCK) {
+                let block = rows.slice(s![start..(start + SWEEP_BLOCK).min(q), ..]);
+                let mut solves = block.dot(&inverse);
+                let mut covariance = solves.dot(&block.t());
+                let mut moves = Array2::<f64>::zeros(solves.dim());
+                for i in 0..block.nrows() {
+                    let j = start + i;
+                    let s_jj = covariance[[i, i]];
+                    let mean_j = block.row(i).dot(&offset) + slack[j];
+                    let tau_c = 1.0 / s_jj - tau[j];
+                    let nu_c = mean_j / s_jj - nu[j];
+                    let update =
+                        site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweeps)?;
+                    let tau_rounding = growth * (tau_c.abs() + (tau_c + update.tau).abs());
+                    let nu_rounding = growth * (nu_c.abs() + (nu_c + update.nu).abs());
+                    step = step
+                        .max(relative(update.tau - tau[j], tau_rounding))
+                        .max(relative(update.nu - nu[j], nu_rounding));
+                    let new_tau = (1.0 - fraction) * tau[j] + fraction * update.tau;
+                    let new_nu = (1.0 - fraction) * nu[j] + fraction * update.nu;
+                    moved |= new_tau != tau[j] || new_nu != nu[j];
+                    let (d_tau, d_nu) = (new_tau - tau[j], new_nu - nu[j]);
+                    tau[j] = new_tau;
+                    nu[j] = new_nu;
+                    let denominator = 1.0 + d_tau * s_jj;
+                    if !(denominator > 0.0) {
+                        return Err(ConeLaplaceRefusal::NotPositiveDefinite { sweep: sweeps });
+                    }
+                    let (settled, mut later) = solves.view_mut().split_at(Axis(0), i + 1);
+                    let solved = settled.row(i);
+                    offset.scaled_add((d_nu - d_tau * mean_j) / denominator, &solved);
+                    let shrink = d_tau / denominator;
+                    moves.row_mut(i).scaled_add(shrink, &solved);
+                    let (settled, mut later_covariance) =
+                        covariance.view_mut().split_at(Axis(0), i + 1);
+                    let coupling = settled.row(i);
+                    for (k, mut later_solve) in later.rows_mut().into_iter().enumerate() {
+                        let share = -shrink * coupling[i + 1 + k];
+                        later_solve.scaled_add(share, &solved);
+                        later_covariance.row_mut(k).scaled_add(share, &coupling);
                     }
                 }
+                general_mat_mul(-1.0, &solves.t(), &moves, 1.0, &mut inverse);
             }
             part = gaussian_part(precision_m, gradient, &rows, &slack, &tau, &nu, sweeps)?;
             if !step.is_finite() {
@@ -1239,7 +1245,7 @@ impl ConeLaplace {
                     inverse: part.inverse,
                     mean_offset: part.mean_offset,
                     normal_solves: part.normal_solves,
-                    sigma: part.sigma,
+                    variance: part.variance,
                     posterior_mean: part.posterior_mean,
                     condition_floor: part.condition_floor,
                     sweeps,
@@ -1337,6 +1343,11 @@ impl ConeLaplace {
         Ok((rows, bounds))
     }
 
+    /// `T̃A`.
+    fn site_weighted_rows(&self) -> Array2<f64> {
+        &self.rows * &self.tau.view().insert_axis(Axis(1))
+    }
+
     /// `Σ_i τ̃_i x_iᵀy_i` over the columns of two `p × q` matrices.
     fn site_weighted_column_dot(&self, x: &Array2<f64>, y: &Array2<f64>) -> f64 {
         (0..self.rows.nrows()).map(|i| self.tau[i] * x.column(i).dot(&y.column(i))).sum()
@@ -1354,8 +1365,7 @@ impl ConeLaplace {
                 let (rows, bounds) = self.retained_rate(constraint_rate)?;
                 slack_rate += &(rows.dot(&(&self.mode + &self.mean_offset)) - &bounds);
                 let solved = self.inverse.dot(&rows.t());
-                let coupling = rows.dot(&self.normal_solves);
-                Some(RetainedRowRate { rows, solved, coupling })
+                Some(RetainedRowRate { rows, solved })
             }
         };
         let tau_slack_rate = &self.tau * &slack_rate;
@@ -1377,15 +1387,17 @@ impl ConeLaplace {
         let mut nu_partial = self.normal_solves.t().dot(&motion.gradient_rate)
             + self.normal_solves.t().dot(&motion.precision_rate_on_mean)
             - &slack_rate
-            + self.sigma.dot(&tau_slack_rate);
+            + self.rows.dot(&self.normal_solves.dot(&tau_slack_rate));
         if let Some(rate) = &row_rate {
-            let coupling = &rate.coupling;
-            derivative += (0..q).map(|i| self.tau[i] * coupling[[i, i]]).sum::<f64>();
+            // With `C = ȦR`, `Σ_i τ̃_iΣ_ijC_ij = r_jᵀ(AᵀT̃Ȧ)r_j`.
+            let weighted = self.site_weighted_rows().t().dot(&rate.rows).dot(&self.normal_solves);
             for j in 0..q {
-                let weighted: f64 = (0..q).map(|i| self.tau[i] * self.sigma[[i, j]] * coupling[[i, j]]).sum();
-                sigma_rate[j] += 2.0 * (coupling[[j, j]] - weighted);
+                let solve = self.normal_solves.column(j);
+                let own = rate.rows.row(j).dot(&solve);
+                derivative += self.tau[j] * own;
+                sigma_rate[j] += 2.0 * (own - solve.dot(&weighted.column(j)));
             }
-            nu_partial -= &coupling.t().dot(&site_residual);
+            nu_partial -= &self.normal_solves.t().dot(&rate.rows.t().dot(&site_residual));
         }
         let tau_partial = 0.5 * &sigma_rate - &(&self.posterior_mean * &nu_partial);
         let (tau_rate, nu_rate) = self.site_motion(&sigma_rate, &posterior_mean_rate)?;
@@ -1443,14 +1455,13 @@ impl ConeLaplace {
         if let (Some(rate_k), Some(rate_l)) = (&first_k.row_rate, &first_l.row_rate) {
             // The rest of the rate of `tr(T̃Ȧ_kR)`, `Ṙ = Λ⁻¹Ȧ_lᵀ − Λ⁻¹(Ȧ_lᵀT̃A + AᵀT̃Ȧ_l)R`:
             // `Σ_i τ̃_i (B − BT̃Σ_u − C_kT̃C_l)_ii` with `B = Ȧ_kΛ⁻¹Ȧ_lᵀ`.
-            let cross = rate_k.rows.dot(&rate_l.solved);
+            // `C_l = Ȧ_lR` and `Σ_u = AR`, so both products over sites read through `R`.
+            let weighted_solves = &self.normal_solves * &self.tau;
+            let through = rate_l.solved.dot(&self.site_weighted_rows()) + weighted_solves.dot(&rate_l.rows);
+            let sites = rate_k.rows.dot(&through);
             for i in 0..q {
-                let (mut through_sigma, mut through_coupling) = (0.0, 0.0);
-                for m in 0..q {
-                    through_sigma += cross[[i, m]] * self.tau[m] * self.sigma[[m, i]];
-                    through_coupling += rate_k.coupling[[i, m]] * self.tau[m] * rate_l.coupling[[m, i]];
-                }
-                trace += self.tau[i] * (cross[[i, i]] - through_sigma - through_coupling);
+                let own = rate_k.rows.row(i).dot(&rate_l.solved.column(i));
+                trace += self.tau[i] * (own - sites.row(i).dot(&self.normal_solves.column(i)));
             }
         }
         let fixed_sites = trace
@@ -1482,7 +1493,7 @@ impl ConeLaplace {
         let system = self.linearized_fixed_point()?;
         let mut rhs = Array1::<f64>::zeros(2 * q);
         for j in 0..q {
-            let s_jj = self.sigma[[j, j]];
+            let s_jj = self.variance[j];
             let s2 = s_jj * s_jj;
             let [dt_dtc, dt_dnc, dn_dtc, dn_dnc] = system.jacobians[j];
             let dtc = -sigma_rate[j] / s2;
@@ -1498,7 +1509,7 @@ impl ConeLaplace {
     fn fixed_point(&self) -> SiteFixedPoint<'_> {
         SiteFixedPoint {
             rows: &self.rows,
-            sigma: &self.sigma,
+            variance: &self.variance,
             posterior_mean: &self.posterior_mean,
             normal_solves: &self.normal_solves,
             tau: &self.tau,
@@ -1532,7 +1543,7 @@ impl ConeLaplace {
 /// ([`ConeLaplace::converge`]).
 struct SiteFixedPoint<'a> {
     rows: &'a Array2<f64>,
-    sigma: &'a Array2<f64>,
+    variance: &'a Array1<f64>,
     posterior_mean: &'a Array1<f64>,
     normal_solves: &'a Array2<f64>,
     tau: &'a Array1<f64>,
@@ -1597,10 +1608,10 @@ impl SiteFixedPoint<'_> {
 
     fn form(&self, route: SiteMotionRoute) -> Result<SiteMotionSystem, ConeLaplaceRefusal> {
         let (q, p) = self.rows.dim();
-        let (sigma, mean) = (self.sigma, self.posterior_mean);
+        let (variance, mean) = (self.variance, self.posterior_mean);
         let mut jacobians = Vec::with_capacity(q);
         for j in 0..q {
-            let s_jj = sigma[[j, j]];
+            let s_jj = variance[j];
             let tau_c = 1.0 / s_jj - self.tau[j];
             let nu_c = mean[j] / s_jj - self.nu[j];
             jacobians.push(
@@ -1609,10 +1620,11 @@ impl SiteFixedPoint<'_> {
         }
         let solver = match route {
             SiteMotionRoute::Direct => {
+                let sigma = symmetrized(&self.rows.dot(self.normal_solves));
                 let mut system = Array2::<f64>::eye(2 * q);
                 for j in 0..q {
                     let [dt_dtc, dt_dnc, dn_dtc, dn_dnc] = jacobians[j];
-                    let s_jj = sigma[[j, j]];
+                    let s_jj = variance[j];
                     let s2 = s_jj * s_jj;
                     let cavity_rate =
                         |d_sjj: f64, d_mean: f64| -> (f64, f64) { (-d_sjj / s2, d_mean / s_jj - mean[j] * d_sjj / s2) };
@@ -1653,7 +1665,7 @@ impl SiteFixedPoint<'_> {
                         });
                     }
                     let inverse = [a11 / det, -a01 / det, -a10 / det, a00 / det];
-                    let s_jj = sigma[[j, j]];
+                    let s_jj = variance[j];
                     let s2 = s_jj * s_jj;
                     let (c00, c01, c10, c11) = (-1.0 / s2, 0.0, -mean[j] / s2, 1.0 / s_jj);
                     let dc = [
@@ -1971,6 +1983,34 @@ mod tests {
                 (term.value() - exact).abs()
             );
         }
+    }
+
+    /// More rows than one block of a sweep holds, so that the moves of a block reach the rows of the
+    /// next one through `Λ⁻¹`. The covariance form sweeps its sites one at a time.
+    #[test]
+    fn a_sweep_over_several_blocks_reaches_the_covariance_forms_fixed_point_4567() {
+        let (q, p) = (2 * SWEEP_BLOCK + 9, 6);
+        let raw = Array2::from_shape_fn((q, p), |(i, j)| (1.7 * (i * (j + 1)) as f64 + j as f64).cos());
+        let norms = raw.mapv(|value| value * value).sum_axis(Axis(1)).mapv(f64::sqrt);
+        let rows = &raw / &norms.insert_axis(Axis(1));
+        let m = Array2::from_shape_fn((p, p), |(i, j)| {
+            if i == j { 2.0 + 0.3 * i as f64 } else { 0.4 / (1.0 + i.abs_diff(j) as f64) }
+        });
+        let beta = Array1::from_shape_fn(p, |j| 0.3 - 0.1 * j as f64);
+        // Two active rows, one in the first block and one in the last.
+        let multiplier = |i: usize| if i == 3 { 0.7 } else if i == q - 2 { 1.1 } else { 0.0 };
+        let slack = Array1::from_shape_fn(q, |i| {
+            if multiplier(i) > 0.0 { 0.0 } else { 0.4 + 0.02 * i as f64 }
+        });
+        let bounds = rows.dot(&beta) - &slack;
+        let gradient = rows.t().dot(&Array1::from_shape_fn(q, multiplier));
+        let term = ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &m)
+            .unwrap_or_else(|refusal| panic!("the term converges: {refusal}"));
+        assert_eq!(term.retained_rows(), q);
+        let (covariance, covariance_band) = covariance_form(&rows, &bounds, &beta, &gradient, &m);
+        let gap = (term.value() - covariance).abs();
+        let bar = 8.0 * (term.value_band() + covariance_band);
+        assert!(gap <= bar, "L {} against {covariance}: gap {gap:e} above {bar:e}", term.value());
     }
 
     /// One active row with multiplier `μ`, normal curvature `σ` given the face, and a unit face
