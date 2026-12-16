@@ -1343,9 +1343,7 @@ impl<'a> RemlState<'a> {
         } else if matches!(
             bundle.pirls_result.coordinate_frame,
             crate::pirls::PirlsCoordinateFrame::TransformedQs
-        ) && self
-            .active_constraint_free_basis(bundle.pirls_result.as_ref())?
-            .is_none()
+        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
         {
             backend_label = "original_basis";
             let ext_coords =
@@ -1419,7 +1417,7 @@ impl<'a> RemlState<'a> {
 
         let pirls_result = bundle.pirls_result.as_ref();
         let reparam_result = &pirls_result.reparam_result;
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
 
         // --- Transformed design, beta, penalty basis ---
         let mut beta_eval = pirls_result.beta_transformed.as_ref().clone();
@@ -2142,7 +2140,7 @@ impl<'a> RemlState<'a> {
     ) -> Result<super::reml_outer_engine::FixedDriftDerivFn, EstimationError> {
         let pirls_result = bundle.pirls_result.as_ref();
         let reparam_result = &pirls_result.reparam_result;
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
 
         let mut beta_eval = pirls_result.beta_transformed.as_ref().clone();
         if let Some(z) = free_basis_opt.as_ref() {
@@ -2758,7 +2756,7 @@ impl<'a> RemlState<'a> {
     > {
         let pirls_result = bundle.pirls_result.as_ref();
         let reparam_result = &pirls_result.reparam_result;
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
 
         let mut beta_eval = pirls_result.beta_transformed.as_ref().clone();
         if let Some(z) = free_basis_opt.as_ref() {
@@ -2982,7 +2980,7 @@ impl<'a> RemlState<'a> {
         };
 
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
 
         // Transformed design matrix (dense required for link-param B construction).
         let x_dense_arc = pirls_result
@@ -3171,7 +3169,7 @@ impl<'a> RemlState<'a> {
         use crate::mixture_link::mixture_inverse_link_jetwith_rho_partials_into;
 
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
 
         let x_dense_arc = pirls_result
             .x_transformed
@@ -3356,7 +3354,7 @@ impl<'a> RemlState<'a> {
             return Ok(Vec::new());
         };
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let x_dense_arc = pirls_result
             .x_transformed
             .try_to_dense_arc("likelihood-parameter coordinates require a dense transformed design")
@@ -3412,7 +3410,7 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
     ) -> Result<std::sync::Arc<Array2<f64>>, EstimationError> {
         let pirls_result = bundle.pirls_result.as_ref();
-        let free_basis_opt = self.active_constraint_free_basis(pirls_result)?;
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let x_dense_arc = pirls_result
             .x_transformed
             .try_to_dense_arc("link-ext pair assembly requires dense transformed design")
@@ -3428,7 +3426,8 @@ impl<'a> RemlState<'a> {
         let needs_rotation = matches!(
             pirls_result.coordinate_frame,
             crate::pirls::PirlsCoordinateFrame::TransformedQs
-        ) && x_dense_arc.ncols() == qs.nrows();
+        ) && x_dense_arc.ncols() == qs.nrows()
+            && !self.criterion_leaves_the_original_basis(pirls_result)?;
         if needs_rotation {
             return Ok(std::sync::Arc::new(x_dense_arc.dot(&qs.t())));
         }

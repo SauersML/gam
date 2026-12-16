@@ -98,6 +98,14 @@ fn simulate_counts(n: usize, seed: u64, theta: Option<f64>) -> (Array1<f64>, Arr
     (xs, y)
 }
 
+/// The linear trend held at or below `limit`.
+fn trend_at_most(limit: f64) -> crate::pirls::LinearInequalityConstraints {
+    let mut a = Array2::<f64>::zeros((1, NULL_COLUMNS + SINE_COLUMNS));
+    a[[0, 1]] = -1.0;
+    crate::pirls::LinearInequalityConstraints::new(a, Array1::from_elem(1, -limit))
+        .expect("one row and one bound")
+}
+
 fn fitted_theta(fit: &UnifiedFitResult) -> f64 {
     fit.likelihood_scale
         .negbin_theta()
@@ -169,6 +177,18 @@ struct Probe {
     family: fn(&[f64]) -> LikelihoodSpec,
     at: Vec<f64>,
     labels: &'static [&'static str],
+    trend_limit: Option<f64>,
+}
+
+/// Both likelihoods, each free, under a constraint that binds and under one that does not.
+fn probes() -> Vec<Probe> {
+    [None, Some(0.0), Some(50.0)]
+        .into_iter()
+        .flat_map(|trend_limit| {
+            [student_t_probe(), negative_binomial_probe()]
+                .map(|probe| Probe { trend_limit, ..probe })
+        })
+        .collect()
 }
 
 fn student_t_probe() -> Probe {
@@ -180,6 +200,7 @@ fn student_t_probe() -> Probe {
         family: |at| student_t_family(at[0].exp(), at[1].exp()),
         at: vec![PROBE_RHO, -1.0, 1.0],
         labels: &["rho", "ln sigma", "ln nu"],
+        trend_limit: None,
     }
 }
 
@@ -191,6 +212,7 @@ fn negative_binomial_probe() -> Probe {
         family: |at| negative_binomial_family(at[0].exp()),
         at: vec![PROBE_RHO, 0.4],
         labels: &["rho", "ln theta"],
+        trend_limit: None,
     }
 }
 
@@ -230,7 +252,7 @@ impl Probe {
             &config,
             Some(active_nullspace_dims),
             None,
-            None,
+            self.trend_limit.map(trend_at_most),
         )
         .expect("build the REML state");
         state.set_likelihood_parameters(&config.likelihood);
@@ -272,7 +294,7 @@ fn relative_error(analytic: f64, reference: f64) -> f64 {
 fn outer_gradient_matches_finite_difference_of_the_criterion() {
     const BAR: f64 = 1.0e-4;
     const STEP: f64 = 1.0e-4;
-    for probe in [student_t_probe(), negative_binomial_probe()] {
+    for probe in probes() {
         let analytic = probe.gradient(&probe.at);
         for (axis, label) in probe.labels.iter().enumerate() {
             let mode = crate::estimate::reml::reml_outer_engine::EvalMode::ValueOnly;
@@ -281,8 +303,9 @@ fn outer_gradient_matches_finite_difference_of_the_criterion() {
             let error = relative_error(analytic[axis], reference);
             assert!(
                 error < BAR,
-                "d LAML / d {label}: analytic {:.10e} vs central difference {reference:.10e} \
+                "d LAML / d {label}, trend at most {:?}: analytic {:.10e} vs central difference {reference:.10e} \
                  (relative error {error:.3e} exceeds {BAR:.1e})",
+                probe.trend_limit,
                 analytic[axis]
             );
         }
@@ -293,7 +316,7 @@ fn outer_gradient_matches_finite_difference_of_the_criterion() {
 fn outer_hessian_matches_finite_difference_of_the_gradient() {
     const BAR: f64 = 1.0e-3;
     const STEP: f64 = 1.0e-4;
-    for probe in [student_t_probe(), negative_binomial_probe()] {
+    for probe in probes() {
         let dim = probe.at.len();
         let gam_problem::HessianValue::Dense(analytic) = probe
             .evaluate(
@@ -318,10 +341,11 @@ fn outer_hessian_matches_finite_difference_of_the_gradient() {
             let error = (entry - reference[[i, j]]).abs() / scale;
             assert!(
                 error < BAR,
-                "outer Hessian entry ({}, {}): error {error:.3e} of the Hessian norm exceeds \
+                "outer Hessian entry ({}, {}), trend at most {:?}: error {error:.3e} of the Hessian norm exceeds \
                  {BAR:.1e}\nanalytic:\n{analytic:?}\nfinite difference:\n{reference:?}",
                 probe.labels[i],
-                probe.labels[j]
+                probe.labels[j],
+                probe.trend_limit
             );
         }
     }
@@ -453,12 +477,9 @@ fn negative_binomial_fit_under_a_binding_constraint_is_certified() {
     const THETA: f64 = 3.0;
     let (xs, y) = simulate_counts(1000, 7_005, Some(THETA));
     let (x, penalty) = sine_design(&xs);
-    // The data's linear trend is 0.5; this holds it at or below zero.
-    let mut a = Array2::<f64>::zeros((1, x.ncols()));
-    a[[0, 1]] = -1.0;
-    let constraint = crate::pirls::LinearInequalityConstraints::new(a, Array1::zeros(1))
-        .expect("one row and one bound");
-    let fitted = fit_under(&x, &y, &penalty, negative_binomial_family(1.0), Some(constraint));
+    // The data's linear trend is 0.5.
+    let constraint = Some(trend_at_most(0.0));
+    let fitted = fit_under(&x, &y, &penalty, negative_binomial_family(1.0), constraint);
     assert!(fitted.beta[1] <= 0.0, "the trend {} breaks its constraint", fitted.beta[1]);
     let theta = fitted_theta(&fitted);
     assert!(
