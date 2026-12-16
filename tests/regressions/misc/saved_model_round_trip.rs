@@ -276,8 +276,7 @@ fn residual_cascade() {
         data.schema.clone(),
         data.headers.clone(),
         data.feature_ranges(),
-    )
-    .expect("payload");
+    );
     payload.weight_column = Some("w".to_string());
     model_round_trips(FittedModel::from_payload(payload), PredictModelClass::Standard, &data);
 }

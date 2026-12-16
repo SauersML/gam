@@ -375,7 +375,7 @@ pub(crate) fn first_order_correction(
     let sensitivity = match hessian.cholesky(faer::Side::Lower) {
         Ok(factor) => {
             cholesky = factor;
-            crate::sensitivity::FitSensitivity::from_faer_cholesky(&cholesky, p)
+            crate::sensitivity::FitSensitivity::from_faer_cholesky(&cholesky)
         }
         // Each right-hand side lies in `range(S_k)`, orthogonal to `null(H)`, where the
         // minimum-norm solve is exact (#2901).
@@ -394,17 +394,15 @@ pub(crate) fn first_order_correction(
         }
     };
     let mut slopes = Array2::<f64>::zeros((p, rho.len()));
-    let mut supports = Vec::with_capacity(rho.len());
     for (index, penalty) in penalties.iter().enumerate() {
         let block = penalty.col_range.clone();
         let image = penalty.root.dot(&beta.slice(s![block.clone()]));
         slopes
-            .slice_mut(s![block.clone(), index])
+            .slice_mut(s![block, index])
             .assign(&(penalty.root.t().dot(&image) * lambdas[index]));
-        supports.push(block);
     }
     let response = sensitivity
-        .mode_response_coned(hessian.view(), slopes.view(), &supports)
+        .mode_response(slopes.view())
         .ok_or("the response of the mode to the smoothing parameters has no finite solution")?;
     Ok(Some(FirstOrderCorrection {
         factor: fit.reparam_result.qs.dot(&response.dot(&inverted.root)),
