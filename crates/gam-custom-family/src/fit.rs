@@ -4587,3 +4587,21 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     Ok((block_beta, inner.converged, inner.cycles))
 }
 
+#[cfg(test)]
+mod pilot_tests {
+    use super::*;
+    use gam_problem::test_support::spec_from_dense;
+    use ndarray::array;
+
+    /// Redundancy is judged at the coefficients a fit starts from, and at zero only
+    /// for a block without a warm start (#2360).
+    #[test]
+    fn the_pilot_is_the_warm_start_2360() {
+        let mut warm = spec_from_dense("warm", array![[1.0, 2.0]]);
+        warm.initial_beta = Some(array![0.25, -0.75]);
+        let cold = spec_from_dense("cold", array![[1.0]]);
+        let pilot: Vec<_> =
+            pilot_states(&[warm, cold]).into_iter().map(|state| state.beta).collect();
+        assert_eq!(pilot, [array![0.25, -0.75], array![0.0]]);
+    }
+}
