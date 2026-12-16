@@ -1981,286 +1981,94 @@ fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
     }
 }
 
-/// `metadata` with `transform` composed onto the identifiability chart it
-/// already carries.
+/// `metadata` with `transform` composed onto the chart it already has.
 fn with_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
 ) -> Result<BasisMetadata, BasisError> {
-    map_identifiability_transform(metadata, &|existing| match (existing, transform) {
-        (Some(chart), Some(transform)) if chart.ncols() != transform.nrows() => {
-            Err(BasisError::DimensionMismatch(format!(
-                "identifiability transform mismatch: the chart is {}x{}, the transform {}x{}",
-                chart.nrows(),
-                chart.ncols(),
-                transform.nrows(),
-                transform.ncols(),
-            )))
-        }
-        (Some(chart), Some(transform)) => Ok(Some(chart.dot(transform))),
-        (chart, None) => Ok(chart.cloned()),
-        (None, transform) => Ok(transform.cloned()),
-    })
+    let mut metadata = metadata.clone();
+    let Some(transform) = transform else {
+        return Ok(metadata);
+    };
+    refuse_chart_without_place(&metadata)?;
+    if let Some(slot) = chart_slot(&mut metadata) {
+        let composed = match slot.as_ref() {
+            Some(chart) if chart.ncols() != transform.nrows() => {
+                gam_problem::bail_dim_basis!(
+                    "identifiability transform mismatch: the chart is {}x{}, the transform {}x{}",
+                    chart.nrows(),
+                    chart.ncols(),
+                    transform.nrows(),
+                    transform.ncols(),
+                )
+            }
+            Some(chart) => chart.dot(transform),
+            None => transform.clone(),
+        };
+        *slot = Some(composed);
+    }
+    Ok(metadata)
 }
 
-/// `metadata` with its identifiability chart REPLACED by `transform`.
+/// `metadata` with `transform` in place of its chart.
 ///
-/// The freeze of a collection-gauged term writes the TERM-LOCAL chart the
-/// gauge was derived on, not the composition its metadata records, because a
-/// replay applies the local chart and the collection chart as two products, as
-/// the fit does (#3001).
+/// The freeze of a placed term saves the term's own chart and not the composition in the
+/// metadata, because a replay applies the two one after another, as the fit does (#3001).
 pub(crate) fn with_replaced_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
 ) -> Result<BasisMetadata, BasisError> {
-    map_identifiability_transform(metadata, &|_| Ok(transform.cloned()))
+    if transform.is_some() {
+        refuse_chart_without_place(metadata)?;
+    }
+    let mut metadata = metadata.clone();
+    if let Some(slot) = chart_slot(&mut metadata) {
+        *slot = transform.cloned();
+    }
+    Ok(metadata)
 }
 
-/// `metadata` with `chart` applied to its identifiability-transform slot: the
-/// one place that knows which slot each basis kind keeps its chart in.
-fn map_identifiability_transform(
-    metadata: &BasisMetadata,
-    chart: &dyn Fn(Option<&Array2<f64>>) -> Result<Option<Array2<f64>>, BasisError>,
-) -> Result<BasisMetadata, BasisError> {
+/// Where a basis keeps its chart, for the kinds that have one.
+fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
     match metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            identifiability_transform,
-            periodic,
-            degree,
-            auto_shrink_note,
-            anchor_offset_coeffs,
-        } => Ok(BasisMetadata::BSpline1D {
-            knots: knots.clone(),
-            periodic: *periodic,
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-            degree: *degree,
-            auto_shrink_note: auto_shrink_note.clone(),
-            // The offset coefficients live in the raw-basis chart and are
-            // unaffected by an added constrained-chart identifiability
-            // transform; carry them through unchanged (#2297).
-            anchor_offset_coeffs: anchor_offset_coeffs.clone(),
-        }),
-        BasisMetadata::CubicRegression1D {
-            knots,
-            identifiability_transform,
-        } => Ok(BasisMetadata::CubicRegression1D {
-            knots: knots.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::ThinPlate {
-            centers,
-            length_scale,
-            periodic,
-            identifiability_transform,
-            input_scale,
-            radial_reparam,
-        } => Ok(BasisMetadata::ThinPlate {
-            centers: centers.clone(),
-            length_scale: *length_scale,
-            periodic: periodic.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-            input_scale: *input_scale,
-            radial_reparam: radial_reparam.clone(),
-        }),
-        BasisMetadata::Sphere {
-            centers,
-            penalty_order,
-            method,
-            max_degree,
-            wahba_kernel,
-            constraint_transform,
-        } => Ok(BasisMetadata::Sphere {
-            centers: centers.clone(),
-            penalty_order: *penalty_order,
-            method: *method,
-            max_degree: *max_degree,
-            wahba_kernel: *wahba_kernel,
-            constraint_transform: chart(constraint_transform.as_ref())?,
-        }),
-        BasisMetadata::ConstantCurvature {
-            centers,
-            kappa,
-            length_scale,
-            constraint_transform,
-        } => Ok(BasisMetadata::ConstantCurvature {
-            centers: centers.clone(),
-            kappa: *kappa,
-            length_scale: *length_scale,
-            constraint_transform: chart(constraint_transform.as_ref())?,
-        }),
-        BasisMetadata::MeasureJet {
-            centers,
-            input_scale,
-            length_scale,
-            eps_band,
-            order_s,
-            alpha,
-            masses,
-            support_means,
-            penalty_normalization_scales,
-            raw_penalty_normalization_scales,
-            fused_penalty_normalization_scale,
-            constraint_transform,
-            sigma_coord,
-        } => Ok(BasisMetadata::MeasureJet {
-            centers: centers.clone(),
-            input_scale: *input_scale,
-            length_scale: *length_scale,
-            eps_band: eps_band.clone(),
-            order_s: *order_s,
-            alpha: *alpha,
-            masses: masses.clone(),
-            support_means: support_means.clone(),
-            penalty_normalization_scales: penalty_normalization_scales.clone(),
-            raw_penalty_normalization_scales: raw_penalty_normalization_scales.clone(),
-            fused_penalty_normalization_scale: *fused_penalty_normalization_scale,
-            constraint_transform: chart(constraint_transform.as_ref())?,
-            sigma_coord: *sigma_coord,
-        }),
-        BasisMetadata::Matern {
-            centers,
-            length_scale,
-            periodic,
-            nu,
-            include_intercept,
-            identifiability_transform,
-            input_scale,
-            aniso_log_scales,
-        } => {
-            // Every consumer of the Matérn chart applies it to the KERNEL
-            // columns only: the design rebuild, the operator-penalty triplet
-            // and predict each form `K·Z` and append the `include_intercept`
-            // constant after it, as `[K·Z | 1]`. A collection transform is
-            // expressed on the realized `[K·Z | 1]` columns, so it composes
-            // with `Z` only when no column is appended. With one appended, no
-            // kernel-only chart reproduces it. The composition then either
-            // fails on shape, or it matches `Z`'s shape when the transform
-            // removes exactly one column, and is silently taken for `Z`. The
-            // penalty is then built one column wider than the design (#3632).
-            //
-            // A centered term always gets such a transform: it centers the
-            // appended constant away against the model's constant. An
-            // uncentered one (`identifiability=none`) shares nothing with the
-            // other terms and is realized as `[K·Z | 1]`.
-            if *include_intercept && chart(None)?.is_some() {
-                crate::bail_invalid_basis!(
-                    "matern include_intercept=true appends a constant column after the kernel \
-                     chart, but this term collection transforms the term's realized columns to \
-                     center the term against the model's constant. The Matérn chart acts on the \
-                     kernel columns alone, so it cannot carry that transform. The model's \
-                     intercept already spans the constant; drop include_intercept=true"
-                );
-            }
-            Ok(BasisMetadata::Matern {
-                centers: centers.clone(),
-                length_scale: *length_scale,
-                periodic: periodic.clone(),
-                nu: *nu,
-                include_intercept: *include_intercept,
-                identifiability_transform: chart(identifiability_transform.as_ref())?,
-                input_scale: *input_scale,
-                aniso_log_scales: aniso_log_scales.clone(),
-            })
-        }
-        BasisMetadata::Duchon {
-            centers,
-            length_scale,
-            periodic,
-            power,
-            nullspace_order,
-            identifiability_transform,
-            input_scale,
-            aniso_log_scales,
-            operator_collocation_points,
-            radial_reparam,
-            spectral_basis,
-        } => Ok(BasisMetadata::Duchon {
-            centers: centers.clone(),
-            length_scale: *length_scale,
-            periodic: periodic.clone(),
-            power: *power,
-            nullspace_order: *nullspace_order,
-            input_scale: *input_scale,
-            aniso_log_scales: aniso_log_scales.clone(),
-            operator_collocation_points: operator_collocation_points.clone(),
-            radial_reparam: radial_reparam.clone(),
-            spectral_basis: spectral_basis.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::SphereHarmonics {
-            max_degree,
-            radians,
-        } => Ok(BasisMetadata::SphereHarmonics {
-            max_degree: *max_degree,
-            radians: *radians,
-        }),
-        BasisMetadata::TensorBSpline {
-            feature_cols,
-            knots,
-            degrees,
-            periods,
-            is_cr,
-            identifiability_transform,
-        } => Ok(BasisMetadata::TensorBSpline {
-            feature_cols: feature_cols.clone(),
-            knots: knots.clone(),
-            degrees: degrees.clone(),
-            periods: periods.clone(),
-            is_cr: is_cr.clone(),
-            identifiability_transform: chart(identifiability_transform.as_ref())?,
-        }),
-        BasisMetadata::FactorSmooth {
-            feature_col,
-            group_col,
-            knots,
-            degree,
-            periodic,
-            group_levels,
-        } => {
-            // The metadata describes the curve of one level, and the chart acts on all levels.
-            // Dropping it would lose the coefficients' meaning, so it is refused (#978).
-            if chart(None)?.is_some() {
-                gam_problem::bail_invalid_basis!(
-                    "the metadata of a factor smooth cannot hold a chart over all of its levels"
-                );
-            }
-            Ok(BasisMetadata::FactorSmooth {
-                feature_col: *feature_col,
-                group_col: *group_col,
-                knots: knots.clone(),
-                degree: *degree,
-                periodic: *periodic,
-                group_levels: group_levels.clone(),
-            })
-        }
-        BasisMetadata::Pca {
-            feature_cols,
-            basis_matrix,
-            centered,
-            center_mean,
-            pca_basis_path,
-            chunk_size,
-        } => {
-            // PCA bases carry an orthonormal projection matrix and do not
-            // expose an identifiability transform that can be re-composed
-            // (the constraint, if any, lives inside the PCA loadings
-            // themselves), so the caller cannot meaningfully attach a
-            // post-hoc Z transform here.
-            if chart(None)?.is_some() {
-                gam_problem::bail_invalid_basis!(
-                    "PCA bases do not expose a composable identifiability transform"
-                );
-            }
-            Ok(BasisMetadata::Pca {
-                feature_cols: feature_cols.clone(),
-                basis_matrix: basis_matrix.clone(),
-                centered: *centered,
-                center_mean: center_mean.clone(),
-                pca_basis_path: pca_basis_path.clone(),
-                chunk_size: *chunk_size,
-            })
-        }
+        BasisMetadata::BSpline1D { identifiability_transform: chart, .. }
+        | BasisMetadata::CubicRegression1D { identifiability_transform: chart, .. }
+        | BasisMetadata::ThinPlate { identifiability_transform: chart, .. }
+        | BasisMetadata::Matern { identifiability_transform: chart, .. }
+        | BasisMetadata::Duchon { identifiability_transform: chart, .. }
+        | BasisMetadata::TensorBSpline { identifiability_transform: chart, .. }
+        | BasisMetadata::Sphere { constraint_transform: chart, .. }
+        | BasisMetadata::ConstantCurvature { constraint_transform: chart, .. }
+        | BasisMetadata::MeasureJet { constraint_transform: chart, .. } => Some(chart),
+        BasisMetadata::SphereHarmonics { .. }
+        | BasisMetadata::FactorSmooth { .. }
+        | BasisMetadata::Pca { .. } => None,
+    }
+}
+
+/// Refuses a chart on the columns of a smooth whose metadata could not hold it: without the
+/// chart the coefficients lose their meaning (#978).
+fn refuse_chart_without_place(metadata: &BasisMetadata) -> Result<(), BasisError> {
+    match metadata {
+        // A Matérn chart `Z` acts on the kernel columns `K` alone, and the constant follows it:
+        // `[K·Z | 1]`. A chart on those columns composes with `Z` only when no constant is
+        // appended. Otherwise the composition fails on its shape, or fits the shape of `Z` by
+        // accident and is taken for it, with a penalty one column wider than the design (#3632).
+        // A term with `identifiability=none` shares nothing with other terms and gets no chart.
+        BasisMetadata::Matern { include_intercept: true, .. } => crate::bail_invalid_basis!(
+            "matern include_intercept=true appends a constant column after the kernel \
+             chart, but this term collection transforms the term's realized columns to \
+             center the term against the model's constant. The Matérn chart acts on the \
+             kernel columns alone, so it cannot carry that transform. The model's \
+             intercept already spans the constant; drop include_intercept=true"
+        ),
+        BasisMetadata::FactorSmooth { .. } => crate::bail_invalid_basis!(
+            "the metadata of a factor smooth cannot hold a chart over all of its levels"
+        ),
+        BasisMetadata::Pca { .. } => crate::bail_invalid_basis!(
+            "PCA bases do not expose a composable identifiability transform"
+        ),
+        _ => Ok(()),
     }
 }
 
