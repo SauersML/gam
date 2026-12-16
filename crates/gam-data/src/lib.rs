@@ -354,7 +354,7 @@ pub enum DataError {
         /// supplied at the resolution site to disambiguate which slot in the
         /// formula referenced the bad name. `None` for bare term references.
         role: Option<String>,
-        /// All headers present in the input table at resolution time, sorted.
+        /// The headers of the input table, in its order.
         available: Vec<String>,
         /// Cheap similarity suggestions (case-insensitive substring or
         /// shared-prefix length ≥ 3), sorted; empty when no header is close.
@@ -549,7 +549,7 @@ impl DataError {
             .collect();
         similar.sort_unstable();
         let mut available: Vec<String> = col_map.keys().cloned().collect();
-        available.sort_unstable();
+        available.sort_unstable_by_key(|header| col_map[header]);
         let tsv_hint = available.len() == 1 && available[0].contains('\t');
         Self::ColumnNotFound {
             name: name.to_string(),

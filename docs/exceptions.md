@@ -80,6 +80,9 @@ A numeric term on a column of strings, such as `s(g)` or `te(x, g)`, is a
 the row, and lists the terms that take a factor.
 
 ```python
+import gamfit
+
+df = {"x": [1.0, 2.0, 3.0], "y": [1.1, 1.9, 3.2]}
 try:
     gamfit.fit(df, "y ~ s(z)")
 except gamfit.errors.ColumnNotFoundError as e:
@@ -96,8 +99,11 @@ level instead of raising.
 `Model.check(data)` lists such problems without raising:
 
 ```python
+import gamfit
+import numpy as np
 import pandas as pd
 
+rng = np.random.default_rng(0)
 train = pd.DataFrame({"x": rng.uniform(0, 10, 300), "site": rng.choice(["A", "B", "C"], 300)})
 train["y"] = np.sin(train.x) + (train.site == "B") + rng.normal(0, 0.3, 300)
 model = gamfit.fit(train, "y ~ s(x) + group(site)")
