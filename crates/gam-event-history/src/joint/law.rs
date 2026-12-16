@@ -14,7 +14,6 @@
 //! a history is `sum_d y_d log r_d - E_d r_d`. The event counts `y_d` and the
 //! at-risk exposures `E_d` are sufficient statistics.
 
-use super::emission;
 use crate::{EventHistoryError, MarkKind};
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
@@ -44,6 +43,30 @@ pub(super) enum MeasurementFamily {
     Probit { categories: usize },
     /// Counts with mean proportional to a positive per-record exposure.
     NegativeBinomial,
+}
+
+impl MeasurementFamily {
+    /// Whether the family can produce the value `y`.
+    pub(super) fn supports(&self, y: f64) -> bool {
+        y.is_finite()
+            && match self {
+                Self::StudentT => true,
+                Self::Probit { categories } => {
+                    y >= 0.0 && y.fract() == 0.0 && y < *categories as f64
+                }
+                Self::NegativeBinomial => y >= 0.0 && y.fract() == 0.0,
+            }
+    }
+
+    /// Why a record's exposure does not fit the family, or `None` if it does.
+    pub(super) fn exposure_fault(&self, exposure: Option<f64>) -> Option<&'static str> {
+        match (self, exposure) {
+            (Self::NegativeBinomial, Some(e)) if e.is_finite() && e > 0.0 => None,
+            (Self::NegativeBinomial, _) => Some("a count channel needs a finite positive exposure"),
+            (_, Some(_)) => Some("only count channels carry an exposure"),
+            (_, None) => None,
+        }
+    }
 }
 
 /// One frozen function penalty over a contiguous column range of its basis:
@@ -440,20 +463,11 @@ impl JointLikelihood {
                 ));
             }
             let family = &self.spec.measurements[record.channel];
-            match (family, record.exposure) {
-                (MeasurementFamily::NegativeBinomial, Some(e)) if e.is_finite() && e > 0.0 => (),
-                (MeasurementFamily::NegativeBinomial, _) => {
-                    return Err(invalid(
-                        "a count measurement needs a finite positive exposure",
-                    ));
-                }
-                (_, Some(_)) => {
-                    return Err(invalid("only count measurements carry an exposure"));
-                }
-                (_, None) => (),
+            if let Some(fault) = family.exposure_fault(record.exposure) {
+                return Err(invalid(fault));
             }
-            if let Some(value) = record.value {
-                emission::validate_value(family, value)?;
+            if record.value.is_some_and(|value| !family.supports(value)) {
+                return Err(invalid("measurement is outside its declared support"));
             }
         }
         Ok(())

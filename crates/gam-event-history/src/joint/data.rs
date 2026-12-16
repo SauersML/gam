@@ -853,24 +853,17 @@ impl FrozenJointSchema {
                     channel: channel.clone(),
                     channels: channel_names.clone(),
                 })?;
+            let family = &self.channels[c].family;
             if let Some(value) = value
-                && super::emission::validate_value(&self.channels[c].family, value).is_err()
+                && !family.supports(value)
             {
                 return Err(JointDataError::OutsideSupport {
                     channel: channel.clone(),
-                    family: format!("{:?}", self.channels[c].family),
+                    family: format!("{family:?}"),
                     value,
                 });
             }
-            let reason = match (&self.channels[c].family, exposure) {
-                (MeasurementFamily::NegativeBinomial, Some(e)) if e.is_finite() && e > 0.0 => None,
-                (MeasurementFamily::NegativeBinomial, _) => {
-                    Some("a count channel needs a finite positive exposure")
-                }
-                (_, Some(_)) => Some("only count channels carry an exposure"),
-                (_, None) => None,
-            };
-            if let Some(reason) = reason {
+            if let Some(reason) = family.exposure_fault(exposure) {
                 return Err(JointDataError::Exposure {
                     subject: history.id.clone(),
                     channel: channel.clone(),
