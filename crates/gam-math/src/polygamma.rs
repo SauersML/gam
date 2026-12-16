@@ -487,14 +487,17 @@ fn binet_walk(x: f64, orders: usize) -> (f64, [f64; STACK_ORDERS]) {
     let mut near = inverse;
     while shifted < ASYMPTOTIC_MIN_X {
         let next = shifted + 1.0;
-        let far = 1.0 / next;
+        let twice_middle = shifted + next;
+        // One division for both reciprocals.
+        let reciprocal = 1.0 / (next * twice_middle);
+        let far = reciprocal * twice_middle;
         let product = near * far;
         let sum = near + far;
         let (step, slope) = if shifted < 1.0 {
             let log_ratio = -(shifted * far).ln();
             ((shifted + 0.5) * log_ratio - 1.0, 0.5 * sum - log_ratio)
         } else {
-            let u = 1.0 / (shifted + next);
+            let u = reciprocal * next;
             let step = atanh_excess(u * u);
             (step, 2.0 * u * (0.25 * product - step))
         };
