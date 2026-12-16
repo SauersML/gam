@@ -693,13 +693,13 @@ thread_local! {
 /// This capture records those and nothing else: none of the ρ-block audit's
 /// drift split, penalty frame or penalty energy, so arming it costs the
 /// evaluation almost nothing, and a caller's armed audit is never touched.
-pub(crate) fn begin_certificate_parts_capture() {
+pub fn begin_certificate_parts_capture() {
     CERTIFICATE_EVIDENCE.with(|slot| *slot.borrow_mut() = Some(CertificateEvidence::default()));
     CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Disarm the capture and take what the last evaluation published.
-pub(crate) fn take_certificate_evidence() -> CertificateEvidence {
+pub fn take_certificate_evidence() -> CertificateEvidence {
     CERTIFICATE_BAND_RESIDUAL.with(|slot| *slot.borrow_mut() = None);
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
@@ -707,7 +707,7 @@ pub(crate) fn take_certificate_evidence() -> CertificateEvidence {
 /// What the armed capture holds right now, without disarming it: the evidence
 /// the evaluation that just finished published, for a cache that must hand it
 /// back when it answers the same evaluation later. `None` when disarmed.
-pub(crate) fn peek_certificate_evidence() -> Option<CertificateEvidence> {
+pub fn peek_certificate_evidence() -> Option<CertificateEvidence> {
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().clone())
 }
 
@@ -715,7 +715,7 @@ pub(crate) fn peek_certificate_evidence() -> Option<CertificateEvidence> {
 /// the window holds (no-op when disarmed). A cache that answers an evaluation
 /// without re-running it calls this, so the certificate reading the answer
 /// stands on the evidence that evaluation published and not on an empty window.
-pub(crate) fn republish_certificate_evidence(evidence: &CertificateEvidence) {
+pub fn republish_certificate_evidence(evidence: &CertificateEvidence) {
     CERTIFICATE_EVIDENCE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             *state = evidence.clone();
@@ -733,9 +733,10 @@ pub fn missing_curvature_record() -> Arc<OnceLock<&'static str>> {
 
 /// Whether an outer certificate is listening for the next evaluation's evidence (#2954).
 ///
-/// Public so an outer objective outside this crate that memoizes its evaluations knows when a
-/// memoized answer would be wrong: a cached value carries no evidence, and a certificate that
-/// reads an empty window derives no standard (gam#3331).
+/// Public so an outer objective outside this crate that memoizes its evaluations knows when an
+/// answer needs its evidence beside it ([`peek_certificate_evidence`],
+/// [`republish_certificate_evidence`]): a certificate that reads an empty window derives no
+/// standard (gam#3331).
 pub fn certificate_parts_capture_enabled() -> bool {
     CERTIFICATE_EVIDENCE.with(|slot| slot.borrow().is_some())
 }

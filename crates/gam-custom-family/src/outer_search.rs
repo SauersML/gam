@@ -2,6 +2,10 @@
 //! evaluations, and how it prices one point.
 
 use super::*;
+use gam_solve::estimate::outer_eval_capture::{
+    CertificateEvidence, certificate_parts_capture_enabled, peek_certificate_evidence,
+    republish_certificate_evidence,
+};
 
 /// The mode the certified optimum belongs to.
 ///
@@ -172,17 +176,24 @@ impl OuterCriterion<'_> {
         } else {
             outer.seed_for(rho)
         });
+        let mut answered = false;
         let priced = match outer.published_at(rho, &seed) {
-            Some((inner, incumbent_mode_excess)) => outerobjective_from_coefficient_mode_labeled(
-                family,
-                self.specs,
-                self.options,
-                self.layout,
-                rho,
-                self.rho_prior,
-                inner.clone(),
-                mode,
-            )
+            Some((published, incumbent_mode_excess)) => match published.answer(mode) {
+                Some(eval) => {
+                    answered = true;
+                    Ok(eval)
+                }
+                None => outerobjective_from_coefficient_mode_labeled(
+                    family,
+                    self.specs,
+                    self.options,
+                    self.layout,
+                    rho,
+                    self.rho_prior,
+                    published.evaluation.inner.clone(),
+                    mode,
+                ),
+            }
             .map(|eval| OuterObjectiveEvalResult { incumbent_mode_excess, ..eval }),
             None => {
                 let starts: Vec<_> = if force_cold {
@@ -217,12 +228,15 @@ impl OuterCriterion<'_> {
             return Ok(OuterEval::infeasible(rho.len()));
         }
         publish_outer_selected_evaluation(&eval);
-        outer.published = Some(PublishedAt {
-            theta: theta_bits(rho),
-            seed,
-            inner: eval.inner.clone(),
-            incumbent_mode_excess: eval.incumbent_mode_excess,
-        });
+        if !answered {
+            outer.published = Some(PublishedAt {
+                theta: theta_bits(rho),
+                seed,
+                mode,
+                evaluation: eval.clone(),
+                evidence: peek_certificate_evidence(),
+            });
+        }
         outer.last_criterion_rank = eval.criterion_rank;
         outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
         outer.last_error = None;
@@ -363,7 +377,7 @@ pub(crate) struct CustomOuterState {
     /// evaluations come after a reset, and start from the winner's own mode here instead of
     /// solving it again from the caller's seed.
     pub(crate) walk_endpoints: Vec<(Vec<u64>, ConstrainedWarmStart)>,
-    /// The mode of the latest successful evaluation (#979, #3322).
+    /// The latest successful evaluation (#979, #3322).
     pub(crate) published: Option<PublishedAt>,
     /// The kept rank of the criterion the latest successful evaluation priced (#2765).
     pub(crate) last_criterion_rank: Option<usize>,
@@ -395,17 +409,43 @@ impl SeedIdentity {
     }
 }
 
-/// The mode an evaluation published, the `θ` it belongs to and the seed it was solved from.
+/// A finished evaluation, the `θ` it belongs to and the seed it was solved from.
 ///
 /// An evaluation is one deterministic computation of `θ` and its seed, and a solve that starts
-/// at a mode returns it. So a gradient asked for after its value, or a certificate after the
-/// last gradient, prices this mode and solves nothing. At another `θ`, or from another seed,
-/// the mode is not used at all.
+/// at a mode returns it. So a gradient asked for after its value prices this mode and solves
+/// nothing, and a request for no more than this evaluation holds is answered by it. The runner
+/// asks for the winner's `θ` six times after the search. At another `θ`, or from another seed,
+/// nothing here is used.
 pub(crate) struct PublishedAt {
     theta: Vec<u64>,
     seed: Option<SeedIdentity>,
-    inner: BlockwiseInnerResult,
-    incumbent_mode_excess: Option<f64>,
+    /// The derivatives it was asked for.
+    mode: EvalMode,
+    evaluation: OuterObjectiveEvalResult,
+    /// What it told the certificate that listened to it, if one did (#3331).
+    evidence: Option<CertificateEvidence>,
+}
+
+impl PublishedAt {
+    /// The evaluation, cut to what `mode` asks for. `None` when it holds less, or when a
+    /// certificate listens now and none did then: an answer without evidence would leave the
+    /// certificate with nothing to stand on.
+    fn answer(&self, mode: EvalMode) -> Option<OuterObjectiveEvalResult> {
+        if mode != EvalMode::ValueOnly
+            && mode != self.mode
+            && self.mode != EvalMode::ValueGradientHessian
+        {
+            return None;
+        }
+        if certificate_parts_capture_enabled() {
+            republish_certificate_evidence(self.evidence.as_ref()?);
+        }
+        let mut evaluation = self.evaluation.clone();
+        if mode != EvalMode::ValueGradientHessian {
+            evaluation.outer_hessian = gam_problem::HessianValue::Unavailable;
+        }
+        Some(evaluation)
+    }
 }
 
 impl CustomOuterState {
@@ -486,25 +526,26 @@ impl CustomOuterState {
         screened_outer_warm_start(endpoint.or(self.warm_cache.as_ref()), theta)
     }
 
-    /// The latest published mode where an evaluation at `theta` from `seed` would publish it
-    /// again, with how far the incumbent's own mode sat above it.
+    /// The latest evaluation where one at `theta` from `seed` would publish its mode again, with
+    /// how far the incumbent's own mode sits above that mode.
     pub(crate) fn published_at(
         &self,
         theta: &Array1<f64>,
         seed: &Option<SeedIdentity>,
-    ) -> Option<(&BlockwiseInnerResult, Option<f64>)> {
+    ) -> Option<(&PublishedAt, Option<f64>)> {
         let published = self.published.as_ref()?;
         if published.theta != theta_bits(theta) {
             return None;
         }
         if published.seed == *seed {
-            return Some((&published.inner, published.incumbent_mode_excess));
+            return Some((published, published.evaluation.incumbent_mode_excess));
         }
+        let block_states = &published.evaluation.inner.block_states;
         let itself = SeedIdentity {
             theta: theta_bits(theta),
-            block_beta: published.inner.block_states.iter().map(|s| theta_bits(&s.beta)).collect(),
+            block_beta: block_states.iter().map(|state| theta_bits(&state.beta)).collect(),
         };
-        (seed.as_ref() == Some(&itself)).then_some((&published.inner, None))
+        (seed.as_ref() == Some(&itself)).then_some((published, None))
     }
 
     /// Whether this evaluation starts cold ([`Self::force_cold_latched`]).

@@ -14,6 +14,9 @@
 use super::*;
 use crate::penalty_labels::penalty_label_layout_with_joint;
 use crate::test_support::outerobjectivegradienthessian_labeled;
+use gam_solve::estimate::outer_eval_capture::{
+    begin_certificate_parts_capture, take_certificate_evidence,
+};
 use gam_solve::rho_optimizer::OuterEvalOrder;
 
 /// The Gaussian fixture, counting every family evaluation. The inner solve's
@@ -195,7 +198,8 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
 
 /// #979: a line search prices a trial θ by value and then asks for its gradient at the same θ.
 /// The gradient prices the mode the value published. The two together evaluate the family as
-/// often as one gradient from the same seed does, and read the same numbers, bit for bit.
+/// often as one gradient from the same seed does, and read the same numbers, bit for bit. Asked
+/// again, the finished evaluation is handed back.
 #[test]
 fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     let evaluations = Arc::new(AtomicUsize::new(0));
@@ -271,6 +275,26 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     assert_eq!(value_count + served_count, fresh_count, "the gradient solves no mode again");
     assert_eq!(served.cost.to_bits(), fresh.cost.to_bits());
     assert_eq!(bits(&served.gradient), bits(&fresh.gradient));
+
+    // The finished evaluation answers what it holds and evaluates nothing. A certificate that
+    // listens where none did has it evaluated once more, and is then told the same from the
+    // stored one.
+    let evidence = |state: &mut CustomOuterState, order: OuterEvalOrder| {
+        begin_certificate_parts_capture();
+        let (eval, count) = evaluate(state, &trial_theta, order);
+        assert_eq!(eval.cost.to_bits(), fresh.cost.to_bits());
+        let parts = take_certificate_evidence().parts;
+        assert!(!parts.is_empty(), "the evaluation tells its certificate nothing");
+        (format!("{parts:?}"), count)
+    };
+    for order in [OuterEvalOrder::ValueAndGradient, OuterEvalOrder::Value] {
+        let (again, count) = evaluate(&mut state, &trial_theta, order);
+        assert_eq!((again.cost.to_bits(), count), (fresh.cost.to_bits(), 0), "{order:?}");
+    }
+    let (told, told_count) = evidence(&mut state, OuterEvalOrder::ValueAndGradient);
+    assert!(told_count > 0, "a gradient at a known mode evaluates the family, or a count of 0 says nothing");
+    let told_again = evidence(&mut state, OuterEvalOrder::ValueAndGradient);
+    assert_eq!(told_again, (told, 0));
 
     // The mode is served to its own seed and, once its step is accepted, to itself. It is
     // served at no other θ and to no other seed.

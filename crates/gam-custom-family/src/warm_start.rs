@@ -182,6 +182,7 @@ pub struct CustomFamilyJointHyperEfsOwnedResult {
     pub mode: CustomFamilyOwnedMode,
 }
 
+#[derive(Clone)]
 pub(crate) struct OuterObjectiveEvalResult {
     pub(crate) objective: f64,
     pub(crate) criterion_components: [f64; 4],
