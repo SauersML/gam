@@ -164,12 +164,6 @@ impl<'a> ConstrainedProjectionLaw<'a> {
         }
         Ok(intervals)
     }
-
-    /// The number of constraint normals component `index` retains.
-    #[cfg(test)]
-    pub(super) fn retained(&self, index: usize) -> usize {
-        self.components[index].truncation.as_ref().map_or(0, |face| face.normal_center.len())
-    }
 }
 
 /// Both equal-tailed quantiles of the equally weighted mixture of `laws`. A
@@ -179,17 +173,16 @@ fn equal_tailed_interval(
     alpha: f64,
     z: f64,
 ) -> Result<(f64, f64), String> {
-    match laws {
-        [ProjectedLaw::Normal { mean, sd }] => return Ok((mean - z * sd, mean + z * sd)),
-        [ProjectedLaw::Scalar { ambient_mean, lift, center, variance, upper }] => {
-            let quantile = |probability: f64| -> Result<f64, String> {
-                let probability = if *lift > 0.0 { probability } else { 1.0 - probability };
-                let value = scalar_truncated_quantile(*center, *variance, *upper, probability)?;
-                Ok(ambient_mean + lift * (value - center))
-            };
-            return Ok((quantile(alpha)?, quantile(1.0 - alpha)?));
-        }
-        _ => {}
+    if let [ProjectedLaw::Normal { mean, sd }] = laws {
+        return Ok((mean - z * sd, mean + z * sd));
+    }
+    if let [ProjectedLaw::Scalar { ambient_mean, lift, center, variance, upper }] = laws {
+        let quantile = |probability: f64| -> Result<f64, String> {
+            let probability = if *lift > 0.0 { probability } else { 1.0 - probability };
+            let value = scalar_truncated_quantile(*center, *variance, *upper, probability)?;
+            Ok(ambient_mean + lift * (value - center))
+        };
+        return Ok((quantile(alpha)?, quantile(1.0 - alpha)?));
     }
     let weight = 1.0 / laws.len() as f64;
     let mut mean = 0.0;
