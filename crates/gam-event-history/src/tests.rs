@@ -11,8 +11,8 @@ use super::covariance::{
     ridge_profile,
 };
 use super::family::{
-    DecisionIntegral, Directional, EventHistoryFamily, EventHistoryFit, EventHistorySpec,
-    RankStart, RankStep, UnresolvedGrowth, fit_event_history, fit_event_history_formulas,
+    Directional, EventHistoryFamily, EventHistoryFit, EventHistorySpec,
+    RankStart, fit_event_history, fit_event_history_formulas,
 };
 use super::forecast::{
     ForecastRequest, FutureSegment, HistoryForecastRequest, PopulationForecastRequest, SpellPit,
@@ -38,116 +38,16 @@ fn gaussian(x: f64, mean: f64, variance: f64) -> f64 {
     (-(x - mean).powi(2) / (2.0 * variance)).exp() / (2.0 * std::f64::consts::PI * variance).sqrt()
 }
 
-/// Why the rank path stopped, checked rather than assumed. Either:
-/// - no proposal remained (an empty path, or a last step the evidence accepted);
-/// - the evidence refused growth (a converged step it did not accept); or
-/// - growth is recorded as unresolved at the order the model is certified at,
-///   with no certifiable rung above it.
-/// A step that is neither accepted nor converged and carries no verdict is a
-/// dropped verdict, and so is a verdict that names any other rung.
-fn rank_stop_explanation(
-    path: &[RankStep],
-    certified_order: usize,
-    size: crate::family::EvaluationSize,
-) -> Result<String, String> {
-    let Some(last) = path.last() else {
-        return Ok("no proposal at rank 0".to_string());
-    };
-    match &last.growth_unresolved {
-        Some(growth) => {
-            if last.accepted || last.converged {
-                return Err(format!(
-                    "step {} carries an unresolved-growth verdict but is accepted={} converged={}",
-                    last.rank, last.accepted, last.converged
-                ));
-            }
-            if growth.gauss_hermite_order != certified_order {
-                return Err(format!(
-                    "the verdict names order {} but the model is certified at order {certified_order}",
-                    growth.gauss_hermite_order
-                ));
-            }
-            let raised = 2 * certified_order - 1;
-            if crate::family::certifiable(raised, size) {
-                return Err(format!(
-                    "order {raised} is certifiable, so growth did not stop at the top rung"
-                ));
-            }
-            Ok(format!(
-                "growth unresolved at Gauss-Hermite order {certified_order}: {} ({})",
-                growth.integral.name(),
-                growth.reason
-            ))
-        }
-        None if last.accepted => Ok(format!(
-            "rank {} accepted and no proposal remained",
-            last.rank + 1
-        )),
-        None if last.converged => Ok(format!(
-            "the evidence refused growth beyond rank {}",
-            last.rank
-        )),
-        None => Err(format!(
-            "step {} is neither accepted nor converged and carries no verdict",
-            last.rank
-        )),
+/// A path that stopped on an unresolved decision stopped at the order the model is
+/// certified at, with no certifiable rung above it.
+fn assert_rank_stop_explained(fit: &EventHistoryFit) {
+    emit(&format!("[rank-stop] rank {}: {:?}", fit.rank(), fit.rank_path.last()));
+    if let Some(growth) = fit.unresolved_growth() {
+        let order = fit.quadrature.gauss_hermite_order;
+        let size = crate::family::EvaluationSize::grown(&fit.family);
+        assert_eq!(growth.gauss_hermite_order, order);
+        assert!(!crate::family::certifiable(2 * order - 1, size), "order {} is certifiable", 2 * order - 1);
     }
-}
-
-/// The fit's stop is explained, and the fit-level accessor agrees with its path.
-fn assert_rank_stop_explained(fit: &EventHistoryFit) -> String {
-    let stop = rank_stop_explanation(
-        &fit.rank_path,
-        fit.quadrature.gauss_hermite_order,
-        crate::family::EvaluationSize::grown(&fit.family),
-    )
-    .expect("the rank path's stop must be explained");
-    assert_eq!(
-        fit.unresolved_growth().is_some(),
-        fit.rank_path.last().is_some_and(|step| step.growth_unresolved.is_some())
-    );
-    emit(&format!("[rank-stop] rank {}: {stop}", fit.rank()));
-    stop
-}
-
-/// The mutant control for [`rank_stop_explanation`]: a stop at the top
-/// certifiable rung with its verdict is explained, and the same step with the
-/// verdict dropped is not. The size is grown until order 11 is the top
-/// certifiable rung: order 21's check, at order 41, is over the memory budget,
-/// and order 17's, at order 33, is not.
-#[test]
-fn a_rank_stop_with_its_verdict_dropped_is_unexplained() {
-    let mut size = crate::family::EvaluationSize { axes: 1, nodes: 1, marks: 1, width: 3 };
-    while crate::family::certifiable(21, size) {
-        size.nodes += size.nodes / 10 + 1;
-    }
-    let step = RankStep {
-        rank: 0,
-        score_eigenvalue: 2.9636,
-        standardised_gain: 0.0,
-        proposed_rate: 1.0,
-        at_resolution_limit: false,
-        rate_held: false,
-        ridge_log_lambda: 0.0,
-        evidence_gain: 0.0,
-        log_likelihood_gain: 0.0,
-        accepted: false,
-        converged: false,
-        growth_unresolved: Some(UnresolvedGrowth {
-            gauss_hermite_order: 11,
-            integral: DecisionIntegral::AddedFactorCurvature,
-            reason: "no Gauss-Hermite rung above order 11 checks the added-factor curvature".to_string(),
-        }),
-    };
-    assert!(rank_stop_explanation(std::slice::from_ref(&step), 11, size).is_ok());
-    let mut dropped = step.clone();
-    dropped.growth_unresolved = None;
-    assert!(rank_stop_explanation(&[dropped], 11, size).is_err());
-    let mut wrong_rung = step;
-    if let Some(growth) = wrong_rung.growth_unresolved.as_mut() {
-        growth.gauss_hermite_order = 9;
-    }
-    assert!(rank_stop_explanation(&[wrong_rung], 9, size).is_err());
 }
 
 fn subject(times: &[f64], exposures: &[f64], counts: &[Vec<f64>]) -> SubjectNodes {
@@ -1208,7 +1108,7 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
     emit(&format!(
         "[fit] rank={} evidence={:?} path={:?}",
         fit.rank(),
-        fit.atom_evidence,
+        fit.atom_evidence(),
         fit.rank_path
     ));
     assert!(
@@ -1216,7 +1116,7 @@ fn fit_recovers_the_covariate_effect_and_a_positive_shared_risk_loading() {
         "a shared dynamic risk was simulated but the evidence grew no atom"
     );
     assert!(
-        fit.atom_evidence[0] > 0.0,
+        fit.atom_evidence()[0] > 0.0,
         "an accepted atom carries positive evidence"
     );
     // The reported evidence is read from the exact profile along the
@@ -1454,7 +1354,7 @@ fn a_cohort_without_shared_risk_grows_no_atom() {
         "no shared risk was simulated but the evidence grew {} atoms",
         fit.rank()
     );
-    assert!(fit.atom_evidence.is_empty());
+    assert!(fit.atom_evidence().is_empty());
     assert_eq!(
         fit.rank_path.len(),
         1,
@@ -1462,7 +1362,7 @@ fn a_cohort_without_shared_risk_grows_no_atom() {
         fit.rank_path
     );
     let step = &fit.rank_path[0];
-    assert!(!step.accepted && step.converged, "{step:?}");
+    assert!(matches!(step.outcome, super::family::RankOutcome::Refused), "{step:?}");
     assert!(fit.covariance.iter().all(|c| *c == 0.0));
     assert_eq!(fit.effective_rank, 0.0);
     assert!(fit.loadings.is_empty() && fit.rates.is_empty());

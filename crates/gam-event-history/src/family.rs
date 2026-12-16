@@ -1493,8 +1493,6 @@ pub struct EventHistoryFit {
     pub quadrature: QuadratureCertificate,
     /// Every rank step the evidence judged, in order.
     pub rank_path: Vec<RankStep>,
-    /// The decrease of the outer LAML criterion each accepted atom brought.
-    pub atom_evidence: Vec<f64>,
     /// Per reference grid the selection ran on, in order, the first-order
     /// move of any fitted coefficient the next grid makes at the fitted
     /// coefficients, in posterior standard deviations ([`RefinementCheck`]).
@@ -1638,7 +1636,12 @@ impl EventHistoryFit {
     /// The growth the rank path could not resolve, when it stopped for that
     /// reason rather than on the evidence.
     pub fn unresolved_growth(&self) -> Option<&UnresolvedGrowth> {
-        self.rank_path.last().and_then(|step| step.growth_unresolved.as_ref())
+        self.rank_path.last().and_then(RankStep::unresolved)
+    }
+
+    /// The decrease of the outer LAML criterion each accepted atom brought.
+    pub fn atom_evidence(&self) -> Vec<f64> {
+        self.rank_path.iter().filter(|step| step.accepted()).map(|step| step.evidence_gain).collect()
     }
 
     /// `C(Δ) = Σ_k E[a_k a_kᵀ] e^{−r_k |Δ|}`: the latent covariance across a
@@ -2096,25 +2099,25 @@ pub struct RankStep {
     /// The realised increase of the marginal log-likelihood at the mode from
     /// the rank before to the fitted candidate; zero if no fit was attempted.
     pub log_likelihood_gain: f64,
-    /// The prior places the loading's posterior mode away from zero, so the
-    /// atom was fitted.
-    pub accepted: bool,
-    /// Whether the rank-`K+1` model reached a certified optimum. A
-    /// candidate that cannot be fitted is refused: a fit object may only
-    /// come from a converged optimisation, so an atom whose model has no
-    /// certified optimum is not one the fit can carry.
-    pub converged: bool,
-    /// Growth the incumbent's setting could not resolve: set when the path
-    /// stopped here because an integral the decision reads is unresolved at
-    /// the ladder's top certifiable rung, not because the evidence refused the
-    /// atom. The returned model is the certified incumbent, and its rank is
-    /// not one the evidence selected over the next.
-    pub growth_unresolved: Option<UnresolvedGrowth>,
+    pub outcome: RankOutcome,
+}
+
+/// What became of a proposed atom.
+#[derive(Clone, Debug)]
+pub enum RankOutcome {
+    /// The fitted candidate lowered the outer criterion: the atom entered.
+    Accepted,
+    /// The evidence keeps the loading at zero, or the fitted candidate did not
+    /// lower the outer criterion.
+    Refused,
+    /// An integral the decision reads is unresolved at the ladder's top
+    /// certifiable rung. The returned model is the certified incumbent, and its
+    /// rank is not one the evidence selected over the next.
+    Unresolved(UnresolvedGrowth),
 }
 
 impl RankStep {
-    /// The step for a proposed atom before anything is decided about it.
-    fn proposed(rank: usize, atom: &NewAtom, time_scale: f64) -> Self {
+    fn new(rank: usize, atom: &NewAtom, time_scale: f64, outcome: RankOutcome) -> Self {
         Self {
             rank,
             score_eigenvalue: atom.eigenvalue,
@@ -2125,9 +2128,18 @@ impl RankStep {
             ridge_log_lambda: atom.ridge.log_lambda,
             evidence_gain: 0.0,
             log_likelihood_gain: 0.0,
-            accepted: false,
-            converged: false,
-            growth_unresolved: None,
+            outcome,
+        }
+    }
+
+    pub fn accepted(&self) -> bool {
+        matches!(self.outcome, RankOutcome::Accepted)
+    }
+
+    pub fn unresolved(&self) -> Option<&UnresolvedGrowth> {
+        match &self.outcome {
+            RankOutcome::Unresolved(growth) => Some(growth),
+            RankOutcome::Accepted | RankOutcome::Refused => None,
         }
     }
 }
@@ -2932,7 +2944,6 @@ fn assemble(
         mesh_refinement: quadrature.mesh_refinement,
         quadrature,
         rank_path: Vec::new(),
-        atom_evidence: Vec::new(),
         reference_refinements: Vec::new(),
         centring,
         reference_certificate: None,
@@ -3546,11 +3557,10 @@ fn fit_event_history_on_grid(
     // so while any is unresolved the incumbent is refitted one ladder rung up
     // and the proposal is formed again there. Where no certifiable rung
     // remains, the path stops at the certified incumbent and records the
-    // growth as unresolved (`RankStep::growth_unresolved`).
+    // growth as unresolved ([`RankOutcome::Unresolved`]).
     let mut rank_spec = spec.clone();
     let mut fit = certified_rank(cohort, &rank_spec, 0, None, None, 0, reference_refinement)?;
     let mut rank_path: Vec<RankStep> = Vec::new();
-    let mut atom_evidence: Vec<f64> = Vec::new();
     loop {
         let rank = fit.rank();
         let pin = Some((fit.quadrature.gauss_hermite_order, fit.quadrature.mesh_refinement));
@@ -3580,21 +3590,18 @@ fn fit_event_history_on_grid(
                         continue;
                     }
                     None => {
-                        let mut step = RankStep::proposed(rank, &proposed, time_scale);
-                        step.growth_unresolved = Some(UnresolvedGrowth {
+                        let growth = UnresolvedGrowth {
                             gauss_hermite_order: fit.quadrature.gauss_hermite_order,
                             integral,
                             reason,
-                        });
-                        rank_path.push(step);
+                        };
+                        let outcome = RankOutcome::Unresolved(growth);
+                        rank_path.push(RankStep::new(rank, &proposed, time_scale, outcome));
                         break;
                     }
                 }
             }
         };
-        let mut step = RankStep::proposed(rank, &atom, time_scale);
-        step.accepted = atom.ridge.accepted;
-        step.converged = true;
         let limit = if atom.at_lower_limit {
             " (held: a static frailty)"
         } else if atom.at_upper_limit {
@@ -3613,7 +3620,7 @@ fn fit_event_history_on_grid(
                 atom.ridge.log_lambda,
                 atom.ridge.gain
             );
-            rank_path.push(step);
+            rank_path.push(RankStep::new(rank, &atom, time_scale, RankOutcome::Refused));
             break;
         }
         let start = RankStart::of(&fit, Some(atom.clone()));
@@ -3645,12 +3652,13 @@ fn fit_event_history_on_grid(
                             reason: "rank comparison requires a finite joint LAML criterion".to_string(),
                         })
                 };
+                let mut step = RankStep::new(rank, &atom, time_scale, RankOutcome::Accepted);
                 step.log_likelihood_gain = candidate.fit.log_likelihood - fit.fit.log_likelihood;
                 // Directional profile products propose a prior; they do not
                 // establish the evidence of the jointly fitted candidate.
                 step.evidence_gain = criterion(&fit)? - criterion(&candidate)?;
                 if step.evidence_gain <= 0.0 {
-                    step.accepted = false;
+                    step.outcome = RankOutcome::Refused;
                     rank_path.push(step);
                     break;
                 }
@@ -3668,7 +3676,6 @@ fn fit_event_history_on_grid(
                     candidate.fit.log_likelihood,
                     candidate.log_rates.last().copied().unwrap_or(f64::NAN)
                 );
-                atom_evidence.push(step.evidence_gain);
                 rank_path.push(step);
                 let start = RankStart::of(&candidate, None);
                 // The accepted model is certified from the mesh its rank was
@@ -3703,7 +3710,6 @@ fn fit_event_history_on_grid(
         }
     }
     fit.rank_path = rank_path;
-    fit.atom_evidence = atom_evidence;
     Ok(fit)
 }
 

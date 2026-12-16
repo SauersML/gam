@@ -154,7 +154,7 @@ impl PyEventHistoryModel {
     }
 
     fn atom_evidence(&self) -> Vec<f64> {
-        self.fit.atom_evidence.clone()
+        self.fit.atom_evidence()
     }
 
     fn rank_path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -170,9 +170,8 @@ impl PyEventHistoryModel {
             item.set_item("ridge_log_lambda", step.ridge_log_lambda)?;
             item.set_item("evidence_gain", step.evidence_gain)?;
             item.set_item("log_likelihood_gain", step.log_likelihood_gain)?;
-            item.set_item("accepted", step.accepted)?;
-            item.set_item("converged", step.converged)?;
-            let growth_unresolved = match &step.growth_unresolved {
+            item.set_item("accepted", step.accepted())?;
+            let growth_unresolved = match step.unresolved() {
                 Some(growth) => {
                     let entry = PyDict::new(py);
                     entry.set_item("gauss_hermite_order", growth.gauss_hermite_order)?;

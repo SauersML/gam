@@ -295,7 +295,7 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
     summary.insert(
         "rank_verdict".to_string(),
         json!(if fit.unresolved_growth().is_some() {
-            "growth_unresolved_at_lebesgue_bound"
+            "growth_unresolved"
         } else {
             "evidence"
         }),
@@ -313,7 +313,7 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
             json!(fit.reference_certificate),
         );
     }
-    summary.insert("atom_evidence".to_string(), json!(fit.atom_evidence));
+    summary.insert("atom_evidence".to_string(), json!(fit.atom_evidence()));
     summary.insert(
         "rank_path".to_string(),
         json!(
@@ -330,9 +330,8 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
                         "ridge_log_lambda": step.ridge_log_lambda,
                         "evidence_gain": step.evidence_gain,
                         "log_likelihood_gain": step.log_likelihood_gain,
-                        "accepted": step.accepted,
-                        "converged": step.converged,
-                        "growth_unresolved": step.growth_unresolved.as_ref().map(|growth| json!({
+                        "accepted": step.accepted(),
+                        "growth_unresolved": step.unresolved().map(|growth| json!({
                             "gauss_hermite_order": growth.gauss_hermite_order,
                             "integral": growth.integral.name(),
                             "reason": growth.reason,

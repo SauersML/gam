@@ -35,7 +35,7 @@ pub use cohort::{
 };
 pub use covariance::{effective_rank, temporal_covariance};
 pub use family::{
-    DecisionIntegral, EventHistoryFamily, EventHistoryFit, QuadratureCertificate, RankStep,
+    DecisionIntegral, EventHistoryFamily, EventHistoryFit, QuadratureCertificate, RankOutcome, RankStep,
     RefinementCheck, RiskSetCentring, UnresolvedGrowth, fit_event_history_formulas,
 };
 pub use forecast::{
