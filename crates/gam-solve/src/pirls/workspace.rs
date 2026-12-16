@@ -1,6 +1,5 @@
 //! Reusable inner-loop scratch (`PirlsWorkspace`), the P-IRLS options bundle
-//! (`WorkingModelPirlsOptions`), the arrow-Schur structured-inner-solve
-//! descriptor, and the arrow-latent snapshot/restore/commit helpers.
+//! (`WorkingModelPirlsOptions`).
 
 use super::*;
 
