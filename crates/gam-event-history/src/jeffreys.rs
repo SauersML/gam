@@ -27,14 +27,18 @@ use gam_problem::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, Axis, Zip, s};
 
 /// The sum of the blocks' penalties, each at unit size, whose kernel is what no
-/// penalty of the first `marks` blocks reaches. Every other block is held out
-/// of the kernel whole.
-pub(super) fn aggregate_penalty(specs: &[ParameterBlockSpec], marks: usize) -> Array2<f64> {
+/// penalty of a block of log-rates reaches. Every other block is held out of the
+/// kernel whole.
+pub(super) fn aggregate_penalty(specs: &[ParameterBlockSpec], log_rates: impl Fn(usize) -> bool) -> Array2<f64> {
     let width: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
     let mut aggregate = Array2::eye(width);
-    let mut start = 0;
-    for spec in &specs[..marks] {
-        let end = start + spec.design.ncols();
+    let mut end = 0;
+    for (block, spec) in specs.iter().enumerate() {
+        let start = end;
+        end += spec.design.ncols();
+        if !log_rates(block) {
+            continue;
+        }
         let mut block = aggregate.slice_mut(s![start..end, start..end]);
         block.fill(0.0);
         for penalty in &spec.penalties {
@@ -44,7 +48,6 @@ pub(super) fn aggregate_penalty(specs: &[ParameterBlockSpec], marks: usize) -> A
                 block.scaled_add(1.0 / size, &penalty);
             }
         }
-        start = end;
     }
     aggregate
 }

@@ -435,7 +435,7 @@ impl EventHistoryFamily {
 
     /// Let Jeffreys' prior reach what the penalties of these blocks do not.
     fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
-        self.penalty = Some(Arc::new(jeffreys::aggregate_penalty(specs, self.marks())));
+        self.penalty = Some(Arc::new(jeffreys::aggregate_penalty(specs, |block| block < self.marks())));
         self
     }
 
