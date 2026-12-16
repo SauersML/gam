@@ -3216,53 +3216,6 @@ pub fn get_spatial_feature_dim(spec: &TermCollectionSpec, term_idx: usize) -> Op
         })
 }
 
-/// Log the learned per-axis spatial anisotropy for all spatial terms that
-/// have `aniso_log_scales` set after optimization.
-///
-/// For scalar-scale families this reports eta, effective per-axis length
-/// scales, and per-axis kappa values. For pure Duchon it reports the centered
-/// eta contrasts only.
-pub fn log_spatial_aniso_scales(spec: &TermCollectionSpec) {
-    for (term_idx, term) in spec.smooth_terms.iter().enumerate() {
-        let (aniso, length_scale) = match &term.basis {
-            SmoothBasisSpec::Matern { spec, .. } => {
-                (spec.aniso_log_scales.as_ref(), spec.length_scale.resolved())
-            }
-            SmoothBasisSpec::Duchon { spec, .. } => {
-                (spec.aniso_log_scales.as_ref(), spec.length_scale.and_then(|s| s.resolved()))
-            }
-            _ => (None, None),
-        };
-        let Some(eta) = aniso else { continue };
-        if eta.is_empty() {
-            continue;
-        }
-        let mut lines = match length_scale {
-            Some(ls) => format!(
-                "[spatial-kappa] term {} (\"{}\"): anisotropic length scales optimized (global length_scale={:.4})",
-                term_idx, term.name, ls
-            ),
-            None => format!(
-                "[spatial-kappa] term {} (\"{}\"): pure Duchon shape anisotropy optimized",
-                term_idx, term.name
-            ),
-        };
-        for (a, &eta_a) in eta.iter().enumerate() {
-            if let Some(ls) = length_scale {
-                let length_a = ls * (-eta_a).exp();
-                let kappa_a = (1.0 / ls) * eta_a.exp();
-                lines.push_str(&format!(
-                    "\n  axis {}: eta={:+.4}, length={:.4}, kappa={:.4}",
-                    a, eta_a, length_a, kappa_a
-                ));
-            } else {
-                lines.push_str(&format!("\n  axis {}: eta={:+.4}", a, eta_a));
-            }
-        }
-        log::debug!("{}", lines);
-    }
-}
-
 /// Set `aniso_log_scales` on a spatial term's basis spec.
 pub fn set_spatial_aniso_log_scales(
     spec: &mut TermCollectionSpec,

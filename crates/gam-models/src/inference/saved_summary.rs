@@ -1800,7 +1800,7 @@ pub fn saved_model_report_input(
         coefficients,
         edf_blocks,
         continuous_order: Vec::new(),
-        anisotropic_scales: anisotropic_scales_rows(termspec),
+        anisotropic_scales: termspec.map(anisotropic_scales_rows).unwrap_or_default(),
         measure_jet_spectra: measure_jet_spectrum_rows_from_spec(termspec),
         diagnostics: None,
         smooth_plots: Vec::new(),
@@ -2013,12 +2013,9 @@ fn residual_cascade_report_input(
     }
 }
 
-/// Anisotropic spatial-geometry report rows from an optional resolved spec.
-fn anisotropic_scales_rows(spec: Option<&TermCollectionSpec>) -> Vec<AnisotropicScalesRow> {
+/// The per-axis length scales of every spatial term that has them.
+pub fn anisotropic_scales_rows(spec: &TermCollectionSpec) -> Vec<AnisotropicScalesRow> {
     use gam_terms::smooth::{get_spatial_aniso_log_scales, get_spatial_length_scale};
-    let Some(spec) = spec else {
-        return Vec::new();
-    };
     let mut rows = Vec::new();
     for (term_idx, term) in spec.smooth_terms.iter().enumerate() {
         let Some(eta) = get_spatial_aniso_log_scales(spec, term_idx) else {

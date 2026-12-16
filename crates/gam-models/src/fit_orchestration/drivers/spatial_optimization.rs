@@ -5706,10 +5706,6 @@ where
         },
     )?;
 
-    for spec in &resolved_specs {
-        log_spatial_aniso_scales(spec);
-    }
-
     Ok(SpatialLengthScaleOptimizationResult {
         resolved_specs,
         designs,
@@ -7018,7 +7014,6 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
     // A tie goes to the candidate, because the refinement is what was asked
     // for and a tied score means the two fits are equally supported.
     if exact_score.is_finite() && exact_score <= initial_score {
-        log_spatial_aniso_scales(&exact_joint.resolvedspec);
         return Ok(exact_joint);
     }
     log::debug!(
