@@ -1946,7 +1946,7 @@ def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None
     All four documented univariate shape-constraint kinds — not just
     ``monotone_increasing`` — must fit clean, well-conditioned 1D data
     through the high-level ``gamfit.fit`` boundary without tripping the
-    ``InnerSolutionBuilder`` penalty-dimension ``assert_eq!`` (which used
+    ``InnerAssembly`` penalty-dimension ``assert_eq!`` (which used
     to cross the FFI as ``fit_table panicked inside Rust boundary``).
 
     The active inequality set from ``monotone_decreasing`` / ``convex`` /

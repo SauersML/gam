@@ -7,7 +7,7 @@
 //!     internally).
 //!   * `evaluate_externalgradient` — analytic outer score derivative
 //!     (`EvalMode::ValueAndGradient` internally).
-//!   * `InnerSolutionBuilder` + `compute_efs_update` / `compute_hybrid_efs_update`
+//!   * `InnerSolution` + `compute_efs_update` / `compute_hybrid_efs_update`
 //!     — the Extended Fellner–Schall update and its hybrid (ρ + ψ) generalization.
 //!
 //! The named invariants are solver-correctness properties, so a faithful test
@@ -16,7 +16,7 @@
 use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
 use gam::smooth::BlockwisePenalty;
 use gam::solver::estimate::reml::reml_outer_engine::{
-    DenseSpectralOperator, DispersionHandling, HessianFactorization, InnerSolutionBuilder,
+    DenseSpectralOperator, DispersionHandling, HessianFactorization, InnerSolution,
     PenaltyCoordinate, PenaltyLogdetDerivs, compute_efs_update, compute_hybrid_efs_update,
 };
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -230,7 +230,7 @@ fn build_gaussian_inner_solution(
     let r2 = gam::solver::estimate::reml::reml_outer_engine::penalty_matrix_root(&s2)
         .expect("penalty root S₂");
 
-    InnerSolutionBuilder::new(
+    InnerSolution::new(
         log_likelihood,
         penalty_quad,
         beta,
@@ -243,7 +243,6 @@ fn build_gaussian_inner_solution(
         penalty_logdet,
         DispersionHandling::ProfiledGaussian,
     )
-    .build()
 }
 
 /// On a purely penalty-like (ρ-only) problem there are no ψ (design-moving)

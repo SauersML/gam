@@ -1120,7 +1120,7 @@ impl<'a> RemlState<'a> {
         // When a linear-inequality active set reduces the inner solve to the
         // free subspace `β = z β_f`, the penalty coordinates must be restricted
         // onto the same subspace so each `coord.dim()` matches the reduced
-        // `beta.len()` that `InnerSolutionBuilder::build` asserts. The Hessian
+        // `beta.len()` that `InnerAssembly::build` asserts. The Hessian
         // operator and `e_for_logdet` are already projected by the caller; this
         // moves the penalty roots in lockstep (`R_k → R_k z`). The face is
         // affine — every point on it is `z β_f + (I − z zᵀ) β̂`, and the

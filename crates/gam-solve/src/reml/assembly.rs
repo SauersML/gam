@@ -1,7 +1,7 @@
 //! Canonical `InnerSolution` assembler.
 //!
-//! No production code outside this module may construct
-//! `InnerSolutionBuilder::new(...)` or call `reml_laml_evaluate(...)`.
+//! No production code outside this module may construct an `InnerSolution` or
+//! call `reml_laml_evaluate(...)`.
 //! Tests are exempt.
 //!
 //! All families and runtime paths provide ingredients and call
@@ -9,10 +9,10 @@
 
 use super::reml_outer_engine::{
     BarrierConfig, ConeNormalizerTerm, ContractedPsiSecondOrderFn, DenseSpectralOperator,
-    DispersionHandling, EvalMode, FixedDriftDerivFn, HessianDerivativeProvider,
-    HessianFactorization, HyperCoord, HyperCoordPairResult, InnerSolution, InnerSolutionBuilder,
+    DispersionHandling, EvalMode, FixedDriftDerivFn, GaussianDerivatives, HessianDerivativeProvider,
+    HessianFactorization, HyperCoord, HyperCoordPairFn, HyperCoordPairResult, InnerSolution,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
-    RemlLamlResult, reml_laml_evaluate,
+    RemlLamlResult, SharedFixedDriftDerivFn, memoized_pair_fn, reml_laml_evaluate,
 };
 use crate::model_types::ProjectedKktResidual;
 use gam_linalg::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
@@ -170,8 +170,8 @@ pub(crate) fn xt_diag_x_dense(x: &Array2<f64>, diag: &Array1<f64>) -> Array2<f64
 /// All ingredients needed to assemble an `InnerSolution`.
 ///
 /// Callers fill in the required fields and override optional ones as needed.
-/// The assembler builds the `InnerSolution` via `InnerSolutionBuilder` and
-/// calls `reml_laml_evaluate` — the only production code path that does so.
+/// The assembler builds the `InnerSolution` and calls `reml_laml_evaluate` — the
+/// only production code path that does so.
 pub struct InnerAssembly<'dp> {
     // === Required core ===
     pub log_likelihood: f64,
@@ -352,10 +352,42 @@ impl<'dp> InnerAssembly<'dp> {
         Ok(Some(Arc::new(term)))
     }
 
+    /// Every part has to describe the same coefficients and the same penalties.
+    fn assert_consistent(&self) {
+        let (p, k) = (self.beta.len(), self.penalty_coords.len());
+        assert_eq!(self.hessian_op.dim(), p, "InnerAssembly: Hessian dimension against beta");
+        for (idx, coord) in self.penalty_coords.iter().enumerate() {
+            assert_eq!(coord.dim(), p, "InnerAssembly: penalty coordinate {idx} against beta");
+        }
+        assert_eq!(
+            self.penalty_logdet.first.len(),
+            k,
+            "InnerAssembly: penalty logdet gradient against penalty coordinates"
+        );
+        if let Some(second) = self.penalty_logdet.second.as_ref() {
+            assert_eq!(
+                second.dim(),
+                (k, k),
+                "InnerAssembly: penalty logdet Hessian against penalty coordinates"
+            );
+        }
+        if let Some(active) = self.active_constraints.as_ref() {
+            assert_eq!(active.a.ncols(), p, "InnerAssembly: active constraints against beta");
+        }
+    }
+
     /// Build the `InnerSolution` from these ingredients.
     pub fn build(mut self) -> Result<InnerSolution<'dp>, RemlLamlError> {
-        let cone_term = self.price_cone_normalizer()?;
-        let mut builder = InnerSolutionBuilder::new(
+        self.assert_consistent();
+        let cone_normalizer = self.price_cone_normalizer()?;
+        // A criterion that prices the constrained Laplace term reads each fixed-β pair object twice,
+        // once in its own outer Hessian and once in the log-determinant's (gam#2765).
+        let priced = cone_normalizer.is_some();
+        let pairs = |f: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>| {
+            let f = f.map(HyperCoordPairFn::from);
+            if priced { f.map(memoized_pair_fn) } else { f }
+        };
+        let plain = InnerSolution::new(
             self.log_likelihood,
             self.penalty_quadratic,
             self.beta,
@@ -365,39 +397,25 @@ impl<'dp> InnerAssembly<'dp> {
             self.penalty_logdet,
             self.dispersion,
         );
-        builder = builder.mode_response_op(self.mode_response_op);
-        builder = builder.rho_curvature_scale(self.rho_curvature_scale);
-        builder = builder.rho_prior(self.rho_prior);
-        builder = builder.hessian_logdet_correction(self.hessian_logdet_correction);
-        builder = builder.penalty_subspace_trace(self.penalty_subspace_trace);
-
-        if let Some(dp) = self.deriv_provider {
-            builder = builder.deriv_provider(dp);
-        }
-        builder = builder.firth_term(self.firth);
-        if let Some(nd) = self.nullspace_dim {
-            builder = builder.nullspace_dim_override(nd);
-        }
-        builder = builder.barrier_config(self.barrier_config);
-        builder = builder.kkt_residual(self.kkt_residual);
-        builder = builder.active_constraints(self.active_constraints);
-        builder = builder.cone_normalizer(cone_term);
-
-        if !self.ext_coords.is_empty() {
-            builder = builder.ext_coords(self.ext_coords);
-        }
-        if let Some(f) = self.ext_coord_pair_fn {
-            builder = builder.ext_coord_pair_fn(f);
-        }
-        if let Some(f) = self.rho_ext_pair_fn {
-            builder = builder.rho_ext_pair_fn(f);
-        }
-        if let Some(f) = self.fixed_drift_deriv {
-            builder = builder.fixed_drift_deriv(f);
-        }
-        builder = builder.contracted_psi_second_order(self.contracted_psi_second_order);
-
-        Ok(builder.build())
+        Ok(InnerSolution {
+            mode_response_op: self.mode_response_op,
+            rho_curvature_scale: self.rho_curvature_scale,
+            rho_prior: self.rho_prior,
+            hessian_logdet_correction: self.hessian_logdet_correction,
+            penalty_subspace_trace: self.penalty_subspace_trace,
+            deriv_provider: self.deriv_provider.unwrap_or_else(|| Box::new(GaussianDerivatives)),
+            firth: self.firth,
+            nullspace_dim: self.nullspace_dim.unwrap_or(plain.nullspace_dim),
+            kkt_residual: self.kkt_residual,
+            active_constraints: self.active_constraints,
+            cone_normalizer,
+            ext_coords: self.ext_coords,
+            ext_coord_pair_fn: pairs(self.ext_coord_pair_fn),
+            rho_ext_pair_fn: pairs(self.rho_ext_pair_fn),
+            fixed_drift_deriv: self.fixed_drift_deriv.map(SharedFixedDriftDerivFn::from),
+            contracted_psi_second_order: self.contracted_psi_second_order,
+            ..plain
+        })
     }
 
     /// Build and evaluate in one step.
