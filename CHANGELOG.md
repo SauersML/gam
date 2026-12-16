@@ -85,9 +85,6 @@
   `z = 0`. With a factor `g` the formula got the main effect of `g` as well, which moved every curve
   off its pinned end; write `+ g` to have it.
 
-- **`s(x, g, bs="sz") + x` shrinks only what no curvature penalty charges.** The null-space penalty of
-  the deviations was rebuilt from the curvature of a single level and also charged the others.
-
 - **The p-value of a smooth no longer depends on how the other smooths were shrunk, and there is
   one of them.** The score test fitted the other terms with their estimated smoothing parameters.
   When two covariates are correlated, REML sometimes gives a real neighbour's effect to the null
