@@ -37,6 +37,10 @@
   fitted on and the refit compared the whole table with them, so the same data counted as other
   data and the search ran again.
 
+- **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
+  With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
+  moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
+
 - **A competing-risks fit keeps the fixed part of an anchored smooth.** With a non-zero
   `anchor_left=` or `anchor_right=`, a `Surv(time, cause)` fit with several causes, and a survival
   fit with precision priors, left the anchor's fixed function out of the likelihood while

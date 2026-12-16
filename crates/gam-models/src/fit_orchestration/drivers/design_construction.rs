@@ -212,7 +212,9 @@ fn fit_term_collection_forspecwith_heuristic_log_lambdas(
 /// Refit `spec` starting from a converged fit's own smoothing coordinates.
 ///
 /// The seed is `fitted.log_lambdas`, the coordinate the outer search reads, and
-/// never the physical `lambdas` derived from it (#2902 row 9).
+/// never the physical `lambdas` derived from it (#2902 row 9). The returned spec is
+/// frozen from the refitted design, because a saved model replays that spec: `spec`
+/// itself may have moved since it was frozen, which leaves its charts stale.
 fn refit_term_collection_at_fitted_strengths(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -222,17 +224,20 @@ fn refit_term_collection_at_fitted_strengths(
     fitted: &UnifiedFitResult,
     family: LikelihoodSpec,
     options: &FitOptions,
-) -> Result<FittedTermCollection, EstimationError> {
-    fit_term_collection_forspecwith_heuristic_log_lambdas(
-        data,
-        y,
-        weights,
-        offset,
-        spec,
-        fitted.log_lambdas.as_slice(),
-        family,
-        options,
-    )
+) -> Result<FittedTermCollectionWithSpec, EstimationError> {
+    let FittedTermCollection { fit, design } =
+        fit_term_collection_forspecwith_heuristic_log_lambdas(
+            data,
+            y,
+            weights,
+            offset,
+            spec,
+            fitted.log_lambdas.as_slice(),
+            family,
+            options,
+        )?;
+    let resolvedspec = freeze_term_collection_from_design(spec, &design)?;
+    Ok(FittedTermCollectionWithSpec { fit, design, resolvedspec, kappa_timing: None })
 }
 
 fn fit_term_collection_on_realized_design(
@@ -5098,6 +5103,88 @@ mod refit_seed_2902_tests {
         OneDimensionalBoundary,
     };
     use std::sync::{Arc, Mutex};
+
+    /// A refit returns the spec a saved model can replay: rebuilt on part of the
+    /// training rows, it gives the rows of the fitted design. Moving a contrast
+    /// marks the spec's chart stale, and a stale chart re-centres every column on
+    /// the rows it is built from.
+    #[test]
+    fn a_refit_ships_the_spec_frozen_from_its_own_design() {
+        let n = 160usize;
+        let mut state = 0x5EED_0000_0017_u64;
+        let mut unit = move || {
+            ((gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let rows = (0..n)
+            .map(|_| {
+                let (x1, x2) = (unit(), 3.0 * unit());
+                let y = (5.0 * x1).sin() + 0.4 * x2 + 0.3 * (unit() - 0.5);
+                csv::StringRecord::from([x1, x2, y].map(|value| format!("{value:.17e}")).to_vec())
+            })
+            .collect();
+        let headers = ["x1", "x2", "y"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, rows)
+            .expect("encode the surface");
+        let config = crate::fit_orchestration::FitConfig {
+            scale_dimensions: true,
+            ..Default::default()
+        };
+        let materialized =
+            crate::fit_orchestration::materialize("y ~ matern(x1, x2)", &data, &config)
+                .expect("materialize the surface");
+        let crate::fit_orchestration::FitRequest::Standard(request) = materialized.request else {
+            panic!("expected a standard request");
+        };
+        let frame = request.data.view();
+        let first = fit_term_collection_forspec(
+            frame,
+            request.y.view(),
+            request.weights.view(),
+            request.offset.view(),
+            &request.spec,
+            request.family.clone(),
+            &request.options,
+        )
+        .expect("the first fit");
+        let mut moved = freeze_term_collection_from_design(&request.spec, &first.design)
+            .expect("freeze the first fit");
+        set_spatial_aniso_log_scales(&mut moved, 0, vec![0.4, -0.4]).expect("move the contrast");
+        let refit = refit_term_collection_at_fitted_strengths(
+            frame,
+            request.y.view(),
+            request.weights.view(),
+            request.offset.view(),
+            &moved,
+            &first.fit,
+            request.family.clone(),
+            &request.options,
+        )
+        .expect("the refit");
+        let half = s![..n / 2, ..];
+        let fitted_rows = refit.design.design.to_dense().slice(half).to_owned();
+        let largest = |values: ndarray::ArrayD<f64>| {
+            values.iter().fold(0.0_f64, |top, value| top.max(value.abs()))
+        };
+        // The largest gap in the design, and in the predictions against the fitted values.
+        let replay_gaps = |spec: &TermCollectionSpec| {
+            let rebuilt = build_term_collection_design(frame.slice(half), spec)
+                .expect("rebuild on half of the rows")
+                .design
+                .to_dense();
+            let gap = &rebuilt - &fitted_rows;
+            let predicted = gap.dot(&refit.fit.beta);
+            (largest(gap.into_dyn()), largest(predicted.into_dyn()))
+        };
+        let (design, predicted) = replay_gaps(&refit.resolvedspec);
+        let (stale_design, stale_predicted) = replay_gaps(&moved);
+        eprintln!(
+            "[refit spec] largest gap in the design {design:.3e} (stale {stale_design:.3e}), \
+             in the predictions {predicted:.3e} (stale {stale_predicted:.3e})"
+        );
+        assert!(design <= 1e-9, "the shipped spec replays another design: {design:.3e}");
+        assert!(predicted <= 1e-9, "a training row is not predicted as fitted: {predicted:.3e}");
+        assert!(stale_design > 1e-4, "the moved spec must be stale for this test to mean anything");
+    }
 
     /// #2902 row 9: a refit seeded from a converged fit starts the outer search at
     /// that fit's own `ρ*`, bit for bit and strictly inside the declared domain.
