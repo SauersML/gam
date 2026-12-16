@@ -8,8 +8,8 @@
 
 - **Expectile fits at outer levels finish where they were refused.** `y ~ s(x)` at level 0.95 on
   800 rows could end after 200 iterations without its certificate, because every iteration searched
-  the smoothing parameters again from a cold start and found them too coarsely. Each iteration now
-  starts from the last one's.
+  the smoothing parameters again from a cold start and found them too coarsely. Once the iterations
+  cycle, each search starts from the last one's result. Fits that do not cycle are unchanged.
 
 - **`warm_start_from` resumes on a table with zero-weight rows.** The model recorded the rows it was
   fitted on and the refit compared the whole table with them, so the same data counted as other
