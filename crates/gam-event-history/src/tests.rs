@@ -2686,6 +2686,7 @@ fn the_polynomial_past_the_hull_is_bounded_from_below_4594() {
                 gh: &GaussHermite::new(order).expect("rule"),
                 continuation_gap: 0.0,
                 log_normaliser: None,
+                log_noise: &[],
             },
             Evaluation::Value,
         )

@@ -925,6 +925,7 @@ mod tests {
         let today = statistics.ascend(inputs.loadings, vec![zero; 2]).unwrap();
         let values = Statistics {
             linear: statistics.linear.iter().map(JetField::value).collect(),
+            precision: statistics.precision.iter().map(JetField::value).collect(),
             log_hazards: statistics.log_hazards.iter().map(|h| h.as_ref().map(JetField::value)).collect(),
         };
         let loading_values: Vec<f64> = loadings.iter().map(JetField::value).collect();
