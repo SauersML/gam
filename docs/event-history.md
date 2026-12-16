@@ -125,6 +125,17 @@ Automatic selection is not a guarantee of globally optimal rank. If a proposed
 model cannot be represented or fitted, selection is unresolved: computational
 failure is not evidence against an additional factor.
 
+### Marks and levels without events
+
+A mark nobody had, or a level of a covariate at which nobody had it, has no
+finite fitted rate: the likelihood only rises as the rate falls to zero. If the
+fit proves that, Jeffreys' prior is added on the coefficients no smoothing
+penalty reaches. It counts half an event for each, so the fitted rate of a mark
+without events is `1 / (2 E)` after an exposure `E`, and its forecasts have a
+standard deviation of about their own size. Other fits are not changed.
+
+### Quadrature
+
 The latent integral uses adaptive product Gauss-Hermite filtering. Subject
 meshes refine time integration, separately from reference evolution. The
 stationarity checks compare gradients at fixed coefficients, converting their
@@ -182,13 +193,19 @@ events before termination.
 ### What a forecast averages over
 
 A forecast is a posterior mean, `E_theta[P(. | data, theta)]`. The history sets
-the law of the subject's latent state, and the fit's Gaussian posterior sets the
-law of the coefficients: the baselines, the loadings and the atom rates. The
+the law of the subject's latent state, and the fit's posterior sets the law of
+the coefficients: the baselines, the loadings and the atom rates. The
 probability is computed at each draw of the coefficients, with its own reference
 evolution and its own filtered history, and those probabilities are averaged.
 They are nonlinear in the coefficients, so this is not the probability at the
 fitted values or at averaged ones. The gap is largest for sparse outcomes and
 weakly identified effects.
+
+The draws come in pairs on either side of the fitted coefficients, spread as the
+fit's Gaussian posterior is. The log-rate of a rare mark has a skewed posterior,
+so the two draws of a pair carry the weights its third derivative gives them.
+Without them the mean rate of a mark seen five times would come out a tenth too
+high.
 
 Beside each survival and expected count stands its posterior standard deviation
 (`survival_sd`, `expected_count_sd`). It is also the unit of accuracy. The time

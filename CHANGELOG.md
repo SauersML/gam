@@ -17,6 +17,12 @@
   (`survival_sd`, `expected_count_sd`). `baseline_rates` is the posterior mean of the rate. The
   window's mesh, its Gauss-Hermite rule and the number of draws are refined until each error is
   within 0.05 posterior standard deviations.
+- **An event-history model fits a mark or a covariate level nobody had an event at.** Such a rate
+  has no finite estimate, and the fit ran away or was refused. It now gets Jeffreys' prior, half an
+  event, where the fit without it proves that it needs one.
+- **Event-history forecasts of rare marks were too high.** They averaged over a Gaussian posterior
+  of the log-rates, whose mean rate is a factor `exp(1/(2y))` too high after `y` events. The draws
+  now follow the posterior's skewness: at five events the excess falls from a tenth to a hundredth.
 - **A saved event-history predictor can be loaded from Python** (gam#2966):
   `gamfit.EventHistoryPredictor.load(path)` reads what `model.save(path)` wrote. In Rust the
   forecast functions are methods of `EventHistoryPredictor`. Files saved by earlier versions are

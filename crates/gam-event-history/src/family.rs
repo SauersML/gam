@@ -3287,12 +3287,9 @@ fn fit_event_history_on_grid(
             // path at this rank.
             Err(refusal @ EventHistoryError::ReferenceStep { .. }) => return Err(refusal),
             Err(error) => {
-                // No certified optimum at the next rank: the path stops with
-                // the reason recorded rather than failing the whole fit.
-                log::debug!(
-                    "[event-history] rank {rank} → {}: the evidence accepted the atom but its model reached no certified optimum, refused ({error})",
-                    rank + 1
-                );
+                // The evidence takes the atom and its model reached no certified
+                // optimum. That is no evidence against the atom, so the fit
+                // without it isn't returned in its place.
                 return Err(EventHistoryError::Fit { reason: format!(
                     "rank search unresolved at candidate rank {}: {error}", rank + 1) });
             }
