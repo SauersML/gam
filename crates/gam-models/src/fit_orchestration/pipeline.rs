@@ -291,24 +291,7 @@ fn fit_expectile(
     let survival = parse_surv_response(&response)?.is_some()
         || parse_surv_interval_response(&response)?.is_some();
     refuse_family_of_the_other_response(config, survival)?;
-    if config.frailty.is_active() {
-        return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support frailty; use a survival/frailty-aware family instead"
-                .to_string(),
-        });
-    }
-    let noise_formula = match levels.as_slice() {
-        [_] => config.noise_formula.clone(),
-        _ => Some(expectile_noise_formula(formula, config)?),
-    };
-    let gaussian = FitConfig {
-        family: Some("gaussian".to_string()),
-        link: Some("identity".to_string()),
-        expectile_tau: None,
-        frailty: FrailtySpec::None,
-        noise_formula,
-        ..config.clone()
-    };
+    let gaussian = expectile_working_config(formula, config, &levels)?;
     let mat = materialize_resolved(formula, data, &gaussian, false)?;
     let result = match levels.as_slice() {
         [tau] => FitResult::Standard(fit_expectile_laws(mat.request, *tau)?),
