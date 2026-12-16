@@ -2509,6 +2509,11 @@ mod tests {
             constrained_posterior_correction_from_covariance(&covariance, &center, &constraints)
                 .expect("correction")
                 .expect("active walls");
+        assert_eq!(
+            correction.rows.len(),
+            2,
+            "both walls must be retained for a two-dimensional face"
+        );
         let geometry = ConstrainedPosteriorGeometry {
             constraints: constraints.clone(),
             mode: array![-0.05, -0.05, 0.1],
@@ -2528,7 +2533,6 @@ mod tests {
         ];
         let level = 0.95;
         let law = ConstrainedProjectionLaw::new(&covariance, &geometry).expect("projection law");
-        assert_eq!(law.retained(0), 2, "both walls must be retained for a two-dimensional face");
         let batched = law
             .equal_tailed_intervals(contrasts.view(), level)
             .expect("batched intervals");
