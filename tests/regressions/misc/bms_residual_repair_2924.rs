@@ -628,14 +628,10 @@ fn residual_block_anchors_on_a_declared_skewed_score_law() {
     let bins = 8;
     let cal0 = calibration_gap(&test.x, &pred0.plugin, bins);
     let cal1 = calibration_gap(&test.x, &pred1.plugin, bins);
-    // The same block anchored on the standard-normal law this score does not
-    // have: what the declared law is for.
-    let gaussian = fit_with(&train, true, "y ~ x", "x", Some("standard-normal"));
-    let cal_gaussian = calibration_gap(&test.x, &predict(&gaussian, &test).plugin, bins);
     eprintln!(
         "[2924 skewed] n={n}: beta_hat=({:.4}, {:.4}) truth=({:.4}, {:.4}) log_lambda_r={:.3} | \
          held-out Brier gain={gain:.5} nested gain={nested_oracle:.5} | calibration gap \
-         score-only={cal0:.4} repaired={cal1:.4} repaired-on-standard-normal={cal_gaussian:.4}",
+         score-only={cal0:.4} repaired={cal1:.4}",
         beta_hat[0],
         beta_hat[1],
         BETA[0],
