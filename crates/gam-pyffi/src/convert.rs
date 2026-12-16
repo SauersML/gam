@@ -1,10 +1,13 @@
-//! Array arguments of the Python functions.
+//! Arguments from Python and results to Python.
 
-use crate::py_value_error;
-use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension};
+use crate::errors::{category_error, detach_py_result, py_value_error};
+use crate::PyObject;
+use gam::ErrorCategory;
+use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension, Ix0};
 use numpy::{PyArrayDyn, PyArrayMethods};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use serde::Serialize;
 
 /// Real numbers in anything that `numpy.asarray` reads: an array of any numeric
 /// type, a nested sequence, a data frame, a tensor.
@@ -38,6 +41,11 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Numbers {
 impl Numbers {
     pub(crate) fn array(self) -> ArrayD<f64> {
         self.0
+    }
+
+    /// A single number, as a vector of one.
+    pub(crate) fn number(self, name: &str) -> PyResult<Array1<f64>> {
+        Ok(self.shaped::<Ix0>(name, "a number")?.insert_axis(Axis(0)))
     }
 
     pub(crate) fn vector(self, name: &str) -> PyResult<Array1<f64>> {
@@ -109,4 +117,21 @@ impl Numbers {
         }
         Ok(array)
     }
+}
+
+/// `value` in Python: dicts, lists, numbers and strings. NaN is `None`.
+pub(crate) fn json_to_py(py: Python<'_>, value: &impl Serialize) -> PyResult<PyObject> {
+    let text = serde_json::to_string(value).map_err(|error| {
+        category_error(ErrorCategory::Internal, format!("a result could not be written: {error}"))
+    })?;
+    Ok(py.import("json")?.call_method1("loads", (text,))?.unbind())
+}
+
+/// `work` without the GIL, and its result as [`json_to_py`] gives it.
+pub(crate) fn detach_to_py<T: Serialize + Send>(
+    py: Python<'_>,
+    context: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send,
+) -> PyResult<PyObject> {
+    json_to_py(py, &detach_py_result(py, context, work)?)
 }

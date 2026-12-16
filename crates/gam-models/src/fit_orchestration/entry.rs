@@ -60,9 +60,9 @@ pub fn canonical_standard_fit_options(
         // works for every family (the `COV_MAX_P` diagonal fallback caps cost).
         compute_inference: true,
         // The count for the loops that still take one: the negative-binomial
-        // alternation, the expectile LAWS iterations, the bounded-effect
-        // custom-family search and the latent-coordinate joint search. Each
-        // refuses with a typed error when it runs out without its certificate.
+        // alternation, the expectile LAWS iterations and the bounded-effect
+        // custom-family search. Each refuses with a typed error when it runs out
+        // without its certificate.
         // The standard REML/LAML search takes no count (#2817).
         max_iter: 200,
         // Outer REML/LAML smoothing-selection tolerance. `1e-10` (effective
@@ -2033,7 +2033,6 @@ fn exact_gaussian_boundary(
         || !request.spec.random_effect_terms.is_empty()
         || request.options.linear_constraints.is_some()
         || request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.penalty_block_gamma_priors.is_empty()
         || request.spec.linear_terms.iter().any(|term| {
             !matches!(
@@ -3230,13 +3229,12 @@ fn fit_materialized_once_with_notes(
     // is a refcount bump too).
     let standard_covariate_frame = match &mat.request {
         FitRequest::Standard(request) => Some(BasisAdequacyInputs {
-            frame: request.data.clone(),
+            frame: request.data,
             y: request.y.clone(),
             prior_weights: request.weights.clone(),
             canonical_family: crate::fit_orchestration::drivers::basis_adequacy_canonical_family(
                 &request.family,
                 request.wiggle.is_some(),
-                request.latent_coord.is_some(),
             ),
         }),
         _ => None,
@@ -3320,7 +3318,7 @@ fn fit_materialized_once_with_notes(
 /// What [`attach_basis_adequacy`] needs from the standard request, kept across
 /// the `fit_model` move.
 struct BasisAdequacyInputs<'a> {
-    frame: StandardFitData<'a>,
+    frame: ArrayView2<'a, f64>,
     y: std::sync::Arc<ndarray::Array1<f64>>,
     prior_weights: std::sync::Arc<ndarray::Array1<f64>>,
     canonical_family: Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily>,
@@ -3779,7 +3777,6 @@ fn fit_expectile_laws(
         wiggle,
         coefficient_groups,
         penalty_block_gamma_priors,
-        latent_coord,
     } = base_request;
     // The materializer already resolved the inner family to Gaussian-identity
     // from `gaussian_config`; assert it so a future materializer change that
@@ -3794,11 +3791,9 @@ fn fit_expectile_laws(
         });
     }
 
-    if wiggle.is_some() || latent_coord.is_some() {
+    if wiggle.is_some() {
         return Err(WorkflowError::InvalidConfig {
-            reason: "expectile regression does not support flexible-link wiggle or latent \
-                     coordinates"
-                .to_string(),
+            reason: "expectile regression does not support flexible-link wiggle".to_string(),
         });
     }
 
@@ -3854,7 +3849,6 @@ fn fit_expectile_laws(
             wiggle: None,
             coefficient_groups: coefficient_groups.clone(),
             penalty_block_gamma_priors: penalty_block_gamma_priors.clone(),
-            latent_coord: None,
         };
         let result = fit_standard_model(request).map_err(WorkflowError::from)?;
         // Training-scale fitted mean μ = X·β (identity link, zero-checked
@@ -4268,7 +4262,6 @@ pub fn residual_cascade_structural_signature(
         return None;
     }
     if request.wiggle.is_some()
-        || request.latent_coord.is_some()
         || !request.coefficient_groups.is_empty()
         || !request.penalty_block_gamma_priors.is_empty()
     {
@@ -4409,23 +4402,18 @@ pub fn residual_cascade_fast_path(
 }
 
 /// Parse a formula, resolve it against a dataset, and produce a ready-to-fit `FitRequest`.
-pub(crate) fn family_requests_transformation_normal(family: Option<&str>) -> bool {
+pub fn family_requests_transformation_normal(family: Option<&str>) -> bool {
     family
         .map(|name| name.trim().to_ascii_lowercase().replace('_', "-"))
         .as_deref()
         == Some("transformation-normal")
 }
 
-/// Refuse `firth=true` on a route whose fit reads no Firth setting.
-///
-/// Only the standard route passes `config.firth` to the solver; the survival,
-/// transformation-normal and location-scale fits run with Firth off. The CLI
-/// refused `--firth` on those routes itself, so `gamfit.fit(..., firth=True)`
-/// and a Rust caller got a fit without Firth instead of the refusal.
-fn refuse_unread_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
+/// Refuse `firth`, which only the standard fit reads.
+fn refuse_firth(config: &FitConfig, model: &str) -> Result<(), WorkflowError> {
     if config.firth {
         return Err(WorkflowError::InvalidConfig {
-            reason: format!("firth is not supported for {model}; that fit reads no Firth setting"),
+            reason: format!("firth is not supported for {model}; that fit does not read it"),
         });
     }
     Ok(())
@@ -4480,32 +4468,18 @@ fn materialize_impl<'a>(
     check_smooths(&parsed, config)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
     let col_map = data.column_map();
-    let family_transformation_normal =
-        family_requests_transformation_normal(config.family.as_deref());
-    let transformation_normal_config;
-    let effective_config = if family_transformation_normal && !config.transformation_normal {
-        // `family="transformation-normal"` is a documented spelling of the CTN
-        // model class, not a Gaussian identity likelihood. Normalize it into the
-        // same orchestration flag used by `transformation_normal=true` before any
-        // dispatch/validation branch can silently treat the request as standard.
-        transformation_normal_config = FitConfig {
-            transformation_normal: true,
-            ..config.clone()
-        };
-        &transformation_normal_config
-    } else {
-        config
-    };
+    // A model class of its own, not a likelihood of the standard fit.
+    let transformation_normal = family_requests_transformation_normal(config.family.as_deref());
 
     let materialized = if let Some((left_col, right_col, event_col)) =
         parse_surv_interval_response(&parsed.response)?
     {
-        if effective_config.transformation_normal {
+        if transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
                 conflict: TransformationNormalConflict::SurvIntervalResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
+        refuse_firth(config, "survival models")?;
         // Interval censoring `T ∈ (L, R]` is only defined for the latent
         // hazard-window survival likelihood, whose kernel carries the
         // `log[S(L) − S(R)]` interval contribution. Route the left boundary `L`
@@ -4517,7 +4491,7 @@ fn materialize_impl<'a>(
             &parsed,
             data,
             &col_map,
-            effective_config,
+            config,
             None,
             &left_col,
             &event_col,
@@ -4525,13 +4499,13 @@ fn materialize_impl<'a>(
             structural_only,
         )
     } else if let Some((entry_col, exit_col, event_col)) = parse_surv_response(&parsed.response)? {
-        if effective_config.transformation_normal {
+        if transformation_normal {
             return Err(WorkflowError::TransformationNormalConflict {
                 conflict: TransformationNormalConflict::SurvResponse,
             });
         }
-        refuse_unread_firth(effective_config, "survival models")?;
-        if !effective_config.residual_columns.is_empty() {
+        refuse_firth(config, "survival models")?;
+        if !config.residual_columns.is_empty() {
             return Err(WorkflowError::InvalidConfig {
                 reason: "residual_columns is a Bernoulli marginal-slope block (gam#2924); the \
                          survival marginal-slope family takes it once gam#2923 lands"
@@ -4546,7 +4520,7 @@ fn materialize_impl<'a>(
             &parsed,
             data,
             &col_map,
-            effective_config,
+            config,
             entry_col.as_deref(),
             &exit_col,
             &event_col,
@@ -4569,42 +4543,24 @@ fn materialize_impl<'a>(
         // non-survival branch a non-default value (e.g. "weibull") would be
         // discarded and the fit would silently degrade to an ordinary GAM
         // (#1767). Reject it at the same chokepoint.
-        reject_survival_only_config_for_nonsurvival(effective_config)?;
-        if effective_config.transformation_normal {
-            // Issue #789A: a Bernoulli marginal-slope request with
-            // `transformation_normal=true` used to dispatch as a CTN fit while
-            // retaining marginal-slope controls, leaving the transformation path
-            // in a non-advancing loop. CTN score calibration now uses the
-            // explicit `ctn_stage1` recipe instead, so the legacy boolean is a
-            // hard configuration error for marginal-slope requests.
-            reject_marginal_slope_controls_for_transformation_normal(effective_config)?;
-            if effective_config.noise_formula.is_some() {
+        reject_survival_only_config_for_nonsurvival(config)?;
+        if transformation_normal {
+            reject_marginal_slope_controls_for_transformation_normal(config)?;
+            if config.noise_formula.is_some() {
                 return Err(WorkflowError::TransformationNormalConflict {
                     conflict: TransformationNormalConflict::NoiseFormula,
                 });
             }
-            refuse_unread_firth(effective_config, "the transformation-normal family")?;
-            // The transformation-normal fit has its own likelihood and reads no
-            // other family, so `transformation_normal=true` beside another family
-            // is a conflict, not a family to drop.
-            if let Some(family) = effective_config.family.as_deref()
-                && !family_requests_transformation_normal(Some(family))
-            {
-                return Err(WorkflowError::InvalidConfig {
-                    reason: format!(
-                        "transformation_normal conflicts with family `{family}`; the \
-                         transformation-normal fit reads no other family"
-                    ),
-                });
-            }
-            materialize_transformation_normal(&parsed, data, &col_map, effective_config)
-        } else if requests_bernoulli_marginal_slope(effective_config) {
-            materialize_bernoulli_marginal_slope(&parsed, data, &col_map, effective_config)
-        } else if effective_config.noise_formula.is_some() {
-            refuse_unread_firth(effective_config, "noise_formula location-scale fits")?;
-            materialize_location_scale(&parsed, data, &col_map, effective_config)
+            refuse_firth(config, "the transformation-normal family")?;
+            materialize_transformation_normal(&parsed, data, &col_map, config)
+        } else if requests_bernoulli_marginal_slope(config) {
+            refuse_firth(config, "marginal-slope fits")?;
+            materialize_bernoulli_marginal_slope(&parsed, data, &col_map, config)
+        } else if config.noise_formula.is_some() {
+            refuse_firth(config, "noise_formula location-scale fits")?;
+            materialize_location_scale(&parsed, data, &col_map, config)
         } else {
-            materialize_standard(&parsed, data, &col_map, effective_config)
+            materialize_standard(&parsed, data, &col_map, config)
         }
     }?;
     refuse_unread_term_constraints(&materialized.request)?;
@@ -5194,15 +5150,6 @@ mod unread_firth_and_family_refusal_tests {
             (
                 "y ~ x",
                 FitConfig {
-                    transformation_normal: true,
-                    firth: true,
-                    ..FitConfig::default()
-                },
-                "firth is not supported for the transformation-normal family",
-            ),
-            (
-                "y ~ x",
-                FitConfig {
                     family: Some("transformation-normal".to_string()),
                     firth: true,
                     ..FitConfig::default()
@@ -5238,34 +5185,17 @@ mod unread_firth_and_family_refusal_tests {
     }
 
     #[test]
-    fn transformation_normal_beside_another_family_is_refused() {
-        let message = refusal(
-            "y ~ x",
-            FitConfig {
-                transformation_normal: true,
-                family: Some("poisson".to_string()),
-                ..FitConfig::default()
-            },
-        );
-        assert!(
-            message.contains("transformation_normal conflicts with family `poisson`"),
-            "got: {message}"
-        );
-    }
-
-    #[test]
     fn the_routes_that_read_their_settings_still_materialize() {
         let data = dataset();
         let tn = materialize(
             "y ~ x",
             &data,
             &FitConfig {
-                transformation_normal: true,
                 family: Some("transformation_normal".to_string()),
                 ..FitConfig::default()
             },
         )
-        .expect("transformation_normal=true with its own family name");
+        .expect("the transformation-normal family");
         assert!(matches!(tn.request, FitRequest::TransformationNormal(_)));
         let firth = materialize(
             "e ~ x",

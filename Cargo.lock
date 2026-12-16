@@ -1624,7 +1624,6 @@ dependencies = [
  "ndarray",
  "numpy",
  "pyo3",
- "rayon",
  "serde",
  "serde_json",
 ]

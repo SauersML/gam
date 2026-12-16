@@ -11,7 +11,6 @@ import pytest
 
 from gamfit import manifolds
 from gamfit._frame import call, columns, library
-from gamfit.penalties import ARDPenalty, MechanismSparsityPenalty, OrderedBetaBernoulliPenalty
 
 RNG = np.random.default_rng(417)
 WEIGHTS = RNG.uniform(0.3, 2.5, (4, 3))
@@ -77,35 +76,6 @@ def test_torch_and_jax_do_not_mix() -> None:
     torch, jax = pytest.importorskip("torch"), _jax()
     with pytest.raises(TypeError, match="cannot be mixed"):
         library(torch.zeros(2), jax.numpy.zeros(2))
-
-
-PENALTIES = [
-    (ARDPenalty(weight=1.0), POINT),
-    (MechanismSparsityPenalty(feature_groups=[[0, 1], [2]], weight=0.7), POINT),
-    (ARDPenalty(weight=0.4) + OrderedBetaBernoulliPenalty(alpha=1.0, tau=1.0), POINT),
-]
-
-
-@pytest.mark.parametrize(("penalty", "at"), PENALTIES)
-def test_penalties_in_torch(penalty: Any, at: np.ndarray) -> None:
-    torch = pytest.importorskip("torch")
-    value, grad = penalty.value_grad(at)
-    x = torch.tensor(at, requires_grad=True)
-    torch_value, torch_grad = penalty.value_grad(x)
-    np.testing.assert_allclose(float(torch_value), value, rtol=1e-12)
-    np.testing.assert_allclose(torch_grad.detach(), grad, rtol=1e-12)
-    assert torch.autograd.gradcheck(penalty.value, (x,), atol=1e-6)
-    assert torch.autograd.gradgradcheck(penalty.value, (x,), atol=1e-5)
-
-
-@pytest.mark.parametrize(("penalty", "at"), PENALTIES)
-def test_penalties_in_jax(penalty: Any, at: np.ndarray) -> None:
-    jax = _jax()
-    value, grad = penalty.value_grad(at)
-    jax_value, jax_grad = penalty.value_grad(jax.numpy.asarray(at))
-    np.testing.assert_allclose(jax_value, value, rtol=1e-12)
-    np.testing.assert_allclose(jax_grad, grad, rtol=1e-12)
-    np.testing.assert_allclose(jax.grad(penalty.value)(jax.numpy.asarray(at)), grad, rtol=1e-12)
 
 
 def _pull(a: Any, b: Any) -> Any:

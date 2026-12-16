@@ -63,11 +63,6 @@ pub struct DuchonOperatorPenaltyMatrices {
     pub stiffness: Array2<f64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ThinPlatePenaltyMatrix {
-    pub penalty: Array2<f64>,
-}
-
 pub(crate) fn validate_center_count(num_centers: usize) -> Result<(), BasisError> {
     if num_centers == 0 {
         crate::bail_invalid_basis!("center count must be positive");

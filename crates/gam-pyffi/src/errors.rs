@@ -20,20 +20,38 @@
 //! the bases of scikit-learn's `NotFittedError`, so scikit-learn's unfitted checks accept
 //! it without `import gamfit` importing scikit-learn.
 //!
-//! The class follows from the error's type, never from its message (#343). Which failure
+//! The class follows from the error's type, never from its message. Which failure
 //! it was is the `variant` attribute, the name of the engine's enum variant, so a new
 //! variant needs a category in its own crate and nothing here.
 
-use crate::ffi_prelude::*;
-
 use gam::ErrorCategory;
-use gam::families::fit_orchestration::FitFailure;
+use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::inference::model::FittedModelError;
+use gam::solver::estimate::EstimationError;
+use gam_predict::model_frame::ModelFrameError;
 use gam_problem::saved_model::SavedModelError;
 use pyo3::exceptions::{
     PyAttributeError, PyBaseException, PyException, PyRuntimeError, PyValueError,
 };
-use pyo3::types::PyTuple;
+use pyo3::prelude::*;
+use pyo3::types::{PyTuple, PyType};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// Adds the classes. An error without an engine variant still answers `error.variant`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    module.add("GamfitError", py.get_type::<GamfitError>())?;
+    module.add("FormulaError", py.get_type::<FormulaError>())?;
+    module.add("DataError", py.get_type::<DataError>())?;
+    module.add("ConvergenceError", py.get_type::<ConvergenceError>())?;
+    module.add("NotFittedError", py.get_type::<NotFittedError>())?;
+    module.add("InternalError", py.get_type::<InternalError>())?;
+    module.add("ColumnNotFoundError", py.get_type::<ColumnNotFoundError>())?;
+    module.add("SchemaMismatchError", py.get_type::<SchemaMismatchError>())?;
+    let base = py.get_type::<GamfitError>();
+    base.setattr("variant", py.None())?;
+    base.setattr("category", py.None())
+}
 
 /// Create an exception type with several bases.
 fn new_exception_type(
@@ -65,7 +83,7 @@ fn new_exception_type(
 
 /// Define the exception class `gamfit._rust.$name`. PyO3's `create_exception!` takes one
 /// base, and a category class subclasses both `GamfitError` and a Python built-in. The
-/// dotted module makes the class importable, so an exception survives pickling (#773).
+/// dotted module makes the class importable, so an exception survives pickling.
 macro_rules! exception_class {
     ($name:ident, [$($base:ty),+ $(,)?], $doc:expr) => {
         #[repr(transparent)]
@@ -205,8 +223,8 @@ fn fit_failure(error: &WorkflowError) -> Option<&FitFailure> {
 }
 
 /// An engine error as the class of its category. The message of a failed solve also ends
-/// with the variant and the failure category (#2937), and any message with the `help:`
-/// line that the CLI prints too (#2470).
+/// with the variant and the failure category, and any message with the `help:`
+/// line that the CLI prints too.
 pub(crate) fn workflow_error_to_pyerr(error: WorkflowError) -> PyErr {
     let variant = error.variant_name();
     let category = error.failure_category().label();
@@ -240,8 +258,7 @@ pub(crate) fn workflow_error_to_pyerr(error: WorkflowError) -> PyErr {
             value.setattr("similar", similar)?;
             value.setattr("tsv_hint", *tsv_hint)?;
         }
-        // The terminal inner solve of a fit that ended without a certified inner mode
-        // (gam#2943).
+        // The terminal inner solve of a fit that ended without a certified inner mode.
         if let Some(evidence) =
             fit_failure(&error).and_then(|failure| failure.terminal_inner_mode_evidence())
         {
@@ -281,8 +298,7 @@ pub(crate) fn py_value_error(message: String) -> PyErr {
     FormulaError::new_err(message)
 }
 
-/// A saved model this binary refuses to read, naming its variant as a failed fit does
-/// (gam#3008).
+/// A saved model this binary refuses to read, naming its variant as a failed fit does.
 pub(crate) fn saved_model_error_to_pyerr(error: FittedModelError) -> PyErr {
     let variant = error.variant_name();
     let raised = category_error(error.error_category(), format!("{error}\nvariant: {variant}"));
@@ -291,7 +307,7 @@ pub(crate) fn saved_model_error_to_pyerr(error: FittedModelError) -> PyErr {
 
 /// A saved document that could not be written or read. A filesystem refusal raises the
 /// `OSError` subclass its kind names (`FileNotFoundError`, `PermissionError`, ...), with
-/// the path in its message (gam#3054).
+/// the path in its message.
 pub(crate) fn saved_document_error_to_pyerr(error: SavedModelError) -> PyErr {
     match error {
         SavedModelError::Io { path, source } => {
@@ -505,8 +521,8 @@ mod tests {
         });
     }
 
-    /// gam#3008. A document that is not the `{kind, version, model}` envelope is a schema
-    /// mismatch and names the remedy; one that is but cannot be read is corrupt (gam#3350).
+    /// A document that is not the `{kind, version, model}` envelope is a schema
+    /// mismatch and names the remedy; one that is but cannot be read is corrupt.
     #[test]
     fn a_refused_saved_model_is_a_data_error_that_names_its_variant_3008() {
         use gam::inference::model::{MODEL_PAYLOAD_VERSION, SAVED_MODEL_KIND};
@@ -538,7 +554,7 @@ mod tests {
                 "the saved model is not a model document",
             ),
         ] {
-            let refused = crate::load_model_impl(document.as_bytes())
+            let refused = gam::inference::model::FittedModel::from_saved_bytes(document.as_bytes())
                 .err()
                 .expect("these bytes are not a model this build can read");
             let raised = saved_model_error_to_pyerr(refused);

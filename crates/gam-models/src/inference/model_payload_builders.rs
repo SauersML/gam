@@ -297,11 +297,7 @@ fn standard_conformal_penalty(
             .coefficient_lower_bounds
             .as_ref()
             .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-    if expectile
-        || fit_config.weight_column.is_some()
-        || fit_config.flexible_link
-        || constrained
-    {
+    if expectile || fit_config.weight_column.is_some() || constrained {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;
@@ -436,9 +432,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::topology_selector::comparable_reml_score(
+    gam_solve::estimate::comparable_reml_score(
         raw_reml_score,
-        Some(null_space_dim as f64),
+        Some(null_space_dim),
         Some(null_space_logdet),
     )
 }
@@ -506,7 +502,12 @@ pub fn assemble_standard_payload(
         FittedEstimator::Expectile { tau } => format!("expectile({tau})"),
         _ => family.name().to_string(),
     };
-    let full_conformal = standard_conformal_penalty(fit_config, &family, &fit, &design);
+    // The conformal refits hold the link fixed, so a fit that estimated its link has no set.
+    let full_conformal = if wiggle_knots.is_none() {
+        standard_conformal_penalty(fit_config, &family, &fit, &design)
+    } else {
+        None
+    };
     let latent_cloglog_state = if family.is_latent_cloglog() {
         Some(saved_latent_cloglog_state_from_fit(&fit).ok_or_else(|| {
             "latent-cloglog-binomial fit did not produce a fitted latent-cloglog state".to_string()
@@ -1893,14 +1894,11 @@ fn payload_for_survival_marginal_slope(
             fit_config.time_num_internal_knots,
         )?
     };
-    // Re-derivation, so it must ask the same question the fit asked — including
-    // the caller's explicit anchor, which this site used to ignore, persisting
-    // the median exit onto a model whose fit centered somewhere else (#2631).
+    // Re-derivation, so it must ask the same question the fit asked (#2631).
     let time_anchor = resolve_survival_time_anchor_for_mode(
         likelihood_mode,
         &age_entry,
         &age_exit,
-        fit_config.survival_time_anchor,
     )?;
     let time_build = build_survival_time_basis(
         &age_entry,

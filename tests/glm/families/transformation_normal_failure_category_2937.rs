@@ -29,7 +29,7 @@ fn transformation_normal_response_basis_refusal_raises_its_category_2937() {
     let data = encode_recordswith_inferred_schema(headers, records)
         .expect("encode the #2937 transformation-normal fixture");
     let config = FitConfig {
-        transformation_normal: true,
+        family: Some("transformation-normal".to_string()),
         ..FitConfig::default()
     };
     let mut materialized = materialize("y ~ s(x, k=6)", &data, &config)

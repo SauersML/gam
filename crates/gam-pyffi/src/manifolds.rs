@@ -1,7 +1,10 @@
 //! The maps of a Riemannian manifold.
 
-use crate::*;
+use crate::errors::{DataError, DetachOnPool, py_value_error};
 use gam::geometry::{GeometryResult, ManifoldSpec, RiemannianManifold};
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray2};
+use pyo3::prelude::*;
 
 /// See `gamfit.manifolds.Manifold`. Points and velocities are rows.
 #[pyclass(module = "gamfit._rust", name = "_Manifold", frozen)]
