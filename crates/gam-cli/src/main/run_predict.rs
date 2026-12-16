@@ -966,8 +966,6 @@ pub(crate) fn run_predict_unified(
         // prediction table.
         observation_interval: args.observation_interval,
         observation_prior_weights,
-        // V∞ §5: the measure-jet terms' priced off-support ignorance, which
-        // `run_predict_model` prices over the raw rows.
         extrapolation_variance,
     };
     let columns = gam_predict::interval_policy::resolve_prediction_request(
@@ -1175,14 +1173,9 @@ pub(crate) fn run_predict_model(
         predict_noise_offset,
         noise_offset_supplied,
     )?;
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows.
-    // `build_predict_input_for_model` clips the design input to the training
-    // ranges, which would freeze the distance signal at the hull. Only an
-    // interval consumes it.
-    let extrapolation_variance = if args.uncertainty {
-        model
-            .measure_jet_extrapolation_variance(data, col_map)
-            .map_err(String::from)?
+    // Over the raw rows: `build_predict_input_for_model` clips its design to the training ranges.
+    let extrapolation_variance = if args.uncertainty || model.prediction_uses_posterior_mean() {
+        model.extrapolation_variance(data, col_map)?
     } else {
         None
     };
@@ -1206,10 +1199,9 @@ pub(crate) fn validate_level(level: f64) -> Result<(), String> {
 /// Predict for a residual-cascade saved model (#1032): replay the exact
 /// multilevel Wendland posterior at each query point. The cascade lives over
 /// `d ∈ {2,3}` scattered coordinates with a Gaussian-identity likelihood, so
-/// η == mean; the mean reads `basis_row_scaled · coeff` (the nested ε-net bump
-/// hierarchy, O(log m) lookups per level), and the posterior variance of the
-/// mean replays through the persisted factored precision `predict_chol` — no
-/// training design matrix is retained or rebuilt.
+/// η == mean; the mean is the basis row times the coefficients, and its posterior
+/// variance comes from the saved sparse precision, factorized again on loading.
+/// The training rows are not needed.
 pub(crate) fn run_predict_residual_cascade(
     args: &PredictArgs,
     model: &SavedModel,
@@ -1927,18 +1919,16 @@ pub(crate) fn latent_window_plugin_survival(
     mu: f64,
     sigma: f64,
 ) -> Result<LatentWindowPluginJet, String> {
-    let row = gam::families::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-        q_entry.exp(),
-        q_exit.exp(),
-        unloaded_mass_entry,
-        unloaded_mass_exit,
-    );
-    let jet = gam::families::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
-        quadctx, &row, mu, sigma,
+    let log_survival = gam::families::survival::latent_window_log_survival(
+        quadctx,
+        (q_entry, q_exit),
+        (unloaded_mass_entry, unloaded_mass_exit),
+        mu,
+        sigma,
     )
     .map_err(|e| format!("latent hazard-window prediction failed: {e}"))?;
     Ok(LatentWindowPluginJet {
-        survival: jet.log_lik.exp().clamp(0.0, 1.0),
+        survival: log_survival.exp().clamp(0.0, 1.0),
     })
 }
 

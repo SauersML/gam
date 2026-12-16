@@ -3,7 +3,7 @@
 //! data (mark kinds, categorical levels, follow-up) lives in the Rust cohort
 //! validation; this layer only moves arrays.
 
-use crate::ffi::ffi_errors::{detach_py_result, py_value_error};
+use crate::errors::{detach_py_result, py_value_error};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
     CovariateCells, CovariateSegment, CovariateValue, Event, EventHistoryCohort, EventHistoryFit,

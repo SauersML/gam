@@ -6,25 +6,19 @@
 // First, so that its macros are in scope for the modules below.
 #[macro_use]
 pub mod gpu_error;
-pub mod apple_gpu;
 pub mod backend_probe;
-pub mod banded;
 pub mod blas;
 #[cfg(target_os = "linux")]
 pub mod calibration;
 pub mod device;
 pub mod device_cache;
 pub mod device_runtime;
-mod dictionary_score;
 pub mod driver;
 pub mod engagement;
 pub mod linalg_dispatch;
-#[cfg(target_os = "macos")]
-pub(crate) mod metal;
 pub mod numerics_device;
 pub mod policy;
 pub mod pool;
-pub mod precision_bounds;
 pub mod row_kernel_race;
 #[cfg(target_os = "linux")]
 pub mod solver;
@@ -32,10 +26,6 @@ pub mod solver;
 pub use device::GpuDeviceInfo;
 pub use linalg_dispatch::CholeskyVerdict;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};
-pub use dictionary_score::{
-    DEFAULT_DICTIONARY_SCORE_MIN_ELEMS, DEFAULT_DICTIONARY_SCORE_TILE_ELEMS,
-    DictionaryScoreRoutePlan,
-};
 pub use gpu_error::GpuError;
 pub use policy::GpuDispatchPolicy;
 pub use pool::{balanced_partition, scatter_batched};
@@ -96,7 +86,6 @@ pub enum GpuKernel {
     DenseSolve,
     MatrixFreePcg,
     SparseAssembly,
-    SpatialKernelOperator,
     /// The BMS FLEX row-primary Hessian kept device-resident with its dense
     /// designs, raced over one inner step: its build and every HVP against it.
     MarginalSlopeRows,
@@ -104,7 +93,6 @@ pub enum GpuKernel {
     /// for designs with no dense device view.
     MarginalSlopeRowsHostPin,
     SurvivalMarginalSlopeRows,
-    PolyaGammaDraws,
     /// The SAE softmax row jet's packed channel tile.
     SaeRowJetChannels,
     /// The SAE softmax row jet contracted against one probe per row.
@@ -118,9 +106,6 @@ pub enum GpuKernel {
     RowHessianDiagonal,
     RemlTrace,
     FinalInference,
-    /// A matrix product whose result carries a derived error band
-    /// ([`precision_bounds::GemmBand`]); the Metal f32 / df64 GEMM.
-    BandedGemm,
 }
 
 impl GpuKernel {
@@ -133,11 +118,9 @@ impl GpuKernel {
             Self::DenseSolve => "dense-solve",
             Self::MatrixFreePcg => "matrix-free-pcg",
             Self::SparseAssembly => "sparse-assembly",
-            Self::SpatialKernelOperator => "spatial-kernel-operator",
             Self::MarginalSlopeRows => "marginal-slope-rows",
             Self::MarginalSlopeRowsHostPin => "marginal-slope-rows-host-pin",
             Self::SurvivalMarginalSlopeRows => "survival-marginal-slope-rows",
-            Self::PolyaGammaDraws => "polya-gamma-draws",
             Self::SaeRowJetChannels => "sae-row-jet-channels",
             Self::SaeRowJetLinear => "sae-row-jet-linear",
             Self::SaeRowJetBilinear => "sae-row-jet-bilinear",
@@ -145,7 +128,6 @@ impl GpuKernel {
             Self::RowHessianDiagonal => "row-hessian-diagonal",
             Self::RemlTrace => "reml-trace",
             Self::FinalInference => "final-inference",
-            Self::BandedGemm => "banded-gemm",
         }
     }
 }
@@ -288,7 +270,7 @@ pub fn decide(
 
 /// The decision [`decide`] makes, as a function of the policy, whether a
 /// runtime resolved, and the kernel's eligibility for the requested model.
-pub fn decide_under(
+fn decide_under(
     policy: GpuPolicy,
     runtime_available: bool,
     kernel: GpuKernel,
@@ -483,13 +465,11 @@ pub fn log_backend_inventory_once() {
     LOGGED.get_or_init(|| {
         let compiled_backends = if cfg!(target_os = "linux") {
             "cuda-dynamic"
-        } else if cfg!(target_os = "macos") {
-            "metal-f32-df64"
         } else {
             "none"
         };
         log::trace!(
-            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,spatial-kernel-operator,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,polya-gamma-draws,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference,banded-gemm",
+            "[GPU backend] policy={} compiled_backends={} kernels=dense-matvec,dense-transpose-matvec,dense-xtwx,candidate-screen,dense-solve,matrix-free-pcg,sparse-assembly,marginal-slope-rows,marginal-slope-rows-host-pin,survival-marginal-slope-rows,sae-row-jet-channels,sae-row-jet-linear,sae-row-jet-bilinear,row-hessian-matvec,row-hessian-diagonal,reml-trace,final-inference",
             global_policy().as_str(),
             compiled_backends
         );

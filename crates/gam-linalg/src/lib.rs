@@ -39,7 +39,6 @@ pub mod pairwise_reduce;
 pub mod parallel;
 pub mod pcg;
 mod products;
-pub mod randomized_eigen;
 pub mod roundoff;
 pub mod sparse_exact;
 #[cfg(test)]

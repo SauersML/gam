@@ -1,10 +1,8 @@
 //! Analytic Pólya–Gamma moments for deterministic gate-block evidence
 //! approximations (#1016).
 //!
-//! The Devroye sampler in `crate::inference::polya_gamma` draws `PG(1, c)`
-//! variates; that path is for Gibbs posteriors and for validating the algebra
-//! here. Evidence ranking uses deterministic approximations, so this module
-//! carries no RNG: the closed-form moments are pure functions of `(b, c)`.
+//! Evidence ranking uses deterministic approximations, so this module carries no
+//! RNG: the closed-form moments are pure functions of `(b, c)`.
 //!
 //! ## Why a PG channel exists
 //!
@@ -96,12 +94,6 @@ pub fn pg_moments(b: f64, c: f64) -> PgMoments {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // NOTE (#1521): the `moments_match_devroye_sampler` cross-check (closed-form
-    // moments vs the empirical PG(1, c) Devroye sampler) was RELOCATED to the
-    // monolith integration test `tests/pg_moments_devroye_1521.rs` when this
-    // module descended into `gam-solve`: it needs `inference::polya_gamma` +
-    // `rand`, which live at the monolith tier (gam-solve carries no RNG dep).
 
     #[test]
     fn variance_scales_linearly_in_shape() {
