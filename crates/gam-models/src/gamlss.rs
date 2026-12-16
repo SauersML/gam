@@ -17,6 +17,9 @@
 //!                   the `LocationScaleFamilyBuilder` strategy + its four builders,
 //!                   and the public `fit_*` entry points (construction &
 //!                   orchestration).
+//! - `channel_rows`, `likelihood_rows`, `design_motion` — how a family's joint
+//!                   criterion changes with the hyperparameters that move its
+//!                   designs, from its likelihood row.
 //! - `gaussian`  — the Gaussian location-scale family (+ its wiggle variant),
 //!                   the shared location-scale joint-ψ trait/workspace, the
 //!                   Gaussian joint-Hessian assembly, the matrix-free
@@ -138,6 +141,15 @@ use validation::{
     validateweights,
 };
 
+mod channel_rows;
+use channel_rows::ChannelRow;
+
+mod likelihood_rows;
+use likelihood_rows::{ChannelRowFamily, LikelihoodRows};
+
+mod design_motion;
+use design_motion::design_motion_hooks;
+
 mod weighted_design_products;
 use weighted_design_products::{
     mirror_upper_to_lower, scaled_outer_add, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
@@ -149,8 +161,8 @@ use row_linalg::scale_matrix_rows;
 
 mod joint_packing;
 use joint_packing::{
-    binomial_pack_mean_wiggle_joint_score, binomial_pack_mean_wiggle_joint_symmetrichessian,
-    gaussian_pack_joint_score, gaussian_pack_joint_symmetrichessian,
+    binomial_pack_mean_wiggle_joint_symmetrichessian, gaussian_pack_joint_score,
+    gaussian_pack_joint_symmetrichessian,
     gaussian_pack_wiggle_joint_score, gaussian_pack_wiggle_joint_symmetrichessian,
 };
 
@@ -181,6 +193,9 @@ pub use alo_replay::{
     LocationScaleAloRowGeometry, binomial_location_scale_alo_row_geometry,
     gaussian_location_scale_alo_row_geometry,
 };
+
+#[cfg(test)]
+mod design_motion_tests;
 
 #[cfg(test)]
 mod test_support;
