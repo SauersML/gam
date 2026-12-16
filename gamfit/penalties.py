@@ -1,4 +1,4 @@
-"""Analytic penalty descriptors for latent-coordinate and SAE-manifold fits."""
+"""Analytic penalty descriptors for latent-coordinate fits."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from ._penalties import (
     AuxConditionalPriorPenalty,
     BlockOrthogonalityPenalty,
     BlockSparsityPenalty,
-    GatedSAEDecoder,
     OrderedBetaBernoulliPenalty,
     IsometryPenalty,
     IvaeRidgeMeanGauge,
@@ -22,11 +21,7 @@ from ._penalties import (
     ScadMcpPenalty,
     SoftmaxAssignmentSparsityPenalty,
     SparsityPenalty,
-    TopKActivationPenalty,
     TotalVariationPenalty,
-)
-from ._sheaf import (
-    SheafConsistencyPenalty,
 )
 from ._protocol import (
     PenaltyDescriptor,
@@ -42,7 +37,6 @@ __all__ = [
     "BlockOrthogonalityPenalty",
     "BlockSparsityPenalty",
     "CompositePenalty",
-    "GatedSAEDecoder",
     "IsometryPenalty",
     "IvaeRidgeMeanGauge",
     "MechanismSparsityPenalty",
@@ -54,10 +48,8 @@ __all__ = [
     "PENALTY_MANIFEST",
     "PenaltyDescriptor",
     "ScadMcpPenalty",
-    "SheafConsistencyPenalty",
     "SmoothThresholdPenalty",
     "SoftmaxAssignmentSparsityPenalty",
     "SparsityPenalty",
-    "TopKActivationPenalty",
     "TotalVariationPenalty",
 ]

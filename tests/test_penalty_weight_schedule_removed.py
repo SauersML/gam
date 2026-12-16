@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 import gamfit.penalties as penalties
-from gamfit.penalties import ARDPenalty, IsometryPenalty, SparsityPenalty, TopKActivationPenalty
+from gamfit.penalties import ARDPenalty, IsometryPenalty, SparsityPenalty
 
 
 def test_scalar_weight_schedule_is_not_exported() -> None:
@@ -27,7 +27,6 @@ def test_scalar_weight_schedule_is_not_exported() -> None:
         lambda: ARDPenalty(weight_schedule={"w_start": 10.0, "w_end": 1.0}),
         lambda: IsometryPenalty(weight_schedule={"w_start": 10.0, "w_end": 1.0}),
         lambda: SparsityPenalty(weight_schedule={"w_start": 10.0, "w_end": 1.0}),
-        lambda: TopKActivationPenalty(2, weight_schedule={"w_start": 10.0, "w_end": 1.0}),
     ],
 )
 def test_weight_schedule_keyword_is_refused(build) -> None:

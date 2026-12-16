@@ -963,36 +963,30 @@ fn analytic_penalty_objective_contribution(
         .map_err(EstimationError::InvalidInput)?;
     let mut cost = 0.0_f64;
     let mut gradient = Array1::<f64>::zeros(theta.len());
-    for (penalty, (rho_slice, tier, name)) in registry.penalties.iter().zip(registry.rho_layout()) {
+    for (penalty, (rho_slice, _, name)) in registry.penalties.iter().zip(registry.rho_layout()) {
         let rho_local = rho.slice(s![rho_slice.clone()]);
-        match tier {
-            gam_terms::PenaltyTier::Psi => {
-                cost += penalty.value(target_t.view(), rho_local);
-                let grad = penalty.grad_target(target_t.view(), rho_local);
-                if grad.len() != flat_len {
-                    crate::bail_invalid_estim!(
-                        "analytic penalty {name:?} gradient length mismatch: got {}, expected {}",
-                        grad.len(),
-                        flat_len
-                    );
-                }
-                for i in 0..flat_len {
-                    gradient[t_start + i] += grad[i];
-                }
-                let grad_rho_local = penalty.grad_rho(target_t.view(), rho_local);
-                if grad_rho_local.len() != rho_slice.len() {
-                    crate::bail_invalid_estim!(
-                        "analytic penalty {name:?} rho-gradient length mismatch: got {}, expected {}",
-                        grad_rho_local.len(),
-                        rho_slice.len()
-                    );
-                }
-                for local_idx in 0..grad_rho_local.len() {
-                    gradient[rho_start + rho_slice.start + local_idx] += grad_rho_local[local_idx];
-                }
-            }
-            gam_terms::PenaltyTier::Beta => {}
-            gam_terms::PenaltyTier::Rho => {}
+        cost += penalty.value(target_t.view(), rho_local);
+        let grad = penalty.grad_target(target_t.view(), rho_local);
+        if grad.len() != flat_len {
+            crate::bail_invalid_estim!(
+                "analytic penalty {name:?} gradient length mismatch: got {}, expected {}",
+                grad.len(),
+                flat_len
+            );
+        }
+        for i in 0..flat_len {
+            gradient[t_start + i] += grad[i];
+        }
+        let grad_rho_local = penalty.grad_rho(target_t.view(), rho_local);
+        if grad_rho_local.len() != rho_slice.len() {
+            crate::bail_invalid_estim!(
+                "analytic penalty {name:?} rho-gradient length mismatch: got {}, expected {}",
+                grad_rho_local.len(),
+                rho_slice.len()
+            );
+        }
+        for local_idx in 0..grad_rho_local.len() {
+            gradient[rho_start + rho_slice.start + local_idx] += grad_rho_local[local_idx];
         }
     }
     Ok(LatentIdObjectiveContribution { cost, gradient })

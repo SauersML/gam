@@ -6,16 +6,12 @@ pub(crate) use gam_problem::{LOG_STRENGTH_MAX, LOG_STRENGTH_MIN, checked_exp_log
 // Common trait
 // ---------------------------------------------------------------------------
 
-/// Whether a penalty's target is a slice of `β` (decoder coefficients), a
-/// slice of extension coordinates (per-observation latent field, e.g.
-/// `LatentCoordValues`),
-/// or a slice of `ρ` (a hyperparameter sub-block — rare, used by hyperpriors
-/// that we don't yet ship analytically).
+/// Whether a penalty's target is a slice of `β` (decoder coefficients) or of
+/// the per-observation latent coordinates (`LatentCoordValues`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PenaltyTier {
     Beta,
     Psi,
-    Rho,
 }
 
 /// The unit one analytic-penalty ρ coordinate is measured in (#4266).
@@ -229,9 +225,8 @@ pub trait AnalyticPenalty: Send + Sync {
     ///
     /// The default covers every penalty whose Hessian is diagonal: it reads the
     /// analytic [`Self::hessian_diag`] and forms `diag ⊙ v`. Penalties with a
-    /// dense (non-diagonal) Hessian — e.g. `IsometryPenalty`,
-    /// `SheafConsistencyPenalty`, the orthogonality / nuclear-norm family —
-    /// return `None` from `hessian_diag` and supply their own analytic `hvp`
+    /// dense (non-diagonal) Hessian — e.g. `IsometryPenalty`, the
+    /// orthogonality / nuclear-norm family — return `None` from `hessian_diag` and supply their own analytic `hvp`
     /// override (Laplacian/Gram-vector products). There is no finite-difference
     /// path: a penalty that reaches the default without a closed-form diagonal
     /// is a programming error and panics rather than silently differencing its

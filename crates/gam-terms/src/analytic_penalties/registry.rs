@@ -63,11 +63,6 @@ macro_rules! define_analytic_penalty_kind {
             }
 
             pub fn value(&self, target: ArrayView1<'_, f64>, rho: ArrayView1<'_, f64>) -> f64 {
-                // UFCS forces dispatch through the AnalyticPenalty trait so a
-                // wrapper type (e.g. SheafConsistencyPenalty) carrying both an
-                // inherent `value(&self, s)` Python-API helper and the trait's
-                // `value(&self, target, rho)` cannot silently bind the
-                // inherent method here.
                 match self {
                     $(AnalyticPenaltyKind::$variant(p) => <$ty as AnalyticPenalty>::value(p, target, rho),)*
                 }
@@ -138,14 +133,7 @@ macro_rules! define_analytic_penalty_kind {
     };
 }
 
-// The single source of truth for the penalty registry list is the
-// `analytic_penalty_registry!` macro re-used (via the `manifest` module's
-// `#[path]` include) from `src/terms/analytic_penalties/manifest.rs`, which the
-// root `gam` crate also consumes. Defining a second `#[macro_export]` copy here
-// both collided in the crate-root macro namespace (E0428) and silently dropped
-// four penalty kinds (Monotonicity, NestedPrefix, DecoderIncoherence,
-// SheafConsistency) that the `AnalyticPenaltyKind` consumers below still match
-// on — expand the canonical list so every registered variant is generated.
+// One variant per kind registered in `manifest.rs`.
 crate::analytic_penalty_registry!(define_analytic_penalty_kind);
 
 /// Registry of analytic penalties active in a single fit. The owning
@@ -197,32 +185,35 @@ impl AnalyticPenaltyRegistry {
         Ok(())
     }
 
-    /// Gradient `Σ_p ∂P_p/∂target_t` of every ψ-tier penalty, with `rho` the global
-    /// vector: the derivative of the ψ-tier registry energy a latent score adds.
-    ///
-    /// #2933 F02 — a β-tier penalty is priced on coefficients, so its `target_t`
-    /// derivative runs through the fitted decoder, which this sum does not carry; it is
-    /// refused. An isometry penalty must hold the jets its gradient reads
-    /// ([`Self::isometry_evaluation_precondition`]).
+    /// Refuse a penalty on fitted coefficients (β-tier). A latent-coordinate fit
+    /// adds each penalty's energy at the latent block only, so such a penalty
+    /// would have no effect on it (#2933).
+    pub fn require_latent_targets(&self) -> Result<(), String> {
+        match self.penalties.iter().find(|p| p.tier() == PenaltyTier::Beta) {
+            Some(penalty) => Err(format!(
+                "analytic penalty `{}` is β-tier: it penalizes fitted coefficients, and a \
+                 latent-coordinate fit prices penalties on the latent block alone, so it would \
+                 have no effect",
+                penalty.name()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Gradient `Σ_p ∂P_p/∂target_t` with `rho` the global vector: the derivative
+    /// of the registry energy a latent score adds. β-tier penalties are refused
+    /// ([`Self::require_latent_targets`]), and an isometry penalty must hold the
+    /// jets its gradient reads ([`Self::isometry_evaluation_precondition`]).
     pub fn target_grad(
         &self,
         target_t: ArrayView1<'_, f64>,
         rho: ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, String> {
         self.validate_rho(rho)?;
+        self.require_latent_targets()?;
         self.isometry_evaluation_precondition(IsometryEvaluationOrder::Gradient, target_t.len())?;
         let mut out = Array1::<f64>::zeros(target_t.len());
-        for (penalty, (rho_slice, tier, name)) in self.penalties.iter().zip(self.rho_layout()) {
-            match tier {
-                PenaltyTier::Rho => continue,
-                PenaltyTier::Beta => {
-                    return Err(format!(
-                        "analytic penalty `{name}` is β-tier: its target gradient runs through the \
-                         fitted coefficients, which a ψ-tier gradient does not carry"
-                    ));
-                }
-                PenaltyTier::Psi => {}
-            }
+        for (penalty, (rho_slice, ..)) in self.penalties.iter().zip(self.rho_layout()) {
             out += &penalty.grad_target(target_t, rho.slice(s![rho_slice]));
         }
         Ok(out)
@@ -397,9 +388,6 @@ impl PenaltyOp for FrozenAnalyticPenaltyOp {
             AnalyticPenaltyKind::Ard(p) => p
                 .psd_majorizer_diag(self.target.view(), self.rho.view())
                 .expect("ARD diag"),
-            AnalyticPenaltyKind::TopKActivation(p) => p
-                .psd_majorizer_diag(self.target.view(), self.rho.view())
-                .expect("TopK activation diag"),
             AnalyticPenaltyKind::SmoothThreshold(p) => p
                 .psd_majorizer_diag(self.target.view(), self.rho.view())
                 .expect("SmoothThreshold majorizer diag"),
@@ -450,10 +438,6 @@ impl PenaltyOp for FrozenAnalyticPenaltyOp {
                 }
             }
             AnalyticPenaltyKind::Isometry(_) => self.diag_via_matvec(),
-            AnalyticPenaltyKind::NestedPrefix(p) => p
-                .psd_majorizer_diag(self.target.view(), self.rho.view())
-                .expect("NestedPrefix diag"),
-            AnalyticPenaltyKind::SheafConsistency(_) => self.diag_via_matvec(),
             AnalyticPenaltyKind::Monotonicity(_) => self.diag_via_matvec(),
         }
     }
@@ -479,12 +463,10 @@ impl PenaltyOp for FrozenAnalyticPenaltyOp {
                 self.governed_dense_log_det_plus_lambda_i(lambda, || self.as_dense())
             }
             AnalyticPenaltyKind::Ard(_)
-            | AnalyticPenaltyKind::TopKActivation(_)
             | AnalyticPenaltyKind::SmoothThreshold(_)
             | AnalyticPenaltyKind::Sparsity(_)
             | AnalyticPenaltyKind::OrderedBetaBernoulli(_)
-            | AnalyticPenaltyKind::HarmonicRoughness(_)
-            | AnalyticPenaltyKind::NestedPrefix(_) => {
+            | AnalyticPenaltyKind::HarmonicRoughness(_) => {
                 let d = self.diag();
                 let mut s = 0.0;
                 for &v in d.iter() {
@@ -533,7 +515,6 @@ impl PenaltyOp for FrozenAnalyticPenaltyOp {
             | AnalyticPenaltyKind::DecoderIncoherence(_)
             | AnalyticPenaltyKind::SoftmaxAssignmentSparsity(_)
             | AnalyticPenaltyKind::Isometry(_)
-            | AnalyticPenaltyKind::SheafConsistency(_)
             | AnalyticPenaltyKind::Monotonicity(_) => {
                 self.governed_dense_log_det_plus_lambda_i(lambda, || self.as_dense())
             }
@@ -599,15 +580,12 @@ impl PenaltyOp for FrozenAnalyticPenaltyOp {
             | AnalyticPenaltyKind::SoftmaxAssignmentSparsity(_)
             | AnalyticPenaltyKind::OrderedBetaBernoulli(_)
             | AnalyticPenaltyKind::Ard(_)
-            | AnalyticPenaltyKind::TopKActivation(_)
             | AnalyticPenaltyKind::SmoothThreshold(_)
             | AnalyticPenaltyKind::HarmonicRoughness(_)
             | AnalyticPenaltyKind::NuclearNorm(_)
             | AnalyticPenaltyKind::Monotonicity(_)
-            | AnalyticPenaltyKind::NestedPrefix(_)
             | AnalyticPenaltyKind::ScadMcp(_)
-            | AnalyticPenaltyKind::DecoderIncoherence(_)
-            | AnalyticPenaltyKind::SheafConsistency(_) => {}
+            | AnalyticPenaltyKind::DecoderIncoherence(_) => {}
         }
         let n = self.target.len();
         let mut m = Array2::<f64>::zeros((n, n));
@@ -670,7 +648,6 @@ impl FrozenAnalyticPenaltyOp {
             | AnalyticPenaltyKind::SoftmaxAssignmentSparsity(_)
             | AnalyticPenaltyKind::OrderedBetaBernoulli(_)
             | AnalyticPenaltyKind::Ard(_)
-            | AnalyticPenaltyKind::TopKActivation(_)
             | AnalyticPenaltyKind::SmoothThreshold(_)
             | AnalyticPenaltyKind::TotalVariation(_)
             | AnalyticPenaltyKind::HarmonicRoughness(_)
@@ -678,14 +655,12 @@ impl FrozenAnalyticPenaltyOp {
             | AnalyticPenaltyKind::BlockSparsity(_)
             | AnalyticPenaltyKind::MechanismSparsity(_)
             | AnalyticPenaltyKind::Monotonicity(_)
-            | AnalyticPenaltyKind::NestedPrefix(_)
             | AnalyticPenaltyKind::RowPrecisionPrior(_)
             | AnalyticPenaltyKind::IvaeRidgeMeanGauge(_)
             | AnalyticPenaltyKind::ParametricRowPrecisionPrior(_)
             | AnalyticPenaltyKind::ScadMcp(_)
             | AnalyticPenaltyKind::BlockOrthogonality(_)
-            | AnalyticPenaltyKind::DecoderIncoherence(_)
-            | AnalyticPenaltyKind::SheafConsistency(_) => {}
+            | AnalyticPenaltyKind::DecoderIncoherence(_) => {}
         }
         let n = self.target.len();
         let mut d = Array1::<f64>::zeros(n);

@@ -535,13 +535,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             }
             hasher.write_f64(p.n_eff);
         }
-        AnalyticPenaltyKind::TopKActivation(p) => {
-            hasher.write_str("topk-activation");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_usize(p.k);
-            hasher.write_usize(p.latent_dim);
-            hasher.write_f64(p.weight);
-        }
         AnalyticPenaltyKind::SmoothThreshold(p) => {
             hasher.write_str("smooth_threshold");
             hash_psi_slice(hasher, &p.target);
@@ -677,24 +670,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_bool(p.learnable_weight);
             hasher.write_usize(p.rho_index);
         }
-        AnalyticPenaltyKind::NestedPrefix(p) => {
-            hasher.write_str("nested-prefix");
-            hash_psi_slice(hasher, &p.target);
-            hasher.write_str(&format!("{:?}", p.target_tier));
-            hasher.write_usize(p.prefix_sizes.len());
-            for &m in &p.prefix_sizes {
-                hasher.write_usize(m);
-            }
-            hasher.write_usize(p.shell_weights.len());
-            for &w in &p.shell_weights {
-                hasher.write_f64(w);
-            }
-            hasher.write_f64(p.eps);
-            hasher.write_usize(p.rho_indices.len());
-            for &idx in &p.rho_indices {
-                hasher.write_usize(idx);
-            }
-        }
         AnalyticPenaltyKind::Monotonicity(p) => {
             hasher.write_str("monotonicity");
             hasher.write_f64(p.weight);
@@ -703,15 +678,6 @@ pub(crate) fn hash_analytic_penalty_kind(
             hasher.write_f64(p.smoothing_eps);
             hasher.write_bool(p.learnable_weight);
             hasher.write_usize(p.rho_index);
-        }
-        AnalyticPenaltyKind::SheafConsistency(p) => {
-            hasher.write_str("sheaf-consistency");
-            hasher.write_f64(p.weight());
-            let dims = p.stalk_dims();
-            hasher.write_usize(dims.len());
-            for &d in dims {
-                hasher.write_usize(d);
-            }
         }
         AnalyticPenaltyKind::HarmonicRoughness(p) => {
             hasher.write_str("harmonic-roughness");

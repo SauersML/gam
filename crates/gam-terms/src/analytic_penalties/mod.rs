@@ -92,7 +92,7 @@
 //! Every penalty therefore holds its weight FIXED at what the caller wrote
 //! unless the caller asks for `learnable`, and asking is refused by name on a
 //! penalty with no normalizer. The normalizers that exist are
-//! [`smoothed_laplace_log_partition`] (smoothed-L¹ / nested-prefix shells) and the Gaussian
+//! [`smoothed_laplace_log_partition`] (smoothed-L¹) and the Gaussian
 //! `−½·n_eff·log λ` carried by [`ARDPenalty`] / [`RowPrecisionPriorPenalty`].
 //!
 //! The ARDPenalty owns `d` (one per latent axis);
@@ -112,7 +112,6 @@
 //! | Sparsity  | β or ext-coord       | 0 or 1 (strength) [+1 ε], smoothed-L¹ only |
 //! | SoftmaxAssignmentSparsity | ext-coord (logits) | 0 (normalizer is the SAE simplex chart's) |
 //! | SmoothThreshold | ext-coord (latent t) | 0 (bounded energy, no normalizer) |
-//! | NestedPrefix | ext-coord (latent t) | 0 or K (per-shell log-strength) |
 //! | Ordered Beta--Bernoulli | ext-coord (logits) | 0 or 1 (log α) |
 //! | ARD       | ext-coord (latent t) | d (one per axis)     |
 //! | TV        | ext-coord (latent t) | 0 or 1 (log μ_tv)    |
@@ -138,7 +137,6 @@ pub(crate) use std::sync::{Arc, RwLock};
 pub use self::manifest::PenaltyManifest;
 pub use self::op::PenaltyOp;
 pub(crate) use self::op::ScaledPenaltyOp;
-pub use self::sheaf::{EdgeRestriction, SheafConsistencyPenalty};
 pub(crate) use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
 pub(crate) use gam_problem::GumbelTemperatureSchedule;
 
@@ -150,7 +148,6 @@ mod block_sparsity;
 mod harmonic_roughness;
 mod isometry;
 mod manifest;
-mod nested_prefix;
 mod nuclear_norm;
 mod op;
 mod ordered_beta_bernoulli;
@@ -158,7 +155,6 @@ mod orthogonality;
 mod registry;
 mod row_precision;
 mod scad_mcp;
-mod sheaf;
 mod smoothed_laplace_partition;
 mod sparsity;
 mod total_variation;
@@ -167,7 +163,6 @@ pub use ard::*;
 pub use block_sparsity::*;
 pub use harmonic_roughness::*;
 pub use isometry::*;
-pub use nested_prefix::*;
 pub use nuclear_norm::*;
 pub use ordered_beta_bernoulli::*;
 pub use orthogonality::*;

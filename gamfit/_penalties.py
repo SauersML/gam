@@ -35,10 +35,7 @@ says a principal-manifold / SAE / SAE-manifold engine needs:
 * `SoftmaxAssignmentSparsityPenalty` and `OrderedBetaBernoulliPenalty` live on
   row-wise assignment logits. They serialize to the Rust assignment-prior
   registry used by SAE-style latent blocks.
-* `TopKActivationPenalty`, `SmoothThresholdPenalty`, and `GatedSAEDecoder` support
-  the newer SAE assignment family. `TopKActivationPenalty` / `SmoothThresholdPenalty`
-  are Rust-backed analytic descriptors; `GatedSAEDecoder` is a config-only
-  descriptor that serializes to the Rust gated decoder contract.
+* `SmoothThresholdPenalty` lives on t. A smoothed per-axis threshold.
 * `BlockSparsityPenalty` lives on t. Group-lasso smoothed L¹ on predefined
   latent-axis blocks, shrinking whole groups rather than individual entries
   or single ARD axes.
@@ -76,7 +73,6 @@ they slot into the same REML outer loop, and their weights are
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from enum import Enum
 from typing import Any, TypeAlias
 
@@ -93,9 +89,7 @@ __all__ = [
     "SparsityPenalty",
     "ScadMcpPenalty",
     "ARDPenalty",
-    "TopKActivationPenalty",
     "SmoothThresholdPenalty",
-    "GatedSAEDecoder",
     "TotalVariationPenalty",
     "NuclearNormPenalty",
     "BlockSparsityPenalty",
@@ -107,7 +101,6 @@ __all__ = [
     "OrthogonalityPenalty",
     "OrderedBetaBernoulliPenalty",
     "SoftmaxAssignmentSparsityPenalty",
-    "SheafConsistencyPenalty",
     "Penalty",
 ]
 
@@ -331,8 +324,6 @@ def _penalty_hvp_via_rust(wrapper: Any, t: Any, v: Any) -> np.ndarray:
     return np.asarray(hv, dtype=float).reshape(original_shape)
 
 
-from ._sheaf import SheafConsistencyPenalty as SheafConsistencyPenalty
-
 BlockSparsityPenalty = _rust_descriptor_class("BlockSparsityPenalty")
 ParametricAuxConditionalPriorPenalty = _rust_descriptor_class("ParametricAuxConditionalPriorPenalty")
 OrderedBetaBernoulliPenalty = _rust_descriptor_class("OrderedBetaBernoulliPenalty")
@@ -351,13 +342,11 @@ class AnalyticPenaltyKind(str, Enum):
     SOFTMAX_ASSIGNMENT_SPARSITY = "softmax_assignment_sparsity"
     ORDERED_BETA_BERNOULLI = "ordered_beta_bernoulli"
     ARD = "ard"
-    TOPK_ACTIVATION = "topk_activation"
     SMOOTH_THRESHOLD = "smooth_threshold"
     TOTAL_VARIATION = "total_variation"
     NUCLEAR_NORM = "nuclear_norm"
     BLOCK_SPARSITY = "block_sparsity"
     MECHANISM_SPARSITY = "mechanism_sparsity"
-    NESTED_PREFIX = "nested_prefix"
     ROW_PRECISION_PRIOR = "row_precision_prior"
     IVAE_RIDGE_MEAN_GAUGE = "ivae_ridge_mean_gauge"
     PARAMETRIC_ROW_PRECISION_PRIOR = "parametric_row_precision_prior"
@@ -388,7 +377,6 @@ def _validate_weight(weight: Any, name: str) -> None:
 
 
 ARDPenalty = _rust_descriptor_class("ARDPenalty")
-TopKActivationPenalty = _rust_descriptor_class("TopKActivationPenalty")
 SmoothThresholdPenalty = _rust_descriptor_class("SmoothThresholdPenalty")
 
 
@@ -406,12 +394,6 @@ The Rust descriptor accepts the constructor fields supported by the compiled
 extension, including ``target`` and optional weight controls. It serializes to
 ``kind="ard"`` and can be passed to ``gamfit.fit(..., penalties=[...])`` or
 evaluated directly with ``value_grad(t)`` / ``hvp(t, v)``.
-""",
-    "TopKActivationPenalty": """Analytic SAE top-k activation penalty descriptor.
-
-Targets the row-wise activation/assignment block named by ``target`` and
-serializes to ``kind="topk_activation"``. Direct evaluation uses the same Rust
-``value_grad`` / ``hvp`` kernels as the formula pipeline.
 """,
     "SmoothThresholdPenalty": """Analytic smooth-threshold sparsity penalty descriptor.
 
@@ -505,56 +487,10 @@ for _name, _doc in _RUST_WRAPPER_DOCS.items():
     globals()[_name].__doc__ = _doc
 
 
-@dataclass(frozen=True, slots=True)
-class GatedSAEDecoder:
-    """Gated SAE decoder descriptor (gate + amplitude weights).
-
-    Configuration-only wrapper: it validates the weight shapes and
-    serializes them to the Rust ``gated_sae_decoder`` descriptor via
-    :meth:`to_rust_descriptor`. All decode math (the gate threshold and the
-    amplitude projection) is evaluated by the Rust kernel when the descriptor
-    is passed into a fit.
-
-    Parameters
-    ----------
-    w_gate:
-        Square gate matrix of shape ``(F, F)``.
-    w_amp:
-        Amplitude matrix of shape ``(D, F)``.
-
-    Raises
-    ------
-    ValueError
-        If shapes are incompatible or any weight is non-finite.
-    """
-
-    w_gate: Any
-    w_amp: Any
-
-    def __post_init__(self) -> None:
-        gate = np.asarray(self.w_gate, dtype=float)
-        amp = np.asarray(self.w_amp, dtype=float)
-        if gate.ndim != 2 or gate.shape[0] != gate.shape[1]:
-            raise ValueError("GatedSAEDecoder.w_gate must be square")
-        if amp.ndim != 2 or amp.shape[1] != gate.shape[1]:
-            raise ValueError("GatedSAEDecoder.w_amp columns must match w_gate input")
-        if not np.all(np.isfinite(gate)) or not np.all(np.isfinite(amp)):
-            raise ValueError("GatedSAEDecoder weights must be finite")
-        object.__setattr__(self, "w_gate", gate)
-        object.__setattr__(self, "w_amp", amp)
-
-    def to_rust_descriptor(self) -> dict[str, Any]:
-        return {
-            "kind": "gated_sae_decoder",
-            "w_gate": self.w_gate.tolist(),
-            "w_amp": self.w_amp.tolist(),
-        }
-
-
 # Sum type for type hints on `gamfit.fit(..., penalties=...)` and similar.
 Penalty = (
     "IsometryPenalty | SparsityPenalty | ScadMcpPenalty | ARDPenalty | "
-    "TopKActivationPenalty | SmoothThresholdPenalty | TotalVariationPenalty | "
+    "SmoothThresholdPenalty | TotalVariationPenalty | "
     "NuclearNormPenalty | BlockSparsityPenalty | "
     "MechanismSparsityPenalty | AuxConditionalPriorPenalty | IvaeRidgeMeanGauge | "
     "ParametricAuxConditionalPriorPenalty | OrthogonalityPenalty | OrderedBetaBernoulliPenalty | "

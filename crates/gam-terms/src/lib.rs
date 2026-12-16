@@ -68,12 +68,12 @@ pub use penalty_spec::{PenaltySpec, validate_penalty_spec_shape};
 pub use analytic_penalties::{
     ARDPenalty, AnalyticPenalty, AnalyticPenaltyKind, AnalyticPenaltyRegistry,
     BlockOrthogonalityPenalty, BlockSparsityPenalty, DecoderIncoherencePenalty, DifferenceOpKind,
-    EdgeRestriction, HarmonicRoughnessPenalty, IsometryEvaluationOrder, IsometryPenalty,
-    IsometryReference, IvaeRidgeMeanGauge, MechanismSparsityPenalty, NestedPrefixPenalty,
+    HarmonicRoughnessPenalty, IsometryEvaluationOrder, IsometryPenalty,
+    IsometryReference, IvaeRidgeMeanGauge, MechanismSparsityPenalty,
     NuclearNormPenalty, OrderedBetaBernoulliHessianDiagThirdChannels, OrderedBetaBernoulliPenalty,
     OrthogonalityPenalty, ParametricRowPrecisionPriorPenalty, PenaltyConcavity, PenaltyTier,
     PsiSlice, RhoCoordinateKind, RowPrecisionPriorPenalty, ScadMcpPenalty,
     ShapeMonotonicityPenalty,
-    SheafConsistencyPenalty, SmoothThresholdPenalty, SoftmaxAssignmentSparsityPenalty,
-    SparsityKind, SparsityPenalty, TopKActivationPenalty, TotalVariationPenalty, WeightField,
+    SmoothThresholdPenalty, SoftmaxAssignmentSparsityPenalty,
+    SparsityKind, SparsityPenalty, TotalVariationPenalty, WeightField,
 };

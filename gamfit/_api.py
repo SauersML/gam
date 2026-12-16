@@ -1070,7 +1070,6 @@ def fit(
         include the SAE/assignment family
         (:class:`gamfit.penalties.SoftmaxAssignmentSparsityPenalty`,
         :class:`gamfit.penalties.OrderedBetaBernoulliPenalty`,
-        :class:`gamfit.penalties.TopKActivationPenalty`,
         :class:`gamfit.penalties.SmoothThresholdPenalty`) and newer structured penalties such
         as :class:`gamfit.penalties.ScadMcpPenalty` and
         :class:`gamfit.penalties.NuclearNormPenalty`. ``penalties=`` is not for smooth

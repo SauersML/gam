@@ -13,6 +13,5 @@ mod quantile_knot_outer_certification_4024;
 mod reml_laml_rho_derivatives_fd_bug_hunt;
 mod reml_runtime_bug_hunt_ift_dispatch;
 mod reml_unified_2_3;
-mod sheaf_hessian_diag_wrong_on_self_loop_edge;
 mod warm_start_quality_regression;
 mod warm_start_store_regressions;

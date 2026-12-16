@@ -52,7 +52,13 @@
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
-  of gam-sae holds the code as it left.
+  of gam-sae holds the code as it left. `gamfit.penalties` loses `TopKActivationPenalty`,
+  `SheafConsistencyPenalty` and `GatedSAEDecoder`, which described autoencoders and which no gam fit
+  needed, and the `nested_prefix` descriptor.
+
+- **A latent-coordinate fit refuses a penalty it does not apply.** `gamfit.fit(latents=...,
+  penalties=[MechanismSparsityPenalty(...)])` accepted the penalty and fitted without it: that
+  penalty acts on fitted coefficients, and the fit prices penalties on the latent coordinates only.
 
 - **A fit no longer depends on the units a covariate is recorded in through its log-determinant's
   error bound** (gam#3879). A smoothed positive-definite Hessian published only the eigensolver's

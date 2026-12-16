@@ -10,7 +10,7 @@
 //!   exponent and required a finite Hessian scalar, so the operator returned
 //!   `DegenerateAtCollision` and `LatentCoordDerivativeOp::materialize_local`
 //!   turned it into a panic ("fit_table panicked inside Rust boundary" in
-//!   examples/standard_fit_latent_demo.py and mechanism_sparsity_demo.py).
+//!   examples/standard_fit_latent_demo.py).
 //! - A kernel with a cone point (`φ'(0⁺) ≠ 0`, Matérn ν = 1/2) has no gradient
 //!   there, and the operator must refuse when it is built, not panic inside an
 //!   outer evaluation.

@@ -16,6 +16,7 @@ disagree.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import gamfit
 
@@ -83,3 +84,24 @@ def test_latent_reml_backward_carries_ard_descriptor_gradient_2933() -> None:
         "premise: the ARD gradient must be resolvable"
     )
     np.testing.assert_allclose(leg, expected, rtol=0.0, atol=tolerance)
+
+
+def test_a_formula_fit_refuses_a_penalty_on_coefficients() -> None:
+    """The fit prices penalties on the latent block only, and used to accept this one
+    and fit without it."""
+    rng = np.random.default_rng(802)
+    n = 40
+    aux = rng.normal(size=(n, 4))
+    with pytest.raises(Exception, match="would have no effect"):
+        gamfit.fit(
+            {"y": np.sin(aux[:, 0]) + 0.1 * rng.normal(size=n)},
+            "y ~ s(t, bs='duchon', centers=8)",
+            latents={
+                "t": gamfit.smooth.LatentCoord(n=n, d=2, init=aux[:, :2], aux_prior={"u": aux})
+            },
+            penalties=[
+                gamfit.penalties.MechanismSparsityPenalty(
+                    [[0, 1], [2, 3]], weight=0.2, n_eff=n, target="t"
+                )
+            ],
+        )

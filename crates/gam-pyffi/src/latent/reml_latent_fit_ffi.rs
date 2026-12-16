@@ -4761,7 +4761,7 @@ mod latent_analytic_penalty_gradient_tests {
     fn latent_fits_refuse_penalties_they_cannot_price_2933() {
         let f = fixture();
         let beta_tier = registry(Some(
-            r#"[{"kind": "nested_prefix", "target": "t", "prefix_sizes": [1], "shell_weights": [1.0], "tier": "beta"}]"#,
+            r#"[{"kind": "mechanism_sparsity", "target": "t", "feature_groups": [[0]]}]"#,
         ));
         let isometry = registry(Some(r#"[{"kind": "isometry", "target": "t", "weight": 1.0}]"#));
         let beta_gaussian = gaussian_forward(&f, f.t.view(), &beta_tier);

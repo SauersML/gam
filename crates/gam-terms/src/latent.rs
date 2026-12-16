@@ -70,7 +70,7 @@ use gam_problem::LatentRetractionRegistry;
 use gam_problem::riemannian_retraction::RetractionKind;
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::{AnalyticPenaltyRegistry, IsometryEvaluationOrder, PenaltyTier};
+use crate::{AnalyticPenaltyRegistry, IsometryEvaluationOrder};
 use ndarray::s;
 static NEXT_LATENT_COORD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1746,34 +1746,20 @@ pub fn latent_prior_score_and_aux_state_for_t(
 /// The registry energy a latent REML score adds, at descriptor-pinned weights
 /// (ρ = 0 on every owned axis).
 ///
-/// #2933 F02 — these fits declare only the latent block `t` and install no
-/// decoder jets. A β-tier penalty would be priced on the fitted coefficients,
-/// whose layout none of the β-tier kinds describes here (each self-disables to
-/// 0 on the mismatch), so it is refused instead of scored as zero; an isometry
-/// penalty has no `J` and refuses through the registry precondition.
+/// These fits declare only the latent block `t` and install no decoder jets, so
+/// a β-tier penalty and an isometry penalty are refused instead of scored as zero
+/// (#2933).
 pub fn latent_analytic_penalty_value(
     registry: &AnalyticPenaltyRegistry,
     t: ArrayView1<'_, f64>,
 ) -> Result<f64, String> {
-    if let Some((_, _, name)) = registry
-        .rho_layout()
-        .into_iter()
-        .find(|(_, tier, _)| matches!(tier, PenaltyTier::Beta))
-    {
-        return Err(format!(
-            "analytic penalty `{name}` is β-tier, but a latent REML fit declares only the latent \
-             block t, so it has no coefficient block to price; refused instead of scored as zero"
-        ));
-    }
+    registry.require_latent_targets()?;
     registry.isometry_evaluation_precondition(IsometryEvaluationOrder::Value, t.len())?;
     let rho = Array1::<f64>::zeros(registry.total_rho_count());
     registry.validate_rho(rho.view())?;
     let mut value = 0.0_f64;
-    for (penalty, (rho_slice, tier, _name)) in registry.penalties.iter().zip(registry.rho_layout())
-    {
-        if matches!(tier, PenaltyTier::Psi) {
-            value += penalty.value(t, rho.slice(s![rho_slice]));
-        }
+    for (penalty, (rho_slice, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
+        value += penalty.value(t, rho.slice(s![rho_slice]));
     }
     Ok(value)
 }

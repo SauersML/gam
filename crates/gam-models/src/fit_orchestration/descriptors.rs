@@ -21,11 +21,11 @@ use gam_problem::schedule::{GumbelTemperatureSchedule, ScheduleKind};
 use gam_terms::{
     ARDPenalty, AnalyticPenaltyKind, AnalyticPenaltyRegistry, BlockOrthogonalityPenalty,
     BlockSparsityPenalty, DecoderIncoherencePenalty, DifferenceOpKind, HarmonicRoughnessPenalty,
-    IsometryPenalty, IvaeRidgeMeanGauge, MechanismSparsityPenalty, NestedPrefixPenalty,
+    IsometryPenalty, IvaeRidgeMeanGauge, MechanismSparsityPenalty,
     NuclearNormPenalty, OrderedBetaBernoulliPenalty, OrthogonalityPenalty,
     ParametricRowPrecisionPriorPenalty, PenaltyConcavity, PenaltyTier, PsiSlice,
     RowPrecisionPriorPenalty, ScadMcpPenalty, ShapeMonotonicityPenalty, SmoothThresholdPenalty,
-    SoftmaxAssignmentSparsityPenalty, SparsityPenalty, TopKActivationPenalty,
+    SoftmaxAssignmentSparsityPenalty, SparsityPenalty,
     TotalVariationPenalty,
 };
 
@@ -590,18 +590,6 @@ pub fn build_analytic_penalty_registry_from_descriptors(
                 let mut penalty = ARDPenalty::new(slice, target.d);
                 penalty.weight = descriptor_f64(descriptor, "weight", 1.0)?;
                 registry.push(AnalyticPenaltyKind::Ard(Arc::new(penalty)));
-            }
-            "topk" | "topk_activation" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &["kind", "target", "k", "weight"],
-                )?;
-                let k = descriptor_usize(descriptor, "k", 1)?;
-                let weight = descriptor_f64(descriptor, "weight", 1.0)?;
-                let penalty = TopKActivationPenalty::new(slice, k, weight)
-                    .map_err(|err| format!("{context}: {err}"))?;
-                registry.push(AnalyticPenaltyKind::TopKActivation(Arc::new(penalty)));
             }
             "smooth_threshold" => {
                 descriptor_no_unknown_keys(
@@ -1209,78 +1197,6 @@ pub fn build_analytic_penalty_registry_from_descriptors(
                     penalty,
                 )));
             }
-            "nested_prefix" | "nestedprefix" => {
-                descriptor_no_unknown_keys(
-                    descriptor,
-                    &context,
-                    &[
-                        "kind",
-                        "target",
-                        "prefix_sizes",
-                        "shell_weights",
-                        "eps",
-                        "tier",
-                        "learnable",
-                    ],
-                )?;
-                let prefix_values = descriptor
-                    .get("prefix_sizes")
-                    .and_then(JsonValue::as_array)
-                    .ok_or_else(|| {
-                        format!(
-                            "{context}.prefix_sizes must be a non-empty array of positive integers"
-                        )
-                    })?;
-                if prefix_values.is_empty() {
-                    return Err(format!("{context}.prefix_sizes must be non-empty"));
-                }
-                let mut prefix_sizes: Vec<usize> = Vec::with_capacity(prefix_values.len());
-                for (idx, raw) in prefix_values.iter().enumerate() {
-                    let cell = raw.as_u64().ok_or_else(|| {
-                        format!("{context}.prefix_sizes[{idx}] must be a positive integer")
-                    })?;
-                    prefix_sizes.push(json_positive_u64_to_usize(
-                        cell,
-                        &format!("{context}.prefix_sizes[{idx}]"),
-                    )?);
-                }
-                let shell_array = descriptor_array1_flat(descriptor, "shell_weights", &context)?;
-                if shell_array.len() != prefix_sizes.len() {
-                    return Err(format!(
-                        "{context}.shell_weights length {} must equal prefix_sizes length {}",
-                        shell_array.len(),
-                        prefix_sizes.len()
-                    ));
-                }
-                let shell_weights: Vec<f64> = shell_array.to_vec();
-                let eps = descriptor_f64(descriptor, "eps", 1.0e-6)?;
-                let tier_str = descriptor_name(descriptor, "tier", "psi", &context)?;
-                let tier = match tier_str.as_str() {
-                    "psi" => PenaltyTier::Psi,
-                    "beta" => PenaltyTier::Beta,
-                    "rho" => PenaltyTier::Rho,
-                    other => {
-                        return Err(format!(
-                            "{context}.tier must be one of 'psi', 'beta', 'rho'; got {other:?}"
-                        ));
-                    }
-                };
-                let penalty =
-                    NestedPrefixPenalty::new(slice, tier, prefix_sizes, shell_weights, eps)
-                        .map_err(|err| format!("{context}: {err}"))?;
-                // The per-shell strengths were outer coordinates
-                // unconditionally until #4291; they are now the `shell_weights`
-                // the caller wrote unless asked for, and asking brings the
-                // smoothed-Laplace normalizer with them.
-                let penalty = if descriptor_learnable(descriptor, &context)? {
-                    penalty
-                        .with_learnable_shells()
-                        .map_err(|err| format!("{context}: {err}"))?
-                } else {
-                    penalty
-                };
-                registry.push(AnalyticPenaltyKind::NestedPrefix(Arc::new(penalty)));
-            }
             other => {
                 return Err(format!(
                     "{context}.kind has unsupported analytic penalty {other:?}"
@@ -1367,13 +1283,12 @@ mod tests {
     #[test]
     fn accepts_the_full_kind_surface() {
         // One descriptor per dispatch arm, including the kinds that previously
-        // existed only in the PyFFI parser (monotonicity, nested_prefix) and the
+        // existed only in the PyFFI parser (monotonicity) and the
         // richer fields the workflow parser used to drop (isometry.p_out,
         // sparsity.eps_weight). Every arm must round-trip to its canonical tag.
         let penalties = json!([
             { "kind": "isometry", "target": "z", "weight": 2.0, "p_out": 3 },
             { "kind": "ard", "target": "z" },
-            { "kind": "topk", "target": "z", "k": 2, "weight": 1.5 },
             {
                 "kind": "sparsity",
                 "target": "z",
@@ -1398,20 +1313,12 @@ mod tests {
             },
             { "kind": "monotonicity", "target": "z", "direction": -1.0 },
             { "kind": "total_variation", "target": "z" },
-            {
-                "kind": "nested_prefix",
-                "target": "z",
-                "prefix_sizes": [1, 2],
-                "shell_weights": [1.0, 0.5],
-                "tier": "psi"
-            },
         ]);
         assert_eq!(
             kind_tags(&penalties),
             vec![
                 "isometry",
                 "ard",
-                "topk_activation",
                 "sparsity",
                 "scad_mcp",
                 "orthogonality",
@@ -1419,7 +1326,6 @@ mod tests {
                 "decoder_incoherence",
                 "monotonicity",
                 "total_variation",
-                "nested_prefix",
             ]
         );
     }
@@ -1486,12 +1392,9 @@ mod tests {
         // log-weight. No outer loop ever advanced a schedule, so the field was
         // an inert knob, and it has been removed from every kind.
         let schedule = json!({ "w_start": 10.0, "w_end": 1.0, "kind": "geometric", "rate": 0.5 });
-        for kind in ["isometry", "ard", "topk", "block_orthogonality"] {
+        for kind in ["isometry", "ard", "block_orthogonality"] {
             let mut descriptor =
                 json!({ "kind": kind, "target": "z", "weight_schedule": schedule });
-            if kind == "topk" {
-                descriptor["k"] = json!(2);
-            }
             if kind == "block_orthogonality" {
                 descriptor["groups"] = json!([[0, 1], [2]]);
             }
@@ -1516,7 +1419,7 @@ mod tests {
 
     #[test]
     fn rejects_nonpositive_weight() {
-        let penalties = json!([{ "kind": "topk", "target": "z", "weight": 0.0 }]);
+        let penalties = json!([{ "kind": "ard", "target": "z", "weight": 0.0 }]);
         assert_eq!(
             reject(&penalties),
             "analytic penalty weight must be finite and > 0"
@@ -1536,24 +1439,6 @@ mod tests {
         assert_eq!(
             reject(&penalties),
             "penalties[0].eps_weight='auto' is not meaningful for Hoyer sparsity"
-        );
-    }
-
-    #[test]
-    fn rejects_shape_mismatch_in_flattened_array() {
-        // nested_prefix shell_weights must match prefix_sizes length — the
-        // shared shape check, identical for both entry points.
-        let penalties = json!([
-            {
-                "kind": "nested_prefix",
-                "target": "z",
-                "prefix_sizes": [1, 2],
-                "shell_weights": [1.0]
-            }
-        ]);
-        assert_eq!(
-            reject(&penalties),
-            "penalties[0].shell_weights length 1 must equal prefix_sizes length 2"
         );
     }
 

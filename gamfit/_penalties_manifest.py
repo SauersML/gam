@@ -26,11 +26,6 @@ PENALTY_MANIFEST = (
         "python": "ARDPenalty",
     },
     {
-        "kind": "topk_activation",
-        "rust": "TopKActivation:TopKActivationPenalty",
-        "python": "TopKActivationPenalty",
-    },
-    {
         "kind": "smooth_threshold",
         "rust": "SmoothThreshold:SmoothThresholdPenalty",
         "python": "SmoothThresholdPenalty",
@@ -66,11 +61,6 @@ PENALTY_MANIFEST = (
         "python": "MonotonicityPenalty",
     },
     {
-        "kind": "nested_prefix",
-        "rust": "NestedPrefix:NestedPrefixPenalty",
-        "python": "NestedPrefixPenalty",
-    },
-    {
         "kind": "row_precision_prior",
         "rust": "RowPrecisionPrior:RowPrecisionPriorPenalty",
         "python": "AuxConditionalPriorPenalty",
@@ -104,10 +94,5 @@ PENALTY_MANIFEST = (
         "kind": "orthogonality",
         "rust": "Orthogonality:OrthogonalityPenalty",
         "python": "OrthogonalityPenalty",
-    },
-    {
-        "kind": "sheaf_consistency",
-        "rust": "SheafConsistency:SheafConsistencyPenalty",
-        "python": "SheafConsistencyPenalty",
     },
 )

@@ -971,11 +971,7 @@ fn analytic_penalty_value_grad<'py>(
     let mut grad = Array1::<f64>::zeros(target_view.len());
     let mut grad_rho = Array1::<f64>::zeros(rho_owned.len());
     let mut grad_jacobian: Option<Array2<f64>> = None;
-    for (penalty, (rho_slice, tier, _name)) in registry.penalties.iter().zip(registry.rho_layout())
-    {
-        if matches!(tier, PenaltyTier::Rho) {
-            continue;
-        }
+    for (penalty, (rho_slice, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
         let rho_local = rho_owned.slice(s![rho_slice.clone()]);
         value += penalty.value(target_view.view(), rho_local);
         // An isometry penalty reads the target only through the decoder Jacobian, so
@@ -1103,11 +1099,7 @@ fn analytic_penalty_hvp_impl(
     registry.validate_rho(rho_owned.view())?;
 
     let mut out = Array1::<f64>::zeros(target.len());
-    for (penalty, (rho_slice, tier, _name)) in registry.penalties.iter().zip(registry.rho_layout())
-    {
-        if matches!(tier, PenaltyTier::Rho) {
-            continue;
-        }
+    for (penalty, (rho_slice, ..)) in registry.penalties.iter().zip(registry.rho_layout()) {
         // With an independent decoder Jacobian an isometry penalty is constant in the
         // target, so its target Hessian is exactly zero.
         if !isometry_jacobian_moves && matches!(penalty, AnalyticPenaltyKind::Isometry(_)) {

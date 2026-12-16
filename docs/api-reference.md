@@ -501,11 +501,6 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.penalties.TopKActivationPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.penalties.SmoothThresholdPenalty
     options:
       show_root_heading: true
@@ -577,16 +572,6 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
 
 ::: gamfit.penalties.TotalVariationPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.SheafConsistencyPenalty
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.penalties.GatedSAEDecoder
     options:
       show_root_heading: true
       heading_level: 3

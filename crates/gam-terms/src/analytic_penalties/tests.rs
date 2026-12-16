@@ -1411,8 +1411,8 @@ fn assert_diagonal_penalty_matches_central_differences(
 /// Before this test the sparsity family's derivatives were checked only against
 /// re-typed closed forms, or not at all. Nothing tied the learnable-smoothing
 /// `grad_rho` coordinate (`log ε`, `log δ`), the dense Hoyer gradient and HVP,
-/// the smooth-threshold gradient, Hessian and per-axis `grad_rho`, or the TopK
-/// activation gradient and Hessian to the value. This pins all of them against
+/// or the smooth-threshold gradient, Hessian and per-axis `grad_rho` to the value.
+/// This pins all of them against
 /// central differences with `h = 1e-5`.
 ///
 /// Tolerances. The stencil error is `h²/6 |f'''| + ε_mach |f| / h`, and the
@@ -1434,14 +1434,12 @@ fn assert_diagonal_penalty_matches_central_differences(
 ///   well as the energy's (#4291). At `λ = e^{0.2}`, `ε = 0.3` the term is
 ///   `O(1)` per coordinate and every ρ-derivative of it is bounded by
 ///   `1 + λε·K₀/K₁ ≤ 1 + λε`, so it adds nothing to the budget below.
-/// - Hoyer and TopK stay at least `0.05` from every kink and every magnitude
-///   tie, so the stencil never crosses one. Hoyer's terms are `O(1)`
-///   (about `2e-11`), and TopK's value is quadratic, which leaves pure
-///   roundoff.
+/// - Hoyer stays at least `0.05` from every kink, so the stencil never crosses
+///   one. Its terms are `O(1)` (about `2e-11`).
 /// Every value/`grad_rho` term is `O(1)`, so its roundoff is at most about `1e-10`.
 /// A `1e-7` tolerance leaves at least 30× margin.
 #[test]
-fn sparsity_threshold_and_topk_derivatives_match_central_differences() {
+fn sparsity_and_threshold_derivatives_match_central_differences() {
     let x = array![0.7_f64, -0.35, 0.05, -1.2, 0.4, -0.08];
     let tol = 1e-7;
 
@@ -1517,20 +1515,6 @@ fn sparsity_threshold_and_topk_derivatives_match_central_differences() {
         "the fixture must straddle the gate inflection"
     );
     assert_diagonal_penalty_matches_central_differences(&threshold, &t, &rho, &diag, tol);
-
-    let t = array![0.9_f64, -0.2, 0.5, 0.1, -0.7, 0.4, 0.3, 0.6, -1.0];
-    let topk = TopKActivationPenalty::new(PsiSlice::full(t.len(), Some(3)), 2, 0.9)
-        .expect("topk activation");
-    let rho = Array1::<f64>::zeros(0);
-    let diag = topk
-        .hessian_diag(t.view(), rho.view())
-        .expect("topk Hessian is diagonal");
-    assert_eq!(
-        diag.iter().filter(|&&d| d > 0.0).count(),
-        6,
-        "two active axes per row"
-    );
-    assert_diagonal_penalty_matches_central_differences(&topk, &t, &rho, &diag, tol);
 }
 
 #[test]
@@ -2571,230 +2555,6 @@ fn mechanism_sparsity_rejects_overlapping_groups() {
     );
 }
 
-// ----- NestedPrefixPenalty (Matryoshka SAE) tests -----
-
-fn nested_prefix_test_target() -> (Array1<f64>, usize, usize) {
-    // n_rows = 3, latent_dim = 4. Row-major (n*F + i).
-    let t = array![
-        1.0_f64, 2.0, 3.0, 4.0, // row 0
-        -1.0, 0.5, 0.0, 2.0, // row 1
-        0.1, -0.2, 0.3, -0.4, // row 2
-    ];
-    (t, 3, 4)
-}
-
-#[test]
-fn nested_prefix_grad_matches_finite_difference() {
-    let (t, _n, f) = nested_prefix_test_target();
-    let target = PsiSlice::full(t.len(), Some(f));
-    let pen = NestedPrefixPenalty::new(
-        target,
-        PenaltyTier::Psi,
-        vec![1_usize, 2, 4],
-        vec![0.7, 0.5, 0.3],
-        1e-3,
-    )
-    .expect("valid nested-prefix penalty");
-    // Shell strengths are the caller's `shell_weights` unless asked for (#4291).
-    let rho = Array1::<f64>::zeros(0);
-    let g = pen.grad_target(t.view(), rho.view());
-    let eps = 1e-6;
-    let fd = gam_linalg_test_support::fd_checker::numerical_gradient_central_diff(
-        |tv| pen.value(tv.view(), rho.view()),
-        &t,
-        eps,
-    );
-    let mut max_err = 0.0_f64;
-    for i in 0..t.len() {
-        let err = (g[i] - fd[i]).abs();
-        if err > max_err {
-            max_err = err;
-        }
-        assert_abs_diff_eq!(g[i], fd[i], epsilon = 1e-5);
-    }
-    assert!(max_err < 1e-5, "grad-FD max abs error = {max_err:.3e}");
-}
-
-#[test]
-fn nested_prefix_hessian_diag_is_psd() {
-    let (t, _n, f) = nested_prefix_test_target();
-    let target = PsiSlice::full(t.len(), Some(f));
-    let pen = NestedPrefixPenalty::new(
-        target,
-        PenaltyTier::Psi,
-        vec![2_usize, 3, 4],
-        vec![1.0, 0.5, 0.25],
-        1e-3,
-    )
-    .expect("valid nested-prefix penalty");
-    let rho = Array1::<f64>::zeros(0);
-    let h = pen
-        .hessian_diag(t.view(), rho.view())
-        .expect("nested-prefix Hessian is diagonal");
-    for &v in h.iter() {
-        assert!(
-            v >= 0.0 && v.is_finite(),
-            "Hessian diag must be finite and PSD; got {v}"
-        );
-    }
-    assert!(h[0] > 0.0);
-}
-
-#[test]
-fn nested_prefix_mask_is_correct() {
-    let (t, n_rows, f) = nested_prefix_test_target();
-    let target = PsiSlice::full(t.len(), Some(f));
-    let prefixes = vec![1_usize, 3, 4];
-    let weights = vec![2.0_f64, 1.0, 0.5];
-    let eps = 0.5;
-    let pen =
-        NestedPrefixPenalty::new(target, PenaltyTier::Psi, prefixes, weights, eps).expect("valid");
-    let rho = Array1::<f64>::zeros(0);
-    let v = pen.value(t.view(), rho.view());
-
-    // W_i = Σ_{k: m_k > i} λ_k.
-    //   axis 0: m_k ∈ {1,3,4} > 0 → 2+1+0.5 = 3.5
-    //   axis 1: {3,4} > 1 → 1+0.5 = 1.5
-    //   axis 2: {3,4} > 2 → 1+0.5 = 1.5
-    //   axis 3: {4} > 3 → 0.5
-    let w_axis = [3.5_f64, 1.5, 1.5, 0.5];
-    let mut expected = 0.0;
-    let eps2 = eps * eps;
-    let src = t.as_slice().unwrap();
-    for n in 0..n_rows {
-        for i in 0..f {
-            let x = src[n * f + i];
-            expected += w_axis[i] * (x * x + eps2).sqrt();
-        }
-    }
-    assert_abs_diff_eq!(v, expected, epsilon = 1e-10);
-}
-
-/// #4291 — a learnable shell carries the smoothed-Laplace normalizer, and
-/// `grad_rho` is the derivative of the value INCLUDING it.
-///
-/// The criterion is `P(t; rho) + n_rows·sum_i ln Z(W_i, eps)` with
-/// `Z(W, eps) = 2·eps·K_1(W·eps)`, so this central difference fails if the mass
-/// is priced in the value but not in the gradient, if it is priced in the
-/// gradient as `ln Z` rather than `d ln Z / d ln W`, or if it is dropped again.
-/// The bar is the central difference's own error, measured rather than guessed.
-/// Writing `D(h)` for the difference at step `h`, `D(h) = V' + c·h² + O(h⁴)`, so
-/// `(D(2h) − D(h))/3` IS `c·h²`, the truncation at `h`. The roundoff is the
-/// counted one: `V` is a sum of `(n_rows + 1)·F` terms — one smoothed-L¹ term
-/// per row and axis and one `ln Z` per axis — each formed to within
-/// `ROUNDINGS_PER_SUMMAND·ε` of itself, and the difference of two such sums is
-/// divided by `h`.
-#[test]
-fn nested_prefix_grad_rho_matches_finite_difference() {
-    let (t, n_rows, f) = nested_prefix_test_target();
-    let target = PsiSlice::full(t.len(), Some(f));
-    let pen = NestedPrefixPenalty::new(
-        target,
-        PenaltyTier::Psi,
-        vec![1_usize, 2, 4],
-        vec![0.7, 0.5, 0.3],
-        1e-3,
-    )
-    .expect("valid")
-    .with_learnable_shells()
-    .expect("smoothed-L1 shells carry their own normalizer");
-    assert_eq!(pen.rho_count(), 3);
-    let rho = array![0.1_f64, -0.2, 0.3];
-    pen.validate_rho(rho.view()).expect("interior rho");
-    let dr = pen.grad_rho(t.view(), rho.view());
-    let h = 1e-6;
-    let summands = ((n_rows + 1) * f) as f64;
-    // The costliest summand is `ln Z = ln 2 + ln eps + ln K_1(W·eps)`: two
-    // logarithms plus the 24-coefficient Horner fold (or the ascending series
-    // it crosses over to below `W·eps = 2`) that evaluates `ln K_1`. Fifty
-    // roundings covers that and dominates a smoothed-L¹ term's three (a square,
-    // a sum, a square root).
-    const ROUNDINGS_PER_SUMMAND: f64 = 50.0;
-    let difference = |k: usize, step: f64| {
-        let mut rp = rho.clone();
-        let mut rm = rho.clone();
-        rp[k] += step;
-        rm[k] -= step;
-        let plus = pen.value(t.view(), rp.view());
-        let minus = pen.value(t.view(), rm.view());
-        let scale = plus.abs().max(minus.abs());
-        ((plus - minus) / (2.0 * step), scale)
-    };
-    for k in 0..3 {
-        let (fd, scale) = difference(k, h);
-        let (fd_double, _) = difference(k, 2.0 * h);
-        let truncation = (fd_double - fd) / 3.0;
-        let roundoff = ROUNDINGS_PER_SUMMAND * summands * f64::EPSILON * scale / h;
-        let band = truncation.abs() + roundoff;
-        assert!(
-            (dr[k] - fd).abs() <= band,
-            "shell {k}: analytic {} vs central difference {fd} differs by {:.3e}, above the \
-             stencil's own error {band:.3e} (truncation {:.3e}, roundoff {roundoff:.3e})",
-            dr[k],
-            (dr[k] - fd).abs(),
-            truncation.abs()
-        );
-    }
-}
-
-/// #4291 — the nested-prefix shells are fixed at what the caller wrote, a zero
-/// shell weight is refused where it is written rather than at fit setup, and the
-/// learnable strengths have an INTERIOR optimum because the mass is priced.
-///
-/// The last assertion is the one the issue is about: without `ln Z` the
-/// `rho_k`-derivative is a sum of `sqrt(t_i² + eps²) > 0` terms and is strictly
-/// positive at every `rho`, so the search can only leave through the lower face.
-/// With `ln Z` the derivative is negative at a small strength and positive at a
-/// large one, so a root exists strictly inside.
-#[test]
-fn nested_prefix_shell_strengths_are_fixed_and_normalized_4291() {
-    let (t, _n, f) = nested_prefix_test_target();
-    let target = PsiSlice::full(t.len(), Some(f));
-    let build = || {
-        NestedPrefixPenalty::new(
-            target.clone(),
-            PenaltyTier::Psi,
-            vec![1_usize, 2, 4],
-            vec![0.7, 0.5, 0.3],
-            1e-3,
-        )
-        .expect("valid")
-    };
-    let fixed = build();
-    assert_eq!(fixed.rho_count(), 0);
-    assert!(fixed.rho_coordinate_domains().unwrap().is_empty());
-
-    assert!(
-        NestedPrefixPenalty::new(
-            target.clone(),
-            PenaltyTier::Psi,
-            vec![1_usize, 2, 4],
-            vec![0.7, 0.0, 0.3],
-            1e-3,
-        )
-        .is_err(),
-        "a zero shell weight is refused where it is written, not at fit setup"
-    );
-
-    let learnable = build()
-        .with_learnable_shells()
-        .expect("smoothed-L1 shells carry their own normalizer");
-    let low = learnable.grad_rho(t.view(), array![-8.0_f64, -8.0, -8.0].view());
-    let high = learnable.grad_rho(t.view(), array![8.0_f64, 8.0, 8.0].view());
-    for k in 0..3 {
-        assert!(
-            low[k] < 0.0,
-            "shell {k} derivative must be negative at a vanishing strength; got {}",
-            low[k]
-        );
-        assert!(
-            high[k] > 0.0,
-            "shell {k} derivative must be positive at a large strength; got {}",
-            high[k]
-        );
-    }
-}
-
 /// Central-difference `(value(t+ε)−value(t−ε))/2ε` per coordinate against the
 /// analytic `grad_target`: the single self-consistency check that pins "the
 /// gradient is the gradient of the value". Returns the worst absolute error.
@@ -3618,20 +3378,6 @@ fn decoder_incoherence_separability_semantics() {
     );
 }
 
-#[test]
-fn nested_prefix_rejects_non_monotone_prefixes() {
-    let target = PsiSlice::full(12, Some(4));
-    let err = NestedPrefixPenalty::new(
-        target,
-        PenaltyTier::Psi,
-        vec![2_usize, 2, 4],
-        vec![1.0, 1.0, 1.0],
-        1e-3,
-    )
-    .expect_err("non-strictly-increasing prefixes must error");
-    assert!(err.contains("strictly increasing"), "got: {err}");
-}
-
 /// The harmonic-roughness penalty is the graduated diagonal periodic-Gram form:
 /// `½·weight · Σ_r S[r mod K] · Σ_j target[r,j]²`, only on the harmonic rows.
 /// Value, gradient, and Hessian diagonal must be mutually consistent (grad is
@@ -4350,47 +4096,6 @@ fn orthogonality_derivatives_and_dense_hessian_match_central_differences() {
                 dense[[col, row]],
                 epsilon = 1e-12 * scale
             );
-        }
-    }
-}
-
-/// The nested-prefix Hessian diagonal had only a sign check. This pins the full
-/// FD Jacobian of `grad_target` against `diag(hessian_diag)`, so it also checks
-/// that the Hessian is exactly diagonal. The fixture has three shells, so the
-/// per-axis weights `W_i` take three distinct values, and it includes a zero entry.
-///
-/// Tolerance. The per-entry gradient is `W x / sqrt(x² + ε²)`. Its third
-/// derivative is `−3 W ε² (r² − 5x²) / r⁷`, bounded by `3 W / ε³` (at `x = 0`).
-/// With `ε = 0.3` and `W ≤ 0.7 e^{0.1} + 0.5 e^{−0.2} + 0.3 e^{0.3} ≈ 1.59`,
-/// that is `≈ 176`, so the `h = 1e-5` stencil error is at most about `3e-9`.
-/// The roundoff is `ε_mach · 1.6 / h ≈ 4e-11`. A `1e-7` tolerance leaves 30× margin.
-#[test]
-fn nested_prefix_hessian_diag_matches_finite_difference_of_gradient() {
-    let (t, _n, f) = nested_prefix_test_target();
-    let n = t.len();
-    let pen = NestedPrefixPenalty::new(
-        PsiSlice::full(n, Some(f)),
-        PenaltyTier::Psi,
-        vec![1_usize, 2, 4],
-        vec![0.7, 0.5, 0.3],
-        0.3,
-    )
-    .expect("valid nested-prefix penalty");
-    let rho = array![0.1_f64, -0.2, 0.3];
-    let diag = pen
-        .hessian_diag(t.view(), rho.view())
-        .expect("nested-prefix Hessian is diagonal");
-    let h = 1e-5;
-    for i in 0..n {
-        let mut tp = t.clone();
-        let mut tm = t.clone();
-        tp[i] += h;
-        tm[i] -= h;
-        let gp = pen.grad_target(tp.view(), rho.view());
-        let gm = pen.grad_target(tm.view(), rho.view());
-        for j in 0..n {
-            let expected = if i == j { diag[i] } else { 0.0 };
-            assert_abs_diff_eq!((gp[j] - gm[j]) / (2.0 * h), expected, epsilon = 1e-7);
         }
     }
 }

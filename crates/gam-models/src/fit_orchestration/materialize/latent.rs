@@ -1043,8 +1043,11 @@ pub(super) fn prepare_standard_latent_coord(
         ));
     }
     // This route evaluates the analytic penalties on the latent coordinates alone
-    // and installs no decoder jets, so an isometry penalty, a function of the
-    // decoder Jacobian, has no value here and is refused by name.
+    // and installs no decoder jets, so a penalty on the coefficients and one on
+    // the decoder Jacobian (isometry) have no value here and are refused by name.
+    analytic_penalties
+        .require_latent_targets()
+        .map_err(|reason| format!("latent '{}': {reason}", spec.target))?;
     analytic_penalties
         .isometry_evaluation_precondition(
             gam_terms::IsometryEvaluationOrder::Hessian,
