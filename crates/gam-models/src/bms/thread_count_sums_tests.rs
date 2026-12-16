@@ -15,7 +15,7 @@ const ROWS: usize = 8 * gam_linalg::pairwise_reduce::BASE_CHUNK;
 
 #[test]
 fn row_sums_of_a_flexible_fit_keep_their_bits_on_any_number_of_threads() {
-    let (mut family, fixture_states) = empirical_flex_fixture(3);
+    let (mut family, fixture_states) = empirical_flex_fixture(3, 0.32);
     let unit = |row: usize, step: f64| ((row as f64 + 0.5) * step).fract();
     let design = |step: f64| {
         Array2::from_shape_fn((ROWS, 2), |(row, column)| {
