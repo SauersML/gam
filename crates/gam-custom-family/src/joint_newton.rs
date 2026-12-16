@@ -8,7 +8,7 @@
 //!
 //! The block-diagonal trait-default assemblers (`exact_newton_joint_hessian_*`
 //! from exact blocks / working sets and the cross-block coupling probe) are
-//! single-sourced in `gam_model_api::families::custom_family::joint_newton_defaults`,
+//! single-sourced in `gam_problem::custom_family::joint_newton_defaults`,
 //! where the `CustomFamily` trait that consumes them lives.
 
 use super::*;

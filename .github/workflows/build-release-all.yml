@@ -2,10 +2,16 @@ name: Build and Release All
 
 on:
   schedule:
-    - cron: "41 */6 * * *"
+    - cron: "41 9 * * *"
   workflow_dispatch:
+    inputs:
+      publish:
+        # Off, and on the daily schedule: every platform is built, nothing is released.
+        description: 'Create a GitHub release, which install.sh then serves'
+        type: boolean
+        default: false
 
-# #2443/#2437: the every-2h schedule is the release-artifact record for the
+# #2443/#2437: the daily schedule is the release-artifact record for the
 # commit it ran on, so it is keyed on `github.sha` and never cancelled. Keyed on
 # `github.ref` with cancellation, any lane `workflow_dispatch` from `main` shares
 # the group and kills the scheduled build. Dispatches still supersede each other.
@@ -32,62 +38,31 @@ permissions:
   actions: read
 
 jobs:
-  # Throttle: skip this run if another run of THIS workflow started within
-  # the last 15 minutes and was NOT cancelled. Cancelled runs don't count
-  # — the next push should still produce a release.
-  gate:
+  changed:
+    uses: ./.github/workflows/changed-code-gate.yml
+    permissions:
+      actions: read
+      contents: read
+
+  cache-policy:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
-    outputs:
-      should_run: ${{ steps.check.outputs.should_run }}
     steps:
-      - name: Check recent non-cancelled runs
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          WORKFLOW_FILE: build-release-all.yml
-          SELF_RUN_ID: ${{ github.run_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cutoff=$(date -u -d '15 minutes ago' '+%Y-%m-%dT%H:%M:%SZ')
-          echo "Cutoff (UTC): $cutoff"
-          runs=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/${WORKFLOW_FILE}/runs?per_page=30" \
-            --jq '.workflow_runs[] | {id: .id, status: .status, conclusion: .conclusion, created_at: .created_at}')
-          echo "$runs"
-          conflict=$(echo "$runs" | jq -s --arg cutoff "$cutoff" --arg self "$SELF_RUN_ID" '
-            map(select(
-              (.id|tostring) != $self
-              and .created_at > $cutoff
-              and .conclusion != "cancelled"
-              and .status != "cancelled"
-            )) | length')
-          echo "Conflicting recent runs: $conflict"
-          if [[ "$conflict" -gt 0 ]]; then
-            echo "Another non-cancelled run started in the last 15 min — skipping."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@v5
-        if: steps.check.outputs.should_run == 'true'
-
       - name: Verify release-cache policy
-        if: steps.check.outputs.should_run == 'true'
         run: python3 -m unittest discover -s scripts/tests -p test_release_cache.py -v
 
   build:
-    needs: gate
-    if: needs.gate.outputs.should_run == 'true'
+    needs: cache-policy
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
       matrix:
         include:
-          # MacOS ARM (Apple Silicon) - GH Actions uses M1
-          - os: macos-14
+          # MacOS ARM (Apple Silicon)
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact_name: gam
             asset_name: gam-macos-arm64
@@ -201,8 +176,9 @@ jobs:
           # Keep rustup/cargo shims owned by the toolchain setup step. Caching
           # ~/.cargo/bin can restore macOS runner rustup-init stubs over them.
           cache-bin: false
-          # Preserve successful dependency work even if a later step fails.
-          cache-on-failure: true
+          # sccache holds the compiled dependencies. Six target directories took
+          # 3 GB of the repository's 10 GB cache.
+          cache-targets: false
 
       - name: Verify Rust toolchain
         shell: bash
@@ -263,6 +239,7 @@ jobs:
   release:
     name: Create Release
     needs: build
+    if: inputs.publish
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -3619,7 +3619,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
     let full_options = BlockwiseFitOptions::default();
     let subsample_options = BlockwiseFitOptions {
         outer_score_subsample: Some(Arc::new(
-            gam_model_api::OuterScoreSubsample::from_uniform_inclusion_mask(vec![0], 2, 4313),
+            gam_problem::outer_subsample::OuterScoreSubsample::from_uniform_inclusion_mask(vec![0], 2, 4313),
         )),
         ..BlockwiseFitOptions::default()
     };
@@ -5351,7 +5351,7 @@ pub(crate) fn default_rotated_second_information_hook_rotates_the_materialized_a
             .joint_jeffreys_information_second_directional_all_axes_with_specs(&states, &specs, direction)
             .expect("materialized second information derivative")
             .expect("materialized second information derivative present");
-        let expected = gam_model_api::jeffreys_rotated_axis_rows(&axes, basis.view())
+        let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&axes, basis.view())
             .expect("rotated materialized axes");
         let actual = rotated[index].as_ref().expect("one row set per direction");
         assert_eq!(actual.dim(), expected.dim(), "direction {index}");

@@ -3482,12 +3482,10 @@ dependencies = [
  "ad_trait",
  "approx",
  "autodiff",
- "clap",
  "criterion",
  "csv",
  "cudarc",
  "faer",
- "gam-config",
  "gam-data",
  "gam-event-history",
  "gam-geometry",
@@ -3499,10 +3497,8 @@ dependencies = [
  "gam-models",
  "gam-predict",
  "gam-problem",
- "gam-report",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3520,7 +3516,6 @@ dependencies = [
  "serde_json",
  "statrs 0.19.0",
  "tempfile",
- "wide 1.5.0",
 ]
 
 [[package]]
@@ -3541,8 +3536,8 @@ dependencies = [
  "gam-build-identity",
  "gam-data",
  "gam-math",
- "gam-model-api",
  "gam-predict",
+ "gam-problem",
  "gam-runtime",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3559,21 +3554,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-config"
-version = "0.3.157"
-dependencies = [
- "gam-gpu",
- "gam-inference",
- "gam-models",
- "gam-problem",
- "gam-solve",
- "gam-workspace-hack",
- "ndarray 0.17.2",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "gam-custom-family"
 version = "0.3.157"
 dependencies = [
@@ -3581,11 +3561,9 @@ dependencies = [
  "faer",
  "gam-identifiability",
  "gam-linalg",
- "gam-model-api",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-workspace-hack",
  "log",
@@ -3600,8 +3578,8 @@ version = "0.3.157"
 dependencies = [
  "arrow",
  "csv",
+ "gam-problem",
  "gam-runtime",
- "gam-spec",
  "gam-workspace-hack",
  "log",
  "ndarray 0.17.2",
@@ -3620,7 +3598,6 @@ dependencies = [
  "gam-data",
  "gam-linalg",
  "gam-math",
- "gam-model-api",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
@@ -3766,39 +3743,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-model-api"
-version = "0.3.157"
-dependencies = [
- "gam-linalg",
- "gam-problem",
- "gam-runtime",
- "gam-workspace-hack",
- "ndarray 0.17.2",
- "rayon",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
-]
-
-[[package]]
-name = "gam-model-kernels"
-version = "0.3.157"
-dependencies = [
- "gam-linalg",
- "gam-math",
- "gam-problem",
- "gam-runtime",
- "gam-solve",
- "gam-spec",
- "gam-workspace-hack",
- "libm",
- "ndarray 0.17.2",
- "opt",
- "smallvec",
- "wide 1.5.0",
-]
-
-[[package]]
 name = "gam-models"
 version = "0.3.157"
 dependencies = [
@@ -3815,15 +3759,11 @@ dependencies = [
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-model-api",
- "gam-model-kernels",
  "gam-predict",
  "gam-problem",
- "gam-report",
  "gam-row-macros",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3841,6 +3781,7 @@ dependencies = [
  "statrs 0.19.0",
  "tempfile",
  "thiserror 2.0.19",
+ "wide 1.5.0",
 ]
 
 [[package]]
@@ -3849,18 +3790,15 @@ version = "0.3.157"
 dependencies = [
  "csv",
  "faer",
- "gam-config",
  "gam-data",
  "gam-geometry",
  "gam-inference",
  "gam-linalg",
  "gam-math",
- "gam-model-kernels",
  "gam-models",
  "gam-problem",
  "gam-runtime",
  "gam-solve",
- "gam-spec",
  "gam-terms",
  "gam-test-support",
  "gam-workspace-hack",
@@ -3881,7 +3819,6 @@ dependencies = [
  "gam-geometry",
  "gam-linalg",
  "gam-runtime",
- "gam-spec",
  "gam-workspace-hack",
  "ndarray 0.17.2",
  "opt",
@@ -3901,8 +3838,8 @@ dependencies = [
  "gam",
  "gam-build-identity",
  "gam-math",
- "gam-model-api",
  "gam-predict",
+ "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
  "log",
@@ -3913,14 +3850,6 @@ dependencies = [
  "rand_distr 0.6.0",
  "rayon",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gam-report"
-version = "0.3.157"
-dependencies = [
- "gam-workspace-hack",
  "serde_json",
 ]
 
@@ -3965,10 +3894,8 @@ dependencies = [
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-model-api",
  "gam-problem",
  "gam-runtime",
- "gam-spec",
  "gam-terms",
  "gam-workspace-hack",
  "log",
@@ -3982,16 +3909,6 @@ dependencies = [
  "serde_json",
  "statrs 0.19.0",
  "tempfile",
-]
-
-[[package]]
-name = "gam-spec"
-version = "0.3.157"
-dependencies = [
- "gam-workspace-hack",
- "ndarray 0.17.2",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4009,7 +3926,6 @@ dependencies = [
  "gam-math",
  "gam-problem",
  "gam-runtime",
- "gam-spec",
  "gam-workspace-hack",
  "log",
  "memmap2",
@@ -4225,12 +4141,11 @@ dependencies = [
 [[package]]
 name = "general-mcmc"
 version = "0.10.1"
-source = "git+https://github.com/SauersML/general-mcmc.git?rev=c6e415dc8fd7f0f88e191173688f418b176507ad#c6e415dc8fd7f0f88e191173688f418b176507ad"
+source = "git+https://github.com/SauersML/general-mcmc.git?rev=58eecbda6f7f0435d749b390dfd129d3e4879fee#58eecbda6f7f0435d749b390dfd129d3e4879fee"
 dependencies = [
  "burn",
  "indicatif",
  "ndarray 0.17.2",
- "ndarray-stats",
  "num-traits",
  "rand 0.9.5",
  "rand_distr 0.5.1",
@@ -5987,21 +5902,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ndarray-stats"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17ebbe97acce52d06aebed4cd4a87c0941f4b2519b59b82b4feb5bd0ce003dfd"
-dependencies = [
- "indexmap 2.14.0",
- "itertools 0.13.0",
- "ndarray 0.16.1",
- "noisy_float",
- "num-integer",
- "num-traits",
- "rand 0.8.7",
-]
-
-[[package]]
 name = "ndk-sys"
 version = "0.6.0+11769913"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6036,15 +5936,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "noisy_float"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c16843be85dd410c6a12251c4eca0dd1d3ee8c5725f746c4d5e0fdcec0a864b2"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]

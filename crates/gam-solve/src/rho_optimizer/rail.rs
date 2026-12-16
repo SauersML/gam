@@ -170,7 +170,7 @@ pub(crate) fn rail_test_summary(
 /// Smoothing coordinates (leading ρ block) railed against the outer box.
 ///
 /// This is the **report**. `OuterCriterionCertificate::lambdas_railed` indexes
-/// *smoothing parameters*, and every consumer reads it that way — gam-report's
+/// *smoothing parameters*, and every consumer reads it that way — gam_models::report's
 /// "λ railed" warning, the pyffi certificate surface, `is_clean`. It is
 /// deliberately NOT the set the certificate reasons with; see
 /// [`certificate_railed_coordinates`].

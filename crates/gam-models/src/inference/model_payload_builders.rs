@@ -1628,6 +1628,42 @@ fn fit_formula_to_payload_here(
     Ok(payload)
 }
 
+/// Fit a standard formula on its provisioned default bases, with the realized design its
+/// saved model predicts through.
+///
+/// For a caller that fits its own coefficients on a scalar model's design. No resolution
+/// loop grows a basis from this fit's response, and no scan or cascade route replaces the
+/// finite design. The rows of `dataset` are fitted as given
+/// ([`crate::fit_orchestration::drop_zero_weight_rows`] is the caller's).
+pub fn fit_provisioned_standard_formula(
+    formula: String,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+) -> Result<(TermCollectionDesign, FittedModelPayload), WorkflowError> {
+    let not_standard = || WorkflowError::SchemaMismatch {
+        reason: "expected a standard formula model".to_string(),
+    };
+    gam_runtime::parallel::install(|| {
+        let materialized = materialize(&formula, dataset, fit_config)?;
+        let request @ FitRequest::Standard(_) = materialized.request else {
+            return Err(not_standard());
+        };
+        let FitResult::Standard(result) = fit_model(request)? else {
+            return Err(not_standard());
+        };
+        let design = result.design.clone();
+        let mut payload = assemble_standard_payload(StandardPayloadInputs {
+            formula,
+            dataset,
+            fit_config,
+            result,
+        })?;
+        payload.unidentified_scalar_terms = materialized.unidentified_scalar_terms;
+        apply_request_metadata(&mut payload, fit_config, materialized.inference_notes);
+        Ok((design, payload))
+    })
+}
+
 fn fit_expanded_formula_to_payload(
     formula: String,
     dataset: &EncodedDataset,
@@ -2022,16 +2058,16 @@ fn fit_expanded_formula_to_payload(
             None => return Err(warm_start_route_refused("this fit's route")),
             // A point that was used is what the caller asked for; one that was
             // not is a fit that differs from the request.
-            Some(gam_model_api::WarmStartOutcome::Resumed) => inference_notes.inform(
+            Some(gam_problem::custom_family::WarmStartOutcome::Resumed) => inference_notes.inform(
                 "warm_start_from: resumed from the model's certified point (same inputs)"
                     .to_string(),
             ),
-            Some(gam_model_api::WarmStartOutcome::JoinedMultistart) => inference_notes.inform(
+            Some(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart) => inference_notes.inform(
                 "warm_start_from: the model's certified point joined the multistart as one \
                  more seed (other inputs)"
                     .to_string(),
             ),
-            Some(gam_model_api::WarmStartOutcome::NotUsed(reason)) => inference_notes.advise(
+            Some(gam_problem::custom_family::WarmStartOutcome::NotUsed(reason)) => inference_notes.advise(
                 format!("warm_start_from: the model's certified point was not used: {reason}"),
             ),
         }
