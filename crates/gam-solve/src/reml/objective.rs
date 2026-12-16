@@ -229,40 +229,15 @@ impl<'a> RemlState<'a> {
                 t_eval_start.elapsed().as_secs_f64() * 1000.0
             );
             // Out-of-support ρ saturates the prior to `+∞` (never `−∞`/`NaN`,
-            // since the configured prior's Saturate policy folds to `+∞`); return
-            // the `+∞` retreat signal explicitly to match the `obtain_eval_bundle`
-            // failure paths below that also return `f64::INFINITY` on an
-            // infeasible step.
+            // since the configured prior's Saturate policy folds to `+∞`).
             return Ok(f64::INFINITY);
         }
         let t_pirls = std::time::Instant::now();
-        let bundle = match self.obtain_outer_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(EstimationError::InnerSolveUnresolvedAtRho { context }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                // The penalized object did not resolve HERE; a heavier penalty
-                // can resolve it, so the point is priced at +inf and the search
-                // steps away. A lambda-free failure no longer reaches this arm
-                // (#4468): it is not a fact about this rho and is returned.
-                log::trace!(
-                    "the penalized inner solve did not resolve at this rho ({context}); \
-                     returning +inf cost to retreat."
-                );
-                return Ok(f64::INFINITY);
-            }
-            Err(EstimationError::PerfectSeparationDetected { .. })
-            | Err(EstimationError::PirlsDidNotConverge { .. }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                log::trace!(
-                    "P-IRLS separation/non-convergence at current rho; returning +inf cost to retreat."
-                );
-                return Ok(f64::INFINITY);
-            }
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
+        // A point whose inner solve is refused leaves as that refusal: the search reads
+        // from its variant whether another rho can do better, and the reason gets out.
+        let bundle = self
+            .obtain_outer_eval_bundle(p)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
         let pirls_ms = t_pirls.elapsed().as_secs_f64() * 1000.0;
         // #2465 instance 4: the backend label never travels alone. #2449
         // tabulated `backend DenseSpectral` from THIS line on both sides of a
@@ -2749,19 +2724,9 @@ impl<'a> RemlState<'a> {
         &self,
         p: &Array1<f64>,
     ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = match self.obtain_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(EstimationError::InnerSolveUnresolvedAtRho { context }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(EstimationError::RemlOptimizationFailed(format!(
-                    "the penalized inner solve did not resolve during EFS evaluation ({context})"
-                )));
-            }
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
+        let bundle = self
+            .obtain_eval_bundle(p)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
         self.evaluate_efs(p, &bundle, Vec::new())
     }
@@ -2772,20 +2737,9 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         hyper_dirs: &[crate::estimate::reml::DirectionalHyperParam],
     ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = match self.obtain_eval_bundle(rho) {
-            Ok(bundle) => bundle,
-            Err(EstimationError::InnerSolveUnresolvedAtRho { context }) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(EstimationError::RemlOptimizationFailed(format!(
-                    "the penalized inner solve did not resolve during psi-ext EFS \
-                     evaluation ({context})"
-                )));
-            }
-            Err(e) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(e);
-            }
-        };
+        let bundle = self
+            .obtain_eval_bundle(rho)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
         let ext_coords = if !hyper_dirs.is_empty() {
             if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
@@ -2948,21 +2902,9 @@ impl<'a> RemlState<'a> {
         }
 
         let t_pirls = std::time::Instant::now();
-        let bundle = match self.obtain_outer_eval_bundle(p) {
-            Ok(bundle) => bundle,
-            Err(err) if err.is_inner_solve_retreat() => {
-                self.cache_manager.invalidate_eval_bundle();
-                log::trace!(
-                    "P-IRLS inner-solve retreat at current rho ({}); returning infeasible outer eval.",
-                    err
-                );
-                return Ok(OuterEval::infeasible(p.len()));
-            }
-            Err(err) => {
-                self.cache_manager.invalidate_eval_bundle();
-                return Err(err);
-            }
-        };
+        let bundle = self
+            .obtain_outer_eval_bundle(p)
+            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
         // Genuinely value-only fulfilment (#979). A `Value` request never needs
         // the outer gradient. The inner solve above (`obtain_outer_eval_bundle`) has
