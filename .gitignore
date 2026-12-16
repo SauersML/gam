@@ -11,10 +11,8 @@ libbuild.rmeta
 /*.png
 __pycache__/
 bench/**/__pycache__/
-benchmarks/**/__pycache__/
 tests/**/__pycache__/
 tests/bench_tools/*.joblib
-benchmarks/results.cv_*.json
 AGENTS.md
 RELEASING.md
 rustfmt.toml
@@ -26,53 +24,12 @@ rustfmt.toml
 /repro*.py
 /rs.py
 /build_*.log
-benchmarks/results.*.local.json
-benchmarks/results.*.debug.json
-benchmarks/results.*.fair.json
-benchmarks/results*.json
-benchmarks/*.png
-benchmarks/*_fitted.csv
-benchmarks/datasets/hgdp_1kg_pc_data.tsv
 bench/datasets/hgdp_1kg_pc_data.tsv
-# Bench runtime outputs
-bench/runtime/
-bench/results*.json
-bench/results-shards/*.json
-bench/results-shards/*.log
-bench/*_rust_fitted.csv
-bench/**/*_rust_fitted.csv
-bench/gam_bench_rust_cv_*/
-bench/gam_bench_*/
-bench/codex_*/
-bench/_profile*
-bench/**/_profile*
-bench/artifacts/
-bench/native_surv_dbg_*/
-bench/tmp_*.csv
-bench/tmp_*.model.json
-bench/tmp_debug/
-bench/tmp_profile_*/
-bench/dbg_surv_*/
-bench/ab_*/
-bench/diagf_*/
-bench/debug*_model.json
-bench/scenarios.*.json
-bench/fuzz_results*.jsonl
-bench/*results*.json
-bench/**/results*.json
-bench/**/results.json
-bench/**/RESULTS*.md
-bench/**/RESULTS*
+# Benchmark outputs
+speed.jsonl
 scripts/__pycache__/
-scripts/latest_benchmark_summary.md
 scripts/codex_nightrun.sh
 *.png
-bench/aniso_demo/
-bench/aniso_demo/*.png
-bench/aniso_demo/data.csv
-bench/aniso_demo/fit_*.log
-bench/aniso_demo/model_*.json
-bench/aniso_demo/pred_*.csv
 !docs/images/*.png
 src/rust_digest.txt
 
@@ -82,8 +39,6 @@ src/rust_digest.txt
 # macOS metadata
 .DS_Store
 
-# local benchmark plots
-bench/plots/
 
 # local scratch / profiling outputs
 tmp/
@@ -92,25 +47,8 @@ tmp_cont_cv*/
 tmp_continuous_order_repro/
 diff.txt
 .tmp_run53_artifacts/
-bench/figures.zip
 run53_duchon_matern_results.txt
 scripts/rust_digest.txt
-bench/direct_fold3_model.json
-bench/direct_fold3_model_noadapt.json
-bench/baselines/*.json
-bench/single_split_geo_disease_eas_duchon_k4_downsample300x.json
-bench/biobank_scale/
-bench/margslope_plain/runs/
-bench/margslope_smoke/runs/
-bench/gam_bench_*/
-bench/results-shards/
-bench/us48_debug_after_fix/
-bench/us48_debug_artifacts/
-bench/us48_debug_artifacts_after/
-bench/us48_debug_artifacts_logsigma/
-bench/us48_debug_final/
-bench/us48_scale_experiment/
-bench/biobank_scale/*/
 rust_digest.txt
 
 # Python virtual environments

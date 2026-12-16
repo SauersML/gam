@@ -29,11 +29,12 @@ on:
       # without waiting on the multi-hour Rust suite in test.yml.
       - "tests/**"
       - "gamfit/**"
-      # The gamfit-vs-pyGAM harness: its smoke test runs in the bench step.
-      - "bench/pygam_compare/**"
-      # The p-value calibration harness (it reuses pygam_compare's runner); its
-      # CI plan runs in the same bench step.
+      # The speed benchmark, the convergence fuzzer and the p-value calibration:
+      # their tests run in the bench step.
+      - "bench/speed/**"
+      - "bench/convergence_fuzz/**"
       - "bench/pvalue_calibration/**"
+      - "bench/isolated.py"
       - "src/inference/model.rs"
       - "src/inference/predict/mod.rs"
       - "src/inference/predict/standard.rs"
@@ -223,7 +224,7 @@ jobs:
       - name: Install bench-only requirements into an isolated venv (pyGAM)
         id: bench-venv
         if: ${{ !cancelled() && steps.extension.outcome == 'success' && steps.test-extras.outcome == 'success' }}
-        # bench/pygam_compare's smoke test runs real pyGAM fits, so pyGAM must be
+        # The speed benchmark's smoke test runs real pyGAM fits, so pyGAM must be
         # installed; it is a bench-only dependency (never a gamfit runtime dep).
         # A --system-site-packages venv sees the gamfit wheel and the test extras
         # but keeps pyGAM's `scipy<1.17` pin out of the interpreter the full
@@ -233,15 +234,14 @@ jobs:
         run: |
           set -euo pipefail
           python -m venv --system-site-packages bench-venv
-          bench-venv/bin/python -m pip install -r "$GITHUB_WORKSPACE/bench/pygam_compare/requirements.txt"
+          bench-venv/bin/python -m pip install -r "$GITHUB_WORKSPACE/bench/requirements.txt"
 
       - name: Run bench-package Python tests (#1512 orphans)
         if: ${{ !cancelled() && steps.extension.outcome == 'success' && steps.test-extras.outcome == 'success' && steps.bench-venv.outcome == 'success' }}
-        # `bench/` holds pytest files of its own (the gamfit-vs-pyGAM harness
-        # smoke test in bench/pygam_compare, which is why this step runs on the
-        # bench venv above). `pyproject.toml` sets `testpaths = ["tests"]` and
-        # both directory-level steps pass an explicit `tests/` target, so they
-        # run only here (#1512).
+        # `pyproject.toml` sets `testpaths = ["tests"]`, and both directory-level
+        # steps pass an explicit `tests/` target, so the tests in `bench/` need this
+        # step of their own (#1512). tests/test_ci_no_orphan_python_tests_1512.py
+        # requires a step that covers the directory.
         #
         # A DIRECTORY target, not a list of filenames: naming files is what
         # produced the orphans in the first place, and the guard now requires a
