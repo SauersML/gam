@@ -811,10 +811,10 @@ enum NewtonProbe {
     /// The full Newton step moves `L` by no more than the band it is computed to: the sites are at
     /// the EP fixed point to `L`'s resolution. The stepped sites, closer to it still, and that move.
     Settled { tau: Array1<f64>, nu: Array1<f64>, part: GaussianPart, value_motion: f64 },
-    /// A step along the Newton direction lowered the EP map's residual; EP continues from it.
+    /// A step along the Newton direction lowered the EP map's residual.
     Stepped { tau: Array1<f64>, nu: Array1<f64>, part: GaussianPart },
     /// No step along the Newton direction lowered the residual before its move fell under every
-    /// site's rounding, or the linearization is not available here; EP continues its sweeps.
+    /// site's rounding, or the linearization is not available here.
     Unavailable,
 }
 
@@ -865,7 +865,9 @@ fn scaled_residual(update: &Array1<f64>, sites: &Array1<f64>, units: &Array1<f64
 /// stationary there, so `L(s + d) − L(s)` is `L(s)`'s own error to second order: once it is within
 /// the band `L` is computed to, nothing a further step resolves is left. Otherwise the step is
 /// taken, halved until the map's residual falls, and never below the sites' rounding, where no
-/// representable move is left to make.
+/// representable move is left to make. The linearization promises a share `t` of the step the fall
+/// of the residual `r` to `(1 − t)r`; half of that fall is asked for, so that a run of these steps
+/// ends.
 fn newton_probe(
     mode: &ModeSites<'_>,
     tau: &Array1<f64>,
@@ -923,7 +925,7 @@ fn newton_probe(
                     });
                 }
             }
-            if scaled_residual(&trial_update, &trial, &trial_units) < current {
+            if scaled_residual(&trial_update, &trial, &trial_units) <= (1.0 - 0.5 * length) * current {
                 return Ok(NewtonProbe::Stepped { tau: trial_tau, nu: trial_nu, part: trial_part });
             }
         }
@@ -1103,7 +1105,16 @@ impl ConeLaplace {
         // `Λ⁻¹` and reads each cavity through two length-`p` products, which the `p²` already
         // counts.
         let growth = accumulation_growth(p * p + 4 * q * q + 8 * q);
-        let band_of = |magnitude: f64| growth * magnitude;
+        // `L` and the band it is computed to. It is formed from fixed sites to within its terms'
+        // accumulated rounding, and through `Λ`'s Cholesky to within that factorization's forward
+        // error, which `Λ`'s conditioning amplifies (gam#4573).
+        let price = |part: &GaussianPart, tau: &Array1<f64>, nu: &Array1<f64>, sweep: usize| {
+            let (share, magnitude) = share_and_magnitude(part, &slack, tau, nu, sweep)?;
+            Ok::<_, ConeLaplaceRefusal>((
+                0.5 * part.log_det + share,
+                growth * (magnitude + 0.5 * part.log_det.abs()) + part.value_forward_error,
+            ))
+        };
         let mut part = gaussian_part(precision_m, gradient, &rows, &slack, &tau, &nu, 0)?;
         let mut previous_step = f64::INFINITY;
         let mut fraction = 1.0_f64;
@@ -1165,12 +1176,7 @@ impl ConeLaplace {
             if !step.is_finite() {
                 return Err(ConeLaplaceRefusal::NonFinite { what: "EP site update" });
             }
-            let (share, share_magnitude) = share_and_magnitude(&part, &slack, &tau, &nu, sweeps)?;
-            let mut value = 0.5 * part.log_det + share;
-            // `L` is formed from fixed sites to within its terms' accumulated rounding, and through
-            // `Λ`'s Cholesky to within that factorization's forward error, which `Λ`'s conditioning
-            // amplifies (gam#4573).
-            let mut band = band_of(share_magnitude + 0.5 * part.log_det.abs()) + part.value_forward_error;
+            let (mut value, mut band) = price(&part, &tau, &nu, sweeps)?;
             let mut settled = step <= 1.0;
             // The sweeps stopped contracting. A damped sweep's change in `L` says nothing about how
             // far the sites are from their fixed point, since `L` is stationary there, so the
@@ -1178,31 +1184,31 @@ impl ConeLaplace {
             // first-order displacement to the fixed point, and `L(s + d) − L(s)` is `L`'s error at
             // `s` to second order ([`newton_probe`]). Where that is within the band `L` is computed
             // to, the sites are at the fixed point to `L`'s own resolution; otherwise the Newton step,
-            // shortened until the EP map's residual falls, carries EP toward it (gam#3257).
+            // shortened until the EP map's residual falls, carries EP toward it (gam#3257). From there
+            // only Newton steps follow: a sweep that does not contract throws back what the step
+            // gained, and the two can alternate forever.
             if !settled && !(step < previous_step) {
                 let mode_sites =
                     ModeSites { precision_m, gradient, rows: &rows, slack: &slack, growth, sweep: sweeps };
-                match newton_probe(&mode_sites, &tau, &nu, &part, value, band)? {
-                    NewtonProbe::Settled { tau: next_tau, nu: next_nu, part: next_part, value_motion } => {
-                        let (next_share, next_magnitude) =
-                            share_and_magnitude(&next_part, &slack, &next_tau, &next_nu, sweeps)?;
-                        tau = next_tau;
-                        nu = next_nu;
-                        part = next_part;
-                        value = 0.5 * part.log_det + next_share;
-                        band = band_of(next_magnitude + 0.5 * part.log_det.abs())
-                            + part.value_forward_error
-                            + value_motion;
-                        settled = true;
+                let mut stepped = false;
+                while !settled {
+                    match newton_probe(&mode_sites, &tau, &nu, &part, value, band)? {
+                        NewtonProbe::Settled { tau: next_tau, nu: next_nu, part: next_part, value_motion } => {
+                            (tau, nu, part) = (next_tau, next_nu, next_part);
+                            (value, band) = price(&part, &tau, &nu, sweeps)?;
+                            band += value_motion;
+                            settled = true;
+                        }
+                        NewtonProbe::Stepped { tau: next_tau, nu: next_nu, part: next_part } => {
+                            (tau, nu, part) = (next_tau, next_nu, next_part);
+                            (value, band) = price(&part, &tau, &nu, sweeps)?;
+                            stepped = true;
+                        }
+                        NewtonProbe::Unavailable if stepped => {
+                            return Err(ConeLaplaceRefusal::NotContracting { sweeps, fraction, step });
+                        }
+                        NewtonProbe::Unavailable => break,
                     }
-                    NewtonProbe::Stepped { tau: next_tau, nu: next_nu, part: next_part } => {
-                        tau = next_tau;
-                        nu = next_nu;
-                        part = next_part;
-                        previous_step = f64::INFINITY;
-                        continue;
-                    }
-                    NewtonProbe::Unavailable => {}
                 }
             }
             if settled {
@@ -1905,6 +1911,41 @@ mod tests {
                 term.value(),
                 term.value_band()
             );
+        }
+    }
+
+    /// Correlated rows on which a Newton step and the sweeps after it undo each other: EP must end,
+    /// with a term or a refusal. The mode is zero, so the bounds are the slacks negated.
+    #[test]
+    fn ep_ends_where_its_sweeps_undo_its_newton_steps() {
+        for (precision, gradient, rows, bounds) in [
+            (
+                array![[1.3415593776003112, 0.14829966000563122, 0.5350165395455658], [0.14829966000563122, 0.4149915544075056, -0.01875649684855588], [0.5350165395455658, -0.01875649684855588, -0.729467804374818]],
+                array![0.19017360732093982, 0.05698728710977458, 2.5440200529074968],
+                array![[0.07452660482951916, 0.022332589083032452, 0.9969689266157864], [0.05829169560302411, 0.03039349530516377, 0.9978368171534159]],
+                array![0.0, -0.001296490298842633],
+            ),
+            (
+                array![[1.8658341858224203, -6.9481133493279525, -1.461031315078989], [-6.9481133493279525, 4.2391341255789765, 2.7275347498968556], [-1.461031315078989, 2.7275347498968556, 0.8425704169925676]],
+                array![-3.232371567540496, -4.670767165769497, 0.5039204125128751],
+                array![[-0.5668365478659437, -0.8190771020006538, 0.08836871042190352], [-0.45022112068173825, -0.8929163613456989, 0.0011463565052229065], [-0.47124402753729916, -0.8786263326949156, 0.07710274966243888], [-0.48218215973027817, -0.8692073094967331, 0.10944870010783572], [-0.5602012283678981, -0.8265022942790221, 0.05539441566268909]],
+                array![0.0, -0.2117062693709335, -2.1935135718886287, -0.012511289445922393, -2.3961397056590283],
+            ),
+            (
+                array![[-4.856629773604722]],
+                array![5.5512998484338105],
+                array![[1.0], [1.0]],
+                array![0.0, -0.0021246788282424708],
+            ),
+        ] {
+            let beta = Array1::<f64>::zeros(gradient.len());
+            match ConeLaplace::evaluate(&rows, &bounds, &beta, &gradient, &precision) {
+                Ok(term) => assert!(term.value().is_finite() && term.value_band().is_finite()),
+                Err(refusal) => assert!(
+                    matches!(refusal, ConeLaplaceRefusal::NotContracting { .. }),
+                    "{refusal}"
+                ),
+            }
         }
     }
 
