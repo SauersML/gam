@@ -400,49 +400,74 @@ mod descending_ray_reading_4592_tests {
 
     /// Two readings of one convex solve, sixteen cycles apart. The trust radius cut half of the
     /// steps between them, and the residual hardly moved. By the residual the solve would need
-    /// 1,188 more cycles, by the decrement 60. A decrement that stands still is no progress,
-    /// whatever the residual does: so it is on `−log β`, which has no mode.
+    /// 1,188 more cycles, by the decrement 60.
     #[test]
     fn a_falling_decrement_is_progress_while_the_residual_stands_still_4592() {
         let now = [1.703e3, 1.142, 5.552];
         let targets = [1.704e-3, 1.947e-6, 6.447e-5];
         assert!(!contracts_too_slowly(&[2.051e3, 40.68, 17.35], &now, &targets, 1150));
-        assert!(contracts_too_slowly(&[2.051e9, now[1], now[2]], &now, &targets, 1150));
+        assert!(contracts_too_slowly(&[2.051e3, now[1], now[2]], &now, &targets, 1150));
     }
 
-    /// Newton on `n·h + ½S·exp(−2h)`, the log scale of `n` residuals, from far
-    /// below the scale: the gradient falls by `e²` per cycle for longer than a
-    /// window before the root is near. That is progress, a flat gradient is not.
-    #[test]
-    fn a_falling_gradient_is_progress_while_its_target_falls_with_it() {
-        let (n, inner_tol, budget) = (200.0_f64, 1.0e-6, 64);
-        let square_sum = n * 1.0e10;
-        let mut h = 0.0_f64;
+    /// Newton in one coefficient from `start`, on the value, gradient and curvature that `at` gives.
+    /// `Ok` is the cycle that reaches the mode, `Err` the one at which the solve is refused.
+    fn newton(start: f64, at: impl Fn(f64) -> [f64; 3]) -> Result<usize, usize> {
+        let budget = 64;
+        let mut beta = start;
         let mut readings = Vec::new();
         for cycle in 0..budget {
-            let tail = square_sum * (-2.0 * h).exp();
-            let (gradient, curvature) = (n - tail, 2.0 * tail);
+            let [value, gradient, curvature] = at(beta);
             let reading = [gradient.abs(), gradient * gradient / curvature, 0.0];
-            let targets = [
-                inner_tol * (1.0 + gradient.abs()),
-                f64::EPSILON * (n * h + 0.5 * tail),
-                0.0,
-            ];
+            let targets =
+                [1.0e-6 * (1.0 + gradient.abs()), f64::EPSILON * (1.0 + value.abs()), 0.0];
             if certificate_distance(&reading, &targets) <= 1.0 {
-                assert!(cycle > RATE_WINDOW, "the solve must outlast one window");
-                return;
+                return Ok(cycle);
             }
             readings.push(reading);
-            if let Some(start) = cycle.checked_sub(RATE_WINDOW) {
-                assert!(
-                    !contracts_too_slowly(&readings[start], &reading, &targets, budget - cycle),
-                    "stopped at cycle {cycle}"
-                );
-                assert!(contracts_too_slowly(&reading, &reading, &targets, budget - cycle));
+            let remaining = budget - cycle;
+            assert!(contracts_too_slowly(&reading, &reading, &targets, remaining), "flat");
+            if let Some(start) = cycle.checked_sub(RATE_WINDOW)
+                && contracts_too_slowly(&readings[start], &reading, &targets, remaining)
+            {
+                return Err(cycle);
             }
-            h -= gradient / curvature;
+            beta -= gradient / curvature;
         }
-        panic!("Newton did not converge");
+        panic!("Newton neither converged nor was refused");
+    }
+
+    /// The log scale `h` of `n` residuals, `n·h + ½S·exp(−2h)`, from far below the scale: the
+    /// gradient falls by `e²` per cycle for longer than a window before the root is near. That is
+    /// progress, a flat gradient is not.
+    #[test]
+    fn a_falling_gradient_is_progress_while_its_target_falls_with_it() {
+        let (n, square_sum) = (200.0_f64, 200.0e10);
+        let log_scale = |h: f64| {
+            let tail = square_sum * (-2.0 * h).exp();
+            [n * h + 0.5 * tail, n - tail, 2.0 * tail]
+        };
+        assert!(newton(0.0, log_scale).is_ok_and(|cycle| cycle > RATE_WINDOW));
+    }
+
+    /// On `−n·log β + ½sβ²` Newton doubles a small `β` each cycle. The gradient halves, and the
+    /// decrement stays at `n` until the mode `√(n/s)` is near. Without the penalty there is no
+    /// mode, and the decrement alone is left once the gradient is within its target.
+    #[test]
+    fn a_falling_gradient_is_progress_while_the_decrement_stands_still() {
+        let logarithm = |n: f64, s: f64| {
+            move |beta: f64| {
+                [
+                    0.5 * s * beta * beta - n * beta.ln(),
+                    s * beta - n / beta,
+                    s + n / (beta * beta),
+                ]
+            }
+        };
+        for (n, start) in [(1.0, 1.0e-6), (1.0, 1.0e-8), (200.0, 1.0e-6)] {
+            let end = newton(start, logarithm(n, 1.0));
+            assert!(end.is_ok_and(|cycle| cycle > RATE_WINDOW), "n={n} from {start:e}: {end:?}");
+        }
+        assert_eq!(newton(1.0, logarithm(1.0, 0.0)), Err(20));
     }
 }
 
@@ -499,44 +524,42 @@ fn excess(value: f64, bound: f64) -> f64 {
     }
 }
 
-/// How far `[residual, decrement, weakly identified decrement]` is above the targets
-/// that certify a mode, at least one. A decrement is quadratic in the residual.
-fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
-    let decrements = excess(reading[1], targets[1]).max(excess(reading[2], targets[2]));
-    excess(reading[0], targets[0]).max(decrements.sqrt())
+/// How far the residual and the larger decrement of `[residual, decrement, weakly identified
+/// decrement]` are above the targets that certify a mode, each at least one. A decrement is
+/// quadratic in the residual.
+fn excesses(reading: &[f64; 3], targets: &[f64; 3]) -> [f64; 2] {
+    let decrement = excess(reading[1], targets[1]).max(excess(reading[2], targets[2]));
+    [excess(reading[0], targets[0]), decrement.sqrt()]
 }
 
-/// How far the solve was from `targets` at `oldest` and is at `reading`, each at least one.
-///
-/// The decrements estimate what the objective still has to lose, so they measure the way until
-/// they are within target, and the residual measures the rest. Far from a mode the residual can
-/// stand still while the decrement falls fortyfold (#4592).
-fn remaining_distances(oldest: &[f64; 3], reading: &[f64; 3], targets: &[f64; 3]) -> (f64, f64) {
-    let decrement = |at: &[f64; 3]| excess(at[1], targets[1]).max(excess(at[2], targets[2])).sqrt();
-    let now = decrement(reading);
-    if now > 1.0 {
-        (decrement(oldest), now)
-    } else {
-        (excess(oldest[0], targets[0]), excess(reading[0], targets[0]))
-    }
+/// The larger of the two [`excesses`].
+fn certificate_distance(reading: &[f64; 3], targets: &[f64; 3]) -> f64 {
+    let [residual, decrement] = excesses(reading, targets);
+    residual.max(decrement)
 }
 
 /// Whether a solve that read `oldest` one window ago cannot meet `targets` in the
 /// cycles left at the rate it held since. The targets scale with the gradient and the
 /// objective, so both ends are measured against the current ones: against its own, an
 /// iterate whose gradient falls by a constant factor per cycle would show no progress.
+///
+/// Far from a mode one of the residual and the decrement can stand still while the other falls:
+/// the residual where the trust radius cuts the steps (#4592), the decrement where Newton doubles
+/// the argument of a logarithm. So every one that is not yet within its target has to be late.
 fn contracts_too_slowly(
     oldest: &[f64; 3],
     reading: &[f64; 3],
     targets: &[f64; 3],
     remaining_cycles: usize,
 ) -> bool {
-    let (then, now) = remaining_distances(oldest, reading, targets);
-    if !now.is_finite() || now <= 1.0 {
-        return false;
-    }
-    let cycles_needed = RATE_WINDOW as f64 * now.ln() / (then / now).ln();
-    !then.is_finite() || now >= then || cycles_needed > remaining_cycles as f64
+    let late = |(then, now): (f64, f64)| {
+        let cycles_needed = RATE_WINDOW as f64 * now.ln() / (then / now).ln();
+        now.is_finite()
+            && (!then.is_finite() || now >= then || cycles_needed > remaining_cycles as f64)
+    };
+    let now = excesses(reading, targets);
+    let mut open = excesses(oldest, targets).into_iter().zip(now).filter(|&(_, now)| now > 1.0);
+    now != [1.0; 2] && open.all(late)
 }
 
 /// The Newton step by preconditioned conjugate gradients, when that is the only
@@ -1118,8 +1141,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     step.decrease,
                     inner_tol * (1.0 + objective.abs()),
                 );
-                let (then, distance) = remaining_distances(oldest, &reading, &targets);
-                let rate = (distance / then).powf(1.0 / RATE_WINDOW as f64);
+                let distance = certificate_distance(&reading, &targets);
+                let rate = (distance / certificate_distance(oldest, &targets))
+                    .powf(1.0 / RATE_WINDOW as f64);
                 reason = stalled_reason(ray, rate, distance, nullity, cycle, residual, residual_tol);
                 break;
             }
