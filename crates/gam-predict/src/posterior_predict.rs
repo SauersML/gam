@@ -1099,7 +1099,7 @@ mod tests {
     use gam_linalg::matrix::DesignMatrix;
     use gam_problem::LinearInequalityConstraints;
     use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
-    use gam_spec::LikelihoodSpec;
+    use gam_problem::LikelihoodSpec;
     use ndarray::array;
 
     use super::*;
