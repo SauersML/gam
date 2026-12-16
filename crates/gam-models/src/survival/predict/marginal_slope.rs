@@ -220,10 +220,16 @@ impl MarginalSlopeModel {
         last.require_end("slope", &slope)?;
 
         let anchor = match joint {
-            Some(_) if flexible.iter().any(Option::is_some) || model.slope_time_basis.is_some() => {
+            Some(_)
+                if flexible.iter().any(Option::is_some)
+                    || model.slope_time_basis.is_some()
+                    || model.score_transform.is_some()
+                    || model.latent_z_conditional_calibration.is_some() =>
+            {
                 return Err(SurvivalPredictError::UnsupportedConfiguration {
                     reason: "a joint latent law of several scores takes slopes that are constant \
-                             along follow-up and no score warp or link deviation"
+                             along follow-up, no score warp or link deviation, and no map of a \
+                             score beside its own"
                         .to_string(),
                 });
             }
