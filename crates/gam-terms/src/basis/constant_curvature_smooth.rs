@@ -96,6 +96,7 @@ use ndarray::{Array1, Array2, ArrayView2, Axis};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use gam_geometry::RiemannianManifold;
 use gam_geometry::constant_curvature::{ConstantCurvature, distance_kappa_jet};
 
 use super::{

@@ -34,6 +34,7 @@ pub use gam_solve::row_sampling_measure as row_measure;
 pub mod row_metric;
 pub mod sample;
 pub mod shared_precision;
+pub mod training_request;
 pub use gam_terms::inference::smooth_test;
 pub use gam_terms::inference::structure_evidence;
 pub mod truncated_gaussian;

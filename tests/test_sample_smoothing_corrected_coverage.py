@@ -19,7 +19,7 @@ corrected covariance publishes ``conditional`` on both surfaces. Such a
 replicate stays in both interval families (the paired comparison is still
 like for like), and the module reports how many there were, and which,
 instead of dropping them. Only a fit refused as unconverged
-(``FitConvergenceError``) has no posterior at all and is excluded.
+(``ConvergenceError``) has no posterior at all and is excluded.
 
 Every tolerance is a multiple of the Monte Carlo standard error across
 replicates. The multiple is the two-sided normal quantile at the declared
@@ -40,7 +40,7 @@ np = pytest.importorskip("numpy")
 pytest.importorskip("gamfit._rust")
 
 import gamfit
-from gamfit.errors import FitConvergenceError
+from gamfit.errors import ConvergenceError
 
 _N = 400
 _REPS = 200
@@ -98,7 +98,7 @@ def _replicate(family: str, rep: int, x_test: Any) -> _Replicate | None:
 
     try:
         model = gamfit.fit(data, _FORMULA, family=family)
-    except FitConvergenceError:
+    except ConvergenceError:
         return None
     band = model.predict(test, interval=_LEVEL)
     posterior = model.sample(data, samples=_DRAWS, seed=rep)

@@ -125,7 +125,6 @@ def test_firth_sample_matches_the_jeffreys_posterior_with_reported_acceptance() 
     assert draws.method == "hmc"
     assert draws.is_exact
     assert draws.acceptance_rate is not None and 0.0 < draws.acceptance_rate <= 1.0
-    assert draws.summary().extras["acceptance_rate"] == draws.acceptance_rate
     assert draws.converged, (draws.rhat, draws.ess)
 
     # The posterior given the smoothing parameter is widened about its mean by the

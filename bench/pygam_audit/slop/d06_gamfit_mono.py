@@ -6,7 +6,7 @@ for n,scale in [(300,1),(20000,1e4)]:
     x=rng.uniform(0,1,n); y=scale*(np.cos(np.pi*x)+rng.normal(0,.05,n))
     d={"x":x,"y":y}
     with contextlib.redirect_stdout(io.StringIO()):
-        m=gamfit.fit(d,"y ~ s(x)",constraints={"s(x)":"monotone_increasing"})
+        m=gamfit.fit(d,"y ~ s(x, shape=monotone_increasing)")
     grid=np.linspace(x.min(),x.max(),20001)
     p=np.asarray(m.predict({"x":grid})).ravel()
     drop=(np.maximum.accumulate(p)-p).max()
