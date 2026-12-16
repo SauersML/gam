@@ -1,6 +1,6 @@
 //! Total derivatives of the reference-normalised likelihood.
 use super::*;
-use crate::scalar::{Rows, TANGENT_WIDTH};
+use crate::scalar::{Rows, TANGENT_WIDTH, TRACE_WIDTH, Trace};
 use gam_model_api::families::custom_family::ExactNewtonJointHessianWorkspace;
 use gam_problem::EvalMode;
 use std::ops::Range;
@@ -262,16 +262,13 @@ impl EventHistoryFamily {
     /// log-likelihood Hessian `H` for each `u_i`, column `i` of `second_modes`,
     /// at `(a, b) = pairs[i]` over the columns of `directions` (gam#2922).
     ///
-    /// The trace is `Σ_c f_cᵀ (·) f_c` over the columns `f_c` of `F`, and each
-    /// term is one path evaluation over `Rows<Rows<TwoSeed<0>, 1>, 1>`: both
-    /// levels carry `f_c`, so the mixed channel is `f_cᵀ ∇²ℓ f_c`, and the
-    /// hyper-dual seed `β + ε d_a + δ d_b + εδ u_i` makes its `εδ` coefficient
-    /// `f_cᵀ (D²∇²ℓ[d_a, d_b] + D∇²ℓ[u_i]) f_c`. A term costs sixteen channels,
-    /// where the drift it replaces costs a full block sweep of `TwoSeed<0>`
-    /// and one of `OneSeed<0>`, `b(b + 1)/2` evaluations each over
-    /// `b = ⌈p / TANGENT_WIDTH⌉` blocks at up to `4 (1 + TANGENT_WIDTH)²`
-    /// channels (#3322). The value is the exact derivative of the same computed
-    /// path, summed over the columns in order.
+    /// The trace is `Σ_c f_cᵀ (·) f_c` over the columns `f_c` of `F`. One path
+    /// evaluation over [`Trace`] sums the terms of `TRACE_WIDTH` columns: its
+    /// second channel is `Σ_c f_cᵀ ∇²ℓ f_c`, and the hyper-dual seed
+    /// `β + ε d_a + δ d_b + εδ u_i` makes the `εδ` coefficient of that
+    /// `Σ_c f_cᵀ (D²∇²ℓ[d_a, d_b] + D∇²ℓ[u_i]) f_c`. The drift it replaces costs a
+    /// full block sweep of `TwoSeed<0>` and one of `OneSeed<0>` (#3322). The value
+    /// is the exact derivative of the same computed path.
     pub(super) fn second_correction_traces(
         &self, states: &[ParameterBlockState], factor: &Array2<f64>, second_modes: &Array2<f64>,
         directions: &Array2<f64>, pairs: &[(usize, usize)],
@@ -290,20 +287,20 @@ impl EventHistoryFamily {
         }
         let columns = factor.ncols();
         let jobs: Vec<(usize, usize)> = (0..pairs.len())
-            .flat_map(|i| (0..columns).map(move |c| (i, c)))
+            .flat_map(|i| (0..columns).step_by(TRACE_WIDTH).map(move |start| (i, start)))
             .collect();
-        let terms: Vec<Result<f64, EventHistoryError>> = jobs.par_iter().map(|&(i, c)| {
+        let terms: Vec<Result<f64, EventHistoryError>> = jobs.par_iter().map(|&(i, start)| {
             let (a, b) = pairs[i];
-            let seeded: Vec<Rows<Rows<TwoSeed<0>, 1>, 1>> = (0..total).map(|q| {
+            let seeded: Vec<Trace<TwoSeed<0>, TRACE_WIDTH>> = (0..total).map(|q| {
                 let coefficient = TwoSeed {
                     base: scalar0(values[q]),
                     eps: scalar0(directions[[q, a]]),
                     del: scalar0(directions[[q, b]]),
                     eps_del: scalar0(second_modes[[q, i]]),
                 };
-                Rows::seed(Rows::seed(coefficient, [factor[[q, c]]]), [factor[[q, c]]])
+                Trace::seed(coefficient, std::array::from_fn(|k| factor.get([q, start + k]).copied().unwrap_or(0.0)))
             }).collect();
-            Ok(self.path_value(states, &seeded)?.rows[0].rows[0].eps_del())
+            Ok(self.path_value(states, &seeded)?.second.eps_del())
         }).collect();
         let mut traces = vec![0.0; pairs.len()];
         for (&(i, _), term) in jobs.iter().zip(terms) {

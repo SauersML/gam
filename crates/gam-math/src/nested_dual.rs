@@ -42,6 +42,11 @@ pub const JET_ORDER_CAP: usize = 4;
 /// constant needs a primary count) — the `Copy`, `from_f64`-carrying nested-dual
 /// oracle path adds those through [`JetFieldConst`].
 pub trait JetField: Clone {
+    /// The highest total order of the derivatives this jet carries. A jet minus its
+    /// own value is nilpotent of this degree, so a polynomial through real
+    /// nodes needs no more Taylor terms than this at a jet point.
+    const ORDER: usize = JET_ORDER_CAP;
+
     /// The real value channel (recurses through any nesting to the `f64` leaf).
     fn value(&self) -> f64;
     fn add(&self, o: &Self) -> Self;
@@ -97,6 +102,8 @@ pub trait JetFieldConst: JetField + Copy {
 }
 
 impl JetField for f64 {
+    const ORDER: usize = 0;
+
     #[inline]
     fn value(&self) -> f64 {
         *self
@@ -181,6 +188,8 @@ impl<S: JetFieldConst> Dual2<S> {
 }
 
 impl<S: JetField> JetField for Dual2<S> {
+    const ORDER: usize = S::ORDER + 2;
+
     #[inline]
     fn value(&self) -> f64 {
         self.v.value()

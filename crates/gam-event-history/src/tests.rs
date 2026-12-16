@@ -1817,29 +1817,29 @@ fn lagrange_basis_keeps_its_derivative_within_roundoff_of_a_node() {
     for hit in 0..gh.order {
         let x = gh.nodes[hit];
         let step = 1e-6;
-        let plus = gh.lagrange_basis(&OneSeed::<0>::seeded(x + step, 1.0, 0.0));
-        let minus = gh.lagrange_basis(&OneSeed::<0>::seeded(x - step, 1.0, 0.0));
+        let plus = gh.lagrange_basis(0..gh.order, x + step, 0);
+        let minus = gh.lagrange_basis(0..gh.order, x - step, 0);
         for offset in [0.0, 1e-17, -1e-17, 1e-13] {
-            let on = gh.lagrange_basis(&OneSeed::<0>::seeded(x + offset, 1.0, 0.0));
+            let on = gh.lagrange_basis(0..gh.order, x + offset, 1);
             for i in 0..gh.order {
-                let fd_first = (plus[i].value() - minus[i].value()) / (2.0 * step);
+                let fd_first = (plus[i] - minus[i]) / (2.0 * step);
                 let expected_value = if i == hit { 1.0 } else { 0.0 } + fd_first * offset;
                 assert!(
-                    (on[i].value() - expected_value).abs() < 1e-12 + 1e-6 * offset.abs(),
+                    (on[i] - expected_value).abs() < 1e-12 + 1e-6 * offset.abs(),
                     "node {hit} basis {i} at offset {offset}: value {} vs {expected_value}",
-                    on[i].value()
+                    on[i]
                 );
                 assert!(
-                    (on[i].eps() - fd_first).abs() < 1e-6 * (1.0 + fd_first.abs()),
+                    (on[gh.order + i] - fd_first).abs() < 1e-6 * (1.0 + fd_first.abs()),
                     "node {hit} basis {i} at offset {offset}: derivative {} vs finite difference {fd_first}",
-                    on[i].eps()
+                    on[gh.order + i]
                 );
             }
         }
     }
     // Partition of unity and exact reproduction of x^m for m below the order.
     let x = 0.371;
-    let basis = gh.lagrange_basis(&x);
+    let basis = gh.lagrange_basis(0..gh.order, x, 0);
     for m in 0..gh.order {
         let reproduced: f64 = basis
             .iter()
@@ -2102,7 +2102,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     // Exact on linear data, inside and beyond the hull.
     let linear: Vec<f64> = gh.nodes.iter().map(|x| 0.4 - 0.7 * x).collect();
     for &x in &[-9.0, -5.0, -1.3, 0.0, 0.27, 2.9, 5.6, 8.0] {
-        let basis = gh.spline_basis(&x);
+        let basis = gh.spline_basis(x, 0);
         let value: f64 = basis.iter().zip(linear.iter()).map(|(b, f)| b * f).sum();
         assert!(
             (value - (0.4 - 0.7 * x)).abs() < 1e-12,
@@ -2123,7 +2123,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     for step in 0..200 {
         let x = gh.nodes[0] + (gh.nodes[g - 1] - gh.nodes[0]) * step as f64 / 199.0;
         let value: f64 = gh
-            .spline_basis(&x)
+            .spline_basis(x, 0)
             .iter()
             .zip(cubic.iter())
             .map(|(b, f)| b * f)
@@ -2134,6 +2134,16 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
             "cubic at {x}: {value} vs {exact}"
         );
     }
+    // The Taylor table is that of the same piecewise cubic: its terms give the
+    // basis at a point of the same piece, inside and beyond the hull.
+    let inside = [0, 7, 12, g - 2].map(|m| (0.5 * (gh.nodes[m] + gh.nodes[m + 1]), 0.2 * (gh.nodes[m + 1] - gh.nodes[m])));
+    for (x, step) in inside.into_iter().chain([(-9.0, 0.5), (8.0, 0.5)]) {
+        let (table, moved) = (gh.spline_basis(x, 4), gh.spline_basis(x + step, 0));
+        for (j, exact) in moved.iter().enumerate() {
+            let value: f64 = (0..5).map(|k| table[k * g + j] * step.powi(k as i32)).sum();
+            assert!((value - exact).abs() < 1e-12, "basis {j} from {x} by {step}: {value} vs {exact}");
+        }
+    }
     // Interpolates the nodal values exactly.
     let data: Vec<f64> = gh
         .nodes
@@ -2141,7 +2151,7 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
         .map(|x| (-(x * x) / 3.0).exp() * (1.0 + x))
         .collect();
     for j in 0..g {
-        let basis = gh.spline_basis(&gh.nodes[j]);
+        let basis = gh.spline_basis(gh.nodes[j], 0);
         let value: f64 = basis.iter().zip(data.iter()).map(|(b, f)| b * f).sum();
         assert!(
             (value - data[j]).abs() < 1e-12,
@@ -2160,8 +2170,8 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     let mut lagrange_norm = 1.0_f64;
     for step in 0..2000 {
         let x = gh.nodes[0] + (gh.nodes[g - 1] - gh.nodes[0]) * step as f64 / 1999.0;
-        spline_norm = spline_norm.max(gh.spline_basis(&x).iter().map(|b| b.abs()).sum());
-        lagrange_norm = lagrange_norm.max(gh.lagrange_basis(&x).iter().map(|b| b.abs()).sum());
+        spline_norm = spline_norm.max(gh.spline_basis(x, 0).iter().map(|b| b.abs()).sum());
+        lagrange_norm = lagrange_norm.max(gh.lagrange_basis(0..g, x, 0).iter().map(|b| b.abs()).sum());
     }
     assert!(
         spline_norm < 3.0,
@@ -2188,14 +2198,14 @@ fn spline_basis_reproduces_cubics_with_a_bounded_operator_norm() {
     for step in 0..400 {
         let x = gh.nodes[0] + (gh.nodes[g - 1] - gh.nodes[0]) * step as f64 / 399.0;
         let spline: f64 = gh
-            .spline_basis(&x)
+            .spline_basis(x, 0)
             .iter()
             .zip(steep.iter())
             .map(|(b, f)| b * f)
             .sum();
         spline_overshoot = spline_overshoot.max((spline - hi).max(lo - spline));
         let lagrange: f64 = gh
-            .lagrange_basis(&x)
+            .lagrange_basis(0..g, x, 0)
             .iter()
             .zip(steep.iter())
             .map(|(b, f)| b * f)

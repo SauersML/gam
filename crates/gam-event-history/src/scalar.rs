@@ -31,6 +31,8 @@ impl<S: JetField, const W: usize> Rows<S, W> {
 }
 
 impl<S: JetField, const W: usize> JetField for Rows<S, W> {
+    const ORDER: usize = S::ORDER + 1;
+
     fn value(&self) -> f64 { self.base.value() }
     fn add(&self, other: &Self) -> Self {
         Self { base: self.base.add(&other.base),
@@ -65,6 +67,78 @@ impl<S: JetField, const W: usize> JetField for Rows<S, W> {
         Self { base: self.base.with_value(value), rows: self.rows.clone() }
     }
 }
+
+/// A jet with its derivatives along `W` directions and the sum of its second
+/// derivatives along them, which is all that `Σ_c f_cᵀ ∇²ℓ f_c` needs. A product
+/// takes `3W + 3` products of `S`, where one `Rows<Rows<S, 1>, 1>` per direction
+/// takes `9W`.
+#[derive(Clone, Debug)]
+pub(crate) struct Trace<S, const W: usize> {
+    pub base: S,
+    pub rows: [S; W],
+    pub second: S,
+}
+
+impl<S: JetField, const W: usize> Trace<S, W> {
+    /// `base` with derivative `tangents[k]` along direction `k`.
+    pub fn seed(base: S, tangents: [f64; W]) -> Self {
+        let rows = std::array::from_fn(|k| base.constant_like(tangents[k]));
+        let second = base.constant_like(0.0);
+        Self { base, rows, second }
+    }
+
+    fn contracted(&self, other: &Self) -> S {
+        self.rows.iter().zip(&other.rows).fold(self.base.constant_like(0.0), |sum, (a, b)| sum.add(&a.mul(b)))
+    }
+}
+
+impl<S: JetField, const W: usize> JetField for Trace<S, W> {
+    const ORDER: usize = S::ORDER + 2;
+
+    fn value(&self) -> f64 { self.base.value() }
+    fn add(&self, other: &Self) -> Self {
+        Self { base: self.base.add(&other.base),
+            rows: std::array::from_fn(|k| self.rows[k].add(&other.rows[k])),
+            second: self.second.add(&other.second) }
+    }
+    fn sub(&self, other: &Self) -> Self {
+        Self { base: self.base.sub(&other.base),
+            rows: std::array::from_fn(|k| self.rows[k].sub(&other.rows[k])),
+            second: self.second.sub(&other.second) }
+    }
+    fn neg(&self) -> Self {
+        Self { base: self.base.neg(), rows: std::array::from_fn(|k| self.rows[k].neg()), second: self.second.neg() }
+    }
+    fn scale(&self, factor: f64) -> Self {
+        Self { base: self.base.scale(factor),
+            rows: std::array::from_fn(|k| self.rows[k].scale(factor)),
+            second: self.second.scale(factor) }
+    }
+    fn mul(&self, other: &Self) -> Self {
+        Self { base: self.base.mul(&other.base),
+            rows: std::array::from_fn(|k|
+                self.rows[k].mul(&other.base).add(&self.base.mul(&other.rows[k]))),
+            second: self.second.mul(&other.base).add(&self.base.mul(&other.second))
+                .add(&self.contracted(other).scale(2.0)) }
+    }
+    fn compose_unary(&self, d: [f64; 5]) -> Self {
+        let first = self.base.compose_unary([d[1], d[2], d[3], d[4], 0.0]);
+        let curved = self.base.compose_unary([d[2], d[3], d[4], 0.0, 0.0]);
+        Self { base: self.base.compose_unary(d),
+            rows: std::array::from_fn(|k| first.mul(&self.rows[k])),
+            second: first.mul(&self.second).add(&curved.mul(&self.contracted(self))) }
+    }
+    fn constant_like(&self, value: f64) -> Self {
+        Self::seed(self.base.constant_like(value), [0.0; W])
+    }
+    fn with_value(&self, value: f64) -> Self {
+        Self { base: self.base.with_value(value), rows: self.rows.clone(), second: self.second.clone() }
+    }
+}
+
+/// The directions one evaluation of a correction trace carries. More share one
+/// base evaluation, fewer waste less where the last group is not full.
+pub(crate) const TRACE_WIDTH: usize = 4;
 
 /// The coefficient directions one forward jet sweep carries: the channel count
 /// of `Tangent<W>` in the gradient sweeps and of each level of
@@ -156,6 +230,8 @@ impl<const W: usize> Tangent<W> {
 }
 
 impl<const W: usize> JetField for Tangent<W> {
+    const ORDER: usize = 1;
+
     #[inline]
     fn value(&self) -> f64 {
         self.value
