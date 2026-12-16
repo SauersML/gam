@@ -1076,6 +1076,10 @@ def exports(crate: Crate, mapper: TypeMapper) -> Exports:
     return Exports(classes, registered, exceptions, sorted(values), functions, names)
 
 
+# What the module sets on a class, so that every error under it has them.
+CLASS_ATTRIBUTES = {"GamfitError": ("category", "variant")}
+
+
 def generate(crate: Crate) -> str:
     """The text of ``gamfit/_rust.pyi``."""
     mapper = TypeMapper(crate)
@@ -1085,7 +1089,9 @@ def generate(crate: Crate) -> str:
     ]
     for exception in found.exceptions:
         bases = ", ".join(base[2:] if base.startswith("Py") else base for base in exception.bases)
-        sections.append((exception.name, [f"class {exception.name}({bases}): ..."]))
+        head = f"class {exception.name}({bases}):"
+        body = [f"    {name}: str | None" for name in CLASS_ATTRIBUTES.get(exception.name, ())]
+        sections.append((exception.name, [head, *body] if body else [f"{head} ..."]))
     for function in found.functions:
         sections.append((function.name, emit_function(function, mapper)))
     out = [HEADER]
