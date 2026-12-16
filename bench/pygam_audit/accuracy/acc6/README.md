@@ -23,7 +23,7 @@ no consistent improvement.** On independent replicates the first-order
 
 The full integral, with the mean shift, is worse wherever its effect is
 measurable, including on binom_sin2_n500. The shipped estimand is unchanged,
-and `tests/rho_marginal_predictive_mean_acc6_test.py` pins it.
+and `tests/test_prediction_posterior_uncertainty.py` pins it.
 
 ## What `predict` returns today
 
