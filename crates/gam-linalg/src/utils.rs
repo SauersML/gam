@@ -22,80 +22,12 @@ use ndarray::{
 /// therefore also the budget every smooth-surrogate perturbation is derived
 /// against — a surrogate that moves an operator by less than this RELATIVE
 /// amount cannot change a deflation decision or the retained spectrum's relative
-/// accuracy. Two independent consumers derive from it and must not drift:
-///
-/// * `gam-solve` arrow-Schur deflation — the original consumer; the per-row
-///   `H_tt` eigen-cutoff, matched to the gauge Rayleigh qualifier and the
-///   `SAE_MANIFOLD_SPECTRAL_RANK_CUTOFF` data-null detection so the deflation
-///   paths agree on what "flat" means.
-/// * `gam-terms` / `gam-sae` smooth curvature majorizers (#2339) — the softplus
-///   ARD clamp temperature `τ₀ = floor/ln2` and the soft-abs Gershgorin
-///   temperature `ε₀ = floor/K` are both fixed by requiring their majorization
-///   gap to sit AT this floor, relative to the majorized operator's own scale.
-///
-/// It lives in the linear-algebra layer rather than beside the factorization
-/// that first consumed it because the penalty layer is BELOW `gam-solve` in the
-/// crate graph and cannot import from it; a second literal would be an
-/// unanchored magic constant in the layer that needs it most.
+/// accuracy. The smooth curvature majorizers of the penalty layer (#2339) read it:
+/// the softplus ARD clamp temperature `τ₀ = floor/ln2` and the soft-abs
+/// Gershgorin temperature `ε₀ = floor/K` are both fixed by requiring their
+/// majorization gap to sit AT this floor, relative to the majorized operator's
+/// own scale.
 pub const SPECTRAL_DEFLATION_REL_FLOOR: f64 = 1.0e-8;
-
-/// Dimensionless softplus temperature `τ₀` for the homogeneity-preserving smooth
-/// PSD clamp of a SIGNED curvature (#2339). NOT a tunable knob — derived.
-///
-/// A curvature that must be PSD-majorized before it enters a Cholesky factor is
-/// written as `P·x` with a NONNEGATIVE dimensional prefactor `P` and a
-/// DIMENSIONLESS signed factor `x` whose natural scale is unity (`|x| ≤ 1`). The
-/// hard clamp `P·max(x, 0)` has a kink at `x = 0`; smoothing the dimensionless
-/// `x` with the temperature-`τ₀` softplus `s_{τ₀}(x) = τ₀·ln(1 + e^{x/τ₀})` and
-/// multiplying by `P` — never smoothing the dimensional `P·x` directly — keeps
-/// the majorizer EXACTLY degree-one homogeneous in `P`. That homogeneity is
-/// load-bearing wherever `P` carries the `e^ρ` an outer coordinate scales, since
-/// it makes `∂(P·s_{τ₀}(x))/∂ρ` equal the majorizer itself.
-///
-/// DERIVATION. `s_{τ₀}` deviates from `max(x, 0)` by at most `s_{τ₀}(0) = τ₀·ln2`
-/// (attained at `x = 0`), measured in the unit-scale dimensionless factor. The
-/// engine resolves relative curvature only down to
-/// [`SPECTRAL_DEFLATION_REL_FLOOR`]. Requiring the smoothing deviation to sit at
-/// or below that resolution, `τ₀·ln2 ≤ floor`, and taking the binding
-/// (largest-admissible, hence smoothest) value gives `τ₀ = floor/ln2 ≈ 1.443e-8`,
-/// so the absolute perturbation is `P·floor` — exactly the deflation floor
-/// relative to the operator's own curvature scale.
-pub(crate) const SMOOTH_PSD_CLAMP_TEMPERATURE: f64 =
-    SPECTRAL_DEFLATION_REL_FLOOR / std::f64::consts::LN_2;
-
-/// Homogeneity-preserving smooth replacement for `prefactor · max(x, 0)` on a
-/// dimensionless `x` (`prefactor ≥ 0`), at the temperature
-/// `τ₀ = SPECTRAL_DEFLATION_REL_FLOOR / ln 2`.
-///
-/// Uses the numerically stable softplus `max(x,0) + τ₀·ln(1 + e^{−|x|/τ₀})`,
-/// which collapses to `max(x,0)` exactly (via IEEE underflow of `e^{−|x|/τ₀}`)
-/// once `|x|` leaves the `~745·τ₀ ≈ 1e-5` band around the seam — so the majorizer
-/// is bit-for-bit the hard clamp there, including a hard `0` on the deep concave
-/// half. Mathematically `softplus > 0`, but the returned value is only `⪰ 0`
-/// numerically (strictly positive inside the transition band and on the convex
-/// half). The majorizer is therefore PSD, matching the hard clamp it replaces.
-#[inline]
-#[must_use]
-pub fn smooth_psd_clamp(prefactor: f64, x: f64) -> f64 {
-    let tau = SMOOTH_PSD_CLAMP_TEMPERATURE;
-    prefactor * (x.max(0.0) + tau * (-(x.abs()) / tau).exp().ln_1p())
-}
-
-/// Derivative of [`smooth_psd_clamp`] w.r.t. the dimensionless `x`, per unit
-/// prefactor: `s'_{τ₀}(x) = logistic(x/τ₀) ∈ (0,1)`, the smooth replacement for
-/// the hard clamp's `1{x > 0}` step indicator (`τ₀ → 0` recovers the step).
-/// Stable logistic.
-#[inline]
-#[must_use]
-pub fn smooth_psd_clamp_slope(x: f64) -> f64 {
-    let z = x / SMOOTH_PSD_CLAMP_TEMPERATURE;
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let e = z.exp();
-        e / (1.0 + e)
-    }
-}
 
 /// SplitMix64: deterministic 64-bit hash / streaming RNG step.
 ///
@@ -1133,20 +1065,6 @@ where
     )
 }
 
-pub fn solve_spd_pcg<F>(
-    apply: F,
-    rhs: &Array1<f64>,
-    preconditioner_diag: &Array1<f64>,
-    rel_tol: f64,
-    max_iter: usize,
-) -> Option<Array1<f64>>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-{
-    solve_spd_pcg_with_info(apply, rhs, preconditioner_diag, rel_tol, max_iter)
-        .map(|(solution, _)| solution)
-}
-
 /// Write-into variant of `solve_spd_pcg_with_info` that takes an apply closure
 /// of the form `Fn(&Array1<f64>, &mut Array1<f64>)` so the matvec can write into
 /// a caller-owned buffer. This eliminates the per-iteration `Array1::<f64>`
@@ -1974,7 +1892,7 @@ mod ridge_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        boundary_hit_step_fraction, solve_spd_pcg, solve_spd_pcg_with_info,
+        boundary_hit_step_fraction, solve_spd_pcg_with_info,
         solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
     };
     use ndarray::{Array1, array};
@@ -2033,25 +1951,6 @@ mod tests {
     fn boundary_hit_step_fraction_rejects_non_finite_candidate() {
         let step = boundary_hit_step_fraction(1.0, f64::NEG_INFINITY, 1.0);
         assert_eq!(step, None);
-    }
-
-    #[test]
-    fn solve_spd_pcg_matches_reference_solution() {
-        let h = array![[4.0, 1.0], [1.0, 3.0]];
-        let b = array![1.0, 2.0];
-        let m = Array1::from_vec(vec![4.0, 3.0]);
-        let x = solve_spd_pcg(|v| h.dot(v), &b, &m, 1e-10, 20).expect("pcg solve");
-        assert!((x[0] - 0.0909090909).abs() < 1e-8);
-        assert!((x[1] - 0.6363636363).abs() < 1e-8);
-    }
-
-    #[test]
-    fn solve_spd_pcg_rejects_zero_iteration_budget() {
-        let h = array![[4.0, 1.0], [1.0, 3.0]];
-        let b = array![1.0, 2.0];
-        let m = Array1::from_vec(vec![4.0, 3.0]);
-        assert!(solve_spd_pcg_with_info(|v| h.dot(v), &b, &m, 1e-10, 0).is_none());
-        assert!(solve_spd_pcg(|v| h.dot(v), &b, &m, 1e-10, 0).is_none());
     }
 
     #[test]

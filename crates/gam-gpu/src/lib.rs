@@ -16,7 +16,6 @@ pub mod device;
 pub mod device_cache;
 pub mod device_runtime;
 pub mod driver;
-pub mod engagement;
 pub mod linalg_dispatch;
 #[cfg(target_os = "macos")]
 pub(crate) mod metal;
@@ -29,14 +28,11 @@ pub mod row_kernel_race;
 pub mod solver;
 
 pub use device::GpuDeviceInfo;
-pub use linalg_dispatch::CholeskyVerdict;
 pub use device_runtime::{GpuAbsence, GpuAvailability, GpuAvailabilityRef, GpuRuntime};
 pub use gpu_error::GpuError;
 pub use policy::GpuDispatchPolicy;
 pub use pool::{balanced_partition, scatter_batched};
-pub use row_kernel_race::{
-    ReusedStateRace, RowKernelShape, race_row_kernel, run_measured_row_kernel,
-};
+pub use row_kernel_race::{ReusedStateRace, RowKernelShape, race_row_kernel};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -507,14 +503,6 @@ pub fn log_backend_inventory_once() {
 }
 
 #[inline]
-pub fn try_fast_atb_on_ordinal(
-    ordinal: usize,
-    a: ndarray::ArrayView2<'_, f64>,
-    b: ndarray::ArrayView2<'_, f64>,
-) -> Option<ndarray::Array2<f64>> {
-    linalg_dispatch::try_fast_atb_on_ordinal(ordinal, a, b)
-}
-#[inline]
 pub fn try_fast_ab_broadcast_b_batched(
     a: ndarray::ArrayView3<'_, f64>,
     b: ndarray::ArrayView2<'_, f64>,
@@ -535,23 +523,6 @@ pub fn try_fast_abt_strided_batched_with_policy(
     policy: GpuPolicy,
 ) -> Option<ndarray::Array3<f64>> {
     linalg_dispatch::try_fast_abt_strided_batched_with_policy(a, b, policy)
-}
-#[inline]
-pub fn try_cholesky_lower_inplace(a: &mut ndarray::Array2<f64>) -> Option<CholeskyVerdict> {
-    linalg_dispatch::try_cholesky_lower_inplace(a)
-}
-#[inline]
-pub fn try_cholesky_batched_lower_inplace(
-    matrices: &mut [ndarray::Array2<f64>],
-) -> Option<CholeskyVerdict> {
-    linalg_dispatch::try_cholesky_batched_lower_inplace(matrices)
-}
-#[inline]
-pub fn try_cholesky_batched_lower_inplace_with_policy(
-    matrices: &mut [ndarray::Array2<f64>],
-    policy: GpuPolicy,
-) -> Option<CholeskyVerdict> {
-    linalg_dispatch::try_cholesky_batched_lower_inplace_with_policy(matrices, policy)
 }
 #[inline]
 pub fn try_solve_lower_triangular_matrix(
@@ -583,18 +554,6 @@ mod policy_tests {
         assert_eq!(GpuPolicy::parse("cpu"), None);
         assert_eq!(GpuPolicy::parse(""), None);
         assert_eq!(GpuPolicy::parse("wat"), None);
-    }
-
-    #[test]
-    fn execution_path_defaults_to_cpu() {
-        use gam_problem::ExecutionPath;
-        // The truthful execution-path classifier must default to the CPU path,
-        // so a result struct that is never told otherwise cannot claim the
-        // device (the original `used_device: bool` defaulted the same way, but
-        // now the "no device" state is a named, non-lying variant).
-        assert_eq!(ExecutionPath::default(), ExecutionPath::Cpu);
-        assert!(!ExecutionPath::Cpu.used_device());
-        assert!(ExecutionPath::GpuResidentFull.used_device());
     }
 
     #[test]

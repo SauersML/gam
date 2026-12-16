@@ -33,8 +33,6 @@ import gamfit; CUDA probing happens lazily at runtime.
 
 `crates/gam-solve/src/gpu/pirls_gpu.rs` owns the dense PIRLS Newton step. It uploads the dense design and working weights through pinned host buffers, scales rows with cuBLAS `Ddgmm`, forms `X'WX` with cuBLAS `Dgemm`, adds the penalty Hessian with cuBLAS `Dgeam`, and factors the penalized Hessian with cuSOLVER `Dpotrf`. Newton directions use cuSOLVER `Dpotrs`; the log determinant is read from the Cholesky diagonal.
 
-`crates/gam-solve/src/gpu_kernels/arrow_schur.rs` owns the arrow-Schur latent-coordinate CUDA helpers. Dense Direct/SqrtBA solves use CUDA row-block Cholesky, Schur accumulation into the shared beta block, cuSOLVER for the reduced beta step, and row-local GPU back-substitution. Large matrix-free systems use the GPU Schur matvec hook instead of forming a dense shared beta factor.
-
 `crates/gam-models/src/bms/gpu/` owns the Bernoulli marginal-slope FLEX
 row-primary Hessian assembly. The device row kernel declares what it
 computes, `BMS_FLEX_ROW_KERNEL_CAPABILITY`: the Gaussian cell-moment
@@ -68,9 +66,7 @@ crate::gpu::configure_global_policy(crate::gpu::GpuPolicy::Auto);
 The dense PIRLS path checks `cuda_selected()` before CPU `X'WX`
 assembly and before the stable dense Newton solve. The dense HVP
 evidence logdet also checks the same runtime switch before CPU
-eigendecomposition. Arrow-Schur selects dense CUDA helpers for dense
-Direct/SqrtBA solves and the GPU Schur matvec hook for large matrix-free
-PCG systems. The BMS marginal-slope FLEX row-Hessian path consults
+eigendecomposition. The BMS marginal-slope FLEX row-Hessian path consults
 `row_primary_hessian_decision(model, n)`, which selects the device kernel
 only for a model the kernel declares. Once the device kernel is selected,
 a GPU error propagates under every policy and is never retried on the CPU.

@@ -23,7 +23,7 @@ impl GpuCapability {
     /// `--gpu-architecture`, NVRTC defaults to a virtual arch below `sm_60`,
     /// where the `atomicAdd(double*, double)` overload (added in compute
     /// capability 6.0) does not exist. A kernel source using `double` atomics
-    /// (the SAE arrow/Schur PCG kernels do) then fails to compile, the module
+    /// then fails to compile, the module
     /// load Errs, and the whole device path silently falls back to the CPU.
     /// Keying the arch to the real device capability admits those kernels.
     ///

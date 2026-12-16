@@ -1857,9 +1857,7 @@ pub(crate) fn compute_smoothing_correction(
     let beta_trans = final_fit.beta_transformed.as_ref();
     // Build the stationarity-gradient derivative matrix G_ρ where column k is
     // ∂g(β,ρ)/∂ρ_k = λ_k S_k β, then delegate the IFT solve
-    // dβ/dρ = -H⁻¹G_ρ to the canonical evidence helper. This keeps the
-    // coefficient-space prediction correction and the joint-evidence
-    // Arrow-Schur path on the same hand-derived IFT identity.
+    // dβ/dρ = -H⁻¹G_ρ to the canonical evidence helper.
     let mut dg_drho_trans = Array2::<f64>::zeros((n_coeffs_trans, n_rho));
     // Per-ρ_k support: the coefficient range its stationarity-gradient
     // derivative ∂g/∂ρ_k is nonzero on. Each column is block-local (only the

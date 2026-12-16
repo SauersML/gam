@@ -347,14 +347,6 @@ impl JointHessianWork {
 /// spec.design.ncols()`). The ranges are non-overlapping, sorted, and their
 /// union covers `0..Σ p_block`.
 ///
-/// This is the canonical source of `block_offsets` for every
-/// `crate::solver::arrow_schur::ArrowSchurSystem` built for a custom family
-/// (survival, GAMLSS, transformation-normal, latent-survival, marginal-slope,
-/// …). Pass the result to
-/// `crate::solver::arrow_schur::ArrowSchurSystem::set_block_offsets` before
-/// calling `solve` or `solve_with_options` whenever the system will use
-/// `crate::solver::arrow_schur::ArrowSolverMode::InexactPCG`.
-///
 /// Specs with zero columns produce a zero-width range; callers that want to
 /// skip trivial blocks may filter on `r.start < r.end` after calling this
 /// function.

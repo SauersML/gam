@@ -263,7 +263,6 @@ impl std::fmt::Display for UnknownLinkName {
     }
 }
 
-impl std::error::Error for UnknownLinkName {}
 
 /// Legal-only link descriptor for the state-less `InverseLink::Standard` cell.
 ///
@@ -334,7 +333,6 @@ impl std::fmt::Display for StateBearingLinkInStandardSlot {
     }
 }
 
-impl std::error::Error for StateBearingLinkInStandardSlot {}
 
 impl TryFrom<LinkFunction> for StandardLink {
     type Error = StateBearingLinkInStandardSlot;
@@ -739,35 +737,6 @@ impl RhoPrior {
         }
     }
 
-    /// Did the caller leave this prior UNSET, or did they configure it?
-    ///
-    /// `RhoPrior::default()` is `Flat`, so "unset" and "explicitly asked for a
-    /// flat coordinate" are the same value and deliberately indistinguishable —
-    /// both mean *the criterion is pure REML/LAML here*, which is what any
-    /// consumer of this predicate actually wants to know. What is NOT the same
-    /// is a configured `Normal` / `PenalizedComplexity` / non-trivial
-    /// `GammaPrecision`: that value is a modelling choice someone wrote down,
-    /// and a subsystem that rewrites it is discarding an instruction (#2463).
-    ///
-    /// Unset has more than one spelling. `GammaPrecision { shape: 1, rate: 0 }`
-    /// is "the explicit flat/default case" by this enum's own documentation —
-    /// its cost, gradient and Hessian all vanish under the MAP-in-λ convention —
-    /// so a `matches!(prior, Flat)` test silently misclassifies it as
-    /// configured. Carrying the answer here rather than re-deriving it at each
-    /// consumer is the point (#2427): the same question asked in three places
-    /// must not get three answers.
-    ///
-    /// An `Independent` prior is unset only when EVERY coordinate is, since a
-    /// single configured coordinate is still an instruction. An empty
-    /// `Independent` carries no instruction and is therefore unset.
-    pub fn is_unset(&self) -> bool {
-        match self {
-            RhoPrior::Flat => true,
-            RhoPrior::GammaPrecision { shape, rate } => *shape == 1.0 && *rate == 0.0,
-            RhoPrior::Normal { .. } | RhoPrior::PenalizedComplexity { .. } => false,
-            RhoPrior::Independent(priors) => priors.iter().all(RhoPrior::is_unset),
-        }
-    }
 }
 
 /// `Flat`, because the *deterministic* criterion is REML/LAML by contract.
@@ -1276,7 +1245,6 @@ impl std::fmt::Display for ResponseSupportViolation {
     }
 }
 
-impl std::error::Error for ResponseSupportViolation {}
 
 /// Classifier for a [`ResponseDegeneracy`]. Each variant carries the family-
 /// specific evidence the caller needs to format a useful message without
@@ -1354,7 +1322,6 @@ impl std::fmt::Display for ResponseDegeneracy {
     }
 }
 
-impl std::error::Error for ResponseDegeneracy {}
 
 /// Caller-supplied description of the response column's *source* kind.
 ///
@@ -1428,7 +1395,6 @@ impl std::fmt::Display for ResponseInferenceRefusal {
     }
 }
 
-impl std::error::Error for ResponseInferenceRefusal {}
 
 /// Unified likelihood specification: response distribution + parameterized link.
 ///
@@ -1515,7 +1481,6 @@ impl std::fmt::Display for IllegalLikelihoodCell {
     }
 }
 
-impl std::error::Error for IllegalLikelihoodCell {}
 
 /// The half-line of linear predictors a likelihood cell's mean map sends into
 /// the family's mean domain; see [`LikelihoodSpec::eta_feasibility`].
@@ -2001,7 +1966,6 @@ impl LikelihoodSpec {
         )
     }
 
-
     #[inline]
     pub fn binomial_mixture(state: MixtureLinkState) -> Self {
         Self::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
@@ -2442,7 +2406,6 @@ impl std::fmt::Display for UnsupportedLinkError {
     }
 }
 
-impl std::error::Error for UnsupportedLinkError {}
 
 #[inline]
 pub(crate) fn inverse_link_diagnostic_name(link: &InverseLink) -> String {
@@ -2941,7 +2904,6 @@ impl std::fmt::Display for InvalidLikelihoodScale {
     }
 }
 
-impl std::error::Error for InvalidLikelihoodScale {}
 
 /// Whether a stored log-likelihood includes response-only normalization constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3204,12 +3166,10 @@ impl GlmLikelihoodSpec {
         self.resolved_scale()?.beta_precision()
     }
 
-
     #[inline]
     pub fn resolved_gaussian_log_phi(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.gaussian_log_phi()
     }
-
 
     #[inline]
     pub fn link_function(&self) -> LinkFunction {

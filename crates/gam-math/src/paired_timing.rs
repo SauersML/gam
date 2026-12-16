@@ -131,7 +131,7 @@
 //! # Why not measure the arms separately and normalise afterwards
 //!
 //! Because it does not work, and it fails in **both** directions. `iperf2`
-//! measured this directly on `gam-solve::inner_fit_core_scaling`, a gate whose
+//! measured this directly on a core-scaling gate whose
 //! two arms genuinely cannot be interleaved — one fans out over the whole Rayon
 //! pool and the other is held serial by a guard, so external load hurts them
 //! unequally. They divided the ratio by the parallel headroom the machine was

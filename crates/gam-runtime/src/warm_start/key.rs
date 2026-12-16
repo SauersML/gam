@@ -245,10 +245,7 @@ impl Fingerprinter {
     }
 
     /// Absorb a 2D `f64` array as `(nrows, ncols)` followed by every element in
-    /// iteration order, each via [`Fingerprinter::write_f64`]. Canonical home
-    /// for the byte-identical heuristic that previously lived as module-local
-    /// `write_array2_fingerprint` (`solver/arrow_schur`) and `hash_matrix`
-    /// (`solver/latent_cache`) copies.
+    /// iteration order, each via [`Fingerprinter::write_f64`].
     pub fn write_f64_array2(&mut self, values: &ndarray::Array2<f64>) {
         self.write_usize(values.nrows());
         self.write_usize(values.ncols());

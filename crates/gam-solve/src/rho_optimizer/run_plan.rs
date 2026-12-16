@@ -1673,8 +1673,8 @@ pub(crate) fn run_outer_with_plan(
                 // device session pool and only downloads the per-step
                 // scalar objective for the Armijo check. The per-step
                 // (objective, gradient) pair is computed end-to-end on
-                // device through the already-resident PIRLS loop +
-                // Hutchinson trace + arrow-Schur Cholesky kernels — the
+                // device through the already-resident PIRLS loop and
+                // Hutchinson trace kernels — the
                 // host hop count per outer iteration is exactly one
                 // scalar download.
                 //

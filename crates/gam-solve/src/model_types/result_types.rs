@@ -12,8 +12,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
 
-pub use gam_problem::ExecutionPath;
-
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
     profiled_gaussian_standard_deviation: Option<f64>,
@@ -931,19 +929,6 @@ impl OuterStationarityCertificate {
             Self::AnalyticGradient { rung, .. }
             | Self::FixedPoint { rung, .. }
             | Self::AsymptoteRail { rung, .. } => rung,
-        }
-    }
-
-    /// A stable label for which stationarity equation certified this point.
-    ///
-    /// Each variant has its own label, so an `AsymptoteRail` certificate is
-    /// never reported as an analytic gradient in the evidence map a reader
-    /// consults to find out which route ran.
-    pub(crate) fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AnalyticGradient { .. } => "analytic_gradient",
-            Self::FixedPoint { .. } => "fixed_point",
-            Self::AsymptoteRail { .. } => "asymptote_rail",
         }
     }
 

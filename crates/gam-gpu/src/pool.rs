@@ -29,34 +29,12 @@ use super::device::GpuDeviceInfo;
 use super::device_runtime::GpuRuntime;
 
 impl GpuRuntime {
-    /// Ordinals of all usable devices, highest-score first.
-    ///
-    /// `self.devices` is already score-sorted at probe time, so this simply
-    /// projects out the ordinals. Empty only if the probe somehow produced no
-    /// devices (the public `probe()` guarantees at least one on `Ok(Some(_))`).
-    #[must_use]
-    pub fn device_ordinals(&self) -> Vec<usize> {
-        self.devices.iter().map(|device| device.ordinal).collect()
-    }
-
     /// Number of usable devices in the pool.
     #[must_use]
     pub fn device_count(&self) -> usize {
         self.devices.len()
     }
 
-    /// Per-device byte budget: free memory capped at half of total, matching the
-    /// primary-device budget computed in `device_runtime::probe`. Falls back to the
-    /// primary `memory_budget_bytes` when the ordinal is not in the pool so a
-    /// caller that passes a stale ordinal still gets a usable (conservative)
-    /// budget rather than zero.
-    #[must_use]
-    pub fn memory_budget_for(&self, ordinal: usize) -> usize {
-        self.devices
-            .iter()
-            .find(|device| device.ordinal == ordinal)
-            .map_or(self.memory_budget_bytes, GpuDeviceInfo::memory_budget_bytes)
-    }
 }
 
 /// Partition `n_units` independent work items across all usable devices,
@@ -391,24 +369,4 @@ mod tests {
         assert!(balanced_partition(&rt, 0).is_empty());
     }
 
-    #[test]
-    fn device_ordinals_and_count_track_pool() {
-        let rt = runtime_with(vec![
-            device_with(0, 80, 16.0),
-            device_with(3, 80, 16.0),
-            device_with(5, 80, 16.0),
-        ]);
-        assert_eq!(rt.device_count(), 3);
-        assert_eq!(rt.device_ordinals(), vec![0, 3, 5]);
-    }
-
-    #[test]
-    fn memory_budget_for_caps_free_at_half_total() {
-        // free = 8 GiB, total = 16 GiB → budget = min(8, 8) = 8 GiB.
-        let rt = runtime_with(vec![device_with(0, 80, 8.0)]);
-        let gib = 1_073_741_824usize;
-        assert_eq!(rt.memory_budget_for(0), 8 * gib);
-        // Unknown ordinal falls back to the primary budget rather than zero.
-        assert_eq!(rt.memory_budget_for(99), rt.memory_budget_bytes);
-    }
 }

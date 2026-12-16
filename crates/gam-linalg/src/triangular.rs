@@ -32,9 +32,8 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CholeskyGuard {
     /// Read the matrix as-is: no up-front scan of the input entries, and a pivot
-    /// is rejected unless the accumulated diagonal value is `> 0.0`. That is the
-    /// device kernel's own test (`!(diag > 0.0)` in `arrow_schur_nvrtc`), so a
-    /// `NaN` accumulator is refused here exactly as it is on the device. Every
+    /// is rejected unless the accumulated diagonal value is `> 0.0`, so a `NaN`
+    /// accumulator is refused. Every
     /// non-finite lower-triangle entry reaches some pivot as `NaN` or `-inf`, so
     /// none of them can yield a factor; only a `+inf` diagonal is admitted.
     NonnegativePivot,
@@ -219,22 +218,6 @@ pub fn forward_substitution_lower_matrix<'l, 'b>(
     out
 }
 
-/// Solve the upper-triangular system `Lᵀ X = B` (multiple right-hand sides) for
-/// `X`, where `L` is supplied as the lower-triangular factor, column by column.
-pub fn back_substitution_lower_transpose_matrix<'l, 'b>(
-    l: impl Into<ArrayView2<'l, f64>>,
-    b: impl Into<ArrayView2<'b, f64>>,
-) -> Array2<f64> {
-    let l = l.into();
-    let b = b.into();
-    let mut out = Array2::<f64>::zeros((l.nrows(), b.ncols()));
-    for c in 0..b.ncols() {
-        let x = back_kernel(l, b.column(c));
-        out.column_mut(c).assign(&x);
-    }
-    out
-}
-
 /// Solve the lower-triangular system `L y = b` for a single right-hand side —
 /// forward substitution only, no back solve.
 ///
@@ -311,16 +294,6 @@ mod tests {
         let expected = back_substitution_lower_transpose(&l, &y);
         let got = cholesky_solve_vector(&l, &b);
         assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn back_substitution_matrix_solves_every_column_of_the_upper_system() {
-        let l = fixture_factor();
-        let x_true = array![[0.5, -1.0], [4.0, 2.0], [-3.0, 0.25]];
-        // Lᵀ X = rhs, exact in binary: every entry of the solve is a dyadic rational.
-        let rhs = l.t().dot(&x_true);
-        let x = back_substitution_lower_transpose_matrix(&l, &rhs);
-        assert_eq!(x, x_true);
     }
 
     #[test]
