@@ -872,20 +872,6 @@ pub fn build_matern_basis(
     build_matern_basiswithworkspace(data, spec, &mut workspace)
 }
 
-/// Public forward Matérn design that honors an explicit all-zero
-/// `aniso_log_scales` **literally** as the isotropic metric, rather than the
-/// κ-optimizer's geometry-seeding sentinel. This is what the public
-/// `matern_basis` FFI evaluates, so a caller's explicit isotropic request is not
-/// silently hijacked into a data-driven anisotropic kernel (#1042). For every
-/// internal/fit build, use [`build_matern_basis`] (auto-seed).
-pub fn build_matern_basis_literal_aniso(
-    data: ArrayView2<'_, f64>,
-    spec: &MaternBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    build_matern_basis_seeded(data, spec, &mut workspace, AnisoSeedMode::Literal)
-}
-
 pub fn build_matern_basiswithworkspace(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,

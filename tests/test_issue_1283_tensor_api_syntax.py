@@ -28,7 +28,7 @@ def _assert_supported(formula: str) -> None:
         validation = gamfit.validate_formula(ROWS, formula)
     except Exception as exc:  # noqa: BLE001 - preserve the mapped Rust error.
         pytest.fail(f"validate_formula({formula!r}) raised {type(exc).__name__}: {exc}")
-    assert validation.supported_by_python is True
+    assert validation.model_class == "standard"
 
 
 def test_tensor_accepts_python_tuple_k_syntax() -> None:

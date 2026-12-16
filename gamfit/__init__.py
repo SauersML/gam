@@ -81,9 +81,9 @@ __all__ = [
     "validate_formula",
 ]
 
-# Public submodules. They are imported on first attribute access so that
-# ``import gamfit`` stays cheap and never pulls in optional dependencies.
-# They are not in ``__all__``: ``from gamfit import *`` must not import torch.
+# Public submodules, imported on first attribute access so that ``import gamfit``
+# stays cheap. They are not in ``__all__``: ``from gamfit import *`` must not
+# import scikit-learn or matplotlib.
 _SUBMODULES = frozenset(
     {
         "basis",
@@ -93,8 +93,6 @@ _SUBMODULES = frozenset(
         "geometry",
         "inference",
         "kernels",
-        "kernels_jax",
-        "kernels_torch",
         "manifolds",
         "penalties",
         "plot",
@@ -118,8 +116,6 @@ if _TYPE_CHECKING:
         geometry,
         inference,
         kernels,
-        kernels_jax,
-        kernels_torch,
         manifolds,
         penalties,
         plot,
@@ -135,9 +131,9 @@ if _TYPE_CHECKING:
 def __getattr__(name: str) -> _ModuleType | str:
     """Resolve ``__version__`` or import a public submodule on first access.
 
-    A submodule whose optional dependency (e.g. ``torch``) is missing raises
+    A submodule whose optional dependency (e.g. ``sklearn``) is missing raises
     ``AttributeError`` chained from the ``ModuleNotFoundError``, so
-    ``hasattr(gamfit, "torch")`` returns a bool instead of raising.
+    ``hasattr(gamfit, "sklearn")`` returns a bool instead of raising.
     """
     if name == "__version__":
         # Read from the installed distribution on first access, not at import:

@@ -33,8 +33,6 @@ def main() -> None:
             gamfit.penalties.AuxConditionalPriorPenalty(
                 lambda_per_row=lambda_per_row,
                 weight=2.0,
-                n_eff=n,
-                target="t",
             )
         ],
     )

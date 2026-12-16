@@ -14,8 +14,8 @@ which then wraps the inner basis in the ``SmoothBasisSpec::ByVariable``
 envelope — bit-identical to what the formula ``s(x, by=g)`` syntax produces.
 
 A raw per-row ``by`` *array* has no data frame to name on this path (that is the
-contract of the primitive numpy API), so it is rejected loudly at
-``_normalize_smooths`` time with a pointer.
+contract of the array functions in ``gamfit.basis``), so it is rejected loudly at
+``smooth_documents`` time with a pointer.
 
 This test exercises the pure-Python normalization + serialization layer, so it
 does not require the compiled extension. The Rust ``ByVariable``-envelope wiring
@@ -26,7 +26,7 @@ is covered by ``by_column_name_wraps_in_by_variable_envelope`` in
 import numpy as np
 import pytest
 
-from gamfit._api import _normalize_smooths
+from gamfit._fit_request import smooth_documents
 from gamfit.smooth import BSpline, Duchon, Matern
 
 
@@ -40,7 +40,7 @@ from gamfit.smooth import BSpline, Duchon, Matern
 )
 def test_by_column_name_survives_to_rust_descriptor(descriptor):
     # A column-name `by` is serialized through to the Rust merge payload.
-    out = _normalize_smooths({"x": descriptor})
+    out = smooth_documents({"x": descriptor})
     assert out["x"]["by"] == "g"
     assert out["x"]["vars"] == ["x"]
 
@@ -55,17 +55,17 @@ def test_by_column_name_survives_to_rust_descriptor(descriptor):
 )
 def test_by_array_on_smooths_descriptor_is_rejected_not_dropped(descriptor):
     with pytest.raises(ValueError) as excinfo:
-        _normalize_smooths({"x": descriptor})
+        smooth_documents({"x": descriptor})
     msg = str(excinfo.value)
     assert "by=" in msg
-    # Must point users at the primitive numpy API for raw per-row arrays.
-    assert "primitive numpy API" in msg
+    # Must point users at the array functions for raw per-row arrays.
+    assert "gamfit.basis" in msg
 
 
 def test_normalize_smooths_without_by_is_unaffected():
     # The control: a descriptor with no `by` still normalizes cleanly and the
     # `by` key never leaks into the serialized payload.
-    out = _normalize_smooths({"x": Duchon()})
+    out = smooth_documents({"x": Duchon()})
     assert "x" in out
     assert "by" not in out["x"]
     assert out["x"]["vars"] == ["x"]

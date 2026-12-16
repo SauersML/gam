@@ -501,11 +501,11 @@ hosts.
 Per-op dispatch thresholds are measured at probe time from GPU FP64
 throughput, CPU FP64 throughput, and PCIe bandwidth. Below the
 crossover where transfer cost dominates, kernels stay on the CPU. To
-print the calibrated thresholds:
+see which CUDA libraries gamfit found:
 
 ```python
 import gamfit
-print(gamfit.cuda.format_cuda_diagnostics())
+print(gamfit.cuda.cuda_diagnostics())
 ```
 
 The wheel is compiled against the CUDA 12 driver/userspace ABI. If PyTorch has

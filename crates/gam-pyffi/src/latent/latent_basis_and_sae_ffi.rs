@@ -143,21 +143,6 @@ fn dense_fisher_gaussian_fit_to_pydict<'py>(
     Ok(out.unbind())
 }
 
-/// Numerically stable logistic CDF used by `numerics_sigmoid_stable` (a
-/// scalar Python helper exposed to the gamfit numerics module). The
-/// multi-output penalised fitter no longer needs this helper directly —
-/// it routes through `gam::families::binomial_multi` whose internal
-/// `sigmoid_stable` lives in the Rust core.
-fn sigmoid_stable(eta: f64) -> f64 {
-    if eta >= 0.0 {
-        let e = (-eta).exp();
-        1.0 / (1.0 + e)
-    } else {
-        let e = eta.exp();
-        e / (1.0 + e)
-    }
-}
-
 /// FFI shim wrapping the canonical multi-output penalized fitters at fixed λ.
 ///
 /// Dispatches to either
@@ -400,90 +385,6 @@ fn latent_multi_output_fit_to_pydict<'py>(
     Ok(out.unbind())
 }
 
-/// Penalized multinomial-logit GAM fit at fixed λ.
-///
-/// Reference-coded softmax with class `K - 1` as the implicit reference
-/// (`η_{K-1} ≡ 0`). The penalty matrix `S` is replicated per active class
-/// with per-class smoothing `lambdas[a]`; the joint penalized Hessian is
-/// `Xᵀ W X + diag_a(λ_a) ⊗ S` in output-major coefficient ordering
-/// `β = [β_0; β_1; …; β_{K-2}]`.
-///
-/// Routes through `gam::families::multinomial::fit_penalized_multinomial`,
-/// which uses `MultinomialLogitLikelihood: VectorLikelihood` (canonical
-/// observed = Fisher per-row dense `(K-1)×(K-1)` block
-/// `p_a δ_{ab} − p_a p_b`) and `gam::solver::pirls::dense_block_xtwx` for the
-/// stacked Newton solve.
-///
-/// REML / LAML λ selection is a separate slice (the multinomial CustomFamily
-/// outer that lifts this driver into the ρ loop). Callers pass an explicit
-/// `lambdas` vector of length `K` — one λ per CLASS, reference included
-/// (#2344: the permutation-equivariant per-class contract; the penalty is
-/// `Σ_c λ_c·γ_cᵀSγ_c` on the centered class functions, reference-free).
-#[pyfunction(signature = (
-    design,
-    y_one_hot,
-    penalty,
-    lambdas,
-    row_weights = None,
-    max_iter = 50,
-    tol = 1.0e-7,
-))]
-fn fit_penalized_multinomial_pyfunc<'py>(
-    py: Python<'py>,
-    design: PyReadonlyArray2<'py, f64>,
-    y_one_hot: PyReadonlyArray2<'py, f64>,
-    penalty: PyReadonlyArray2<'py, f64>,
-    lambdas: PyReadonlyArray1<'py, f64>,
-    row_weights: Option<PyReadonlyArray1<'py, f64>>,
-    max_iter: usize,
-    tol: f64,
-) -> PyResult<Py<PyDict>> {
-    let design_view = design.as_array();
-    let y_view = y_one_hot.as_array();
-    let penalty_view = penalty.as_array();
-    let lambdas_view = lambdas.as_array();
-    let row_weights_view = row_weights.as_ref().map(|w| w.as_array());
-
-    let outputs = gam::families::multinomial::fit_penalized_multinomial(
-        gam::families::multinomial::MultinomialFitInputs {
-            design: design_view,
-            y_one_hot: y_view,
-            penalty: penalty_view,
-            lambdas: lambdas_view,
-            row_weights: row_weights_view,
-            fisher_w_override: None,
-            max_iter,
-            tol,
-            resume_from: None,
-        },
-    )
-    .map_err(|err| py_value_error(err.to_string()))?;
-
-    let out = PyDict::new(py);
-    // Non-convergence is a typed error from the core entry point (SPEC: a fit
-    // only ever comes from a converged optimization), so reaching here means
-    // the solve converged.
-    out.set_item("status", "ok")?;
-    out.set_item("iterations", outputs.iterations)?;
-    // The objective the fit maximized, chosen from the data before fitting
-    // (#4173): `penalized_neg_log_likelihood` is the negative of this objective.
-    out.set_item("objective", outputs.objective.name())?;
-    out.set_item(
-        "coefficients_active",
-        outputs.coefficients_active.into_pyarray(py),
-    )?;
-    out.set_item(
-        "fitted_probabilities",
-        outputs.fitted_probabilities.into_pyarray(py),
-    )?;
-    out.set_item(
-        "penalized_neg_log_likelihood",
-        outputs.penalized_neg_log_likelihood,
-    )?;
-    out.set_item("deviance", outputs.deviance)?;
-    Ok(out.unbind())
-}
-
 // ---------------------------------------------------------------------------
 // Formula-driven multinomial pipeline (Slice A of #328)
 // ---------------------------------------------------------------------------
@@ -494,8 +395,7 @@ fn fit_penalized_multinomial_pyfunc<'py>(
 // in `gam::families::multinomial::fit_penalized_multinomial_formula` parses
 // the formula, materialises the term-collection design + penalty blocks the
 // same way the standard workflow does, one-hot-encodes the categorical
-// response, and runs `fit_penalized_multinomial` at a uniform initial
-// smoothing parameter. REML / LAML λ selection is the next slice.
+// response, and selects the smoothing parameters by REML.
 //
 // Round-trip format: `serde_json::to_vec(&MultinomialModelEnvelope { ... })`
 // keyed by `model_class = "multinomial"` so the Python `_model.load` path
@@ -642,8 +542,7 @@ fn predict_multinomial_intervals_pyfunc<'py>(
 
 /// Draw posterior-predictive replicate class assignments for a saved
 /// multinomial model on fresh rows (#1101). Each of `n_draws` replicates samples
-/// every row's class from `Categorical(softmax(X·β̂))` — the plug-in predictive
-/// (categorical observation noise around the fitted mean). Returns a dict with
+/// every row's class with its posterior-mean probabilities. Returns a dict with
 /// `draws` (an `(n_draws, N_new)` int64 array of class INDICES `0..K`) and
 /// `class_levels` (the label list those indices index). Deterministic in `seed`.
 #[pyfunction(signature = (model_bytes, headers, rows, n_draws, seed = 0))]
@@ -860,16 +759,9 @@ fn gaussian_reml_fit_latent<'py>(
     tensor_knot_offsets: Option<Vec<usize>>,
     tensor_degrees: Option<Vec<usize>>,
 ) -> PyResult<Py<PyDict>> {
-    let analytic_penalties: Option<serde_json::Value> = match analytic_penalties {
-        Some(s) => Some(serde_json::from_str(&s).map_err(serde_json_error_to_pyerr)?),
-        None => None,
-    };
-    let latent_payload = serde_json::json!({"t": {"name": "t", "n": n_obs, "d": latent_dim}});
-    let registry = build_analytic_penalty_registry_from_json(
-        Some(&latent_payload),
-        analytic_penalties.as_ref(),
-    )
-    .map_err(py_value_error)?;
+    let registry =
+        latent_analytic_penalty_registry(n_obs, latent_dim, analytic_penalties.as_deref())
+            .map_err(py_value_error)?;
     let family = AuxPriorFamily::from_name(&aux_family).map_err(py_value_error)?;
     let t_values = t.as_array().to_owned();
     let y_values = y.as_array().to_owned();
@@ -927,15 +819,9 @@ fn gaussian_reml_fit_latent<'py>(
             );
         }
     }
-    let analytic_penalties_for_thread = analytic_penalties.clone();
-    let latent_payload_for_thread = latent_payload.clone();
     let t_for_echo = t_values.clone();
     let (fit, _design, aux_strength_state) =
         detach_py_result(py, "gaussian_reml_fit_latent", move || {
-            let registry = build_analytic_penalty_registry_from_json(
-                Some(&latent_payload_for_thread),
-                analytic_penalties_for_thread.as_ref(),
-            )?;
             let effective_weights = latent_scalar_weights_with_fisher(
                 n_obs,
                 weight_values.as_ref().map(|w| w.view()),

@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib
 import math
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -44,38 +44,28 @@ CATEGORICAL_CELL_SENTINEL = "\x00"
 def normalize_table(
     data: Any,
     *,
-    required_columns: Sequence[str] | None = None,
+    columns: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
     positional_headers: Sequence[str] | None = None,
 ) -> tuple[list[str], _EncodedTable, str]:
-    """Encode ``data`` as a Rust-owned typed table.
+    """The table as ``(headers, encoded rows, container kind)``.
 
-    This is a transport adapter only. Polars and PyArrow tables hand Rust an
-    Arrow C stream. Every other input crosses column by column in the layout its
-    source declares: a NumPy numeric vector as ``float64``, a pandas categorical
-    as codes plus levels, and anything else as the raw cell values. gam-data
-    decides what every column means, so all input libraries share one set of
-    inference rules and one set of ``DataError`` messages. pandas needs no
-    pyarrow for any of this.
-
-    ``positional_headers`` names the columns of a NumPy input (by default the
-    synthetic ``x0, x1, ...``); prediction passes the names the model binds a
-    positional array to.
+    ``columns`` names what the request reads, or finds it from the headers. No other
+    column is encoded, so it may hold anything. The engine reports a name the table
+    lacks. A request that reads no column gets the first one, which counts the rows.
     """
-    columns, kind = _table_column_views(data, positional_headers)
-    if required_columns is not None:
-        names = list(required_columns)
-        missing = set(names) - set(columns)
-        if missing:
-            raise _missing_columns_error(sorted(missing), list(columns))
-        columns = {name: columns[name] for name in names}
-        if kind in _ARROW_TABLE_KINDS:
-            data = data.select(names)
-    headers = list(columns)
-    if not headers:
+    views, kind = _table_column_views(data, positional_headers)
+    if not views:
         from ._exceptions import DataError
         raise DataError("column '<table>' has no columns")
+    if columns is not None:
+        wanted = columns(list(views)) if callable(columns) else columns
+        names = [name for name in views if name in wanted] or list(views)[:1]
+        views = {name: views[name] for name in names}
+        if kind in _ARROW_TABLE_KINDS:
+            data = data.select(names)
+    headers = list(views)
     reject_duplicate_column_names(headers, kind)
-    if len(columns[headers[0]]) == 0:
+    if len(views[headers[0]]) == 0:
         from ._exceptions import DataError
         raise DataError("column '<table>' has no observations")
 
@@ -84,7 +74,7 @@ def normalize_table(
     if kind in _ARROW_TABLE_KINDS:
         return headers, rust_module().encoded_table_from_arrow(headers, data), kind
     native = rust_module().encoded_table_from_columns(
-        headers, [_column_payload(header, columns[header]) for header in headers]
+        headers, [_column_payload(name, view) for name, view in views.items()]
     )
     return headers, native, kind
 
@@ -194,9 +184,20 @@ def _table_column_views(
             columns[name] = _vector_view(name, value)
         validate_column_lengths(columns)
         return columns, "mapping"
-    # Record and row inputs are Python objects already; their existing
-    # columnisation is the minimal representation.
-    return table_columns(data)
+    if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
+        rows_like = list(data)
+        if not rows_like:
+            raise ValueError("table data cannot be empty")
+        if isinstance(rows_like[0], Mapping):
+            return record_table_columns(cast("list[Mapping[str, Any]]", rows_like)), "records"
+        if isinstance(rows_like[0], Sequence) and not isinstance(
+            rows_like[0],
+            (str, bytes, bytearray),
+        ):
+            return sequence_table_columns(cast("Sequence[Sequence[Any]]", rows_like)), "rows"
+    raise TypeError(
+        "unsupported table input; use pandas, pyarrow, numpy, a mapping, a list of records, or a 2D row sequence"
+    )
 
 
 def _vector_view(name: str, values: Any) -> Any:
@@ -235,57 +236,10 @@ def _column_ndim_error(name: str, values: Any) -> Exception:
     )
 
 
-def _missing_columns_error(missing: list[str], available: list[str]) -> Exception:
-    from ._exceptions import SchemaMismatchError
-
-    return SchemaMismatchError(
-        f"required column{'s' if len(missing) > 1 else ''} "
-        f"{', '.join(repr(name) for name in missing)} not found in the input "
-        f"table; available columns: [{', '.join(repr(name) for name in available)}]"
-    )
-
-
 def table_columns(data: Any) -> tuple[dict[str, list[Any]], str]:
-    kind = detect_table_kind(data)
-    if kind == "pandas":
-        names = [str(column) for column in data.columns]
-        reject_duplicate_column_names(names, kind)
-        return (
-            {name: data.iloc[:, index].tolist() for index, name in enumerate(names)},
-            kind,
-        )
-    if kind == "polars":
-        names = [str(column) for column in data.columns]
-        reject_duplicate_column_names(names, kind)
-        return (
-            {name: data[name].to_list() for name in names},
-            kind,
-        )
-    if kind == "pyarrow":
-        names = [str(name) for name in data.column_names]
-        reject_duplicate_column_names(names, kind)
-        return (
-            {name: data.column(index).to_pylist() for index, name in enumerate(names)},
-            kind,
-        )
-    if kind == "numpy":
-        return numpy_table_columns(data), kind
-    if isinstance(data, Mapping):
-        return mapping_table_columns(data), "mapping"
-    if isinstance(data, Sequence) and not isinstance(data, (str, bytes, bytearray)):
-        rows_like = list(data)
-        if not rows_like:
-            raise ValueError("table data cannot be empty")
-        if isinstance(rows_like[0], Mapping):
-            return record_table_columns(cast("list[Mapping[str, Any]]", rows_like)), "records"
-        if isinstance(rows_like[0], Sequence) and not isinstance(
-            rows_like[0],
-            (str, bytes, bytearray),
-        ):
-            return sequence_table_columns(cast("Sequence[Sequence[Any]]", rows_like)), "rows"
-    raise TypeError(
-        "unsupported table input; use pandas, pyarrow, numpy, a mapping, a list of records, or a 2D row sequence"
-    )
+    """The table's columns as Python lists, and its container kind."""
+    views, kind = _table_column_views(data)
+    return {name: vector_values(name, view) for name, view in views.items()}, kind
 
 
 def restore_output_table(
@@ -359,17 +313,6 @@ def detect_table_kind(data: Any) -> str:
     return "unknown"
 
 
-def mapping_table_columns(data: Mapping[Any, Any]) -> dict[str, list[Any]]:
-    columns: dict[str, list[Any]] = {}
-    for key, value in data.items():
-        key_str = str(key)
-        if key_str in columns:
-            raise ValueError(f"key collision: original key {key!r} normalizes to {key_str!r}, which is already used")
-        columns[key_str] = vector_values(key_str, value)
-    validate_column_lengths(columns)
-    return columns
-
-
 def record_table_columns(rows: list[Mapping[str, Any]]) -> dict[str, list[Any]]:
     headers, key_map = collect_record_headers(rows)
     columns: dict[str, list[Any]] = {header: [] for header in headers}
@@ -408,18 +351,6 @@ def numpy_table_width(array: Any) -> int:
     if len(shape) != 2:
         raise ValueError(f"numpy input must be 1D or 2D, got {len(shape)} dimensions")
     return int(shape[1])
-
-
-def numpy_table_columns(array: Any) -> dict[str, list[Any]]:
-    import numpy as np
-
-    values = np.asarray(array)
-    if values.ndim == 1:
-        return {"x0": values.tolist()}
-    if values.ndim != 2:
-        raise ValueError(f"numpy input must be 1D or 2D, got {values.ndim} dimensions")
-    headers = [f"x{index}" for index in range(values.shape[1])]
-    return {header: values[:, index].tolist() for index, header in enumerate(headers)}
 
 
 def reject_duplicate_column_names(names: Sequence[str], kind: str) -> None:
@@ -501,7 +432,7 @@ def table_column_names(data: Any) -> list[str] | None:
     if kind == "pyarrow":
         return [str(name) for name in data.column_names]
     if isinstance(data, Mapping):
-        return list(mapping_table_columns(data))
+        return list(_table_column_views(data)[0])
     if (
         isinstance(data, Sequence)
         and not isinstance(data, (str, bytes, bytearray))

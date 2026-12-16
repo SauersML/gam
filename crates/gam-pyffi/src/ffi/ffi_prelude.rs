@@ -19,13 +19,11 @@ pub(crate) use gam::linalg::faer_ndarray::{
     array2_to_matmut, factorize_symmetricwith_fallback,
 };
 
-pub(crate) use gam::families::inverse_link::{apply_inverse_link_spec_vec, apply_inverse_link_vec};
-
 pub(crate) use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 
 pub(crate) use gam::solver::gaussian_reml::{
     GaussianRemlMultiBackwardProblem,
-    gaussian_reml_blocks_orthogonal_shared_scale, gaussian_reml_free_b_score,
+    gaussian_reml_blocks_orthogonal_shared_scale,
     gaussian_reml_multi_closed_form_backward, gaussian_reml_multi_closed_form_backward_batch,
     gaussian_reml_multi_closed_form_backward_from_fit, gaussian_reml_multi_closed_form_with_cache,
 };
@@ -54,7 +52,7 @@ pub(crate) use gam::inference::model::{
 
 pub(crate) use gam::inference::model_extension::ExtendGroupRequest;
 
-pub(crate) use gam_predict::posterior_bands::{self, PosteriorPredictBandsPayload};
+pub(crate) use gam_predict::posterior_bands;
 
 pub(crate) use gam_predict::FittedModelPredictExt;
 pub(crate) use gam_predict::model_frame::prediction_consumable_columns;
@@ -79,30 +77,24 @@ pub(crate) use gam::families::fit_orchestration::descriptors::build_analytic_pen
 
 pub(crate) use gam::terms::basis::{
     BasisOptions, CenterStrategy, Dense, DuchonBasisSpec, DuchonNullspaceOrder,
-    DuchonOperatorPenaltySpec, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
+    DuchonOperatorPenaltySpec, MaternLengthScale, MaternNu,
     OneDimensionalBoundary, OperatorPenaltySpec, PeriodicBSplineBasisSpec, SpatialIdentifiability,
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
-    bspline_derivative_penalty_matrix, bspline_tensor_first_derivative, build_duchon_basis,
+    bspline_derivative_penalty_matrix,
     build_duchon_basis_mixed_periodicity_auto, build_duchon_basis_spec_chart,
-    build_duchon_operator_penalty_matrices,
-    build_matern_basis_literal_aniso, build_periodic_bspline_basis_1d,
-    build_spherical_spline_basis, build_thin_plate_penalty_matrix, create_basis,
+    build_periodic_bspline_basis_1d,
+    build_spherical_spline_basis, create_basis,
     cyclic_bspline_derivative_penalty_matrix,
-    duchon_nullspace_order_from_m,
-    duchon_sae_atom_basis_with_jet,
-    matern_input_location_hessian_nd, matern_input_location_jet_nd,
+    matern_design_nd, matern_input_location_hessian_nd, matern_input_location_jet_nd,
     periodic_bspline_derivative_nd,
-    periodic_bspline_first_derivative_nd,
-    resolve_duchon_orders, select_spherical_farthest_point_centers, sphere_first_derivative_nd,
+    resolve_duchon_orders, select_spherical_farthest_point_centers,
     spherical_spline_design_hessian, spherical_spline_design_jet,
 };
 
 pub(crate) use gam::terms::basis::input_loc_derivatives::contract_input_loc_gradient;
 
 pub(crate) use gam::terms::basis::position_basis::{
-    PositionBasisKind, PositionBasisLocations, PositionPenaltyRequest, ResolvedPositionBasis,
-    resolve_position_basis,
-    validate_position_period,
+    PositionBasisKind, PositionBasisLocations, validate_duchon_period,
 };
 
 pub(crate) use gam::terms::basis::{
@@ -117,14 +109,8 @@ pub(crate) use gam::families::latent_outer::{LatentOptimizeError, LatentStart, o
 
 pub(crate) use gam::terms::smooth::BlockwisePenalty;
 
-pub(crate) use gam::terms::basis::matern_gradient::{
-    MaternBasisGradientTarget, StreamingMaternBasisGradientEvaluator,
-};
 pub(crate) use gam::terms::{
-    AnalyticPenalty as AnalyticPenaltyTrait, AnalyticPenaltyRegistry,
-    IvaeRidgeMeanGauge as IvaeRidgeMeanGaugePenalty,
-    ParametricRowPrecisionPriorPenalty,
-    PsiSlice, RowPrecisionPriorPenalty,
+    AnalyticPenaltyRegistry,
 };
 
 pub(crate) use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
@@ -137,7 +123,7 @@ pub(crate) use gam::families::fit_orchestration::{
 pub(crate) use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis, s};
 
 pub(crate) use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayDyn, PyArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyArrayMethods,
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
 };
 
@@ -149,11 +135,11 @@ pub(crate) use pyo3::exceptions::{PyTypeError, PyValueError};
 
 pub(crate) use pyo3::prelude::*;
 
-pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
+pub(crate) use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyType};
 
 pub(crate) use serde::{Deserialize, Serialize};
 
-pub(crate) use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub(crate) use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use std::panic::{AssertUnwindSafe, catch_unwind};
 

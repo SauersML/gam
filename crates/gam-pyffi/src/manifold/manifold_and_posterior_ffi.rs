@@ -1,118 +1,3 @@
-fn normalize_coefficient_names_value(
-    names: Option<&serde_json::Value>,
-    n_coeffs: usize,
-) -> Vec<String> {
-    match names.and_then(|value| value.as_array()) {
-        Some(raw) if raw.len() == n_coeffs => raw.iter().map(coefficient_name_from_json).collect(),
-        _ => default_coefficient_names(n_coeffs),
-    }
-}
-
-fn posterior_coefficient_names_json_impl(request_json: &str) -> Result<String, String> {
-    let request: PosteriorCoefficientNamesRequest = serde_json::from_str(request_json)
-        .map_err(|err| format!("posterior_coefficient_names_json: parse request: {err}"))?;
-    let names =
-        normalize_coefficient_names_value(request.coefficient_names.as_ref(), request.n_coeffs);
-    serde_json::to_string(&names)
-        .map_err(|err| format!("posterior_coefficient_names_json: serialise names: {err}"))
-}
-
-#[derive(Deserialize)]
-struct PosteriorTraceSelectionRequest {
-    coefficient_names: Vec<String>,
-    coefficients: Option<serde_json::Value>,
-    max_panels: usize,
-}
-
-#[derive(Serialize)]
-struct PosteriorTraceSelectionPayload {
-    indices: Vec<usize>,
-    labels: Vec<String>,
-}
-
-fn trace_index_from_value(
-    value: &serde_json::Value,
-    names: &[String],
-    n_coeffs: usize,
-) -> Result<usize, String> {
-    match value {
-        serde_json::Value::String(name) => names
-            .iter()
-            .position(|entry| entry == name)
-            .ok_or_else(|| format!("unknown coefficient {name:?}; known: {names:?}")),
-        serde_json::Value::Number(number) => {
-            let raw = number
-                .as_i64()
-                .ok_or_else(|| format!("coefficient index must be an integer, got {number}"))?;
-            if raw < 0 || raw as usize >= n_coeffs {
-                return Err(format!(
-                    "coefficient index {raw} out of range for {n_coeffs} coefficients"
-                ));
-            }
-            Ok(raw as usize)
-        }
-        other => Err(format!(
-            "coefficient selector must be a name, index, or list of names/indices; got {other}"
-        )),
-    }
-}
-
-fn posterior_trace_selection_json_impl(request_json: &str) -> Result<String, String> {
-    let request: PosteriorTraceSelectionRequest = serde_json::from_str(request_json)
-        .map_err(|err| format!("posterior_trace_selection_json: parse request: {err}"))?;
-    let n_coeffs = request.coefficient_names.len();
-    let indices = match request.coefficients.as_ref() {
-        None | Some(serde_json::Value::Null) => (0..request.max_panels.min(n_coeffs)).collect(),
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .map(|item| trace_index_from_value(item, &request.coefficient_names, n_coeffs))
-            .collect::<Result<Vec<_>, _>>()?,
-        Some(value) => vec![trace_index_from_value(
-            value,
-            &request.coefficient_names,
-            n_coeffs,
-        )?],
-    };
-    if indices.is_empty() {
-        return Err("plot_trace: no coefficients selected".to_string());
-    }
-    let labels = indices
-        .iter()
-        .map(|index| request.coefficient_names[*index].clone())
-        .collect();
-    let payload = PosteriorTraceSelectionPayload { indices, labels };
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("posterior_trace_selection_json: serialise payload: {err}"))
-}
-
-fn posterior_draw_bands_impl(
-    eta: Array2<f64>,
-    mean: Array2<f64>,
-    level: f64,
-) -> Result<PosteriorPredictBandsPayload, String> {
-    let (n_draws, n_rows) = eta.dim();
-    let (
-        linear_predictor,
-        linear_predictor_lower,
-        linear_predictor_upper,
-        mean,
-        mean_lower,
-        mean_upper,
-    ) = posterior_bands::draw_bands_from_matrices(eta.view(), mean.view(), level)?;
-    Ok(PosteriorPredictBandsPayload {
-        linear_predictor,
-        linear_predictor_lower,
-        linear_predictor_upper,
-        mean,
-        mean_lower,
-        mean_upper,
-        n_rows,
-        n_draws,
-        model_class: String::new(),
-        family_kind: String::new(),
-    })
-}
-
 /// Typed result of a posterior-predictive η evaluation. Carried as ndarray /
 /// plain fields between the predict and bands paths and converted to numpy at
 /// the pyfunction edge; the `(n_draws, n_rows)` matrix never rides JSON.
@@ -121,37 +6,6 @@ struct PosteriorPredictResult {
     mean: Array2<f64>,
     model_class: String,
     family_kind: String,
-    /// Serialized parameterized `InverseLink` metadata for callers that inspect
-    /// the fitted link. Response draws themselves come from the polymorphic core
-    /// predictor and never reconstruct a mean from this metadata.
-    link_spec: String,
-}
-
-fn posterior_predict_bands_encoded_table_impl(
-    model: &FittedModel,
-    source: EncodedDataset,
-    samples: Array2<f64>,
-    level: f64,
-) -> Result<PosteriorPredictBandsPayload, String> {
-    // Reuse the polymorphic core prediction pipeline, then collapse both its
-    // canonical-predictor and response-mean matrices inside Rust so predict()
-    // never materializes either draw matrix on the Python side.
-    let result = posterior_predict_encoded_table_impl(model, source, samples)?;
-    let (n_draws, n_rows) = result.eta.dim();
-    let (eta_mean, eta_lower, eta_upper, mean, mean_lower, mean_upper) =
-        posterior_bands::draw_bands_from_matrices(result.eta.view(), result.mean.view(), level)?;
-    Ok(PosteriorPredictBandsPayload {
-        linear_predictor: eta_mean,
-        linear_predictor_lower: eta_lower,
-        linear_predictor_upper: eta_upper,
-        mean,
-        mean_lower,
-        mean_upper,
-        n_rows,
-        n_draws,
-        model_class: result.model_class,
-        family_kind: result.family_kind,
-    })
 }
 
 fn posterior_predict_encoded_table_impl(
@@ -175,18 +29,17 @@ fn posterior_predict_encoded_table_impl(
         mean: matrices.mean,
         model_class: prediction_model_class_label(&model),
         family_kind: family_link_kind(&model_likelihood_spec(&model)).to_string(),
-        link_spec: model_link_spec_json(&model)?,
     })
 }
 
 fn sample_encoded_table_impl(
     model: &FittedModel,
     source: EncodedDataset,
-    options_json: Option<&str>,
+    samples: Option<usize>,
+    seed: Option<u64>,
 ) -> Result<SamplePayload, String> {
     let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
-    let options = parse_sample_options(options_json)?;
-    let cfg = resolve_nuts_config(&model, options);
+    let cfg = resolve_nuts_config(&model, samples, seed);
     let col_map = dataset.column_map();
     let training_headers = model.training_headers.as_ref();
     let nuts = gam::inference::sample::sample_saved_model(
@@ -216,19 +69,6 @@ fn family_link_kind(family: &LikelihoodSpec) -> &'static str {
         (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => "beta-logistic",
         _ => family.link_function().name(),
     }
-}
-
-/// Serialize the fully parameterized [`InverseLink`] of a model's likelihood to
-/// JSON so the Python wrapper can carry it back into the response-scale
-/// transform (`apply_inverse_link_array`) as a typed
-/// `link_spec` rather than a lossy `family_kind` tag. The parameterized links
-/// (`Sas`, `Mixture`, `LatentCLogLog`, `BetaLogistic`) carry per-fit state that
-/// the bare string tag cannot represent; this is the seam that wires their
-/// response-scale draws (issue #1133).
-fn model_link_spec_json(model: &FittedModel) -> Result<String, String> {
-    let spec = model_likelihood_spec(model);
-    serde_json::to_string(&spec.link)
-        .map_err(|error| format!("failed to serialize fitted inverse-link identity: {error}"))
 }
 
 /// Extract the `LikelihoodSpec` carried by the saved model's `family_state`.
@@ -274,7 +114,6 @@ fn build_sample_payload(
         },
         model_class: prediction_model_class_label(model),
         family_kind: family_link_kind(&model_likelihood_spec(&model)).to_string(),
-        link_spec: model_link_spec_json(model)?,
         // The badge is a property of the draws, stamped by the sampler that
         // produced them (gam#2778); nothing here re-derives it from the
         // model class.
@@ -385,44 +224,10 @@ fn term_blocks_for_model_impl(
         .collect())
 }
 
-#[pyfunction]
-fn build_difference_smooth_request_json(
-    view: &str,
-    group: Option<String>,
-    pairs: Option<Vec<(String, String)>>,
-    n: usize,
-    level: Option<f64>,
-    simultaneous: bool,
-    n_sim: Option<usize>,
-    seed: Option<u64>,
-    marginalise_random: bool,
-    group_means: bool,
-    template: Option<HashMap<String, String>>,
-) -> PyResult<String> {
-    let payload = gam::inference::difference_smooth::DifferenceSmoothRequest {
-        view: view.to_string(),
-        group,
-        pairs,
-        n,
-        level,
-        simultaneous,
-        n_sim,
-        seed,
-        marginalise_random,
-        group_means,
-        template: template.map(|values| values.into_iter().collect()),
-    };
-    serde_json::to_string(&payload).map_err(|err| {
-        py_value_error(format!(
-            "failed to serialize difference_smooth request json: {err}"
-        ))
-    })
-}
-
-fn difference_smooth_json_impl(model: &FittedModel, request_json: &str) -> Result<String, String> {
-    let request: gam::inference::difference_smooth::DifferenceSmoothRequest =
-        serde_json::from_str(request_json)
-            .map_err(|err| format!("failed to parse difference_smooth request json: {err}"))?;
+fn difference_smooth_impl(
+    model: &FittedModel,
+    request: gam::inference::difference_smooth::DifferenceSmoothRequest,
+) -> Result<serde_json::Value, String> {
     let fit = fit_result_from_saved_model_for_prediction(&model)?;
     // The band prices its SEs off the covariance the fit publishes, as
     // `summary()` and `partial_dependence` do (#2779); a fit whose correction
@@ -460,7 +265,7 @@ fn difference_smooth_json_impl(model: &FittedModel, request_json: &str) -> Resul
             gam_predict::partial_effect::standard_mean_design(&model, dataset)
         },
     )?;
-    serde_json::to_string(&rows)
+    serde_json::to_value(rows)
         .map_err(|err| format!("failed to serialize difference_smooth rows: {err}"))
 }
 
@@ -761,44 +566,16 @@ fn report_html_impl(model: &FittedModel) -> Result<String, String> {
     render_html(&report_input)
 }
 
-/// Python-facing wrapper that builds the analytic-penalty registry from a pair
-/// of JSON strings (`latents`, `descriptors`) and returns a JSON array where
-/// each entry exposes its canonical `kind` tag — the same string returned by
-/// `AnalyticPenaltyKind::name()`. This is the round-trip surface exercised by
-/// Python tests to confirm that descriptor JSON travels through the Rust side
-/// without losing identity.
-#[pyfunction]
-fn build_analytic_penalty_registry_json(
+/// The analytic penalties of `penalties_json` on the latent blocks of `latents_json`.
+fn read_analytic_penalties(
     latents_json: &str,
-    descriptors_json: &str,
-) -> PyResult<String> {
-    let latents: serde_json::Value = serde_json::from_str(latents_json)
-        .map_err(|err| py_value_error(format!("invalid latents json: {err}")))?;
-    let descriptors: serde_json::Value = serde_json::from_str(descriptors_json)
-        .map_err(|err| py_value_error(format!("invalid descriptors json: {err}")))?;
-    let registry = build_analytic_penalty_registry_from_json(Some(&latents), Some(&descriptors))
-        .map_err(py_value_error)?;
-    let entries: Vec<serde_json::Value> = registry
-        .penalties
-        .iter()
-        .map(|penalty| {
-            let mut entry = serde_json::Map::new();
-            entry.insert(
-                "kind".to_string(),
-                serde_json::Value::String(penalty.name().to_string()),
-            );
-            entry.insert(
-                "kind_tag".to_string(),
-                serde_json::Value::String(penalty.kind_tag().to_string()),
-            );
-            serde_json::Value::Object(entry)
-        })
-        .collect();
-    serde_json::to_string(&serde_json::Value::Array(entries)).map_err(|err| {
-        py_value_error(format!(
-            "failed to serialize analytic penalty registry json: {err}"
-        ))
-    })
+    penalties_json: &str,
+) -> Result<AnalyticPenaltyRegistry, String> {
+    let parse = |json: &str| serde_json::from_str(json).map_err(|error| error.to_string());
+    build_analytic_penalty_registry_from_json(
+        Some(&parse(latents_json)?),
+        Some(&parse(penalties_json)?),
+    )
 }
 
 /// The registry of the given penalties, with `rho` checked against it. Without one, every
@@ -808,11 +585,7 @@ fn analytic_penalties_at(
     penalties_json: &str,
     rho: Option<ArrayView1<'_, f64>>,
 ) -> Result<(AnalyticPenaltyRegistry, Array1<f64>), String> {
-    let latents: serde_json::Value =
-        serde_json::from_str(latents_json).map_err(|err| format!("invalid latents json: {err}"))?;
-    let penalties: serde_json::Value = serde_json::from_str(penalties_json)
-        .map_err(|err| format!("invalid penalties json: {err}"))?;
-    let registry = build_analytic_penalty_registry_from_json(Some(&latents), Some(&penalties))?;
+    let registry = read_analytic_penalties(latents_json, penalties_json)?;
     let rho = match rho {
         Some(rho) => rho.to_owned(),
         None => Array1::zeros(registry.total_rho_count()),
@@ -1075,68 +848,23 @@ fn manifold_ambient_dimension(manifold_json: &str) -> PyResult<usize> {
     Ok(manifold.ambient_dim())
 }
 
-/// Evaluate the periodic harmonic (Fourier) basis at angles ``theta`` (radians).
-/// Returns ``(N, 2*harmonics + 1)`` ndarray with columns
-/// ``[1, cos(theta), sin(theta), cos(2 theta), sin(2 theta), ...]``.
-#[pyfunction(signature = (theta, harmonics))]
-fn periodic_harmonic_basis<'py>(
-    py: Python<'py>,
-    theta: PyReadonlyArray1<'py, f64>,
-    harmonics: usize,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let t = theta.as_array();
-    let n = t.len();
-    let width = 2 * harmonics + 1;
-    let mut out = Array2::<f64>::zeros((n, width));
-    for (row, &angle) in t.iter().enumerate() {
-        out[(row, 0)] = 1.0;
-        for h in 1..=harmonics {
-            let arg = (h as f64) * angle;
-            out[(row, 2 * h - 1)] = arg.cos();
-            out[(row, 2 * h)] = arg.sin();
-        }
-    }
-    Ok(out.into_pyarray(py).unbind())
-}
-
-/// Derivative of :func:`periodic_harmonic_basis` with respect to ``theta``.
-#[pyfunction(signature = (theta, harmonics))]
-fn periodic_harmonic_basis_derivative<'py>(
-    py: Python<'py>,
-    theta: PyReadonlyArray1<'py, f64>,
-    harmonics: usize,
-) -> PyResult<Py<PyArray2<f64>>> {
-    let t = theta.as_array();
-    let n = t.len();
-    let width = 2 * harmonics + 1;
-    let mut out = Array2::<f64>::zeros((n, width));
-    for (row, &angle) in t.iter().enumerate() {
-        for h in 1..=harmonics {
-            let arg = (h as f64) * angle;
-            out[(row, 2 * h - 1)] = -(h as f64) * arg.sin();
-            out[(row, 2 * h)] = (h as f64) * arg.cos();
-        }
-    }
-    Ok(out.into_pyarray(py).unbind())
-}
-
 fn parse_fit_config(config_json: Option<&str>) -> Result<FitConfig, String> {
     gam::config_resolve::parse_fit_config_json(config_json)
 }
 
-fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str, bool) {
+fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str) {
     match request {
         FitRequest::Standard(standard_request) => {
-            (standard_request.family.pretty_name(), "standard", true)
+            (standard_request.family.pretty_name(), "standard")
         }
         FitRequest::GaussianLocationScale(_) => {
-            ("Gaussian location-scale", "gaussian location-scale", true)
+            ("Gaussian location-scale", "gaussian location-scale")
         }
         FitRequest::BinomialLocationScale(_) => {
-            ("Binomial location-scale", "binomial location-scale", true)
+            ("Binomial location-scale", "binomial location-scale")
         }
         FitRequest::SurvivalLocationScale(_) => {
-            ("Survival location-scale", "survival location-scale", true)
+            ("Survival location-scale", "survival location-scale")
         }
         FitRequest::SurvivalTransformation(request) => {
             // cause_count is Result<usize, SurvivalError>; on error fall through
@@ -1146,49 +874,32 @@ fn request_metadata(request: &FitRequest<'_>) -> (&'static str, &'static str, bo
             )
             .unwrap_or(1);
             if cause_count > 1 {
-                ("Cause-specific survival", "competing risks survival", true)
+                ("Cause-specific survival", "competing risks survival")
             } else {
                 match request.spec.likelihood_mode {
                     gam::families::survival::construction::SurvivalLikelihoodMode::Weibull => {
-                        ("Survival Weibull", "survival", true)
+                        ("Survival Weibull", "survival")
                     }
-                    _ => ("Survival", "survival", true),
+                    _ => ("Survival", "survival"),
                 }
             }
         }
         FitRequest::BernoulliMarginalSlope(_) => {
-            ("Bernoulli marginal-slope", "bernoulli marginal-slope", true)
+            ("Bernoulli marginal-slope", "bernoulli marginal-slope")
         }
         FitRequest::SurvivalMarginalSlope(_) => {
-            ("Survival marginal-slope", "survival marginal-slope", true)
+            ("Survival marginal-slope", "survival marginal-slope")
         }
-        FitRequest::LatentSurvival(_) => ("Latent survival", "latent survival", true),
-        FitRequest::LatentBinary(_) => ("Latent binary", "latent binary", true),
+        FitRequest::LatentSurvival(_) => ("Latent survival", "latent survival"),
+        FitRequest::LatentBinary(_) => ("Latent binary", "latent binary"),
         FitRequest::TransformationNormal(_) => {
-            ("Transformation-normal", "transformation-normal", true)
+            ("Transformation-normal", "transformation-normal")
         }
         FitRequest::DispersionLocationScale(_) => (
             "Dispersion location-scale",
             "dispersion location-scale",
-            true,
         ),
     }
-}
-
-fn parse_predict_options(options_json: Option<&str>) -> Result<PyPredictOptions, String> {
-    let options = match options_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<PyPredictOptions>(raw)
-            .map_err(|err| format!("invalid predict options json: {err}"))?,
-        _ => PyPredictOptions::default(),
-    };
-    if let Some(interval) = options.interval {
-        if !(0.0 < interval && interval < 1.0) {
-            return Err(format!(
-                "prediction interval must be in (0, 1); got {interval}"
-            ));
-        }
-    }
-    Ok(options)
 }
 
 fn dataset_with_model_schema(
@@ -1200,7 +911,7 @@ fn dataset_with_model_schema(
     // schema_check). We deliberately skip the schema_check call here because
     // schema_check would otherwise do a full encode internally, doubling the
     // O(N·p) FFI ingest cost. Any encoding errors below surface directly.
-    let expected_names = required_prediction_columns(model)?;
+    let expected_names = model.prediction_required_columns()?;
     let present_names = headers.iter().cloned().collect::<BTreeSet<_>>();
     let missing = expected_names
         .difference(&present_names)
@@ -1294,7 +1005,7 @@ fn dataset_from_x_array_with_model_schema(
              call Model.predict(df_or_dict) instead so predictor columns can be matched by name"
             .to_string()
     })?;
-    let required = required_prediction_columns(model)?;
+    let required = model.prediction_required_columns()?;
     let positional_feature_names: Vec<String> = training_headers
         .iter()
         .filter(|name| required.contains(name.as_str()))
@@ -1455,14 +1166,6 @@ fn saved_model_class_traits(py: Python<'_>, model: PyRef<'_, PyFittedModel>) -> 
     out.set_item("point_column", model.predict_model_class().point_column())?;
     out.set_item("model_class", label)?;
     Ok(out.unbind())
-}
-
-/// The columns a prediction frame *must* carry for this model. Delegates to the
-/// single shared authority on the formula→columns contract
-/// (`FittedModel::prediction_required_columns`) so the CLI and PyFFI predict
-/// paths agree exactly (including a smooth's `by=` grouping column).
-fn required_prediction_columns(model: &FittedModel) -> Result<BTreeSet<String>, String> {
-    model.prediction_required_columns()
 }
 
 /// Project a prediction frame onto the columns the model actually references,
@@ -1642,141 +1345,6 @@ fn bspline_basis_derivative_impl(
     )
     .map_err(|err| format!("failed to evaluate B-spline derivative: {err}"))?;
     Ok((*basis).clone())
-}
-
-/// Compute the data-metric Duchon radial chart once over the complete position
-/// collection. Strict operator policy forces the raw-Gram pass through row
-/// chunks, so this never constructs the concatenated `n × p` design that the
-/// position-batched API is designed to avoid.
-fn duchon_position_radial_reparam_streamed(
-    t: ArrayView1<'_, f64>,
-    centers: ArrayView1<'_, f64>,
-    m: usize,
-    periodic: bool,
-    period: Option<f64>,
-) -> Result<Option<Array2<f64>>, String> {
-    validate_vector("t", t)?;
-    validate_vector("centers", centers)?;
-    if m == 0 {
-        return Err("Duchon m must be at least 1".to_string());
-    }
-    if periodic {
-        return Ok(None);
-    }
-    if period.is_some() {
-        return Err("Duchon period is only valid when periodic=true".to_string());
-    }
-    let data = column_array(t);
-    let center_matrix = column_array(centers);
-    let spec = DuchonBasisSpec {
-        radial_reparam: None,
-        center_strategy: CenterStrategy::UserProvided(center_matrix),
-        periodic: None,
-        length_scale: None,
-        power: 0.0,
-        nullspace_order: duchon_nullspace_order_from_m(m),
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
-    };
-    let mut workspace = gam::terms::basis::BasisWorkspace::with_policy(
-        gam::ResourcePolicy::analytic_operator_required(),
-    );
-    let built =
-        gam::terms::basis::build_duchon_basiswithworkspace(data.view(), &spec, &mut workspace)
-            .map_err(|err| format!("failed to freeze global Duchon radial chart: {err}"))?;
-    match built.metadata {
-        gam::terms::basis::BasisMetadata::Duchon { radial_reparam, .. } => Ok(radial_reparam),
-        other => Err(format!(
-            "global Duchon radial-chart build returned unexpected metadata {:?}",
-            std::mem::discriminant(&other)
-        )),
-    }
-}
-
-fn duchon_basis_1d_impl_with_radial_reparam(
-    t: ArrayView1<'_, f64>,
-    centers: ArrayView1<'_, f64>,
-    m: usize,
-    periodic: bool,
-    period: Option<f64>,
-    radial_reparam: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, String> {
-    validate_vector("t", t)?;
-    validate_vector("centers", centers)?;
-    if m == 0 {
-        return Err("Duchon m must be at least 1".to_string());
-    }
-    if periodic && radial_reparam.is_some() {
-        return Err(
-            "periodic Duchon positions do not admit an open-domain radial reparameterization"
-                .to_string(),
-        );
-    }
-    let data = column_array(t);
-    let center_matrix = column_array(centers);
-    let spec = DuchonBasisSpec {
-        radial_reparam: radial_reparam.cloned(),
-        center_strategy: CenterStrategy::UserProvided(center_matrix),
-        periodic: None,
-        length_scale: None,
-        power: 0.0,
-        nullspace_order: duchon_nullspace_order_from_m(m),
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: Default::default(),
-        boundary: OneDimensionalBoundary::Open,
-    };
-    if periodic {
-        // Honor the explicit domain-wrap `period`; auto-derive (None) only when
-        // the caller did not supply one. Matches the penalty path (gam#580).
-        let periods_1d: Option<[f64; 1]> = period.map(|p| [p]);
-        let built = build_duchon_basis_mixed_periodicity_auto(
-            data.view(),
-            &spec,
-            &[true],
-            periods_1d.as_ref().map(|p| p.as_slice()),
-        )
-        .map_err(|err| format!("failed to evaluate Duchon basis: {err}"))?;
-        return built
-            .design
-            .try_to_dense_by_chunks("duchon_basis_1d_impl")
-            .map_err(|err| format!("failed to evaluate Duchon basis: {err}"));
-    }
-    let built = build_duchon_basis(data.view(), &spec)
-        .map_err(|err| format!("failed to evaluate Duchon basis: {err}"))?;
-    built
-        .design
-        .try_to_dense_by_chunks("duchon_basis_1d_impl")
-        .map_err(|err| format!("failed to evaluate Duchon basis: {err}"))
-}
-
-fn duchon_basis_1d_derivative_impl_with_radial_reparam(
-    t: ArrayView1<'_, f64>,
-    centers: ArrayView1<'_, f64>,
-    m: usize,
-    order: usize,
-    periodic: bool,
-    period: Option<f64>,
-    radial_reparam: Option<&Array2<f64>>,
-) -> Result<Array2<f64>, String> {
-    validate_vector("t", t)?;
-    validate_vector("centers", centers)?;
-    if m == 0 {
-        return Err("Duchon m must be at least 1".to_string());
-    }
-    gam::terms::basis::create_duchon_basis_1d_derivative_dense_with_radial_reparam(
-        t,
-        centers,
-        0.0,
-        duchon_nullspace_order_from_m(m),
-        periodic,
-        if periodic { period } else { None },
-        radial_reparam.map(|v| v.view()),
-        order,
-    )
-    .map_err(|err| format!("failed to evaluate Duchon basis derivative: {err}"))
 }
 
 fn smoothness_penalty_impl(
@@ -1984,98 +1552,6 @@ mod batch_tests {
         }
     }
 
-    #[test]
-    fn position_batched_backward_grad_t_matches_direct_t_finite_difference() {
-        let t = array![
-            0.08, 0.16, 0.27, 0.39, 0.51, 0.64, 0.76, 0.89, 0.10, 0.19, 0.31, 0.43, 0.56, 0.68,
-            0.80, 0.92
-        ];
-        let y = Array2::from_shape_fn((t.len(), 2), |(row, output)| {
-            let u = t[row];
-            let scale = output as f64 + 1.0;
-            0.3 + 0.4 * scale * u + 0.15 * (2.0 * u + 0.2 * scale).sin()
-        });
-        let offsets = array![0_usize, 8_usize, 16_usize];
-        let knots = array![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
-        let penalty = Array2::from_diag(&array![0.2, 0.35, 0.8, 1.4, 2.2, 3.1, 4.0]);
-        let weights = array![
-            1.0, 0.9, 1.1, 1.2, 0.85, 1.05, 0.95, 1.07, 1.0, 1.15, 0.88, 1.04, 0.93, 1.08, 0.97,
-            1.12
-        ];
-        let grad_lambda = array![0.0, 0.0];
-        let grad_reml_score = array![0.0, 0.0];
-        let grad_coefficients = Array3::zeros((2, penalty.nrows(), y.ncols()));
-        let grad_fitted = Array2::from_shape_fn(y.dim(), |(row, output)| {
-            0.02 * ((row as f64 + 1.0) * (output as f64 + 1.5)).sin()
-        });
-
-        let analytic = gaussian_reml_fit_positions_batched_backward_impl(
-            t.view(),
-            y.view(),
-            offsets.view(),
-            knots.view(),
-            "bspline",
-            3,
-            false,
-            None,
-            penalty.view(),
-            Some(weights.view()),
-            Some(0.7),
-            Some(grad_lambda.view()),
-            Some(grad_coefficients.view()),
-            Some(grad_fitted.view()),
-            Some(grad_reml_score.view()),
-            None,
-            None,
-            0,
-            None,
-        )
-        .expect("position batched backward");
-
-        let loss = |candidate_t: ArrayView1<'_, f64>| -> f64 {
-            let fit = gaussian_reml_fit_positions_batched_impl(
-                candidate_t,
-                y.view(),
-                offsets.view(),
-                knots.view(),
-                "bspline",
-                3,
-                false,
-                None,
-                penalty.view(),
-                Some(weights.view()),
-                Some(0.7),
-                None,
-                0,
-            )
-            .expect("position batched forward");
-            let mut value = 0.0;
-            for row in 0..y.nrows() {
-                for j in 0..y.ncols() {
-                    value += grad_fitted[[row, j]] * fit.fitted[[row, j]];
-                }
-            }
-            value
-        };
-
-        let eps = 1.0e-6;
-        for row in 0..t.len() {
-            let mut plus = t.clone();
-            let mut minus = t.clone();
-            plus[row] += eps;
-            minus[row] -= eps;
-            let fd = (loss(plus.view()) - loss(minus.view())) / (2.0 * eps);
-            let diff = (analytic.grad_t[row] - fd).abs();
-            let tol = 5.0e-5_f64.max(5.0e-5 * analytic.grad_t[row].abs().max(fd.abs()));
-            assert!(
-                diff <= tol,
-                "grad_t[{row}] mismatch: analytic={:.12e}, finite_difference={:.12e}, diff={diff:.3e}, tol={tol:.3e}",
-                analytic.grad_t[row],
-                fd
-            );
-        }
-    }
-
 }
 
 fn validate_vector(name: &str, values: ArrayView1<'_, f64>) -> Result<(), String> {
@@ -2262,11 +1738,13 @@ fn predict_table_survival(
         .is_some_and(|cause_count| cause_count > 1)
     {
         let result = predict_competing_risks_survival_result(model, dataset, options)?;
-        return serialize_competing_risks_prediction_payload(result, options.interval)
-            .map(TablePrediction::CompetingRisks);
+        return CompetingRisksTable::new(result, options.interval)
+            .map(|table| TablePrediction::CompetingRisks(Box::new(table)));
     }
     let result = predict_survival_result(model, dataset, options)?;
-    serialize_survival_prediction_payload(model, result).map(TablePrediction::Survival)
+    let saved_class = model.predict_model_class();
+    let model_class = survival_model_class(result.likelihood_mode, saved_class.name()).to_string();
+    Ok(TablePrediction::Survival { model_class, result: Box::new(result) })
 }
 
 fn predict_competing_risks_survival_result(
@@ -2316,6 +1794,7 @@ fn predict_survival_result(
 ) -> Result<gam::families::survival::predict::SurvivalPredictResult, String> {
     use gam::families::survival::predict::{
         SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival,
+        predict_survival_with_band,
     };
 
     let col_map = dataset.column_map();
@@ -2349,7 +1828,12 @@ fn predict_survival_result(
         estimand: SurvivalPredictEstimand::PosteriorMean,
     };
     let covariance_mode = survival_band_covariance_mode(model, options)?;
-    Ok(predict_survival(request, covariance_mode)?)
+    // An interval request also asks for the central interval of the posterior
+    // law of `S`, which is not `mean ± z·se` (gam#3560).
+    Ok(match options.interval {
+        Some(level) => predict_survival_with_band(request, covariance_mode, level)?,
+        None => predict_survival(request, covariance_mode)?,
+    })
 }
 
 /// The covariance definition behind a survival prediction's uncertainty: the
@@ -2363,7 +1847,7 @@ fn survival_band_covariance_mode(
     options: &PyPredictOptions,
 ) -> Result<gam::families::survival::predict::SurvivalPredictionCovarianceMode, String> {
     use gam::families::survival::predict::{SurvivalPredictionCovarianceMode, saved_fit_result};
-    let mode = match parse_covariance_mode(options.covariance_mode.as_deref())? {
+    let mode = match options.covariance_mode {
         Some(mode) => mode,
         None => saved_fit_result(model)?.published_covariance_mode(),
     };
@@ -2375,430 +1859,6 @@ fn survival_band_covariance_mode(
             SurvivalPredictionCovarianceMode::SmoothingCorrected
         }
     })
-}
-
-fn serialize_survival_prediction_payload(
-    model: &FittedModel,
-    result: gam::families::survival::predict::SurvivalPredictResult,
-) -> Result<String, String> {
-    // Rowwise flatten for JSON transport.
-    let n = result.hazard.nrows();
-    let t = result.hazard.ncols();
-    let mut hazard_rows = Vec::with_capacity(n);
-    let mut survival_rows = Vec::with_capacity(n);
-    let mut cumulative_rows = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut hrow = Vec::with_capacity(t);
-        let mut srow = Vec::with_capacity(t);
-        let mut crow = Vec::with_capacity(t);
-        for j in 0..t {
-            hrow.push(result.hazard[[i, j]]);
-            srow.push(result.survival[[i, j]]);
-            crow.push(result.cumulative_hazard[[i, j]]);
-        }
-        hazard_rows.push(hrow);
-        survival_rows.push(srow);
-        cumulative_rows.push(crow);
-    }
-    let survival_se_rows = result.survival_se.as_ref().map(|se| {
-        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut row = Vec::with_capacity(t);
-            for j in 0..t {
-                row.push(se[[i, j]]);
-            }
-            rows.push(row);
-        }
-        rows
-    });
-    let eta_se_vec = result.eta_se.as_ref().map(|v| v.to_vec());
-
-    // Populate explicit probability columns. For survival models the event
-    // probability is `1 - survival_prob`; an ambiguous `mean` column makes
-    // fixed-time Brier/calibration scoring easy to invert.
-    let mut columns = BTreeMap::<String, Vec<f64>>::new();
-    columns.insert(
-        "linear_predictor".to_string(),
-        result.linear_predictor.to_vec(),
-    );
-    let survival_col: Vec<f64> = (0..n)
-        .map(|i| result.survival[[i, t.saturating_sub(1)]])
-        .collect();
-    let failure_col: Vec<f64> = survival_col
-        .iter()
-        .map(|s| (1.0 - *s).clamp(0.0, 1.0))
-        .collect();
-    columns.insert("survival_prob".to_string(), survival_col);
-    columns.insert("failure_prob".to_string(), failure_col);
-    // Both estimands by name, as `gam predict` publishes them (#2670). The
-    // engine integrated this surface to produce `survival_prob`; a presenter
-    // that wants the plug-in should read the column rather than re-request
-    // the prediction with a different estimand.
-    if let Some(plugin) = result.survival_plugin.as_ref() {
-        let plugin_col: Vec<f64> = (0..n)
-            .map(|i| plugin[[i, t.saturating_sub(1)]])
-            .collect();
-        columns.insert("survival_prob_plugin".to_string(), plugin_col);
-    }
-
-    // Restricted mean survival time over the prediction horizon. The engine
-    // owns both the integral and the choice of horizon; this layer only moves
-    // them across the boundary.
-    let rmst = result.rmst_over_prediction_horizon();
-    if let Some(rmst) = rmst.as_ref() {
-        columns.insert("rmst".to_string(), rmst.values.to_vec());
-    }
-    let rmst_tau = rmst.as_ref().map(|rmst| rmst.tau);
-
-    let likelihood_mode_str = match result.likelihood_mode {
-        gam::families::survival::construction::SurvivalLikelihoodMode::MarginalSlope => {
-            "marginal-slope"
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::LocationScale => {
-            "location-scale"
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::Transformation => {
-            "transformation"
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::Weibull => "weibull",
-        gam::families::survival::construction::SurvivalLikelihoodMode::Latent => "latent",
-        gam::families::survival::construction::SurvivalLikelihoodMode::LatentBinary => {
-            "latent-binary"
-        }
-    };
-    let model_class_label = match result.likelihood_mode {
-        gam::families::survival::construction::SurvivalLikelihoodMode::MarginalSlope => {
-            "survival marginal-slope".to_string()
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::LocationScale => {
-            "survival location-scale".to_string()
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::Latent => {
-            "latent survival".to_string()
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::Transformation
-        | gam::families::survival::construction::SurvivalLikelihoodMode::Weibull
-        | gam::families::survival::construction::SurvivalLikelihoodMode::LatentBinary => {
-            model.predict_model_class().name().to_string()
-        }
-    };
-    let survival_payload = SurvivalPredictionPayload {
-        class: "survival_prediction",
-        model_class: model_class_label,
-        likelihood_mode: likelihood_mode_str.to_string(),
-        times: result.times.clone(),
-        hazard: hazard_rows,
-        survival: survival_rows,
-        cumulative_hazard: cumulative_rows,
-        linear_predictor: result.linear_predictor.to_vec(),
-        columns,
-        survival_se: survival_se_rows,
-        eta_se: eta_se_vec,
-        // Result-owned provenance (#2296): serialized from what the engine
-        // actually used, never echoed from the request.
-        covariance_source: result
-            .covariance_source
-            .map(|source| source.as_str().to_string()),
-        rmst_tau,
-    };
-    serde_json::to_string(&survival_payload)
-        .map_err(|err| format!("failed to serialize survival prediction payload: {err}"))
-}
-
-fn competing_risks_vector_bounds(
-    point: &[Array1<f64>],
-    standard_error: &[Array1<f64>],
-    z: f64,
-    label: &str,
-) -> Result<(Vec<Array1<f64>>, Vec<Array1<f64>>), String> {
-    if point.len() != standard_error.len() {
-        return Err(format!(
-            "competing-risks {label} interval cause count mismatch: point={}, standard_error={}",
-            point.len(),
-            standard_error.len(),
-        ));
-    }
-    let mut lower = Vec::with_capacity(point.len());
-    let mut upper = Vec::with_capacity(point.len());
-    for (cause, (point_vector, se_vector)) in point.iter().zip(standard_error).enumerate() {
-        if point_vector.len() != se_vector.len() {
-            return Err(format!(
-                "competing-risks {label} interval length mismatch for cause {}: point={}, standard_error={}",
-                cause + 1,
-                point_vector.len(),
-                se_vector.len(),
-            ));
-        }
-        let mut lower_vector = Array1::<f64>::zeros(point_vector.len());
-        let mut upper_vector = Array1::<f64>::zeros(point_vector.len());
-        for row in 0..point_vector.len() {
-            let point_value = point_vector[row];
-            let se = se_vector[row];
-            if !(point_value.is_finite() && se.is_finite() && se >= 0.0) {
-                return Err(format!(
-                    "competing-risks {label} interval requires finite point and non-negative finite SE for cause {}, row {row}; got point={point_value}, se={se}",
-                    cause + 1,
-                ));
-            }
-            lower_vector[row] = point_value - z * se;
-            upper_vector[row] = point_value + z * se;
-        }
-        lower.push(lower_vector);
-        upper.push(upper_vector);
-    }
-    Ok((lower, upper))
-}
-
-fn vectors_to_nested(vectors: &[Array1<f64>]) -> Vec<Vec<f64>> {
-    vectors.iter().map(|vector| vector.to_vec()).collect()
-}
-
-fn serialize_competing_risks_prediction_payload(
-    result: gam::families::survival::predict::CompetingRisksPredictResult,
-    interval_level: Option<f64>,
-) -> Result<String, String> {
-    let covariance_source = match (interval_level, result.covariance_source) {
-        (Some(_), Some(source)) => Some(source.as_str()),
-        (Some(_), None) => {
-            return Err(
-                "competing-risks interval is missing resolved covariance provenance".to_string(),
-            );
-        }
-        (None, Some(source)) => {
-            return Err(format!(
-                "competing-risks prediction resolved {} covariance without an interval request",
-                source.as_str()
-            ));
-        }
-        (None, None) => None,
-    };
-    let (
-        hazard_lower,
-        hazard_upper,
-        survival_lower,
-        survival_upper,
-        cumulative_hazard_lower,
-        cumulative_hazard_upper,
-        cif_band_refusal,
-        overall_survival_lower,
-        overall_survival_upper,
-        eta_lower,
-        eta_upper,
-    ) = if let Some(level) = interval_level {
-        let z = gam::inference::probability::standard_normal_quantile(0.5 + 0.5 * level)
-            .map_err(|error| {
-                format!(
-                    "competing-risks prediction interval cannot construct the normal quantile for level {level}: {error}"
-                )
-            })?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!(
-                "competing-risks prediction interval produced invalid normal quantile for level {level}: {z}"
-            ));
-        }
-        let eta_se = result.eta_se.as_ref().ok_or_else(|| {
-            "competing-risks interval requested but posterior eta SE is missing".to_string()
-        })?;
-        // The hazard, survival, cumulative-hazard and overall-survival bands are
-        // the central intervals of their posterior laws, which the library forms
-        // (gam#3560); they are published as it returns them.
-        let bands = result.bands.as_ref().ok_or_else(|| {
-            "competing-risks interval requested but the posterior bands are missing".to_string()
-        })?;
-        let hazard_lower = bands.hazard_lower.clone();
-        let hazard_upper = bands.hazard_upper.clone();
-        let survival_lower = bands.survival_lower.clone();
-        let survival_upper = bands.survival_upper.clone();
-        let cumulative_hazard_lower = bands.cumulative_hazard_lower.clone();
-        let cumulative_hazard_upper = bands.cumulative_hazard_upper.clone();
-        let overall_survival_lower = bands.overall_survival_lower.clone();
-        let overall_survival_upper = bands.overall_survival_upper.clone();
-        // The cumulative incidence has no derived central interval, so its band
-        // is refused with the library's typed reason rather than published as
-        // the clamped symmetric one (gam#3560). Its point estimate publishes.
-        let cif_band_refusal = bands.cif_refusal.reason();
-        let (eta_lower, eta_upper) =
-            competing_risks_vector_bounds(&result.linear_predictor, eta_se, z, "eta")?;
-        (
-            Some(hazard_lower),
-            Some(hazard_upper),
-            Some(survival_lower),
-            Some(survival_upper),
-            Some(cumulative_hazard_lower),
-            Some(cumulative_hazard_upper),
-            Some(cif_band_refusal),
-            Some(overall_survival_lower),
-            Some(overall_survival_upper),
-            Some(eta_lower),
-            Some(eta_upper),
-        )
-    } else {
-        if result.hazard_se.is_some()
-            || result.survival_se.is_some()
-            || result.cumulative_hazard_se.is_some()
-            || result.cif_se.is_some()
-            || result.overall_survival_se.is_some()
-            || result.eta_se.is_some()
-        {
-            return Err(
-                "competing-risks posterior SEs were produced without an interval level".to_string(),
-            );
-        }
-        (
-            None, None, None, None, None, None, None, None, None, None, None,
-        )
-    };
-    let mut columns = BTreeMap::<String, Vec<f64>>::new();
-    for (endpoint_idx, name) in result.endpoint_names.iter().enumerate() {
-        let suffix = name.replace('-', "_");
-        columns.insert(
-            format!("eta_{suffix}"),
-            result.linear_predictor[endpoint_idx].to_vec(),
-        );
-        let t_last = result.cif[endpoint_idx].ncols().saturating_sub(1);
-        columns.insert(
-            format!("failure_prob_{suffix}"),
-            (0..result.cif[endpoint_idx].nrows())
-                .map(|i| result.cif[endpoint_idx][[i, t_last]])
-                .collect(),
-        );
-        if let (Some(eta_se), Some(eta_lower), Some(eta_upper), Some(cif_se)) = (
-            result.eta_se.as_ref(),
-            eta_lower.as_ref(),
-            eta_upper.as_ref(),
-            result.cif_se.as_ref(),
-        ) {
-            columns.insert(
-                format!("eta_{suffix}_std_error"),
-                eta_se[endpoint_idx].to_vec(),
-            );
-            columns.insert(
-                format!("eta_{suffix}_lower"),
-                eta_lower[endpoint_idx].to_vec(),
-            );
-            columns.insert(
-                format!("eta_{suffix}_upper"),
-                eta_upper[endpoint_idx].to_vec(),
-            );
-            columns.insert(
-                format!("failure_prob_{suffix}_std_error"),
-                (0..cif_se[endpoint_idx].nrows())
-                    .map(|i| cif_se[endpoint_idx][[i, t_last]])
-                    .collect(),
-            );
-        }
-    }
-    let t_last = result.overall_survival.ncols().saturating_sub(1);
-    columns.insert(
-        "overall_survival".to_string(),
-        (0..result.overall_survival.nrows())
-            .map(|i| result.overall_survival[[i, t_last]])
-            .collect(),
-    );
-    if let (Some(se), Some(lower), Some(upper)) = (
-        result.overall_survival_se.as_ref(),
-        overall_survival_lower.as_ref(),
-        overall_survival_upper.as_ref(),
-    ) {
-        columns.insert(
-            "overall_survival_std_error".to_string(),
-            (0..se.nrows()).map(|i| se[[i, t_last]]).collect(),
-        );
-        columns.insert(
-            "overall_survival_lower".to_string(),
-            (0..lower.nrows()).map(|i| lower[[i, t_last]]).collect(),
-        );
-        columns.insert(
-            "overall_survival_upper".to_string(),
-            (0..upper.nrows()).map(|i| upper[[i, t_last]]).collect(),
-        );
-    }
-
-    // All-cause restricted mean survival time over the prediction horizon.
-    // Cause-specific restricted-mean-time-lost is `tau - RMST` partitioned by
-    // CIF, which the CIF surface above already carries.
-    let overall_rmst = result.overall_rmst_over_prediction_horizon();
-    if let Some(rmst) = overall_rmst.as_ref() {
-        columns.insert("rmst_overall".to_string(), rmst.values.to_vec());
-    }
-    let rmst_tau = overall_rmst.as_ref().map(|rmst| rmst.tau);
-
-    let likelihood_mode_str = match result.likelihood_mode {
-        gam::families::survival::construction::SurvivalLikelihoodMode::MarginalSlope => {
-            "marginal-slope"
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::LocationScale => {
-            "location-scale"
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::Transformation => {
-            "transformation"
-        }
-        gam::families::survival::construction::SurvivalLikelihoodMode::Weibull => "weibull",
-        gam::families::survival::construction::SurvivalLikelihoodMode::Latent => "latent",
-        gam::families::survival::construction::SurvivalLikelihoodMode::LatentBinary => {
-            "latent-binary"
-        }
-    };
-    let payload = serde_json::json!({
-        "class": "competing_risks_prediction",
-        "model_class": "competing risks survival",
-        "likelihood_mode": likelihood_mode_str,
-        "covariance_source": covariance_source,
-        "endpoint_names": result.endpoint_names,
-        "times": result.times,
-        "interval_level": interval_level,
-        "hazard": matrices_to_nested(&result.hazard),
-        "hazard_se": result.hazard_se.as_ref().map(|value| matrices_to_nested(value)),
-        "hazard_lower": hazard_lower.as_ref().map(|value| matrices_to_nested(value)),
-        "hazard_upper": hazard_upper.as_ref().map(|value| matrices_to_nested(value)),
-        "survival": matrices_to_nested(&result.survival),
-        "survival_se": result.survival_se.as_ref().map(|value| matrices_to_nested(value)),
-        "survival_lower": survival_lower.as_ref().map(|value| matrices_to_nested(value)),
-        "survival_upper": survival_upper.as_ref().map(|value| matrices_to_nested(value)),
-        "cumulative_hazard": matrices_to_nested(&result.cumulative_hazard),
-        "cumulative_hazard_se": result
-            .cumulative_hazard_se
-            .as_ref()
-            .map(|value| matrices_to_nested(value)),
-        "cumulative_hazard_lower": cumulative_hazard_lower
-            .as_ref()
-            .map(|value| matrices_to_nested(value)),
-        "cumulative_hazard_upper": cumulative_hazard_upper
-            .as_ref()
-            .map(|value| matrices_to_nested(value)),
-        "cif": matrices_to_nested(&result.cif),
-        "cif_se": result.cif_se.as_ref().map(|value| matrices_to_nested(value)),
-        "cif_band_refusal": cif_band_refusal,
-        "overall_survival": matrix_to_nested(&result.overall_survival),
-        "overall_survival_se": result
-            .overall_survival_se
-            .as_ref()
-            .map(matrix_to_nested),
-        "overall_survival_lower": overall_survival_lower.as_ref().map(matrix_to_nested),
-        "overall_survival_upper": overall_survival_upper.as_ref().map(matrix_to_nested),
-        "linear_predictor": result
-            .linear_predictor
-            .iter()
-            .map(|eta| eta.to_vec())
-            .collect::<Vec<_>>(),
-        "eta_se": result.eta_se.as_ref().map(|value| vectors_to_nested(value)),
-        "eta_lower": eta_lower.as_ref().map(|value| vectors_to_nested(value)),
-        "eta_upper": eta_upper.as_ref().map(|value| vectors_to_nested(value)),
-        "rmst_tau": rmst_tau,
-        "columns": columns,
-    });
-    serde_json::to_string(&payload)
-        .map_err(|err| format!("failed to serialize competing-risks prediction payload: {err}"))
-}
-
-fn matrix_to_nested(matrix: &Array2<f64>) -> Vec<Vec<f64>> {
-    (0..matrix.nrows())
-        .map(|i| (0..matrix.ncols()).map(|j| matrix[[i, j]]).collect())
-        .collect()
-}
-
-fn matrices_to_nested(matrices: &[Array2<f64>]) -> Vec<Vec<Vec<f64>>> {
-    matrices.iter().map(matrix_to_nested).collect()
 }
 
 #[cfg(test)]

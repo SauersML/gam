@@ -1,27 +1,30 @@
-"""Smooth-term specs — universal across the formula path and the torch path.
+"""Smooth terms: what kind of smooth to fit, and its settings.
 
-A ``Smooth`` describes the *kind* of smooth a user wants (Duchon m-spline,
-B-spline, Matérn covariance, spherical-harmonic, etc.) plus its
-hyperparameters (centers / knots / order / periodicity / gating). Both the
-tabular ``gamfit.fit(data, smooths=...)`` path and the torch
-``gamfit.torch.fit(points, response, smooths=...)`` path consume the same
-specs, route them through the same Rust engine, and return the same
-mathematical fit. Penalty matrices and REML mechanics are an implementation
-detail the user never sees.
+A smooth goes into a fit, ``gamfit.fit(data, formula, smooths={"x": BSpline(knots=10)})``, or is
+evaluated by itself. ``evaluate(*coordinates)`` is its design matrix, and ``jacobian`` and
+``hessian`` are the exact derivatives with respect to the coordinates. The coordinates are one
+array each, in NumPy, torch or JAX; the results are of the same kind, and torch and JAX can
+differentiate them.
 
-These dataclasses have no torch dependency — ``centers``, ``knots`` etc.
-are typed as ``Any`` and accept array-likes (numpy ndarray or torch tensor).
-Dispatch layers do the appropriate conversion.
+A basis that places its knots or centers from the data does so on the first evaluation and keeps
+them. A fit always places its own.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from fractions import Fraction
+from functools import reduce
+from itertools import product
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Sequence
+from typing import Any, Literal, Sequence
 
-from ._basis_protocol import BasisDescriptor as _BasisDescriptor
+import numpy as np
+
+from ._binding import rust_module
+from ._frame import call, columns, to_numpy
 
 
 ShapeConstraintLiteral = Literal[
@@ -71,19 +74,11 @@ def _smooth_kind_name(cls: type) -> str:
 
 
 def _array_to_list(value: Any) -> Any:
-    """Coerce an array-like to a plain nested list of floats.
-
-    The Rust bridge accepts JSON-able ``Vec<Vec<f64>>`` for 2-D center
-    matrices and ``Vec<f64>`` for 1-D knot vectors. Anything that does not
-    look numeric round-trips as-is so downstream serialization can reject it
-    with a precise error.
-    """
+    """Nested lists of numbers, as the engine reads them."""
     if value is None:
         return None
     if isinstance(value, (list, tuple)):
         return [_array_to_list(v) for v in value]
-    import numpy as np
-
     if isinstance(value, np.ndarray):
         if value.ndim == 1:
             return [float(v) for v in value.tolist()]
@@ -99,8 +94,25 @@ def _array_to_list(value: Any) -> Any:
     return _array_to_list(arr)
 
 
+def _rows(array: Any) -> np.ndarray:
+    """An array of one point per row; a one-dimensional array holds points of one coordinate."""
+    rows = to_numpy(array)
+    return rows[:, None] if rows.ndim == 1 else rows
+
+
+def _spline(
+    points: np.ndarray, knots: np.ndarray, degree: int, periodic: bool, order: int
+) -> np.ndarray:
+    """A B-spline basis at a column of points, or its derivative with one axis per order."""
+    rust, t = rust_module(), points[:, 0].copy()
+    if order == 0:
+        return rust.bspline_basis(t, knots, degree, periodic)
+    design = rust.bspline_basis_derivative(t, knots, degree, order, periodic)
+    return design.reshape(*design.shape, *(1,) * order)
+
+
 @dataclass(slots=True)
-class Smooth(_BasisDescriptor):
+class Smooth:
     """Base class for all smooth-term specs. Don't instantiate directly.
 
     Common fields shared by all smooth kinds:
@@ -167,29 +179,79 @@ class Smooth(_BasisDescriptor):
         core.
     """
 
-    name: str | None = None
-    by: Any | None = None
-    double_penalty: bool | None = None
-    shape_constraint: ShapeConstraintSpec | None = None
+    name: str | None = field(default=None, kw_only=True)
+    by: Any | None = field(default=None, kw_only=True)
+    double_penalty: bool | None = field(default=None, kw_only=True)
+    shape_constraint: ShapeConstraintSpec | None = field(default=None, kw_only=True)
     _gamfit_topology_dim: int | None = field(default=None, init=False, repr=False)
-    _gamfit_tensor_k: tuple[int, int] | None = field(default=None, init=False, repr=False)
-    _gamfit_tensor_periods: tuple[str | None, str | None] | None = field(
-        default=None,
-        init=False,
-        repr=False,
-    )
-    _gamfit_tensor_identifiability: str = field(
-        default="sum_tozero",
-        init=False,
-        repr=False,
-    )
 
-    # ------------------------------------------------------------------
-    # Callable-basis protocol is inherited from
-    # :class:`gamfit._basis_protocol.BasisDescriptor`. Concrete subclasses
-    # override at least :meth:`_evaluate_torch` plus :attr:`intrinsic_dim` /
-    # :attr:`basis_size`.
-    # ------------------------------------------------------------------
+    # What the first evaluation placed from its points, and the settings it did so for.
+    _placed: tuple[Any, Any] | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def intrinsic_dim(self) -> int:
+        """How many coordinates the basis takes."""
+        raise NotImplementedError(f"{type(self).__name__} has no basis outside a fit")
+
+    @property
+    def basis_size(self) -> int:
+        """How many columns the basis has."""
+        raise NotImplementedError(f"{type(self).__name__} has no basis outside a fit")
+
+    def evaluate(self, *coords: Any) -> Any:
+        """The design matrix, ``(n, basis_size)``."""
+        return self._at(coords, 0)
+
+    __call__ = evaluate
+
+    def jacobian(self, *coords: Any) -> Any:
+        """The derivative of the design, ``(n, basis_size, d)``."""
+        return self._at(coords, 1)
+
+    def hessian(self, *coords: Any) -> Any:
+        """The second derivative of the design, ``(n, basis_size, d, d)``."""
+        return self._at(coords, 2)
+
+    def _at(self, coords: tuple[Any, ...], order: int) -> Any:
+        if len(coords) != self.intrinsic_dim:
+            raise ValueError(
+                f"{type(self).__name__} takes {self.intrinsic_dim} coordinates, got {len(coords)}"
+            )
+        points = columns(coords)
+        self._place(points)
+        return self._derivative_at(points, order)
+
+    def _derivative_at(self, points: Any, order: int) -> Any:
+        rows, d = points.shape
+
+        def vjp(cotangent: Any, points: Any) -> Any:
+            slope = self._derivative_at(points, order + 1)
+            return (cotangent[..., None] * slope).reshape(rows, -1, d).sum(1)
+
+        return call(
+            lambda points: self._derivative(points, order),
+            points,
+            shape=(rows, self.basis_size) + (d,) * order,
+            vjp=vjp if order < 2 else None,
+        )
+
+    def _place(self, points: Any) -> None:
+        """Places the knots or centers that the caller left to the data."""
+
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        """The design at the rows of ``points``, or its first or second derivative."""
+        raise NotImplementedError
+
+    def _from_first_points(self, settings: Any, place: Callable[[], Any] | None = None) -> Any:
+        """What ``place`` returned for these settings the first time."""
+        if self._placed is None or self._placed[0] != settings:
+            if place is None:
+                raise ValueError(
+                    f"this {type(self).__name__} basis depends on the data until its first "
+                    "evaluation; evaluate it once, or give explicit knots or centers"
+                )
+            self._placed = (settings, place())
+        return self._placed[1]
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         """Serialize this smooth descriptor for the Rust ``smooths=`` bridge.
@@ -225,7 +287,7 @@ class Smooth(_BasisDescriptor):
             # name against the data headers and wraps the inner basis in the
             # `SmoothBasisSpec::ByVariable` envelope. (Raw per-row `by` arrays
             # are the contract of the primitive numpy API, not this path; they
-            # are rejected with a pointer in `_normalize_smooths`.)
+            # are rejected with a pointer in `_fit_request.smooth_documents`.)
             out["by"] = str(self.by)
         return out
 
@@ -291,41 +353,34 @@ class Duchon(Smooth):
 
     @property
     def intrinsic_dim(self) -> int:
-        """``d`` inferred from :attr:`centers`. Falls back to 1 when None."""
-        if self.centers is None or isinstance(self.centers, int):
-            return 1
-        import numpy as np
-
-        arr = np.asarray(self.centers)
-        if arr.ndim == 1:
-            return 1
-        if arr.ndim == 2:
-            return int(arr.shape[1])
-        raise ValueError(
-            f"Duchon.centers must be 1D or 2D; got {arr.ndim}D"
-        )
+        return 1 if self._auto_centers() else _rows(self.centers).shape[1]
 
     @property
     def basis_size(self) -> int:
-        """``K`` (the number of centers)."""
-        if self.centers is None:
-            raise ValueError(
-                "Duchon.basis_size: centers=None takes the formula default center count, "
-                "which depends on the data; pass an int or explicit centers to fix K"
-            )
-        if isinstance(self.centers, int):
-            return int(self.centers)
-        import numpy as np
+        return len(self._centers())
 
-        return int(np.asarray(self.centers).shape[0])
+    def _auto_centers(self) -> bool:
+        return self.centers is None or isinstance(self.centers, int)
 
-    def _evaluate_torch(self, coords: Any) -> Any:
-        from ._basis_eval import duchon_evaluate
-        return duchon_evaluate(self, coords)
+    def _centers(self, place: Callable[[], Any] | None = None) -> np.ndarray:
+        if self._auto_centers():
+            return self._from_first_points(self.centers, place)
+        return _rows(self.centers)
 
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        from ._basis_eval import duchon_evaluate_numpy
-        return duchon_evaluate_numpy(self, coords)
+    def _place(self, points: Any) -> None:
+        self._centers(
+            lambda: rust_module().resolve_basis_locations_1d(
+                to_numpy(points)[:, 0].copy(), "duchon", self.centers
+            )[0][:, None]
+        )
+
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        # The plain ``duchon_basis`` mixes its columns by the rows it is given, so it is not
+        # one basis for all points. The design that comes with the derivatives is.
+        return rust_module().duchon_basis_with_jets(
+            points, self._centers(), m=self.m, periodic_per_axis=self.periodic_per_axis,
+            length_scale=self.length_scale,
+        )[order]
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(Duchon, self).to_rust_descriptor()
@@ -340,8 +395,6 @@ class Duchon(Smooth):
         if self.periodic_per_axis is not None:
             out["periodic_per_axis"] = [bool(b) for b in self.periodic_per_axis]
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -362,35 +415,16 @@ class BSpline(Smooth):
     ``K + 1``-point grid ``[origin, origin + period]`` whose intervals are the
     ``K`` cyclic controls.
 
-    The first ``.evaluate(x)`` resolves ``None`` / ``int`` knots from ``x`` and
-    caches the resolved array (and the auto-shrunk effective degree) on the
-    spec so every backend evaluates the same chart and :attr:`basis_size` is
-    static. That cache is an evaluation artifact: :meth:`to_rust_descriptor`
-    still serializes the knot request the descriptor was built with, so
-    fitting a descriptor builds the same model whether or not it was
-    evaluated first.
-
     For multi-dimensional inputs with DIFFERENT axis units (space × time
     being the canonical example), use :class:`TensorBSpline` instead.
     For multi-dimensional inputs with the SAME axis units (a continuous
     coordinate field), use :class:`Duchon` (isotropic radial kernel).
-    Streaming row-chunked evaluation activates automatically when the
-    would-be dense basis buffer exceeds ~1 GiB; no opt-in is required.
     """
 
     knots: Any = None                    # None | int (interior knots) | (K,) array
     degree: int = 3
     penalty_order: int = 2
     periodic: bool = False
-    # Evaluation cache bookkeeping (see ``_basis_eval._ensure_bspline_knots``):
-    # the ``(knots, degree)`` request that was resolved, and the resolved array
-    # that replaced it on ``knots``. ``None`` until the first evaluate().
-    _gamfit_knot_request: tuple[Any, int] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    _gamfit_resolved_knots: Any = field(
-        default=None, init=False, repr=False, compare=False
-    )
 
     @property
     def intrinsic_dim(self) -> int:
@@ -398,49 +432,37 @@ class BSpline(Smooth):
 
     @property
     def basis_size(self) -> int:
-        from ._basis_eval import bspline_basis_size
-        return bspline_basis_size(self)
+        knots, degree = self._chart()
+        return len(knots) - 1 if self.periodic else len(knots) - degree - 1
 
-    def _evaluate_torch(self, coords: Any) -> Any:
-        from ._basis_eval import bspline_evaluate
-        return bspline_evaluate(self, coords)
+    def _chart(self, place: Callable[[], Any] | None = None) -> tuple[np.ndarray, int]:
+        """The knots and the degree, which is lowered when few points place the knots."""
+        if self.knots is None or isinstance(self.knots, int):
+            return self._from_first_points((self.knots, self.degree, self.periodic), place)
+        return to_numpy(self.knots), self.degree
 
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        from ._basis_eval import bspline_evaluate_numpy
-        return bspline_evaluate_numpy(self, coords)
+    def _place(self, points: Any) -> None:
+        self._chart(
+            lambda: rust_module().resolve_basis_locations_1d(
+                to_numpy(points)[:, 0].copy(), "bspline", self.knots, self.degree, self.periodic
+            )[:2]
+        )
 
-    def _fit_knot_request(self) -> tuple[Any, int]:
-        """The ``(knots, degree)`` a fit should build from.
-
-        ``.evaluate(x)`` caches the knot vector it resolved from ``x`` onto
-        ``knots`` (and the auto-shrunk degree onto ``degree``) so later
-        evaluations share one chart. A fit must not inherit that cache: the
-        knots were placed from whatever ``x`` happened to be evaluated first,
-        an open vector cannot promote to a periodic basis, and the shrunk
-        degree is a property of the evaluation sample. So while ``knots``
-        still IS the cached array, serialize the original request; once the
-        caller has replaced it with something of their own, honour that.
-        """
-        request = self._gamfit_knot_request
-        if request is not None and self.knots is self._gamfit_resolved_knots:
-            return request
-        return self.knots, int(self.degree)
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        return _spline(points, *self._chart(), self.periodic, order)
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(BSpline, self).to_rust_descriptor()
-        knots, degree = self._fit_knot_request()
-        if knots is not None:
-            if isinstance(knots, int):
-                out["n_knots"] = int(knots)
+        if self.knots is not None:
+            if isinstance(self.knots, int):
+                out["n_knots"] = self.knots
             else:
-                out["knots"] = _array_to_list(knots)
-        out["degree"] = int(degree)
+                out["knots"] = _array_to_list(self.knots)
+        out["degree"] = int(self.degree)
         out["penalty_order"] = int(self.penalty_order)
         if self.periodic:
             out["periodic"] = True
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -461,26 +483,34 @@ class TensorBSpline(Smooth):
 
     @property
     def basis_size(self) -> int:
-        from ._basis_eval import bspline_basis_size
-        total = 1
-        for marg in self.marginals:
-            total *= bspline_basis_size(marg)
-        return int(total)
+        return math.prod(margin.basis_size for margin in self.marginals)
 
-    def _evaluate_torch(self, coords: Any) -> Any:
-        from ._basis_eval import tensor_bspline_evaluate
-        return tensor_bspline_evaluate(self, coords)
+    def _place(self, points: Any) -> None:
+        for axis, margin in enumerate(self.marginals):
+            margin._place(points[:, axis : axis + 1])
 
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        from ._basis_eval import tensor_bspline_evaluate_numpy
-        return tensor_bspline_evaluate_numpy(self, coords)
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        rows, d = points.shape
+        margins = [
+            [
+                margin._derivative(points[:, axis : axis + 1], k).reshape(rows, -1)
+                for k in range(order + 1)
+            ]
+            for axis, margin in enumerate(self.marginals)
+        ]
+        parts = [
+            reduce(
+                lambda a, b: (a[:, :, None] * b[:, None, :]).reshape(rows, -1),
+                (margins[axis][along.count(axis)] for axis in range(d)),
+            )
+            for along in product(range(d), repeat=order)
+        ]
+        return np.stack(parts, axis=-1).reshape(rows, -1, *(d,) * order)
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(TensorBSpline, self).to_rust_descriptor()
         out["marginals"] = [m.to_rust_descriptor() for m in self.marginals]
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -499,11 +529,6 @@ class Matern(Smooth):
     aniso_log_scales : optional length-d sequence. Per-axis log-scale
         contrasts with sum constraint Σ η_a = 0, implementing geometric
         anisotropy ``Λ = κ·diag(exp η)``. ``None`` uses isotropic.
-
-    Notes
-    -----
-    Streaming row-chunked evaluation activates automatically when the
-    would-be dense basis buffer exceeds ~1 GiB; no opt-in is required.
     """
 
     centers: Any = None
@@ -513,32 +538,26 @@ class Matern(Smooth):
 
     @property
     def intrinsic_dim(self) -> int:
-        if self.centers is None:
-            raise ValueError("Matern.intrinsic_dim: centers must be provided")
-        import numpy as np
-
-        arr = np.asarray(self.centers)
-        if arr.ndim == 1:
-            return 1
-        if arr.ndim == 2:
-            return int(arr.shape[1])
-        raise ValueError(f"Matern.centers must be 1D or 2D; got {arr.ndim}D")
+        return self._centers().shape[1]
 
     @property
     def basis_size(self) -> int:
-        if self.centers is None:
-            raise ValueError("Matern.basis_size: centers must be provided")
-        import numpy as np
+        return len(self._centers())
 
-        return int(np.asarray(self.centers).shape[0])
+    def _centers(self) -> np.ndarray:
+        if self.centers is None or isinstance(self.centers, int):
+            raise ValueError("a Matern basis outside a fit needs explicit centers")
+        return _rows(self.centers)
 
-    def _evaluate_torch(self, coords: Any) -> Any:
-        from ._basis_eval import matern_evaluate
-        return matern_evaluate(self, coords)
-
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        from ._basis_eval import matern_evaluate_numpy
-        return matern_evaluate_numpy(self, coords)
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        rust = rust_module()
+        function = (
+            rust.matern_basis,
+            rust.matern_input_location_first_jet,
+            rust.matern_input_location_hessian,
+        )[order]
+        scales = self.aniso_log_scales
+        return function(points, self._centers(), self.length_scale, str(Fraction(self.nu)), scales)
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(Matern, self).to_rust_descriptor()
@@ -552,8 +571,6 @@ class Matern(Smooth):
         if self.aniso_log_scales is not None:
             out["aniso_log_scales"] = [float(v) for v in self.aniso_log_scales]
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -609,7 +626,6 @@ class MeasureJet(Smooth):
     scales: int | None = None
     length_scale: float | None = None
     learn_length_scale: bool | None = None
-    double_penalty: bool | None = None
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(MeasureJet, self).to_rust_descriptor()
@@ -632,14 +648,8 @@ class MeasureJet(Smooth):
         # semantics (None => defer to engine => no key emitted).
         return out
 
-    # MeasureJet is a formula-path smooth consumed by the Rust core (the
-    # ``mjs(...)`` head plus the ``smooths=`` override bridge); it has no
-    # Python-side basis evaluator. The empty set is the honest contract:
-    # there are no `_evaluate_<backend>` paths to advertise.
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset()
 
-
-@dataclass(init=False, slots=True)
+@dataclass(slots=True)
 class Pca(Smooth):
     """Precomputed-PCA linear feature projection as a first-class smooth.
 
@@ -683,81 +693,41 @@ class Pca(Smooth):
     chunk_size: int = 4096
     centered: bool = True
     mean: Any | None = None
-
-    def __init__(
-        self,
-        K: int | None = None,
-        basis: Any | None = None,
-        lazy_path: Path | None = None,
-        chunk_size: int = 4096,
-        centered: bool = True,
-        mean: Any | None = None,
-        name: str | None = None,
-        by: Any | None = None,
-        double_penalty: bool = False,
-        shape_constraint: ShapeConstraintSpec | None = None,
-    ) -> None:
-        self.name = name
-        self.by = by
-        self.double_penalty = double_penalty
-        self.shape_constraint = shape_constraint
-        self.K = K
-        self.basis = basis
-        self.lazy_path = None if lazy_path is None else Path(lazy_path)
-        self.chunk_size = int(chunk_size)
-        self.centered = centered
-        self.mean = mean
+    double_penalty: bool | None = field(default=False, kw_only=True)
 
     @property
     def intrinsic_dim(self) -> int:
-        if self.basis is None:
-            raise ValueError("Pca.intrinsic_dim: basis must be provided")
-        import numpy as np
-
-        return int(np.asarray(self.basis).shape[0])
+        return len(self._projection())
 
     @property
     def basis_size(self) -> int:
-        if self.basis is not None:
-            from ._basis_eval import pca_basis_matrix
+        return self._projection().shape[1]
 
-            # The projection every evaluator applies is basis[:, :K]; the
-            # advertised size must be the width of that same matrix.
-            return int(pca_basis_matrix(self).shape[1])
-        if self.K is None:
-            raise ValueError("Pca.basis_size: K or basis must be provided")
-        return int(self.K)
+    def _projection(self) -> np.ndarray:
+        """The first ``K`` columns of ``basis``."""
+        if self.basis is None:
+            raise ValueError("a Pca basis outside a fit needs its projection matrix, basis=")
+        basis = _rows(self.basis)
+        if self.K is not None and not 1 <= self.K <= basis.shape[1]:
+            raise ValueError(f"K={self.K} must be between 1 and the {basis.shape[1]} columns of basis")
+        return basis[:, : self.K]
 
-    def _evaluate_torch(self, coords: Any) -> Any:
-        from ._basis_eval import pca_evaluate
-        return pca_evaluate(self, coords)
+    def _mean(self, place: Callable[[], Any] | None = None) -> np.ndarray | float:
+        if not self.centered:
+            return 0.0
+        return self._from_first_points("mean", place) if self.mean is None else to_numpy(self.mean)
 
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        from ._basis_eval import pca_evaluate_numpy
-        return pca_evaluate_numpy(self, coords)
+    def _place(self, points: Any) -> None:
+        self._mean(lambda: to_numpy(points).mean(axis=0))
 
-    def hessian(self, *coords: Any) -> Any:
-        """Per-row Hessian ``(B, M, d, d)``: identically zero.
-
-        ``Φ(x) = (x − μ) · basis`` is affine in ``x``, so every second derivative
-        is exactly zero. Autograd of the constant first derivative has no graph
-        to differentiate, so the closed form is returned directly.
-        """
-        from ._basis_protocol import _stack_coords_torch, _torch
-
-        torch = _torch()
-        if len(coords) != self.intrinsic_dim:
-            raise ValueError(
-                f"Pca.hessian expected {self.intrinsic_dim} coordinate argument(s), "
-                f"got {len(coords)}"
-            )
-        stacked = _stack_coords_torch(coords)
-        d = self.intrinsic_dim
-        return torch.zeros(
-            (int(stacked.shape[0]), int(self.basis_size), d, d),
-            dtype=stacked.dtype,
-            device=stacked.device,
-        )
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        projection = self._projection()
+        if order == 0:
+            return (points - self._mean()) @ projection
+        if order == 1:
+            return np.tile(projection.T, (len(points), 1, 1))
+        d, size = projection.shape
+        return np.zeros((len(points), size, d, d))
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(Pca, self).to_rust_descriptor()
@@ -770,8 +740,6 @@ class Pca(Smooth):
         out["chunk_size"] = int(self.chunk_size)
         out["centered"] = bool(self.centered)
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -807,8 +775,6 @@ class Sphere(Smooth):
     it. The resolved centers are cached and reused for every later
     evaluation, at any row count.
 
-    Streaming row-chunked evaluation activates automatically when the
-    would-be dense basis buffer exceeds ~1 GiB; no opt-in is required.
     """
 
     n_centers: int = 50
@@ -823,93 +789,43 @@ class Sphere(Smooth):
 
     @property
     def basis_size(self) -> int:
-        """Column count of :meth:`evaluate`, read from the Rust builder's width
-        rule without evaluating the basis.
+        given = self._given_centers()
+        size = self.n_centers if given is None else len(given)
+        return rust_module().sphere_basis_size(size, self.kernel)
 
-        ``kernel='sobolev'`` keeps one column per center and
-        ``kernel='harmonic'`` spans the ``L * (L + 2)`` harmonics of degrees
-        ``1..=L`` with ``L = n_centers``. A descriptor the builder refuses (a
-        degree past the harmonic cap, fewer than two centers) raises here.
-        """
-        from . import _api
-
-        if self._is_harmonic() or self.centers is None:
-            width = int(self.n_centers)
-        else:
-            import numpy as np
-
-            width = int(np.asarray(self.centers, dtype=np.float64).shape[0])
-        return int(_api.rust_module().sphere_basis_size(width, str(self.kernel)))
-
-    def _is_harmonic(self) -> bool:
-        """Whether this is the center-free truncated spherical-harmonic basis.
-        Explicit ``centers`` with ``kernel='harmonic'`` are refused rather than
-        silently ignored."""
-        harmonic = str(self.kernel).lower() == "harmonic"
-        if harmonic and self.centers is not None:
-            raise ValueError(
-                "Sphere(kernel='harmonic') is a truncated spherical-harmonic basis of "
-                "degree n_centers and has no centers; drop `centers` or use "
-                "kernel='sobolev'"
-            )
-        return harmonic
-
-    def _resolve_centers(self, coords: Any) -> Any:
-        """Resolve and cache the basis center matrix.
-
-        For ``kernel='harmonic'`` no centers are needed and this returns
-        ``None`` (explicit ``centers`` are refused, see
-        :meth:`_is_harmonic`). For Wahba kernels the resolution order
-        is:
-
-        1. User-supplied ``centers``.
-        2. Farthest-point sampling (Rust) from ``coords``, completed from the
-           Fibonacci lattice when ``coords`` holds fewer than ``n_centers``
-           distinct directions.
-        """
-        if self._is_harmonic():
+    def _given_centers(self) -> np.ndarray | None:
+        if self.centers is None:
             return None
+        if self.kernel == "harmonic":
+            raise ValueError('kernel="harmonic" has no centers; drop them or use "sobolev"')
+        return _rows(self.centers)
 
-        cached = getattr(self, "_cached_centers", None)
-        if cached is not None:
-            return cached
+    def _centers(self, place: Callable[[], Any] | None = None) -> np.ndarray | None:
+        """The centers, or ``None`` for the harmonics, which have none."""
+        given = self._given_centers()
+        if given is not None or self.kernel == "harmonic":
+            return given
+        return self._from_first_points((self.n_centers, self.radians), place)
 
-        import numpy as np
-
-        if self.centers is not None:
-            ctrs = np.ascontiguousarray(
-                np.asarray(self.centers, dtype=np.float64)
+    def _place(self, points: Any) -> None:
+        self._centers(
+            lambda: rust_module().sphere_select_farthest_point_centers(
+                to_numpy(points), self.n_centers, self.radians
             )
-            if ctrs.ndim != 2 or ctrs.shape[1] != 2:
-                raise ValueError(
-                    f"Sphere.centers must have shape (K, 2); got {ctrs.shape}"
-                )
-        else:
-            n_centers_i = int(self.n_centers)
-            # A torch caller (jacobian/hessian) passes a grad-tracking tensor;
-            # center resolution reads its values only.
-            if hasattr(coords, "detach"):
-                coords = coords.detach().cpu().numpy()
-            pts = np.ascontiguousarray(np.asarray(coords, dtype=np.float64))
-            from . import _api
+        )
 
-            ctrs = np.asarray(
-                _api.rust_module().sphere_select_farthest_point_centers(
-                    pts, n_centers_i, bool(self.radians),
-                ),
-                dtype=np.float64,
-            )
-
-        object.__setattr__(self, "_cached_centers", ctrs)
-        return ctrs
-
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        from ._basis_eval import sphere_evaluate_numpy
-        return sphere_evaluate_numpy(self, coords)
-
-    def _evaluate_torch(self, coords: Any) -> Any:
-        from ._basis_eval import sphere_evaluate
-        return sphere_evaluate(self, coords)
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        rust, centers = rust_module(), self._centers()
+        settings = (self.penalty_order, self.kernel, self.radians)
+        if order == 2:
+            return rust.sphere_basis_hessian(points, self.n_centers, centers, *settings)
+        if centers is None:
+            if order == 1:
+                return rust.sphere_basis_jet(points, self.n_centers, *settings)
+            return rust.sphere_basis(points, self.n_centers, *settings)[0]
+        if order == 1:
+            return rust.sphere_basis_jet_with_centers(points, centers, *settings)
+        return rust.sphere_basis_with_centers(points, centers, *settings)[0]
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(Sphere, self).to_rust_descriptor()
@@ -920,8 +836,6 @@ class Sphere(Smooth):
         if self.centers is not None:
             out["centers"] = _array_to_list(self.centers)
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -952,23 +866,8 @@ class PeriodicSplineCurve(Smooth):
     def basis_size(self) -> int:
         return int(self.n_knots)
 
-    def _evaluate_torch(self, coords: Any) -> Any:
-        # No modulo reduction here: the Rust cyclic kernel wraps every input
-        # itself (`wrap_periodic_phase` -> `rem_euclid(period)` in
-        # gam_terms::basis::spline_eval_scalar), and it handles the roundoff
-        # case `t == period` that a Python `t - floor(t)` can produce.
-        from ._basis_eval import _periodic_curve_basis
-
-        return _periodic_curve_basis(coords[:, 0], int(self.n_knots), int(self.degree))
-
-    def _evaluate_numpy(self, coords: Any) -> Any:
-        import numpy as np
-
-        from ._basis_eval import periodic_curve_evaluate_numpy
-
-        return periodic_curve_evaluate_numpy(
-            self, np.asarray(coords, dtype=np.float64)
-        )
+    def _derivative(self, points: np.ndarray, order: int) -> np.ndarray:
+        return _spline(points, np.linspace(0.0, 1.0, self.n_knots + 1), self.degree, True, order)
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(PeriodicSplineCurve, self).to_rust_descriptor()
@@ -977,8 +876,6 @@ class PeriodicSplineCurve(Smooth):
         out["output_dim"] = int(self.output_dim)
         out["penalty_order"] = int(self.penalty_order)
         return out
-
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset({"torch", "numpy", "jax"})
 
 
 @dataclass(slots=True)
@@ -1010,8 +907,7 @@ class LatentCoord:
     The bare data-fit ``½ ‖y − Φ(t) β‖²`` is invariant under any
     diffeomorphism ``t ↦ φ(t)`` (any reparameterization can be absorbed
     into a re-fit of β). This makes the inner Hessian *rank-deficient*
-    along the gauge orbit and IFT breaks. Supply ``aux_prior`` or pair this
-    block with an :class:`gamfit.penalties.IsometryPenalty` before fitting. ARD via
+    along the gauge orbit and IFT breaks. Supply ``aux_prior``. ARD via
     ``dim_selection=True`` is useful for pruning axes after the gauge is
     pinned, but it is rotation-symmetric and is not itself a gauge fix.
 
@@ -1044,7 +940,7 @@ class LatentCoord:
     dim_selection : bool, default False
         Enable ARD on each latent axis. One ridge penalty per axis with
         its own log-precision; REML drives unused axes' precision to ∞.
-        Combines cleanly with ``aux_prior`` or ``IsometryPenalty``: the
+        Combines cleanly with ``aux_prior``: the
         gauge fix pins which axes are interpretable, ARD prunes which axes
         are needed. ARD alone does not identify a coordinate system.
     manifold : str | dict, default ``"auto"``
@@ -1091,12 +987,6 @@ class Categorical(Smooth):
 
     levels: Any = None                   # (N,) integer level codes
     n_levels: int = 0
-
-    # Categorical is a level-code carrier consumed by formula compilation
-    # (it materializes into sum-to-zero contrasts inside the Rust core), not
-    # a descriptor with its own basis evaluator. The empty set is the honest
-    # contract: there are no `_evaluate_<backend>` paths to advertise.
-    SUPPORTED_BACKENDS: ClassVar[frozenset[str]] = frozenset()
 
     def to_rust_descriptor(self) -> dict[str, Any]:
         out = super(Categorical, self).to_rust_descriptor()

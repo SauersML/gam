@@ -816,6 +816,19 @@ fn apply_bspline_1d(
             ));
         }
         let knots = parse_f64_vec(knots_val, "knots", symbol)?;
+        // With `periodic=True` the array is the cyclic grid the evaluator reads
+        // (`BSpline.evaluate`): one period from its first to its last point, one
+        // cyclic control per interval.
+        if descriptor_bool(descriptor, "periodic", symbol)? == Some(true) {
+            let (start, end, num_basis) = cyclic_grid_domain(&knots, symbol)?;
+            spec.knotspec = BSplineKnotSpec::PeriodicUniform {
+                data_range: (start, end),
+                num_basis,
+                adaptive: false,
+            };
+            spec.boundary = OneDimensionalBoundary::Cyclic { start, end };
+            return Ok(());
+        }
         spec.knotspec = BSplineKnotSpec::Provided(Array1::from(knots));
     } else if let Some(n) = descriptor_u64(descriptor, "n_knots", symbol)? {
         // `BSpline(knots=K)` means K INTERIOR knots — the one meaning the
@@ -891,8 +904,9 @@ fn apply_bspline_1d(
             }
             BSplineKnotSpec::Provided(_) => {
                 return Err(format!(
-                    "smooths[{symbol:?}]: periodic=True is ambiguous against an explicit open \
-                     knot vector. Build the periodic smooth via the formula DSL `cyclic()`."
+                    "smooths[{symbol:?}]: periodic=True conflicts with the open knot vector the \
+                     formula supplies for this smooth. Drop it from the formula, and give the \
+                     period as BSpline(periodic=True, knots=numpy.linspace(start, end, K + 1))."
                 ));
             }
             BSplineKnotSpec::PeriodicUniform { .. } => {
@@ -915,6 +929,37 @@ fn apply_bspline_1d(
         spec.boundary = OneDimensionalBoundary::Cyclic { start, end };
     }
     Ok(())
+}
+
+/// The cyclic domain `(start, end, num_basis)` of an explicit periodic grid:
+/// `num_basis + 1` evenly spaced points over one period.
+fn cyclic_grid_domain(grid: &[f64], symbol: &str) -> Result<(f64, f64, usize), String> {
+    let refuse = |reason: String| {
+        Err(format!(
+            "smooths[{symbol:?}]: with periodic=True an explicit knots array is the evenly \
+             spaced grid over one period, numpy.linspace(start, start + period, K + 1) for K \
+             cyclic controls; {reason}"
+        ))
+    };
+    let num_basis = grid.len().saturating_sub(1);
+    if num_basis < 2 {
+        return refuse(format!("got {} point(s)", grid.len()));
+    }
+    let (start, end) = (grid[0], grid[num_basis]);
+    if !(start.is_finite() && end.is_finite() && start < end) {
+        return refuse(format!("got the domain [{start}, {end}]"));
+    }
+    // Each point of a grid written in double precision is within a few units in
+    // the last place of the exact one, at the size of the domain's end points.
+    let step = (end - start) / num_basis as f64;
+    let tolerance = 8.0 * f64::EPSILON * num_basis as f64 * start.abs().max(end.abs());
+    for (i, &point) in grid.iter().enumerate() {
+        let even = start + i as f64 * step;
+        if !((point - even).abs() <= tolerance) {
+            return refuse(format!("point {i} is {point}, not {even}"));
+        }
+    }
+    Ok((start, end, num_basis))
 }
 
 fn apply_tensor_bspline(
@@ -1828,6 +1873,50 @@ mod tests {
         }
     }
 
+    /// The grid `BSpline.evaluate` reads as one period is the same period in a
+    /// fit; it used to be refused as an open knot vector.
+    #[test]
+    fn periodic_true_reads_an_explicit_grid_as_one_period() {
+        let grid: Vec<f64> = (0..=9).map(|i| -1.0 + i as f64 * (2.0 / 9.0)).collect();
+        let mut spec = open_bspline_spec();
+        apply_bspline_1d(
+            &mut spec,
+            &obj(json!({"periodic": true, "knots": grid})),
+            "x",
+        )
+        .unwrap();
+        match (spec.knotspec, spec.boundary) {
+            (
+                BSplineKnotSpec::PeriodicUniform {
+                    data_range,
+                    num_basis,
+                    ..
+                },
+                OneDimensionalBoundary::Cyclic { start, end },
+            ) => {
+                assert_eq!(num_basis, 9);
+                assert_eq!(data_range, (start, end));
+                assert_eq!((start, end), (grid[0], grid[9]));
+            }
+            other => panic!("expected a cyclic basis, got {other:?}"),
+        }
+
+        for bad in [
+            json!([0.0, 0.1, 0.5, 1.0]),
+            json!([1.0, 0.5, 0.0]),
+            json!([0.0, 1.0]),
+        ] {
+            let mut spec = open_bspline_spec();
+            let err = apply_bspline_1d(
+                &mut spec,
+                &obj(json!({"periodic": true, "knots": bad})),
+                "x",
+            )
+            .expect_err("a grid that is not one even period must be refused");
+            assert!(err.contains("evenly spaced grid over one period"), "got: {err}");
+        }
+    }
+
     #[test]
     fn periodic_true_rejects_provided_and_automatic_knots() {
         let mut provided = open_bspline_spec();
@@ -1835,7 +1924,7 @@ mod tests {
             BSplineKnotSpec::Provided(Array1::from(vec![0.0, 0.25, 0.5, 0.75, 1.0]));
         let err = apply_bspline_1d(&mut provided, &obj(json!({"periodic": true})), "x")
             .expect_err("periodic against explicit knots must error");
-        assert!(err.contains("ambiguous"), "got: {err}");
+        assert!(err.contains("conflicts with the open knot vector"), "got: {err}");
 
         let mut automatic = open_bspline_spec();
         automatic.knotspec = BSplineKnotSpec::Automatic {

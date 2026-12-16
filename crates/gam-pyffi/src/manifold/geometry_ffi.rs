@@ -146,17 +146,6 @@ fn response_geometry_sphere_exp_map<'py>(
     Ok(out.into_pyarray(py).unbind())
 }
 
-#[pyfunction]
-fn response_geometry_sphere_normalize_base<'py>(
-    py: Python<'py>,
-    base: PyReadonlyArray1<'py, f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let owned = base.as_array().to_owned();
-    let normalized = py.detach_on_pool(move || gam::geometry::response_geometry::normalize_sphere_base(owned.view()));
-    let normalized = normalized.map_err(PyValueError::new_err)?;
-    Ok(normalized.into_pyarray(py).unbind())
-}
-
 /// Consolidated response-geometry log map. Owns geometry-kind routing,
 /// coordinate resolution, and base-point selection (intrinsic Fréchet mean when
 /// `base` is `None`) so the Python wrapper marshals arrays only. Returns
@@ -379,16 +368,6 @@ fn sinkhorn_barycenter_vjp<'py>(
 }
 
 #[pyfunction]
-fn numerics_sigmoid_stable<'py>(
-    py: Python<'py>,
-    x: PyReadonlyArrayDyn<'py, f64>,
-) -> PyResult<Py<PyArrayDyn<f64>>> {
-    let owned = x.as_array().to_owned();
-    let out = py.detach_on_pool(move || owned.mapv(sigmoid_stable));
-    Ok(out.into_pyarray(py).unbind())
-}
-
-#[pyfunction]
 fn response_geometry_normalize_fisher_rao<'py>(
     py: Python<'py>,
     value: PyReadonlyArrayDyn<'py, f64>,
@@ -414,1665 +393,6 @@ fn sphere_frechet_mean<'py>(
         gam::geometry::sphere::sphere_frechet_mean(arr.view(), w_owned.as_ref().map(|w| w.view()))
     })?;
     Ok(Array1::from(mean).into_pyarray(py).unbind())
-}
-
-#[pyclass(module = "gamfit._rust", name = "SparsityPenalty")]
-struct SparsityPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    kind: String,
-    #[pyo3(get, set)]
-    weight: PyObject,
-    #[pyo3(get, set)]
-    eps: f64,
-    #[pyo3(get, set)]
-    eps_weight: String,
-}
-
-#[pymethods]
-impl SparsityPenalty {
-    #[new]
-    #[pyo3(signature = (kind = "smooth_l1".to_string(), weight = None, eps = 1.0e-3, eps_weight = "fixed".to_string(), *, target = None))]
-    fn new(
-        py: Python<'_>,
-        kind: String,
-        weight: Option<&Bound<'_, PyAny>>,
-        eps: f64,
-        eps_weight: String,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let weight = py_object_or_string_default(py, weight, "auto");
-        let target = py_object_or_string_default(py, target, "t");
-        validate_sparsity_weight(weight.bind(py), "SparsityPenalty")?;
-        if !matches!(kind.as_str(), "smooth_l1" | "hoyer" | "log") {
-            return Err(PyValueError::new_err(format!(
-                "SparsityPenalty.kind must be one of 'smooth_l1' | 'hoyer' | 'log', got {kind:?}"
-            )));
-        }
-        if kind == "hoyer" && eps_weight == "auto" {
-            return Err(PyValueError::new_err(
-                "SparsityPenalty(kind='hoyer'): Hoyer has no smoothing scale, so eps_weight='auto' is not meaningful.",
-            ));
-        }
-        if eps <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "SparsityPenalty.eps must be > 0, got {eps}"
-            )));
-        }
-        if !matches!(eps_weight.as_str(), "auto" | "fixed") {
-            return Err(PyValueError::new_err(format!(
-                "SparsityPenalty.eps_weight must be 'auto' or 'fixed', got {eps_weight:?}"
-            )));
-        }
-        Ok(Self {
-            target,
-            kind,
-            weight,
-            eps,
-            eps_weight,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "sparsity";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("sparsity_kind", &self.kind)?;
-        payload.set_item("weight", self.weight.bind(py))?;
-        payload.set_item("eps", self.eps)?;
-        payload.set_item("eps_weight", &self.eps_weight)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "SparsityPenalty(kind={}, weight={}, eps={}, eps_weight={}, target={})",
-            self.kind.as_str(),
-            py_repr(self.weight.bind(py))?,
-            self.eps,
-            self.eps_weight.as_str(),
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-}
-
-fn validate_sparsity_weight(weight: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
-    if let Ok(value) = weight.extract::<String>() {
-        if value == "auto" {
-            return Ok(());
-        }
-        return Err(PyValueError::new_err(format!(
-            "{name}.weight: only 'auto' is accepted as a string, got {value:?}"
-        )));
-    }
-    if let Ok(value) = weight.extract::<f64>() {
-        if value > 0.0 {
-            return Ok(());
-        }
-        return Err(PyValueError::new_err(format!(
-            "{name}.weight must be > 0, got {}",
-            py_repr(weight)?
-        )));
-    }
-    Err(PyTypeError::new_err(format!(
-        "{name}.weight must be 'auto' or a positive float, got {}",
-        weight.get_type().name()?
-    )))
-}
-
-fn py_object_or_string_default(
-    py: Python<'_>,
-    value: Option<&Bound<'_, PyAny>>,
-    default: &str,
-) -> PyObject {
-    match value {
-        Some(value) => value.clone().unbind(),
-        None => pyo3::types::PyString::new(py, default).into_any().unbind(),
-    }
-}
-
-fn target_descriptor(py: Python<'_>, target: &Bound<'_, PyAny>) -> PyResult<PyObject> {
-    if target.is_instance_of::<PyString>() || target.extract::<isize>().is_ok() {
-        return Ok(target.clone().unbind());
-    }
-    if let Ok(name) = target.getattr("name") {
-        return Ok(name.str()?.into_pyobject(py)?.unbind().into());
-    }
-    Err(PyTypeError::new_err(
-        "analytic penalty target must be a latent block name, latent block index, or object exposing a 'name' attribute",
-    ))
-}
-
-/// Eagerly validate that an analytic-penalty `target` keyword argument is well
-/// formed at construction time, rather than deferring the check until
-/// `to_rust_descriptor` is invoked. This lets users see configuration errors
-/// at the moment they create the penalty object, with the offending class
-/// named in the message so the source of the bad target is obvious.
-fn validate_target_eager(
-    py: Python<'_>,
-    class_name: &str,
-    target: Option<&Bound<'_, PyAny>>,
-) -> PyResult<()> {
-    let Some(target) = target else {
-        return Ok(());
-    };
-    if target.is_none() {
-        return Ok(());
-    }
-    if target.is_instance_of::<PyString>() || target.extract::<isize>().is_ok() {
-        return Ok(());
-    }
-    if let Ok(name) = target.getattr("name") {
-        // Require that `.name` actually resolves to a string-coercible value.
-        name.str()?.into_pyobject(py)?;
-        return Ok(());
-    }
-    Err(PyTypeError::new_err(format!(
-        "{class_name}.target must be a latent block name (str), index (int), or object exposing a 'name' attribute; got {}",
-        target.get_type().name()?
-    )))
-}
-
-fn py_repr(value: &Bound<'_, PyAny>) -> PyResult<String> {
-    value.repr()?.extract()
-}
-
-#[pyclass(module = "gamfit._rust", name = "ARDPenalty")]
-struct ARDPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-}
-
-#[pymethods]
-impl ARDPenalty {
-    #[new]
-    #[pyo3(signature = (weight = 1.0, *, target = None))]
-    fn new(py: Python<'_>, weight: f64, target: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
-        validate_target_eager(py, "ARDPenalty", target)?;
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            weight,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "ard";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("weight", self.weight)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "ARDPenalty(weight={}, target={})",
-            self.weight,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-}
-
-fn aux_conditional_prior_float_array<'py>(
-    py: Python<'py>,
-    value: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let numpy = py.import("numpy")?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("dtype", "float")?;
-    numpy.call_method("asarray", (value,), Some(&kwargs))
-}
-
-fn validate_aux_conditional_prior_lambda(
-    lambda_per_row: &Bound<'_, PyAny>,
-    weight: f64,
-    n_eff: i64,
-) -> PyResult<()> {
-    if !(weight > 0.0) {
-        return Err(PyValueError::new_err(format!(
-            "AuxConditionalPriorPenalty.weight must be > 0, got {weight}"
-        )));
-    }
-    if n_eff <= 0 {
-        return Err(PyValueError::new_err(format!(
-            "AuxConditionalPriorPenalty.n_eff must be > 0, got {n_eff}"
-        )));
-    }
-
-    let array = lambda_per_row.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    let view = array.as_array();
-    let shape = view.shape();
-    if view.ndim() != 3 {
-        return Err(PyValueError::new_err(format!(
-            "AuxConditionalPriorPenalty.lambda_per_row must have shape (N, d, d), got ndim={}",
-            view.ndim()
-        )));
-    }
-
-    let n_obs = shape[0];
-    let rows = shape[1];
-    let cols = shape[2];
-    if n_obs as i64 != n_eff {
-        return Err(PyValueError::new_err(format!(
-            "AuxConditionalPriorPenalty.lambda_per_row first dimension must equal n_eff={n_eff}, got {n_obs}"
-        )));
-    }
-    if rows == 0 || cols == 0 || rows != cols {
-        return Err(PyValueError::new_err(format!(
-            "AuxConditionalPriorPenalty.lambda_per_row must have square non-empty row matrices, got shape ({n_obs}, {rows}, {cols})"
-        )));
-    }
-    if !view.iter().all(|value| value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "AuxConditionalPriorPenalty.lambda_per_row must be finite",
-        ));
-    }
-    Ok(())
-}
-
-#[pyclass(module = "gamfit._rust", name = "BlockSparsityPenalty")]
-struct BlockSparsityPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    groups: Vec<Vec<usize>>,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    smoothing_eps: f64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl BlockSparsityPenalty {
-    #[new]
-    #[pyo3(signature = (groups, weight, n_eff, smoothing_eps = 1e-6, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        groups: &Bound<'_, PyAny>,
-        weight: f64,
-        n_eff: i64,
-        smoothing_eps: f64,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let groups = block_sparsity_coerce_groups(groups)?;
-        if weight <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "BlockSparsityPenalty.weight must be > 0, got {weight}"
-            )));
-        }
-        if n_eff <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "BlockSparsityPenalty.n_eff must be > 0, got {n_eff}"
-            )));
-        }
-        if smoothing_eps <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "BlockSparsityPenalty.smoothing_eps must be > 0, got {smoothing_eps}"
-            )));
-        }
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            groups,
-            weight,
-            n_eff,
-            smoothing_eps,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "block_sparsity";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("groups", self.groups.clone())?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("smoothing_eps", self.smoothing_eps)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "BlockSparsityPenalty(groups={:?}, weight={}, n_eff={}, smoothing_eps={}, learnable={}, target={})",
-            self.groups,
-            self.weight,
-            self.n_eff,
-            self.smoothing_eps,
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-}
-
-fn block_sparsity_groups_type_error() -> PyErr {
-    PyTypeError::new_err("BlockSparsityPenalty.groups must be a sequence of integer sequences")
-}
-
-fn block_sparsity_coerce_groups(groups: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
-    let group_iter = groups
-        .try_iter()
-        .map_err(|_| block_sparsity_groups_type_error())?;
-    let mut coerced = Vec::new();
-    for group in group_iter {
-        let group = group.map_err(|_| block_sparsity_groups_type_error())?;
-        let axis_iter = group
-            .try_iter()
-            .map_err(|_| block_sparsity_groups_type_error())?;
-        let mut axes = Vec::new();
-        for axis in axis_iter {
-            let axis = axis.map_err(|_| block_sparsity_groups_type_error())?;
-            axes.push(
-                axis.call_method0("__index__")
-                    .and_then(|value| value.extract::<isize>())
-                    .map_err(|_| block_sparsity_groups_type_error())?,
-            );
-        }
-        coerced.push(axes);
-    }
-    if coerced.is_empty() {
-        return Err(PyValueError::new_err(
-            "BlockSparsityPenalty.groups must not be empty",
-        ));
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(coerced.len());
-    for (group_idx, group) in coerced.into_iter().enumerate() {
-        if group.is_empty() {
-            return Err(PyValueError::new_err(format!(
-                "BlockSparsityPenalty.groups[{group_idx}] must not be empty"
-            )));
-        }
-        let mut out_group = Vec::with_capacity(group.len());
-        for axis in group {
-            if axis < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "BlockSparsityPenalty.groups entries must be non-negative; got {axis}"
-                )));
-            }
-            let axis = axis as usize;
-            if !seen.insert(axis) {
-                return Err(PyValueError::new_err(format!(
-                    "BlockSparsityPenalty.groups axis {axis} appears more than once"
-                )));
-            }
-            out_group.push(axis);
-        }
-        out.push(out_group);
-    }
-    let max_axis = seen.iter().next_back().copied().unwrap_or(0);
-    for axis in 0..=max_axis {
-        if !seen.contains(&axis) {
-            return Err(PyValueError::new_err(format!(
-                "BlockSparsityPenalty.groups must partition contiguous axes from 0; missing axis {axis}"
-            )));
-        }
-    }
-    Ok(out)
-}
-
-fn total_variation_difference_op_type_error() -> PyErr {
-    PyTypeError::new_err(
-        "TotalVariationPenalty.difference_op must be 'forward_1d' or a sequence of (from_row, to_row) edges",
-    )
-}
-
-fn total_variation_coerce_edges(edges: &Bound<'_, PyAny>) -> PyResult<Vec<(i64, i64)>> {
-    let edge_iter = edges
-        .try_iter()
-        .map_err(|_| total_variation_difference_op_type_error())?;
-    let mut out = Vec::new();
-    for edge in edge_iter {
-        let edge = edge.map_err(|_| total_variation_difference_op_type_error())?;
-        let mut endpoints = edge
-            .try_iter()
-            .map_err(|_| total_variation_difference_op_type_error())?;
-        let a = endpoints
-            .next()
-            .ok_or_else(total_variation_difference_op_type_error)?
-            .map_err(|_| total_variation_difference_op_type_error())?
-            .call_method0("__index__")
-            .and_then(|value| value.extract::<i64>())
-            .map_err(|_| total_variation_difference_op_type_error())?;
-        let b = endpoints
-            .next()
-            .ok_or_else(total_variation_difference_op_type_error)?
-            .map_err(|_| total_variation_difference_op_type_error())?
-            .call_method0("__index__")
-            .and_then(|value| value.extract::<i64>())
-            .map_err(|_| total_variation_difference_op_type_error())?;
-        if endpoints.next().is_some() {
-            return Err(total_variation_difference_op_type_error());
-        }
-        out.push((a, b));
-    }
-    Ok(out)
-}
-
-#[pyclass(module = "gamfit._rust", name = "TotalVariationPenalty")]
-struct TotalVariationPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    difference_op: PyObject,
-    #[pyo3(get, set)]
-    smoothing_eps: f64,
-    #[pyo3(get, set)]
-    learnable: bool,
-    #[pyo3(get, set)]
-    _edges: Option<Vec<(i64, i64)>>,
-}
-
-#[pymethods]
-impl TotalVariationPenalty {
-    #[new]
-    #[pyo3(signature = (weight, n_eff, difference_op = None, smoothing_eps = 1.0e-6, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        weight: f64,
-        n_eff: i64,
-        difference_op: Option<&Bound<'_, PyAny>>,
-        smoothing_eps: f64,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        if weight <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "TotalVariationPenalty.weight must be > 0, got {weight}"
-            )));
-        }
-        if n_eff <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "TotalVariationPenalty.n_eff must be > 0, got {n_eff}"
-            )));
-        }
-        if smoothing_eps <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "TotalVariationPenalty.smoothing_eps must be > 0, got {smoothing_eps}"
-            )));
-        }
-
-        let difference_op = py_object_or_string_default(py, difference_op, "forward_1d");
-        let target = py_object_or_string_default(py, target, "t");
-        let bound_difference_op = difference_op.bind(py);
-        let edges = if let Ok(op) = bound_difference_op.extract::<String>() {
-            if op != "forward_1d" {
-                return Err(PyValueError::new_err(format!(
-                    "TotalVariationPenalty.difference_op string must be 'forward_1d', got {op:?}"
-                )));
-            }
-            None
-        } else {
-            let parsed_edges = total_variation_coerce_edges(bound_difference_op)?;
-            if parsed_edges.is_empty() {
-                return Err(PyValueError::new_err(
-                    "TotalVariationPenalty graph edges must not be empty",
-                ));
-            }
-            for (a, b) in &parsed_edges {
-                if *a < 0 || *b < 0 || *a >= n_eff || *b >= n_eff {
-                    return Err(PyValueError::new_err(format!(
-                        "TotalVariationPenalty graph edges must be within [0, n_eff); got ({a}, {b}) for n_eff={n_eff}"
-                    )));
-                }
-                if a == b {
-                    return Err(PyValueError::new_err(format!(
-                        "TotalVariationPenalty graph edge ({a}, {b}) is self-referential"
-                    )));
-                }
-            }
-            Some(parsed_edges)
-        };
-
-        Ok(Self {
-            target,
-            weight,
-            n_eff,
-            difference_op,
-            smoothing_eps,
-            learnable,
-            _edges: edges,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "total_variation";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("smoothing_eps", self.smoothing_eps)?;
-        payload.set_item("learnable", self.learnable)?;
-        if let Some(edges) = &self._edges {
-            payload.set_item("difference_op", "graph_edges")?;
-            payload.set_item("edges", edges)?;
-        } else {
-            payload.set_item("difference_op", "forward_1d")?;
-        }
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "TotalVariationPenalty(weight={}, n_eff={}, difference_op={}, smoothing_eps={}, learnable={}, target={})",
-            self.weight,
-            self.n_eff,
-            py_repr(self.difference_op.bind(py))?,
-            self.smoothing_eps,
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-}
-
-fn validate_parametric_aux_conditional_prior(
-    aux: &Bound<'_, PyAny>,
-    alpha_init: &Bound<'_, PyAny>,
-    beta_init: &Bound<'_, PyAny>,
-    mu_init: &Bound<'_, PyAny>,
-    weight: f64,
-    n_eff: i64,
-) -> PyResult<()> {
-    if weight <= 0.0 {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.weight must be > 0, got {weight}"
-        )));
-    }
-    if n_eff <= 0 {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.n_eff must be > 0, got {n_eff}"
-        )));
-    }
-
-    let aux_array = aux.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    let alpha_array = alpha_init.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    let beta_array = beta_init.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    let mu_array = mu_init.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    let aux_view = aux_array.as_array();
-    let alpha_view = alpha_array.as_array();
-    let beta_view = beta_array.as_array();
-    let mu_view = mu_array.as_array();
-
-    if aux_view.ndim() != 2 {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.aux must have shape (N, du), got ndim={}",
-            aux_view.ndim()
-        )));
-    }
-    if alpha_view.ndim() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.alpha_init must have shape (d,), got ndim={}",
-            alpha_view.ndim()
-        )));
-    }
-    if beta_view.ndim() != 1 {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.beta_init must have shape (d,), got ndim={}",
-            beta_view.ndim()
-        )));
-    }
-    if mu_view.ndim() != 2 {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.mu_init must have shape (d, du), got ndim={}",
-            mu_view.ndim()
-        )));
-    }
-
-    let aux_shape = aux_view.shape();
-    let alpha_shape = alpha_view.shape();
-    let beta_shape = beta_view.shape();
-    let mu_shape = mu_view.shape();
-    let n_obs = aux_shape[0];
-    let aux_dim = aux_shape[1];
-    let latent_dim = alpha_shape[0];
-    if n_obs as i64 != n_eff {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.aux first dimension must equal n_eff={n_eff}, got {n_obs}"
-        )));
-    }
-    if aux_dim == 0 {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.aux must have du > 0",
-        ));
-    }
-    if latent_dim == 0 {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.alpha_init must be non-empty",
-        ));
-    }
-    if beta_shape[0] != latent_dim {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.beta_init shape must match alpha_init shape ({latent_dim},), got ({},)",
-            beta_shape[0]
-        )));
-    }
-    if mu_shape[0] != latent_dim || mu_shape[1] != aux_dim {
-        return Err(PyValueError::new_err(format!(
-            "ParametricAuxConditionalPriorPenalty.mu_init must have shape ({latent_dim}, {aux_dim}), got ({}, {})",
-            mu_shape[0], mu_shape[1]
-        )));
-    }
-    if !aux_view.iter().all(|value| value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.aux must be finite",
-        ));
-    }
-    if !alpha_view.iter().all(|value| value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.alpha_init must be finite",
-        ));
-    }
-    if !beta_view.iter().all(|value| value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.beta_init must be finite",
-        ));
-    }
-    if !mu_view.iter().all(|value| value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.mu_init must be finite",
-        ));
-    }
-    if !alpha_view.iter().all(|value| *value > 0.0) {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.alpha_init must be > 0",
-        ));
-    }
-    if !beta_view.iter().all(|value| *value > 0.0) {
-        return Err(PyValueError::new_err(
-            "ParametricAuxConditionalPriorPenalty.beta_init must be > 0",
-        ));
-    }
-    Ok(())
-}
-
-use gam_math::special::softplus_inverse;
-
-#[pyclass(
-    module = "gamfit._rust",
-    name = "ParametricAuxConditionalPriorPenalty"
-)]
-struct ParametricAuxConditionalPriorPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    aux: PyObject,
-    #[pyo3(get, set)]
-    alpha_init: PyObject,
-    #[pyo3(get, set)]
-    beta_init: PyObject,
-    #[pyo3(get, set)]
-    mu_init: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl ParametricAuxConditionalPriorPenalty {
-    #[new]
-    #[pyo3(signature = (aux, alpha_init, beta_init, mu_init, weight, n_eff, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        aux: &Bound<'_, PyAny>,
-        alpha_init: &Bound<'_, PyAny>,
-        beta_init: &Bound<'_, PyAny>,
-        mu_init: &Bound<'_, PyAny>,
-        weight: f64,
-        n_eff: i64,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let aux = aux_conditional_prior_float_array(py, aux)?;
-        let alpha_init = aux_conditional_prior_float_array(py, alpha_init)?;
-        let beta_init = aux_conditional_prior_float_array(py, beta_init)?;
-        let mu_init = aux_conditional_prior_float_array(py, mu_init)?;
-        validate_parametric_aux_conditional_prior(
-            &aux,
-            &alpha_init,
-            &beta_init,
-            &mu_init,
-            weight,
-            n_eff,
-        )?;
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            aux: aux.unbind(),
-            alpha_init: alpha_init.unbind(),
-            beta_init: beta_init.unbind(),
-            mu_init: mu_init.unbind(),
-            weight,
-            n_eff,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "parametric_aux_conditional_prior";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let aux_array = self.aux.bind(py).extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-        let alpha_array = self
-            .alpha_init
-            .bind(py)
-            .extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-        let beta_array = self
-            .beta_init
-            .bind(py)
-            .extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-        let mu_array = self
-            .mu_init
-            .bind(py)
-            .extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-        let aux_view = aux_array.as_array();
-        let alpha_view = alpha_array.as_array();
-        let beta_view = beta_array.as_array();
-        let mu_view = mu_array.as_array();
-
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item(
-            "aux",
-            PyList::new(py, aux_view.iter().copied().collect::<Vec<_>>())?,
-        )?;
-        payload.set_item("aux_shape", PyList::new(py, aux_view.shape())?)?;
-        payload.set_item(
-            "log_alpha",
-            PyList::new(
-                py,
-                alpha_view
-                    .iter()
-                    .map(|value| value.ln())
-                    .collect::<Vec<_>>(),
-            )?,
-        )?;
-        payload.set_item(
-            "raw_beta",
-            PyList::new(
-                py,
-                beta_view
-                    .iter()
-                    .map(|value| softplus_inverse(*value))
-                    .collect::<Vec<_>>(),
-            )?,
-        )?;
-        payload.set_item(
-            "mu",
-            PyList::new(py, mu_view.iter().copied().collect::<Vec<_>>())?,
-        )?;
-        payload.set_item("mu_shape", PyList::new(py, mu_view.shape())?)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "ParametricAuxConditionalPriorPenalty(aux={}, alpha_init={}, beta_init={}, mu_init={}, weight={}, n_eff={}, learnable={}, target={})",
-            py_repr(self.aux.bind(py))?,
-            py_repr(self.alpha_init.bind(py))?,
-            py_repr(self.beta_init.bind(py))?,
-            py_repr(self.mu_init.bind(py))?,
-            self.weight,
-            self.n_eff,
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-
-    /// Evaluate the parametric iVAE-style row-precision prior value and
-    /// gradient at latent block `t` of shape `(n_eff, latent_dim)`. Returns
-    /// `(value, grad)` with `grad` having the same shape as `t`.
-    #[pyo3(signature = (t))]
-    fn value_grad<'py>(
-        &self,
-        py: Python<'py>,
-        t: PyReadonlyArray2<'py, f64>,
-    ) -> PyResult<(f64, Py<PyArray2<f64>>)> {
-        let view = t.as_array();
-        let (n_rows, latent_dim) = view.dim();
-        if n_rows as i64 != self.n_eff {
-            return Err(PyValueError::new_err(format!(
-                "ParametricAuxConditionalPriorPenalty.value_grad: t first dim {n_rows} must match n_eff={}",
-                self.n_eff
-            )));
-        }
-        if latent_dim == 0 {
-            return Err(PyValueError::new_err(
-                "ParametricAuxConditionalPriorPenalty.value_grad: t must have latent_dim > 0",
-            ));
-        }
-        let aux_array = self.aux.bind(py).extract::<PyReadonlyArray2<'_, f64>>()?;
-        let aux_owned: Array2<f64> = aux_array.as_array().to_owned();
-        let alpha_array = self
-            .alpha_init
-            .bind(py)
-            .extract::<PyReadonlyArray1<'_, f64>>()?;
-        let beta_array = self
-            .beta_init
-            .bind(py)
-            .extract::<PyReadonlyArray1<'_, f64>>()?;
-        let mu_array = self
-            .mu_init
-            .bind(py)
-            .extract::<PyReadonlyArray2<'_, f64>>()?;
-        let log_alpha: Array1<f64> = alpha_array.as_array().iter().map(|v| v.ln()).collect();
-        let raw_beta: Array1<f64> = beta_array
-            .as_array()
-            .iter()
-            .map(|v| softplus_inverse(*v))
-            .collect();
-        let mu_owned: Array2<f64> = mu_array.as_array().to_owned();
-        let slice = PsiSlice::full(n_rows * latent_dim, Some(latent_dim));
-        let penalty = ParametricRowPrecisionPriorPenalty::new(
-            slice,
-            aux_owned,
-            log_alpha,
-            raw_beta,
-            mu_owned,
-            self.weight,
-            n_rows,
-            false,
-        )
-        .map_err(py_value_error)?;
-        let flat: Array1<f64> = view.iter().copied().collect();
-        let rho = Array1::<f64>::zeros(0);
-        penalty.validate_rho(rho.view()).map_err(py_value_error)?;
-        let value = penalty.value(flat.view(), rho.view());
-        let grad_flat = penalty.grad_target(flat.view(), rho.view());
-        let grad = grad_flat
-            .into_shape_with_order((n_rows, latent_dim))
-            .map_err(|err| {
-                py_value_error(format!(
-                    "ParametricAuxConditionalPriorPenalty.value_grad: gradient reshape failed: {err}"
-                ))
-            })?;
-        Ok((value, grad.into_pyarray(py).unbind()))
-    }
-}
-
-#[pyclass(module = "gamfit._rust", name = "OrthogonalityPenalty")]
-struct OrthogonalityPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl OrthogonalityPenalty {
-    #[new]
-    #[pyo3(signature = (weight, n_eff, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        weight: f64,
-        n_eff: i64,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        if weight <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "OrthogonalityPenalty.weight must be > 0, got {weight:?}"
-            )));
-        }
-        if n_eff <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "OrthogonalityPenalty.n_eff must be > 0, got {n_eff}"
-            )));
-        }
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            weight,
-            n_eff,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "orthogonality";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "OrthogonalityPenalty(weight={:?}, n_eff={}, learnable={}, target={})",
-            self.weight,
-            self.n_eff,
-            if self.learnable { "True" } else { "False" },
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-}
-
-#[pyclass(module = "gamfit._rust", name = "ScadMcpPenalty")]
-struct ScadMcpPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    gamma: f64,
-    #[pyo3(get, set)]
-    variant: String,
-    #[pyo3(get, set)]
-    smoothing_eps: f64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl ScadMcpPenalty {
-    #[new]
-    #[pyo3(signature = (weight, n_eff, gamma = None, variant = "mcp".to_string(), smoothing_eps = 1.0e-6, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        weight: f64,
-        n_eff: i64,
-        gamma: Option<f64>,
-        variant: String,
-        smoothing_eps: f64,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let gamma = match gamma {
-            Some(value) => value,
-            None => match variant.as_str() {
-                "mcp" => 2.5,
-                "scad" => 3.7,
-                _ => {
-                    return Err(PyValueError::new_err(format!(
-                        "ScadMcpPenalty.variant must be 'mcp' or 'scad', got {variant:?}"
-                    )));
-                }
-            },
-        };
-        let penalty = Self {
-            target: py_object_or_string_default(py, target, "t"),
-            weight,
-            n_eff,
-            gamma,
-            variant,
-            smoothing_eps,
-            learnable,
-        };
-        penalty.validate()?;
-        Ok(penalty)
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "scad_mcp";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("gamma", self.gamma)?;
-        payload.set_item("variant", &self.variant)?;
-        payload.set_item("smoothing_eps", self.smoothing_eps)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn _to_rust_payload(&self, py: Python<'_>) -> PyResult<PyObject> {
-        self.to_rust_descriptor(py)
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "ScadMcpPenalty(weight={}, n_eff={}, gamma={}, variant={}, smoothing_eps={}, learnable={}, target={})",
-            self.weight,
-            self.n_eff,
-            self.gamma,
-            self.variant.as_str(),
-            self.smoothing_eps,
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-}
-
-impl ScadMcpPenalty {
-    fn validate(&self) -> PyResult<()> {
-        if !self.weight.is_finite() || self.weight <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "ScadMcpPenalty.weight must be > 0, got {}",
-                self.weight
-            )));
-        }
-        if self.n_eff <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "ScadMcpPenalty.n_eff must be > 0, got {}",
-                self.n_eff
-            )));
-        }
-        if !self.gamma.is_finite() || self.gamma <= 1.0 {
-            return Err(PyValueError::new_err(format!(
-                "ScadMcpPenalty.gamma must be > 1, got {}",
-                self.gamma
-            )));
-        }
-        if !matches!(self.variant.as_str(), "mcp" | "scad") {
-            return Err(PyValueError::new_err(format!(
-                "ScadMcpPenalty.variant must be 'mcp' or 'scad', got {:?}",
-                self.variant
-            )));
-        }
-        if !self.smoothing_eps.is_finite() || self.smoothing_eps <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "ScadMcpPenalty.smoothing_eps must be > 0, got {}",
-                self.smoothing_eps
-            )));
-        }
-        Ok(())
-    }
-}
-
-#[pyclass(module = "gamfit._rust", name = "IvaeRidgeMeanGauge")]
-struct IvaeRidgeMeanGauge {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    aux: PyObject,
-    #[pyo3(get, set)]
-    ridge_eps: f64,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl IvaeRidgeMeanGauge {
-    #[new]
-    #[pyo3(signature = (aux, weight, n_eff, ridge_eps = 1.0e-6, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        aux: &Bound<'_, PyAny>,
-        weight: &Bound<'_, PyAny>,
-        n_eff: &Bound<'_, PyAny>,
-        ridge_eps: f64,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let builtins = py.import("builtins")?;
-        let weight = builtins
-            .getattr("float")?
-            .call1((weight,))?
-            .extract::<f64>()?;
-        let n_eff = builtins.getattr("int")?.call1((n_eff,))?.extract::<i64>()?;
-        let aux = aux_conditional_prior_float_array(py, aux)?;
-        validate_ivae_ridge_mean_gauge_aux(&aux, weight, n_eff, ridge_eps)?;
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            aux: aux.unbind(),
-            ridge_eps,
-            weight,
-            n_eff,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "ivae_ridge_mean_gauge";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-
-        let aux = aux_conditional_prior_float_array(py, self.aux.bind(py))?;
-        let array = aux.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-        let view = array.as_array();
-        payload.set_item(
-            "aux",
-            PyList::new(py, view.iter().copied().collect::<Vec<_>>())?,
-        )?;
-        payload.set_item("aux_shape", PyList::new(py, view.shape())?)?;
-        payload.set_item("ridge_eps", self.ridge_eps)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "IvaeRidgeMeanGauge(aux={}, weight={}, n_eff={}, ridge_eps={}, learnable={}, target={})",
-            py_repr(self.aux.bind(py))?,
-            self.weight,
-            self.n_eff,
-            self.ridge_eps,
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-
-    /// Evaluate the iVAE ridge conditional-mean gauge penalty value and
-    /// gradient at latent block `t` of shape `(n_eff, latent_dim)`. Returns
-    /// `(value, grad)` with `grad` having the same shape as `t`.
-    #[pyo3(signature = (t))]
-    fn value_grad<'py>(
-        &self,
-        py: Python<'py>,
-        t: PyReadonlyArray2<'py, f64>,
-    ) -> PyResult<(f64, Py<PyArray2<f64>>)> {
-        let view = t.as_array();
-        let (n_rows, latent_dim) = view.dim();
-        if n_rows as i64 != self.n_eff {
-            return Err(PyValueError::new_err(format!(
-                "IvaeRidgeMeanGauge.value_grad: t first dim {n_rows} must match n_eff={}",
-                self.n_eff
-            )));
-        }
-        if latent_dim == 0 {
-            return Err(PyValueError::new_err(
-                "IvaeRidgeMeanGauge.value_grad: t must have latent_dim > 0",
-            ));
-        }
-        let aux_bound = aux_conditional_prior_float_array(py, self.aux.bind(py))?;
-        let aux_array = aux_bound.extract::<PyReadonlyArray2<'_, f64>>()?;
-        let aux_owned: Array2<f64> = aux_array.as_array().to_owned();
-        let slice = PsiSlice::full(n_rows * latent_dim, Some(latent_dim));
-        let penalty = IvaeRidgeMeanGaugePenalty::new(
-            slice,
-            aux_owned,
-            self.ridge_eps,
-            self.weight,
-            n_rows,
-            false,
-        )
-        .map_err(py_value_error)?;
-        let flat: Array1<f64> = view.iter().copied().collect();
-        let rho = Array1::<f64>::zeros(0);
-        penalty.validate_rho(rho.view()).map_err(py_value_error)?;
-        let value = penalty.value(flat.view(), rho.view());
-        let grad_flat = penalty.grad_target(flat.view(), rho.view());
-        let grad = grad_flat
-            .into_shape_with_order((n_rows, latent_dim))
-            .map_err(|err| {
-                py_value_error(format!(
-                    "IvaeRidgeMeanGauge.value_grad: gradient reshape failed: {err}"
-                ))
-            })?;
-        Ok((value, grad.into_pyarray(py).unbind()))
-    }
-}
-
-fn validate_ivae_ridge_mean_gauge_aux(
-    aux: &Bound<'_, PyAny>,
-    weight: f64,
-    n_eff: i64,
-    ridge_eps: f64,
-) -> PyResult<()> {
-    if !(weight > 0.0) {
-        return Err(PyValueError::new_err(format!(
-            "IvaeRidgeMeanGauge.weight must be > 0, got {weight}"
-        )));
-    }
-    if n_eff <= 0 {
-        return Err(PyValueError::new_err(format!(
-            "IvaeRidgeMeanGauge.n_eff must be > 0, got {n_eff}"
-        )));
-    }
-    if !ridge_eps.is_finite() || ridge_eps <= 0.0 {
-        return Err(PyValueError::new_err(format!(
-            "IvaeRidgeMeanGauge.ridge_eps must be finite and > 0, got {ridge_eps}"
-        )));
-    }
-
-    let array = aux.extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-    let view = array.as_array();
-    let shape = view.shape();
-    if view.ndim() != 2 {
-        return Err(PyValueError::new_err(format!(
-            "IvaeRidgeMeanGauge.aux must have shape (N, q), got ndim={}",
-            view.ndim()
-        )));
-    }
-
-    let n_obs = shape[0];
-    let aux_dim = shape[1];
-    if n_obs as i64 != n_eff {
-        return Err(PyValueError::new_err(format!(
-            "IvaeRidgeMeanGauge.aux first dimension must equal n_eff={n_eff}, got {n_obs}"
-        )));
-    }
-    if aux_dim == 0 {
-        return Err(PyValueError::new_err(
-            "IvaeRidgeMeanGauge.aux must have q > 0",
-        ));
-    }
-    if !view.iter().all(|value| value.is_finite()) {
-        return Err(PyValueError::new_err(
-            "IvaeRidgeMeanGauge.aux must be finite",
-        ));
-    }
-    Ok(())
-}
-
-#[pyclass(module = "gamfit._rust", name = "BlockOrthogonalityPenalty")]
-struct BlockOrthogonalityPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    groups: Vec<Vec<i64>>,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-fn block_orthogonality_groups(groups: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<i64>>> {
-    let group_iter = groups.try_iter().map_err(|_| {
-        PyTypeError::new_err(
-            "BlockOrthogonalityPenalty.groups must be a sequence of integer sequences",
-        )
-    })?;
-    let mut coerced = Vec::new();
-    for group in group_iter {
-        let group = group.map_err(|_| {
-            PyTypeError::new_err(
-                "BlockOrthogonalityPenalty.groups must be a sequence of integer sequences",
-            )
-        })?;
-        let axis_iter = group.try_iter().map_err(|_| {
-            PyTypeError::new_err(
-                "BlockOrthogonalityPenalty.groups must be a sequence of integer sequences",
-            )
-        })?;
-        let mut axes = Vec::new();
-        for axis in axis_iter {
-            let axis = axis.map_err(|_| {
-                PyTypeError::new_err(
-                    "BlockOrthogonalityPenalty.groups must be a sequence of integer sequences",
-                )
-            })?;
-            axes.push(axis.call_method0("__index__")?.extract::<i64>()?);
-        }
-        coerced.push(axes);
-    }
-    if coerced.len() < 2 {
-        return Err(PyValueError::new_err(
-            "BlockOrthogonalityPenalty.groups must contain at least two groups",
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    for (group_idx, group) in coerced.iter().enumerate() {
-        if group.is_empty() {
-            return Err(PyValueError::new_err(format!(
-                "BlockOrthogonalityPenalty.groups[{group_idx}] must not be empty"
-            )));
-        }
-        for &axis in group {
-            if axis < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "BlockOrthogonalityPenalty.groups entries must be non-negative; got {axis}"
-                )));
-            }
-            if !seen.insert(axis) {
-                return Err(PyValueError::new_err(format!(
-                    "BlockOrthogonalityPenalty.groups axis {axis} appears more than once"
-                )));
-            }
-        }
-    }
-    let max_axis = seen.iter().next_back().copied().unwrap_or(0);
-    for axis in 0..=max_axis {
-        if !seen.contains(&axis) {
-            return Err(PyValueError::new_err(format!(
-                "BlockOrthogonalityPenalty.groups must partition contiguous axes from 0; missing axis {axis}"
-            )));
-        }
-    }
-    Ok(coerced)
-}
-
-fn block_orthogonality_target_descriptor(target: &Bound<'_, PyAny>) -> PyResult<PyObject> {
-    if target.is_instance_of::<PyString>() || target.extract::<isize>().is_ok() {
-        return Ok(target.clone().unbind());
-    }
-    if target.hasattr("to_rust_descriptor")? {
-        return Ok(target.call_method0("to_rust_descriptor")?.unbind().into());
-    }
-    Err(PyTypeError::new_err(
-        "target must be a string, integer, or object with to_rust_descriptor()",
-    ))
-}
-
-#[pymethods]
-impl BlockOrthogonalityPenalty {
-    #[new]
-    #[pyo3(signature = (groups, weight, n_eff, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        groups: &Bound<'_, PyAny>,
-        weight: f64,
-        n_eff: &Bound<'_, PyAny>,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let groups = block_orthogonality_groups(groups)?;
-        let n_eff = n_eff.call_method0("__index__")?.extract::<i64>()?;
-        if weight <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "BlockOrthogonalityPenalty.weight must be > 0, got {weight}"
-            )));
-        }
-        if n_eff <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "BlockOrthogonalityPenalty.n_eff must be > 0, got {n_eff}"
-            )));
-        }
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            groups,
-            weight,
-            n_eff,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "block_orthogonality";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item(
-            "target",
-            block_orthogonality_target_descriptor(self.target.bind(py))?,
-        )?;
-        payload.set_item("groups", &self.groups)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "BlockOrthogonalityPenalty(target={}, groups={:?}, weight={}, n_eff={}, learnable={})",
-            py_repr(self.target.bind(py))?,
-            self.groups,
-            self.weight,
-            self.n_eff,
-            self.learnable,
-        ))
-    }
-}
-
-#[pyclass(module = "gamfit._rust", name = "AuxConditionalPriorPenalty")]
-struct AuxConditionalPriorPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    lambda_per_row: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl AuxConditionalPriorPenalty {
-    #[new]
-    #[pyo3(signature = (lambda_per_row, weight, n_eff, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        lambda_per_row: &Bound<'_, PyAny>,
-        weight: &Bound<'_, PyAny>,
-        n_eff: &Bound<'_, PyAny>,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let builtins = py.import("builtins")?;
-        let weight = builtins
-            .getattr("float")?
-            .call1((weight,))?
-            .extract::<f64>()?;
-        let n_eff = builtins.getattr("int")?.call1((n_eff,))?.extract::<i64>()?;
-        let lambda_per_row = aux_conditional_prior_float_array(py, lambda_per_row)?;
-        validate_aux_conditional_prior_lambda(&lambda_per_row, weight, n_eff)?;
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            lambda_per_row: lambda_per_row.unbind(),
-            weight,
-            n_eff,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "aux_conditional_prior";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-
-        let array = self
-            .lambda_per_row
-            .bind(py)
-            .extract::<PyReadonlyArrayDyn<'_, f64>>()?;
-        let view = array.as_array();
-        let flattened = view.iter().copied().collect::<Vec<_>>();
-        payload.set_item("lambda_per_row", PyList::new(py, flattened)?)?;
-        payload.set_item("lambda_per_row_shape", PyList::new(py, view.shape())?)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "AuxConditionalPriorPenalty(lambda_per_row={}, weight={}, n_eff={}, learnable={}, target={})",
-            py_repr(self.lambda_per_row.bind(py))?,
-            self.weight,
-            self.n_eff,
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
-
-    /// Evaluate the fixed-precomputed row-precision prior value and gradient
-    /// at latent block `t` of shape `(n_eff, latent_dim)`. Returns
-    /// `(value, grad)` with `grad` having the same shape as `t`.
-    #[pyo3(signature = (t))]
-    fn value_grad<'py>(
-        &self,
-        py: Python<'py>,
-        t: PyReadonlyArray2<'py, f64>,
-    ) -> PyResult<(f64, Py<PyArray2<f64>>)> {
-        let view = t.as_array();
-        let (n_rows, latent_dim) = view.dim();
-        if n_rows as i64 != self.n_eff {
-            return Err(PyValueError::new_err(format!(
-                "AuxConditionalPriorPenalty.value_grad: t first dim {n_rows} must match n_eff={}",
-                self.n_eff
-            )));
-        }
-        if latent_dim == 0 {
-            return Err(PyValueError::new_err(
-                "AuxConditionalPriorPenalty.value_grad: t must have latent_dim > 0",
-            ));
-        }
-        let lambda_array = self
-            .lambda_per_row
-            .bind(py)
-            .extract::<PyReadonlyArray3<'_, f64>>()?;
-        let lambda_owned: Array3<f64> = lambda_array.as_array().to_owned();
-        let slice = PsiSlice::full(n_rows * latent_dim, Some(latent_dim));
-        let n_eff_usize = usize::try_from(self.n_eff).map_err(|_| {
-            py_value_error(format!(
-                "AuxConditionalPriorPenalty.value_grad: n_eff={} does not fit in usize",
-                self.n_eff
-            ))
-        })?;
-        let penalty =
-            RowPrecisionPriorPenalty::new(slice, lambda_owned, self.weight, n_eff_usize, false)
-                .map_err(py_value_error)?;
-        let flat: Array1<f64> = view.iter().copied().collect();
-        let rho = Array1::<f64>::zeros(0);
-        penalty.validate_rho(rho.view()).map_err(py_value_error)?;
-        let value = penalty.value(flat.view(), rho.view());
-        let grad_flat = penalty.grad_target(flat.view(), rho.view());
-        let grad = grad_flat
-            .into_shape_with_order((n_rows, latent_dim))
-            .map_err(|err| {
-                py_value_error(format!(
-                    "AuxConditionalPriorPenalty.value_grad: gradient reshape failed: {err}"
-                ))
-            })?;
-        Ok((value, grad.into_pyarray(py).unbind()))
-    }
-}
-
-#[pyclass(module = "gamfit._rust", name = "NuclearNormPenalty")]
-struct NuclearNormPenalty {
-    #[pyo3(get, set)]
-    target: PyObject,
-    #[pyo3(get, set)]
-    weight: f64,
-    #[pyo3(get, set)]
-    n_eff: i64,
-    #[pyo3(get, set)]
-    smoothing_eps: f64,
-    #[pyo3(get, set)]
-    max_rank: Option<i64>,
-    #[pyo3(get, set)]
-    learnable: bool,
-}
-
-#[pymethods]
-impl NuclearNormPenalty {
-    #[new]
-    #[pyo3(signature = (weight, n_eff, smoothing_eps = 1.0e-6, max_rank = None, learnable = false, *, target = None))]
-    fn new(
-        py: Python<'_>,
-        weight: f64,
-        n_eff: &Bound<'_, PyAny>,
-        smoothing_eps: f64,
-        max_rank: Option<&Bound<'_, PyAny>>,
-        learnable: bool,
-        target: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let n_eff = n_eff.call_method0("__index__")?.extract::<i64>()?;
-        let max_rank = match max_rank {
-            Some(rank) => Some(rank.call_method0("__index__")?.extract::<i64>()?),
-            None => None,
-        };
-        if !weight.is_finite() || weight <= 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "NuclearNormPenalty.weight must be > 0, got {weight}"
-            )));
-        }
-        if n_eff <= 0 {
-            return Err(PyValueError::new_err(format!(
-                "NuclearNormPenalty.n_eff must be > 0, got {n_eff}"
-            )));
-        }
-        if !(smoothing_eps > 0.0) {
-            return Err(PyValueError::new_err(format!(
-                "NuclearNormPenalty.smoothing_eps must be > 0, got {smoothing_eps}"
-            )));
-        }
-        if let Some(rank) = max_rank {
-            if rank <= 0 {
-                return Err(PyValueError::new_err(format!(
-                    "NuclearNormPenalty.max_rank must be > 0, got {rank}"
-                )));
-            }
-        }
-        Ok(Self {
-            target: py_object_or_string_default(py, target, "t"),
-            weight,
-            n_eff,
-            smoothing_eps,
-            max_rank,
-            learnable,
-        })
-    }
-
-    #[classattr]
-    const KIND_TAG: &'static str = "nuclear_norm";
-
-    fn to_rust_descriptor(&self, py: Python<'_>) -> PyResult<PyObject> {
-        let payload = PyDict::new(py);
-        payload.set_item("kind", Self::KIND_TAG)?;
-        payload.set_item("target", target_descriptor(py, self.target.bind(py))?)?;
-        payload.set_item("weight", self.weight)?;
-        payload.set_item("n_eff", self.n_eff)?;
-        payload.set_item("smoothing_eps", self.smoothing_eps)?;
-        payload.set_item("max_rank", self.max_rank)?;
-        payload.set_item("learnable", self.learnable)?;
-        Ok(payload.into())
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "NuclearNormPenalty(weight={}, n_eff={}, smoothing_eps={}, max_rank={}, learnable={}, target={})",
-            self.weight,
-            self.n_eff,
-            self.smoothing_eps,
-            match self.max_rank {
-                Some(rank) => rank.to_string(),
-                None => "None".to_string(),
-            },
-            self.learnable,
-            py_repr(self.target.bind(py))?,
-        ))
-    }
 }
 
 #[pymodule(name = "_rust", gil_used = false)]
@@ -2239,7 +559,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SpdManifold>()?;
     module.add_class::<ProductManifold>()?;
     module.add_class::<PyEncodedTable>()?;
-    module.add_function(wrap_pyfunction!(fit_penalized_multinomial_pyfunc, module)?)?;
     module.add_function(wrap_pyfunction!(
         predict_multinomial_formula_pyfunc,
         module
@@ -2265,33 +584,12 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::ffi::python_log::sync_log_level_from_python,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(interpolate_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_chunk_defaults, module)?)?;
+    module.add_function(wrap_pyfunction!(survival_curve_at, module)?)?;
     module.add_function(wrap_pyfunction!(survival_chunk_ranges, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_should_chunk, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_chunk_iter_collect, module)?)?;
     module.add_function(wrap_pyfunction!(write_survival_csv, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_coerce_times, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_parameters_matrix, module)?)?;
-    module.add_function(wrap_pyfunction!(hazard_from_cumulative_knots, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_cumulative_from_survival, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_failure_from_survival, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block_hazard, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block_cumulative_hazard, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_block_failure, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_ffi_surface, module)?)?;
-    module.add_function(wrap_pyfunction!(numeric_matrix_validate, module)?)?;
     module.add_function(wrap_pyfunction!(numeric_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
-    module.add_function(wrap_pyfunction!(marginal_slope_clip_probabilities, module)?)?;
-    module.add_function(wrap_pyfunction!(column_stack_f64, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        survival_prediction_payload_from_json,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(flat_to_matrix_f64, module)?)?;
     module.add_function(wrap_pyfunction!(extract_row_ids, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
     module.add_function(wrap_pyfunction!(fit_array, module)?)?;
@@ -2304,27 +602,13 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
     module.add("RESPONSE_GEOMETRY_SCHEMA", RESPONSE_GEOMETRY_SCHEMA)?;
     module.add_function(wrap_pyfunction!(saved_model_class_traits, module)?)?;
-    module.add_function(wrap_pyfunction!(build_extend_group_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(extend_model_with_group, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        apply_shape_constraints_to_formula,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        formula_validation_supported_by_python_json,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(formula_validation_repr_json, module)?)?;
-    module.add_function(wrap_pyfunction!(formula_validation_html_json, module)?)?;
-    module.add_function(wrap_pyfunction!(build_predict_payload_json, module)?)?;
-    module.add_function(wrap_pyfunction!(build_model_predict_payload_json, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(transformation_score_table, module)?)?;
     module.add_function(wrap_pyfunction!(latent_conditional_residual_table, module)?)?;
     module.add_function(wrap_pyfunction!(residuals_table, module)?)?;
-    module.add_function(wrap_pyfunction!(ctn_required_fit_columns, module)?)?;
-    module.add_function(wrap_pyfunction!(required_model_columns, module)?)?;
+    module.add_function(wrap_pyfunction!(fit_table_columns, module)?)?;
     module.add_function(wrap_pyfunction!(positional_prediction_headers, module)?)?;
     module.add_function(wrap_pyfunction!(predict_table_conformal, module)?)?;
     // #1098: exact Gaussian full-conformal prediction set (no calibration fold).
@@ -2334,41 +618,17 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(generative_replicate_chunk, module)?)?;
     module.add_function(wrap_pyfunction!(predict_array, module)?)?;
     module.add_function(wrap_pyfunction!(competing_risks_cif, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        competing_risks_prediction_payload_from_json,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        competing_risks_cif_from_predictions,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(build_sample_payload_json, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        build_analytic_penalty_registry_json,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(sample_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_table, module)?)?;
     module.add_function(wrap_pyfunction!(affine_design_array, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        build_difference_smooth_request_json,
-        module
-    )?)?;
-    // The overcomplete K>P representation is a separate public type, not a
-    // variant of the dense one; leaving it unregistered is what let two classes
-    // share one `__name__` (#2567).
     module.add_function(wrap_pyfunction!(bspline_basis, module)?)?;
     module.add_function(wrap_pyfunction!(bspline_basis_derivative, module)?)?;
-    module.add_function(wrap_pyfunction!(periodic_basis_with_jet, module)?)?;
     module.add_function(wrap_pyfunction!(periodic_spline_curve_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(cyclic_bspline_roughness_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_basis_with_jet, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_basis_with_jets, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_basis, module)?)?;
     module.add_function(wrap_pyfunction!(matern_basis, module)?)?;
     module.add_function(wrap_pyfunction!(smoothness_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(duchon_function_norm_penalty, module)?)?;
-    module.add_function(wrap_pyfunction!(duchon_operator_penalties, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_size, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_with_centers, module)?)?;
@@ -2379,25 +639,15 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(sphere_basis_jet, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_jet_with_centers, module)?)?;
     module.add_function(wrap_pyfunction!(sphere_basis_hessian, module)?)?;
-    module.add_function(wrap_pyfunction!(thin_plate_penalty, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_basis_locations_1d, module)?)?;
-    module.add_function(wrap_pyfunction!(_block_diag, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_array, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_weighted_ridge_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_weighted_ridge_batch_backward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_score, module)?)?;
-    module.add_function(wrap_pyfunction!(tierney_kadane_normalized_score, module)?)?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
-    module.add_function(wrap_pyfunction!(stacking_weights_from_log_density, module)?)?;
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
     module.add_function(wrap_pyfunction!(compare_models, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_backward, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_formula_table, module)?)?;
     module.add_function(wrap_pyfunction!(fit_response_geometry_table, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_predict_table, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_summary, module)?)?;
@@ -2421,19 +671,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         gaussian_reml_fit_batched_backward,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_positions, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_positions_backward,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_positions_batched,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        gaussian_reml_fit_positions_batched_backward,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_optimize_latent, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
@@ -2444,11 +681,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(manifold_metric_tensor, module)?)?;
     module.add_function(wrap_pyfunction!(manifold_dimension, module)?)?;
     module.add_function(wrap_pyfunction!(manifold_ambient_dimension, module)?)?;
-    module.add_function(wrap_pyfunction!(periodic_harmonic_basis, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        periodic_harmonic_basis_derivative,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(sphere_frechet_mean, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_closure, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_clr, module)?)?;
@@ -2470,16 +702,11 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(response_geometry_log_map, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_exp_map, module)?)?;
     module.add_function(wrap_pyfunction!(response_geometry_fit_curvature, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        response_geometry_sphere_normalize_base,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_circular_cost, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_euclidean_cost, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_geodesic_sphere_cost, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_barycenter_forward, module)?)?;
     module.add_function(wrap_pyfunction!(sinkhorn_barycenter_vjp, module)?)?;
-    module.add_function(wrap_pyfunction!(numerics_sigmoid_stable, module)?)?;
     module.add_function(wrap_pyfunction!(
         response_geometry_normalize_fisher_rao,
         module
@@ -2487,7 +714,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     inference_instruments::register(module)?;
     crate::joint_event_ffi::register(module)?;
     crate::event_history_ffi::register(module)?;
-    crate::term_realization_ffi::register(module)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_latent_backward, module)?)?;
     module.add_function(wrap_pyfunction!(glm_reml_fit_latent, module)?)?;
     module.add_function(wrap_pyfunction!(glm_reml_fit_latent_backward, module)?)?;
@@ -2495,10 +721,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(posterior_predict_bands_table, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_draw_bands, module)?)?;
     module.add_function(wrap_pyfunction!(posterior_credible_interval, module)?)?;
-    module.add_function(wrap_pyfunction!(posterior_coefficient_names_json, module)?)?;
-    module.add_function(wrap_pyfunction!(posterior_trace_selection_json, module)?)?;
-    module.add_function(wrap_pyfunction!(apply_inverse_link_array, module)?)?;
-    module.add_function(wrap_pyfunction!(summary_json, module)?)?;
     module.add_function(wrap_pyfunction!(curvature_inference_json, module)?)?;
     module.add_function(wrap_pyfunction!(basis_adequacy_json, module)?)?;
     module.add_function(wrap_pyfunction!(model_debiased_functional_json, module)?)?;
@@ -2512,13 +734,11 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(term_blocks_for_model, module)?)?;
     module.add_function(wrap_pyfunction!(model_partial_effect, module)?)?;
     module.add_function(wrap_pyfunction!(model_variance_share, module)?)?;
-    module.add_function(wrap_pyfunction!(difference_smooth_json, module)?)?;
     module.add_function(wrap_pyfunction!(difference_smooth_rows, module)?)?;
     module.add_function(wrap_pyfunction!(
         cross_fit_shared_precision_groups_json,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(check_json, module)?)?;
     module.add_function(wrap_pyfunction!(check_payload_from_model, module)?)?;
     module.add_function(wrap_pyfunction!(report_html, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_from_predictions, module)?)?;
@@ -2553,19 +773,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // only contracts the returned tensors with upstream gradients.
     module.add_function(wrap_pyfunction!(matern_input_location_first_jet, module)?)?;
     module.add_function(wrap_pyfunction!(matern_input_location_hessian, module)?)?;
-    module.add_function(wrap_pyfunction!(matern_basis_gradient_streaming, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        sphere_input_location_first_derivative,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        periodic_bspline_input_location_first_derivative,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        bspline_tensor_input_location_first_derivative,
-        module
-    )?)?;
     module.add_function(wrap_pyfunction!(diagnostics_aux_richness, module)?)?;
     module.add_function(wrap_pyfunction!(diagnostics_jacobian_sparsity, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -2573,17 +780,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(diagnostics_concat_decoder_blocks, module)?)?;
-    module.add_class::<SparsityPenalty>()?;
-    module.add_class::<ARDPenalty>()?;
-    module.add_class::<AuxConditionalPriorPenalty>()?;
-    module.add_class::<IvaeRidgeMeanGauge>()?;
-    module.add_class::<ParametricAuxConditionalPriorPenalty>()?;
-    module.add_class::<BlockSparsityPenalty>()?;
-    module.add_class::<BlockOrthogonalityPenalty>()?;
-    module.add_class::<OrthogonalityPenalty>()?;
-    module.add_class::<ScadMcpPenalty>()?;
-    module.add_class::<TotalVariationPenalty>()?;
-    module.add_class::<NuclearNormPenalty>()?;
     Ok(())
 }
 
@@ -2867,10 +1063,10 @@ fn validate_formula_dataset_json_impl(
     // Structural-only: validate must NOT fit. The survival baseline-θ resolution
     // (a real BFGS-over-`fit_model` inner fit for location-scale / latent modes)
     // is skipped, so a non-converging baseline fit can no longer surface as a
-    // validation error. Metadata (family / model_class / support / schema) is
+    // validation error. Metadata (family / model_class / schema) is
     // unchanged by the baseline-θ optimization, so the payload is identical.
     let materialized = materialize_structural(&formula, &dataset, &fit_config)?;
-    let (family_name, model_class, supported_by_python) = request_metadata(&materialized.request);
+    let (family_name, model_class) = request_metadata(&materialized.request);
     let response_column = response_column_name(&formula);
     let payload = ValidationPayload {
         formula,
@@ -2880,146 +1076,21 @@ fn validate_formula_dataset_json_impl(
         columns: dataset.headers.clone(),
         n_rows: dataset.values.nrows(),
         n_columns: dataset.values.ncols(),
-        supported_by_python,
     };
     serde_json::to_string(&payload)
         .map_err(|err| format!("failed to serialize validation payload: {err}"))
 }
 
-fn parse_formula_validation_payload_json(
-    payload_json: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let payload: serde_json::Value = serde_json::from_str(payload_json)
-        .map_err(|err| format!("failed to parse FormulaValidation payload: {err}"))?;
-    match payload {
-        serde_json::Value::Object(map) => Ok(map),
-        _ => Err("FormulaValidation payload must be a JSON object".to_string()),
-    }
-}
-
-fn json_payload_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => {
-            value.as_f64().map(|number| number != 0.0).unwrap_or(true)
-        }
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(value) => !value.is_empty(),
-        serde_json::Value::Object(value) => !value.is_empty(),
-    }
-}
-
-fn python_repr_json_value(value: Option<&serde_json::Value>) -> String {
-    match value {
-        None | Some(serde_json::Value::Null) => "None".to_string(),
-        Some(serde_json::Value::Bool(value)) => {
-            if *value {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        Some(serde_json::Value::Number(value)) => value.to_string(),
-        Some(serde_json::Value::String(value)) => python_repr_string(value),
-        Some(value @ serde_json::Value::Array(_)) | Some(value @ serde_json::Value::Object(_)) => {
-            python_str_json_value(value)
-        }
-    }
-}
-
-fn python_repr_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => {
-                out.push_str(&format!("\\x{:02x}", ch as u32));
-            }
-            ch => out.push(ch),
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn python_str_json_value(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "None".to_string(),
-        serde_json::Value::Bool(value) => {
-            if *value {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Array(values) => {
-            let inner = values
-                .iter()
-                .map(|value| match value {
-                    serde_json::Value::String(value) => python_repr_string(value),
-                    value => python_str_json_value(value),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("[{inner}]")
-        }
-        serde_json::Value::Object(values) => {
-            let inner = values
-                .iter()
-                .map(|(key, value)| {
-                    format!(
-                        "{}: {}",
-                        python_repr_string(key),
-                        match value {
-                            serde_json::Value::String(value) => python_repr_string(value),
-                            value => python_str_json_value(value),
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{{{inner}}}")
-        }
-    }
-}
-
-fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            ch => out.push(ch),
-        }
-    }
-    out
-}
-
-fn predict_encoded_table_configured_impl(
+fn predict_encoded_table_impl(
     model: &FittedModel,
     source: EncodedDataset,
-    interval: Option<f64>,
-    covariance_mode: Option<String>,
-    observation_interval: Option<bool>,
-    time_grid: Option<Vec<f64>>,
+    mut options: PyPredictOptions,
 ) -> Result<TablePrediction, PredictError> {
     let model_class = model.predict_model_class();
-    parse_covariance_mode(covariance_mode.as_deref()).map_err(PredictError::Other)?;
     // A survival prediction evaluates every row at the caller's own times when it
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
-    let time_grid = match time_grid {
+    options.time_grid = match options.time_grid {
         None => default_survival_time_grid_from_model(model, &source).map_err(PredictError::Other)?,
         Some(times) => {
             if !matches!(model_class, PredictModelClass::Survival) {
@@ -3035,21 +1106,6 @@ fn predict_encoded_table_configured_impl(
             Some(times)
         }
     };
-    let options = PyPredictOptions {
-        interval,
-        time_grid,
-        covariance_mode,
-        observation_interval,
-    };
-    let expected_names = required_prediction_columns(model).map_err(PredictError::Other)?;
-    let present_names = source.headers.iter().cloned().collect::<BTreeSet<_>>();
-    let missing = expected_names
-        .difference(&present_names)
-        .map(|name| format!("missing required column '{name}'"))
-        .collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(PredictError::SchemaMismatch(missing.join(" ")));
-    }
     let dataset =
         dataset_with_model_schema_from_encoded(model, &source)?;
     predict_dataset_with_options_impl(model, model_class, dataset, &options)
@@ -3059,15 +1115,14 @@ fn predict_encoded_table_configured_impl(
 fn predict_array_impl(
     model: &FittedModel,
     x: ArrayView2<'_, f64>,
-    options_json: Option<&str>,
+    options: &PyPredictOptions,
 ) -> Result<Array2<f64>, String> {
     let model_class = model.predict_model_class();
     let dataset = dataset_from_x_array_with_model_schema(&model, x)?;
     if matches!(model_class, PredictModelClass::Survival) {
         return Err("predict_array does not support survival prediction payloads".to_string());
     }
-    let options = parse_predict_options(options_json)?;
-    let (columns, _provenance) = predict_columns(&model, dataset, &options)?;
+    let (columns, _provenance) = predict_columns(&model, dataset, options)?;
     // Parity with `predict()` (#1537): with no interval requested, return the
     // single response-scale point column as an `(n, 1)` array — the Python
     // wrapper ravels it to the documented 1-D response-scale prediction vector.
@@ -3115,7 +1170,6 @@ fn predict_dataset_with_options_impl(
         columns,
         model_class: prediction_model_class_label(model),
         point_column: model_class.point_column(),
-        point_shape: model.prediction_point_shape(),
         point_columns: model.expectile_curve_columns(),
         family: family_link_kind(&model_likelihood_spec(model)).to_string(),
         // The plain dataset predict path returns the model-based credible /
@@ -3173,7 +1227,7 @@ fn predict_columns(
         // `conditional` in the result-owned provenance below — never an ad
         // hoc scan label, never an unlabeled substitution.
         if options.interval.is_some()
-            && parse_covariance_mode(options.covariance_mode.as_deref())?
+            && options.covariance_mode
                 == Some(gam_predict::InferenceCovarianceMode::SmoothingCorrected)
         {
             return Err(
@@ -3219,7 +1273,7 @@ fn predict_columns(
             // confidence band uses `se` alone; the observation band inflates by
             // σ². Both scale with σ², so both read the same Student-t `z`.
             // Identity link means no response-scale transform is needed.
-            if options.observation_interval.unwrap_or(false) {
+            if options.observation_interval {
                 let obs_se: Vec<f64> = se
                     .iter()
                     .map(|s| (s * s + fit.sigma2).max(0.0).sqrt())
@@ -3325,7 +1379,7 @@ fn predict_columns(
     // `summary()` prices its SEs from), never a silent substitution: the
     // result carries the resolved source (#2296, #2779). An explicit mode is
     // a requirement and refuses when the fit cannot supply it.
-    let covariance_mode = parse_covariance_mode(options.covariance_mode.as_deref())?
+    let covariance_mode = options.covariance_mode
         .unwrap_or_else(|| fit.published_covariance_mode());
     // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows;
     // the predict input above clips the design input to the training ranges.
@@ -3340,7 +1394,7 @@ fn predict_columns(
     let request = gam_predict::interval_policy::PredictionRequest {
         interval: options.interval,
         covariance_mode,
-        observation_interval: options.observation_interval.unwrap_or(false),
+        observation_interval: options.observation_interval,
         // Weighted-Gaussian observation band is heteroscedastic in the per-row
         // prior weight `Var(y_i) = σ̂²/w_i` (#2077); unweighted fits pass `None`
         // and stay byte-identical.
@@ -3406,10 +1460,13 @@ fn predict_columns(
     } else {
         // Specialised predictors retain their class-specific external schema;
         // only the shared Rust contract changed so they can consume it.
-        columns.insert(
-            "linear_predictor".to_string(),
-            resolved.linear_predictor_plugin.to_vec(),
-        );
+        // A transformation-normal model has no linear predictor of its mean.
+        if model.predict_model_class() != PredictModelClass::TransformationNormal {
+            columns.insert(
+                "linear_predictor".to_string(),
+                resolved.linear_predictor_plugin.to_vec(),
+            );
+        }
         columns.insert("mean".to_string(), posterior_mean.to_vec());
         if let Some(standard_error) = resolved.posterior_mean_standard_error {
             columns.insert("std_error".to_string(), standard_error.to_vec());
@@ -3476,9 +1533,9 @@ fn predict_encoded_table_conformal_impl(
     source: EncodedDataset,
     calibration_source: EncodedDataset,
     conformal_level: f64,
-    options_json: Option<&str>,
+    covariance_mode: Option<gam_predict::InferenceCovarianceMode>,
+    observation_interval: bool,
 ) -> Result<PredictionPayload, String> {
-    let options = parse_predict_options(options_json)?;
     let dataset = dataset_with_model_schema_from_encoded(&model, &source)?;
     let calibration = dataset_with_model_schema_from_encoded(&model, &calibration_source)?;
     let test_col_map = dataset.column_map();
@@ -3515,14 +1572,13 @@ fn predict_encoded_table_conformal_impl(
             noise_offset: &calibration_noise_offset,
         },
         conformal_level,
-        parse_covariance_mode(options.covariance_mode.as_deref())?,
-        options.observation_interval.unwrap_or(false),
+        covariance_mode,
+        observation_interval,
     )?;
     Ok(PredictionPayload {
         columns,
         model_class: prediction_model_class_label(&model),
         point_column: model.predict_model_class().point_column(),
-        point_shape: model.predict_model_class().point_shape(),
         point_columns: None,
         family: family_link_kind(&model_likelihood_spec(&model)).to_string(),
         interval_method: Some(
@@ -3612,7 +1668,6 @@ fn predict_encoded_table_full_conformal_impl(
         columns,
         model_class: prediction_model_class_label(&model),
         point_column: model.predict_model_class().point_column(),
-        point_shape: model.predict_model_class().point_shape(),
         point_columns: None,
         family: family_link_kind(&likelihood).to_string(),
         interval_method: Some(interval_method),
@@ -3828,31 +1883,26 @@ fn ordered_prediction_column_entries(
     out
 }
 
-/// A table prediction as the engine produced it. Point payloads cross to
-/// Python as a dict of numpy columns; survival and competing-risks payloads
-/// keep their structured serializers and are decoded here, in Rust, so every
-/// `predict_table` result reaches Python as the same kind of object.
+/// A table prediction as the engine produced it. Every class crosses to Python
+/// as a dict of numpy arrays.
 enum TablePrediction {
     Point(PredictionPayload),
-    Survival(String),
-    CompetingRisks(String),
+    Survival {
+        model_class: String,
+        result: Box<gam::families::survival::predict::SurvivalPredictResult>,
+    },
+    CompetingRisks(Box<CompetingRisksTable>),
 }
 
 impl TablePrediction {
     fn into_py(self, py: Python<'_>) -> PyResult<PyObject> {
-        let (decoded, class) = match self {
-            Self::Point(payload) => return prediction_payload_into_py(py, payload),
-            Self::Survival(raw) => (
-                survival_prediction_payload_from_json(py, &raw)?,
-                "survival_prediction",
-            ),
-            Self::CompetingRisks(raw) => (
-                competing_risks_prediction_payload_from_json(py, &raw)?,
-                "competing_risks_prediction",
-            ),
-        };
-        decoded.bind(py).cast::<PyDict>()?.set_item("class", class)?;
-        Ok(decoded)
+        match self {
+            Self::Point(payload) => prediction_payload_into_py(py, payload),
+            Self::Survival { model_class, result } => {
+                survival_prediction_into_py(py, &model_class, *result)
+            }
+            Self::CompetingRisks(table) => table.into_py(py),
+        }
     }
 }
 
@@ -3866,7 +1916,6 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
         columns,
         model_class,
         point_column,
-        point_shape,
         point_columns,
         family,
         interval_method,
@@ -3877,7 +1926,6 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     let out = PyDict::new(py);
     out.set_item("model_class", model_class)?;
     out.set_item("point_column", point_column)?;
-    out.set_item("point_shape", point_shape)?;
     if let Some(point_columns) = point_columns {
         out.set_item("point_columns", point_columns)?;
     }
@@ -3900,15 +1948,11 @@ fn prediction_payload_into_py(py: Python<'_>, payload: PredictionPayload) -> PyR
     Ok(out.into_any().unbind())
 }
 
-fn parse_sample_options(options_json: Option<&str>) -> Result<PySampleOptions, String> {
-    match options_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
-            .map_err(|err| format!("failed to parse sample options json: {err}")),
-        _ => Ok(PySampleOptions::default()),
-    }
-}
-
-fn resolve_nuts_config(model: &FittedModel, options: PySampleOptions) -> NutsConfig {
+fn resolve_nuts_config(
+    model: &FittedModel,
+    samples: Option<usize>,
+    seed: Option<u64>,
+) -> NutsConfig {
     // Mirror the CLI's adaptive sizing: NUTS draws needed grow with the
     // coefficient count, so we anchor on the saved beta length.
     let n_base_params = model
@@ -3918,8 +1962,8 @@ fn resolve_nuts_config(model: &FittedModel, options: PySampleOptions) -> NutsCon
         .unwrap_or(0);
     let adaptive = NutsConfig::for_dimension(n_base_params);
     NutsConfig {
-        n_samples: options.samples.unwrap_or(adaptive.n_samples),
-        seed: options.seed.unwrap_or(adaptive.seed),
+        n_samples: samples.unwrap_or(adaptive.n_samples),
+        seed: seed.unwrap_or(adaptive.seed),
         ..adaptive
     }
 }
@@ -4114,19 +2158,3 @@ fn posterior_credible_interval_impl(
         .map_err(|err| format!("failed to shape posterior credible intervals: {err}"))
 }
 
-#[derive(Deserialize)]
-struct PosteriorCoefficientNamesRequest {
-    coefficient_names: Option<serde_json::Value>,
-    n_coeffs: usize,
-}
-
-fn coefficient_name_from_json(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(name) => name.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn default_coefficient_names(n_coeffs: usize) -> Vec<String> {
-    (0..n_coeffs).map(|j| format!("beta_{j}")).collect()
-}

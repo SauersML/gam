@@ -124,7 +124,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
     let parsed = parse_formula(&formula_text)?;
     if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
         let out = args.out.as_ref().ok_or("CTN fitting requires --out")?;
-        let required = gam::inference::ctn::required_fit_columns(&formula_text, &fit_config)?;
+        let required = fit_required_columns(&parsed, &fit_config)?;
         let dataset = load_fit_dataset_with_roles(&args.data, &required.into_iter().collect::<Vec<_>>(), &parsed, false)?;
         let payload = gam::inference::model_payload_builders::fit_formula_to_payload(formula_text, &dataset, &fit_config)?;
         let model = SavedModel::from_payload(payload);

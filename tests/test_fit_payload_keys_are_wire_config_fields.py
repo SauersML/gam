@@ -1,4 +1,4 @@
-"""Every key ``_build_fit_payload`` emits must be a field the Rust wire config knows.
+"""Every key ``fit_request`` emits must be a field the Rust wire config knows.
 
 ``gamfit.fit`` marshals its model-spec kwargs into a JSON object that Rust
 deserializes as ``FitRequestConfigDocument``, which is ``#[serde(deny_unknown_fields)]``.
@@ -34,50 +34,16 @@ import typing
 pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
 
 import gamfit
-from gamfit._api import _build_fit_payload
+from gamfit._fit_request import FitOptions, fit_request
 
 
 class _Latent:
-    """Minimal duck-type accepted by ``_normalize_latents``."""
+    """Minimal duck-type accepted as a latent."""
 
     def __init__(self) -> None:
         self.name = "u"
         self.n = 8
         self.d = 2
-
-
-_UNSET_KWARGS: dict[str, typing.Any] = {
-    "family": "gaussian",
-    "negative_binomial_theta": None,
-    "expectile_tau": None,
-    "offset": None,
-    "weights": None,
-    "transformation_normal": None,
-    "transformation_normal_stage1": None,
-    "survival_likelihood": None,
-    "survival_time_anchor": None,
-    "baseline_target": None,
-    "baseline_scale": None,
-    "baseline_shape": None,
-    "baseline_rate": None,
-    "baseline_makeham": None,
-    "z_column": None,
-    "link": None,
-    "slope_formula": None,
-    "frailty_kind": None,
-    "frailty_sd": None,
-    "hazard_loading": None,
-    "scale_dimensions": None,
-    "firth": None,
-    "noise_formula": None,
-    "noise_offset": None,
-    "flexible_link": None,
-    "precision_hyperpriors": None,
-    "latents": None,
-    "penalties": None,
-    "smooths": None,
-    "config": None,
-}
 
 
 _UNKNOWN_PROBE_KEY = "zz_not_a_wire_config_field"
@@ -127,38 +93,43 @@ def _fully_populated_payload() -> dict[str, typing.Any]:
     about key NAMES, and an unknown key is rejected before any value is read.
     """
 
-    return _build_fit_payload(
-        **{
-            **_UNSET_KWARGS,
-            "offset": "off",
-            "weights": "w",
-            "transformation_normal": True,
-            "negative_binomial_theta": 2.5,
-            "expectile_tau": 0.9,
-            "survival_likelihood": "location-scale",
-            "survival_time_anchor": 25.0,
-            "baseline_target": "weibull",
-            "baseline_scale": 2.5,
-            "baseline_shape": 1.0,
-            "baseline_rate": 0.1,
-            "baseline_makeham": 0.05,
-            "z_column": "z",
-            "link": "logit",
-            "slope_formula": "s(x)",
-            "frailty_kind": "gaussian-shift",
-            "frailty_sd": 0.4,
-            "hazard_loading": "full",
-            "scale_dimensions": True,
-            "firth": True,
-            "noise_formula": "s(x)",
-            "noise_offset": "logvar",
-            "flexible_link": True,
-            "precision_hyperpriors": {"block": {"shape": 2.0, "rate": 1.0}},
-            "latents": {"u": _Latent()},
-            "penalties": [{"kind": "ard", "target": "u"}],
-            "smooths": {"x": _bspline_descriptor()},
-        }
-    )
+    options = {
+        "family": "gaussian",
+        "offset": "off",
+        "weights": "w",
+        "transformation_normal": True,
+        "negative_binomial_theta": 2.5,
+        "expectile_tau": 0.9,
+        "survival_likelihood": "location-scale",
+        "survival_time_anchor": 25.0,
+        "baseline_target": "weibull",
+        "baseline_scale": 2.5,
+        "baseline_shape": 1.0,
+        "baseline_rate": 0.1,
+        "baseline_makeham": 0.05,
+        "z_column": "z",
+        "link": "logit",
+        "slope_formula": "s(x)",
+        "frailty_kind": "gaussian-shift",
+        "frailty_sd": 0.4,
+        "hazard_loading": "full",
+        "scale_dimensions": True,
+        "firth": True,
+        "noise_formula": "s(x)",
+        "noise_offset": "logvar",
+        "flexible_link": True,
+        "precision_hyperpriors": {"block": {"shape": 2.0, "rate": 1.0}},
+        "latents": {"u": _Latent()},
+        "penalties": [{"kind": "ard", "target": "u"}],
+        "smooths": {"x": _bspline_descriptor()},
+        "residual_columns": ["r"],
+    }
+    # `config` adds no key of its own, and the stage-1 recipe has its own tests.
+    assert set(options) == set(FitOptions.__annotations__) - {
+        "config",
+        "transformation_normal_stage1",
+    }
+    return fit_request(options, caller="fit")
 
 
 def test_every_emitted_fit_payload_key_is_a_known_wire_config_field() -> None:

@@ -27,12 +27,9 @@ def diagnose(
 ) -> Diagnostics:
     """Score the fitted ``model`` on held-out ``data``.
 
-    The metric panel is chosen automatically from the fitted family: binary
-    (Bernoulli / binomial) models report the classification panel
-    (``auc``, ``pr_auc``, ``brier``, ``logloss``, ``nagelkerke_r2``, ``ece``)
-    via :meth:`Diagnostics.from_binary_classification`, while every other
-    family keeps the regression panel (``mae``, ``rmse``, ``bias``,
-    ``r_squared``) via :meth:`Diagnostics.from_predictions`.
+    A binary (Bernoulli or binomial) model reports ``auc``, ``pr_auc``, ``brier``,
+    ``logloss``, ``nagelkerke_r2`` and ``ece``; every other family ``mae``,
+    ``rmse``, ``bias`` and ``r_squared``.
     """
     columns, _kind = table_columns(data)
     response_name = y or model.response_name
@@ -53,21 +50,13 @@ def diagnose(
     observed = coerce_numeric_vector(columns[response_name], label=response_name)
     # The Rust fitted family decides the metric panel and the point column.
     traits = model._class_traits()
-    point_column = str(traits["point_column"])
-    if traits["binary_response"]:
-        return Diagnostics.from_binary_classification(
-            formula=model.formula,
-            response_name=response_name,
-            observed=observed,
-            predicted=predicted,
-            point_column=point_column,
-        )
     return Diagnostics.from_predictions(
         formula=model.formula,
         response_name=response_name,
         observed=observed,
         predicted=predicted,
-        point_column=point_column,
+        point_column=traits["point_column"],
+        binary_response=traits["binary_response"],
     )
 
 
@@ -93,16 +82,16 @@ def plot(
         raise RuntimeError("matplotlib did not return an axes object")
 
     if kind == "prediction":
-        response_name = diagnostics.response_name
-        candidate_columns = [name for name in columns if name != response_name]
+        features = model._prediction_model.prediction_columns
+        candidate_columns = [name for name in columns if name in features]
         # The full-model prediction is a curve in one column only when it is the
         # model's sole feature: with more, rows sorted by that column trace a
         # zigzag through the other features' values. A term's own effect is a
         # partial effect, which plot_terms draws.
         if len(candidate_columns) != 1:
             raise ValueError(
-                f"prediction plots draw the model against its one feature column, but the data "
-                f"has {len(candidate_columns)} ({candidate_columns}); use "
+                f"prediction plots draw the model against its one feature column, but the model "
+                f"reads {len(candidate_columns)} ({candidate_columns}); use "
                 "model.plot_terms() to draw each term's partial effect"
             )
         x_name = candidate_columns[0]

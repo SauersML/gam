@@ -12,7 +12,7 @@ APIs such as a matrix kernel.
 
 | Capability / single Rust authority | Rust library | `gam` CLI | `gamfit` Python | Status |
 |---|---|---|---|---|
-| Formula fit and REML/LAML family dispatch (`FitRequest`, `fit_from_formula`, `fit_model`) | Public facade | `fit DATA FORMULA --out` or `--request` | `fit`, `fit_array`, `gaussian_reml_fit_formula` | Shared request; parity |
+| Formula fit and REML/LAML family dispatch (`FitRequest`, `fit_from_formula`, `fit_model`) | Public facade | `fit DATA FORMULA --out` or `--request` | `fit`, `fit_array` | Shared request; parity |
 | Families: auto, Gaussian, binomial (logit/probit/cloglog), Poisson, Gamma, beta, Tweedie, negative binomial, expectile | `FitConfig` / family resolver | `--family`; NB and expectile controls below | `family=` | Parity |
 | Fixed negative-binomial size | `FitConfig::negative_binomial_theta` | `--negative-binomial-theta` | `negative_binomial_theta=` | **Closed by this audit** |
 | Expectile target | `FitConfig::expectile_tau` | `--expectile-tau` | `expectile_tau=` or `expectile(tau)` family spelling | **Closed by this audit** |
@@ -59,8 +59,7 @@ The one global flag is `-v/--verbose` (the Python counterpart is the `gamfit` lo
 
 ## Python public fitting, prediction, and diagnostic inventory
 
-The formula front doors are `fit`, `fit_array`, `validate_formula`, and
-`gaussian_reml_fit_formula`. The complete `fit` model-spec keyword set is:
+The formula front doors are `fit`, `fit_array` and `validate_formula`. The complete `fit` model-spec keyword set is:
 
 `family`, `negative_binomial_theta`, `expectile_tau`, `offset`, `weights`,
 `transformation_normal`,
@@ -69,7 +68,7 @@ The formula front doors are `fit`, `fit_array`, `validate_formula`, and
 `baseline_makeham`, `z_column`, `link`, `slope_formula`, `frailty_kind`,
 `frailty_sd`, `hazard_loading`, `scale_dimensions`, `firth`, `noise_formula`,
 `noise_offset`, `flexible_link`, `warm_start_from`, `precision_hyperpriors`,
-`constraints`, `response_geometry`, `response_columns`, `response_coordinates`,
+`response_geometry`, `response_columns`, `response_coordinates`,
 `response_reference`, `fisher_rao_w`, `latents`, `penalties`, `smooths`, and
 `config`.
 
@@ -84,7 +83,7 @@ errors, posterior prediction, smooth significance, summary, and persistence.
 
 The remaining public names in `_api.py` are programmatic Rust-kernel bindings,
 not missing CLI workflows: basis/penalty constructors; weighted-ridge helpers;
-Gaussian REML forward/backward, batched, position, latent, block, and constrained
+Gaussian REML forward/backward, batched, latent, block, and constrained
 variants; GLM latent REML; CUDA/build diagnostics; and shared-precision updates.
 Their full signatures are the Python source of truth. They deliberately remain
 library APIs: converting arrays, derivatives, and autograd state to shell flags

@@ -973,6 +973,61 @@ pub(crate) fn matern_metric_weights(dim: usize, aniso: Option<&[f64]>) -> Vec<f6
     }
 }
 
+/// The metric weights for the Matérn kernel between `t` and `centers`, once their shapes agree.
+fn matern_checked_weights(
+    t: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Vec<f64>, BasisError> {
+    let dim = centers.ncols();
+    if dim == 0 || t.ncols() != dim {
+        crate::bail_invalid_basis!(
+            "Matérn points have {} coordinates but centers have {dim}",
+            t.ncols()
+        );
+    }
+    if let Some(eta) = aniso_log_scales
+        && eta.len() != dim
+    {
+        crate::bail_invalid_basis!(
+            "Matérn aniso_log_scales has {} entries for {dim} coordinates",
+            eta.len()
+        );
+    }
+    Ok(matern_metric_weights(dim, aniso_log_scales))
+}
+
+/// The Matérn kernel `Φ_{n,k} = φ(r_A)` between every point and every center, under the metric
+/// of [`matern_input_location_jet_nd`].
+///
+/// The basis of a fit drops centers that its data cannot tell apart. This matrix has a column for
+/// every center, so a row never depends on the other points.
+pub fn matern_design_nd(
+    t: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Array2<f64>, BasisError> {
+    let weights = matern_checked_weights(t, centers, aniso_log_scales)?;
+    let mut out = Array2::<f64>::zeros((t.nrows(), centers.nrows()));
+    out.axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .zip(t.axis_iter(Axis(0)))
+        .try_for_each(|(mut row, point)| {
+            for (value, center) in row.iter_mut().zip(centers.rows()) {
+                let r2: f64 = weights
+                    .iter()
+                    .zip(point.iter().zip(center))
+                    .map(|(w, (x, c))| w * (x - c) * (x - c))
+                    .sum();
+                *value = matern_kernel_from_distance(r2.sqrt(), length_scale, nu)?;
+            }
+            Ok::<(), BasisError>(())
+        })?;
+    Ok(out)
+}
+
 /// N-D Matérn input-location **jet** `∂Φ/∂t` under the anisotropic metric.
 ///
 /// Returns an `(n_rows, n_centers, dim)` tensor whose `(n, k, a)` entry is the
@@ -998,41 +1053,8 @@ pub fn matern_input_location_jet_nd(
     aniso_log_scales: Option<&[f64]>,
 ) -> Result<Array3<f64>, BasisError> {
     let n_rows = t.nrows();
-    let dim = centers.ncols();
-    if dim == 0 {
-        crate::bail_invalid_basis!(
-            "matern_input_location_jet_nd: centers must have at least one column".into(),
-        );
-    }
-    if t.ncols() != dim {
-        crate::bail_invalid_basis!(
-            "matern_input_location_jet_nd: t has {} cols but centers have {}",
-            t.ncols(),
-            dim
-        );
-    }
-    if let Some(eta) = aniso_log_scales
-        && eta.len() != dim
-    {
-        crate::bail_invalid_basis!(
-            "matern_input_location_jet_nd: aniso_log_scales len {} != dim {}",
-            eta.len(),
-            dim
-        );
-    }
-    // Differentiate the columns the public forward design realizes: the same
-    // reduction, under the literal anisotropy that forward honors (#755).
-    let reduced_centers = matern_realized_centers(
-        t,
-        &centers.to_owned(),
-        length_scale,
-        nu,
-        AnisoSeedMode::Literal,
-        aniso_log_scales,
-    )?;
-    let centers = reduced_centers.view();
-    let n_centers = centers.nrows();
-    let weights = matern_metric_weights(dim, aniso_log_scales);
+    let (n_centers, dim) = centers.dim();
+    let weights = matern_checked_weights(t, centers, aniso_log_scales)?;
     let mut out = Array3::<f64>::zeros((n_rows, n_centers, dim));
     for n in 0..n_rows {
         for k in 0..n_centers {
@@ -1080,41 +1102,8 @@ pub fn matern_input_location_hessian_nd(
     aniso_log_scales: Option<&[f64]>,
 ) -> Result<Array4<f64>, BasisError> {
     let n_rows = t.nrows();
-    let dim = centers.ncols();
-    if dim == 0 {
-        crate::bail_invalid_basis!(
-            "matern_input_location_hessian_nd: centers must have at least one column".into(),
-        );
-    }
-    if t.ncols() != dim {
-        crate::bail_invalid_basis!(
-            "matern_input_location_hessian_nd: t has {} cols but centers have {}",
-            t.ncols(),
-            dim
-        );
-    }
-    if let Some(eta) = aniso_log_scales
-        && eta.len() != dim
-    {
-        crate::bail_invalid_basis!(
-            "matern_input_location_hessian_nd: aniso_log_scales len {} != dim {}",
-            eta.len(),
-            dim
-        );
-    }
-    // The Hessian's columns are the jet's and the forward design's: one
-    // reduction feeds all three (#755).
-    let reduced_centers = matern_realized_centers(
-        t,
-        &centers.to_owned(),
-        length_scale,
-        nu,
-        AnisoSeedMode::Literal,
-        aniso_log_scales,
-    )?;
-    let centers = reduced_centers.view();
-    let n_centers = centers.nrows();
-    let weights = matern_metric_weights(dim, aniso_log_scales);
+    let (n_centers, dim) = centers.dim();
+    let weights = matern_checked_weights(t, centers, aniso_log_scales)?;
     let mut out = Array4::<f64>::zeros((n_rows, n_centers, dim, dim));
     for n in 0..n_rows {
         for k in 0..n_centers {

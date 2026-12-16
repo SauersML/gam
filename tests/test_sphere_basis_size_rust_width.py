@@ -33,7 +33,7 @@ def test_basis_size_is_the_evaluated_width(kernel: str, n_centers: int) -> None:
     spec = gamfit.smooth.Sphere(n_centers=n_centers, kernel=kernel)
     size = spec.basis_size
     lat, lon = _lat_lon(240, 7)
-    design = np.asarray(spec.evaluate(lat, lon, backend="numpy"))
+    design = np.asarray(spec.evaluate(lat, lon))
     assert design.shape == (240, size)
 
 
@@ -43,7 +43,7 @@ def test_basis_size_refuses_a_harmonic_degree_the_builder_refuses() -> None:
         _ = spec.basis_size
     lat, lon = _lat_lon(60, 8)
     with pytest.raises(BasisError, match="cap is 32"):
-        spec.evaluate(lat, lon, backend="numpy")
+        spec.evaluate(lat, lon)
 
 
 def test_harmonic_sphere_refuses_explicit_centers() -> None:
@@ -54,4 +54,4 @@ def test_harmonic_sphere_refuses_explicit_centers() -> None:
     with pytest.raises(ValueError, match="has no centers"):
         _ = spec.basis_size
     with pytest.raises(ValueError, match="has no centers"):
-        spec.evaluate(lat, lon, backend="numpy")
+        spec.evaluate(lat, lon)
