@@ -58,32 +58,6 @@ impl RiemannianManifold for EuclideanManifold {
         check_len("Euclidean metric tangent", tangent.len(), self.dim)?;
         Ok(tangent.to_owned())
     }
-
-    /// Identity metric: the Riemannian gradient is the ambient gradient itself
-    /// (the whole space is tangent). Overriding the metric-raising default keeps
-    /// this O(d) instead of materializing the `d×d` identity basis and metric.
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.project_tangent(point, euclidean_grad)
-    }
-
-    /// Flat: the Euclidean Hessian product is the Riemannian one.
-    fn riemannian_hessian(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-        euclidean_hessian_product: ArrayView1<'_, f64>,
-        tangent: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        check_len("Euclidean Hessian point", point.len(), self.dim)?;
-        check_len("Euclidean Hessian gradient", euclidean_grad.len(), self.dim)?;
-        check_len("Euclidean Hessian product", euclidean_hessian_product.len(), self.dim)?;
-        check_len("Euclidean Hessian tangent", tangent.len(), self.dim)?;
-        Ok(euclidean_hessian_product.to_owned())
-    }
 }
 
 #[cfg(test)]

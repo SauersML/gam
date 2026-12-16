@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`gam-geometry` no longer has a trust region.** Nothing in gam minimized over a manifold with it
+  any more. `RiemannianTrustRegion`, `RiemannianObjective`, `TrustRegionTermination` and the
+  methods of `RiemannianManifold` that served only them (`retract`, `retraction_is_second_order`,
+  `riemannian_gradient`, `riemannian_hessian`) are gone. `opt::RiemannianTrustRegion` is the
+  method itself and stays; steps along a geodesic are `exp_map`.
+
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.

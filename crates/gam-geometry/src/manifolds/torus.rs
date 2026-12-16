@@ -66,16 +66,6 @@ impl RiemannianManifold for TorusManifold {
         check_len("Torus metric tangent", tangent.len(), self.dim)?;
         Ok(tangent.to_owned())
     }
-
-    /// Flat product metric: the Riemannian gradient is the ambient gradient (the
-    /// per-angle tangent lines fill the whole ambient space).
-    fn riemannian_gradient(
-        &self,
-        point: ArrayView1<'_, f64>,
-        euclidean_grad: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        self.project_tangent(point, euclidean_grad)
-    }
 }
 
 #[cfg(test)]

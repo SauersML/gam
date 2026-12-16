@@ -7,8 +7,8 @@ fn torus_wraps_angles_to_principal_interval() {
     let x = arr1(&[3.13, -3.13, 0.0]);
     let xi = arr1(&[0.05, -0.05, 7.0]);
     let y = manifold
-        .retract(x.view(), xi.view())
-        .expect("torus retraction should succeed");
+        .exp_map(x.view(), xi.view())
+        .expect("torus exp should succeed");
     let in_range = y
         .iter()
         .all(|v| *v >= -std::f64::consts::PI && *v < std::f64::consts::PI);
