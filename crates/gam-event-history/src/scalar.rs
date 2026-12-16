@@ -20,7 +20,7 @@ pub(crate) trait Jet: JetField {
     /// on to multiply. This one serves a jet of order zero.
     #[inline]
     fn accumulate(&mut self, other: &Self, factor: f64, order: usize) {
-        debug_assert!(order <= Self::ORDER);
+        assert!(order <= Self::ORDER, "a jet of order {} has none above it", Self::ORDER);
         *self = self.add(&other.scale(factor));
     }
 }
@@ -65,7 +65,7 @@ impl<S: Jet, const W: usize> Jet for Rows<S, W> {
         self.base.accumulate(&other.base, factor, order.min(S::ORDER));
         if order > 0 {
             for (row, term) in self.rows.iter_mut().zip(&other.rows) {
-                row.accumulate(term, factor, order - 1);
+                row.accumulate(term, factor, (order - 1).min(S::ORDER));
             }
         }
     }
