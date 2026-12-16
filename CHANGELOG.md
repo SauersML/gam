@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **The effects of an interaction share one ridge, and no level of a factor is a reference.** In
+  `y ~ x*g` every level of `g` but the first had a slope with its own smoothing parameter, measured
+  from the slope of the first level, so the fit depended on how the levels were named. The slopes are
+  now deviations from their average, which is `x`, and one ridge finds out how much they differ. The
+  cells of `g*h` are treated in the same way, and `x:g:h` leaves to `x`, `x:g` and `x:h` what those
+  describe if they are in the model. In a simulation of both fits outside gam (32 settings with 2 to
+  30 levels, 400 data sets each, n = 300) the error of the fitted mean fell in 24 settings, by up to
+  19%, and rose in 8. It rose most, by 5% to 15%, where one level out of 3 or 10 was the only one with
+  another slope. 95% intervals covered 90.5% to 95.2%, before 84.8% to 94.7%.
+  An interaction is now one row of `summary().smooth_terms`. Its p-value asks whether the levels
+  differ, and that of `x` whether their average slope is zero.
+  **Breaking:** `linear(x:g, double_penalty=false)` is refused when `g` is a factor.
+
 - **`y ~ g*h` fits when a combination of levels has no rows.** Such a combination, or a control group
   with dose 0 in `y ~ g + dose:g`, got a column of zeros, and the whole fit was refused for it. It now
   gets no coefficient, and a warning names it.
@@ -95,11 +108,6 @@
   `smooth()`, `thinplate()`, `thin_plate()`, `sos()`, `spherical()` or `s2()`.
   `bc=` is refused on `te()`, where it only ever marked a margin as periodic or did nothing. `id=` and
   `ordered=` are refused too: both were accepted and ignored.
-
-- **A three-way interaction no longer depends on the names of the factor levels.** In
-  `x + g + h + x:g:h` each factor dropped its first level because the main effects were present, so
-  every cell at a first level shared one slope. A factor now drops a level only when the two-way
-  term without it (`x:h` for `g`) is in the model.
 
 - **`s(x, by=g)` fits again when a level of `g` has a single row.** The level's main effect already
   fits that row, so its smooth keeps no coefficient. The fit was refused with "the balanced metric

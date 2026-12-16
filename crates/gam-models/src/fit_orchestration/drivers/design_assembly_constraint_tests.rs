@@ -94,7 +94,6 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
             name: "lin".to_string(),
             // Two factors, so that a walk that moves only the first is caught.
             feature_cols: vec![1, 12],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -102,10 +101,8 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
             frozen_function_mass: None,
         }],
         random_effect_terms: vec![RandomEffectTermSpec {
-            name: "re".to_string(),
-            feature_col: 2,
-            frozen_levels: Some(vec![0, 1]),
-            lenient_unseen: true,
+            numeric_cols: vec![13],
+            ..RandomEffectTermSpec::of_factor("re", 2, true).with_levels(&[0.0, 1.0])
         }],
         smooth_terms: vec![
             SmoothTermSpec {
@@ -171,7 +168,8 @@ fn remap_feature_columns_rewrites_every_index_bearing_field() {
 
     // Every factor of an interaction moves, or prediction reads training indices (#898).
     assert_eq!(remapped.linear_terms[0].feature_cols, vec![101, 112]);
-    assert_eq!(remapped.random_effect_terms[0].feature_col, 102);
+    assert_eq!(remapped.random_effect_terms[0].factor_cols, vec![102]);
+    assert_eq!(remapped.random_effect_terms[0].numeric_cols, vec![113]);
 
     let collected = collect_feature_columns(&remapped);
     let expected = [3, 4, 5, 8, 9, 10, 11].map(|i| i + 100);
@@ -799,7 +797,6 @@ fn term_collection_design_combines_linear_and_smooth() {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -908,7 +905,6 @@ fn spatial_smooth_drops_matching_linear_trend_columns() {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -973,7 +969,6 @@ fn spatial_option5_is_orthogonal_to_parametric_block() {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1119,7 +1114,6 @@ fn spatial_option5_does_not_overconstrain_on_nonoverlapping_linear_terms() {
             .map(|j| LinearTermSpec {
                 name: format!("pc{j}"),
                 feature_cols: vec![j],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
@@ -1194,7 +1188,6 @@ fn overlapping_linear_term_residualizes_bspline_smooth() {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1429,7 +1422,6 @@ fn freeze_roundtrip_preserves_hierarchical_smooth_transforms() {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1532,7 +1524,6 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1587,7 +1578,6 @@ fn spatial_frozen_transform_rebuild_is_exact_on_trainingrows() {
         linear_terms: vec![LinearTermSpec {
             name: "lin_x0".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -1796,12 +1786,7 @@ fn term_collection_design_adds_random_effect_dummy_blockwithridge() {
     ];
     let spec = TermCollectionSpec {
         linear_terms: vec![],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "id".to_string(),
-            feature_col: 1,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("id", 1, true)],
         smooth_terms: vec![],
         level: Default::default(),
     };
@@ -2471,7 +2456,6 @@ fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
             linear_terms: vec![LinearTermSpec {
                 name: "x3".to_string(),
                 feature_cols: vec![2],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min,
@@ -3513,19 +3497,13 @@ fn incremental_frozen_realizer_matches_unified_full_rebuild() {
         linear_terms: vec![LinearTermSpec {
             name: "lin".to_string(),
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: Some(-0.5),
             coefficient_max: None,
             frozen_function_mass: None,
         }],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "grp".to_string(),
-            feature_col: 2,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 2, true)],
         smooth_terms: vec![
             SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -3913,7 +3891,6 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
         linear_terms: vec![LinearTermSpec {
             name: "x0".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

@@ -1057,7 +1057,6 @@ fn linear_spec() -> TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
             feature_cols: vec![0],
-            categorical_levels: Vec::new(),
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

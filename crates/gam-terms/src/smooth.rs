@@ -18,6 +18,9 @@ include!("smooth/term_specs.rs");
 // functions that must agree coordinate-for-coordinate; see its own header.
 include!("smooth/measure_jet_psi.rs");
 
+mod factor_cells;
+pub use factor_cells::{FrozenCells, RandomEffectBlock, RandomEffectTermSpec, build_random_effect_block};
+
 mod euclidean_frame;
 use euclidean_frame::standardize_euclidean_frame;
 

@@ -122,12 +122,9 @@ fn linear_term_training_column(
     data: &Dataset,
     term: &LinearTermSpec,
 ) -> Result<Array1<f64>, WorkflowError> {
-    // Single shared realizer: numeric product gated by any categorical-level
-    // indicators (factor-aware `:` interaction). Same column the design
-    // assembly emits, so the marginal-slope rank check sees the realized cell
-    // columns rather than the raw categorical codes.
+    // The column of the design, so that the rank check judges what the fit will see.
     term.realized_design_column(data.values.view())
-        .map_err(|reason| WorkflowError::SchemaMismatch { reason })
+        .map_err(|error| WorkflowError::SchemaMismatch { reason: error.to_string() })
 }
 
 fn residualize_against_orthonormal_basis(
@@ -259,7 +256,6 @@ mod scalar_rank_scale_invariance_tests {
         LinearTermSpec {
             name: name.to_string(),
             feature_cols: vec![column],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

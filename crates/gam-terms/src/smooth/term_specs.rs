@@ -690,23 +690,9 @@ pub enum LinearCoefficientGeometry {
 pub struct LinearTermSpec {
     pub name: String,
     /// The numeric columns whose elementwise product is this term's design column: one for a
-    /// plain effect, several for `x:z`, none for a cell of factors alone.
+    /// plain effect, several for `x:z`. An interaction with a factor is a
+    /// [`RandomEffectTermSpec`].
     pub feature_cols: Vec<usize>,
-    /// Categorical-level gates for a factor-aware `:` interaction.
-    ///
-    /// Each `(col, level_bits)` multiplies the realized design column by the
-    /// indicator `1[canonical_level_bits(data[row, col]) == level_bits]` (the
-    /// canonical key collapses `-0.0`/`+0.0` and NaN payloads so numerically
-    /// equal codes name one level; see `gam_data::canonical_level_bits`). This
-    /// is how a
-    /// `factor:x` (or `factor:factor`) interaction is expanded: `build_termspec`
-    /// emits one `LinearTermSpec` per surviving cell of the categorical
-    /// operand(s) (treatment-coded, first level dropped per factor), each
-    /// carrying the numeric operands in `feature_cols` and the cell's level
-    /// gate(s) here. Empty for a plain numeric `:` interaction or main effect,
-    /// in which case the realized column is exactly the numeric product.
-    #[serde(default)]
-    pub categorical_levels: Vec<(usize, u64)>,
     /// Zero-centered shrinkage ridge on the effect's function mass with a
     /// REML-selected `λ`. Formula terms carry it by default so the null is
     /// recoverable (SPEC rules 12, 14); `linear(x, double_penalty=false)` opts
@@ -767,85 +753,29 @@ impl LinearTermSpec {
             )
     }
 
-    /// Realize this linear term's `(n,)` design column from `data`.
-    ///
-    /// The column is the elementwise product of every numeric feature column
-    /// gated by the categorical-level indicators in
-    /// `categorical_levels`: each `(col, level_bits)` multiplies the running
-    /// column by `1[canonical_level_bits(data[row, col]) == level_bits]` (signed
-    /// zero / NaN canonicalized so numerically equal codes match). A cell of factors
-    /// alone (empty `feature_cols`) is the indicator of its rows. Bounds are
-    /// validated here; the returned column has length
-    /// `data.nrows()`.
-    pub fn realized_design_column(&self, data: ArrayView2<'_, f64>) -> Result<Array1<f64>, String> {
-        let p = data.ncols();
-        let bounds = |col: usize| -> Result<(), String> {
-            if col >= p {
-                Err(format!(
-                    "linear term '{}' feature column {} out of bounds for {} columns",
-                    self.name, col, p
-                ))
-            } else {
-                Ok(())
-            }
-        };
-
-        let mut column = Array1::<f64>::ones(data.nrows());
-        for &col in &self.feature_cols {
-            bounds(col)?;
-            column *= &data.column(col);
-        }
-
-        for &(col, level_bits) in &self.categorical_levels {
-            bounds(col)?;
-            // Canonicalize the stored key once (loop-invariant) so the gate is
-            // robust to level sets interned before signed-zero canonicalization
-            // landed, not just to canonical data rows (#2146).
-            let level_bits = gam_data::canonical_level_bits(f64::from_bits(level_bits));
-            let gate = data.column(col);
-            for (out, &v) in column.iter_mut().zip(gate.iter()) {
-                if gam_data::canonical_level_bits(v) != level_bits {
-                    *out = 0.0;
-                }
-            }
-        }
-
-        Ok(column)
+    /// The term's design column on the rows of `data`.
+    pub fn realized_design_column(&self, data: ArrayView2<'_, f64>) -> Result<Array1<f64>, BasisError> {
+        column_product(data, &self.feature_cols)
     }
+}
+
+/// The product of the columns `cols`; one where there are none.
+fn column_product(data: ArrayView2<'_, f64>, cols: &[usize]) -> Result<Array1<f64>, BasisError> {
+    let mut product = Array1::<f64>::ones(data.nrows());
+    for &col in cols {
+        if col >= data.ncols() {
+            crate::bail_dim_basis!(
+                "feature column {col} out of bounds for {} columns",
+                data.ncols()
+            );
+        }
+        product *= &data.column(col);
+    }
+    Ok(product)
 }
 
 pub(crate) const fn default_pca_chunk_size() -> usize {
     4096
-}
-
-/// Random-effects term specification.
-///
-/// The selected feature column is interpreted as a categorical grouping variable.
-/// The term contributes a full one-hot dummy block, one column per level, with
-/// a REML-estimated identity ridge on the group coefficients (i.i.d. Gaussian
-/// random effects).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RandomEffectTermSpec {
-    pub name: String,
-    pub feature_col: usize,
-    /// Optional fixed kept-level set (sorted by f64 bit pattern) captured at fit time.
-    /// When present, prediction uses exactly these columns to avoid design drift.
-    #[serde(default)]
-    pub frozen_levels: Option<Vec<u64>>,
-    /// Whether an *unseen* level of this grouping column is tolerated at predict
-    /// time (encoded as an out-of-vocabulary code and shrunk toward the
-    /// population mean) instead of raising a schema mismatch.
-    ///
-    /// Only a genuine random effect — `group(g)`/`s(g, bs="re")` — is
-    /// lenient: the held-out-group policy is a deliberate contract. A FIXED
-    /// categorical factor — a bare `+ g` OR an explicit `factor(g)` — although
-    /// materialized as a penalized one-hot block, must raise on an
-    /// out-of-vocabulary level at predict rather than being silently mapped to
-    /// the factor's centering point (#2102/#2137). For a string factor the typed
-    /// schema encode rejects the unseen level upstream; for a numeric-coded
-    /// `factor(year)` the reject is enforced by `build_random_effect_block`,
-    /// which owns the frozen vocabulary.
-    pub lenient_unseen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1202,9 +1132,8 @@ impl TermCollectionSpec {
     /// This is the single structural walk for consumers that must synthesize
     /// valid rows from a saved spec (summary replay, representative designs,
     /// and similar tooling).  Factor state is not confined to smooth terms:
-    /// categorical main effects live in `random_effect_terms`, factor-aware
-    /// linear interactions carry level gates in `categorical_levels`, and
-    /// smooth factors may sit under arbitrarily nested basis wrappers.  A
+    /// main effects and interactions of factors live in `random_effect_terms`,
+    /// and smooth factors may sit under arbitrarily nested basis wrappers.  A
     /// caller that scans only one of those carriers can fabricate a value that
     /// belongs to no frozen level and make an otherwise valid design replay
     /// fail (gam#2787).
@@ -1227,14 +1156,11 @@ impl TermCollectionSpec {
             );
         };
 
-        for linear in &self.linear_terms {
-            for &(col, bits) in &linear.categorical_levels {
-                record(col, &[bits]);
-            }
-        }
         for random_effect in &self.random_effect_terms {
-            if let Some(frozen) = &random_effect.frozen_levels {
-                record(random_effect.feature_col, frozen);
+            if let Some(frozen) = &random_effect.frozen {
+                for (place, &col) in random_effect.factor_cols.iter().enumerate() {
+                    record(col, &frozen.levels(place));
+                }
             }
         }
         for smooth in &self.smooth_terms {
@@ -1314,9 +1240,9 @@ impl TermCollectionSpec {
         }
 
         for rt in &self.random_effect_terms {
-            if rt.frozen_levels.is_none() {
+            if rt.frozen.is_none() {
                 return Err(SmoothError::invalid_config(format!(
-                    "{label} random-effect term '{}' is not frozen: missing frozen_levels",
+                    "{label} random-effect term '{}' is not frozen: missing its levels",
                     rt.name
                 ))
                 .into());
@@ -1353,16 +1279,11 @@ impl TermCollectionSpec {
             for fc in lt.feature_cols.iter_mut() {
                 *fc = remap(*fc)?;
             }
-            // A factor-aware `:` interaction also gates on categorical columns;
-            // those indices live in the same training-time layout and must be
-            // realigned to the runtime table alongside the numeric operands, or
-            // the predict-time level indicator would dereference a stale column.
-            for (col, _bits) in lt.categorical_levels.iter_mut() {
-                *col = remap(*col)?;
-            }
         }
         for rt in &mut out.random_effect_terms {
-            rt.feature_col = remap(rt.feature_col)?;
+            for col in rt.factor_cols.iter_mut().chain(&mut rt.numeric_cols) {
+                *col = remap(*col)?;
+            }
         }
         for st in &mut out.smooth_terms {
             remap_smooth_basis_feature_columns(&mut st.basis, &mut remap)?;
@@ -1767,7 +1688,8 @@ pub struct TermCollectionDesign {
     /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
     /// the curves of `fs` and the slopes of `re`, but not a fixed factor.
     pub exchangeable_ranges: Vec<Range<usize>>,
-    pub random_effect_levels: Vec<(String, Vec<u64>)>,
+    /// The cells of each random effect, in the order of `random_effect_ranges`.
+    pub random_effect_cells: Vec<FrozenCells>,
     pub smooth: SmoothDesign,
 }
 
@@ -3238,16 +3160,6 @@ impl SpatialLengthScaleOptimizationOptions {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RandomEffectBlock {
-    pub name: String,
-    /// O(n) group-label vector: group_ids\[i\] = column index in [0, num_groups).
-    /// `None` if the observation's level is not in the kept set.
-    pub group_ids: Vec<Option<usize>>,
-    pub num_groups: usize,
-    pub kept_levels: Vec<u64>,
-}
-
 pub(crate) const BLOCK_SPARSE_MAX_DENSITY: f64 = 0.20;
 
 pub(crate) fn blocks_have_intrinsic_sparse_structure(blocks: &[DesignBlock]) -> bool {
@@ -3461,13 +3373,14 @@ pub fn validate_term_collection_finite_inputs(
     spec: &TermCollectionSpec,
 ) -> Result<(), BasisError> {
     for term in &spec.linear_terms {
-        let gates = term.categorical_levels.iter().map(|(col, _)| col);
-        for &col in term.feature_cols.iter().chain(gates) {
+        for &col in &term.feature_cols {
             validate_term_feature_column_finite(data, "linear", &term.name, col)?;
         }
     }
     for term in &spec.random_effect_terms {
-        validate_term_feature_column_finite(data, "random-effect", &term.name, term.feature_col)?;
+        for &col in term.factor_cols.iter().chain(&term.numeric_cols) {
+            validate_term_feature_column_finite(data, "random-effect", &term.name, col)?;
+        }
     }
     validate_smooth_terms_finite_inputs(data, &spec.smooth_terms)
 }
@@ -5467,117 +5380,6 @@ pub(crate) fn tensor_product_design_from_marginals(
             }
         });
     Ok(design)
-}
-
-/// Render a numeric factor level for an error message: an integer-valued code
-/// (`1999.0`) prints as `1999`, so an unseen-level message names the level the
-/// user actually wrote rather than a spurious `.0`.
-fn fmt_level_value(v: f64) -> String {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
-    }
-}
-
-pub fn build_random_effect_block(
-    data: ArrayView2<'_, f64>,
-    spec: &RandomEffectTermSpec,
-) -> Result<RandomEffectBlock, BasisError> {
-    let n = data.nrows();
-    let p = data.ncols();
-    if spec.feature_col >= p {
-        crate::bail_dim_basis!(
-            "random-effect term '{}' feature column {} out of bounds for {} columns",
-            spec.name,
-            spec.feature_col,
-            p
-        );
-    }
-
-    let col = data.column(spec.feature_col);
-    if col.iter().any(|v| !v.is_finite()) {
-        crate::bail_invalid_basis!(
-            "random-effect term '{}' contains non-finite group values",
-            spec.name
-        );
-    }
-
-    let kept_levels: Vec<u64> = if let Some(levels) = spec.frozen_levels.as_ref() {
-        if levels.is_empty() {
-            crate::bail_invalid_basis!(
-                "random-effect term '{}' has empty frozen_levels",
-                spec.name
-            );
-        }
-        // Canonicalize a possibly-legacy frozen set: a `-0.0` group interned
-        // before signed-zero canonicalization landed would otherwise never match
-        // a canonicalized data row. Idempotent on already-canonical sets (#2145).
-        levels
-            .iter()
-            .map(|&b| gam_data::canonical_level_bits(f64::from_bits(b)))
-            .collect()
-    } else {
-        let mut seen = BTreeSet::<u64>::new();
-        let mut levels = Vec::<u64>::new();
-        for &v in col {
-            let bits = gam_data::canonical_level_bits(v);
-            if seen.insert(bits) {
-                levels.push(bits);
-            }
-        }
-        if levels.is_empty() {
-            crate::bail_invalid_basis!("random-effect term '{}' has no observed levels", spec.name);
-        }
-        levels
-    };
-
-    let q = kept_levels.len();
-    let mut level_to_col = BTreeMap::<u64, usize>::new();
-    for (idx, &bits) in kept_levels.iter().enumerate() {
-        if level_to_col.insert(bits, idx).is_some() {
-            crate::bail_invalid_basis!(
-                "random-effect term '{}' has duplicate frozen level bits {bits}",
-                spec.name
-            );
-        }
-    }
-    // A FIXED categorical factor (`factor(g)` or a bare `+ g`; `lenient_unseen
-    // == false`) must reject an out-of-vocabulary level rather than silently
-    // encode it as an all-zero dummy row that collapses onto the factor's
-    // centering point (#2137/#2102). For a *string* factor the typed schema
-    // encode rejects the unseen level before we get here; a *numeric-coded*
-    // `factor(year)` column, however, reaches Rust as a plain numeric column
-    // with no categorical schema, so the operator that owns the frozen level
-    // vocabulary is the enforcement point that closes the same gap. The block
-    // keeps every level, so a level absent from the frozen set is unseen.
-    // `frozen_levels` presence marks the predict/frozen context; at fit the
-    // vocabulary is derived from this very data, so no row is unseen.
-    let strict_unseen = !spec.lenient_unseen && spec.frozen_levels.is_some();
-    let mut group_ids = Vec::with_capacity(n);
-    for (row, &v) in col.iter().enumerate() {
-        let bits = gam_data::canonical_level_bits(v);
-        let group_id = level_to_col.get(&bits).copied();
-        if strict_unseen && group_id.is_none() {
-            crate::bail_invalid_basis!(
-                "unseen level '{}' in fixed factor column '{}' at row {}; the factor's levels \
-                 were fixed at fit time and an out-of-vocabulary level cannot be predicted \
-                 (use group({}) for a random effect that tolerates held-out levels)",
-                fmt_level_value(v),
-                spec.name,
-                row,
-                spec.name
-            );
-        }
-        group_ids.push(group_id);
-    }
-
-    Ok(RandomEffectBlock {
-        name: spec.name.clone(),
-        group_ids,
-        num_groups: q,
-        kept_levels,
-    })
 }
 
 #[derive(Clone)]

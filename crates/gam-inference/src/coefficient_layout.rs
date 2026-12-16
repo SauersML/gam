@@ -169,17 +169,20 @@ fn label_coefficients(
             .ok_or_else(|| {
                 format!("the layout names random effect {name:?}, which the spec lacks")
             })?;
-        let levels = term.frozen_levels.as_deref().unwrap_or(&[]);
-        if levels.len() != range.len() {
+        let cells = term.coefficient_cells().unwrap_or_default();
+        if cells.len() != range.len() {
             return Err(format!(
-                "random effect {name:?} has {} frozen levels but owns {} coefficient columns",
-                levels.len(),
+                "random effect {name:?} names {} coefficients but owns {} coefficient columns",
+                cells.len(),
                 range.len()
             ));
         }
-        let level_names = schema.and_then(|schema| schema.columns.get(term.feature_col));
-        for (entry, &bits) in provenance[range.clone()].iter_mut().zip(levels) {
-            let label = level_name(level_names.map(|column| column.levels.as_slice()), bits);
+        for (entry, cell) in provenance[range.clone()].iter_mut().zip(&cells) {
+            let levels = term.factor_cols.iter().zip(cell).map(|(&col, &bits)| {
+                let column = schema.and_then(|schema| schema.columns.get(col));
+                level_name(column.map(|column| column.levels.as_slice()), bits)
+            });
+            let label = levels.collect::<Vec<_>>().join(":");
             entry.metadata = group_metadata
                 .and_then(|metadata| metadata.get(&label))
                 .cloned();
@@ -256,7 +259,6 @@ mod tests {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
                 feature_cols: vec![0],
-                categorical_levels: Vec::new(),
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -264,16 +266,7 @@ mod tests {
                 frozen_function_mass: None,
             }],
             smooth_terms: Vec::new(),
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "g".to_string(),
-                feature_col: 1,
-                frozen_levels: Some(
-                    (0..3)
-                        .map(|code| gam_data::canonical_level_bits(code as f64))
-                        .collect(),
-                ),
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("g", 1, true).with_levels(&[0.0, 1.0, 2.0])],
             level,
         }
     }

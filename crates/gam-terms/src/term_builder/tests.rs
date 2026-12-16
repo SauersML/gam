@@ -1623,33 +1623,47 @@ fn a_by_variable_decides_whether_an_anchored_end_sets_the_level() {
     }
 }
 
-/// A three-way interaction drops a factor's reference level only when the
-/// two-way term without that factor is in the model. Beside main effects alone
-/// every cell keeps its own slope; judged by the main effects, all cells at a
-/// reference level shared one slope, so the fit depended on the level names.
+/// The number of coefficients of the last factor or interaction, on a design that builds.
+fn coefficients_of_last_factor(terms: &TermCollectionSpec, ds: &Dataset) -> usize {
+    let design = crate::smooth::build_term_collection_design(ds.values.view(), terms)
+        .expect("the design builds");
+    design.random_effect_ranges.last().expect("a factor").1.len()
+}
+
+/// The slopes of `x:g:h` are deviations from what the other terms describe of them: `x` their
+/// average, `x:g` the average of every level of `g`. The effects of `g` and `h` are no slopes.
 #[test]
-fn a_three_way_interaction_is_coded_by_its_two_way_parents() {
+fn a_three_way_interaction_leaves_its_parents_their_part() {
     let rows = (0..48)
         .map(|i| vec![i as f64 / 47.0, (i % 3) as f64, (i % 2) as f64, (i as f64).sin()]);
     let ds = mixed_dataset(
         &[("x", &[]), ("g", &["g0", "g1", "g2"]), ("h", &["h0", "h1"]), ("y", &[])],
         rows.collect(),
     );
-    let slopes = |formula: &str| {
-        let terms = build_formula(formula, &ds);
-        terms.linear_terms.iter().filter(|term| term.categorical_levels.len() == 2).count()
-    };
-    // 3 levels of g by 2 of h: all cells, then g coded, h coded, and both coded.
-    assert_eq!(slopes("y ~ x + g + h + x:g:h"), 6);
-    assert_eq!(slopes("y ~ x + g + h + x:h + x:g:h"), 4);
-    assert_eq!(slopes("y ~ x + g + h + x:g + x:g:h"), 3);
-    assert_eq!(slopes("y ~ x + g + h + x:g + x:h + x:g:h"), 2);
+    for (formula, coefficients) in [
+        ("y ~ g + h + x:g:h", 6),
+        ("y ~ x + g + h + x:g:h", 5),
+        ("y ~ x + g + h + x:h + x:g:h", 4),
+        ("y ~ x + g + h + x:g + x:g:h", 3),
+        ("y ~ x + g + h + x:g + x:h + x:g:h", 2),
+    ] {
+        assert_eq!(coefficients_of_last_factor(&build_formula(formula, &ds), &ds), coefficients, "{formula}");
+    }
+}
+
+/// One ridge finds out how much the levels differ, so it cannot be turned off. A product of
+/// numeric columns has a single coefficient, and may do without.
+#[test]
+fn an_interaction_with_a_factor_keeps_its_ridge() {
+    let ds = continuous_x_factor_dataset(60, 3);
+    let refusal = try_build_formula("y ~ linear(x:g, double_penalty=false)", &ds).expect_err("a factor");
+    assert!(refusal.to_string().contains("only for a product of numeric columns"), "{refusal}");
 }
 
 /// Data rarely hold every combination of two factors, and a control group has dose 0. Such a
 /// cell used to get a column of zeros, and the whole fit was refused for it.
 #[test]
-fn a_cell_the_data_say_nothing_about_gets_no_column() {
+fn a_cell_the_data_say_nothing_about_has_no_effect() {
     // `without` is the combination of `g` and `h` that never occurs.
     let data = |without: (usize, usize)| {
         let rows = (0..60)
@@ -1662,25 +1676,22 @@ fn a_cell_the_data_say_nothing_about_gets_no_column() {
         )
     };
     for (formula, without, wanted, silent) in [
-        ("y ~ g*h", (2, 1), vec!["g:h:low:m"], "`high:m`"),
-        ("y ~ g:h", (2, 1), vec!["g:h:control:m", "g:h:low:f", "g:h:low:m", "g:h:high:f"], "`high:m`"),
-        // Without `control:f` the intercept has `control:m`.
-        ("y ~ g:h", (0, 0), vec!["g:h:low:f", "g:h:low:m", "g:h:high:f", "g:h:high:m"], "`control:f`"),
-        ("y ~ g + dose:g", (2, 1), vec!["dose:g:low", "dose:g:high"], "`control`"),
+        ("y ~ g*h", (2, 1), 1, "`high:m`"),
+        ("y ~ g:h", (2, 1), 5, "`high:m`"),
+        ("y ~ g:h", (0, 0), 5, "`control:f`"),
+        ("y ~ g + dose:g", (2, 1), 2, "`control`"),
+        ("y ~ g + dose + dose:g", (2, 1), 1, "`control`"),
     ] {
         let ds = data(without);
         let parsed = parse_formula(formula).expect("parse");
         let mut notes = crate::fit_notes::FitNotes::default();
         let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut notes)
             .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
-        let names: Vec<&str> = terms.linear_terms.iter().map(|term| term.name.as_str()).collect();
-        assert_eq!(names, wanted, "`{formula}` without {without:?}");
+        assert_eq!(coefficients_of_last_factor(&terms, &ds), wanted, "`{formula}` without {without:?}");
         assert!(
             notes.advisories.iter().any(|note| note.contains(silent)),
             "`{formula}` names what it left out: {notes:?}"
         );
-        crate::smooth::build_term_collection_design(ds.values.view(), &terms)
-            .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
     }
     let whole = parse_formula("y ~ g*h").expect("parse");
     let complete = data((9, 9));
@@ -1695,28 +1706,20 @@ fn a_cell_the_data_say_nothing_about_gets_no_column() {
     assert!(error.to_string().contains("is zero in every row"), "{error}");
 }
 
-/// gam#1159: without main effects `f:g` is one mean for each combination, less the one the
-/// intercept stands for. Coding both factors against a reference level left 2 of the 5 columns.
+/// gam#1159: without main effects `f:g` is one mean for each combination, as `g` is one for each
+/// level. Coding both factors against a reference level left 2 of the 6 columns.
 #[test]
-fn categorical_by_categorical_interaction_expands_full_cross_cells() {
+fn a_cross_of_factors_alone_has_a_mean_for_every_cell() {
     let ds = mixed_dataset(
         &[("y", &[]), ("f", &["f0", "f1", "f2"]), ("g", &["g0", "g1"])],
         (0..30).map(|i| vec![0.0, (i % 3) as f64, (i % 2) as f64]).collect(),
     );
-    let terms = build_formula("y ~ f:g", &ds).linear_terms;
-    let cells = [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0), (2.0, 0.0), (2.0, 1.0)];
-    assert_eq!(terms.len(), cells.len());
-    for (f, g) in cells {
-        let indicator: Vec<f64> = ds
-            .values
-            .outer_iter()
-            .map(|row| f64::from(u8::from(row[1] == f && row[2] == g)))
-            .collect();
-        let columns = terms.iter().filter(|term| {
-            let column = term.realized_design_column(ds.values.view()).expect("a cell's column");
-            column.to_vec() == indicator
-        });
-        assert_eq!(columns.count(), 1, "f{f}:g{g}");
+    let terms = build_formula("y ~ f:g", &ds);
+    let block = crate::smooth::build_random_effect_block(ds.values.view(), &terms.random_effect_terms[0])
+        .expect("the cells");
+    assert_eq!(block.width, 6);
+    for (row, cell) in block.cell_of_row.iter().enumerate() {
+        assert_eq!(*cell, Some((row % 3) * 2 + row % 2), "row {row}");
     }
 }
 
@@ -2221,20 +2224,10 @@ fn no_intercept_genuine_random_effect_does_not_span_the_constant() {
     assert!(design.intercept_range.is_empty(), "no all-ones column without a spanning term");
 }
 
-/// A pure-indicator interaction over the full level cross spans the constant:
-/// `0 + f:g` is `f:g`, one reference cell absorbed by the intercept and every
-/// other cell keeping its ridge.
+/// The cells of two factors span the constant, as the levels of one do: `0 + f:g` is `f:g`.
 #[test]
 fn no_intercept_indicator_interaction_keeps_the_cell_ridge() {
     let ds = two_factor_dataset();
-    let spec = build_formula("y ~ 0 + f:g", &ds);
-    let cells = spec
-        .linear_terms
-        .iter()
-        .filter(|t| !t.categorical_levels.is_empty())
-        .collect::<Vec<_>>();
-    assert_eq!(cells.len(), 5, "one reference cell drops against the intercept");
-    assert!(cells.iter().all(|cell| cell.double_penalty), "every cell keeps its ridge");
     assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f:g", "y ~ f:g");
     assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f + f:g", "y ~ f + f:g");
 }

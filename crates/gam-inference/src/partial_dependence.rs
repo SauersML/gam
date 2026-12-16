@@ -393,28 +393,28 @@ fn levels_from_bits(bits: &[u64]) -> Vec<f64> {
 
 fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, String> {
     if let Some(linear) = spec.linear_terms.iter().find(|linear| linear.name == term) {
-        let levels = linear.categorical_levels.iter();
-        // A cell of factors alone has no numeric column: it is a function of its factors.
-        let (axis_cols, pins) = if linear.feature_cols.is_empty() {
-            (levels.map(|&(column, _)| column).collect(), Vec::new())
-        } else {
-            let pins = levels.map(|&(column, bits)| (column, f64::from_bits(bits))).collect();
-            (linear.feature_cols.clone(), pins)
-        };
-        return Ok(ResolvedTerm { axis_cols, axis_level_sets: Vec::new(), pins, numeric_by: None });
+        return Ok(ResolvedTerm {
+            axis_cols: linear.feature_cols.clone(),
+            axis_level_sets: Vec::new(),
+            pins: Vec::new(),
+            numeric_by: None,
+        });
     }
     if let Some(effect) = spec
         .random_effect_terms
         .iter()
         .find(|effect| effect.name == term)
     {
-        // One coefficient per level: the effect is a function of the level alone.
-        let levels = effect.frozen_levels.as_deref().ok_or_else(|| {
+        // A function of the levels, and of the numeric columns that they have slopes in.
+        let frozen = effect.frozen.as_ref().ok_or_else(|| {
             format!("partial_dependence: factor term {term:?} has no saved level set")
         })?;
+        let levels = effect.factor_cols.iter().enumerate();
         return Ok(ResolvedTerm {
-            axis_cols: vec![effect.feature_col],
-            axis_level_sets: vec![(effect.feature_col, levels_from_bits(levels))],
+            axis_cols: [&effect.numeric_cols[..], &effect.factor_cols].concat(),
+            axis_level_sets: levels
+                .map(|(place, &column)| (column, levels_from_bits(&frozen.levels(place))))
+                .collect(),
             pins: Vec::new(),
             numeric_by: None,
         });
@@ -535,11 +535,10 @@ mod tests {
         }
     }
 
-    fn linear(name: &str, feature_cols: Vec<usize>, categorical_levels: Vec<(usize, u64)>) -> LinearTermSpec {
+    fn linear(name: &str, feature_cols: Vec<usize>) -> LinearTermSpec {
         LinearTermSpec {
             name: name.to_string(),
             feature_cols,
-            categorical_levels,
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -637,26 +636,22 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_interaction_holds_its_gate_and_a_two_axis_term_sweeps_a_product_grid() {
+    fn an_interaction_sweeps_the_product_of_its_axes() {
         let spec = TermCollectionSpec {
-            linear_terms: vec![
-                linear("x:g[b]", vec![0], vec![(1, 1.0_f64.to_bits())]),
-                linear("x:z", vec![0, 2], Vec::new()),
-                linear("g[b]", Vec::new(), vec![(1, 1.0_f64.to_bits())]),
-            ],
-            random_effect_terms: Vec::new(),
+            linear_terms: vec![linear("x:z", vec![0, 2])],
+            random_effect_terms: vec![RandomEffectTermSpec {
+                numeric_cols: vec![0],
+                ..factor_term("x:g", 1, &[0.0, 1.0])
+            }],
             smooth_terms: Vec::new(),
             level: Default::default(),
         };
-        let gated = table(&spec, "x:g[b]", PartialDependenceGrid::TrainingRange { n_points: 2 })
-            .expect("gated linear table");
-        assert!(gated.table.values.column(1).iter().all(|code| *code == 1.0));
-
-        let cell = table(&spec, "g[b]", PartialDependenceGrid::TrainingRange { n_points: 2 })
-            .expect("a cell of factors alone");
-        assert_eq!(cell.axes, vec!["g".to_string()]);
-        assert_eq!(cell.table.values.column(1).to_vec(), vec![0.0, 1.0]);
-        assert!(cell.held.is_empty(), "a factor that runs over its levels is not held at one");
+        let slopes = table(&spec, "x:g", PartialDependenceGrid::TrainingRange { n_points: 2 })
+            .expect("a slope for every level");
+        assert_eq!(slopes.axes, vec!["x".to_string(), "g".to_string()]);
+        assert_eq!(slopes.table.values.column(0).to_vec(), vec![0.0, 0.0, 2.0, 2.0]);
+        assert_eq!(slopes.table.values.column(1).to_vec(), vec![0.0, 1.0, 0.0, 1.0]);
+        assert!(slopes.held.is_empty(), "a factor that runs over its levels is not held at one");
 
         let product = table(&spec, "x:z", PartialDependenceGrid::TrainingRange { n_points: 3 })
             .expect("a two-axis term sweeps the product of its training ranges");
@@ -687,12 +682,7 @@ mod tests {
     }
 
     fn factor_term(name: &str, feature_col: usize, levels: &[f64]) -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: name.to_string(),
-            feature_col,
-            frozen_levels: Some(levels.iter().map(|level| level.to_bits()).collect()),
-            lenient_unseen: false,
-        }
+        RandomEffectTermSpec::of_factor(name, feature_col, false).with_levels(levels)
     }
 
     #[test]
@@ -746,7 +736,7 @@ mod tests {
     #[test]
     fn a_block_spanning_every_level_sweeps_the_factor_as_an_axis() {
         let spec = TermCollectionSpec {
-            linear_terms: vec![linear("z", vec![2], Vec::new())],
+            linear_terms: vec![linear("z", vec![2])],
             random_effect_terms: Vec::new(),
             smooth_terms: vec![smooth(
                 "s(x, g, bs=sz)",

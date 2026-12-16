@@ -8,9 +8,8 @@ reference level on each) and cross only the survivors, keeping just
 to rank 3 instead of the saturated rank 6). The span-equivalent `y ~ g*h`
 already fits perfectly, so gam was internally inconsistent.
 
-With the marginality-aware fix, both factors are dummy-coded when neither main
-effect is present and exactly one reference cell is absorbed by the intercept,
-so:
+Without the main effects every cell now has its own coefficient, and one ridge
+is shared by all of them, so:
   * all six cell means are recovered, and
   * the in-sample fitted values of `y ~ g:h` equal those of `y ~ g*h`.
 """

@@ -412,7 +412,6 @@ fn linear_term(
     LinearTermSpec {
         name,
         feature_cols,
-        categorical_levels: vec![],
         double_penalty,
         coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
         coefficient_min: None,
@@ -511,16 +510,6 @@ struct TermReader<'a, Notes> {
     constant_in: Option<String>,
 }
 
-/// A factor of an interaction and those of its levels that get a column.
-struct InteractionFactor {
-    col: usize,
-    levels: Vec<(u64, String)>,
-    coded_against_reference: bool,
-}
-
-/// One level of each factor of an interaction: the column, the level's bits and its label.
-type Cell = Vec<(usize, u64, String)>;
-
 impl<Notes: FitNoteSink> TermReader<'_, Notes> {
     fn read(&mut self, term: &ParsedTerm) -> Result<(), TermBuilderError> {
         match term {
@@ -593,12 +582,7 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         if !lenient_unseen {
             self.constant_in.get_or_insert_with(|| format!("factor `{name}`"));
         }
-        self.random_terms.push(RandomEffectTermSpec {
-            name: name.to_string(),
-            feature_col,
-            frozen_levels: None,
-            lenient_unseen,
-        });
+        self.random_terms.push(RandomEffectTermSpec::of_factor(name, feature_col, lenient_unseen));
     }
 
     fn push_smooth(&mut self, name: String, basis: SmoothBasisSpec, shape: ShapeSpec) {
@@ -715,132 +699,122 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         }
     }
 
-    /// The product of numeric variables is one column. Factors split it into one per level, or
-    /// per combination of levels.
+    /// The product of numeric variables is one column. With a factor every level has an effect of
+    /// its own, and with several every combination of levels that occurs.
     fn read_interaction(
         &mut self,
         vars: &[String],
         double_penalty: bool,
     ) -> Result<(), TermBuilderError> {
         let label = vars.join(":");
-        let mut numeric_cols = Vec::<usize>::new();
-        let mut factors = Vec::<InteractionFactor>::new();
+        let (mut factors, mut factor_cols, mut numeric_cols) = (Vec::new(), Vec::new(), Vec::new());
         for var in vars {
             let (col, kind) = self.column(var)?;
-            if kind != ColumnKindTag::Categorical {
+            if kind == ColumnKindTag::Categorical {
+                factors.push(var);
+                factor_cols.push(col);
+            } else {
                 numeric_cols.push(col);
-                continue;
             }
-            let mut levels = encoded_levels_for_column(self.ds, col);
-            if levels.is_empty() {
-                return Err(TermBuilderError::incompatible_config(format!(
-                    "interaction `{label}` references categorical column `{var}` with no usable levels"
-                )));
-            }
-            // The term without `g` describes the first level of `g` when it is in the model
-            // (#1158, #1159). Without it all levels stay: `x:g` alone gives every group its own
-            // slope, and `g:h` alone every cell its own mean.
-            let coded_against_reference = levels.len() > 1 && self.has_term_without(vars, var);
-            if coded_against_reference {
-                levels.remove(0);
-            }
-            factors.push(InteractionFactor { col, levels, coded_against_reference });
         }
-
-        let mut cells: Vec<Cell> = vec![vec![]];
-        for factor in &factors {
-            let mut longer = Vec::with_capacity(cells.len() * factor.levels.len());
-            for cell in &cells {
-                for (bits, level) in &factor.levels {
-                    let mut cell = cell.clone();
-                    cell.push((factor.col, *bits, level.clone()));
-                    longer.push(cell);
-                }
-            }
-            cells = longer;
-        }
-        let observed = observed_cells(self.ds, &factors, &numeric_cols);
-        let (mut cells, unseen): (Vec<Cell>, Vec<Cell>) = cells.into_iter().partition(|cell| {
-            observed.contains(&cell.iter().map(|(_, bits, _)| *bits).collect::<Vec<_>>())
-        });
-        if cells.is_empty() {
+        let term = RandomEffectTermSpec {
+            name: label.clone(),
+            factor_cols,
+            numeric_cols,
+            parents: self.parents_of(vars, &factors),
+            frozen: None,
+            lenient_unseen: false,
+        };
+        let observed = term.observed_cells(self.ds.values.view());
+        if observed.is_empty() {
             return Err(TermBuilderError::degenerate_data(format!(
                 "interaction `{label}` is zero in every row, so the data say nothing about its \
                  effect; drop the term or check the data"
             )));
         }
-        self.advise_of_unseen_cells(&label, &unseen);
-        // The indicators of all cells sum to the constant, which stays in the intercept: the
-        // first cell then has no column.
-        if numeric_cols.is_empty() && factors.iter().all(|factor| !factor.coded_against_reference) {
+        if factors.is_empty() {
+            self.linear_terms.push(linear_term(label, term.numeric_cols, double_penalty));
+            return Ok(());
+        }
+        if !double_penalty {
+            return Err(TermBuilderError::incompatible_config(format!(
+                "`{label}` has an effect for every level of a factor, and one ridge finds out how \
+                 much they differ. double_penalty=false is only for a product of numeric columns"
+            )));
+        }
+        self.advise_of_unseen_cells(&term, &observed);
+        if term.coding(&observed.into_iter().collect::<Vec<_>>()).0.is_empty() {
+            self.notes.advise(format!(
+                "`{label}` is left out: the other terms describe all of it on these data"
+            ));
+            return Ok(());
+        }
+        if term.numeric_cols.is_empty() && term.parents.is_empty() {
             self.constant_in.get_or_insert_with(|| format!("interaction `{label}`"));
-            cells.remove(0);
         }
-        for cell in cells {
-            let mut name = label.clone();
-            for (_, _, level) in &cell {
-                name.push(':');
-                name.push_str(level);
-            }
-            self.linear_terms.push(LinearTermSpec {
-                categorical_levels: cell.iter().map(|(col, bits, _)| (*col, *bits)).collect(),
-                ..linear_term(name, numeric_cols.clone(), double_penalty)
-            });
-        }
+        self.random_terms.push(term);
         Ok(())
     }
 
-    /// Whether the model has the interaction of `vars` without `left_out`. For `x:g:h` without
-    /// `g` that is `x:h` and not the effects of `x` and `h`: only `x:h` describes the first level
-    /// of `g` in every level of `h`.
-    fn has_term_without(&self, vars: &[String], left_out: &str) -> bool {
-        let parent: Vec<&String> = vars.iter().filter(|var| *var != left_out).collect();
-        parent.is_empty()
-            || self.terms.iter().any(|term| match term {
+    /// The terms that describe a part of the interaction of `vars`, each by the places of its
+    /// variables among `factors` ([`RandomEffectTermSpec::parents`]). For `x:g:h` these are
+    /// `x:g`, `x:h` and `x`, but not `g`, which has no slope in `x`.
+    fn parents_of(&self, vars: &[String], factors: &[&String]) -> Vec<Vec<usize>> {
+        self.terms
+            .iter()
+            .filter_map(|term| match term {
                 ParsedTerm::Linear { name, .. }
                 | ParsedTerm::BoundedLinear { name, .. }
-                | ParsedTerm::RandomEffect { name, .. } => parent == [name],
-                ParsedTerm::Interaction { vars, .. } => vars.iter().eq(parent.iter().copied()),
-                ParsedTerm::Smooth { .. } | ParsedTerm::NoIntercept => false,
+                | ParsedTerm::RandomEffect { name, .. } => Some(std::slice::from_ref(name)),
+                ParsedTerm::Interaction { vars, .. } => Some(&vars[..]),
+                ParsedTerm::Smooth { .. } | ParsedTerm::NoIntercept => None,
             })
+            .filter(|parent| {
+                parent.len() < vars.len()
+                    && parent.iter().all(|var| vars.contains(var))
+                    && vars.iter().all(|var| factors.contains(&var) || parent.contains(var))
+            })
+            .map(|parent| {
+                (0..factors.len()).filter(|&place| parent.contains(factors[place])).collect()
+            })
+            .collect()
     }
 
-    fn advise_of_unseen_cells(&mut self, label: &str, unseen: &[Cell]) {
+    /// Says which combinations of levels have no effect because no row could tell it.
+    fn advise_of_unseen_cells(
+        &mut self,
+        term: &RandomEffectTermSpec,
+        observed: &BTreeSet<Vec<u64>>,
+    ) {
         const NAMED: usize = 5;
-        if unseen.is_empty() {
+        let mut cells = vec![(Vec::<u64>::new(), Vec::<String>::new())];
+        for &col in &term.factor_cols {
+            let levels = encoded_levels_for_column(self.ds, col);
+            cells = cells
+                .iter()
+                .flat_map(|(cell, names)| {
+                    levels.iter().map(move |(bits, name)| {
+                        ([&cell[..], &[*bits]].concat(), [&names[..], &[name.clone()]].concat())
+                    })
+                })
+                .collect();
+        }
+        cells.retain(|(cell, _)| !observed.contains(cell));
+        if cells.is_empty() {
             return;
         }
-        let name = |cell: &Cell| {
-            let levels: Vec<&str> = cell.iter().map(|(_, _, level)| level.as_str()).collect();
-            format!("`{}`", levels.join(":"))
-        };
-        let mut names: Vec<String> = unseen.iter().take(NAMED).map(name).collect();
-        if unseen.len() > NAMED {
-            names.push(format!("{} more", unseen.len() - NAMED));
+        let mut names: Vec<String> =
+            cells.iter().take(NAMED).map(|(_, names)| format!("`{}`", names.join(":"))).collect();
+        if cells.len() > NAMED {
+            names.push(format!("{} more", cells.len() - NAMED));
         }
         self.notes.advise(format!(
-            "`{label}` has no effect at {}: no row of the data could tell it. A prediction there \
-             uses the other terms alone",
+            "`{}` has no effect at {}: no row of the data could tell it. A prediction there uses \
+             the other terms alone",
+            term.name,
             names.join(", ")
         ));
     }
-}
-
-/// The combinations of levels in whose rows the numeric columns are not all zero. No other
-/// combination has an effect that the data could tell.
-fn observed_cells(
-    ds: &Dataset,
-    factors: &[InteractionFactor],
-    numeric_cols: &[usize],
-) -> BTreeSet<Vec<u64>> {
-    ds.values
-        .rows()
-        .into_iter()
-        .filter(|row| numeric_cols.iter().all(|col| row[*col] != 0.0))
-        .map(|row| {
-            factors.iter().map(|factor| gam_data::canonical_level_bits(row[factor.col])).collect()
-        })
-        .collect()
 }
 
 /// Carry the per-level slope deviations of every factor-by smooth `s(x, by=g)`

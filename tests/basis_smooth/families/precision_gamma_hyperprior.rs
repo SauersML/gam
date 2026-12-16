@@ -59,7 +59,6 @@ fn linear_fixture() -> (
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
             feature_cols: vec![0],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

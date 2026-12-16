@@ -650,7 +650,7 @@ pub(crate) fn combine_slope_surface_designs(
     let mut linear_ranges = Vec::new();
     let mut random_effect_ranges = Vec::new();
     let mut exchangeable_ranges = Vec::new();
-    let mut random_effect_levels = Vec::new();
+    let mut random_effect_cells = Vec::new();
     let mut combined = designs[0].clone();
     combined.smooth.term_designs.clear();
     combined.smooth.terms.clear();
@@ -689,7 +689,7 @@ pub(crate) fn combine_slope_surface_designs(
         exchangeable_ranges.extend(
             design.exchangeable_ranges.iter().map(|range| (range.start + offset)..(range.end + offset)),
         );
-        random_effect_levels.extend(design.random_effect_levels.iter().cloned());
+        random_effect_cells.extend(design.random_effect_cells.iter().cloned());
         offset += width;
     }
     combined.design = DesignMatrix::hstack(blocks)
@@ -702,7 +702,7 @@ pub(crate) fn combine_slope_surface_designs(
     combined.linear_ranges = linear_ranges;
     combined.random_effect_ranges = random_effect_ranges;
     combined.exchangeable_ranges = exchangeable_ranges;
-    combined.random_effect_levels = random_effect_levels;
+    combined.random_effect_cells = random_effect_cells;
     let topology = SlopeTopology::per_score(ranges, combined.design.ncols())?;
     Ok((combined, concatenate_term_specs(specs), topology))
 }

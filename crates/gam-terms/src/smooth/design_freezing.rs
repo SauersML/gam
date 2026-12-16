@@ -425,11 +425,11 @@ pub fn freeze_term_collection_from_design(
             design.smooth.terms.len()
         );
     }
-    if spec.random_effect_terms.len() != design.random_effect_levels.len() {
+    if spec.random_effect_terms.len() != design.random_effect_cells.len() {
         crate::bail_invalid_estim!(
             "freeze mismatch: random-effect spec count {} != design random-effect term count {}",
             spec.random_effect_terms.len(),
-            design.random_effect_levels.len()
+            design.random_effect_cells.len()
         );
     }
 
@@ -470,9 +470,8 @@ pub fn freeze_term_collection_from_design(
         term.frozen_parametric_residualization = chart.cloned();
     }
 
-    for (idx, rt) in frozen.random_effect_terms.iter_mut().enumerate() {
-        let (_, kept_levels) = &design.random_effect_levels[idx];
-        rt.frozen_levels = Some(kept_levels.clone());
+    for (term, cells) in frozen.random_effect_terms.iter_mut().zip(&design.random_effect_cells) {
+        term.frozen = Some(cells.clone());
     }
 
     Ok(frozen)

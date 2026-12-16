@@ -9,14 +9,17 @@ use crate::basis::{
     SphericalSplineIdentifiability, design_constraint_cross, orthogonality_transform_for_design,
     positive_spectral_frame_from_gram,
 };
-use gam_linalg::matrix::{CoefficientTransformOperator, RandomEffectOperator};
+use gam_linalg::matrix::CoefficientTransformOperator;
 use ndarray::ArrayView1;
 
 /// Empirical L² mass of a scalar basis function under the uniform measure on
 /// the observed rows. A linear term has one realized basis column `b`; using
 /// `G = n⁻¹ bᵀb` makes its shrinkage energy `β²G = n⁻¹‖bβ‖²`, a property of
 /// the fitted function values rather than of the arbitrary coefficient scale.
-fn linear_function_mass(column: ArrayView1<'_, f64>, term_name: &str) -> Result<f64, BasisError> {
+pub(super) fn linear_function_mass(
+    column: ArrayView1<'_, f64>,
+    term_name: &str,
+) -> Result<f64, BasisError> {
     if column.is_empty() {
         crate::bail_invalid_basis!(
             "linear term '{term_name}' cannot define a function-space penalty on zero rows"
@@ -96,9 +99,7 @@ fn build_planned_term_collection(
 
                     let mut out = Array2::<f64>::zeros((n, p_lin));
                     for (j, linear) in spec.linear_terms.iter().enumerate() {
-                        let column =
-                            linear.realized_design_column(data).map_err(BasisError::InvalidInput)?;
-                        out.column_mut(j).assign(&column);
+                        out.column_mut(j).assign(&linear.realized_design_column(data)?);
                     }
                     Ok(Some(out))
                 },
@@ -132,7 +133,7 @@ fn build_planned_term_collection(
     let (smooth, affine_offset) =
         place_smooth_terms(data, &spec.linear_terms, &spec.smooth_terms, locals, demand)?;
 
-    let p_rand: usize = random_blocks.iter().map(|b| b.num_groups).sum();
+    let p_rand: usize = random_blocks.iter().map(|block| block.width).sum();
     let p_smooth = smooth.total_smooth_cols();
     let p_total = p_intercept + p_lin + p_rand + p_smooth;
 
@@ -145,19 +146,16 @@ fn build_planned_term_collection(
         .collect::<Vec<_>>();
     let mut random_effect_ranges =
         Vec::<(String, Range<usize>)>::with_capacity(random_blocks.len());
-    let mut random_effect_levels = Vec::<(String, Vec<u64>)>::with_capacity(random_blocks.len());
     let mut exchangeable_ranges = Vec::new();
     let mut col_cursor = p_intercept + p_lin;
     for (block, term) in random_blocks.iter().zip(&spec.random_effect_terms) {
-        let q = block.num_groups;
-        let end = col_cursor + q;
+        let end = col_cursor + block.width;
         // A term that tolerates an unseen level predicts it from the prior: its
         // levels are draws from that prior. A fixed factor's are not.
         if term.lenient_unseen {
             exchangeable_ranges.push(col_cursor..end);
         }
-        random_effect_ranges.push((block.name.clone(), col_cursor..end));
-        random_effect_levels.push((block.name.clone(), block.kept_levels.clone()));
+        random_effect_ranges.push((term.name.clone(), col_cursor..end));
         col_cursor = end;
     }
     for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
@@ -178,10 +176,7 @@ fn build_planned_term_collection(
             gam_linalg::matrix::DenseDesignMatrix::from(lin_block),
         ));
     }
-    for block in &random_blocks {
-        let re_op = RandomEffectOperator::new(block.group_ids.clone(), block.num_groups);
-        blocks.push(DesignBlock::RandomEffect(Arc::new(re_op)));
-    }
+    blocks.extend(random_blocks.iter().map(RandomEffectBlock::design));
     if p_smooth > 0 {
         blocks.extend(smooth.term_designs.iter().map(|design| match design {
             DesignMatrix::Dense(dense) => DesignBlock::Dense(dense.clone()),
@@ -232,9 +227,9 @@ fn build_planned_term_collection(
             BlockwisePenalty::new(linear_ranges[j].1.clone(), Array2::from_elem((1, 1), mass));
         own(penalty, 0, Some(linear.name.clone()), ridge_info(source.to_string(), j, 1));
     }
-    for (j, (name, range)) in random_effect_ranges.iter().enumerate() {
+    for (j, (block, (name, range))) in random_blocks.iter().zip(&random_effect_ranges).enumerate() {
         let info = ridge_info(format!("RandomEffectRidge({name})"), j, range.len());
-        own(BlockwisePenalty::ridge(range.clone(), 1.0), 0, Some(name.clone()), info);
+        own(block.penalty(range.clone()), 0, Some(name.clone()), info);
     }
     let smooth_start = p_intercept + p_lin + p_rand;
     for term in &smooth.terms {
@@ -261,7 +256,7 @@ fn build_planned_term_collection(
         linear_function_masses,
         random_effect_ranges,
         exchangeable_ranges,
-        random_effect_levels,
+        random_effect_cells: random_blocks.into_iter().map(|block| block.frozen).collect(),
         smooth,
     })
 }
@@ -399,7 +394,7 @@ pub fn frozen_term_collection_layout(
     if let Some(term) = spec
         .random_effect_terms
         .iter()
-        .find(|term| term.frozen_levels.is_none())
+        .find(|term| term.frozen.is_none())
     {
         crate::bail_invalid_basis!(
             "random-effect term '{}' has no frozen levels, so its coefficient width is not a \
@@ -610,14 +605,20 @@ pub fn build_term_collection_derivative_design(
         .sum();
 
     // Intercept column: constant ⇒ derivative 0 (already zero).
-    // Random-effect blocks: piecewise-constant group indicators ⇒ 0 (already zero).
 
     // Linear terms: analytic product rule for the realized design column.
     for (j, linear) in spec.linear_terms.iter().enumerate() {
-        let col = p_intercept + j;
-        let derivative = linear_term_derivative_column(data, linear, deriv_col)?;
+        let derivative = column_product_derivative(data, &linear.feature_cols, deriv_col)?;
         if let Some(column) = derivative {
-            d.column_mut(col).assign(&column);
+            d.column_mut(p_intercept + j).assign(&column);
+        }
+    }
+    // The effects of the levels of a factor are constant in every numeric column, their slopes
+    // are not.
+    for (term, (_, range)) in spec.random_effect_terms.iter().zip(&value.random_effect_ranges) {
+        if let Some(product) = column_product_derivative(data, &term.numeric_cols, deriv_col)? {
+            let block = build_random_effect_block(data, term)?;
+            d.slice_mut(s![.., range.clone()]).assign(&block.columns(product.view()));
         }
     }
 
@@ -676,21 +677,6 @@ pub fn build_term_collection_derivative_design(
     })
 }
 
-/// The product of the columns `cols`; one where there are none.
-fn column_product(data: ArrayView2<'_, f64>, cols: &[usize]) -> Result<Array1<f64>, BasisError> {
-    let mut product = Array1::<f64>::ones(data.nrows());
-    for &col in cols {
-        if col >= data.ncols() {
-            gam_problem::bail_dim_basis!(
-                "feature column {col} out of bounds for {} columns",
-                data.ncols()
-            );
-        }
-        product *= &data.column(col);
-    }
-    Ok(product)
-}
-
 /// The derivative of [`column_product`] in the column `deriv_col`, by the product rule, or
 /// `None` where that column is not a factor.
 fn column_product_derivative(
@@ -706,36 +692,6 @@ fn column_product_derivative(
         let mut others = cols.to_vec();
         others.remove(position);
         derivative += &column_product(data, &others)?;
-    }
-    Ok(Some(derivative))
-}
-
-/// Analytic `∂/∂x_{deriv_col}` of a linear term's realized design column, or `None` when the
-/// term does not depend on `deriv_col`. The level indicators of a factor are constant in it.
-fn linear_term_derivative_column(
-    data: ArrayView2<'_, f64>,
-    linear: &LinearTermSpec,
-    deriv_col: usize,
-) -> Result<Option<Array1<f64>>, BasisError> {
-    let Some(mut derivative) =
-        column_product_derivative(data, &linear.feature_cols, deriv_col)?
-    else {
-        return Ok(None);
-    };
-    for &(col, level_bits) in &linear.categorical_levels {
-        if col >= data.ncols() {
-            return Err(BasisError::InvalidInput(format!(
-                "linear term '{}' categorical column {col} out of bounds for {} columns",
-                linear.name,
-                data.ncols()
-            )));
-        }
-        let level_bits = gam_data::canonical_level_bits(f64::from_bits(level_bits));
-        for (out, &value) in derivative.iter_mut().zip(data.column(col)) {
-            if gam_data::canonical_level_bits(value) != level_bits {
-                *out = 0.0;
-            }
-        }
     }
     Ok(Some(derivative))
 }
@@ -1810,9 +1766,7 @@ pub(crate) fn factor_by_level_slope_axes(
     null_axes
         .into_iter()
         .filter(|&axis| {
-            linear_terms.iter().any(|linear| {
-                linear.categorical_levels.is_empty() && linear.feature_cols == [axis]
-            })
+            linear_terms.iter().any(|linear| linear.feature_cols == [axis])
         })
         .collect()
 }
@@ -2286,7 +2240,7 @@ mod frozen_linear_term_mass_rebuild_tests {
             let spec = TermCollectionSpec {
                 linear_terms: (0..p).map(|j| LinearTermSpec {
                     name: format!("x{j}"), feature_cols: vec![j],
-                    categorical_levels: vec![], double_penalty: false,
+                    double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None, coefficient_max: None, frozen_function_mass: None,
                 }).collect(),
@@ -2329,7 +2283,6 @@ mod frozen_linear_term_mass_rebuild_tests {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: true,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
@@ -2444,7 +2397,6 @@ mod random_effect_penalty_index_tests {
         LinearTermSpec {
             name: name.to_string(),
             feature_cols: vec![col],
-            categorical_levels: Vec::new(),
             double_penalty,
             coefficient_geometry: geometry,
             coefficient_min: None,
@@ -2454,12 +2406,7 @@ mod random_effect_penalty_index_tests {
     }
 
     fn group(name: &str, col: usize) -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: name.to_string(),
-            feature_col: col,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }
+        RandomEffectTermSpec::of_factor(name, col, true)
     }
 
     /// `random_effect_penalty_index` must name the block the design builder

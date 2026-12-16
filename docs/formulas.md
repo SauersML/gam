@@ -14,9 +14,13 @@ ordinary linear atoms:
 - `x/z` expands to `x + x:z`.
 - `(x + z + w)^2` expands all non-empty interactions up to order 2.
 
-A factor splits an interaction into one coefficient per level, or per
-combination of levels of several factors. A combination without rows, or one
-whose rows all have `x = 0` in `x:g`, gets none. The fit warns and names it.
+With a factor, an interaction has one effect per level, or per combination of
+levels of several factors, and one ridge that finds out how much they differ.
+Beside `x`, the slopes of `x:g` are deviations from their average, and that
+average is `x`; in `g*h` the main effects are averages in the same way. No
+level is a reference, so the fit does not depend on how the levels are named. A
+combination without rows, or one whose rows all have `x = 0` in `x:g`, has no
+effect. The fit warns and names it.
 
 Function-call terms such as `s(x)` are opaque to those operators; use
 multivariate smooths (`s(x1, x2)`, `matern(...)`, `duchon(...)`),
@@ -199,9 +203,9 @@ the model is exactly the one written with it:
   REML-estimated ridge. Beside the free intercept that ridge shrinks only the
   contrasts between levels, so the overall level is free and the level
   differences shrink toward zero when the data do not support them.
-- **A pure-indicator interaction over every level** (`g:h` with no `g` or
-  `h` main effect). `0 + g:h` is `g:h`: one reference cell is absorbed by the
-  intercept and every other cell keeps its ridge.
+- **An interaction of factors alone** (`g:h` with no `g` or `h` main effect).
+  `0 + g:h` is `g:h`: every combination of levels keeps its column and the
+  common ridge, as the levels of a fixed factor do.
 - **A B-spline or tensor smooth** (`s(x)`, `te(x, z)`, …) with the default
   centring or `identifiability=none`. `0 + s(x)` is `s(x)`: the smooth stays
   centred and keeps its null-space ridge, so its linear part is shrunk like

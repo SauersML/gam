@@ -43,7 +43,6 @@ fn mixed_term_spec() -> TermCollectionSpec {
             LinearTermSpec {
                 name: "lin_a".to_string(),
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -53,7 +52,6 @@ fn mixed_term_spec() -> TermCollectionSpec {
             LinearTermSpec {
                 name: "lin_b".to_string(),
                 feature_cols: vec![1],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -61,12 +59,7 @@ fn mixed_term_spec() -> TermCollectionSpec {
                 frozen_function_mass: None,
             },
         ],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "re_g".to_string(),
-            feature_col: 2,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("re_g", 2, true)],
         smooth_terms: Vec::new(),
         level: Default::default(),
     }
@@ -378,7 +371,6 @@ fn three_linear_spec() -> (TermCollectionSpec, Array2<f64>) {
             LinearTermSpec {
                 name: "z1".to_string(),
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -388,7 +380,6 @@ fn three_linear_spec() -> (TermCollectionSpec, Array2<f64>) {
             LinearTermSpec {
                 name: "z2".to_string(),
                 feature_cols: vec![1],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -398,7 +389,6 @@ fn three_linear_spec() -> (TermCollectionSpec, Array2<f64>) {
             LinearTermSpec {
                 name: "z3".to_string(),
                 feature_cols: vec![2],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,

@@ -931,11 +931,17 @@ pub fn append_deployment_extension_columns(
                     extension.name, extension.term
                 ),
             })?;
+        let factor = term.main_effect_of().ok_or_else(|| FittedModelError::IncompatibleConfig {
+            reason: format!(
+                "deployment extension '{}' adds a level to '{}', which is not one factor",
+                extension.name, extension.term
+            ),
+        })?;
         let prediction_col = training_headers
-            .and_then(|headers| headers.get(term.feature_col))
+            .and_then(|headers| headers.get(factor))
             .and_then(|name| col_map.get(name))
             .copied()
-            .unwrap_or(term.feature_col);
+            .unwrap_or(factor);
         if prediction_col >= data.ncols() {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2888,7 +2894,7 @@ pub(crate) fn random_effect_group_columns(
             spec.random_effect_terms
                 .iter()
                 .filter(|term| term.lenient_unseen)
-                .map(|term| term.feature_col),
+                .filter_map(|term| term.main_effect_of()),
         );
     }
     lenient_cols
@@ -2909,13 +2915,13 @@ pub(crate) fn unseen_numeric_factor_levels(
     let mut out = Vec::new();
     for spec in specs {
         for term in &spec.random_effect_terms {
-            if term.lenient_unseen {
-                continue;
-            }
-            let Some(levels) = term.frozen_levels.as_ref() else {
+            let (false, Some(factor), Some(frozen)) =
+                (term.lenient_unseen, term.main_effect_of(), &term.frozen)
+            else {
                 continue;
             };
-            let Some(name) = training_headers.get(term.feature_col) else {
+            let levels = frozen.levels(0);
+            let Some(name) = training_headers.get(factor) else {
                 continue;
             };
             // Skip string factors: they are Categorical in the schema and
@@ -3398,13 +3404,9 @@ impl FittedModel {
     fn training_linear_axes(&self, n_training_headers: usize) -> std::collections::HashSet<usize> {
         let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for spec in self.saved_term_specs() {
-            for term in &spec.linear_terms {
-                for &col in &term.feature_cols {
-                    if col < n_training_headers {
-                        out.insert(col);
-                    }
-                }
-            }
+            let slopes = spec.random_effect_terms.iter().flat_map(|term| &term.numeric_cols);
+            let linear = spec.linear_terms.iter().flat_map(|term| &term.feature_cols);
+            out.extend(linear.chain(slopes).filter(|&&col| col < n_training_headers));
         }
         out
     }
@@ -3420,11 +3422,8 @@ impl FittedModel {
     ) -> std::collections::HashSet<usize> {
         let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for spec in self.saved_term_specs() {
-            for term in &spec.random_effect_terms {
-                if term.feature_col < n_training_headers {
-                    out.insert(term.feature_col);
-                }
-            }
+            let factors = spec.random_effect_terms.iter().flat_map(|term| &term.factor_cols);
+            out.extend(factors.filter(|&&col| col < n_training_headers));
         }
         out
     }
@@ -5080,9 +5079,8 @@ impl FittedModel {
     /// end refuse the level before the design operator
     /// (`build_random_effect_block`) is reached.
     ///
-    /// Only strict terms with concrete `frozen_levels` (captured at fit, the
-    /// complete training vocabulary) are checked, matching the operator's
-    /// strict gate.
+    /// Only the main effects of fixed factors are checked, as in the design. The factors of an
+    /// interaction are strings, and the schema refuses their unknown levels.
     pub fn unseen_numeric_factor_levels(
         &self,
         headers: &[String],
@@ -6971,12 +6969,7 @@ mod tests {
         let mut group_spec = empty_termspec();
         group_spec
             .random_effect_terms
-            .push(gam_terms::smooth::RandomEffectTermSpec {
-                name: "g".to_string(),
-                feature_col: 0,
-                frozen_levels: Some(vec![0.0_f64.to_bits(), 7.0_f64.to_bits()]),
-                lenient_unseen: true,
-            });
+            .push(gam_terms::smooth::RandomEffectTermSpec::of_factor("g", 0, true).with_levels(&[0.0, 7.0]));
         group_payload.resolved_termspec = Some(group_spec);
         let group_model = FittedModel::from_payload(group_payload);
 
@@ -7265,12 +7258,7 @@ mod tests {
             );
             payload.resolved_termspec = Some(TermCollectionSpec {
                 linear_terms: vec![],
-                random_effect_terms: vec![RandomEffectTermSpec {
-                    name: "g".to_string(),
-                    feature_col: 1,
-                    frozen_levels: None,
-                    lenient_unseen: true,
-                }],
+                random_effect_terms: vec![RandomEffectTermSpec::of_factor("g", 1, true)],
                 smooth_terms: vec![SmoothTermSpec {
                     frozen_parametric_residualization: None,
                     name: "s(x):by".to_string(),

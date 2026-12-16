@@ -189,7 +189,6 @@ fn residualized_linear_plus_smooth_derivative_matches_central_difference() {
         linear_terms: vec![LinearTermSpec {
             name: "x".to_string(),
             feature_cols: vec![0],
-            categorical_levels: Vec::new(),
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
@@ -335,7 +334,6 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
             linear_terms: vec![LinearTermSpec {
                 name: "product".to_string(),
                 feature_cols: product,
-                categorical_levels: Vec::new(),
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,

@@ -4024,13 +4024,7 @@ fn build_term_collection_fixed_blocks(
     if !spec.linear_terms.is_empty() {
         let mut linear_block = Array2::<f64>::zeros((data.nrows(), spec.linear_terms.len()));
         for (j, linear) in spec.linear_terms.iter().enumerate() {
-            // Single shared realizer: numeric product gated by any
-            // categorical-level indicators (factor-aware `:` interaction),
-            // mirroring `build_term_collection_design_inner`.
-            let column = linear
-                .realized_design_column(data)
-                .map_err(BasisError::InvalidInput)?;
-            linear_block.column_mut(j).assign(&column);
+            linear_block.column_mut(j).assign(&linear.realized_design_column(data)?);
         }
         blocks.push(DesignBlock::Dense(
             gam_linalg::matrix::DenseDesignMatrix::from(linear_block),
@@ -4038,9 +4032,7 @@ fn build_term_collection_fixed_blocks(
     }
 
     for term in &spec.random_effect_terms {
-        let block = build_random_effect_block(data, term)?;
-        let re_op = RandomEffectOperator::new(block.group_ids, block.num_groups);
-        blocks.push(DesignBlock::RandomEffect(Arc::new(re_op)));
+        blocks.push(build_random_effect_block(data, term)?.design());
     }
 
     Ok(blocks)

@@ -52,7 +52,8 @@ use gam_terms::inference::smooth_score_test::{
     EffectPrior, ScoreTestScale, SmoothScoreTestInput, SmoothTestResult, smooth_score_test,
 };
 use gam_terms::smooth::{
-    BOUNDED_SHRINKAGE_PENALTY_SOURCE, ShapeSpec, SmoothTerm, TermCollectionDesign,
+    BOUNDED_SHRINKAGE_PENALTY_SOURCE, PenaltyStructureHint, ShapeSpec, SmoothTerm,
+    TermCollectionDesign,
 };
 use ndarray::{Array1, Array2};
 use std::borrow::Cow;
@@ -140,11 +141,18 @@ pub fn smooth_term_summary_rows(
         let edf = fit.per_term_edf(range.clone(), penalty_cursor, k_pen);
         let edf_rank_bound = edf_rank_bound_label(fit, penalty_cursor, k_pen);
         let lambdas = term_lambdas(fit, penalty_cursor, k_pen);
+        // The levels of a factor are independent. The cells of an interaction are deviations from
+        // its parents, and their penalty says how they depend on each other.
+        let penalty = &design.penalties[penalty_cursor - offset.penalties];
+        let prior = match penalty.structure_hint {
+            Some(PenaltyStructureHint::Ridge(_)) => EffectPrior::Independent,
+            _ => EffectPrior::Penalties(std::slice::from_ref(&penalty.local)),
+        };
         penalty_cursor += k_pen;
         let test = score_fit
             .as_ref()
             .map_err(|reason| *reason)
-            .and_then(|score_fit| score_fit.test(range, EffectPrior::Independent));
+            .and_then(|score_fit| score_fit.test(range, prior));
         rows.push(term_row(name.clone(), edf, edf_rank_bound, lambdas, test));
     }
 

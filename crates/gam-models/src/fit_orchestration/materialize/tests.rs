@@ -2422,7 +2422,6 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
             feature_cols: vec![1],
-            categorical_levels: vec![],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

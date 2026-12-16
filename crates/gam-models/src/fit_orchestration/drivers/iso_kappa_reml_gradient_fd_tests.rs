@@ -3363,12 +3363,7 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
     }
     let spec = TermCollectionSpec {
         linear_terms: vec![],
-        random_effect_terms: vec![RandomEffectTermSpec {
-            name: "grp".to_string(),
-            feature_col: 1,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }],
+        random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 1, true)],
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "ps".to_string(),

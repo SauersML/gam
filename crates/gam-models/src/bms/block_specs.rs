@@ -1005,7 +1005,7 @@ fn reparameterize_slope_design_reduced(
         linear_function_masses: Vec::new(),
         random_effect_ranges: Vec::new(),
         exchangeable_ranges: Vec::new(),
-        random_effect_levels: Vec::new(),
+        random_effect_cells: Vec::new(),
         smooth: gam_terms::smooth::SmoothDesign {
             term_designs: Vec::new(),
             terms: Vec::new(),
@@ -1759,7 +1759,7 @@ mod runaway_tests {
             linear_function_masses: Vec::new(),
             random_effect_ranges: Vec::new(),
             exchangeable_ranges: Vec::new(),
-            random_effect_levels: Vec::new(),
+            random_effect_cells: Vec::new(),
             smooth: gam_terms::smooth::SmoothDesign {
                 term_designs: Vec::new(),
                 terms: Vec::new(),
@@ -1771,7 +1771,6 @@ mod runaway_tests {
         LinearTermSpec {
             name: name.to_string(),
             feature_cols: vec![feature_col],
-            categorical_levels: vec![],
             double_penalty: false,
             coefficient_geometry: LinearCoefficientGeometry::default(),
             coefficient_min: None,

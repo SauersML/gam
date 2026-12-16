@@ -106,13 +106,16 @@ impl FittedModel {
                 let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
                     "extend_with_group requires saved resolved_termspec; refit".to_string()
                 })?;
-                if spec.random_effect_terms.len() == 1 {
-                    spec.random_effect_terms[0].name.clone()
-                } else {
-                    return Err(
-                        "extend_with_group requires term when the model has zero or multiple group terms"
-                            .to_string(),
-                    );
+                let mut groups =
+                    spec.random_effect_terms.iter().filter(|term| term.main_effect_of().is_some());
+                match (groups.next(), groups.next()) {
+                    (Some(group), None) => group.name.clone(),
+                    _ => {
+                        return Err(
+                            "extend_with_group requires term when the model has zero or multiple group terms"
+                                .to_string(),
+                        );
+                    }
                 }
             }
         };
@@ -151,11 +154,13 @@ fn extend_model_with_random_effect_level(
             .iter()
             .position(|term| term.name == term_name)
             .ok_or_else(|| format!("extend_with_group unknown random-effect term '{term_name}'"))?;
-        (
-            term_idx,
-            spec.random_effect_terms[term_idx].feature_col,
-            spec.random_effect_penalty_index(term_idx),
-        )
+        let factor = spec.random_effect_terms[term_idx].main_effect_of().ok_or_else(|| {
+            format!(
+                "extend_with_group cannot add a level to '{term_name}': it is an interaction, \
+                 not the effect of one group"
+            )
+        })?;
+        (term_idx, factor, spec.random_effect_penalty_index(term_idx))
     };
     let coefficient_index = payload
         .fit_result
@@ -192,15 +197,15 @@ fn extend_model_with_random_effect_level(
         let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
             "extend_with_group requires saved resolved_termspec; refit".to_string()
         })?;
-        let levels = spec.random_effect_terms[term_idx]
-            .frozen_levels
+        let frozen = spec.random_effect_terms[term_idx]
+            .frozen
             .as_ref()
             .ok_or_else(|| {
                 format!(
                     "extend_with_group term '{term_name}' is not frozen; refit with persisted metadata"
                 )
             })?;
-        if levels.contains(&level_bits) {
+        if frozen.levels(0).contains(&level_bits) {
             return Err(format!(
                 "extend_with_group level {} already exists for random-effect term '{term_name}'",
                 compact_json(&level)

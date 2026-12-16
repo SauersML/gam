@@ -648,146 +648,6 @@ mod tensor_function_space_runtime_tests {
 }
 
 #[cfg(test)]
-mod random_effect_signed_zero_tests {
-    use super::{RandomEffectTermSpec, build_random_effect_block};
-    use ndarray::array;
-
-    fn spec() -> RandomEffectTermSpec {
-        RandomEffectTermSpec {
-            name: "g".to_string(),
-            feature_col: 0,
-            frozen_levels: None,
-            lenient_unseen: true,
-        }
-    }
-
-    #[test]
-    fn signed_zero_rows_share_one_group() {
-        // A column mixing +0.0 and -0.0 for the physically same group must
-        // intern as ONE level, and every row (either spelling) must resolve to
-        // that single group column — the #2145 fit-side regression.
-        let data = array![[-0.0_f64], [0.0], [1.0], [-0.0], [1.0]];
-        let block = build_random_effect_block(data.view(), &spec()).unwrap();
-        assert_eq!(
-            block.num_groups, 2,
-            "0.0/-0.0 must not split into two groups"
-        );
-        // Rows 0,1,3 are the same group; rows 2,4 the other.
-        assert_eq!(block.group_ids[0], block.group_ids[1]);
-        assert_eq!(block.group_ids[0], block.group_ids[3]);
-        assert_eq!(block.group_ids[2], block.group_ids[4]);
-        assert_ne!(block.group_ids[0], block.group_ids[2]);
-    }
-
-    #[test]
-    fn frozen_positive_zero_matches_negative_zero_row() {
-        // A model frozen on +0.0 must resolve a -0.0 prediction row to the same
-        // column — the #2145 predict-side regression that dropped the effect.
-        let mut s = spec();
-        s.frozen_levels = Some(vec![0.0_f64.to_bits(), 1.0_f64.to_bits()]);
-        let data = array![[-0.0_f64], [1.0]];
-        let block = build_random_effect_block(data.view(), &s).unwrap();
-        assert_eq!(
-            block.group_ids[0],
-            Some(0),
-            "-0.0 must match the +0.0 column"
-        );
-        assert_eq!(block.group_ids[1], Some(1));
-    }
-
-    #[test]
-    fn frozen_negative_zero_matches_positive_zero_row() {
-        // The symmetric direction: a legacy model interned on -0.0 (pre-fix)
-        // must still resolve a +0.0 prediction row after canonicalization.
-        let mut s = spec();
-        s.frozen_levels = Some(vec![(-0.0_f64).to_bits(), 1.0_f64.to_bits()]);
-        let data = array![[0.0_f64], [1.0]];
-        let block = build_random_effect_block(data.view(), &s).unwrap();
-        assert_eq!(
-            block.group_ids[0],
-            Some(0),
-            "+0.0 must match the -0.0 column"
-        );
-    }
-
-    // ---- #2137: fixed factor (`factor(g)`) strict-unseen enforcement --------
-
-    fn fixed_factor_spec() -> RandomEffectTermSpec {
-        // A numeric-coded `factor(year)`: full one-hot,
-        // FIXED (`lenient_unseen=false`), vocabulary pinned at fit.
-        let mut s = spec();
-        s.name = "year".to_string();
-        s.lenient_unseen = false;
-        s
-    }
-
-    #[test]
-    fn fixed_factor_rejects_unseen_numeric_level_at_predict() {
-        // The numeric-coded `factor(year)` gap (#2137): the column reaches the
-        // operator as plain numbers (no categorical schema to pre-filter it), so
-        // the operator that owns the frozen vocabulary must reject an unseen
-        // code rather than encode an all-zero (centering-point) row.
-        let mut s = fixed_factor_spec();
-        s.frozen_levels = Some(vec![2000.0_f64.to_bits(), 2001.0_f64.to_bits()]);
-        let data = array![[2000.0_f64], [1999.0]];
-        let err = build_random_effect_block(data.view(), &s)
-            .expect_err("an unseen fixed-factor level must be rejected");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("unseen level"),
-            "message must name the defect: {msg}"
-        );
-        assert!(
-            msg.contains("1999"),
-            "message must name the integer level (not 1999.0): {msg}"
-        );
-        assert!(msg.contains("year"), "message must name the column: {msg}");
-    }
-
-    #[test]
-    fn fixed_factor_accepts_seen_numeric_levels_at_predict() {
-        // Control: every seen level still resolves; strictness rejects only the
-        // genuinely out-of-vocabulary code.
-        let mut s = fixed_factor_spec();
-        s.frozen_levels = Some(vec![2000.0_f64.to_bits(), 2001.0_f64.to_bits()]);
-        let data = array![[2001.0_f64], [2000.0]];
-        let block = build_random_effect_block(data.view(), &s).unwrap();
-        assert_eq!(block.group_ids[0], Some(1));
-        assert_eq!(block.group_ids[1], Some(0));
-    }
-
-    #[test]
-    fn fixed_factor_at_fit_time_derives_vocabulary_and_never_false_rejects() {
-        // At FIT (`frozen_levels=None`) the vocabulary is derived from this very
-        // data, so no row is unseen — the strict guard must not fire even though
-        // the factor is strict.
-        let mut s = fixed_factor_spec();
-        s.frozen_levels = None;
-        let data = array![[2000.0_f64], [2001.0], [2002.0], [2000.0]];
-        let block = build_random_effect_block(data.view(), &s)
-            .expect("fit-time build must not reject its own levels");
-        assert_eq!(block.num_groups, 3);
-    }
-
-    #[test]
-    fn random_effect_still_tolerates_unseen_numeric_level() {
-        // Non-regression: a lenient random effect (`group`/`re`/`s(bs="re")`)
-        // encodes an unseen level as an all-zero (population-mean) row, NOT a
-        // rejection — the held-out-group contract (#2102) is unchanged.
-        let mut s = spec(); // lenient_unseen = true
-        s.frozen_levels = Some(vec![2000.0_f64.to_bits(), 2001.0_f64.to_bits()]);
-        let data = array![[2000.0_f64], [1999.0]];
-        let block = build_random_effect_block(data.view(), &s)
-            .expect("a random effect tolerates unseen levels");
-        assert_eq!(block.group_ids[0], Some(0));
-        assert_eq!(
-            block.group_ids[1], None,
-            "unseen level → population mean, not a reject"
-        );
-    }
-}
-
-#[cfg(test)]
 mod pca_function_mass_tests {
     use super::{PenaltySource, build_pca_smooth_basis, parse_f64_2d_npy_header};
     use ndarray::{Array1, Array2, array};
@@ -1395,19 +1255,21 @@ mod linear_term_input_tests {
     use super::*;
 
     #[test]
-    fn a_missing_value_in_any_column_of_a_linear_term_is_refused() {
+    fn a_missing_value_in_any_column_of_a_parametric_term_is_refused() {
         let spec = TermCollectionSpec {
             linear_terms: vec![LinearTermSpec {
-                name: "x:z:g".to_string(),
-                feature_cols: vec![0, 1],
-                categorical_levels: vec![(2, 1.0_f64.to_bits())],
+                name: "x".to_string(),
+                feature_cols: vec![0],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: None,
                 coefficient_max: None,
                 frozen_function_mass: None,
             }],
-            random_effect_terms: Vec::new(),
+            random_effect_terms: vec![RandomEffectTermSpec {
+                numeric_cols: vec![1],
+                ..RandomEffectTermSpec::of_factor("z:g", 2, false)
+            }],
             smooth_terms: Vec::new(),
             level: Default::default(),
         };
@@ -1442,19 +1304,6 @@ mod frozen_factor_level_collection_tests {
         }
     }
 
-    fn linear_gate(name: &str, col: usize, value: f64) -> LinearTermSpec {
-        LinearTermSpec {
-            name: name.to_string(),
-            feature_cols: Vec::new(),
-            categorical_levels: vec![(col, value.to_bits())],
-            double_penalty: false,
-            coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
-            coefficient_min: None,
-            coefficient_max: None,
-            frozen_function_mass: None,
-        }
-    }
-
     fn smooth(name: &str, basis: SmoothBasisSpec) -> SmoothTermSpec {
         SmoothTermSpec {
             frozen_parametric_residualization: None,
@@ -1482,12 +1331,7 @@ mod frozen_factor_level_collection_tests {
     fn categorical_main_effect_is_collected_outside_the_smooth_tree() {
         let spec = TermCollectionSpec {
             linear_terms: Vec::new(),
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "g".to_string(),
-                feature_col: 1,
-                frozen_levels: Some(vec![2.0_f64.to_bits(), 1.0_f64.to_bits()]),
-                lenient_unseen: false,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("g", 1, false).with_levels(&[2.0, 1.0])],
             smooth_terms: vec![smooth(
                 "s(x)",
                 SmoothBasisSpec::BSpline1D {
@@ -1511,7 +1355,7 @@ mod frozen_factor_level_collection_tests {
     /// contributes to the same canonical union, including factors nested under
     /// multiple smooth wrappers.  Numeric wrappers/coordinates remain absent.
     #[test]
-    fn collector_unifies_linear_random_effect_and_nested_smooth_factor_carriers() {
+    fn collector_unifies_interaction_main_effect_and_nested_smooth_factor_carriers() {
         let nested = SmoothBasisSpec::ByVariable {
             by_col: 2,
             by: ByVariableSpec::Level {
@@ -1538,15 +1382,22 @@ mod frozen_factor_level_collection_tests {
             }),
         };
         let spec = TermCollectionSpec {
-            // The two signed-zero spellings are the same gate under the design
-            // contract and must collapse to one representative level.
-            linear_terms: vec![linear_gate("zero+", 0, 0.0), linear_gate("zero-", 0, -0.0)],
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "main".to_string(),
-                feature_col: 1,
-                frozen_levels: Some(vec![2.0_f64.to_bits(), 1.0_f64.to_bits()]),
-                lenient_unseen: false,
-            }],
+            linear_terms: Vec::new(),
+            random_effect_terms: vec![
+                RandomEffectTermSpec::of_factor("main", 1, false).with_levels(&[2.0, 1.0]),
+                // Both spellings of zero are the same level of the design.
+                RandomEffectTermSpec {
+                    factor_cols: vec![0, 1],
+                    frozen: Some(FrozenCells {
+                        cells: vec![
+                            vec![0.0_f64.to_bits(), 1.0_f64.to_bits()],
+                            vec![(-0.0_f64).to_bits(), 2.0_f64.to_bits()],
+                        ],
+                        function_mass: 1.0,
+                    }),
+                    ..RandomEffectTermSpec::of_factor("cells", 0, false)
+                },
+            ],
             smooth_terms: vec![
                 smooth("nested", nested),
                 smooth("numeric", numeric_wrappers),

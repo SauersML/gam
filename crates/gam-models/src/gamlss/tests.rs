@@ -2242,7 +2242,6 @@ pub(crate) fn single_linear_term_collection(name: &str, col: usize) -> TermColle
         linear_terms: vec![gam_terms::smooth::LinearTermSpec {
             name: name.to_string(),
             feature_cols: vec![col],
-            categorical_levels: Vec::new(),
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,

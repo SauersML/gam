@@ -48,7 +48,7 @@ use gam_solve::mixture_link::{
 
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 
-use gam_linalg::matrix::{DesignBlock, DesignMatrix, RandomEffectOperator, SymmetricMatrix};
+use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily,

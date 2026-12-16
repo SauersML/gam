@@ -77,7 +77,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "penalized_linear".to_string(),
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -87,7 +86,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "unpenalized_linear".to_string(),
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -97,12 +95,7 @@ mod adaptive_bounded_duchon_tests {
             ],
             // The random effect owns exactly one ridge between the linear
             // ridges and the smooths. Column 3 is unused.
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "penalized_group".to_string(),
-                feature_col: 2,
-                frozen_levels: Some(vec![0, 1]),
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("penalized_group", 2, true).with_levels(&[0.0, 1.0])],
             // Distinct feature ownership is essential here. Two copies of the
             // same smooth are deliberately collapsed by global hierarchical
             // identifiability, in which case the second term correctly owns no
@@ -306,12 +299,7 @@ mod adaptive_bounded_duchon_tests {
 
         let spec = TermCollectionSpec {
             linear_terms: vec![],
-            random_effect_terms: vec![RandomEffectTermSpec {
-                name: "grp".to_string(),
-                feature_col: 1,
-                frozen_levels: None,
-                lenient_unseen: true,
-            }],
+            random_effect_terms: vec![RandomEffectTermSpec::of_factor("grp", 1, true)],
             smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
                 name: "ps".to_string(),
@@ -362,9 +350,7 @@ mod adaptive_bounded_duchon_tests {
             _ => panic!("expected P-spline term"),
         }
         assert!(
-            fitted.resolvedspec.random_effect_terms[0]
-                .frozen_levels
-                .is_some(),
+            fitted.resolvedspec.random_effect_terms[0].frozen.is_some(),
             "random-effect levels should be frozen in single-block no-spatial fast path"
         );
     }
@@ -604,7 +590,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "x".to_string(),
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
                         min: 0.0,
@@ -618,7 +603,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "z".to_string(),
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -681,7 +665,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "x".to_string(),
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
                         min: -0.5,
@@ -695,7 +678,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "z".to_string(),
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: false,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -795,7 +777,6 @@ mod adaptive_bounded_duchon_tests {
             linear_terms: vec![LinearTermSpec {
                 name: "x".to_string(),
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                 coefficient_min: Some(0.0),
@@ -825,7 +806,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "x1".to_string(),
                     feature_cols: vec![0],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,
@@ -835,7 +815,6 @@ mod adaptive_bounded_duchon_tests {
                 LinearTermSpec {
                     name: "x2".to_string(),
                     feature_cols: vec![1],
-                    categorical_levels: vec![],
                     double_penalty: true,
                     coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
                     coefficient_min: None,

@@ -41,7 +41,6 @@ fn two_linear_term_spec() -> TermCollectionSpec {
             LinearTermSpec {
                 name: "score_a".to_string(),
                 feature_cols: vec![0],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
@@ -51,7 +50,6 @@ fn two_linear_term_spec() -> TermCollectionSpec {
             LinearTermSpec {
                 name: "score_b".to_string(),
                 feature_cols: vec![1],
-                categorical_levels: vec![],
                 double_penalty: false,
                 coefficient_geometry: Default::default(),
                 coefficient_min: None,
