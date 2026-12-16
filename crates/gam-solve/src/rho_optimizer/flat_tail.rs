@@ -52,7 +52,9 @@ pub(super) enum FlatTail {
 /// `√b` until `ln(√b/g)` further on: that is the stride, and it cannot step over the place
 /// where a slope first shows. A slope below the rounding of the criterion counts as that.
 ///
-/// A trial the criterion refuses ends that way. It says nothing about the point.
+/// A trial the criterion refuses says nothing about the point. Where several coordinates
+/// moved, each then walks alone, so one that leads to a refusal does not hide the others;
+/// a coordinate refused alone ends that way.
 pub(super) fn walk_tails(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -70,7 +72,7 @@ pub(super) fn walk_tails(
     let mut walked = false;
     let mut lowest: Option<(Array1<f64>, f64)> = None;
     for downhill in [-1.0, 1.0] {
-        let mut walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
+        let walking: Vec<(usize, f64)> = (0..obj.capability().theta_layout().rho_dim())
             .filter(|k| among.is_none_or(|among| among.contains(k)))
             .filter(|&k| lower[k].is_finite() && upper[k].is_finite())
             .map(|k| (k, if gradient[k] > 0.0 { downhill } else { -downhill }))
@@ -80,39 +82,47 @@ pub(super) fn walk_tails(
                 room >= 1.0 && (way * gradient[k]).max(0.0) + 0.5 * curvature <= level
             })
             .collect();
-        let mut slopes = gradient.clone();
-        let mut reach = 0.0;
-        while !walking.is_empty() {
-            walked = true;
-            let steepest = walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
-            reach += (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
-            let mut trial = rho.clone();
-            for &(k, way) in &walking {
-                trial[k] = (rho[k] + way * reach).clamp(lower[k], upper[k]);
-            }
-            let eval = match obj.eval_with_order(&trial, OuterEvalOrder::ValueAndGradient) {
-                Ok(eval) if eval.cost.is_finite() => eval,
-                Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
-                _ => {
-                    log::info!(
-                        "[CERTIFICATE] {context}: the walk along the smoothing parameters \
-                         {walking:?} stopped {reach:.1} e-folds out, where the criterion refused"
-                    );
-                    break;
+        let mut groups = vec![walking];
+        while let Some(mut walking) = groups.pop() {
+            let mut slopes = gradient.clone();
+            let mut reach = 0.0;
+            while !walking.is_empty() {
+                walked = true;
+                let steepest =
+                    walking.iter().map(|&(k, _)| slopes[k].abs()).fold(rounding, f64::max);
+                reach += (0.5 * level.ln() - steepest.min(level).ln()).max(1.0);
+                let mut trial = rho.clone();
+                for &(k, way) in &walking {
+                    trial[k] = (rho[k] + way * reach).clamp(lower[k], upper[k]);
                 }
-            };
-            log::debug!(
-                "[CERTIFICATE] {context}: {reach:.1} e-folds along {walking:?} the criterion \
-                 changes by {:.6e}",
-                eval.cost - value
-            );
-            slopes = eval.gradient;
-            walking.retain(|&(k, way)| {
-                trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
-            });
-            let floor = lowest.as_ref().map_or(value, |(_, lowest)| *lowest);
-            if floor - eval.cost > outer_dominance_band(config, floor, eval.cost) {
-                lowest = Some((trial, eval.cost));
+                let eval = match obj.eval_with_order(&trial, OuterEvalOrder::ValueAndGradient) {
+                    Ok(eval) if eval.cost.is_finite() => eval,
+                    Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
+                    _ => {
+                        if walking.len() > 1 {
+                            groups.extend(walking.iter().map(|&alone| vec![alone]));
+                        }
+                        log::info!(
+                            "[CERTIFICATE] {context}: the walk along the smoothing parameters \
+                             {walking:?} stopped {reach:.1} e-folds out, where the criterion \
+                             refused"
+                        );
+                        break;
+                    }
+                };
+                log::debug!(
+                    "[CERTIFICATE] {context}: {reach:.1} e-folds along {walking:?} the criterion \
+                     changes by {:.6e}",
+                    eval.cost - value
+                );
+                slopes = eval.gradient;
+                walking.retain(|&(k, way)| {
+                    trial[k] > lower[k] && trial[k] < upper[k] && way * slopes[k] <= level
+                });
+                let floor = lowest.as_ref().map_or(value, |(_, lowest)| *lowest);
+                if floor - eval.cost > outer_dominance_band(config, floor, eval.cost) {
+                    lowest = Some((trial, eval.cost));
+                }
             }
         }
     }
