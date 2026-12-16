@@ -239,7 +239,7 @@ def test_a_measured_mark_moves_the_risk_of_the_diagnosis_it_goes_together_with(t
     events = pd.concat([
         pd.DataFrame({"id": ids[sick], "time": onset[sick], "mark": "diagnosis"}),
         pd.DataFrame({"id": np.repeat(ids, len(read) // n), "time": read, "mark": "lab", "value": value}),
-    ])
+    ]).astype({"value": "Float64"})  # empty cells are pandas.NA
     covariates = pd.DataFrame({"id": ids, "start": 0.0})
     kinds = {"diagnosis": "once", "lab": "measured"}
     model = gamfit.fit_event_history(subjects, events, covariates, "1", marks=kinds)
@@ -255,7 +255,7 @@ def test_a_measured_mark_moves_the_risk_of_the_diagnosis_it_goes_together_with(t
     assert low[0] < 0.7 * unread[0] and high[0] > 1.4 * unread[0], (low, unread, high)
     assert low[1] == unread[1] == high[1] == 0.0, "a measured mark never fires"
     model.save(tmp_path / "predictor.json")
-    loaded = gamfit.EventHistoryPredictor.load(tmp_path / "predictor.json")
+    loaded = gamfit.load(tmp_path / "predictor.json")
     np.testing.assert_array_equal(risk(loaded, [58.0, 57.0]), high)
     for row in [(1.0, "lab"), (1.0, "diagnosis", 2.0)]:
         try:

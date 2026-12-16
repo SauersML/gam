@@ -317,6 +317,10 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     )
     .map_err(|e| e.to_string())?;
     let predictor = EventHistoryPredictor::of(&fit, &cohort).map_err(|e| e.to_string())?;
+    // Before anything that may be refused, such as a horizon: the fit is the costly part.
+    if let Some(path) = &args.save_model {
+        predictor.save(path)?;
+    }
     print_inference_summary(
         &fit.inference_notes.advisories,
         &fit.inference_notes.informational,
@@ -506,9 +510,6 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     );
     if !args.tables.horizons_after_exit.is_empty() {
         insert_forecasts(&mut summary, &predictor, cohort.covariates.view(), &cohort.subjects, &subject_stratum, &args.tables)?;
-    }
-    if let Some(path) = &args.save_model {
-        predictor.save(path)?;
     }
     Ok(write_json(args.tables.out.as_deref(), &Value::Object(summary))?)
 }

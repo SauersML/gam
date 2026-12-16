@@ -75,8 +75,9 @@ def _same_value(a: Any, b: Any) -> bool:
 
 
 def _reading(value: Any) -> float | None:
-    """A measured mark's value; ``None`` where a table leaves the cell empty."""
-    return None if value is None or value != value else float(value)
+    """A measured mark's value; ``None`` where a table leaves the cell empty: ``None``,
+    NaN or ``pandas.NA``, of which the last two aren't equal to themselves."""
+    return float(value) if value is not None and _same_value(value, value) else None
 
 
 def _is_categorical(values: np.ndarray) -> bool:
