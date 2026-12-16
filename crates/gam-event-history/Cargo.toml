@@ -19,7 +19,6 @@ gam-custom-family = { path = "../gam-custom-family", version = "=0.3.157" }
 gam-data = { path = "../gam-data", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
-gam-model-api = { path = "../gam-model-api", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }
 gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 gam-solve = { path = "../gam-solve", version = "=0.3.157" }
