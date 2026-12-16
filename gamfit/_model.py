@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence, cast, overload
 
@@ -33,11 +34,8 @@ from ._survival import (
     term_blocks_for_model,
 )
 from ._tables import (
-    detect_table_kind,
     normalize_table,
-    numpy_table_width,
     restore_output_table,
-    table_columns,
 )
 
 
@@ -165,10 +163,10 @@ class Model:
             (``pandas.DataFrame``, ``pyarrow.Table``, ``polars.DataFrame``,
             ``dict`` of columns, ``list`` of record dicts, ...). Columns must
             cover every predictor referenced by the fitted formula. A 2-D
-            NumPy array is positional: a model fitted from an array reads its
-            columns as ``x0, x1, ...``; a model fitted from a named table binds
-            them to its predictor columns in training-table order, and needs
-            exactly that many columns.
+            NumPy array or a list of rows is positional: a model fitted from
+            one reads its columns as ``x0, x1, ...``; a model fitted from a
+            named table binds them to its predictor columns in training-table
+            order, and needs exactly that many columns.
         interval : float, "conformal", or None, default None
             Single uncertainty knob. ``None`` returns the point prediction(s)
             only. A float in ``(0, 1)`` (e.g. ``0.95``) requests the full
@@ -348,16 +346,12 @@ class Model:
         required = rust_module().required_model_columns(self._prediction_model, False)
         if required is not None and id_column is not None:
             required = sorted(set(required) | {id_column})
-        positional_headers = None
-        if detect_table_kind(data) == "numpy":
-            try:
-                positional_headers = rust_module().positional_prediction_headers(
-                    self._prediction_model, numpy_table_width(data)
-                )
-            except Exception as exc:
-                raise map_exception(exc) from exc
         headers, rows, table_kind = normalize_table(
-            data, required_columns=required, positional_headers=positional_headers
+            data,
+            required_columns=required,
+            positional_headers=partial(
+                rust_module().positional_prediction_headers, self._prediction_model
+            ),
         )
         row_ids = extract_row_ids(headers, rows, id_column)
         # interval='conformal' runs the gam_predict::conformal_routes column
