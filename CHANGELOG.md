@@ -6,6 +6,10 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **A spatial smooth predicts correctly when its length-scale search keeps the starting fit.**
+  With `scale_dimensions=True` that fit came back with a term specification whose anisotropy had
+  moved after it was frozen, so a saved model re-centred the term on the rows being predicted.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.
