@@ -207,6 +207,12 @@ pub fn invert_identified_rho_hessian(
         return Err("the rho Hessian has a non-finite entry".to_string());
     }
     let n = hessian_rho.nrows();
+    if !outer_gradient.is_empty() && outer_gradient.len() != n {
+        return Err(format!(
+            "the outer gradient has {} coordinates and the rho Hessian {n}",
+            outer_gradient.len()
+        ));
+    }
     let judged = crate::penalty_invariance::judged_subspace_basis(n, railed, invariance)
         .unwrap_or_else(|| Array2::zeros((n, 0)));
     let railed: Vec<usize> = (0..n).filter(|index| railed.contains(index)).collect();
