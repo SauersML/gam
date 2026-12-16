@@ -2464,24 +2464,22 @@ impl BlockwisePenalty {
         }
     }
 
-    /// Attach the energy factor `A` of this accumulated penalty, `AᵀA = local`.
+    /// The block of a smooth's realized penalty: its matrix, with the operator and the factor that
+    /// describe this same matrix.
     ///
-    /// `None` leaves the hint alone, so a block whose factory has no factor
-    /// keeps whatever closed-form hint it already carries.
-    pub(crate) fn with_energy_factor(mut self, factor: Option<Array2<f64>>) -> Self {
-        if let Some(factor) = factor {
-            self.structure_hint = Some(PenaltyStructureHint::EnergyFactor(factor));
+    /// A trial of a length-scale search replaces the block as a whole through this. The solver
+    /// takes a penalty's rank and root from its factor, so a factor kept from another length scale
+    /// would be priced instead of the new matrix.
+    pub fn from_active(col_range: Range<usize>, active: &ActivePenalty) -> Self {
+        let info = &active.info;
+        Self {
+            structure_hint: match &info.kronecker_factors {
+                Some(factors) => Some(PenaltyStructureHint::Kronecker(factors.clone())),
+                None => info.energy_factor.clone().map(PenaltyStructureHint::EnergyFactor),
+            },
+            op: active.op.clone(),
+            ..Self::new(col_range, active.matrix.clone())
         }
-        self
-    }
-
-    /// Attach an op-form penalty handle bit-equivalent to `local`.
-    pub(crate) fn with_op(
-        mut self,
-        op: Option<std::sync::Arc<dyn crate::analytic_penalties::PenaltyOp>>,
-    ) -> Self {
-        self.op = op;
-        self
     }
 
     pub fn ridge(col_range: Range<usize>, scale: f64) -> Self {
@@ -2494,21 +2492,6 @@ impl BlockwisePenalty {
             col_range,
             local,
             structure_hint: Some(PenaltyStructureHint::Ridge(scale)),
-            op: None,
-        }
-    }
-
-    pub fn kronecker(
-        col_range: Range<usize>,
-        local: Array2<f64>,
-        factors: Vec<Array2<f64>>,
-    ) -> Self {
-        assert_eq!(col_range.len(), local.nrows());
-        assert_eq!(col_range.len(), local.ncols());
-        Self {
-            col_range,
-            local,
-            structure_hint: Some(PenaltyStructureHint::Kronecker(factors)),
             op: None,
         }
     }
@@ -5582,16 +5565,11 @@ fn charted_operator(operator: &Array2<f64>) -> Array2<f64> {
 /// isotropic-scale-compensated, standardized-frame scale the design's kernel was built
 /// against (NOT the original-coordinate `length_scale` stored in metadata).
 ///
-/// This is the SINGLE source of truth for the Matérn penalty topology. Two
-/// callers route through it and must therefore stay byte-for-byte consistent:
-///   * the cold/slow design rebuild (`matern_operator_penalty_triplet_from_metadata`,
-///     compensating the frozen metadata `length_scale`), and
-///   * the n-free κ-optimizer re-key (`FrozenTermCollectionIncrementalRealizer::
-///     canonical_penalties_at_psi`, compensating the trial `ψ → exp(-ψ)` scale).
-///
-/// Sharing the body makes the penalty BLOCK COUNT and the per-block numerics
-/// one deterministic function of `(geometry, ν, η, ℓ_eff)`. The active-operator
-/// gate is `m = ν + d/2`, which is independent of ℓ.
+/// This is the single source of truth for the Matérn penalty topology; the design
+/// build reaches it through `matern_operator_penalty_triplet_from_metadata`, which
+/// compensates the frozen metadata `length_scale`. The penalty block count and the
+/// per-block numerics are one deterministic function of `(geometry, ν, η, ℓ_eff)`.
+/// The active-operator gate is `m = ν + d/2`, which is independent of ℓ.
 ///
 /// That gate being ℓ-free made the block count ψ-stable in exact arithmetic
 /// only, and the difference was not academic (#3430): an operator whose entries
@@ -9839,11 +9817,8 @@ pub(crate) fn build_smooth_design_from_planned_terms(
 
         for active_penalty in &built.active_penalties {
             let global_index = penalties_global.len();
-            penalties_global.push(
-                BlockwisePenalty::new(col_start..col_end, active_penalty.matrix.clone())
-                    .with_op(active_penalty.op.clone())
-                    .with_energy_factor(active_penalty.info.energy_factor.clone()),
-            );
+            penalties_global
+                .push(BlockwisePenalty::from_active(col_start..col_end, active_penalty));
             nullspace_dims_global.push(active_penalty.nullity);
             penaltyinfo_global.push(PenaltyBlockInfo {
                 global_index,
