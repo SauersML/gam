@@ -44,8 +44,24 @@ fn certify_row_summed_quadratic_2954(
     Result<OuterCriterionCertificate, EstimationError>,
     Array1<f64>,
 ) {
+    certify_beside_a_parent_2954(n_obs, theta, publishes_parts, criterion_falls, None)
+}
+
+/// The same, in a search that was offered `parent`, the certified point of an earlier fit.
+fn certify_beside_a_parent_2954(
+    n_obs: usize,
+    theta: f64,
+    publishes_parts: bool,
+    criterion_falls: bool,
+    parent: Option<f64>,
+) -> (
+    Result<OuterCriterionCertificate, EstimationError>,
+    Array1<f64>,
+) {
     let n = n_obs as f64;
     let config = OuterConfig {
+        initial_rho: parent.map(|rho| array![rho]),
+        initial_rho_is_prior_terminal_certificate: parent.is_some(),
         tolerance: OUTER_TOL_2954,
         problem_size: crate::rho_optimizer::OuterProblemSize {
             n_obs: Some(n_obs),
@@ -171,6 +187,18 @@ fn a_certified_point_takes_the_newton_step_it_still_has() {
         let polish = certificate.newton_polish.expect("the certificate records the step");
         assert_eq!(polish.decreases.len(), 1, "{polish:?}");
     }
+}
+
+/// A resumed fit keeps the parent's certified point bit by bit (#3002). A search that was
+/// offered the parent's point but ended elsewhere takes the step like any other.
+#[test]
+fn only_the_parents_own_point_keeps_the_step_it_still_has() {
+    let (outcome, kept) = certify_beside_a_parent_2954(2_000, 3.0e-4, true, true, Some(3.0e-4));
+    outcome.expect("the parent's point certifies");
+    assert_eq!(kept[0].to_bits(), 3.0e-4_f64.to_bits());
+    let (outcome, moved) = certify_beside_a_parent_2954(2_000, 3.0e-4, true, true, Some(2.0e-4));
+    outcome.expect("the search's own point certifies");
+    assert_eq!(moved[0].abs(), 0.0, "published {:e}", moved[0]);
 }
 
 /// The same certified point with a criterion that rises along its Newton step. The point is
