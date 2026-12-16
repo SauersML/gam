@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import re
 import subprocess
 import tomllib
 
@@ -49,6 +50,12 @@ def _cluster_details(root: Path) -> list[str]:
     return _git(root, "grep", "-lE", "projects[/]standard|S[B]ATCH")
 
 
+def _uncollected_python_tests(root: Path) -> list[str]:
+    files = _git(root, "grep", "-lE", r"^[[:space:]]*(async )?def test_", "--", "*.py")
+    collected = re.compile(r"(tests|bench|scripts/tests)/(.*/)?(test_[^/]*|[^/]*_test)\.py")
+    return [name for name in files if not collected.fullmatch(name)]
+
+
 def _long_rust_files(root: Path) -> list[str]:
     files = _git(root, "ls-files", "*.rs")
     return [name for name in files if (root / name).read_bytes().count(b"\n") > 10_000]
@@ -88,6 +95,11 @@ RULES: dict[str, tuple[Callable[[Path], list[str]], str, str]] = {
         _cluster_details,
         "bench/run.sh",
         "#S" + "BATCH --time=1:00\n",
+    ),
+    "CI collects Python tests from test_*.py in tests/, bench/ and scripts/tests/": (
+        _uncollected_python_tests,
+        "tests/workflow_checks.py",
+        "def test_a_workflow():\n    assert True\n",
     ),
     "a Rust file has at most 10,000 lines": (_long_rust_files, "src/lib.rs", "//\n" * 10_001),
     "every crate inherits [workspace.lints]": (
