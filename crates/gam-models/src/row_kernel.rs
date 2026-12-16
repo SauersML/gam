@@ -118,15 +118,6 @@ fn cache_build_chunk_rows(n_rows: usize) -> usize {
     by_target.div_ceil(ARROW_ROW_CHUNK).max(1) * ARROW_ROW_CHUNK
 }
 
-#[inline]
-fn cache_build_block_count(n_rows: usize, chunk_rows: usize) -> usize {
-    if n_rows == 0 {
-        0
-    } else {
-        (n_rows - 1) / chunk_rows + 1
-    }
-}
-
 // ── Row selector ─────────────────────────────────────────────────────
 //
 // `RowSet` is the contract every outer-only assembly path uses to declare
@@ -682,45 +673,33 @@ pub(crate) fn evaluate_every_row_into<const K: usize>(
     // crossbeam-epoch / rayon-scheduling overhead on a wide pool. Output
     // is bit-identical — every slot is written by its absolute row index.
     let block_rows = cache_build_chunk_rows(n);
-    let evaluated_chunks: Vec<Vec<(f64, [f64; K], [[f64; K]; K])>> =
-        (0..cache_build_block_count(n, block_rows))
-            .into_par_iter()
-            .map(|block_idx| {
-                let start = block_idx * block_rows;
-                let end = (start + block_rows).min(n);
-                let mut chunk = Vec::with_capacity(end - start);
-                let mut block_progress = progress_ticker.as_ref().map(|ticker| {
-                    ticker.chunk(|progress, elapsed| {
-                        log::debug!(
-                            "[STAGE] row-kernel cache (all) progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
-                            progress.min(n),
-                            n,
-                            100.0 * progress.min(n) as f64 / n.max(1) as f64,
-                            elapsed,
-                            rayon::current_num_threads(),
-                        );
-                    })
-                });
-                for row in start..end {
-                    let out = kern.row_kernel(row)?;
-                    if let Some(block_progress) = block_progress.as_mut() {
-                        block_progress.advance(1);
-                    }
-                    chunk.push(out);
+    nll.par_chunks_mut(block_rows)
+        .zip(gradients.par_chunks_mut(block_rows))
+        .zip(hessians.par_chunks_mut(block_rows))
+        .enumerate()
+        .try_for_each(|(block, ((nll, gradients), hessians))| {
+            let mut block_progress = progress_ticker.as_ref().map(|ticker| {
+                ticker.chunk(|progress, elapsed| {
+                    log::debug!(
+                        "[STAGE] row-kernel cache (all) progress={}/{} ({:.1}%) elapsed={:.1}s threads={}",
+                        progress.min(n),
+                        n,
+                        100.0 * progress.min(n) as f64 / n.max(1) as f64,
+                        elapsed,
+                        rayon::current_num_threads(),
+                    );
+                })
+            });
+            for (local, ((nll, gradient), hessian)) in
+                nll.iter_mut().zip(gradients).zip(hessians).enumerate()
+            {
+                (*nll, *gradient, *hessian) = kern.row_kernel(block * block_rows + local)?;
+                if let Some(block_progress) = block_progress.as_mut() {
+                    block_progress.advance(1);
                 }
-                Ok(chunk)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-    for (block_idx, chunk) in evaluated_chunks.into_iter().enumerate() {
-        let start = block_idx * block_rows;
-        for (local, (l, g, h)) in chunk.into_iter().enumerate() {
-            let i = start + local;
-            nll[i] = l;
-            gradients[i] = g;
-            hessians[i] = h;
-        }
-    }
-    Ok(())
+            }
+            Ok(())
+        })
 }
 
 /// Every row's `(nll, gradient, Hessian)` through the per-row loop

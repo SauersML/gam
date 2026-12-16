@@ -16,9 +16,9 @@ use super::*;
 
 use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
-    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_derivatives_in_slot,
-    anchor_taylor_in_slot, linear_cell_tail_is_representable, smaller_tail_log_target,
-    solve_anchor, solve_log_tail_root, sum_denested_cells_in_log_space,
+    AnchorGridOwned, AnchorTaylor, CalibrationTail, CalibrationUnit, anchor_taylor_in_slot,
+    linear_cell_tail_is_representable, smaller_tail_log_target, solve_anchor, solve_anchor_in_slot,
+    solve_log_tail_root, sum_denested_cells_in_log_space,
 };
 
 /// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
@@ -161,24 +161,21 @@ impl BernoulliMarginalSlopeFamily {
         measure_weights: &[f64],
     ) -> Result<f64, String> {
         // The intercept is the anchoring equation's root at the OBSERVED slope
-        // (gam#2926). On the fit's law it is solved in the row's root slot and
-        // differentiated once, so the next iterate of the row starts from this
-        // root carried along its first derivatives instead of from the closed
-        // form (gam#2943 part 3(iii)).
+        // (gam#2926), on the fit's law read from the row's root slot.
         let observed_slope = rigid_observed_slope(slope, self.probit_frailty_scale());
         match self
             .intercept_warm_starts
             .as_ref()
             .and_then(|cache| cache.anchor_law.as_ref())
         {
-            Some(law) => anchor_derivatives_in_slot(
+            Some(law) => solve_anchor_in_slot(
                 marginal.q,
                 observed_slope,
                 law.row_context(row, nodes)?,
                 row,
                 0,
             )
-            .map(|derivatives| derivatives.alpha),
+            .map(|root| root.alpha),
             None => {
                 let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
                 solve_anchor(marginal.q, observed_slope, grid.view())
@@ -525,8 +522,7 @@ impl BernoulliMarginalSlopeFamily {
             )?,
             None => {
                 let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
-                let alpha = solve_anchor(marginal.q, observed_slope_value, grid.view())?;
-                AnchorTaylor::at(alpha, marginal.q, observed_slope_value, grid.view())?
+                AnchorTaylor::solve(marginal.q, observed_slope_value, grid.view())?
             }
         };
         let q_jet = m_jet.compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
