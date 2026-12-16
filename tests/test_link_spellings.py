@@ -93,8 +93,8 @@ def test_a_spelling_that_cannot_be_followed_is_refused(data, formula, options, w
 
 
 def test_every_spelling_of_a_link_gives_the_same_fit(data):
-    def fit(link, **options):
-        model = gamfit.fit(data, f"y ~ x + link(type={link})", family="binomial", **options)
+    def fit(spelling, **options):
+        model = gamfit.fit(data, f"y ~ x + link(type={spelling})", family="binomial", **options)
         return np.asarray(model.predict(data), dtype=float), model.summary().deviance
 
     fixed, deviance = fit("probit")

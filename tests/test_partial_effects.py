@@ -78,9 +78,13 @@ def test_an_effect_is_the_block_of_its_term(data, model, term):
         blocks.append(_block(model, term, {**others, **swept}))
     np.testing.assert_array_equal(blocks[0][0], blocks[1][0])
     _assert_effect(effect, *blocks[0])
-    # A straight line has one coefficient, so all its points are off together.
+    # Points that are off together need no wider band: those of a line, which has one coefficient,
+    # and the levels of a group, which share the error of the intercept.
+    columns, _, covariance = blocks[0]
+    correlation = columns @ covariance @ columns.T / np.outer(effect.se, effect.se)
     wider = effect.simultaneous_critical > 1.04 * effect.pointwise_critical
-    assert wider == (term != "v")
+    assert wider == (correlation.min() < 0.9), correlation.min()
+    assert wider or term in ("v", "g")
     for name, values in swept.items():
         if name != "g":
             ends = [data[name].min(), data[name].max()]

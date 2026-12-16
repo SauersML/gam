@@ -108,7 +108,7 @@ def test_a_new_level_has_its_prior_mean_and_changes_nothing_else(model, tmp_path
         ("nowhere", "delta", None, "nowhere"),
         ("g", "alpha", None, "alpha"),
         ("g", "delta", {"mean": [0.0, 0.0]}, "prior"),
-        ("g", "delta", {"mean": float("nan")}, ""),
+        ("g", "delta", {"mean": float("nan")}, "mean must be finite"),
     ],
 )
 def test_an_extension_that_cannot_be_made_is_refused(model, term, level, prior, message):
