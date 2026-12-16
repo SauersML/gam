@@ -29,7 +29,7 @@ use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_survival,
 };
 use ndarray::{Array1, Array2};
@@ -244,7 +244,7 @@ fn predict_at_training_rows(
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("saved survival marginal-slope prediction at the training rows")
 }
@@ -526,8 +526,8 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
         .expect("the saved K=2 model must carry its joint latent law");
     assert_eq!(law.score_dim, 2);
     assert_eq!(
-        payload.z_columns.as_deref(),
-        Some(&["z0".to_string(), "z1".to_string()][..]),
+        payload.z_columns,
+        ["z0", "z1"],
         "the saved K=2 model must name both score columns"
     );
 

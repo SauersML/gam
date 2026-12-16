@@ -1651,9 +1651,8 @@ fn refit_at(
 /// The full-conformal set of the REML re-selecting map at miscoverage `alpha`,
 /// with its certificate (see the module doc).
 ///
-/// `penalty_count` is the number of smoothing parameters the fit selected
-/// (`None` when a payload predates that field). Inputs are validated exactly
-/// as [`ExactGaussianFullConformal::new_with_uniform`] validates them.
+/// `penalty_count` is the number of smoothing parameters the fit selected.
+/// Inputs are validated exactly as [`ExactGaussianFullConformal::new_with_uniform`] validates them.
 ///
 /// `tie_uniform` is the smoothed p-value's `U` for this row; a prediction
 /// takes it from [`super::conformal_tie_uniform`] of the row's request position.
@@ -1662,7 +1661,7 @@ pub fn honest_full_conformal_with_uniform(
     y: &Array1<f64>,
     prior_weights: &Array1<f64>,
     s_lambda: &Array2<f64>,
-    penalty_count: Option<usize>,
+    penalty_count: usize,
     x_star: &Array1<f64>,
     alpha: f64,
     tie_uniform: f64,
@@ -1689,12 +1688,12 @@ pub fn honest_full_conformal_with_uniform(
         factorizations: 1,
         ..HonestConformalCost::default()
     };
-    let reason = match penalty_count {
-        None => Some(ConformalRefusal::UnknownPenaltyStructure),
-        Some(count) if count >= 2 => Some(ConformalRefusal::MultiPenalty),
-        _ => None,
+    let frozen_certificate = match penalty_count {
+        0 => Some(ConformalCertificate::ExactFrozen),
+        1 => None,
+        _ => Some(ConformalCertificate::Refused(ConformalRefusal::MultiPenalty)),
     };
-    if let Some(reason) = reason {
+    if let Some(certificate) = frozen_certificate {
         let engine = ExactGaussianFullConformal::new_with_uniform(
             x,
             y,
@@ -1703,22 +1702,7 @@ pub fn honest_full_conformal_with_uniform(
             x_star,
             tie_uniform,
         )?;
-        return frozen_answer(
-            engine,
-            ConformalCertificate::Refused(reason),
-            one_factorization,
-        );
-    }
-    if penalty_count == Some(0) {
-        let engine = ExactGaussianFullConformal::new_with_uniform(
-            x,
-            y,
-            prior_weights,
-            s_lambda,
-            x_star,
-            tie_uniform,
-        )?;
-        return frozen_answer(engine, ConformalCertificate::ExactFrozen, one_factorization);
+        return frozen_answer(engine, certificate, one_factorization);
     }
 
     let mut cost = HonestConformalCost {

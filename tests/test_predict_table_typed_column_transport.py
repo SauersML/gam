@@ -40,7 +40,6 @@ def test_predict_table_returns_ordered_float64_array_columns() -> None:
 
     assert isinstance(payload, dict)
     assert payload["point_column"] == "posterior_mean"
-    assert payload["point_shape"] == "estimand_explicit"
     columns = payload["columns"]
     assert list(columns) == [
         "linear_predictor_plugin",

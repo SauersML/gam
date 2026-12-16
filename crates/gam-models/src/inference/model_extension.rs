@@ -12,6 +12,7 @@ use crate::inference::model::{
     SchemaColumn,
 };
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
+use gam_solve::model_types::PosteriorCenter;
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -449,6 +450,9 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
+    if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
+        *shift = insert_array1(shift, index, 0.0);
+    }
     let block_idx = fit
         .blocks
         .iter()
@@ -694,6 +698,7 @@ mod unseen_level_prior_scale_tests {
             constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
+                posterior_center: Default::default(),
                 null_space_logdet: None,
                 null_space_dim: None,
                 survival_link_wiggle_knots: None,

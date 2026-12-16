@@ -27,8 +27,9 @@ of the root cause is caught even if those exact assertions drift:
   instead of silently substituting the conditional covariance;
 * the response-scale *credible band* — not merely ``std_error`` — widens under
   smoothing (the bounds consume the covariance-mode SE);
-* the rare-event Bernoulli observation band is genuinely informative
-  (``p(1−p)`` does not saturate ``[0, 1]`` for small ``p``); and
+* the rare-event Bernoulli observation band is the outcome's own equal-tailed
+  quantile pair, which holds 1 exactly when the event is likelier than the upper
+  tail; and
 * the observation columns appear for non-default links (probit, cloglog), since
   the dispatch gap was per-family, not per-link.
 """
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import gamfit
 
@@ -134,35 +136,26 @@ def test_mean_credible_band_widens_under_smoothing() -> None:
     )
 
 
-def test_rare_event_observation_band_is_informative() -> None:
-    # The substantive point of #811: for an imbalanced / rare-event binomial the
-    # Bernoulli observation band `p(1−p)` does NOT saturate the unit interval, so
-    # dropping it loses real information. Fit a small-p model and check the upper
-    # observation bound stays well below 1 while still bracketing the point.
+@pytest.mark.parametrize(("intercept", "upper"), [(-3.2, 1.0), (-5.5, 0.0)])
+def test_rare_event_observation_band_is_the_outcome_quantile(
+    intercept: float, upper: float
+) -> None:
+    # The outcome is 0 or 1, so the equal-tailed 95% band is [0, 1] exactly when
+    # P(Y = 1) exceeds the 2.5% upper tail and [0, 0] below it. The first model has
+    # p in 0.039-0.083: a band ending short of 1 would miss the event more often than
+    # its tail allows. The second has p in 0.004-0.009 and excludes the event.
     rng = np.random.default_rng(3)
     n = 4000
     x = rng.uniform(0.0, 1.0, n)
-    p = 1.0 / (1.0 + np.exp(-(-3.2 + 0.8 * x)))  # p ≈ 0.035–0.075
+    p = 1.0 / (1.0 + np.exp(-(intercept + 0.8 * x)))
     y = rng.binomial(1, p, n)
     model = gamfit.fit(pd.DataFrame({"y": y, "x": x}), "y ~ s(x)", family="binomial")
 
     out = model.predict(_grid(), interval=0.95, observation_interval=True)
     mean = np.asarray(out["posterior_mean"], dtype=float)
-    olo = np.asarray(out["observation_lower"], dtype=float)
-    ohi = np.asarray(out["observation_upper"], dtype=float)
-
-    tol = 1e-9
-    assert np.all(olo >= -tol) and np.all(ohi <= 1.0 + tol)
-    assert np.all(olo <= mean + tol) and np.all(ohi >= mean - tol)
-    # For p well below 0.5 the band must not be the trivial saturated [0, 1].
-    assert np.all(ohi < 0.9), f"rare-event observation band saturated to ~1: {ohi}"
-    # Observation band is never narrower than the mean credible band (it adds the
-    # non-negative p(1-p) observation-noise term on top of estimation variance).
-    obs_w = ohi - olo
-    mean_w = np.asarray(out["posterior_mean_upper"], dtype=float) - np.asarray(
-        out["posterior_mean_lower"], dtype=float
-    )
-    assert np.all(obs_w >= mean_w - 1e-7)
+    assert np.all((mean > 0.025) == (upper == 1.0)), mean
+    np.testing.assert_array_equal(np.asarray(out["observation_lower"], dtype=float), 0.0)
+    np.testing.assert_array_equal(np.asarray(out["observation_upper"], dtype=float), upper)
 
 
 def test_observation_interval_emitted_for_nondefault_links() -> None:

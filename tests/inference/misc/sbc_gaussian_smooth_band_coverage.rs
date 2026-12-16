@@ -33,9 +33,7 @@
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use gam_test_support::calibration::{CalibrationRng, audit_coverage};
 use ndarray::Array1;
 
@@ -128,7 +126,6 @@ fn confidence_band(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     };
     let design = standard.design.design.clone();
     let n = design.nrows();
-    let beta = standard.fit.beta.view();
     let offset = Array1::<f64>::zeros(n);
     let family = standard
         .fit
@@ -138,16 +135,23 @@ fn confidence_band(fit: &FitResult, level: f64) -> (Array1<f64>, Array1<f64>) {
     // Audit the core Vp confidence band: the central `η̂ ± z·se` band with the
     // optional predictor corrections off, so the gate measures the band's own
     // calibration — the Wood/Nychka `se.fit` band #1871 compares to INLA.
-    let options = PredictUncertaintyOptions {
-        confidence_level: level,
-        covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-        includeobservation_interval: false,
-        ..PredictUncertaintyOptions::default()
+    let options = BandRequest {
+        level,
+        covariance: InferenceCovarianceMode::SmoothingCorrected,
+        observation: false,
     };
     let result =
-        predict_gamwith_uncertainty(design, beta, offset.view(), family, &standard.fit, &options)
+        predict_gam_posterior(
+            design,
+            offset.view(),
+            &family,
+            &standard.fit,
+            Some(&options),
+            RowTerms::default(),
+        )
             .expect("gaussian uncertainty prediction");
-    (result.mean_lower, result.mean_upper)
+    let band = result.credible.expect("a credible band");
+    (band.lower, band.upper)
 }
 
 #[test]

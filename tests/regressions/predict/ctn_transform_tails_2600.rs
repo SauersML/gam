@@ -6,8 +6,7 @@
 //! gam#2600 removed the endpoint renormalizer, so the fitted CTN density is the
 //! most-likely-transformation density `φ(h)·h'` and the model's CDF is
 //! `F(y|x) = Φ(h(y|x))` on the whole real line. Nothing gave `h` anything to be
-//! out there. `ctn_response_bases_at` built the response basis from the shared
-//! I-spline evaluator, which SATURATES outside its knots (`I_k` constant, and
+//! out there. The response basis came from the shared I-spline evaluator, which SATURATES outside its knots (`I_k` constant, and
 //! gam#2695 zeroed `M_k` to match), so the entire exterior of the fitted
 //! transformation was
 //!
@@ -49,6 +48,7 @@
 //! Truth values are printed for context; the pass criteria are the four
 //! identities above.
 
+use gam::data::EncodedDataset;
 use gam::generative::sampleobservation_seeded_replicates;
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -57,8 +57,7 @@ use gam::predict::input::{
     build_transformation_normal_observed_scores, build_transformation_normal_quantile_grid,
 };
 use gam::predict::{
-    FittedModelPredictExt, InferenceCovarianceMode, PosteriorMeanOptions, SavedGenerativeInput,
-    generative_spec_for_saved_model,
+    generative_spec_for_saved_model, predict_transformation_normal,
 };
 use gam::probability::{normal_cdf, standard_normal_quantile};
 use gam::test_support::synthetic::SplitMixNormalRng;
@@ -74,6 +73,7 @@ const N: usize = 256;
 /// The fitted model plus what a caller needs to drive its replay paths.
 struct Fixture {
     model: FittedModel,
+    table: EncodedDataset,
     col_map: HashMap<String, usize>,
     y: Vec<f64>,
 }
@@ -106,7 +106,12 @@ fn fit_lognormal_ctn() -> Fixture {
         "the fixture must produce a transformation-normal model"
     );
     let col_map = dataset.column_map();
-    Fixture { model, col_map, y }
+    Fixture {
+        model,
+        table: dataset,
+        col_map,
+        y,
+    }
 }
 
 impl Fixture {
@@ -341,19 +346,12 @@ fn ctn_inverse_transform_draws_have_no_atoms_at_the_support_2600() {
     let n_rows = 64usize;
     let frame = fixture.frame(n_rows);
     let zero = Array1::<f64>::zeros(n_rows);
-    let spec = generative_spec_for_saved_model(
-        &fixture.model,
-        SavedGenerativeInput {
-            data: frame.view(),
-            col_map: &fixture.col_map,
-            training_headers: fixture.model.training_headers.as_ref(),
-            offset: &zero,
-            offset_noise: &zero,
-            noise_offset_supplied: false,
-            prior_weights: None,
-        },
-    )
-    .expect("a saved CTN model exposes its inverse-transform sampler");
+    let rows = EncodedDataset {
+        values: frame.clone(),
+        ..fixture.table.clone()
+    };
+    let spec = generative_spec_for_saved_model(&fixture.model, &rows)
+        .expect("a saved CTN model exposes its inverse-transform sampler");
 
     let grid = build_transformation_normal_quantile_grid(
         &fixture.model,
@@ -431,37 +429,14 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
         false,
     )
     .expect("CTN predict input");
-    let predictor = fixture
-        .model
-        .predictor()
-        .expect("a saved CTN model exposes a predictor");
 
     let mut previous: Option<(f64, f64)> = None;
     for &level in &[0.95_f64, 0.9995, 0.999_999] {
-        let result = predictor
-            .predict_posterior_mean(
-                &input,
-                fixture
-                    .model
-                    .unified()
-                    .expect("a saved CTN model carries a unified fit"),
-                &PosteriorMeanOptions {
-                    confidence_level: Some(level),
-                    covariance_mode: InferenceCovarianceMode::Conditional,
-                    include_observation_interval: true,
-                    extrapolation_variance: None,
-                    observation_prior_weights: None,
-                },
-            )
-            .expect("posterior-mean prediction with an observation band");
-        let lower = result
-            .observation_lower
-            .as_ref()
-            .expect("CTN reports a response-scale observation band")[0];
-        let upper = result
-            .observation_upper
-            .as_ref()
-            .expect("CTN reports a response-scale observation band")[0];
+        let band = predict_transformation_normal(&input, Some(level))
+            .expect("a prediction with an observation band")
+            .observation
+            .expect("CTN reports a response-scale observation band");
+        let (lower, upper) = (band.lower[0], band.upper[0]);
         // The band limits are posterior-predictive quantiles, `g(limit) = ±z` with
         // `g = ĥ/√(1 + s²)`, so the plug-in transform the production score path
         // reports sits at or past `±Φ⁻¹((1+level)/2)`: coefficient uncertainty only

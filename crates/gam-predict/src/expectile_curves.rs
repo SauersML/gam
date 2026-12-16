@@ -10,16 +10,19 @@
 use gam_models::inference::model::{FittedEstimator, FittedModel, expectile_curve_column_name};
 use gam_models::inference::predict_io::PredictInput;
 use gam_problem::EstimationError;
+use gam_solve::model_types::UnifiedFitResult;
 use ndarray::Array1;
 
-use crate::PredictableModel;
+use crate::Predictor;
+use crate::covariance::conditional_covariance;
 
 /// Posterior-mean curves `(column, values)` of a joint expectile fit, in
 /// increasing level order, or `None` for any other estimator. `posterior_mean`
 /// is the location block's posterior mean `E[μ(x)]` at the prediction rows.
 pub fn joint_expectile_curves(
     model: &FittedModel,
-    predictor: &dyn PredictableModel,
+    predictor: &dyn Predictor,
+    fit: &UnifiedFitResult,
     input: &PredictInput,
     posterior_mean: &Array1<f64>,
 ) -> Result<Option<Vec<(String, Array1<f64>)>>, EstimationError> {
@@ -30,13 +33,14 @@ pub fn joint_expectile_curves(
     else {
         return Ok(None);
     };
-    let sigma = predictor
-        .predict_posterior_mean_noise_scale(input)?
-        .ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "joint expectile prediction requires a model with a noise scale".to_string(),
-            )
-        })?;
+    let scale = predictor.fitted_scale().ok_or_else(|| {
+        EstimationError::InvalidInput(
+            "joint expectile prediction requires a model with a noise scale".to_string(),
+        )
+    })?;
+    let covariance =
+        conditional_covariance(fit, predictor.coefficients(), "joint expectile prediction")?;
+    let sigma = scale.scale_moments(input, &covariance)?.mean;
     if sigma.len() != posterior_mean.len() {
         return Err(EstimationError::InvalidInput(format!(
             "joint expectile prediction: {} noise-scale rows for {} location rows",

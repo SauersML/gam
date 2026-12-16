@@ -24,8 +24,6 @@ def main() -> None:
     penalty = gamfit.penalties.MechanismSparsityPenalty(
         [[0, 1], [2, 3]],
         weight=0.2,
-        n_eff=n,
-        target="t",
     )
     model = gamfit.fit(
         {"y": y},

@@ -6,6 +6,7 @@ use crate::topology_selection::{
     select_topology,
 };
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
+use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::saved_summary::saved_model_summary;
 use gam_solve::topology_formula::CandidateTopology;
 use gam_solve::{TopologySelectionScoreKind, TopologySelectionScoreScale};
@@ -43,13 +44,105 @@ fn sphere() -> CandidateTopology {
 }
 
 #[test]
-fn the_auto_formula_smooths_every_non_response_column() {
+fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     let dataset = angle_dataset(8);
-    let (formula, dim) = auto_topology_formula(&dataset, "y").expect("formula");
+    let config = FitConfig::default();
+    let formula = auto_topology_formula(&dataset, "y", &config).expect("formula");
     assert_eq!(formula, "y ~ s(theta, type=AUTO)");
-    assert_eq!(dim, 1);
-    assert!(auto_topology_formula(&dataset, "y ~ theta").is_err());
-    assert!(auto_topology_formula(&dataset, "missing").is_err());
+    assert!(auto_topology_formula(&dataset, "missing", &config).is_err());
+    let weighted = FitConfig {
+        weight_column: Some("theta".to_string()),
+        ..FitConfig::default()
+    };
+    let error = auto_topology_formula(&dataset, "y", &weighted).expect_err("no column is left");
+    assert!(error.contains("at least one column to smooth"), "{error}");
+}
+
+/// A name that is no plain identifier stays one column of the smooth.
+#[test]
+fn a_quoted_column_name_is_one_covariate_of_the_auto_formula() {
+    let headers = ["y value", "theta", "x, 2", "w", "o"].map(str::to_string).to_vec();
+    let records = (0..6)
+        .map(|row| {
+            csv::StringRecord::from(
+                (0..5).map(|column| format!("{}.5", row * (column + 1))).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let dataset = encode_recordswith_inferred_schema(headers, records).expect("encode");
+    let config = FitConfig {
+        weight_column: Some("w".to_string()),
+        offset_column: Some("o".to_string()),
+        ..FitConfig::default()
+    };
+    assert_eq!(
+        auto_topology_formula(&dataset, "y value", &config).expect("formula"),
+        "`y value` ~ s(theta, `x, 2`, type=AUTO)"
+    );
+}
+
+/// Unit weights change nothing about the fits, so naming a column of them must not change
+/// the race: the column is a weight, never a second coordinate of the smooth.
+#[test]
+fn a_unit_weight_column_leaves_the_race_as_it_was() {
+    let plain = angle_dataset(60);
+    let headers = vec!["y".to_string(), "theta".to_string(), "w".to_string()];
+    let records = plain
+        .values
+        .rows()
+        .into_iter()
+        .map(|row| {
+            csv::StringRecord::from(vec![
+                format!("{:.17e}", row[0]),
+                format!("{:.17e}", row[1]),
+                "1.0".to_string(),
+            ])
+        })
+        .collect();
+    let weighted = encode_recordswith_inferred_schema(headers, records).expect("encode");
+    let race = |dataset: &EncodedDataset, config_json: Option<&str>| {
+        let selection = select_topology(
+            dataset,
+            TopologySelectionRequest {
+                formula: "y",
+                candidates: vec![
+                    TopologyCandidate { name: "circle".to_string(), topology: circle() },
+                    TopologyCandidate {
+                        name: "circle_coarse".to_string(),
+                        topology: CandidateTopology::PeriodicSplineCurve {
+                            n_knots: 6,
+                            degree: 3,
+                            penalty_order: 2,
+                            double_penalty: None,
+                        },
+                    },
+                ],
+                source: TopologyCandidateSource::Explicit,
+                latent: None,
+                score_kind: TopologySelectionScoreKind::Reml,
+                score_scale: TopologySelectionScoreScale::Raw,
+                config_json,
+            },
+        )
+        .expect("the race runs");
+        assert!(selection.result.failed.is_empty(), "{:?}", selection.result.failed);
+        selection
+            .result
+            .ranked
+            .into_iter()
+            .map(|row| (row.name, row.score))
+            .collect::<Vec<_>>()
+    };
+    let unweighted = race(&plain, None);
+    let unit_weighted = race(&weighted, Some(r#"{"weights": "w"}"#));
+    assert_eq!(unweighted.len(), unit_weighted.len());
+    for ((name, score), (weighted_name, weighted_score)) in unweighted.iter().zip(&unit_weighted) {
+        assert_eq!(name, weighted_name);
+        assert!(
+            (score - weighted_score).abs() <= 1e-8 * score.abs().max(1.0),
+            "{name}: {score} without the weight column, {weighted_score} with it"
+        );
+    }
 }
 
 /// Every ranked candidate's evidence is read off its own fitted model's summary, and a

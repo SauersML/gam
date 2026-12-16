@@ -58,13 +58,12 @@
 
 use csv::StringRecord;
 use gam_linalg::matrix::DesignMatrix;
-use crate::standard::StandardPredictor;
-use crate::{PosteriorMeanOptions, PredictInput, PredictableModel};
+use crate::{RowTerms, predict_gam_posterior};
 use gam_terms::smooth::build_term_collection_design;
 use gam_test_support::reference::{
     Column, PairedFoldComparison, QualityPair, assert_paired_match_or_beat, run_python,
 };
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::LikelihoodSpec;
 use crate::test_support::init_parallelism;
 use gam_data::{encode_recordswith_inferred_schema, load_csvwith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
@@ -97,29 +96,20 @@ fn poisson_dev_unit(y: f64, mu: f64) -> f64 {
 
 /// gam's production count-mean estimate at `rows` design rows: the posterior
 /// mean `E[exp(η)]` under the fit's conditional Laplace posterior, through the
-/// same `StandardPredictor` the CLI and FFI dispatch to. The default point
+/// same prediction path as the CLI and FFI. The default point
 /// estimate is the posterior mean, never the plug-in `exp(Xβ̂)` (SPEC 3), so that
 /// is what is scored against the truth and the held-out counts.
 fn gam_posterior_mean_count(fit: &StandardFitResult, design: DesignMatrix, rows: usize) -> Vec<f64> {
-    let link = InverseLink::Standard(StandardLink::Log);
-    let predictor = StandardPredictor {
-        beta: fit.fit.beta.clone(),
-        family: LikelihoodSpec::new(ResponseFamily::Poisson, link.clone()),
-        link_kind: Some(link),
-        covariance: fit.fit.beta_covariance().cloned(),
-        link_wiggle: None,
-    };
-    let input = PredictInput {
+    let family = LikelihoodSpec::poisson_log();
+    let prediction = predict_gam_posterior(
         design,
-        offset: Array1::zeros(rows),
-        design_noise: None,
-        offset_noise: None,
-        auxiliary_scalar: None,
-        auxiliary_matrix: None,
-    };
-    let prediction = predictor
-        .predict_posterior_mean(&input, &fit.fit, &PosteriorMeanOptions::point_only())
-        .expect("gam posterior-mean count prediction");
+        Array1::zeros(rows).view(),
+        &family,
+        &fit.fit,
+        None,
+        RowTerms::default(),
+    )
+    .expect("gam posterior-mean count prediction");
     assert_eq!(prediction.mean.len(), rows, "posterior-mean row count mismatch");
     prediction.mean.to_vec()
 }

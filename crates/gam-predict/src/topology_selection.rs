@@ -1,10 +1,7 @@
 //! Select a topology by fitting every candidate and ranking their evidence (#2899 P10).
 //!
-//! Two front doors share this one owner:
-//! - response selection: `response ~ s(<every other column>, type=AUTO)`, each candidate
-//!   replacing the AUTO term ([`auto_topology_formula`]);
-//! - latent re-topologizing: a caller formula whose latent block is refitted on each
-//!   candidate manifold, with the AUTO term (if the formula has one) replaced as well.
+//! Each candidate replaces the formula's `s(..., type=AUTO)` term. When the fit has a
+//! latent block, that block is refitted on each candidate manifold as well.
 //!
 //! The candidate loop, the per-candidate formula and request, the fits, the evidence each
 //! fitted model publishes and the ranking all happen here. A front door describes the
@@ -12,7 +9,7 @@
 //! result.
 
 use gam_data::EncodedDataset;
-use gam_models::fit_orchestration::WorkflowError;
+use gam_models::fit_orchestration::{FitConfig, WorkflowError, fit_required_columns};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::saved_summary::saved_model_summary;
@@ -24,9 +21,11 @@ use gam_solve::{
     TopologyCandidateOutcome, TopologyCandidateSelectionResult, TopologySelectionScoreKind,
     TopologySelectionScoreScale, select_topology_candidate_lifecycle,
 };
+use gam_terms::inference::formula_dsl::{column_reference, parse_formula};
 
 /// One named topology candidate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TopologyCandidate {
     pub name: String,
     pub topology: CandidateTopology,
@@ -45,12 +44,14 @@ pub enum TopologyCandidateSource {
 
 /// What a selection fits.
 pub struct TopologySelectionRequest<'a> {
-    /// The formula; its `s(..., type=AUTO)` term, if any, is each candidate's to fill.
+    /// The formula; its `s(..., type=AUTO)` term, if any, is each candidate's to fill. A
+    /// response column name alone stands for `response ~ s(<columns>, type=AUTO)` over
+    /// every column that the fit does not already use.
     pub formula: &'a str,
     pub candidates: Vec<TopologyCandidate>,
     pub source: TopologyCandidateSource,
     /// The latent block each candidate retopologizes: its `manifold` becomes the
-    /// candidate's name. `None` for response selection.
+    /// candidate's name. `None` means the document's only latent, if it has one.
     pub latent: Option<&'a str>,
     pub score_kind: TopologySelectionScoreKind,
     pub score_scale: TopologySelectionScoreScale,
@@ -68,29 +69,32 @@ pub struct TopologySelection {
     pub fit_errors: Vec<(String, WorkflowError)>,
 }
 
-/// `response ~ s(<every other column>, type=AUTO)` over `dataset`, and the number of
-/// predictor columns.
-pub fn auto_topology_formula(dataset: &EncodedDataset, response: &str) -> Result<(String, usize), String> {
+/// `response ~ s(<columns>, type=AUTO)` over the columns of `dataset` that neither the
+/// response nor `config` (weights, offset, ...) reads, by the rule the automatic `.` term
+/// follows ([`fit_required_columns`]).
+pub(crate) fn auto_topology_formula(
+    dataset: &EncodedDataset,
+    response: &str,
+    config: &FitConfig,
+) -> Result<String, String> {
     let response = response.trim();
-    if response.contains('~') {
-        return Err("select_topology response must be a response column name".to_string());
-    }
     if !dataset.headers.iter().any(|name| name == response) {
         return Err(format!("response column {response:?} not found in data"));
     }
-    let features: Vec<&str> = dataset
+    let response = column_reference(response)?;
+    let parsed = parse_formula(&format!("{response} ~ 1")).map_err(|error| error.to_string())?;
+    let used = fit_required_columns(&parsed, &config.clone().resolve()?)
+        .map_err(|error| error.to_string())?;
+    let features = dataset
         .headers
         .iter()
-        .map(String::as_str)
-        .filter(|&name| name != response)
-        .collect();
+        .filter(|name| !used.contains(*name))
+        .map(|name| column_reference(name))
+        .collect::<Result<Vec<_>, _>>()?;
     if features.is_empty() {
-        return Err("plain-response select_topology needs at least one feature column".to_string());
+        return Err("topology selection needs at least one column to smooth".to_string());
     }
-    if dataset.values.nrows() == 0 {
-        return Err("select_topology data cannot be empty".to_string());
-    }
-    Ok((format!("{response} ~ s({}, type=AUTO)", features.join(", ")), features.len()))
+    Ok(format!("{response} ~ s({}, type=AUTO)", features.join(", ")))
 }
 
 fn failure(
@@ -178,8 +182,22 @@ pub fn select_topology(
         }
         _ => serde_json::Map::new(),
     };
+    let formula = if request.formula.contains('~') {
+        request.formula.to_string()
+    } else {
+        let config = gam_models::fit_request::parse_fit_config_json(request.config_json)?;
+        auto_topology_formula(dataset, request.formula, &config)?
+    };
+    let latents = document.get("latent_coordinates").and_then(serde_json::Value::as_object);
+    let latent = match (request.latent, latents) {
+        (None, Some(latents)) if latents.len() > 1 => {
+            return Err("topology selection has several latents; name the one to race".to_string());
+        }
+        (None, Some(latents)) => latents.keys().next().map(String::as_str),
+        (latent, _) => latent,
+    };
     let n_obs = dataset.values.nrows();
-    if let Some(latent) = request.latent {
+    if let Some(latent) = latent {
         let rows = document
             .get("latent_coordinates")
             .and_then(|latents| latents.get(latent))
@@ -192,16 +210,16 @@ pub fn select_topology(
             ));
         }
     }
-    let auto = has_auto_smooth_term(request.formula)?;
+    let auto = has_auto_smooth_term(&formula)?;
     let assembled: Vec<(String, Result<String, String>)> = request
         .candidates
         .into_iter()
         .filter_map(|candidate| {
             if !auto {
-                return Some((candidate.name, Ok(request.formula.to_string())));
+                return Some((candidate.name, Ok(formula.clone())));
             }
             match assemble_candidate_formula(
-                request.formula,
+                &formula,
                 &candidate.topology,
                 request.source == TopologyCandidateSource::Explicit,
             ) {
@@ -211,7 +229,7 @@ pub fn select_topology(
             }
         })
         .collect();
-    let minimum = if request.latent.is_some() { 1 } else { 2 };
+    let minimum = if latent.is_some() { 1 } else { 2 };
     if assembled.len() < minimum {
         return Err(match (request.source, minimum) {
             (TopologyCandidateSource::Defaults, 2) => {
@@ -227,7 +245,7 @@ pub fn select_topology(
     let mut fit_errors = Vec::new();
     for (name, formula) in assembled {
         let prepared = formula.and_then(|formula| {
-            let config_json = match request.latent {
+            let config_json = match latent {
                 Some(latent) => Some(retopologized_document(&document, latent, &name)?),
                 None => request.config_json.map(str::to_string),
             };

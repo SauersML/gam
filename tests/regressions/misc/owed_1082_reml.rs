@@ -20,9 +20,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{
-    PredictUncertaintyOptions, PredictUncertaintyResult, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, PosteriorPrediction, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use std::f64::consts::PI;
 
@@ -125,7 +123,7 @@ fn encode_xzy(x: &[f64], z: &[f64], y: &[f64]) -> gam::data::EncodedDataset {
 }
 
 /// Fit the Poisson tensor and predict through the production posterior API.
-fn fit_te_mean(x: &[f64], z: &[f64], y: &[f64]) -> (f64, PredictUncertaintyResult) {
+fn fit_te_mean(x: &[f64], z: &[f64], y: &[f64]) -> (f64, PosteriorPrediction) {
     let ds = encode_xzy(x, z, y);
     let col = ds.column_map();
     let x_idx = col["x"];
@@ -148,16 +146,20 @@ fn fit_te_mean(x: &[f64], z: &[f64], y: &[f64]) -> (f64, PredictUncertaintyResul
     let design =
         build_term_collection_design(grid.view(), &fit.resolvedspec).expect("rebuild te design");
     let offset = Array1::zeros(n);
-    let prediction = predict_gamwith_uncertainty(
+    let prediction = predict_gam_posterior(
         design.design,
-        fit.fit.beta.view(),
         offset.view(),
-        LikelihoodSpec::new(
+        &LikelihoodSpec::new(
             ResponseFamily::Poisson,
             InverseLink::Standard(StandardLink::Log),
         ),
         &fit.fit,
-        &PredictUncertaintyOptions::default(),
+        Some(&BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::SmoothingCorrected,
+            observation: false,
+        }),
+        RowTerms::default(),
     )
     .expect("posterior-mean Poisson tensor prediction");
     (edf, prediction)
@@ -179,10 +181,11 @@ fn poisson_tensor_te_recovers_true_mean_surface_not_oversmoothed_1373() {
     let (gam_edf, prediction) = fit_te_mean(&x, &z, &y);
     let gam_mean = prediction.mean.to_vec();
     let gam_err = rmse(&gam_mean, &mu_true);
+    let mean_error = prediction.credible.expect("a credible band").standard_error;
     let mut covered = 0usize;
     let mut sum_z2 = 0.0;
     for i in 0..n {
-        let sd = prediction.mean_standard_error[i];
+        let sd = mean_error[i];
         assert!(
             sd.is_finite() && sd > 0.0,
             "finite positive mean uncertainty"

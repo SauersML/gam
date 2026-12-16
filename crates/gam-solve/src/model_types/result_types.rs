@@ -2041,12 +2041,28 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
+/// Where the posterior of the coefficients is centred. The published coefficients are the mode of a
+/// fit without inequality constraints, and under a curved link the mode of a skewed posterior is
+/// not its mean.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum PosteriorCenter {
+    /// At the published coefficients.
+    #[default]
+    AtCoefficients,
+    /// This far from the published coefficients.
+    Shifted(Array1<f64>),
+    /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
+    NotFound(String),
+}
+
 /// Post-fit artifacts needed by downstream diagnostics/inference without
 /// re-running PIRLS.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct FitArtifacts {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub pirls: Option<crate::pirls::PirlsResult>,
+    /// Read through [`UnifiedFitResult::posterior_shift`].
+    pub posterior_center: PosteriorCenter,
     #[serde(default)]
     pub null_space_logdet: Option<f64>,
     #[serde(default)]
@@ -2409,6 +2425,7 @@ impl std::fmt::Debug for FitArtifacts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FitArtifacts")
             .field("pirls", &self.pirls.as_ref().map(|_| "..."))
+            .field("posterior_center", &self.posterior_center)
             .field("null_space_logdet", &self.null_space_logdet)
             .field("null_space_dim", &self.null_space_dim)
             .field("null_deviance", &self.null_deviance)
@@ -4960,6 +4977,18 @@ impl UnifiedFitResult {
         Ok(())
     }
 
+    /// The centre of the posterior less the published coefficients, `None` where they are the
+    /// centre. A fit whose posterior has no centre refuses, with the reason.
+    pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
+        match &self.artifacts.posterior_center {
+            PosteriorCenter::AtCoefficients => Ok(None),
+            PosteriorCenter::Shifted(shift) => Ok(Some(shift)),
+            PosteriorCenter::NotFound(reason) => {
+                Err(EstimationError::InvalidInput(reason.clone()))
+            }
+        }
+    }
+
     pub fn try_from_parts(parts: UnifiedFitResultParts) -> Result<Self, EstimationError> {
         let convergence = FitConvergenceEvidence::try_from_parts(&parts)?;
         let UnifiedFitResultParts {
@@ -5038,6 +5067,16 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
+        if let PosteriorCenter::Shifted(shift) = &artifacts.posterior_center {
+            validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
+            if shift.len() != beta.len() {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
+                    shift.len(),
+                    beta.len()
+                );
+            }
+        }
         let block_lambdas = flatten_block_lambdas(&blocks);
         if block_lambdas != lambdas {
             bail_fit_result_invariant!("UnifiedFitResult top-level lambdas must match block lambdas concatenated in block order"
@@ -5924,6 +5963,9 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
+        if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
+            *shift = frame.t_full.dot(shift);
+        }
         lifted.covariance_conditional = self
             .covariance_conditional
             .as_ref()
@@ -6031,6 +6073,47 @@ impl UnifiedFitResult {
                     .as_ref()
                     .map(|geom| geom.penalized_hessian.as_array())
             })
+    }
+
+    /// The saved penalized precision of `coefficients` coefficients and, when it lives on the active
+    /// coordinates of `β = T·θ + a` (`FitGeometry`), the section `T` that lifts it: the covariance
+    /// of the coefficients is then `T·Cov(θ)·Tᵀ` (gam#1561).
+    pub fn coefficient_precision(
+        &self,
+        coefficients: usize,
+    ) -> Result<(&Array2<f64>, Option<&Array2<f64>>), String> {
+        let precision = self
+            .penalized_hessian()
+            .ok_or_else(|| "the fit saved no penalized precision".to_string())?;
+        let gauge = self
+            .geometry
+            .as_ref()
+            .map(|geometry| &geometry.coefficient_gauge)
+            .filter(|gauge| !gauge.is_identity());
+        let (active, lift) = match gauge {
+            Some(gauge) => {
+                gauge.validate()?;
+                if gauge.raw_total() != coefficients {
+                    return Err(format!(
+                        "the coefficient gauge lifts to {} coefficients instead of {coefficients}",
+                        gauge.raw_total()
+                    ));
+                }
+                (gauge.reduced_total(), Some(&gauge.t_full))
+            }
+            None => (coefficients, None),
+        };
+        if precision.dim() != (active, active) {
+            return Err(format!(
+                "the saved penalized precision is {}x{} for {active} active coefficients",
+                precision.nrows(),
+                precision.ncols()
+            ));
+        }
+        if precision.iter().all(|&value| value == 0.0) {
+            return Err("the saved penalized precision is zero".to_string());
+        }
+        Ok((precision, lift))
     }
 
     /// Smoothing-parameter uncertainty covariance contribution `J·Var(ρ)·Jᵀ`

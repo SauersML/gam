@@ -124,7 +124,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
     let parsed = parse_formula(&formula_text)?;
     if fit_config.ctn_stage1.is_some() || fit_config.frozen_ctn.is_some() {
         let out = args.out.as_ref().ok_or("CTN fitting requires --out")?;
-        let required = gam::inference::ctn::required_fit_columns(&formula_text, &fit_config)?;
+        let required = fit_required_columns(&parsed, &fit_config)?;
         let dataset = load_fit_dataset_with_roles(&args.data, &required.into_iter().collect::<Vec<_>>(), &parsed, false)?;
         let payload = gam::inference::model_payload_builders::fit_formula_to_payload(formula_text, &dataset, &fit_config)?;
         let model = SavedModel::from_payload(payload);
@@ -370,7 +370,6 @@ fn run_canonical_standard_fit(
                     dataset.headers.clone(),
                     dataset.feature_ranges(),
                 );
-                payload.weight_column = fit_config.weight_column.clone();
                 apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
                 write_payload_json(out, payload)?;
             }
@@ -596,48 +595,3 @@ pub(crate) fn validate_positive_optional_usize(
     }
     Ok::<(), _>(())
 }
-
-pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize> {
-    match &term.basis {
-        SmoothBasisSpec::ByVariable { inner, .. }
-        | SmoothBasisSpec::FactorSumToZero { inner, .. } => {
-            smooth_term_primary_column(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: term.name.clone(),
-                basis: (**inner).clone(),
-                shape: term.shape.clone(),
-                joint_null_rotation: None,
-            })
-        }
-        SmoothBasisSpec::BySmooth { smooth, .. } => smooth_term_primary_column(&SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: term.name.clone(),
-            basis: (**smooth).clone(),
-            shape: term.shape.clone(),
-            joint_null_rotation: None,
-        }),
-        SmoothBasisSpec::FactorSmooth { spec } => {
-            if spec.continuous_cols.len() == 1 {
-                Some(spec.continuous_cols[0])
-            } else {
-                None
-            }
-        }
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => Some(*feature_col),
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Sphere { feature_cols, .. }
-        | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. }
-        | SmoothBasisSpec::Pca { feature_cols, .. }
-        | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
-            if feature_cols.len() == 1 {
-                Some(feature_cols[0])
-            } else {
-                None
-            }
-        }
-    }
-}
-

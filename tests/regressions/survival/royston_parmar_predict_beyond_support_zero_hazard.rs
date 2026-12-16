@@ -48,7 +48,7 @@ use std::process::Command;
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::predict::{
-    SurvivalPredictRequest, SurvivalPredictionCovarianceMode, predict_survival,
+    SurvivalPredictRequest, InferenceCovarianceMode, predict_survival,
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
@@ -174,7 +174,7 @@ fn royston_parmar_saved_predict_at_grid_top_does_not_fail() {
     };
 
     // The core regression: predict must NOT abort with `eta_t=0` at the grid top.
-    let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
+    let result = predict_survival(request, InferenceCovarianceMode::Conditional)
         .expect("RP saved predict must succeed at the default grid top (#1564)");
 
     assert_eq!(
@@ -268,7 +268,7 @@ fn royston_parmar_saved_predict_at_grid_top_does_not_fail() {
     };
     let stencil_result = predict_survival(
         stencil_request,
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("RP saved predict must succeed on the derivative stencil");
 

@@ -144,6 +144,20 @@ pub fn has_auto_smooth_term(formula: &str) -> Result<bool, String> {
     find_auto_smooth_call(formula).map(|span| span.is_some())
 }
 
+/// `formula` with its AUTO term written as a plain smooth of the same columns.
+pub fn without_auto_type(formula: &str) -> Result<String, String> {
+    let Some(span) = find_auto_smooth_call(formula)? else {
+        return Ok(formula.to_string());
+    };
+    let (variables, options, _) = auto_call_parts(&formula[span.start..span.end])?;
+    Ok(format!(
+        "{}s({}){}",
+        &formula[..span.start],
+        [variables, options].concat().join(", "),
+        &formula[span.end..],
+    ))
+}
+
 fn find_auto_smooth_call(formula: &str) -> Result<Option<AutoSpan>, String> {
     let bytes = formula.as_bytes();
     let mut idx = 0usize;
@@ -175,6 +189,13 @@ fn find_smooth_call(formula: &str, from: usize) -> Option<usize> {
         // boundary), matching the Python `\b` semantics.
         let start = i;
         let ch = bytes[i];
+        if is_quote(ch) {
+            // A quoted column name or option value holds no call.
+            i = formula[i + 1..]
+                .find(char::from(ch))
+                .map_or(bytes.len(), |close| i + 1 + close + 1);
+            continue;
+        }
         if !is_alpha(ch) {
             i += 1;
             continue;
@@ -227,7 +248,7 @@ fn matching_paren(text: &str, open_paren: usize) -> Result<usize, String> {
             if ch == q {
                 quote = None;
             }
-        } else if ch == b'\'' || ch == b'"' {
+        } else if is_quote(ch) {
             quote = Some(ch);
         } else if ch == b'(' {
             depth += 1;
@@ -253,7 +274,7 @@ fn split_top_level_args(arg_text: &str) -> Vec<String> {
             if ch == q {
                 quote = None;
             }
-        } else if ch == b'\'' || ch == b'"' {
+        } else if is_quote(ch) {
             quote = Some(ch);
         } else if matches!(ch, b'(' | b'[' | b'{') {
             depth += 1;
@@ -313,7 +334,7 @@ fn named_arg_key(arg: &str) -> Option<String> {
             if ch == q {
                 quote = None;
             }
-        } else if ch == b'\'' || ch == b'"' {
+        } else if is_quote(ch) {
             quote = Some(ch);
         } else if matches!(ch, b'(' | b'[' | b'{') {
             depth += 1;
@@ -327,67 +348,18 @@ fn named_arg_key(arg: &str) -> Option<String> {
 }
 
 fn contains_type_auto(term: &str) -> bool {
-    // Match the Python regex \btype\s*=\s*(['"]?)AUTO\1(?=\s*(?:,|\)))
-    let bytes = term.as_bytes();
-    let lower = term.to_ascii_lowercase();
-    let needle = "type";
-    let mut search_from = 0usize;
-    while let Some(pos_rel) = lower[search_from..].find(needle) {
-        let pos = search_from + pos_rel;
-        // Word boundary before `type`.
-        if pos > 0 && is_ident_byte(bytes[pos - 1]) {
-            search_from = pos + needle.len();
-            continue;
-        }
-        // After `type`, allow optional whitespace, then `=`, then optional
-        // whitespace, then optional quote, then `AUTO`, then matching
-        // (optional) quote, then a lookahead at whitespace+`,` or `)`.
-        let mut j = pos + needle.len();
-        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-            j += 1;
-        }
-        if j >= bytes.len() || bytes[j] != b'=' {
-            search_from = pos + needle.len();
-            continue;
-        }
-        j += 1;
-        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-            j += 1;
-        }
-        let quote = if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
-            let q = bytes[j];
-            j += 1;
-            Some(q)
-        } else {
-            None
-        };
-        // Compare AUTO case-insensitively.
-        if j + 4 > bytes.len() {
-            return false;
-        }
-        let auto = &term[j..j + 4];
-        if !auto.eq_ignore_ascii_case("AUTO") {
-            search_from = pos + needle.len();
-            continue;
-        }
-        j += 4;
-        if let Some(q) = quote {
-            if j >= bytes.len() || bytes[j] != q {
-                search_from = pos + needle.len();
-                continue;
-            }
-            j += 1;
-        }
-        let mut k = j;
-        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-            k += 1;
-        }
-        if k < bytes.len() && (bytes[k] == b',' || bytes[k] == b')') {
-            return true;
-        }
-        search_from = pos + needle.len();
-    }
-    false
+    let arguments = term.find('(').map_or("", |open| &term[open + 1..term.len() - 1]);
+    split_top_level_args(arguments).iter().any(|argument| {
+        named_arg_key(argument).as_deref() == Some("type")
+            && argument.split_once('=').is_some_and(|(_, value)| {
+                let value = value.trim_matches([' ', '\t']);
+                let name = ['\'', '"']
+                    .iter()
+                    .find_map(|&quote| value.strip_prefix(quote)?.strip_suffix(quote))
+                    .unwrap_or(value);
+                name.eq_ignore_ascii_case("AUTO")
+            })
+    })
 }
 
 fn topology_term(
@@ -587,6 +559,12 @@ fn python_repr_float(value: f64) -> String {
     text
 }
 
+/// Whether `ch` opens a quoted span: a string option value, or a backtick-quoted
+/// column name, whose commas, parentheses and `=` are part of the name.
+fn is_quote(ch: u8) -> bool {
+    matches!(ch, b'\'' | b'"' | b'`')
+}
+
 fn is_alpha(ch: u8) -> bool {
     ch.is_ascii_alphabetic() || ch == b'_'
 }
@@ -734,6 +712,25 @@ mod tests {
         };
         let err = assemble_candidate_formula("y ~ s(t, k=8)", &candidate, true).unwrap_err();
         assert!(err.contains("type=AUTO"));
+    }
+
+    #[test]
+    fn a_quoted_column_name_is_one_covariate() {
+        let candidate = CandidateTopology::PeriodicSplineCurve {
+            n_knots: 20,
+            degree: 3,
+            penalty_order: 2,
+            double_penalty: None,
+        };
+        for name in ["`a, b`", "`s (x)`", "`type=AUTO, k=3`", "`it's`", "`h\u{f6}he`"] {
+            let formula = format!("{name} ~ s({name}, type=AUTO)");
+            let out = assemble_candidate_formula(&formula, &candidate, true)
+                .unwrap()
+                .expect("one covariate fits a curve");
+            assert!(out.starts_with(&format!("{name} ~ s({name}, ")), "{out}");
+            assert!(!out.ends_with("type=AUTO)"), "{out}");
+            assert!(!has_auto_smooth_term(&format!("{name} ~ s({name}, k=8)")).unwrap());
+        }
     }
 
     /// The AUTO presence test and the assembler read one scan. Each formula

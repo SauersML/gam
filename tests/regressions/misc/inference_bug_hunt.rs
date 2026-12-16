@@ -3,7 +3,7 @@ use gam::inference::dispersion_cov::{PhiScaledCovariance, UnscaledPrecision};
 use gam::inference::probability::{
     normal_cdf, normal_logcdf, normal_pdf, signed_probit_logcdf_and_mills_ratio,
 };
-use gam_predict::linalg::{PredictionCovarianceBackend, rowwise_local_covariances};
+use gam_predict::linalg::{PredictionCovarianceBackend, rowwise_covariances};
 use ndarray::{Array2, array};
 
 #[test]
@@ -76,18 +76,18 @@ fn dispersion_newtypes_round_trip_without_scale_drift() {
 }
 
 #[test]
-fn prediction_linalg_rowwise_local_covariances_are_symmetric_spd_per_row() {
+fn prediction_linalg_rowwise_covariances_are_symmetric_spd_per_row() {
     let covariance = array![[2.0, 0.2], [0.2, 1.0]];
-    let backend = PredictionCovarianceBackend::from_dense(covariance.view());
+    let backend = PredictionCovarianceBackend::from_dense(&covariance);
     let g0 = array![[1.0, 0.5], [0.7, 1.1]];
     let g1 = array![[0.3, 1.2], [1.4, 0.2]];
-    let out = rowwise_local_covariances(&backend, 2, 2, |rows| {
-        Ok(vec![
-            g0.slice(ndarray::s![rows.clone(), ..]).to_owned(),
-            g1.slice(ndarray::s![rows, ..]).to_owned(),
-        ])
-    })
-    .expect("local covariances should compute");
+    let [out] = <[_; 1]>::try_from(
+        rowwise_covariances(&[&backend], 2, |rows| {
+            Ok([&g0, &g1].map(|g| g.slice(ndarray::s![rows.clone(), ..]).to_owned()))
+        })
+        .expect("local covariances should compute"),
+    )
+    .expect("one covariance");
     for i in 0..2 {
         let a = out[0][0][i];
         let b = out[0][1][i];

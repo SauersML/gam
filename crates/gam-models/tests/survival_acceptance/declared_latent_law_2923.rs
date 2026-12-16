@@ -28,7 +28,7 @@ use gam_models::fit_orchestration::{DeclaredLatentLaw, FitConfig, FitResult, fit
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
     predict_survival,
 };
 use ndarray::Array1;
@@ -707,7 +707,7 @@ fn declared_law_is_persisted_and_replayed_at_prediction_2923() {
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        SurvivalPredictionCovarianceMode::Conditional,
+        InferenceCovarianceMode::Conditional,
     )
     .expect("saved survival marginal-slope prediction at the training rows");
 
@@ -842,7 +842,7 @@ fn many_atom_declared_law_is_compressed_persisted_and_replayed_bitwise_2928() {
                 with_uncertainty: false,
                 estimand: SurvivalPredictEstimand::Plugin,
             },
-            SurvivalPredictionCovarianceMode::Conditional,
+            InferenceCovarianceMode::Conditional,
         )
         .expect("survival marginal-slope prediction at the training rows")
     };

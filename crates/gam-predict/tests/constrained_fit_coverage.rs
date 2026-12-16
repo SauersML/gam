@@ -18,7 +18,7 @@
 
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
-use gam_predict::{InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use gam_test_support::calibration::{CalibrationRng, audit_replicate_coverage};
 use ndarray::Array1;
 
@@ -102,18 +102,18 @@ fn fitted(formula: &str, data: &EncodedDataset) -> StandardFitResult {
 fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> [Array1<f64>; 3] {
     let design = fit.design.design.clone();
     let offset = Array1::zeros(design.nrows());
-    let options = PredictUncertaintyOptions {
-        confidence_level: LEVEL,
-        covariance_mode: mode,
-        includeobservation_interval: false,
-        ..PredictUncertaintyOptions::default()
+    let request = BandRequest {
+        level: LEVEL,
+        covariance: mode,
+        observation: false,
     };
     let fit = &fit.fit;
     let family = fit.likelihood_family.clone().expect("the fit names its family");
-    let predicted =
-        predict_gamwith_uncertainty(design, fit.beta.view(), offset.view(), family, fit, &options)
-            .expect("an interval at the fitted rows");
-    [predicted.mean_lower, predicted.mean_upper, predicted.mean]
+    let terms = RowTerms::default();
+    let band = predict_gam_posterior(design, offset.view(), &family, fit, Some(&request), terms)
+        .expect("a prediction at the fitted rows");
+    let bounds = band.credible.expect("its band");
+    [bounds.lower, bounds.upper, band.mean]
 }
 
 /// Audit the share of the first `points` rows whose interval holds the truth, dataset by dataset.

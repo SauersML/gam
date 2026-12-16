@@ -30,55 +30,6 @@ _SMOOTH_TERM_COLUMNS: tuple[str, ...] = (
     "lambdas",
 )
 
-# Canonical schema mirrors ``SummaryPayload`` in
-# ``crates/gam-models/src/inference/saved_summary.rs``. Adding a new field on the
-# Rust side that should be a typed Summary attribute means adding it here too;
-# unknown keys land in :attr:`Summary.extras` rather than silently going
-# missing.
-_SUMMARY_FIELDS: tuple[str, ...] = (
-    "formula",
-    "family_name",
-    "link",
-    "model_class",
-    "n_obs",
-    "deviance",
-    "null_deviance",
-    "deviance_explained",
-    "adjusted_r_squared",
-    "deviance_explained_unavailable",
-    "scale",
-    "log_likelihood",
-    "reml_score",
-    "raw_reml_score",
-    "reml_score_unavailable",
-    "null_dim",
-    "edf_total",
-    "edf_rank_bound",
-    "aic_conditional",
-    "edf_corrected",
-    "aic_corrected",
-    "scale_dof",
-    "aic_corrected_unavailable",
-    "lambdas",
-    "coefficients",
-    "parametric_statistic",
-    "parametric_terms",
-    "parametric_terms_unavailable",
-    "smooth_terms",
-    "smooth_terms_unavailable",
-    "curvature_estimands",
-    "basis_checks",
-    "covariance_kind",
-    "covariance",
-    "coefficient_se_source",
-    "group_metadata",
-    "deployment_extensions",
-    "convergence",
-    "notes",
-    "text",
-)
-
-
 class _ColumnarCoefficientRecords(Sequence[Mapping[str, Any]]):
     """Lazy record view over typed posterior coefficient columns.
 
@@ -97,24 +48,6 @@ class _ColumnarCoefficientRecords(Sequence[Mapping[str, Any]]):
         std_errors: Any,
         intervals: Any,
     ) -> None:
-        count = len(names)
-        if getattr(estimates, "ndim", None) != 1 or len(estimates) != count:
-            raise ValueError(
-                "posterior_mean must be a one-dimensional array with one "
-                f"value per coefficient; got shape {getattr(estimates, 'shape', None)} "
-                f"for {count} coefficients"
-            )
-        if getattr(std_errors, "ndim", None) != 1 or len(std_errors) != count:
-            raise ValueError(
-                "posterior_std must be a one-dimensional array with one "
-                f"value per coefficient; got shape {getattr(std_errors, 'shape', None)} "
-                f"for {count} coefficients"
-            )
-        if getattr(intervals, "ndim", None) != 2 or tuple(intervals.shape) != (count, 2):
-            raise ValueError(
-                "posterior credible intervals must have shape "
-                f"({count}, 2); got {getattr(intervals, 'shape', None)}"
-            )
         self._names = names
         self._estimates = estimates
         self._std_errors = std_errors
@@ -506,9 +439,7 @@ class Summary:
     def from_dict(cls, payload: Mapping[str, Any]) -> "Summary":
         """Build a :class:`Summary` from a raw payload mapping.
 
-        Known keys (see :data:`_SUMMARY_FIELDS`) become typed fields; any
-        unrecognised keys land on :attr:`extras` so forward-compat is
-        preserved without papering over breaking changes.
+        A key that is no field of the class lands in :attr:`extras`.
 
         Parameters
         ----------
@@ -530,9 +461,6 @@ class Summary:
         return cls(**known, extras=extras)
 
     # -- mapping-style accessors ------------------------------------------------
-    # Subscript / membership / iteration are provided so callers using the older
-    # dict-style API keep working through the schema migration. The canonical
-    # form remains attribute access.
 
     def __getitem__(self, key: str) -> Any:
         if key in _SUMMARY_FIELDS:
@@ -620,25 +548,7 @@ class Summary:
         return rust_module().summary_html(self.to_dict())
 
 
-def summary_field_names() -> tuple[str, ...]:
-    """Public accessor for the canonical Summary field names.
+#: A payload key that is no field lands in :attr:`Summary.extras`.
+_SUMMARY_FIELDS = tuple(f.name for f in fields(Summary) if f.name != "extras")
 
-    Used by ``Model.__str__`` and other call sites that want to walk the
-    schema without depending on the private constant.
-    """
-    return _SUMMARY_FIELDS
-
-
-__all__ = ["Summary", "summary_field_names"]
-
-
-# Sanity-check at import: dataclass fields must mirror _SUMMARY_FIELDS (plus
-# ``extras`` for the unknown-key bucket). If someone adds a typed field but
-# forgets to register it in _SUMMARY_FIELDS the from_dict path would silently
-# drop it; fail loudly instead.
-_declared = tuple(f.name for f in fields(Summary) if f.name != "extras")
-if _declared != _SUMMARY_FIELDS:
-    raise RuntimeError(
-        "Summary dataclass fields drifted from _SUMMARY_FIELDS: "
-        f"dataclass={_declared!r} canonical={_SUMMARY_FIELDS!r}"
-    )
+__all__ = ["Summary"]

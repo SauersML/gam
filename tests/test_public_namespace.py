@@ -48,8 +48,6 @@ SUBMODULES = {
     "geometry",
     "inference",
     "kernels",
-    "kernels_jax",
-    "kernels_torch",
     "manifolds",
     "penalties",
     "plot",
@@ -116,7 +114,7 @@ def test_removed_names_are_not_top_level(name: str) -> None:
 def test_each_name_has_one_public_home() -> None:
     assert gamfit.errors.GamfitError.__name__ == "GamfitError"
     assert gamfit.topology.Sphere is not gamfit.smooth.Sphere
-    for sub in SUBMODULES - {"sklearn", "kernels_jax", "kernels_torch"}:
+    for sub in SUBMODULES - {"sklearn"}:
         module = getattr(gamfit, sub)
         exported = getattr(module, "__all__", [])
         missing = [name for name in exported if not hasattr(module, name)]
@@ -126,7 +124,7 @@ def test_each_name_has_one_public_home() -> None:
 def test_import_gamfit_does_not_load_research_modules_or_matplotlib() -> None:
     code = (
         "import sys, gamfit\n"
-        "heavy = ['gamfit._select_topology', 'gamfit.plot', 'matplotlib', 'torch']\n"
+        "heavy = ['gamfit.topology', 'gamfit.plot', 'matplotlib', 'torch']\n"
         "print(','.join(m for m in heavy if m in sys.modules))\n"
     )
     out = subprocess.run(

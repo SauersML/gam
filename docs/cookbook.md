@@ -28,9 +28,8 @@ train = {"x": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
          "y": [1.2, 1.9, 3.1, 4.5, 5.2, 6.3, 7.1, 7.8, 8.0, 7.7, 7.2, 6.5]}
 
 v = gamfit.validate_formula(train, "y ~ s(x)")
-assert v.supported_by_python
-assert v["model_class"] == "standard"
-assert v["family_name"] == "Gaussian Identity"
+assert v.model_class == "standard"
+assert v.family_name == "Gaussian Identity"
 ```
 
 ## Mixed input shapes
@@ -351,12 +350,7 @@ df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c), "event": (t <= c).ast
 test_df = df.head(5)
 
 pred = gamfit.fit(df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-pred.write_survival_at_csv(
-    "surv.csv",
-    times=[1, 5, 10, 20, 50, 100],
-    people_chunk=50_000,
-    time_grid_chunk=64,
-)
+pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20, 50, 100])
 ```
 
 ## Calibrated marginal-slope pipeline

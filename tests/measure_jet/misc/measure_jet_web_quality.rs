@@ -41,7 +41,7 @@ use gam::inference::model::{FittedModel, FittedModelPayload};
 use gam::inference::model_payload_builders::{StandardPayloadInputs, assemble_standard_payload};
 use gam::matrix::LinearOperator;
 use gam::predict::input::build_predict_input_for_model;
-use gam::predict::interval_policy::{PredictionRequest, resolve_prediction_request};
+use gam::predict::{BandRequest, RowTerms, with_posterior};
 use gam::predict::{FittedModelPredictExt, InferenceCovarianceMode};
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
 use gam::{
@@ -626,8 +626,8 @@ fn measure_jet_web_quality_contracts() {
 
     // Contract 5b — the predict surfaces carry this producer. `gam predict
     // --uncertainty` and the Python `predict(interval=…)` both put
-    // `measure_jet_extrapolation_variance` over the RAW rows into the shared
-    // `PredictionRequest`, and `resolve_prediction_request` adds it to the band.
+    // `measure_jet_extrapolation_variance` over the RAW rows beside the shared
+    // posterior, which adds it to the band.
     // Every row's band must widen by exactly the priced variance. The priced
     // variance is the finite-support term plus the #2225 input term, so the row
     // far off the web must be priced more FINITE-SUPPORT ignorance than the
@@ -667,22 +667,23 @@ fn measure_jet_web_quality_contracts() {
         .expect("measure-jet extrapolation variance without σ_coord")
         .expect("the frozen measure-jet term prices its finite-support term at both rows");
     let band_se = |extrapolation_variance: Option<Array1<f64>>| -> Array1<f64> {
-        resolve_prediction_request(
-            &*predictor,
-            &input,
-            &predict_fit,
-            model.prediction_uses_posterior_mean(),
-            &PredictionRequest {
-                interval: Some(0.95),
-                covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
-                observation_interval: false,
-                observation_prior_weights: None,
-                extrapolation_variance,
-            },
-        )
-        .expect("interval prediction through the shared request")
-        .posterior_mean_standard_error
-        .expect("an interval request reports the response-scale standard error")
+        let bands = BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::SmoothingCorrected,
+            observation: false,
+        };
+        with_posterior(&*predictor, &predict_fit, Some(&bands), |posterior| {
+            let terms = RowTerms {
+                extrapolation_variance: extrapolation_variance.as_ref(),
+                ..RowTerms::default()
+            };
+            posterior.predict(&input, terms)
+        })
+        .and_then(|prediction| prediction)
+        .expect("interval prediction")
+        .credible
+        .expect("a credible band")
+        .standard_error
     };
     let with_term = band_se(Some(off_support.clone()));
     let without_term = band_se(None);

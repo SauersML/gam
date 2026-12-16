@@ -492,10 +492,7 @@ y ~ s(x, by=g, shape=monotone_increasing)           # every level of factor g
 Accepted spellings (case and hyphens are ignored): `none`;
 `monotone_increasing` (`monotonic_increasing`, `increasing`, `mono_inc`,
 `mpi`); `monotone_decreasing` (`monotonic_decreasing`, `decreasing`,
-`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`). From Python,
-`gamfit.fit(..., constraints={"s(x)": "monotone_increasing"})` rewrites the
-formula into the same `shape=` option; a Python list or tuple value becomes a
-bracketed list.
+`mono_dec`, `mpd`); `convex` (`cvx`); `concave` (`ccv`).
 
 The constraint is exact, not a penalty and not a check on a grid of points.
 The B-spline coefficients are written as `β = C·δ`, where `δ` holds

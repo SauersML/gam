@@ -35,9 +35,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -116,21 +114,20 @@ fn fit_negbin_theta_and_se(x: &[f64], y: &[f64]) -> (f64, f64) {
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gamwith_uncertainty(
+    let pred = predict_gam_posterior(
         dense,
-        fit.fit.beta.view(),
         offset.view(),
-        nb_log,
+        &nb_log,
         &fit.fit,
-        &PredictUncertaintyOptions {
-            confidence_level: 0.95,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            includeobservation_interval: false,
-            ..PredictUncertaintyOptions::default()
-        },
+        Some(&BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::Conditional,
+            observation: false,
+        }),
+        RowTerms::default(),
     )
     .expect("gam negbin eta-SE prediction");
-    let se = pred.eta_standard_error.to_vec();
+    let se = pred.credible.expect("a credible band").eta_standard_error.to_vec();
     let mean_se = se.iter().sum::<f64>() / se.len() as f64;
     (theta_hat, mean_se)
 }

@@ -22,10 +22,6 @@ from gamfit.sklearn import GAMClassifier, GAMRegressor
 matplotlib.use("Agg")
 
 
-class _SurvivalPredictionWithFailure(typing.Protocol):
-    def failure_at(self, times: typing.Any) -> typing.Any: ...
-
-
 class _ModelTermDiagnostics(typing.Protocol):
     def partial_dependence(
         self,
@@ -102,8 +98,6 @@ def test_build_info_reports_real_extension() -> None:
     info = gamfit.build_info()
     assert info["available"] is True
     assert info["module"] == "gamfit._rust"
-    assert "fit" in info["capabilities"]
-    assert "validate_formula" in info["capabilities"]
     # gam#3007: the build names its commit, so engines that share a version
     # string can be told apart. The tests run from a gam checkout.
     commit = info["commit"]
@@ -132,11 +126,10 @@ def test_validate_formula_reports_model_metadata() -> None:
     # metadata reporting for an identity-link Gaussian model.
     validation = gamfit.validate_formula(training_rows(), "y ~ x", family="gaussian")
 
-    assert validation["formula"] == "y ~ x"
-    assert validation["model_class"] == "standard"
-    assert validation["family_name"] == "Gaussian Identity"
-    assert validation["response_column"] == "y"
-    assert validation.supported_by_python is True
+    assert validation.formula == "y ~ x"
+    assert validation.model_class == "standard"
+    assert validation.family_name == "Gaussian Identity"
+    assert validation.response_column == "y"
 
 
 def test_fit_predict_summary_check_report_and_roundtrip(tmp_path: pathlib.Path) -> None:
@@ -953,393 +946,6 @@ def test_survival_marginal_slope_weibull_n3000_returns_under_60s() -> None:
     assert np.all((survival > 0.0) & (survival < 1.0))
 
 
-def test_survival_prediction_dense_surfaces_smoke() -> None:
-    """Survival predictions expose finite, monotone interpolated surfaces."""
-    times = np.array([45.0, 55.0, 65.0], dtype=float)
-    cumulative = np.array(
-        [
-            [0.05, 0.15, 0.32],
-            [0.02, 0.08, 0.18],
-        ],
-        dtype=float,
-    )
-    survival_surface = np.exp(-cumulative)
-    hazard_surface = np.array(
-        [
-            [0.004, 0.010, 0.017],
-            [0.002, 0.006, 0.010],
-        ],
-        dtype=float,
-    )
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=np.zeros((2, 1), dtype=float),
-        parameter_names=("linear_predictor",),
-        times=times,
-        hazard=hazard_surface,
-        survival=survival_surface,
-        cumulative_hazard=cumulative,
-    )
-    np.testing.assert_allclose(np.asarray(pred.cumulative_hazard, dtype=float), cumulative)
-    grid = np.array([45.0, 55.0, 65.0], dtype=float)
-
-    hazard = pred.hazard_at(grid)
-    assert hazard.shape == (2, grid.shape[0])
-    assert np.all(np.isfinite(hazard)), (
-        f"survival hazard contains non-finite values; min={np.nanmin(hazard)}, "
-        f"max={np.nanmax(hazard)}"
-    )
-    assert np.all(hazard > 0.0)
-
-    survival = pred.survival_at(grid)
-    assert survival.shape == (2, grid.shape[0])
-    assert np.all(np.isfinite(survival))
-    assert np.all((survival > 0.0) & (survival <= 1.0 + 1e-9)), (
-        f"survival outside (0,1]: min={float(survival.min())}, "
-        f"max={float(survival.max())}"
-    )
-    deltas = np.diff(survival, axis=1)
-    assert np.all(deltas <= 1e-9), (
-        "survival must be non-increasing in time; offending row indices: "
-        f"{np.argwhere(deltas > 1e-9)[:10].tolist()}"
-    )
-    failure_prediction = typing.cast(_SurvivalPredictionWithFailure, pred)
-    np.testing.assert_allclose(failure_prediction.failure_at(grid), 1.0 - survival)
-
-    cumhaz = pred.cumulative_hazard_at(grid)
-    assert cumhaz.shape == (2, grid.shape[0])
-    assert np.all(np.isfinite(cumhaz))
-    assert np.all(cumhaz >= -1e-8), (
-        "cumulative hazard must be non-negative everywhere; "
-        f"min={float(cumhaz.min())}"
-    )
-    cumhaz_deltas = np.diff(cumhaz, axis=1)
-    assert np.all(cumhaz_deltas >= -1e-8), (
-        "cumulative hazard must be non-decreasing in time; offending row indices: "
-        f"{np.argwhere(cumhaz_deltas < -1e-8)[:10].tolist()}"
-    )
-
-    query = np.array([50.0, 60.0], dtype=float)
-    query_survival = np.asarray(pred.survival_at(query), dtype=float)
-    max_abs_diff = float(np.max(np.abs(query_survival[1, :] - query_survival[0, :])))
-    assert max_abs_diff > 1e-3, (
-        "survival prediction rows should retain row-specific curves; "
-        f"max abs diff was {max_abs_diff:.2e}"
-    )
-    assert np.all(query_survival[1, :] > query_survival[0, :])
-
-
-def test_competing_risks_cif_matches_constant_hazard_closed_form() -> None:
-    disease_rates = np.array([0.12, 0.06], dtype=float)
-    death_rates = np.array([0.05, 0.02], dtype=float)
-    disease_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.log(disease_rates).reshape(-1, 1),
-        parameter_names=("log_hazard",),
-    )
-    death_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.log(death_rates).reshape(-1, 1),
-        parameter_names=("log_hazard",),
-    )
-    times = np.array([0.0, 2.0, 5.0, 10.0], dtype=float)
-
-    result = gamfit.competing_risks_cif(
-        {"disease": disease_pred, "death": death_pred},
-        times=times,
-    )
-
-    assert isinstance(result, gamfit.results.CompetingRisksCIF)
-    assert result.endpoint_names == ("disease", "death")
-    np.testing.assert_allclose(result.times, times)
-    assert result.cif.shape == (2, 2, times.size)
-    assert result.overall_survival.shape == (2, times.size)
-    total_rates = disease_rates + death_rates
-    expected_disease = (
-        disease_rates[:, None]
-        / total_rates[:, None]
-        * (1.0 - np.exp(-total_rates[:, None] * times.reshape(1, -1)))
-    )
-    expected_death = (
-        death_rates[:, None]
-        / total_rates[:, None]
-        * (1.0 - np.exp(-total_rates[:, None] * times.reshape(1, -1)))
-    )
-    np.testing.assert_allclose(result.cif[0], expected_disease, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(result.cif[1], expected_death, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(
-        result.cif.sum(axis=0),
-        1.0 - result.overall_survival,
-        rtol=1e-12,
-        atol=1e-12,
-    )
-    assert np.all(np.diff(result.cif, axis=2) >= -1e-12)
-
-
-def test_competing_risks_cif_validates_inputs() -> None:
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.array([[np.log(0.10)]], dtype=float),
-        parameter_names=("log_hazard",),
-    )
-    two_row_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.array([[np.log(0.10)], [np.log(0.20)]], dtype=float),
-        parameter_names=("log_hazard",),
-    )
-
-    with pytest.raises(ValueError, match="time grid"):
-        gamfit.competing_risks_cif([pred], times=[0.0, 1.0, 1.0])
-    with pytest.raises(ValueError, match="time grid"):
-        gamfit.competing_risks_cif([pred], times=[-1.0, 1.0])
-    with pytest.raises(ValueError, match="same \\(n_rows, n_times\\) shape"):
-        gamfit.competing_risks_cif([pred, two_row_pred], times=[0.0, 1.0])
-    with pytest.raises(ValueError, match="endpoint_names must match"):
-        gamfit.competing_risks_cif([pred, two_row_pred], times=[0.0, 1.0], endpoint_names=["one"])
-    with pytest.raises(ValueError, match="endpoint_names must be unique"):
-        gamfit.competing_risks_cif([pred, pred], times=[0.0, 1.0], endpoint_names=["same", "same"])
-    with pytest.raises(TypeError, match="SurvivalPrediction"):
-        gamfit.competing_risks_cif([typing.cast(typing.Any, object())], times=[0.0, 1.0])
-
-
-def test_competing_risks_cif_plateaus_and_probability_bounds() -> None:
-    times = np.array([0.0, 1.0, 3.0, 7.0, 12.0], dtype=float)
-    cumulative = np.array(
-        [
-            [[0.0, 0.2, 0.2, 0.5, 1.1], [0.0, 0.0, 0.4, 0.4, 0.9]],
-            [[0.0, 0.1, 0.3, 0.3, 0.7], [0.0, 0.2, 0.2, 0.8, 0.8]],
-            [[0.0, 0.0, 0.2, 0.6, 0.6], [0.0, 0.1, 0.5, 0.5, 1.5]],
-        ],
-        dtype=float,
-    )
-    preds = {
-        f"cause_{idx + 1}": gamfit.results.SurvivalPrediction(
-            model_class="survival",
-            parameters=np.zeros((2, 1), dtype=float),
-            parameter_names=("linear_predictor",),
-            times=times,
-            cumulative_hazard=cumulative[idx],
-            survival=np.exp(-cumulative[idx]),
-            hazard=np.zeros_like(cumulative[idx]),
-        )
-        for idx in range(3)
-    }
-
-    result = gamfit.competing_risks_cif(preds, times=times)
-
-    assert result.cif.shape == (3, 2, times.size)
-    np.testing.assert_allclose(result.cif.sum(axis=0), 1.0 - result.overall_survival, atol=1e-12)
-    assert np.all((result.cif >= 0.0) & (result.cif <= 1.0))
-    assert np.all((result.overall_survival >= 0.0) & (result.overall_survival <= 1.0))
-    assert np.all(np.diff(result.cif, axis=2) >= -1e-12)
-    assert result.cif[0, 0, 1] == pytest.approx(result.cif[0, 0, 2])
-
-
-def test_survival_prediction_write_csv_preserves_ids(tmp_path: pathlib.Path) -> None:
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival",
-        parameters=np.array([[np.log(0.10)], [np.log(0.20)]], dtype=float),
-        parameter_names=("log_hazard",),
-        id_column="person_id",
-        row_ids=("p0", "p1"),
-    )
-
-    out = pred.write_survival_at_csv(
-        tmp_path / "survival_ids.csv",
-        np.array([1.0, 2.0], dtype=float),
-        people_chunk=1,
-        time_grid_chunk=1,
-    )
-    text = pathlib.Path(out).read_text(encoding="utf-8").splitlines()
-
-    assert text[0] == "row,person_id,time,survival"
-    assert [line.split(",")[:2] for line in text[1:]] == [
-        ["0", "p0"],
-        ["0", "p0"],
-        ["1", "p1"],
-        ["1", "p1"],
-    ]
-    assert [float(line.split(",")[2]) for line in text[1:]] == [1.0, 2.0, 1.0, 2.0]
-    values = [float(line.split(",")[3]) for line in text[1:]]
-    assert values[1] < values[0]
-    assert values[3] < values[2]
-    assert values[2] < values[0]
-
-
-def test_survival_prediction_write_csv_matches_survival_at_at_extrapolation_edges(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The streaming CSV writer must equal ``survival_at`` on the FITTED-SURFACE
-    arm, including where the extrapolation law bites (issue #2154).
-
-    ``write_survival_at_csv`` is the streaming counterpart of ``survival_at``:
-    for the same fitted surface they must return byte-for-byte the same numbers.
-    The bug was Python->Rust drift on the extrapolation law -- the writer's arm
-    that reads a stored surface raised unconditionally, and the (now completed)
-    refactor threads the boundary law ``(left, right, inf) = (1.0, None, 0.0)``
-    plus clip ``(0.0, 1.0)`` from the ONE authoritative table so the two paths
-    cannot diverge. The other survival-CSV tests build predictions WITHOUT a
-    stored surface, so they only exercise the pure-Python fallback and never hit
-    this arm; this one supplies a surface and probes the three edges the law
-    governs:
-
-      * below the grid (``t < t_min``) -> ``S = 1`` (left asymptote), which here
-        differs from the nearest grid value (``S(t_min) = 0.9``), so a dropped
-        ``left_value`` would be caught;
-      * a FINITE time past the grid (``t > t_max``) -> flat-clamp to the last
-        fitted value (``right_value = None``), NOT the ``t->inf`` asymptote 0
-        (regressing to a hardcoded ``0.0`` right edge would be caught); and
-      * ``t = +inf`` -> the genuine asymptote ``S = 0`` (``inf_value``), distinct
-        from the finite flat-clamp, so a two-value unpack that dropped the third
-        ``inf_value`` field would be caught.
-    """
-    grid = np.array([1.0, 2.0, 3.0], dtype=float)
-    # Two rows with distinct, strictly decreasing survival curves. Crucially the
-    # first grid value is 0.9 (NOT 1.0) so the below-grid left asymptote (1.0) is
-    # numerically distinguishable from a nearest-endpoint fallback.
-    survival = np.array([[0.9, 0.5, 0.2], [0.8, 0.4, 0.1]], dtype=float)
-    cumulative = -np.log(survival)
-
-    query_times = np.array([0.5, 1.0, 1.5, 3.0, 10.0, np.inf], dtype=float)
-
-    def check(id_column: object, row_ids: object, header_prefix: list[str]) -> None:
-        pred = gamfit.results.SurvivalPrediction(
-            model_class="survival",
-            parameters=np.zeros((2, 1), dtype=float),
-            parameter_names=("linear_predictor",),
-            times=grid,
-            survival=survival,
-            cumulative_hazard=cumulative,
-            hazard=np.zeros_like(survival),
-            id_column=id_column,
-            row_ids=row_ids,
-        )
-
-        # Authoritative in-memory answer for the same surface + query times.
-        in_memory = np.asarray(pred.survival_at(query_times), dtype=float)
-        assert in_memory.shape == (2, query_times.size)
-
-        # Pin the extrapolation semantics independently of survival_at so a
-        # correlated regression in BOTH paths cannot hide.
-        # row0 below-grid -> 1.0; interior t=1.5 -> midpoint(0.9,0.5)=0.7;
-        # t=3.0 -> last node 0.2; finite t=10 past grid -> flat-clamp 0.2;
-        # t=+inf -> genuine asymptote 0.0.
-        np.testing.assert_allclose(in_memory[0], [1.0, 0.9, 0.7, 0.2, 0.2, 0.0])
-        np.testing.assert_allclose(in_memory[1], [1.0, 0.8, 0.6, 0.1, 0.1, 0.0])
-
-        out = pred.write_survival_at_csv(
-            tmp_path / f"edges_{header_prefix[-1]}.csv",
-            query_times,
-            people_chunk=1,
-            time_grid_chunk=2,
-        )
-        lines = pathlib.Path(out).read_text(encoding="utf-8").splitlines()
-        assert lines[0].split(",") == header_prefix + ["time", "survival"]
-        surv_idx = len(header_prefix) + 1
-        csv_values = np.array(
-            [float(line.split(",")[surv_idx]) for line in lines[1:]], dtype=float
-        )
-        # Row-major over (person, time): must equal the in-memory surface.
-        np.testing.assert_allclose(csv_values, in_memory.reshape(-1), atol=1e-12)
-
-    check(None, None, ["row"])
-    check("person_id", ("subject-a", "subject-b"), ["row", "person_id"])
-
-
-def test_survival_prediction_large_curves_auto_chunk_dense_output(tmp_path: pathlib.Path) -> None:
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=np.zeros((1_001, 1), dtype=float),
-        parameter_names=("linear_predictor",),
-    )
-    grid = np.linspace(0.0, 1000.0, 1000, dtype=float)
-
-    survival = np.asarray(pred.survival_at(grid), dtype=float)
-    assert survival.shape == (1_001, 1_000)
-    assert np.all(np.isfinite(survival))
-    assert survival[0, 0] == pytest.approx(1.0)
-    assert survival[0, 1] < survival[0, 0]
-
-    chunks = list(pred.survival_at_chunks(grid, people_chunk=500, time_grid_chunk=128))
-    assert chunks[0][2].shape == (500, 128)
-    assert chunks[-1][2].shape == (1, 104)
-    assembled = np.empty_like(survival)
-    for row_slice, time_slice, block in chunks:
-        assembled[row_slice, time_slice] = block
-    np.testing.assert_allclose(assembled, survival)
-
-    source_grid = np.array([0.0, 10.0, 20.0], dtype=float)
-    row_rates = np.linspace(0.01, 0.03, 1_001, dtype=float).reshape(-1, 1)
-    ffi_survival = np.exp(-row_rates * source_grid.reshape(1, -1))
-    ffi_pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=row_rates,
-        parameter_names=("rate",),
-        times=source_grid,
-        hazard=np.repeat(row_rates, source_grid.size, axis=1),
-        survival=ffi_survival,
-        cumulative_hazard=row_rates * source_grid.reshape(1, -1),
-    )
-    query_grid = np.linspace(0.0, 20.0, 1_000, dtype=float)
-
-    ffi_dense = np.asarray(ffi_pred.survival_at(query_grid), dtype=float)
-    assert ffi_dense.shape == (1_001, 1_000)
-    np.testing.assert_allclose(
-        ffi_dense[-1, :],
-        np.interp(query_grid, source_grid, ffi_survival[-1, :]),
-    )
-
-    ffi_chunks = list(
-        ffi_pred.survival_at_chunks(query_grid, people_chunk=500, time_grid_chunk=128)
-    )
-    assert ffi_chunks[0][2].shape == (500, 128)
-    assert ffi_chunks[-1][2].shape == (1, 104)
-    ffi_assembled = np.empty_like(ffi_dense)
-    for row_slice, time_slice, block in ffi_chunks:
-        ffi_assembled[row_slice, time_slice] = block
-    np.testing.assert_allclose(ffi_assembled, ffi_dense)
-
-    ffi_hazard = np.asarray(ffi_pred.hazard_at(query_grid), dtype=float)
-    assert ffi_hazard.shape == (1_001, 1_000)
-    np.testing.assert_allclose(ffi_hazard[:, 0], row_rates[:, 0])
-
-    ffi_cumulative = np.asarray(ffi_pred.cumulative_hazard_at(query_grid), dtype=float)
-    assert ffi_cumulative.shape == (1_001, 1_000)
-    np.testing.assert_allclose(ffi_cumulative[-1, :], row_rates[-1, 0] * query_grid)
-
-    single_time_hazard = np.asarray(pred.hazard_at(np.array([2.0], dtype=float)), dtype=float)
-    assert single_time_hazard.shape == (1_001, 1)
-    np.testing.assert_allclose(single_time_hazard, 1.0)
-
-    chunk_grid = np.array([1.0, 2.0], dtype=float)
-    cumhaz_chunks = list(
-        pred.cumulative_hazard_at_chunks(
-            chunk_grid,
-            people_chunk=500,
-            time_grid_chunk=1,
-        )
-    )
-    hazard_chunks = list(
-        pred.hazard_at_chunks(
-            chunk_grid,
-            people_chunk=500,
-            time_grid_chunk=1,
-        )
-    )
-    assert cumhaz_chunks[0][2].shape == (500, 1)
-    assert hazard_chunks[-1][2].shape == (1, 1)
-
-    out = pred.write_survival_at_csv(
-        tmp_path / "survival.csv",
-        np.array([1.0, 2.0], dtype=float),
-        people_chunk=500,
-        time_grid_chunk=1,
-    )
-    text = pathlib.Path(out).read_text(encoding="utf-8").splitlines()
-    assert text[0] == "row,time,survival"
-    assert len(text) == 1 + 1_001 * 2
-
-
 def _geometric_smoke_dataset(seed: int = 0, n: int = 200) -> pd.DataFrame:
     """Latents that cover the geometric-smooth formula surface.
 
@@ -1923,11 +1529,7 @@ def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> N
         "y": x ** 2 + 0.02 * rng.standard_normal(n),
     })
 
-    model = gamfit.fit(
-        frame,
-        "y ~ s(x)",
-        constraints={"s(x)": "monotone_increasing"},
-    )
+    model = gamfit.fit(frame, "y ~ s(x, shape=monotone_increasing)")
     fitted = np.asarray(model.predict(frame), dtype=float)
     assert fitted.shape == (n,)
     diffs = np.diff(fitted)
@@ -1965,7 +1567,7 @@ def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None
     y = 2.0 * x + rng.normal(0.0, 0.1, n)
     frame = pd.DataFrame({"y": y, "x": x})
 
-    model = gamfit.fit(frame, "y ~ s(x)", constraints={"s(x)": kind})
+    model = gamfit.fit(frame, f"y ~ s(x, shape={kind})")
     fitted = np.asarray(model.predict(frame), dtype=float)
     assert fitted.shape == (n,)
     assert np.all(np.isfinite(fitted)), (
@@ -2266,50 +1868,3 @@ def test_gamclassifier_score_is_accuracy_and_metrics_panel_is_sane() -> None:
     assert clf.score(X, y_ranked, sample_weight=weights) == float(
         clf.predict(X.iloc[:1])[0] == y_ranked[0]
     )
-
-
-def test_survival_prediction_concordance_recovers_known_ordering() -> None:
-    """`SurvivalPrediction.concordance` returns Harrell's C-index via the Rust
-    `survival_concordance` routine, with the default cumulative-hazard risk
-    score recovering a perfectly-ordered case."""
-    # Higher cumulative hazard => higher risk => should fail earlier. Build a
-    # prediction whose hazard ordering matches the observed failure ordering
-    # exactly, so the default risk score yields a perfect C-index of 1.0.
-    times = np.array([10.0, 20.0, 30.0], dtype=float)
-    cumulative = np.array(
-        [
-            [0.30, 0.60, 0.90],  # highest risk
-            [0.15, 0.30, 0.45],  # medium risk
-            [0.05, 0.10, 0.15],  # lowest risk
-        ],
-        dtype=float,
-    )
-    survival_surface = np.exp(-cumulative)
-    pred = gamfit.results.SurvivalPrediction(
-        model_class="survival marginal-slope",
-        parameters=np.zeros((3, 1), dtype=float),
-        parameter_names=("linear_predictor",),
-        times=times,
-        survival=survival_surface,
-        cumulative_hazard=cumulative,
-    )
-
-    # Observed failure times mirror the risk ranking: the highest-risk subject
-    # fails first. All are observed events.
-    event_times = np.array([5.0, 15.0, 25.0], dtype=float)
-    events = np.array([1.0, 1.0, 1.0], dtype=float)
-
-    c_index = pred.concordance(event_times, events)
-    assert c_index == 1.0, f"perfectly-ordered risk must give C-index 1.0; got {c_index}"
-
-    # Reversing the observed ordering inverts every comparable pair => 0.0.
-    reversed_times = np.array([25.0, 15.0, 5.0], dtype=float)
-    c_reversed = pred.concordance(reversed_times, events)
-    assert c_reversed == 0.0, f"anti-correlated ordering must give 0.0; got {c_reversed}"
-
-    # An explicit risk score is honoured verbatim; a constant score gives the
-    # chance C-index of 0.5 (every comparable pair is a tie).
-    c_tie = pred.concordance(
-        event_times, events, risk_score=np.ones(3, dtype=float)
-    )
-    assert c_tie == 0.5, f"constant risk score must give 0.5; got {c_tie}"

@@ -129,7 +129,7 @@ fn smooth_noise_formula_recovers_mean_on_homoscedastic_data_365() {
     // secondary defect in the issue was that the learned scale was unreachable.
     // A smooth `noise_formula="s(x)"` materializes a multi-column noise basis,
     // so the fitted Scale block must carry more than a lone intercept; this is
-    // the same coefficient block `predict_noise_scale` (and the FFI
+    // the same coefficient block the predicted `σ` (and the FFI
     // `noise_scale` column) reads to expose σ to callers.
     let scale_block =
         fit.fit.fit.block_by_role(BlockRole::Scale).expect(

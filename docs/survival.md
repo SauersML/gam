@@ -282,11 +282,9 @@ h = pred.hazard_at([1, 5, 10, 20])
 H = pred.cumulative_hazard_at([10, 20])
 ```
 
-Restricted mean survival time (RMST) is the area under the survival
-curve up to `tau`. In Python, evaluate `pred.survival_at(grid)` and
-integrate over the grid you choose; the Rust survival prediction result
-also carries a `restricted_mean_survival_time(tau)` helper for native
-callers.
+Restricted mean survival time is the area under the survival curve up to a
+horizon. `pred.columns["rmst"]` holds it for the horizon `pred.rmst_tau`, the
+last grid time; pass `time_grid=` to `predict` to choose another one.
 
 For dense surfaces on large cohorts use the chunked iterators or stream
 to CSV:
@@ -352,8 +350,7 @@ arrays are endpoint-stacked with shape `(K * n_rows, n_times)`;
 
 ## Uncertainty on the survival surface
 
-For location-scale survival, passing any `interval=...` produces
-delta-method standard errors:
+Pass `interval=` for a posterior interval of the survival curve:
 
 ```python
 import numpy as np
@@ -377,10 +374,7 @@ model = gamfit.fit(
 pred = model.predict(test_df, interval=0.95)
 
 S = pred.survival_at([1, 5, 10])
-se_S = pred.survival_se_at([1, 5, 10])
-
-upper = (S + 1.96 * se_S).clip(0.0, 1.0)
-lower = (S - 1.96 * se_S).clip(0.0, 1.0)
+lower, upper = pred.survival_interval_at([1, 5, 10])
 ```
 
 Joint competing-risks fits expose uncertainty for every cause-specific
@@ -411,24 +405,25 @@ pred = model.predict(
 
 pred.covariance_source  # "conditional"
 pred.cif_se
-pred.cif_band_refusal  # why the CIF carries no band; see below
+pred.cif_lower, pred.cif_upper  # central 95% interval
 pred.overall_survival_se
 ```
 
-The cumulative incidence carries no band: `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
-linear-predictor curve, so no central interval of its posterior law is derived, and
-`cif_band_refusal` gives that reason in place of `cif_lower`/`cif_upper`.
+Each band is the central interval of its surface's own posterior law, read off the coefficient
+posterior the point estimate integrates. `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
+curve, so its band evaluates that integral at each posterior node.
 
-The covariance request is strict. The default and `covariance_mode="smoothing"`
-require a saved smoothing-corrected covariance and raise when it is absent;
-they never substitute the conditional covariance. Current cause-specific fits
-save the complete joint conditional covariance, including cross-cause blocks,
-so their supported interval spelling is `covariance_mode="conditional"`.
+The default is the covariance the fit publishes: smoothing-corrected when it
+carries that matrix, conditional otherwise. Cause-specific fits carry the full
+joint conditional covariance, including cross-cause blocks, and no smoothing
+correction, so `covariance_mode="smoothing"` raises for them.
 
-Latent and latent-binary survival do not expose these surface intervals.
+Latent and latent-binary models predict the probability of each row's own window
+instead of surfaces; `interval=` adds its posterior standard error and central band.
 `Model.sample(...)` can draw posterior coefficients for supported saved
 survival models, but `PosteriorSamples.predict(...)` / `predict_draws(...)`
-are restricted to standard, non-link-wiggle GAMs; see
+refuse them, because their predictions are surfaces over time, whose bands
+`Model.predict(..., interval=...)` integrates itself; see
 [posterior-sampling.md](posterior-sampling.md).
 
 ## Example

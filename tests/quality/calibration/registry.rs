@@ -11,9 +11,8 @@
 //!   * **Membership** — every field classified `AuditedBy(t)` must name a
 //!     registered target (`assert_registry_covers_fields`).
 //!   * **Exhaustiveness** — the classification walk destructures each payload
-//!     struct with NO `..` rest pattern (`PredictUncertaintyResult`,
-//!     `PredictPosteriorMeanResult`) and matches
-//!     the covariance/interval mode enums with no wildcard, so adding a new field
+//!     struct with NO `..` rest pattern (`PosteriorPrediction` and its bands) and
+//!     matches the covariance/interval mode enums with no wildcard, so adding a new field
 //!     or mode fails to compile until it is classified here. That is what stops
 //!     the next recycled-SE (#1875) from shipping unaudited.
 //!
@@ -28,8 +27,7 @@ use gam::families::multinomial::{
 use gam::families::survival::predict::SurvivalPredictResult;
 use gam::terms::inference::smooth_test::SmoothTestResult;
 use gam_predict::{
-    InferenceCovarianceMode, PredictPosteriorMeanResult,
-    PredictUncertaintyResult,
+    CredibleBand, InferenceCovarianceMode, ObservationBand, PosteriorPrediction,
 };
 use gam_test_support::calibration::{
     AuditMode, CalibrationTarget, FieldAudit, SurfaceKind, assert_registry_covers_fields,
@@ -190,7 +188,7 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             guards: &[1891],
             audited_by: "sbc_survival_prediction_se_coverage \
                          (survival_posterior_mean_se_covers_true_survival_probability_at_nominal \
-                         + survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal)",
+                         + survival_location_scale_band_covers_true_survival_probability_at_nominal)",
         },
         // ---- Coefficient Wald/delta intervals -----------------------------
         CalibrationTarget {
@@ -201,24 +199,16 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
             audited_by: "quality::misc::quality_vs_statsmodels_negbin_coefficient_se",
         },
         // ---- ALO / LOO predictive standard errors (#1869) -----------------
-        // AloDiagnostics exposes two SEs (alo.rs:88/91): the Bayesian H⁻¹ SE and
-        // the frequentist sandwich SE. Both are validated against exact n-refit
+        // The posterior variance of each local coordinate is validated against exact n-refit
         // brute-force LOO (ground truth) — the strongest possible audit.
         CalibrationTarget {
-            name: "alo_se_bayes",
+            name: "alo_predictive_variance",
             kind: SurfaceKind::AloStandardError,
             mode: AuditMode::CoverageSweep,
             guards: &[1869],
             audited_by: "quality::families::quality_vs_loo_psis_gaussian_smooth \
                          + quality_vs_brute_force_loo_binomial_logit \
                          + quality_vs_brute_force_loo_poisson_log",
-        },
-        CalibrationTarget {
-            name: "alo_se_sandwich",
-            kind: SurfaceKind::AloStandardError,
-            mode: AuditMode::CoverageSweep,
-            guards: &[1869],
-            audited_by: "quality::families::quality_vs_scipy_sandwich_glm_gaussian",
         },
         // ---- Conformal predictive intervals -------------------------------
         CalibrationTarget {
@@ -291,8 +281,8 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
         // nothing forced it onto the registry. Registered here and given its own
         // real end-to-end coverage sweep.
         // The band this driver ACTUALLY publishes is the smoothing-corrected
-        // one whenever the fit retained a ρ-uncertainty correction, exactly as
-        // `PredictUncertaintyOptions::default()` does for every other family.
+        // one whenever the fit retained a ρ-uncertainty correction, as every
+        // other family's does.
         // It was registered as conditional-only because it WAS conditional-only:
         // `fit_penalized_multinomial_formula` stored `covariance_conditional`
         // and dropped the correction the same fit had already computed, which is
@@ -323,110 +313,59 @@ pub fn uq_surface_registry() -> Vec<CalibrationTarget> {
     ]
 }
 
-/// Exhaustive classification of every field of [`PredictUncertaintyResult`].
+/// Exhaustive classification of every field of [`PosteriorPrediction`] and its bands, the payload
+/// behind every predict table. A mis-scaled response SE (#1875) would ship on it.
 ///
-/// The destructure names EVERY field with no `..` rest pattern: a new payload
-/// field will fail to compile here until it is classified, which is the
-/// completeness lint's exhaustiveness tooth.
-fn predict_payload_field_audits(payload: &PredictUncertaintyResult) -> Vec<FieldAudit> {
-    let PredictUncertaintyResult {
+/// The destructures name EVERY field with no `..` rest pattern, so a new payload field fails to
+/// compile here until it is classified: the completeness lint's exhaustiveness tooth.
+fn prediction_field_audits(payload: PosteriorPrediction) -> Vec<FieldAudit> {
+    let PosteriorPrediction {
         eta,
-        mean,
-        eta_standard_error,
-        mean_standard_error,
-        eta_lower,
-        eta_upper,
-        mean_lower,
-        mean_upper,
-        observation_lower,
-        observation_upper,
-        observation_content,
-        covariance_source,
-    } = payload;
-    // Consume the bound references so the exhaustive pattern is not flagged
-    // unused; the values themselves are irrelevant, only the field set matters.
-    std::hint::black_box((
-        eta,
-        mean,
-        eta_standard_error,
-        mean_standard_error,
-        eta_lower,
-        eta_upper,
-        mean_lower,
-        mean_upper,
-        observation_lower,
-        observation_upper,
-        observation_content,
-        covariance_source,
-    ));
-    vec![
-        FieldAudit::point("eta"),
-        FieldAudit::point("mean"),
-        FieldAudit::audited("eta_standard_error", "eta_credible_band_conditional"),
-        FieldAudit::audited("mean_standard_error", "mean_credible_band_conditional"),
-        FieldAudit::audited("eta_lower", "eta_credible_band_conditional"),
-        FieldAudit::audited("eta_upper", "eta_credible_band_conditional"),
-        FieldAudit::audited("mean_lower", "mean_credible_band_conditional"),
-        FieldAudit::audited("mean_upper", "mean_credible_band_conditional"),
-        FieldAudit::audited("observation_lower", "predictive_interval_gaussian"),
-        FieldAudit::audited("observation_upper", "predictive_interval_gaussian"),
-        // The band's predictive probability is the coverage target the family
-        // SBC gates each band against; the Bernoulli set, all atom, is where it
-        // departs furthest from the nominal level.
-        FieldAudit::audited("observation_content", "predictive_interval_binomial"),
-        // Provenance metadata, not a coverage-bearing value.
-        FieldAudit::point("covariance_source"),
-    ]
-}
-
-/// Exhaustive classification of every field of [`PredictPosteriorMeanResult`] —
-/// the posterior-mean predict path surfaced by the FFI/CLI predict tables
-/// (`std_error` / `mean_lower` / `mean_upper` columns, #1536). This is the very
-/// surface a recycled/mis-scaled response SE (#1875) would ship on, so walking
-/// it here is the completeness lint's highest-value tooth.
-fn posterior_mean_payload_field_audits(payload: &PredictPosteriorMeanResult) -> Vec<FieldAudit> {
-    let PredictPosteriorMeanResult {
-        eta,
-        eta_standard_error,
+        mean_plugin,
         mean,
         score_derivative,
-        mean_standard_error,
-        mean_lower,
-        mean_upper,
-        observation_lower,
-        observation_upper,
-        point_covariance_source,
-        uncertainty_covariance_source,
-        point_covariance_provenance,
+        point_covariance,
+        credible,
+        observation,
     } = payload;
-    std::hint::black_box((
-        eta,
+    let CredibleBand {
+        covariance,
         eta_standard_error,
-        mean,
-        score_derivative,
-        mean_standard_error,
-        mean_lower,
-        mean_upper,
-        observation_lower,
-        observation_upper,
-        point_covariance_source,
-        uncertainty_covariance_source,
-        point_covariance_provenance,
-    ));
+        eta_lower,
+        eta_upper,
+        standard_error,
+        lower,
+        upper,
+    } = credible.expect("the probe carries a credible band");
+    let ObservationBand {
+        lower: observation_lower,
+        upper: observation_upper,
+        content,
+    } = observation.expect("the probe carries an observation band");
+    // The values are irrelevant, only the field set matters.
+    std::hint::black_box((eta, mean_plugin, mean, score_derivative, point_covariance));
+    std::hint::black_box((covariance, eta_standard_error, eta_lower, eta_upper));
+    std::hint::black_box((standard_error, lower, upper));
+    std::hint::black_box((observation_lower, observation_upper, content));
     vec![
         FieldAudit::point("eta"),
-        FieldAudit::audited("eta_standard_error", "eta_credible_band_conditional"),
+        FieldAudit::point("mean_plugin"),
         FieldAudit::point("mean"),
         // The point's own derivative in the score column: a point, not a band.
         FieldAudit::point("score_derivative"),
-        FieldAudit::audited("mean_standard_error", "mean_credible_band_conditional"),
-        FieldAudit::audited("mean_lower", "mean_credible_band_conditional"),
-        FieldAudit::audited("mean_upper", "mean_credible_band_conditional"),
-        FieldAudit::audited("observation_lower", "predictive_interval_gaussian"),
-        FieldAudit::audited("observation_upper", "predictive_interval_gaussian"),
-        FieldAudit::point("point_covariance_source"),
-        FieldAudit::point("uncertainty_covariance_source"),
-        FieldAudit::point("point_covariance_provenance"),
+        FieldAudit::point("point_covariance"),
+        FieldAudit::point("credible.covariance"),
+        FieldAudit::audited("credible.eta_standard_error", "eta_credible_band_conditional"),
+        FieldAudit::audited("credible.eta_lower", "eta_credible_band_conditional"),
+        FieldAudit::audited("credible.eta_upper", "eta_credible_band_conditional"),
+        FieldAudit::audited("credible.standard_error", "mean_credible_band_conditional"),
+        FieldAudit::audited("credible.lower", "mean_credible_band_conditional"),
+        FieldAudit::audited("credible.upper", "mean_credible_band_conditional"),
+        FieldAudit::audited("observation.lower", "predictive_interval_gaussian"),
+        FieldAudit::audited("observation.upper", "predictive_interval_gaussian"),
+        // The band's predictive probability is the coverage target the family SBC gates each band
+        // against; the Bernoulli set, all atom, is where it departs furthest from the level.
+        FieldAudit::audited("observation.content", "predictive_interval_binomial"),
     ]
 }
 
@@ -539,7 +478,7 @@ fn survival_probe() -> SurvivalPredictResult {
         survival_se: Some(one2),
         eta_se: Some(one1),
         covariance_source: Some(
-            gam::families::survival::predict::SurvivalPredictionCovarianceMode::Conditional,
+            gam::families::survival::predict::InferenceCovarianceMode::Conditional,
         ),
         survival_plugin: Some(one2b.clone()),
         survival_lower: Some(one2b.clone()),
@@ -597,42 +536,30 @@ fn multinomial_probe() -> MultinomialPredictionIntervals {
     }
 }
 
-/// A minimal well-formed `PredictUncertaintyResult` used only as the target of
-/// the exhaustive destructure — the field SET, not the values, is under audit.
-fn payload_probe() -> PredictUncertaintyResult {
+/// A minimal well-formed prediction used only as the target of the exhaustive destructure: the field
+/// SET, not the values, is under audit.
+fn prediction_probe() -> PosteriorPrediction {
     let one = Array1::<f64>::zeros(1);
-    PredictUncertaintyResult {
+    PosteriorPrediction {
         eta: one.clone(),
+        mean_plugin: one.clone(),
         mean: one.clone(),
-        eta_standard_error: one.clone(),
-        mean_standard_error: one.clone(),
-        eta_lower: one.clone(),
-        eta_upper: one.clone(),
-        mean_lower: one.clone(),
-        mean_upper: one.clone(),
-        observation_lower: None,
-        observation_upper: None,
-        observation_content: None,
-        covariance_source: InferenceCovarianceMode::SmoothingCorrected,
-    }
-}
-
-/// A minimal well-formed `PredictPosteriorMeanResult` probe.
-fn posterior_mean_probe() -> PredictPosteriorMeanResult {
-    let one = Array1::<f64>::zeros(1);
-    PredictPosteriorMeanResult {
         score_derivative: None,
-        eta: one.clone(),
-        eta_standard_error: one.clone(),
-        mean: one.clone(),
-        mean_standard_error: None,
-        mean_lower: None,
-        mean_upper: None,
-        observation_lower: None,
-        observation_upper: None,
-        point_covariance_source: InferenceCovarianceMode::Conditional,
-        uncertainty_covariance_source: None,
-        point_covariance_provenance: None,
+        point_covariance: Some(InferenceCovarianceMode::Conditional),
+        credible: Some(CredibleBand {
+            covariance: InferenceCovarianceMode::SmoothingCorrected,
+            eta_standard_error: one.clone(),
+            eta_lower: one.clone(),
+            eta_upper: one.clone(),
+            standard_error: one.clone(),
+            lower: one.clone(),
+            upper: one.clone(),
+        }),
+        observation: Some(ObservationBand {
+            lower: one.clone(),
+            upper: one,
+            content: None,
+        }),
     }
 }
 
@@ -642,17 +569,9 @@ fn registry_is_internally_well_formed() {
 }
 
 #[test]
-fn predict_payload_uncertainty_fields_are_all_registered() {
-    let registry = uq_surface_registry();
-    let audits = predict_payload_field_audits(&payload_probe());
-    assert_registry_covers_fields(&audits, &registry);
-}
-
-#[test]
-fn posterior_mean_payload_uncertainty_fields_are_all_registered() {
-    let registry = uq_surface_registry();
-    let audits = posterior_mean_payload_field_audits(&posterior_mean_probe());
-    assert_registry_covers_fields(&audits, &registry);
+fn prediction_uncertainty_fields_are_all_registered() {
+    let audits = prediction_field_audits(prediction_probe());
+    assert_registry_covers_fields(&audits, &uq_surface_registry());
 }
 
 #[test]

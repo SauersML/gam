@@ -86,8 +86,12 @@ pub struct FitRequestConfigDocument {
     pub baseline_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctn_stage1: Option<CtnStage1Document>,
+    /// The text of a saved transformation-normal model, exactly as it was saved.
+    /// It is text and not a JSON object because the saved-model reader needs the
+    /// document's own key order: its header comes before its model, and a parsed
+    /// object sorts `model` before `version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frozen_ctn: Option<serde_json::Value>,
+    pub frozen_ctn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transformation_normal_config: Option<CtnStage1ConfigDocument>,
     /// Expectile level(s): one level, or a strictly increasing list fitted

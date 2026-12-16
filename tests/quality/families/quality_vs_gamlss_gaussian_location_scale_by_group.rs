@@ -45,7 +45,7 @@
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam::predict::{PredictInput, PredictableModel};
+use gam::predict::{FittedScale, PredictInput};
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{Column, QualityPair, relative_l2, rmse, run_r};
 use gam::{
@@ -211,7 +211,6 @@ fn gam_location_scale_by_group_matches_gamlss() {
         beta_noise: beta_scale.clone(),
         sigma_floor: fit.sigma_floor,
         response_scale: fit.response_scale,
-        covariance: None,
         link_wiggle: None,
     };
     let predict_group = |grid: &[f64], code: f64| -> (Vec<f64>, Vec<f64>) {
@@ -228,7 +227,7 @@ fn gam_location_scale_by_group_matches_gamlss() {
                 .expect("rebuild noise design at grid");
         let mu = mean_design.design.apply(beta_mean).to_vec();
         let sigma = sigma_predictor
-            .predict_noise_scale(&PredictInput {
+            .standard_deviation(&PredictInput {
                 design: mean_design.design,
                 offset: Array1::zeros(grid.len()),
                 design_noise: Some(noise_design.design),
@@ -237,7 +236,6 @@ fn gam_location_scale_by_group_matches_gamlss() {
                 auxiliary_matrix: None,
             })
             .expect("production Gaussian location-scale sigma at grid")
-            .expect("Gaussian location-scale predictor exposes a noise scale")
             .to_vec();
         (mu, sigma)
     };

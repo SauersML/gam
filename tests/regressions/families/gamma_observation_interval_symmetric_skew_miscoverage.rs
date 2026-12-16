@@ -27,9 +27,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{
-    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
-};
+use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -107,23 +105,22 @@ fn gamma_observation_interval_covers_each_tail_not_just_the_total() {
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gamwith_uncertainty(
+    let pred = predict_gam_posterior(
         dense,
-        fit.fit.beta.view(),
         offset.view(),
-        gamma_log,
+        &gamma_log,
         &fit.fit,
-        &PredictUncertaintyOptions {
-            confidence_level: 0.95,
-            covariance_mode: InferenceCovarianceMode::Conditional,
-            includeobservation_interval: true,
-            ..PredictUncertaintyOptions::default()
-        },
+        Some(&BandRequest {
+            level: 0.95,
+            covariance: InferenceCovarianceMode::Conditional,
+            observation: true,
+        }),
+        RowTerms::default(),
     )
     .expect("gamma predict with observation interval");
 
-    let lower = pred.observation_lower.expect("observation interval");
-    let upper = pred.observation_upper.expect("observation interval");
+    let band = pred.observation.expect("observation interval");
+    let (lower, upper) = (band.lower, band.upper);
 
     // The bounds must be ordered, finite, and strictly inside the positive
     // support (the lower edge must NOT hug zero — that is the defect's signature).

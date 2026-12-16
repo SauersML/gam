@@ -28,11 +28,11 @@ model.predict(
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `data` | required | Table-like input matching the training schema. |
-| `interval` | `None` | Single uncertainty knob. `None` returns point predictions only; a float in `(0, 1)` (e.g. `0.95`) requests the full uncertainty decomposition at that pointwise coverage. `"conformal"` requests a distribution-free conformal band: with `training_data` the exact full-conformal set for an eligible Gaussian-identity fit, or with `calibration` the split-conformal band. On standard GLMs and the location-scale families this populates `linear_predictor_standard_error` (the posterior SD of η), `posterior_mean_standard_error` (the posterior SD of the response, `√Var[g⁻¹(η)]` from the same η integral as `posterior_mean`, never the delta method), and `posterior_mean_lower` / `posterior_mean_upper` (the inverse link of the η credible quantiles); the transformation-normal and Bernoulli marginal-slope classes retain their class-specific `std_error` / `mean_lower` / `mean_upper` names. On supported single-event survival modes it populates `survival_se` and `eta_se`. On competing-risks survival it populates SE/lower/upper arrays for every cause-specific hazard, survival, cumulative hazard, CIF, overall survival, and eta surface. |
+| `interval` | `None` | Single uncertainty knob. `None` returns point predictions only; a float in `(0, 1)` (e.g. `0.95`) requests the full uncertainty decomposition at that pointwise coverage. `"conformal"` requests a distribution-free conformal band: with `training_data` the exact full-conformal set for an eligible Gaussian-identity fit, or with `calibration` the split-conformal band. On standard GLMs and the location-scale families this populates `linear_predictor_standard_error` (the posterior SD of η), `posterior_mean_standard_error` (the posterior SD of the response, `√Var[g⁻¹(η)]` from the same η integral as `posterior_mean`, never the delta method), and `posterior_mean_lower` / `posterior_mean_upper` (the inverse link of the η credible quantiles); the transformation-normal and Bernoulli marginal-slope classes retain their class-specific `std_error` / `mean_lower` / `mean_upper` names. On single-event survival models it populates `survival_lower`, `survival_upper`, `survival_se` and `eta_se`. On competing-risks survival it populates SE/lower/upper arrays for every cause-specific hazard, survival, cumulative hazard, CIF, overall survival, and eta surface. |
 | `conformal_level` | `0.9` | Marginal coverage for `interval="conformal"`. Ignored for numeric Wald intervals. |
 | `calibration` | `None` | Held-out labeled calibration table for the split-conformal band; `interval="conformal"` only. It must include the response column. |
 | `training_data` | `None` | Labeled rows (normally the training table) for the exact full-conformal set; `interval="conformal"` only, exclusive with `calibration`. It must include the response column. |
-| `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Competing-risks predictions expose the resolved source as `covariance_source`; current cause-specific fits provide the full joint conditional covariance, so callers must request `"conditional"` until the fitter produces a smoothing correction. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
+| `covariance_mode` | `None` | Python accepts `"conditional"` or `"smoothing"` for interval covariance. `None` uses the covariance the fit *publishes* — the definition `summary()` prices its standard errors from: smoothing-corrected whenever the fit carries that matrix, otherwise conditional (a fit certified at an infinite-smoothing rail, for example) — and the result names the resolved definition in `covariance_source`. Naming a mode is a requirement: `"smoothing"` errors when the fit cannot supply the corrected matrix. Cause-specific fits carry the full joint conditional covariance and no smoothing correction, so competing-risks bands are conditional. The CLI uses the equivalent `--covariance-mode conditional|corrected` names. |
 | `observation_interval` | `False` | When `True` and `interval` is numeric, adds response-scale prediction interval columns for families with an observation variance. |
 | `return_type` | `None` | One of `"dict"`, `"numpy"`, `"pandas"`, `"polars"`, `"pyarrow"` for table-shaped outputs. Defaults to the input table kind, falling back to the training table kind. |
 | `id_column` | `None` | Name of a column in `data` whose stringified values are carried through into table outputs and `SurvivalPrediction`. |
@@ -55,7 +55,7 @@ For model-based intervals, a dict-shaped result also carries the scalar
 | Gaussian, binomial, Poisson, negative-binomial, Gamma, Beta, Tweedie | 1-D `numpy.ndarray` | Response-scale posterior means. Table form has `linear_predictor_plugin`, `mean_plugin`, and `posterior_mean`; adds `linear_predictor_standard_error`, `posterior_mean_standard_error`, `posterior_mean_lower`, and `posterior_mean_upper` when `interval` is set. |
 | Gaussian / binomial / dispersion location-scale | 1-D `numpy.ndarray` | Response-scale posterior means, on the same estimand-explicit schema as a standard fit: table form has `linear_predictor_plugin`, `mean_plugin`, `posterior_mean`, and `noise_scale` (the fitted scale channel); adds `linear_predictor_standard_error`, `posterior_mean_standard_error`, `posterior_mean_lower`, `posterior_mean_upper` when `interval` is set. |
 | Transformation-normal | 1-D `numpy.ndarray` | Per-row response-scale conditional mean `E[Y|x]` (issue #1612). |
-| Bernoulli marginal-slope | 1-D `numpy.ndarray` | Per-row probabilities clipped to `[0, 1]`. Table form has `mean`; with `interval=` it also includes `linear_predictor`, `std_error`, `mean_lower`, and `mean_upper`. |
+| Bernoulli marginal-slope | 1-D `numpy.ndarray` | Per-row probabilities. Table form has `linear_predictor` and `mean`; with `interval=` it also includes `std_error`, `mean_lower`, and `mean_upper`. |
 | Survival (any likelihood mode) | `SurvivalPrediction` | Per-row hazard / survival evaluators. |
 | Competing-risks survival | `CompetingRisksPrediction` | Endpoint-stacked hazard, survival, CIF, and overall survival arrays. |
 
@@ -154,19 +154,22 @@ limit:
 --calibration FILE) --level L` runs the same routes; exactly one of the two
 labeled tables is required.
 
-With `training_data` it is the full-conformal set of the fit that re-selects
-the smoothing strength by REML on the labeled rows plus the candidate test row,
-for a Gaussian-identity model fitted without prior weights, offsets, or a link
-wiggle. The test row is treated exactly like a training row, so the
-finite-sample coverage theorem holds. The saved model keeps only the `p x p`
-frozen penalty `S_lambda` and its smoothing-parameter count, never per-row
-training data, so the labeled rows (normally the training table, response
-column included) are passed again at predict time. The output adds
-`conformal_certificate`: `0` (exact_frozen, nothing to re-select) or `1`
-(honest_refit) where the guarantee holds, and a negative code for a typed
-refusal (`-1` several smoothing parameters, `-2` a model saved without the
-count, `-3` to `-6` a degenerate criterion or refit), where the row carries the
-frozen-smoothing set with no finite-sample guarantee.
+With `training_data` it is the full-conformal set: for every candidate response,
+the labeled rows plus the test row are refitted and the candidate is kept unless
+too many labeled rows conform better than it. It covers Gaussian-identity,
+Bernoulli-logit, Poisson-log, negative-binomial-log and Gamma-log models fitted
+without prior weights; offsets are honoured. The saved model keeps only the
+`p x p` penalty, never per-row training data, so the labeled rows (normally the
+training table, response column included) are passed again at predict time.
+
+Gaussian, Bernoulli and Poisson fits re-select the smoothing strengths with the
+test row included, so it is treated exactly like a training row and the
+finite-sample coverage theorem holds. The output column `conformal_certificate`
+says so per row: `0` (exact_frozen, nothing to re-select), `1` (honest_refit) or
+`2` (conservative_frozen). A negative code is a typed refusal, where the row
+carries the frozen-penalty set with no finite-sample guarantee: `-7` for the
+negative-binomial theta and the Gamma dispersion, which are fitted on the labeled
+rows alone, and the other codes for a model or criterion that cannot re-select.
 
 ```python
 import numpy as np
@@ -184,7 +187,9 @@ full = model.predict(
 ```
 
 With `calibration` it is the split-conformal band `mu_hat(x) ± q_hat · s(x)`
-calibrated from a held-out labeled fold. It carries finite-sample marginal
+calibrated from a held-out labeled fold: `mu_hat` is the posterior mean the table
+reports and `s` the standard deviation of a fresh response, which reads each
+row's own weight when the fit was weighted. It carries finite-sample marginal
 coverage `≥ conformal_level` regardless of model misspecification, and applies
 to any standard GAM family.
 
@@ -302,13 +307,14 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `model_class` | `str` | Fitted model class string. |
-| `parameters` | `numpy.ndarray` | `(n_rows, n_params)` per-row parameters. Treat as opaque; use the `*_at` helpers. |
-| `parameter_names` | `tuple[str, ...]` | Column labels for `parameters`. |
-| `times` | `numpy.ndarray \| None` | Shared time grid for the dense surfaces. |
-| `hazard`, `survival`, `cumulative_hazard` | `numpy.ndarray \| None` | `(n_rows, len(times))` dense surfaces when produced by the FFI. |
-| `linear_predictor` | `numpy.ndarray \| None` | Linear predictor at each row's exit time. |
-| `survival_se` | `numpy.ndarray \| None` | Delta-method standard error on `S(t)`. Populated only when `interval=...` is set and the model uses the location-scale survival likelihood. |
-| `eta_se` | `numpy.ndarray \| None` | Delta-method standard error on the linear predictor under the same conditions as `survival_se`. |
+| `times` | `numpy.ndarray` | Shared time grid of the curves. |
+| `hazard`, `survival`, `cumulative_hazard` | `numpy.ndarray` | `(n_rows, len(times))` curves. |
+| `linear_predictor` | `numpy.ndarray` | Linear predictor at each row's exit time. |
+| `columns` | `dict[str, numpy.ndarray]` | One number per row under each name: `failure_prob`, `survival_prob` and `survival_prob_plugin` at the last grid time, and `rmst`, the restricted mean survival time. |
+| `rmst_tau` | `float \| None` | The time up to which `columns["rmst"]` is accumulated. `None` when the time grid supports no horizon; `rmst` is then absent. |
+| `survival_lower`, `survival_upper` | `numpy.ndarray \| None` | Central posterior interval of `S(t)` at the coverage given by `interval=`. |
+| `survival_se`, `eta_se` | `numpy.ndarray \| None` | Posterior standard deviation of `S(t)` and of the linear predictor. Set with `interval=`. |
+| `covariance_source` | `str \| None` | The covariance behind the interval: `"conditional"` or `"smoothing-corrected"`. |
 | `id_column`, `row_ids` | `str \| None`, `Sequence[str] \| None` | Set when `id_column=` was passed to `predict`. |
 
 ### Methods
@@ -317,17 +323,17 @@ H = pred.cumulative_hazard_at([10, 20])     # cumulative hazard
 pred.hazard_at(times)              # (n_rows, len(times))
 pred.survival_at(times)            # (n_rows, len(times))
 pred.cumulative_hazard_at(times)   # (n_rows, len(times))
-pred.survival_se_at(times)         # SE on S(t), or None if not computed
+pred.survival_interval_at(times)   # (lower, upper) of S(t), or None without interval=
+pred.survival_se_at(times)         # SE of S(t), or None without interval=
 ```
 
-Each `times` argument is coerced to a 1-D array of finite floats; an empty
-input is rejected.
+`times` is a number or any array of numbers. `S(t)` is 1 for `t <= 0` and 0 at
+infinity; NaN and an empty input are refused.
 
 ### Chunked iteration
 
-When `n_rows * len(times)` exceeds roughly one million cells the dense
-helpers chunk internally before assembling the result. To stream
-without materializing the full matrix, iterate the chunk generators:
+To work through a large result without holding the full matrix, iterate over
+its tiles:
 
 ```python
 import numpy as np
@@ -384,8 +390,7 @@ Writes one row per `(prediction_row, time)` pair. Columns are
 
 ### Survival uncertainty
 
-For the location-scale survival likelihood, passing any `interval=...`
-populates delta-method standard errors:
+Pass `interval=` for a posterior interval of the survival curve:
 
 ```python
 import numpy as np
@@ -409,11 +414,12 @@ model = gamfit.fit(
 )
 pred = model.predict(test_df, interval=0.95)
 S = pred.survival_at([1, 5, 10])
-se = pred.survival_se_at([1, 5, 10])
-
-upper = (S + 1.96 * se).clip(0.0, 1.0)
-lower = (S - 1.96 * se).clip(0.0, 1.0)
+lower, upper = pred.survival_interval_at([1, 5, 10])
 ```
+
+The interval holds the central `interval` share of the posterior of `S(t)`, so it
+stays in `[0, 1]` and is not symmetric about `S`. `S ± 1.96 * SE` is a different,
+worse interval near 0 and 1.
 
 For a fitted competing-risks model, interval prediction propagates the complete
 joint coefficient covariance through every cause-specific surface and the
@@ -445,18 +451,22 @@ pred = model.predict(
 
 pred.covariance_source       # "conditional"
 pred.cif_se                  # (K * n_rows, n_times)
-pred.cif_band_refusal        # why the CIF carries no band; see below
+pred.cif_lower, pred.cif_upper  # central 95% interval, same shape
 pred.overall_survival_se     # (n_rows, n_times)
 ```
 
-The cumulative incidence carries no band: `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
-linear-predictor curve, so no central interval of its posterior law is derived, and
-`cif_band_refusal` gives that reason in place of `cif_lower`/`cif_upper`.
+Each band is the central interval of its surface's own posterior law, read off the coefficient
+posterior the point estimate integrates. `CIF_k(t) = ∫ h_k S du` depends on every cause's whole
+curve, so its band evaluates that integral at each posterior node.
 
-Covariance selection is exact. Omitting `covariance_mode` means required
-smoothing-corrected covariance; if the fit has only conditional covariance,
-prediction raises instead of silently substituting it. Latent and
-latent-binary survival still do not expose these surfaces.
+Omitting `covariance_mode` uses the covariance the fit publishes, here the
+conditional one, and `covariance_source` names it. `"smoothing"` raises when the
+fit has no smoothing-corrected covariance.
+
+Latent and latent-binary models have no survival curve to expose: they predict
+the probability of each row's own window. `predict` returns that probability,
+the window's survival or, for `"latent-binary"`, the event's probability, and
+with `interval=` a table that adds its posterior standard error and central band.
 
 ### Competing-risks CIF
 
@@ -518,11 +528,9 @@ fitted_eta = affine.offset + affine.matrix @ affine.coefficients
 The object has ten explicit fields:
 
 - `offset`: one value per row;
-- `matrix`: the materialised VALUE operator in the named coefficient frame —
-  the matrix in the identity above;
-- `eta_gradient`: `d eta / d coefficients` in that same frame — the operator to
-  use with the covariances below. It is the same array object as `matrix`
-  whenever the fitted predictor is linear in its coefficients;
+- `matrix`: the materialised design in the named coefficient frame. It is also
+  `d eta / d coefficients`, the operator to use with the covariances below;
+- `eta_gradient`: the same array object as `matrix`;
 - `coefficients`: the exact fitted vector multiplied by `matrix`;
 - `coefficient_frame`: `"full"` or `"link_wiggle_joint"`;
 - `coefficient_start` / `coefficient_stop`: the represented half-open slice in
@@ -539,7 +547,7 @@ and column per entry of `coefficients`. Definitions are never substituted: in
 particular, a missing smoothing-corrected covariance stays `None` rather than
 silently becoming the conditional covariance. Pointwise linear-predictor
 variance can therefore be computed without constructing the full row-by-row
-covariance — always through `eta_gradient`, never through `matrix`:
+covariance:
 
 ```python
 import numpy as np
@@ -555,16 +563,12 @@ affine = model.design_matrix(test_df)
 covariance = affine.covariance_smoothing_corrected
 if covariance is None:
     raise RuntimeError("this fit has no smoothing-corrected covariance")
-eta_variance = np.einsum(
-    "ij,jk,ik->i", affine.eta_gradient, covariance, affine.eta_gradient
-)
+eta_variance = np.einsum("ij,jk,ik->i", affine.matrix, covariance, affine.matrix)
 ```
 
 For an ordinary GAM, `offset` is the model offset, `matrix` is the full saved
-design (including deployment extensions), the coefficient frame is `"full"`,
-and `eta_gradient` IS `matrix` (`eta` is linear in `beta`, so the design is its
-own derivative and no second buffer is allocated). Posterior draws use that same
-frame, so custom fitted-linear-predictor draws are:
+design (including deployment extensions), and the coefficient frame is `"full"`.
+Posterior draws use that same frame, so custom fitted-linear-predictor draws are:
 
 ```python
 import numpy as np
@@ -588,26 +592,9 @@ evaluated at the exact saved warp index (including the frozen-index shift used
 by the fit), and `coefficient_frame` is `"link_wiggle_joint"`. The returned
 coefficients and covariances are the exact complete saved `[Mean, LinkWiggle]`
 frame. Keeping both blocks is what preserves mean uncertainty and the
-mean--wiggle covariance in custom contrasts. The basis is frozen at the fitted
-state; this is an exact representation of the fitted predictor and its saved
-coefficient covariance, not a claim that `B` is globally independent of the
-coefficients away from that state.
-
-That last point is exactly why `matrix` and `eta_gradient` separate here. The
-warp index is `X @ beta_mean + offset + X @ shift`, so it moves with the mean
-coefficients and
-
-```text
-d eta / d beta_mean = diag(1 + B'(index) @ beta_w) @ X    (not X)
-d eta / d beta_w    = B(index)
-```
-
-`matrix` is `[X, B(index)]`, which reproduces the fitted `eta` exactly; the
-missing warp slope on its mean block makes it the wrong operator for variance.
-`eta_gradient` carries that slope and is built by the same code that produces
-the standard errors `predict` reports, so `eta_gradient @ V @ eta_gradient.T`
-and `predict` cannot disagree. `eta_gradient` is a distinct array only in this
-frame; the wiggle block is shared verbatim with `matrix`.
+mean--wiggle covariance in custom contrasts. The fit holds the warp index fixed,
+and its covariance is the one of this linear predictor, so `matrix @ V @ matrix.T`
+is the variance `predict` reports.
 
 Exact scan smoothers and coupled multi-surface model classes do not possess one
 finite affine coefficient frame; `design_matrix` rejects them with a typed,

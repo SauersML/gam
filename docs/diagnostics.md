@@ -297,36 +297,16 @@ x = rng.uniform(0, 10, 300)
 site = rng.choice(["a", "b", "c"], 300)
 data = {"x": x, "site": site, "y": np.sin(x) + (site == "b") + rng.normal(0, 0.3, 300)}
 
-v = gamfit.validate_formula(
-    data,
-    "y ~ s(x) + group(site)",
-    family="auto",
-    # additional parser/materialization kwargs are accepted
-)
-v["formula"]
-v["model_class"]
-v["family_name"]
-v["response_column"]
-v.supported_by_python      # bool
+v = gamfit.validate_formula(data, "y ~ s(x) + group(site)", family="auto")
+v.formula
+v.model_class
+v.family_name
+v.response_column
 ```
 
-Returns a `FormulaValidation` dataclass that wraps the parsed payload.
-
-Accepts these parser/materialization keyword arguments from `gamfit.fit`,
-with the same semantics, and does no fitting:
-`family`, `negative_binomial_theta`, `expectile_tau`, `offset`, `weights`,
-`transformation_normal`, `transformation_normal_stage1`,
-`survival_likelihood`, `survival_time_anchor`, `baseline_target`,
-`baseline_scale`, `baseline_shape`, `baseline_rate`, `baseline_makeham`,
-`z_column`, `residual_columns`, `link`, `slope_formula`, `frailty_kind`, `frailty_sd`,
-`hazard_loading`, `scale_dimensions`, `firth`, `noise_formula`,
-`noise_offset`, `flexible_link`, `config`.
-
-The list is exact: `validate_formula_docs_list_is_the_signature` in
-`tests/test_validate_formula_docs_kwargs_match_signature.py` fails if it
-drifts from the signature in either direction. It deliberately excludes the
-fit-only objects `constraints`, `latents`, `penalties`, `smooths`,
-`precision_hyperpriors` and `response_geometry`, which validation refuses.
+Returns a `FormulaValidation` dataclass and does no fitting. It takes the
+options of `gamfit.fit` with the same meaning, except those that act outside
+the fit request: `warm_start_from`, `fisher_rao_w` and the `response_*` group.
 
 ## plot()
 
@@ -379,15 +359,14 @@ x = rng.uniform(0, 10, 300)
 train_df = {"x": x, "y": np.sin(x) + rng.normal(0, 0.3, 300)}
 model = gamfit.fit(train_df, "y ~ s(x)")
 
-model.report("report.html")       # writes the file and returns its path
-html = model.report()             # returns the HTML string
+model.report("report.html", data=train_df)  # writes the file and returns its path
+html = model.report()                       # returns the HTML string
 ```
 
-The report is a self-contained HTML document containing the summary
-table, coefficient table, and EDF-by-block table rendered by the
-`gam::report` module (`crates/gam-models/src/report.rs`). Python `Model.report()` currently omits data-dependent
-diagnostics and smooth plots. The HTML is also used as `Model._repr_html_`
-for notebook display.
+The report is a self-contained HTML document with the summary, coefficient and
+EDF-by-block tables. With labelled rows it adds residual diagnostics, leave-one-out
+influence, calibration, and the fitted smooths, the same page that
+`gam report MODEL DATA` writes. A model shows its report without rows in a notebook.
 
 ## Inspecting the model object
 

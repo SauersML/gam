@@ -1,23 +1,17 @@
 //! What a saved model reports about itself: the summary payload and the report
 //! card, with one owner for every front door (#2899 F3).
 //!
-//! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`] and its
-//! `Model.report()` renders [`saved_model_report_input`]. `gam report` starts
-//! from the same report input and adds only what the data it is given can show.
-//! Before this module the summary payload was assembled inside the Python
-//! binding, and each front door built its own report card. The two named the
-//! model class and the family differently, and the Python report left out the
-//! criterion certificate, the smoothing forensics, the anisotropic scales, the
-//! measure-jet spectrum and the residual-cascade route.
+//! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`]. Both report
+//! front doors render [`saved_model_report_input`] with the diagnostics that
+//! `gam_predict::model_report` adds for the rows they are given.
 
 use crate::inference::model::{
     FittedFamily, FittedModel, FittedModelError, GroupMetadata, SavedDeploymentExtension,
 };
-use crate::survival::predict::fit_result_from_saved_model_for_prediction;
+use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
     AnisotropicScalesRow, AsymptoteRailRow, BasisCheckRow, CoefficientRow, CriterionCertificateRow,
     CriterionStationarityRow, EdfBlockRow, MeasureJetSpectrumRow, ReportInput,
-    SmoothingForensicsRow,
 };
 use gam_solve::estimate::{
     EstimationError, ParametricPValueUnavailable, SmoothPValueUnavailable, UnifiedFitResult,
@@ -31,13 +25,7 @@ use serde::Serialize;
 pub fn prediction_model_class_label(model: &FittedModel) -> String {
     let payload = model.payload();
     match &payload.family_state {
-        FittedFamily::Survival {
-            survival_likelihood,
-            ..
-        } => match survival_likelihood
-            .as_deref()
-            .or(payload.survival_likelihood.as_deref())
-        {
+        FittedFamily::Survival { .. } => match payload.survival_likelihood() {
             _ if payload
                 .survival_cause_count
                 .is_some_and(|cause_count| cause_count > 1) =>
@@ -346,7 +334,7 @@ fn summary_predictor_blocks<'a>(
     for block in &fit.blocks {
         let formula = match block.role {
             BlockRole::Location => Some(("marginal", payload.resolved_termspec.as_ref(), "resolved_termspec")),
-            BlockRole::Scale => Some(("slope", payload.resolved_slopespec.as_ref(), "resolved_slopespec")),
+            BlockRole::Scale => Some(("slope", payload.resolved_slopespec(), "resolved_slopespec")),
             _ => None,
         };
         if let Some((predictor, spec, spec_field)) = formula {
@@ -483,7 +471,6 @@ fn replayed_penalty_offset(
     match predictor.placement {
         SummaryBlockPlacement::Leading => {
             crate::inference::model::saved_lambdas_index_rebuilt_layout(
-                predictor.spec,
                 design.penalties.len(),
                 fit,
                 context,
@@ -1152,8 +1139,8 @@ struct FitToNull {
 /// deviance, and a negative proportion is the true statement that it does.
 fn deviance_explained(fit: &UnifiedFitResult, model: &FittedModel) -> Result<FitToNull, &'static str> {
     let null_deviance = fit.artifacts.null_deviance.ok_or(
-        "the fit recorded no intercept-only deviance: it has no single intercept, carries an \
-         offset, or was saved before the null deviance was recorded",
+        "the fit recorded no intercept-only deviance: it has no single intercept or carries an \
+         offset",
     )?;
     if !(null_deviance > 0.0) {
         return Err("the intercept-only deviance is zero: the response is constant");
@@ -1375,8 +1362,8 @@ pub struct SummaryCurvatureRow {
 /// Measured AT FIT TIME and persisted with the model, because the residual
 /// lack-of-fit score needs the converged IRLS row state (weights, working
 /// response, linear predictor) and a saved model carries none of it. A caller
-/// holding the training rows can recompute the whole table — including on a
-/// model saved before this existed — via `basis_adequacy_json` (Python
+/// holding the training rows can recompute the whole table via
+/// `basis_adequacy_json` (Python
 /// `Model.basis_check(data)`), which refits at the frozen spec first.
 ///
 /// `p_value` is present exactly when `provenance == "radial_enrichment"`; every
@@ -1434,8 +1421,7 @@ pub struct SummaryPayload {
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
     pub deviance: f64,
     /// Deviance of the intercept-only model on the training data, recorded at
-    /// fit time. `None` for a fit with no single intercept, with an offset, or
-    /// saved before it was recorded.
+    /// fit time. `None` for a fit with no single intercept or with an offset.
     pub null_deviance: Option<f64>,
     /// `1 − deviance/null_deviance`, unclamped.
     pub deviance_explained: Option<f64>,
@@ -1476,8 +1462,7 @@ pub struct SummaryPayload {
     /// `compare_models` refuses two candidates whose fingerprints disagree: an
     /// AIC gap is an evidence ratio only between two fits of ONE experiment, and
     /// equal `n_obs` is necessary for that and does not establish it. `None`
-    /// means this summary's fit established none — a model saved before the
-    /// field existed, a route whose response is not a `(response, weights)`
+    /// means this summary's fit established none — a route whose response is not a `(response, weights)`
     /// pair, or a summary kind with no fit — and a comparison then falls back to
     /// the necessary conditions it can test, which it says in its refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1551,7 +1536,7 @@ pub struct SummaryPayload {
     pub curvature_estimands: Vec<SummaryCurvatureRow>,
     /// Per-smooth basis-adequacy evidence (#2774): does the fit's residual still
     /// carry structure in each smooth's covariates that its realized basis
-    /// cannot represent? Empty for a model saved before the check existed, or
+    /// cannot represent? Empty for a model
     /// fitted through a route that retains no IRLS row state. The convergence
     /// certificate below covers the OPTIMIZER only — it makes no statement about
     /// the adequacy of the basis it converged on, and this table is where that
@@ -1706,7 +1691,7 @@ pub struct SummaryOuterCertificate {
 
 /// The report card of a saved model: every quantity the model itself records,
 /// and no data-dependent diagnostic. `model_path` is the label the card prints
-/// for the model. `gam report` adds the diagnostics of the data it is given.
+/// for the model.
 pub fn saved_model_report_input(
     model: &FittedModel,
     model_path: String,
@@ -1733,7 +1718,7 @@ pub fn saved_model_report_input(
             &fit,
         ));
     }
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    let fit = saved_fit_result(model)?;
     // Total EDF: shown on the summary card and used as the residual degrees
     // of freedom in the dispersion estimates behind the report residuals.
     let edf_total = fit.edf_total();
@@ -1754,47 +1739,31 @@ pub fn saved_model_report_input(
             std_error: standard_errors.and_then(|values| values.get(index).copied()),
         })
         .collect();
-    let edf_blocks: Vec<EdfBlockRow> = match model.unified() {
-        Some(unified) => unified
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| EdfBlockRow {
-                index,
-                edf: block.edf,
-                role: Some(block.role.name().to_string()),
-            })
-            .collect(),
-        None => fit
-            .edf_by_block()
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, edf)| EdfBlockRow {
-                index,
-                edf,
-                role: None,
-            })
-            .collect(),
-    };
-    let mut notes = Vec::new();
-    if let Some(unified) = model.unified() {
-        if unified.blocks.len() > 1 {
-            let role_labels: Vec<&str> =
-                unified.blocks.iter().map(|block| block.role.name()).collect();
-            notes.push(format!("Block roles: {}", role_labels.join(", ")));
-        }
-        notes.push(format!(
+    let edf_blocks = fit
+        .blocks
+        .iter()
+        .map(|block| EdfBlockRow {
+            role: block.role.name().to_string(),
+            edf: block.edf,
+            lambdas: block.lambdas.to_vec(),
+        })
+        .collect();
+    let notes = vec![
+        format!(
             "Outer iterations: {} (status: {})",
-            unified.outer_iterations,
-            unified.convergence_evidence().inner_status().label()
-        ));
-        notes.push(format!(
+            fit.outer_iterations,
+            fit.convergence_evidence().inner_status().label()
+        ),
+        format!(
             "Log-likelihood: {:.4}, penalized objective: {}",
-            unified.log_likelihood,
-            crate::report::criterion_display(unified.penalized_objective())
-        ));
-    }
+            fit.log_likelihood,
+            crate::report::criterion_display(fit.penalized_objective())
+        ),
+        format!(
+            "Residual scale: {}",
+            crate::report::format_significant(fit.standard_deviation)
+        ),
+    ];
     let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {
         use gam_solve::model_types::OuterStationarityCertificate;
         let stationarity = match &cert.stationarity {
@@ -1857,7 +1826,6 @@ pub fn saved_model_report_input(
             clean: cert.is_clean(),
         }
     });
-    let smoothing_forensics = smoothing_forensics_rows(&fit, &edf_blocks);
     let termspec = model.payload().resolved_termspec.as_ref();
     Ok(ReportInput {
         model_path,
@@ -1878,7 +1846,6 @@ pub fn saved_model_report_input(
             .to_string(),
         outer_gradient_norm: fit.outer_gradient_norm,
         criterion_certificate,
-        smoothing_forensics,
         edf_total,
         r_squared: None,
         coefficients,
@@ -1915,43 +1882,6 @@ fn report_basis_checks(model: &FittedModel) -> Vec<BasisCheckRow> {
         .collect()
 }
 
-fn smoothing_forensics_rows(
-    fit: &UnifiedFitResult,
-    edf_blocks: &[EdfBlockRow],
-) -> Vec<SmoothingForensicsRow> {
-    let sigma2 = (fit.standard_deviation * fit.standard_deviation).max(0.0);
-    let assembly_edfs = fit.edf_by_block();
-    fit.blocks
-        .iter()
-        .enumerate()
-        .map(|(block_idx, block)| {
-            let lambda_path = block.lambdas.iter().copied().collect::<Vec<_>>();
-            let edf_criterion = edf_blocks
-                .iter()
-                .find(|row| row.index == block_idx)
-                .map(|row| row.edf)
-                .or(Some(block.edf));
-            let edf_assembly = assembly_edfs.get(block_idx).copied().or(Some(block.edf));
-            let role = block.role.name();
-            SmoothingForensicsRow {
-                term: format!("block {block_idx} ({role})"),
-                lambda_path,
-                sigma2_path: vec![sigma2],
-                edf_criterion,
-                edf_assembly,
-                double_penalty_range: None,
-                double_penalty_null_space: fit.artifacts.null_space_dim.and_then(|dim| {
-                    if dim > 0 && block_idx == 0 {
-                        Some(dim as f64)
-                    } else {
-                        None
-                    }
-                }),
-            }
-        })
-        .collect()
-}
-
 /// The report card of a spline-scan model (#1046), from the scalar quantities
 /// the saved `SplineScanFit` retains and the single smooth's EDF block. The
 /// smoother keeps the per-knot posterior, not a dense design or Gram, so there
@@ -1977,14 +1907,13 @@ fn spline_scan_report_input(
         convergence_status: "exact (state-space spline scan)".to_string(),
         outer_gradient_norm: None,
         criterion_certificate: None,
-        smoothing_forensics: Vec::new(),
         edf_total: Some(scan.edf()),
         r_squared: None,
         coefficients: Vec::new(),
         edf_blocks: vec![EdfBlockRow {
-            index: 0,
+            role: "smooth".to_string(),
             edf: scan.edf(),
-            role: Some("smooth".to_string()),
+            lambdas: Vec::new(),
         }],
         continuous_order: Vec::new(),
         anisotropic_scales: Vec::new(),
@@ -2081,7 +2010,6 @@ fn residual_cascade_report_input(
         convergence_status: "exact (multiresolution residual cascade)".to_string(),
         outer_gradient_norm: None,
         criterion_certificate: None,
-        smoothing_forensics: Vec::new(),
         edf_total: None,
         r_squared: None,
         coefficients: Vec::new(),
