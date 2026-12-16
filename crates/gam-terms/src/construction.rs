@@ -584,20 +584,28 @@ impl std::fmt::Debug for CanonicalPenalty {
 }
 
 impl CanonicalPenalty {
-    /// Construct a dense (full-width) canonical penalty from a `rank x p` root.
-    /// Used to wrap reparam-transformed roots for consumers that expect
-    /// `&[CanonicalPenalty]`.
-    pub fn from_dense_root(root: Array2<f64>, p: usize) -> Self {
+    /// `S = RᵀR` on the columns `col_range`, from its root `R`.
+    fn from_block_root(
+        root: Array2<f64>,
+        col_range: std::ops::Range<usize>,
+        total_dim: usize,
+        nullity: usize,
+        positive_eigenvalues: Vec<f64>,
+    ) -> Self {
         let local = root.t().dot(&root);
-        let positive_eigenvalues = Vec::new(); // not needed for TK paths
         Self {
             root: root.into_shared(),
-            col_range: 0..p,
-            total_dim: p,
-            nullity: 0,
+            col_range,
+            total_dim,
+            nullity,
             local: local.into_shared(),
             positive_eigenvalues,
         }
+    }
+
+    /// A full-width penalty from a `rank x p` root, without its eigenvalues.
+    pub fn from_dense_root(root: Array2<f64>, p: usize) -> Self {
+        Self::from_block_root(root, 0..p, p, 0, Vec::new())
     }
 
     /// Bytes this penalty owns on the heap: its root, its cached `local` Gram,
@@ -760,17 +768,15 @@ impl CanonicalPenalty {
                 )));
             }
         };
-        let local = root.t().dot(&root);
-        Ok(Some(Self {
-            root: root.into_shared(),
+        // The projection can only remove curvature, so the block's nullity
+        // can only grow; the honest floor is what it already declared.
+        Ok(Some(Self::from_block_root(
+            root,
             col_range,
-            total_dim: self.total_dim,
-            // The projection can only remove curvature, so the block's nullity
-            // can only grow; the honest floor is what it already declared.
-            nullity: self.nullity,
-            local: local.into_shared(),
+            self.total_dim,
+            self.nullity,
             positive_eigenvalues,
-        }))
+        )))
     }
 
     /// Convert to a PenaltyCoordinate for the unified REML evaluator.
@@ -789,278 +795,35 @@ impl CanonicalPenalty {
     }
 }
 
-/// Measure and report how close each pair of penalties in the canonical bundle
-/// comes to being proportional.
-///
-/// Two penalties `S_i`, `S_j` with the same `col_range` are compared by the
-/// **relative defect of the proportionality claim itself**,
-///
-/// ```text
-///     delta(S_i, S_j) = min_c ||S_j - c S_i||_F / ||S_i||_F,
-///     attained at      c = <S_i, S_j>_F / ||S_i||_F^2,
-/// ```
-///
-/// which is what `sum_i w_i S_i = 0` actually asks about. The cosine is the
-/// same information (`delta^2 = 1 - cos^2` for unit-normalized operators), but
-/// it is the WRONG COORDINATE to report it in and this issue is the cost of
-/// having done so: `delta` enters the cosine SQUARED, so a pair that is
-/// `1.9e-5` apart — five orders above any arithmetic — prints as
-/// `cos = 1.000000` and reads as an exact identity. #2676 ran on that reading
-/// for its whole life. Measured on `geo_disease_matern` (centers=10, n=1500,
-/// n_pcs=16, the #2676 penalty-map probe):
-///
-/// ```text
-///     length_scale   delta       certified nullity
-///       2.05e-2      2.079e-15          1     <- exact, to the residual's own round-off
-///       1.64e-1      1.874e-5           0     <- prints cos = 1.000000
-///       1.27e0       3.396e-1           0     <- what the fit realizes
-/// ```
-///
-/// so the "structural identity" that issue is named for is the small-length-
-/// scale LIMIT of two genuinely different operators, and it is not present at
-/// the geometry any of those fits settle on.
-/// Because `local` is symmetric, `<A, B>_F = sum_{r,c} A[r,c] * B[r,c] =
-/// tr(A·B)`. Pairs with different `col_range` cannot be proportional by
-/// construction and are skipped.
-///
-/// # ⚠ This detector is a SCREEN, not the authority (#2676)
-///
-/// It sees proportional PAIRS. The criterion's actual invariance is the null
-/// space of the penalty map's Gram, `{w : sum_i w_i S_i = 0}`, which contains
-/// every linear redundancy — including three-term ones no pairwise measure can
-/// find. `gam_solve::penalty_invariance::PenaltyMapInvariance` computes that
-/// subspace and is what the curvature certificate and the smoothing correction
-/// consult. Use this function for the human-facing report; do not use it to
-/// decide anything numeric.
-///
-/// # ⚠ And an EXACT redundancy is not a saddle
-///
-/// This warning used to say the redundancy makes the LAML cost carry "a
-/// Z₂-symmetric saddle". It does not. Where the redundancy is EXACT the
-/// criterion is exactly constant along it in `lambda` — a flat direction, not
-/// a descending one — and every apparent negative curvature there is the
-/// chain-rule term of
-/// `H_rho = diag(lambda) H_lambda diag(lambda) + diag(g_rho)`, whose sign is
-/// the sign of a rounding residual. An optimizer converging there has not
-/// converged to a saddle; it has converged to a point on a manifold of points
-/// that all give the SAME fit, because they all assemble the same penalty.
-/// That is a non-identifiability of `lambda`, worth reporting, and not a defect
-/// in the answer.
-///
-/// Where the redundancy is only NEAR-exact none of that holds: the criterion is
-/// not constant along the direction, it carries genuine curvature of order
-/// `delta^2`, and calling it "structurally identical" asserts a flatness the
-/// evidence does not support. Which of the two a pair is is decided below, at
-/// the residual's own arithmetic floor, and it is said in the message.
-///
-/// # The exactness bar, and why it is derived rather than chosen
-///
-/// `delta` is computed as a residual norm over `m = block_dim^2` products of
-/// `O(1)` entries, so its own round-off is `sqrt(m) * EPSILON` — the error of
-/// the norm, not of the operators. A pair at or under that is proportional to
-/// everything this arithmetic can see; a pair above it is measurably not.
-/// Measured, the two populations sit ten orders apart (`2.079e-15` against
-/// `1.874e-5` on the sweep above, at `sqrt(m) * EPSILON = 2.2e-15` for
-/// `block_dim = 10`), so nothing rides on where in that gap the bar falls.
-///
-/// Logging policy, `delta`-denominated throughout:
-/// - `delta <= sqrt(m) * EPSILON` → `log::debug!` with `[PENALTY-REDUNDANCY]`.
-///   Only their combination `lambda_i + c*lambda_j` is identified.
-/// - `sqrt(m) * EPSILON < delta <= 1e-1` → `log::debug!` with
-///   `[PENALTY-SIMILARITY]`, carrying `delta`. At large scale (`k > 64`) only
-///   the three smallest-`delta` such pairs are logged to bound log volume.
-///
-/// Returns `Vec<(i, j, delta)>` for the **exactly proportional** pairs,
-/// primarily to make this function unit-testable without a log capture.
-///
-/// Performance: this is O(k² · block_dim²); intended to be called exactly
-/// once per fit (e.g. from `RemlState::newwith_offset_shared`).
-pub fn report_penalty_pair_redundancy(canonical: &[CanonicalPenalty]) -> Vec<(usize, usize, f64)> {
-    // A pair `delta` above this is measurably NOT proportional, and calling it
-    // "similar" past a tenth of the operator's own size says nothing. Purely a
-    // log-volume bound: no verdict is taken on it.
-    const SIMILARITY_REPORTING_DEFECT: f64 = 1e-1;
-    const LARGE_SCALE_K_THRESHOLD: usize = 64;
-    const TOP_SIMILARITY_PAIRS: usize = 3;
-
-    let k = canonical.len();
-    let mut redundant: Vec<(usize, usize, f64)> = Vec::new();
-    let mut similar: Vec<(usize, usize, f64, f64)> = Vec::new();
-
-    // Pre-compute tr(S_i^2) = sum of squares of S_i entries (Frobenius norm
-    // squared). `local` is symmetric, so this equals tr(S_i^T S_i) = tr(S_i^2).
-    let trace_sq: Vec<f64> = canonical
-        .iter()
-        .map(|p| p.local.iter().map(|&v| v * v).sum::<f64>())
-        .collect();
-
-    for i in 0..k {
-        if trace_sq[i] == 0.0 {
-            continue;
-        }
-        for j in (i + 1)..k {
-            if trace_sq[j] == 0.0 {
-                continue;
-            }
-            // Different col_range → cannot be proportional by construction (the
-            // block-local matrices live in disjoint or mismatched parameter
-            // subspaces).
-            if canonical[i].col_range != canonical[j].col_range {
-                continue;
-            }
-            // Shapes must match — they do when col_range matches because
-            // `local` is `block_dim × block_dim` and `block_dim = col_range.len()`.
-            assert_eq!(canonical[i].local.dim(), canonical[j].local.dim());
-
-            let inner: f64 = canonical[i]
-                .local
-                .iter()
-                .zip(canonical[j].local.iter())
-                .map(|(&a, &b)| a * b)
-                .sum();
-            // The least-squares proportionality constant and the residual it
-            // leaves, formed DIRECTLY rather than through `1 - cos`: the cosine
-            // route squares `delta` and then subtracts from one, which loses
-            // every digit of a defect under `sqrt(EPSILON)` — the loss this
-            // whole issue is made of.
-            let scale = inner / trace_sq[i];
-            let residual_sq: f64 = canonical[i]
-                .local
-                .iter()
-                .zip(canonical[j].local.iter())
-                .map(|(&a, &b)| {
-                    let residual = b - scale * a;
-                    residual * residual
-                })
-                .sum();
-            let defect = (residual_sq / trace_sq[i]).sqrt();
-            let entries = canonical[i].local.len() as f64;
-            let arithmetic_floor = entries.sqrt() * f64::EPSILON;
-
-            if defect <= arithmetic_floor {
-                redundant.push((i, j, defect));
-            } else if defect <= SIMILARITY_REPORTING_DEFECT {
-                similar.push((i, j, defect, scale));
-            }
-        }
-    }
-
-    // Always emit every exact redundancy — these are structural model errors.
-    for &(i, j, defect) in &redundant {
-        log::debug!(
-            "[PENALTY-REDUNDANCY] penalties i={i} j={j} are proportional to the arithmetic \
-             that formed them (relative defect min_c ||S_{j} - c S_{i}||_F / ||S_{i}||_F = \
-             {defect:.6e}) — only their COMBINATION is identified, so the criterion is exactly \
-             constant along their antisymmetric direction and lambda_{i} / lambda_{j} are not \
-             separately estimable. The fit itself is unaffected (every point of that manifold \
-             assembles the same penalty), and the curvature certificate deflates the direction \
-             rather than judging a chain-rule term there (#2676). Consider re-specifying (e.g. \
-             anisotropic→isotropic for spatial smoothers with weak axis signal) if you need the \
-             individual smoothing parameters to mean something."
-        );
-    }
-
-    // Cap similarity log volume at large scale.
-    if k > LARGE_SCALE_K_THRESHOLD && similar.len() > TOP_SIMILARITY_PAIRS {
-        similar.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-        similar.truncate(TOP_SIMILARITY_PAIRS);
-    }
-    for (i, j, defect, scale) in similar {
-        log::debug!(
-            "[PENALTY-SIMILARITY] penalties i={i} j={j} are close but MEASURABLY distinct \
-             (relative defect {defect:.6e} at the best scale c={scale:.6e}) — the outer Hessian \
-             may be ill-conditioned along their antisymmetric direction, and the criterion \
-             carries genuine curvature of order defect^2 there. This is NOT an invariance: \
-             nothing is exactly constant along it and no direction is deflated for it (#2676)."
-        );
-    }
-
-    redundant
-}
-
-/// Canonicalize a single `PenaltySpec` into a `CanonicalPenalty` by computing
-/// the block-local eigendecomposition and extracting the root.
-///
-/// This is O(block_dim^3) instead of O(p^3) for block-local penalties.
-/// Returns `None` if the penalty has rank zero (should be dropped).
-///
-/// The caller has no declaration to offer, so the block's nullity is MEASURED
-/// from its own spectrum. A caller holding the design's declared null dimension
-/// calls [`canonicalize_penalty_spec_declared`] instead, which is the same
-/// computation with the declaration consulted; this entry is that one at
-/// `NO_DECLARED_NULLITY`.
+/// The canonical form of one penalty, or `None` where it penalizes nothing. Costs
+/// O(block_dim³). The block's null space is measured from its spectrum; a caller that holds the
+/// design's declared null dimension calls [`canonicalize_penalty_spec_declared`].
 pub fn canonicalize_penalty_spec(
     spec: &crate::PenaltySpec,
     p: usize,
     idx: usize,
     context: &str,
 ) -> Result<Option<CanonicalPenalty>, EstimationError> {
-    canonicalize_penalty_spec_declared(spec, p, idx, NO_DECLARED_NULLITY, context)
+    canonicalize_penalty_spec_declared(spec, p, idx, 0, context)
 }
 
-/// The declared null dimension a caller passes when it has none to declare.
+/// [`canonicalize_penalty_spec`] with the design's declared null dimension for this block; zero
+/// declares nothing.
 ///
-/// The design's per-penalty `nullspace_dims` is a `usize` with no absent state,
-/// and `0` is what every producer writes for a block whose null space it has
-/// not declared. Reading `0` as "no declaration" costs nothing either way: a
-/// block that genuinely annihilates nothing removes nothing under the rule
-/// below, which is what a measurement would give it too. Naming the convention
-/// is what keeps it from being read as a decision.
-pub const NO_DECLARED_NULLITY: usize = 0;
-
-/// [`canonicalize_penalty_spec`] with the design's declared null dimension for
-/// this block consulted.
+/// A basis knows its seminorm's null space as a theorem (Duchon's polynomial block, a tensor's
+/// joint null space), while the shipped matrix carries a conditioning term on top: the Duchon
+/// builder puts a ridge of `√ε` relative on its affine slopes, seven orders above the
+/// eigensolver's band, so a rank test reads them as penalized. The criterion then charges that
+/// direction in `log|S|₊` from the first unit of ρ, while `½ log|H|` answers only after
+/// `ln(1/√ε) ≈ 18` units. In between it falls by ½ per unit with no optimum, λ climbs, and the term
+/// ends below its own null dimension (gam#1561).
 ///
-/// # Why a declaration exists at all
-///
-/// A basis builder knows its seminorm's null space as a THEOREM -- Duchon's
-/// polynomial block, a tensor's joint polynomial null space -- while the
-/// shipped matrix deliberately carries a conditioning term on top of it. The
-/// Duchon builder places a ridge on its affine slope columns at
-/// `DUCHON_AFFINE_NATIVE_RIDGE_REL = 1.4901161193847656e-8`, bit-exactly `√ε`,
-/// and says why in its own doc: the coefficient is relative "so the affine
-/// trend stays in the EFFECTIVE NULL SPACE while the slopes remain structurally
-/// (non-zero) penalized". A rank test on the shipped matrix reads that
-/// direction as penalized -- `√ε` is seven orders above the eigensolver's own
-/// band -- so the measurement contradicts the declaration, and the criterion
-/// then prices a direction the builder declared null.
-///
-/// What that costs is not a rank gap: both halves of the LAML pair range over
-/// the same subspace, so `PenaltyFrameAudit`'s rank identity holds throughout.
-/// It is a ramp. `log|S|₊` charges the direction from the first unit of ρ while
-/// `½log|H|` cannot answer until `λ·s_min` overtakes the data curvature, which
-/// for a `√ε`-relative eigenvalue is `ln(1/√ε) = 26·ln 2 ≈ 18` units of ρ
-/// later. Over that range the criterion carries a `−½` per unit ρ slope with no
-/// interior optimum, and λ climbs; that is how a term ends below its own
-/// structural null dimension (gam#1561).
-///
-/// `spectral_tolerance_for_dim`'s own doc reaches the same conclusion from the
-/// other side: nullities the decomposition's error swallows "must be DECLARED
-/// by the basis that knows its polynomial null space (gam#3023), not read off a
-/// spectrum".
-///
-/// # The rule
-///
-/// `rank = resolved.min(block_dim − declared)`. This is not a new rule: it is
-/// the one [`gam_problem::structural_penalty_root`] already applies on the
-/// custom-family route, where `nullspace_dims` has been consulted since #2954,
-/// and whose doc derives the direction -- a declaration can only REMOVE
-/// directions from the root, never restore one the spectrum did not resolve.
-/// This entry brings the standard route to the same rule; the two had differed
-/// only in that the standard route never looked.
-///
-/// Where the block resolves MORE null space than the design declares, the
-/// spectrum wins and nothing is refused, for the reason that route's doc gives:
-/// a block can lose rank beyond its structural declaration because of the data
-/// (a collinear covariate, an unobserved factor level), and telling that apart
-/// from a formation error needs the construction's own error band, which no
-/// producer carries yet (gam#3023). A declaration ABOVE the block's own
-/// dimension is refused with both numbers named, because no spectrum can carry
-/// it; that is `PenaltyRootError::NullityExceedsDimension` on the other route.
-///
-/// The cut is taken from the range directions only. An indefinite block's
-/// negative-curvature directions are already excluded from the root and are not
-/// null, so `block_dim − declared` would miscount them.
+/// So the rank is `resolved.min(block_dim − declared)`, as in
+/// [`gam_problem::structural_penalty_root`]. A declaration only removes directions, the smallest
+/// eigenvalue first. It never restores one the spectrum doesn't resolve, because a block can lose
+/// rank to the data as well (a collinear covariate, an unobserved level). One wider than its
+/// block is refused. The negative-curvature directions of an indefinite block (the Duchon kernels
+/// in high dimension) are neither rooted nor counted as null.
 pub fn canonicalize_penalty_spec_declared(
     spec: &crate::PenaltySpec,
     p: usize,
@@ -1068,88 +831,36 @@ pub fn canonicalize_penalty_spec_declared(
     declared_nullity: usize,
     context: &str,
 ) -> Result<Option<CanonicalPenalty>, EstimationError> {
-    use crate::PenaltySpec;
-
     crate::validate_penalty_spec_shape(idx, spec, p, context)?;
-
-    let (local_matrix, col_range, hint) = match spec {
-        PenaltySpec::Block {
-            local,
-            col_range,
-            structure_hint,
-        } => (local.view(), col_range.clone(), structure_hint.as_ref()),
-        PenaltySpec::Dense(m) => (m.view(), 0..p, None),
-    };
-
+    let col_range = spec.col_range(p);
     let block_dim = col_range.len();
-
-    // ── Ridge fast path: closed-form, no eigendecomposition ──
-    if let Some(PenaltyStructureHint::Ridge(scale)) = hint {
-        if *scale <= 0.0 {
+    if let Some(scale) = penalty_spec_ridge(spec) {
+        if scale <= 0.0 {
             return Ok(None);
         }
-        let sqrt_scale = scale.sqrt();
-        let mut root = Array2::zeros((block_dim, block_dim));
-        for i in 0..block_dim {
-            root[[i, i]] = sqrt_scale;
-        }
-        // Ridge penalties are diagonal by construction, but still route through
-        // the crate-wide ndarray symmetrizer so every construction variant uses
-        // the same "average the transpose" cleanup instead of a local copy.
-        let mut local_sym = local_matrix.to_owned();
-        symmetrize_in_place(&mut local_sym);
         return Ok(Some(CanonicalPenalty {
-            root: root.into_shared(),
+            root: Array2::from_diag_elem(block_dim, scale.sqrt()).into_shared(),
             col_range,
             total_dim: p,
             nullity: 0,
-            local: local_sym.into_shared(),
-            positive_eigenvalues: vec![*scale; block_dim],
+            local: penalty_spec_local_matrix(spec).into_shared(),
+            positive_eigenvalues: vec![scale; block_dim],
         }));
     }
 
-    // ── Generic block-local path ──
-    let local_owned = local_matrix.to_owned();
-    let analysis = analyze_penalty_block(&local_owned).map_err(|err| {
-        EstimationError::InvalidInput(format!(
-            "{context}: penalty canonicalization failed at index {idx}: {err}"
-        ))
-    })?;
-
+    let analysis = penalty_spec_spectrum(spec, idx, context)?;
     if analysis.rank == 0 {
-        log::trace!(
-            "Dropped inactive penalty block idx={idx} reason={}",
-            if analysis.iszero {
-                "ZeroMatrix"
-            } else {
-                "NumericalRankZero"
-            }
-        );
+        log::trace!("{context}: penalty block idx={idx} has numerical rank zero and is dropped");
         return Ok(None);
     }
-
-    // Reuse the eigendecomposition from analyze_penalty_block and route the
-    // range / null / negative-curvature split through the one canonical
-    // classifier, so this root construction cannot disagree with the block's
-    // own `rank` / `nullity` / `negative_dim` about which directions are
-    // penalized, unpenalized, or non-PSD (#1425).
-    let tolerance = analysis.rank_tol;
+    // The one classifier splits the spectrum, so the root cannot disagree with the block's own
+    // rank and nullity about which directions are penalized (#1425).
     let classes = crate::basis::SpectralClassification::new(
         &analysis.eigenvalues,
-        tolerance,
+        analysis.rank_tol,
         analysis.noise_tol,
     );
-    let measured_rank = classes.rank();
-    assert_eq!(
-        measured_rank, analysis.rank,
-        "penalty-root rank disagreement: SpectralClassification rank={measured_rank} vs analyze_penalty_block rank={} (#1425 canonical-classifier invariant)",
-        analysis.rank
-    );
-
-    // The design's declaration decides this block's nullity where it has one;
-    // the spectrum decides only where it does not. See this function's doc for
-    // why a builder's declaration outranks a rank test on a matrix that
-    // deliberately carries a conditioning term.
+    assert_eq!(classes.rank(), analysis.rank, "one classifier gives one rank (#1425)");
     let measured_nullity = classes.nullity();
     if declared_nullity > block_dim {
         crate::bail_invalid_estim!(
@@ -1158,82 +869,52 @@ pub fn canonicalize_penalty_spec_declared(
              the block it is declared on (the block resolves {measured_nullity})"
         );
     }
-    // Ordered largest first, so the declaration is carried by cutting the tail.
-    let mut range_idx: Vec<usize> = classes.range_idx.to_vec();
-    range_idx.sort_by(|&a, &b| analysis.eigenvalues[b].total_cmp(&analysis.eigenvalues[a]));
-    // The cut is taken from the RANGE, never from the negative-curvature
-    // directions: those are already excluded from the root and are not null, so
-    // `block_dim - declared` would be the wrong count on an indefinite block
-    // (the high-d Duchon kernels reach this path). Removing nothing leaves
-    // `nullity` bit-identical to `classes.nullity()`, which is what every
-    // undeclared block still gets.
+    let mut kept = classes.range_idx.to_vec();
+    kept.sort_by(|&a, &b| analysis.eigenvalues[b].total_cmp(&analysis.eigenvalues[a]));
     let removed = declared_nullity.saturating_sub(measured_nullity);
-    range_idx.truncate(measured_rank.saturating_sub(removed));
-    let nullity = measured_nullity + (measured_rank - range_idx.len());
-    let rank_k = range_idx.len();
-    if rank_k == 0 {
-        log::trace!(
-            "Dropped penalty block idx={idx} reason=DeclaredFullyNull \
-             declared={declared_nullity} measured_rank={measured_rank}"
-        );
+    kept.truncate(analysis.rank.saturating_sub(removed));
+    if kept.is_empty() {
+        log::trace!("{context}: penalty block idx={idx} is declared wholly null and is dropped");
         return Ok(None);
     }
-
-    // Build the penalty root R from ONLY the range directions (positive
-    // curvature): R has one row per range eigenpair, scaled by sqrt(ev), so
-    // RᵀR reconstructs S on range(S). Null directions contribute nothing
-    // (their eigenvalue is zero); negative-curvature directions are NEVER
-    // square-rooted into R (their sqrt is imaginary) and are NOT null — they
-    // are simply dropped from R, exactly as the closed-form Duchon kernels at
-    // high d require to preserve the q_pen / q_null invariant downstream.
-    let mut root = Array2::zeros((rank_k, block_dim));
-    let mut positive_eigenvalues = Vec::with_capacity(rank_k);
-    for (row_idx, &i) in range_idx.iter().enumerate() {
-        let eigenval = analysis.eigenvalues[i];
-        let eigenvec = analysis.eigenvectors.column(i);
-        root.row_mut(row_idx).assign(&(&eigenvec * eigenval.sqrt()));
-        positive_eigenvalues.push(eigenval);
-    }
-
-    // Surface any genuine negative curvature honestly: it is neither range
-    // (dropped from R) nor null (excluded from `nullity`), so it would
-    // otherwise vanish without a trace. A non-PSD penalty reaching this path
-    // is a real geometric fact (e.g. high-d Duchon kernels) the operator
-    // should be able to see.
     if classes.is_indefinite() {
         log::trace!(
-            "{context}: penalty block idx={idx} carries {} negative-curvature \
-             eigendirection(s) below -tol={tolerance:e}; dropped from the canonical \
-             root and NOT counted as null space (rank={rank_k}, nullity={nullity})",
+            "{context}: penalty block idx={idx} has {} direction(s) of negative curvature, \
+             which are neither rooted nor null",
             classes.negative_dim()
         );
     }
-
-    // Store the PSD reconstruction RᵀR rather than the raw symmetrised input so
-    // the cached `local` matches the rank truncation embedded in `root`
-    // (negative-curvature directions are excluded from both, as above).
-    let local = root.t().dot(&root);
-    Ok(Some(CanonicalPenalty {
-        root: root.into_shared(),
+    let nullity = measured_nullity + analysis.rank - kept.len();
+    let (root, positive_eigenvalues) = spectral_root(&analysis, &kept);
+    Ok(Some(CanonicalPenalty::from_block_root(
+        root,
         col_range,
-        total_dim: p,
+        p,
         nullity,
-        local: local.into_shared(),
         positive_eigenvalues,
-    }))
+    )))
 }
 
-/// Canonicalize a batch of penalty specs, dropping zero-rank penalties.
+/// The root `R` of a block on the eigenpairs `kept`, one row `√λ·vᵀ` each, and their eigenvalues.
+fn spectral_root(
+    analysis: &crate::basis::CanonicalPenaltyBlock,
+    kept: &[usize],
+) -> (Array2<f64>, Vec<f64>) {
+    let mut root = Array2::zeros((kept.len(), analysis.eigenvectors.nrows()));
+    let mut eigenvalues = Vec::with_capacity(kept.len());
+    for (mut row, &i) in root.rows_mut().into_iter().zip(kept) {
+        let eigenvalue = analysis.eigenvalues[i];
+        row.assign(&(&analysis.eigenvectors.column(i) * eigenvalue.sqrt()));
+        eigenvalues.push(eigenvalue);
+    }
+    (root, eigenvalues)
+}
+
+/// Canonicalize a batch of penalty specs, dropping those that penalize nothing.
 /// Returns (active_penalties, active_nullspace_dims).
 ///
-/// `nullspace_dims` is the design's declaration, one entry per spec, and this
-/// is the seam where it meets the block it describes. It used to travel past
-/// the canonicalization untouched -- carried into `active_nullspace` for later
-/// consumers while each block's own nullity was measured from its spectrum --
-/// so a builder that declared a direction null and then placed a `√ε`
-/// conditioning ridge on it got the ridge's verdict rather than its own
-/// (gam#1561). Each block now reads its declaration through
-/// [`canonicalize_penalty_spec_declared`], which is where the two meet.
+/// `nullspace_dims` is the design's declaration, one entry for each spec; see
+/// [`canonicalize_penalty_spec_declared`].
 pub fn canonicalize_penalty_specs(
     specs: &[crate::PenaltySpec],
     nullspace_dims: &[usize],
@@ -1279,7 +960,7 @@ pub fn penalty_structural_ranks_at_rounding_band(
 ) -> Result<Vec<usize>, EstimationError> {
     let mut ranks = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
-        if penalty_spec_has_structure_hint(spec) {
+        if penalty_spec_ridge(spec).is_some() {
             ranks.push(
                 canonicalize_penalty_spec(spec, p, idx, context)?
                     .map_or(0, |canonical| canonical.root.nrows()),
@@ -1299,15 +980,8 @@ pub fn penalty_structural_ranks_at_rounding_band(
             ranks.push(penalty_spec_factor_partition(factor, idx, context)?.rank);
             continue;
         }
-        let analysis = analyze_penalty_block(&penalty_spec_local_matrix(spec)).map_err(|err| {
-            EstimationError::InvalidInput(format!(
-                "{context}: structural rank analysis failed at penalty {idx}: {err}"
-            ))
-        })?;
-        ranks.push(gam_linalg::roundoff::resolved_eigenvalue_count(
-            &analysis.eigenvalues.to_vec(),
-            0.0,
-        ));
+        let eigenvalues = penalty_spec_spectrum(spec, idx, context)?.eigenvalues.to_vec();
+        ranks.push(gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, 0.0));
     }
     Ok(ranks)
 }
@@ -1352,23 +1026,9 @@ pub fn canonicalize_penalty_specs_at_frozen_ranks(
     let mut active = Vec::with_capacity(specs.len());
     let mut active_nullspace = Vec::with_capacity(specs.len());
     for (idx, spec) in specs.iter().enumerate() {
-        let frozen_rank = frozen_ranks[idx];
-        let canonical = if penalty_spec_has_structure_hint(spec) {
-            let canonical = canonicalize_penalty_spec(spec, p, idx, context)?;
-            let realized_rank = canonical.as_ref().map_or(0, |c| c.root.nrows());
-            if realized_rank != frozen_rank {
-                return Err(EstimationError::TrialPointRefused {
-                    reason: format!(
-                        "{context}: hinted penalty block idx={idx} has root rank {realized_rank} \
-                         at this trial but the fit froze it at {frozen_rank}"
-                    ),
-                });
-            }
-            canonical
-        } else {
-            canonicalize_penalty_spec_at_frozen_rank(spec, p, idx, frozen_rank, context)?
-        };
-        if let Some(canonical) = canonical {
+        if let Some(canonical) =
+            canonicalize_penalty_spec_at_frozen_rank(spec, p, idx, frozen_ranks[idx], context)?
+        {
             active_nullspace.push(nullspace_dims[idx]);
             active.push(canonical);
         }
@@ -1376,24 +1036,15 @@ pub fn canonicalize_penalty_specs_at_frozen_ranks(
     Ok((active, active_nullspace))
 }
 
-/// Whether this block has a CLOSED-FORM root the canonicalization can use
-/// instead of decomposing anything.
-///
-/// `EnergyFactor` deliberately does not count. It is not a closed-form root --
-/// it is the operand the block's rank is a property of, and the frozen-rank
-/// path reads it through [`penalty_spec_energy_factor`] after this predicate has
-/// said no. Counting it here would route an accumulated penalty into the hinted
-/// branch, which refuses whenever the realized root's rank differs from the
-/// frozen one, and the whole point of carrying the factor is that its rank does
-/// NOT differ.
-fn penalty_spec_has_structure_hint(spec: &crate::PenaltySpec) -> bool {
-    matches!(
-        spec,
+/// The scale of a block that is a multiple of the identity, whose root needs no decomposition.
+fn penalty_spec_ridge(spec: &crate::PenaltySpec) -> Option<f64> {
+    match spec {
         crate::PenaltySpec::Block {
-            structure_hint: Some(crate::smooth::PenaltyStructureHint::Ridge(_)),
+            structure_hint: Some(crate::smooth::PenaltyStructureHint::Ridge(scale)),
             ..
-        }
-    )
+        } => Some(*scale),
+        _ => None,
+    }
 }
 
 /// The energy factor `A` this block carries, with `AᵀA = local`.
@@ -1433,6 +1084,18 @@ fn penalty_spec_local_matrix(spec: &crate::PenaltySpec) -> Array2<f64> {
     }
 }
 
+fn penalty_spec_spectrum(
+    spec: &crate::PenaltySpec,
+    idx: usize,
+    context: &str,
+) -> Result<crate::basis::CanonicalPenaltyBlock, EstimationError> {
+    analyze_penalty_block(&penalty_spec_local_matrix(spec)).map_err(|err| {
+        EstimationError::InvalidInput(format!(
+            "{context}: the spectrum of penalty {idx} failed: {err}"
+        ))
+    })
+}
+
 fn canonicalize_penalty_spec_at_frozen_rank(
     spec: &crate::PenaltySpec,
     p: usize,
@@ -1440,6 +1103,19 @@ fn canonicalize_penalty_spec_at_frozen_rank(
     frozen_rank: usize,
     context: &str,
 ) -> Result<Option<CanonicalPenalty>, EstimationError> {
+    if penalty_spec_ridge(spec).is_some() {
+        let canonical = canonicalize_penalty_spec(spec, p, idx, context)?;
+        let realized_rank = canonical.as_ref().map_or(0, CanonicalPenalty::rank);
+        if realized_rank != frozen_rank {
+            return Err(EstimationError::TrialPointRefused {
+                reason: format!(
+                    "{context}: ridge penalty block idx={idx} has root rank {realized_rank} \
+                     at this trial but the fit froze it at {frozen_rank}"
+                ),
+            });
+        }
+        return Ok(canonical);
+    }
     crate::validate_penalty_spec_shape(idx, spec, p, context)?;
     if frozen_rank == 0 {
         return Ok(None);
@@ -1486,51 +1162,28 @@ fn canonicalize_penalty_spec_at_frozen_rank(
                 ),
             });
         }
-        let root = partition.root_rows(frozen_rank);
-        let local = root.t().dot(&root);
         let positive_eigenvalues = partition.singular_values[..frozen_rank]
             .iter()
             .map(|sigma| sigma * sigma)
             .collect();
-        return Ok(Some(CanonicalPenalty {
-            root: root.into_shared(),
+        return Ok(Some(CanonicalPenalty::from_block_root(
+            partition.root_rows(frozen_rank),
             col_range,
-            total_dim: p,
-            nullity: block_dim - frozen_rank,
-            local: local.into_shared(),
+            p,
+            block_dim - frozen_rank,
             positive_eigenvalues,
-        }));
+        )));
     }
-    let analysis = analyze_penalty_block(&penalty_spec_local_matrix(spec)).map_err(|err| {
-        EstimationError::InvalidInput(format!(
-            "{context}: penalty canonicalization failed at index {idx}: {err}"
-        ))
-    })?;
+    let analysis = penalty_spec_spectrum(spec, idx, context)?;
     let mut descending: Vec<usize> = (0..analysis.eigenvalues.len()).collect();
     descending.sort_by(|&a, &b| analysis.eigenvalues[b].total_cmp(&analysis.eigenvalues[a]));
     let kept = &descending[..frozen_rank];
     let smallest_kept = analysis.eigenvalues[kept[frozen_rank - 1]];
-    // The predicate the freeze counted with
-    // (`penalty_structural_ranks_at_rounding_band`): a direction is penalized iff
-    // its eigenvalue is resolved ABOVE the band, so `resolved_eigenvalue_count`
-    // counts only `λ > band` and a resolved NEGATIVE eigenvalue is not a
-    // penalized direction either. The threshold is read from the one predicate
-    // (`resolved_eigenvalue_band`) rather than recomputed, so the number the
-    // refusal prints is the number the count compared against.
-    //
-    // TWO MECHANISMS, NOT ONE. The eigenvalues are sorted descending, so the
-    // `frozen_rank`-th largest failing `> band` means either
-    //   (a) it lies inside ±band: the block's rank at this trial is UNRESOLVED.
-    //       Pricing the direction would put `ln(roundoff)` into `log|S|₊`, and
-    //       its sign carries no information; or
-    //   (b) it lies below −band: the block is INDEFINITE here. That eigenvalue
-    //       is resolved, and its sign is a measurement — the block is not the
-    //       PSD Gram a penalty must be, and `analyze_penalty_block` reports such
-    //       a direction as negative curvature rather than refusing it.
-    // Both refuse this trial, because neither gives a rank-`frozen_rank` PSD
-    // root, but they are different findings and a refusal that names (a) for a
-    // block in state (b) sends the reader to the rounding band for a defect that
-    // is nowhere near it (gam#2959).
+    // The predicate the freeze counted with. The eigenvalues descend, so the smallest kept one
+    // failing it means one of two things, and the refusal says which: it lies inside the rounding
+    // band, so the rank at this trial is unresolved and its logarithm would be noise; or it is
+    // resolved below the band, so the block is indefinite here and isn't the PSD Gram a penalty
+    // must be (gam#2959).
     let eigenvalues = analysis.eigenvalues.to_vec();
     let band = gam_linalg::roundoff::resolved_eigenvalue_band(&eigenvalues, 0.0);
     if gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, 0.0) < frozen_rank {
@@ -1538,12 +1191,7 @@ fn canonicalize_penalty_spec_at_frozen_rank(
             "{context}: penalty block idx={idx} was frozen at structural rank {frozen_rank}, \
              but at this trial its {frozen_rank}-th largest eigenvalue {smallest_kept:e}"
         );
-        // Name the operator the band belongs to. `band` is
-        // `resolved_eigenvalue_band` of THIS PENALTY BLOCK's own spectrum, not
-        // of the design Gram, and "the Gram's rounding band" has already sent a
-        // reader to the design's conditioning for a number the penalty owns
-        // (gam#3344). Under an orthonormal coefficient chart the two are many
-        // decades apart, which is exactly when this refusal fires.
+        // The band is this penalty block's own, not the design Gram's (gam#3344).
         let reason = if smallest_kept < -band {
             format!(
                 "{head} is negative and resolved below this penalty block's own rounding \
@@ -1558,23 +1206,14 @@ fn canonicalize_penalty_spec_at_frozen_rank(
         };
         return Err(EstimationError::TrialPointRefused { reason });
     }
-    let mut root = Array2::zeros((frozen_rank, block_dim));
-    let mut positive_eigenvalues = Vec::with_capacity(frozen_rank);
-    for (row_idx, &i) in kept.iter().enumerate() {
-        let eigenval = analysis.eigenvalues[i];
-        root.row_mut(row_idx)
-            .assign(&(&analysis.eigenvectors.column(i) * eigenval.sqrt()));
-        positive_eigenvalues.push(eigenval);
-    }
-    let local = root.t().dot(&root);
-    Ok(Some(CanonicalPenalty {
-        root: root.into_shared(),
+    let (root, positive_eigenvalues) = spectral_root(&analysis, kept);
+    Ok(Some(CanonicalPenalty::from_block_root(
+        root,
         col_range,
-        total_dim: p,
-        nullity: block_dim - frozen_rank,
-        local: local.into_shared(),
+        p,
+        block_dim - frozen_rank,
         positive_eigenvalues,
-    }))
+    )))
 }
 
 /// Hard cap on the dimension `p` allowed to fall back to a dense p × p
@@ -3146,7 +2785,7 @@ mod tests {
     use super::{
         CanonicalPenalty, SubspaceLeakageMetrics,
         assess_subspace_leakage, classify_eigenvalues_strict,
-        precompute_reparam_invariant_from_canonical, report_penalty_pair_redundancy,
+        precompute_reparam_invariant_from_canonical,
         stable_reparameterization_original_frame, stable_reparameterizationwith_invariant,
         subspace_split_is_consistent,
     };
@@ -3159,17 +2798,7 @@ mod tests {
     fn canonical_from_roots(rs_list: &[Array2<f64>], p: usize) -> Vec<CanonicalPenalty> {
         rs_list
             .iter()
-            .map(|r| {
-                let local = r.t().dot(r);
-                CanonicalPenalty {
-                    root: r.clone().into_shared(),
-                    col_range: 0..p,
-                    total_dim: p,
-                    nullity: 0,
-                    local: local.into_shared(),
-                    positive_eigenvalues: Vec::new(),
-                }
-            })
+            .map(|r| CanonicalPenalty::from_dense_root(r.clone(), p))
             .collect()
     }
 
@@ -3444,16 +3073,8 @@ mod tests {
 
     /// A penalty whose `rank × (end - start)` root acts on columns `start..end`.
     fn block_penalty(root: Array2<f64>, start: usize, p: usize) -> CanonicalPenalty {
-        let block_dim = root.ncols();
-        let local = root.t().dot(&root);
-        CanonicalPenalty {
-            root: root.into_shared(),
-            col_range: start..start + block_dim,
-            total_dim: p,
-            nullity: 0,
-            local: local.into_shared(),
-            positive_eigenvalues: Vec::new(),
-        }
+        let columns = start..start + root.ncols();
+        CanonicalPenalty::from_block_root(root, columns, p, 0, Vec::new())
     }
 
     fn difference_root(block_dim: usize, stencil: &[f64]) -> Array2<f64> {
@@ -3847,132 +3468,6 @@ mod tests {
         let mut eigs = [scale, subtol];
         classify_eigenvalues_strict(&mut eigs, 0.0, "test_sub_pos").expect("sub-tol positive ok");
         assert_eq!(eigs[1], 0.0);
-    }
-
-    /// Build a `CanonicalPenalty` directly from a symmetric `local` matrix.
-    /// Bypasses root extraction — the redundancy diagnostic only reads `local`
-    /// and `col_range`, so the rest is filler.
-    fn canonical_from_local(
-        local: Array2<f64>,
-        col_range: std::ops::Range<usize>,
-        total_dim: usize,
-    ) -> CanonicalPenalty {
-        let block_dim = local.nrows();
-        // A trivially valid root: zero rank. The diagnostic doesn't read root.
-        let root = Array2::<f64>::zeros((0, block_dim));
-        CanonicalPenalty {
-            root: root.into_shared(),
-            col_range,
-            total_dim,
-            nullity: 0,
-            local: local.into_shared(),
-            positive_eigenvalues: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn report_penalty_pair_redundancy_detects_identical_pair() {
-        // Penalty 0: a "generic" SPD matrix on cols 0..3.
-        let s0 = ndarray::array![[2.0, 0.5, 0.0], [0.5, 1.0, 0.25], [0.0, 0.25, 1.5],];
-        // Penalties 1 and 2: identical block-local penalty on the SAME col_range.
-        // This is the Z₂-symmetric saddle scenario.
-        let s_shared = ndarray::array![[1.0, -0.5, 0.0], [-0.5, 2.0, -0.5], [0.0, -0.5, 1.0],];
-
-        let bundle = vec![
-            canonical_from_local(s0, 0..3, 3),
-            canonical_from_local(s_shared.clone(), 0..3, 3),
-            canonical_from_local(s_shared, 0..3, 3),
-        ];
-
-        let redundant = report_penalty_pair_redundancy(&bundle);
-
-        // Exactly one redundant pair: (1, 2). Pairs (0, 1) and (0, 2) involve
-        // distinct matrices and must NOT be flagged.
-        assert_eq!(
-            redundant.len(),
-            1,
-            "expected exactly one redundant pair, got {:?}",
-            redundant
-        );
-        let (i, j, defect) = redundant[0];
-        assert_eq!((i, j), (1, 2));
-        assert_eq!(
-            defect, 0.0,
-            "bit-identical penalties leave an EXACTLY zero residual, not a small one"
-        );
-    }
-
-    /// The regression this whole screen was rewritten for (#2676): a pair whose
-    /// relative defect is `1.9e-5` — the measured `geo_disease_matern` figure at
-    /// its cold geometry — must NOT be reported as proportional, even though its
-    /// cosine rounds to `1.000000` at six decimals.
-    ///
-    /// The two assertions are a pair. The first is the fix; the second is the
-    /// evidence that the OLD screen would have failed it, so the test cannot go
-    /// green for the boring reason that the fixture is not marginal.
-    #[test]
-    fn a_pair_1p9e_minus_5_apart_is_not_proportional_2676() {
-        const DEFECT: f64 = 1.874_020e-5;
-        let base = ndarray::array![[1.0, -0.5, 0.0], [-0.5, 2.0, -0.5], [0.0, -0.5, 1.0]];
-        let base_norm = base.iter().map(|v| v * v).sum::<f64>().sqrt();
-        // A perturbation ORTHOGONAL to `base` in the Frobenius inner product,
-        // so the defect is exactly the perturbation's relative size and no part
-        // of it is absorbed into the best scale `c`.
-        let mut direction = ndarray::array![[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
-        let overlap = direction
-            .iter()
-            .zip(base.iter())
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            / (base_norm * base_norm);
-        direction = &direction - &(overlap * &base);
-        let direction_norm = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let perturbed = &base + &(direction * (DEFECT * base_norm / direction_norm));
-
-        let bundle = vec![
-            canonical_from_local(base.clone(), 0..3, 3),
-            canonical_from_local(perturbed.clone(), 0..3, 3),
-        ];
-        assert!(
-            report_penalty_pair_redundancy(&bundle).is_empty(),
-            "a pair {DEFECT:.3e} apart is measurably distinct and must not be called proportional"
-        );
-
-        // Negative control: the cosine the old screen thresholded on cannot see
-        // it. `1 - cos = defect^2/2 = 1.8e-10`, six orders under the `1e-8` bar
-        // that used to declare the pair "structurally identical".
-        let inner = base
-            .iter()
-            .zip(perturbed.iter())
-            .map(|(a, b)| a * b)
-            .sum::<f64>();
-        let cosine = inner / (base_norm * perturbed.iter().map(|v| v * v).sum::<f64>().sqrt());
-        assert!(
-            cosine > 1.0 - 1e-8,
-            "the fixture must be one the OLD cos > 1 - 1e-8 screen accepted; got cos = {cosine}"
-        );
-        assert_eq!(
-            format!("{cosine:.6}"),
-            "1.000000",
-            "and one whose six-decimal print is indistinguishable from an exact identity"
-        );
-    }
-
-    #[test]
-    fn report_penalty_pair_redundancy_skips_different_col_ranges() {
-        // Two identical local matrices but on disjoint col_ranges. The
-        // function must NOT flag them — they live in different parameter
-        // subspaces by construction.
-        let s = ndarray::array![[1.0, 0.0], [0.0, 1.0]];
-        let bundle = vec![
-            canonical_from_local(s.clone(), 0..2, 4),
-            canonical_from_local(s, 2..4, 4),
-        ];
-        let redundant = report_penalty_pair_redundancy(&bundle);
-        assert!(
-            redundant.is_empty(),
-            "different col_ranges must not be flagged"
-        );
     }
 
     /// The conditioning-ridge shape the Duchon builder ships, reduced to
