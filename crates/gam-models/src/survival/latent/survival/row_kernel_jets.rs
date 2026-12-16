@@ -1019,7 +1019,8 @@ fn latent_kernel_sum_over_rungs(
         let prefix = k * state.mu + 0.5 * (k * state.sigma).powi(2);
         summands.push(
             term.coeff.abs().ln()
-                + term.q_exp as f64 * state.q
+                // No mass at entry is `q = −∞`, which only `q⁰` can carry.
+                + if term.q_exp == 0 { 0.0 } else { term.q_exp as f64 * state.q }
                 + term.tau_exp as f64 * state.log_sigma_factor
                 + term.qdot_power as f64 * log_qdot
                 + log_kernel,
