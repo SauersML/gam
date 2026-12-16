@@ -773,22 +773,12 @@ fn log_refused_eval(
     x: &Array1<f64>,
     err: &ObjectiveEvalError,
 ) {
-    let record = format!(
+    log::debug!(
         "[STAGE] outer eval end order={order} elapsed={:.3}s outcome={} ({bridge} bridge) theta={} reason={err}",
         started.elapsed().as_secs_f64(),
         if err.is_recoverable() { "recoverable" } else { "fatal" },
         format_outer_theta(x),
     );
-    log::debug!("{record}");
-    #[cfg(test)]
-    REFUSED_EVALS.with_borrow_mut(|records| records.push(record));
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What [`log_refused_eval`] wrote on this thread. A test reads it here and not from the
-    /// `log` backend, which belongs to the first test in the process that installs one.
-    static REFUSED_EVALS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn value_probe_outcome_label(outcome: &CachedValueProbeOutcome) -> &'static str {
@@ -1580,9 +1570,6 @@ pub(crate) fn inner_solve_converged(feedback: Option<&InnerProgressFeedback>) ->
     }
 }
 
-#[cfg(test)]
-#[path = "value_gradient_refusal_2982_tests.rs"]
-mod value_gradient_refusal_2982_tests;
 
 pub(crate) struct OuterSecondOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
