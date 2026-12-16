@@ -2009,6 +2009,11 @@ pub struct FitOptions {
     /// `Some` carries one lazy/opened caller-configured store through every
     /// standard REML owner.
     pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
+    /// Where the search starts, one entry per penalty block, when an earlier fit
+    /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
+    /// normalized by. That is the strength of the penalty itself, which a nested
+    /// basis of another size shares and the normalized `λ` does not.
+    pub start_log_strengths: Option<Vec<f64>>,
 }
 
 impl Default for FitOptions {
@@ -2029,6 +2034,7 @@ impl Default for FitOptions {
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
             persistent_warm_start_store: None,
+            start_log_strengths: None,
         }
     }
 }
