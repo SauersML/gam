@@ -775,9 +775,11 @@ pub fn binomial_proportion_interval(
     (upper >= lower).then_some((lower / trials, upper / trials))
 }
 
-/// The most trials [`binomial_proportion_interval`] walks count by count. Above
-/// it the sum of [`beta_binomial`] is the faster of two routes to the same edges.
-const WALKED_TRIALS: f64 = 1024.0;
+/// The most trials [`binomial_proportion_interval`] walks count by count. The sum of
+/// [`beta_binomial`] gives the same edges in the time of about 300 walked trials for
+/// a known `p`, and of up to 20 000 for a Beta with a shape under one. In between,
+/// neither route takes more than about eight times as long as the other would.
+const WALKED_TRIALS: f64 = 2048.0;
 
 /// Smallest `k` with `P(K ≤ k) ≥ p_lo` and smallest with `P(K > k) ≤ 1 − p_hi`,
 /// for a count of `m` trials, at `O(m)` cost.

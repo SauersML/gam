@@ -24,21 +24,19 @@
 
 - **One sampler draws every GLM posterior.** NUTS, the Pólya-Gamma Gibbs samplers and the CUDA
   Pólya-Gamma path are gone. `sample()` runs Hamiltonian Monte Carlo split around the fit's
-  Laplace approximation and corrected by a Metropolis test. On six simulated logit and Poisson fits
-  it gave 1.5 to 6 times the effective draws per second of NUTS and 1.1 to 50 times those of the
-  Gibbs samplers. Every family and link the solver fits is now sampled exactly: beta regression drew
-  from its Laplace approximation, and Student-t, inverse-Gaussian and the learnable binomial links
-  were refused. `method` is `"hmc"` where it was `"nuts"`, `"polya-gamma"` or
-  `"polya-gamma-jeffreys"`, and draws for a given seed change.
+  Laplace approximation and corrected by a Metropolis test. Every family and link the solver fits
+  is now sampled exactly: beta regression drew from its Laplace approximation, and Student-t,
+  inverse-Gaussian and the learnable binomial links were refused. `method` is `"hmc"` where it was
+  `"nuts"`, `"polya-gamma"` or `"polya-gamma-jeffreys"`, and draws for a given seed change.
 
-- **The prediction interval of a binomial row costs about the same at any number of trials.** The
+- **The prediction interval of a binomial row hardly slows down with the number of trials.** The
   band for a new row's observed proportion walked every count from zero to the number of trials, so
-  its cost grew with the trials without limit. Above about a thousand trials the tails now come from
-  a short sum. The edges are the same. The Tweedie band sums over the square root of the expected
-  number of jumps where it summed over all of them. A negative-binomial band is right at counts of
-  a million and more, where its distribution function was off by a percent near the median, and at
-  dispersions of 1e14 and more, where rounding cut the band short (68 to 82 for 81 to 120 at a mean
-  of 100 and a dispersion of 1e15).
+  its cost grew with the trials without limit. Above 2048 trials the tails now come from a short
+  sum, 2.4 to 400 times faster at 65,536 trials. The edges are the same. The Tweedie band sums over
+  the square root of the expected number of jumps where it summed over all of them. A
+  negative-binomial band is right at counts of a million and more, where its distribution function
+  was off by a percent near the median, and at dispersions of 1e14 and more, where rounding cut the
+  band short (68 to 82 for 81 to 120 at a mean of 100 and a dispersion of 1e15).
 
 - **Simultaneous bands keep the spread of a contrast that cancels.** With fewer curve points than
   coefficients the band was read off `C V C'`. Where the coefficients share a large variance that the

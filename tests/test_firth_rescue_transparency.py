@@ -128,10 +128,23 @@ def test_firth_sample_matches_the_jeffreys_posterior_with_reported_acceptance() 
     assert draws.summary().extras["acceptance_rate"] == draws.acceptance_rate
     assert draws.converged, (draws.rhat, draws.ess)
 
+    # The posterior given the smoothing parameter is widened about its mean by the
+    # published smoothing correction. ``x`` is symmetric, so both covariances are
+    # diagonal and each coefficient is widened by its own ratio.
+    assert draws.covariance_source == "smoothing-corrected"
+    design = model.design_matrix(data)
+    conditional = np.asarray(design.covariance_conditional, dtype=float)
+    corrected = np.asarray(design.covariance_smoothing_corrected, dtype=float)
+    for covariance in (conditional, corrected):
+        assert abs(covariance[0, 1]) <= 1e-6 * np.sqrt(covariance[0, 0] * covariance[1, 1])
+    widening = np.sqrt(np.diag(corrected) / np.diag(conditional))
+    assert widening[1] > 1.05, widening
+
     samples = np.asarray(draws.samples)
     reference = _jeffreys_quadrature(data["x"], data["y"], _fitted_penalty(model))
     for column, (grid, marginal) in enumerate(reference):
         reference_mean = float(marginal @ grid)
+        grid = reference_mean + widening[column] * (grid - reference_mean)
         reference_sd = float(np.sqrt(marginal @ (grid - reference_mean) ** 2))
         mc_se = reference_sd / np.sqrt(draws.ess)
         assert abs(samples[:, column].mean() - reference_mean) <= 4.0 * mc_se, (
