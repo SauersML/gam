@@ -260,10 +260,6 @@ impl HessianDerivativeProvider for BorrowedJointDerivProvider<'_> {
     fn has_corrections(&self) -> bool {
         true
     }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.family_outer_hessian_operator.clone()
-    }
 }
 
 pub(crate) struct OwnedJointDerivProvider {
@@ -296,7 +292,6 @@ pub(crate) struct OwnedJointDerivProvider {
     /// The second-order corrections' logdet traces from the workspace's row
     /// kernels (gam#2922), for the drifts `compute_dh` and `compute_d2h` form.
     pub(crate) second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
-    pub(crate) family_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
 }
 
 impl HessianDerivativeProvider for OwnedJointDerivProvider {
@@ -444,10 +439,6 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
 
     fn has_corrections(&self) -> bool {
         true
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.family_outer_hessian_operator.clone()
     }
 }
 
@@ -907,11 +898,6 @@ impl HessianDerivativeProvider for JeffreysHphiAwareJointDerivatives<'_> {
 
     fn has_corrections(&self) -> bool {
         true
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        // The family operator knows only its own curvature, not the Jeffreys term.
-        None
     }
 }
 
@@ -1448,7 +1434,6 @@ mod applied_second_corrections_tests {
             }),
             compute_d2h_many: None,
             second_correction_traces: None,
-            family_outer_hessian_operator: None,
         }
     }
 

@@ -103,7 +103,7 @@ where
         opts,
         rho,
         "evaluate_externalhessian",
-        |state| state.compute_lamlhessian_consistent(rho),
+        |state| state.compute_lamlhessian(rho),
     )
 }
 

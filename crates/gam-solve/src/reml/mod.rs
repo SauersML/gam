@@ -413,96 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_penalty_ranges_keep_analytic_outer_hessian() {
-        let y = array![0.2, -0.1, 0.3, 0.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![[1.0, -0.7], [1.0, -0.2], [1.0, 0.3], [1.0, 0.9]];
-        let offset = Array1::<f64>::zeros(y.len());
-        let cfg = RemlConfig::external(gaussian_identity_glm_spec(), 1e-10, false);
-        let p = x.ncols();
-        let canonical = vec![
-            gam_terms::construction::CanonicalPenalty::from_dense_root(array![[0.0, 1.0]], p),
-            gam_terms::construction::CanonicalPenalty::from_dense_root(array![[1.0, 0.0]], p),
-        ];
-        let state = RemlState::newwith_offset(
-            y.view(),
-            x,
-            w.view(),
-            offset.view(),
-            canonical,
-            p,
-            &cfg,
-            Some(vec![1, 1]),
-            None,
-            None,
-        )
-        .expect("state");
-
-        assert!(
-            state.analytic_outer_hessian_enabled(),
-            "double-penalty-style repeated coefficient ranges must still route to exact Hessian"
-        );
-    }
-
-    #[test]
-    fn canonical_logit_firth_keeps_exact_tk_hessian_beyond_row_pair_scale() {
-        // n²·p = 1.12e8: ten times the row-pair budget that used to send this
-        // fit's outer curvature to BFGS. The exact TK Hessian has a design-tensor
-        // route now (#2900), so the planner keeps it.
-        let n = 2_000usize;
-        let p = 28usize;
-        let y = Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1.0 } else { 0.0 }));
-        let w = Array1::<f64>::ones(n);
-        let mut x = Array2::<f64>::zeros((n, p));
-        for i in 0..n {
-            let t = (i as f64 + 0.5) / n as f64;
-            x[[i, 0]] = 1.0;
-            for j in 1..p {
-                x[[i, j]] = ((j as f64) * std::f64::consts::TAU * t).sin()
-                    + 0.25 * (((j + 1) as f64) * std::f64::consts::TAU * t).cos();
-            }
-        }
-        let mut s = Array2::<f64>::zeros((p, p));
-        for j in 1..p {
-            s[[j, j]] = 1.0;
-        }
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, true);
-        let state = build_logit_state(&y, &w, &x, &s, &cfg);
-
-        assert!(
-            state.analytic_outer_hessian_enabled(),
-            "canonical-logit Firth fits keep exact TK Hessian curvature at row-pair scale"
-        );
-    }
-
-    #[test]
-    fn canonical_logit_firth_keeps_exact_tk_hessian_for_small_separation_guards() {
-        let n = 40usize;
-        let p = 6usize;
-        let y = Array1::from_iter((0..n).map(|i| if i >= n / 2 { 1.0 } else { 0.0 }));
-        let w = Array1::<f64>::ones(n);
-        let mut x = Array2::<f64>::zeros((n, p));
-        for i in 0..n {
-            let t = (i as f64) / (n - 1) as f64;
-            x[[i, 0]] = 1.0;
-            for j in 1..p {
-                x[[i, j]] = t.powi(j as i32);
-            }
-        }
-        let mut s = Array2::<f64>::zeros((p, p));
-        for j in 1..p {
-            s[[j, j]] = 1.0;
-        }
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, true);
-        let state = build_logit_state(&y, &w, &x, &s, &cfg);
-
-        assert!(
-            state.analytic_outer_hessian_enabled(),
-            "small Firth rescue fits should keep exact TK Hessian curvature"
-        );
-    }
-
-    #[test]
     fn every_firth_link_prices_the_laplace_remainder() {
         let y = array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
         let w = Array1::<f64>::ones(y.len());
@@ -1675,10 +1585,6 @@ mod tests {
         )
         .expect("state");
         let rho = array![0.1, -0.2];
-        assert!(
-            state.analytic_outer_hessian_enabled(),
-            "Firth logit should no longer disable analytic outer Hessian planning"
-        );
         let outer = state
             .compute_outer_eval_with_order(
                 &rho,
@@ -1691,9 +1597,8 @@ mod tests {
         );
         let bundle = state.obtain_eval_bundle(&rho).expect("exact firth bundle");
         let h_dense = state
-            .compute_lamlhessian_or_declared_absent_from_bundle(&rho, &bundle)
-            .expect("Firth exact Hessian should include analytic TK second derivatives")
-            .expect("a Firth fit's criterion declares no absent outer Hessian");
+            .compute_lamlhessian_from_bundle(&rho, &bundle)
+            .expect("Firth exact Hessian should include analytic TK second derivatives");
         assert_eq!(h_dense.raw_dim(), ndarray::Ix2(2, 2));
         assert!(
             h_dense.iter().all(|value| value.is_finite()),
@@ -1775,10 +1680,6 @@ mod tests {
             None,
         )
         .expect("state");
-        assert!(
-            state.analytic_outer_hessian_enabled(),
-            "{link_label}: Firth must carry its analytic outer Hessian"
-        );
         let rho = array![0.15, -0.25];
         let eval = state
             .compute_outer_eval_with_order(
@@ -5451,14 +5352,11 @@ pub(crate) enum BlockCorrectionDecision {
     AdmittedAtOptimum,
 }
 
-/// The #784 block quadrature latched beside the admission (#2623): whether the
-/// block marginal is integrated axis by axis with the analytic mixed-axis term or as
-/// one tensor rule over the whole block, and each piece's rule. Every later
-/// evaluation integrates on these rules, so the criterion is one fixed rule's value
-/// at every ρ and its gradient is that rule's derivative (#2748).
-/// `hessian_refusal` is the mathematical reason `Δ_b` has no closed-form ρ-Hessian
-/// on this fit, or `None` when the correction carries its exact ρ-Hessian into the
-/// criterion.
+/// The #784 block quadrature latched beside the admission (#2623). The block
+/// marginal is integrated axis by axis, with an analytic mixed-axis term, and each
+/// axis keeps the rule it was admitted on. Every later evaluation integrates on
+/// these rules, so the criterion is one fixed rule's value at every ρ and its
+/// gradient is that rule's derivative (#2748).
 ///
 /// The block itself is latched as its SPECTRAL POSITIONS: the ranks, in the
 /// ascending eigenvalue order of the penalized Hessian, of the directions the
@@ -5472,8 +5370,6 @@ pub(crate) enum BlockCorrectionDecision {
 pub(crate) struct BlockQuadratureLatch {
     pub(crate) block_positions: Vec<usize>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
-    pub(crate) axis_split: bool,
-    pub(crate) hessian_refusal: Option<String>,
 }
 
 /// One latched piece of a #784 block. The variant is the rule, so a consumer that

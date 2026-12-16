@@ -48,13 +48,6 @@ impl<'a> RemlState<'a> {
             .replace(Coefficients::new(beta_original));
     }
 
-    pub(crate) fn analytic_outer_hessian_enabled(&self) -> bool {
-        // A latched #784 block correction splices `Δ_b` with its exact
-        // gradient and ρ-Hessian, unless `Δ_b` has no closed-form Hessian on
-        // this fit, when the criterion it defines has none.
-        self.block_correction_hessian_refusal().is_none()
-    }
-
     pub(crate) fn sparse_exact_beta_original(&self, pirls_result: &PirlsResult) -> Array1<f64> {
         Self::vector_in_original_basis(pirls_result, pirls_result.beta_transformed.as_ref())
     }
@@ -1573,9 +1566,8 @@ impl<'a> RemlState<'a> {
     /// a constrained mode.
     ///
     /// This is the fit-level answer, decided before any inner solve, because the outer plan needs
-    /// it: a criterion carrying the term is not an EFS fixed point, and at profiled dispersion it
-    /// declares no outer Hessian (see [`Self::declares_analytic_outer_hessian`]). It agrees with
-    /// the per-evaluation answer on every reachable fit: `select_reml_geometry` routes a declared
+    /// it: a criterion carrying the term is not an EFS fixed point. It agrees with the
+    /// per-evaluation answer on every reachable fit: `select_reml_geometry` routes a declared
     /// constraint set to the dense backend by name (`constraints_present`) and nothing reroutes
     /// back, so a constrained mode is never assembled where no term is priced.
     pub(crate) fn fit_prices_constrained_laplace(&self) -> bool {
@@ -1600,18 +1592,6 @@ impl<'a> RemlState<'a> {
                 .linear_constraints_transformed
                 .as_ref()
                 .is_some_and(|lin| lin.a.nrows() > 0)
-    }
-
-    /// Whether this fit publishes an analytic outer Hessian to the outer plan. The plan reads
-    /// this before the search starts, so a fit without one searches gradient-only rather than on
-    /// an ARC route that would be handed a refusal at its first second-order request.
-    ///
-    /// A criterion carrying the constrained Laplace term at PROFILED dispersion publishes one too
-    /// (gam#3234): `d²L` there carries the profiled scale's second-order channel,
-    /// `ℓ_{i,j} = φ̂̈_ij/φ̂ − ℓ_iℓ_j` read off `d²D_p`, which the evaluator assembles beside the
-    /// fixed-scale pair motions (`ConeDerivatives::hessian`).
-    pub(crate) fn declares_analytic_outer_hessian(&self) -> bool {
-        self.analytic_outer_hessian_enabled()
     }
 
     pub(crate) fn active_constraint_free_basis(&self, pr: &PirlsResult) -> Option<Array2<f64>> {

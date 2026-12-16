@@ -3610,15 +3610,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_compute_d2h_many,
             owned_second_correction_traces,
             ext_bundle,
-            custom_family_batched_outer_hessian_operator(
-                family,
-                synced_joint_states.as_ref(),
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                hessian_workspace.clone(),
-                eval_mode,
-            )?,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -3879,15 +3870,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             owned_compute_d2h_many,
             owned_second_correction_traces,
             None, // no ext_coords when psi_dim == 0
-            custom_family_batched_outer_hessian_operator(
-                family,
-                &inner.block_states,
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                inner.joint_workspace.clone(),
-                eval_mode,
-            )?,
             robust_jeffreys_hphi,
             custom_family_outer_jeffreys_hphi_drift_batched(
                 family,
@@ -4187,15 +4169,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         None,
         None,
         None, // no ext_coords for generic single-block fallback
-        custom_family_batched_outer_hessian_operator(
-            family,
-            &inner.block_states,
-            specs,
-            hyper_layout.as_ref(),
-            rho_current,
-            inner.joint_workspace.clone(),
-            eval_mode,
-        )?,
         robust_jeffreys_hphi,
         custom_family_outer_jeffreys_hphi_drift_batched(
             family,

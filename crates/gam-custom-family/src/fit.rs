@@ -3416,10 +3416,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
                         gam_problem::HessianValue::Dense(hessian) => {
                             hessian.iter().all(|v| v.is_finite())
                         }
-                        gam_problem::HessianValue::Operator(op) => {
-                            !request_hessian || op.dim() == rho.len()
-                        }
-                        gam_problem::HessianValue::Unavailable => !request_hessian,
+                        _ => !request_hessian,
                     } =>
             {
                 let warm_start = eval.warm_start.clone();

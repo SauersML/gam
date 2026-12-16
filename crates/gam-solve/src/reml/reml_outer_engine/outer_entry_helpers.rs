@@ -51,48 +51,22 @@ pub struct RemlLamlResult {
     ///
     /// `Some` exactly when `hessian` is `HessianValue::Unavailable`, and set
     /// beside it so the two cannot drift. `HessianValue` is `opt`'s enum and
-    /// has no room for a reason, but the reasons are not interchangeable: one
-    /// of them is a DECLARATION by the criterion that the matrix does not
-    /// exist for this model, and a consumer that reads it as a failure refuses
-    /// a fit that is fine (gam#3234, gam#1561).
+    /// has no room for a reason.
     pub hessian_absence: Option<OuterHessianAbsence>,
 }
 
 /// Why a [`RemlLamlResult`] carries no outer Hessian.
-///
-/// The three are different findings and only the criterion can tell them
-/// apart, so it says which one it is rather than leaving every consumer to
-/// read `HessianValue::Unavailable` as the same thing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OuterHessianAbsence {
     /// The evaluation mode did not ask for one. Nothing is wrong and nothing
     /// was attempted.
     NotRequested,
-    /// A term of the criterion has no known second derivative over these
-    /// coordinates, which is a property of the model. The Hessian of the other
-    /// terms is not the criterion's, so none is published
-    /// (`RemlState::block_correction_hessian_refusal`).
-    ///
-    /// A consumer whose own output is DEFINED without the Hessian -- the
-    /// smoothing correction, whose absence leaves the uncorrected covariance --
-    /// records that it was declined and carries on. A consumer that needs the
-    /// matrix refuses, naming this.
-    DeclaredByCriterion,
     /// The envelope-gradient tripwire suppressed this evaluation's outputs, so
     /// no Hessian was assembled for a point whose gradient is already invalid
     /// as a descent direction. A numerical event at this trial, not a property
     /// of the model.
     EnvelopeSuppressed,
 }
-
-impl OuterHessianAbsence {
-    /// Whether the absence is the criterion's own declaration rather than a
-    /// failure or a suppression at this trial.
-    pub fn is_declared_by_criterion(self) -> bool {
-        matches!(self, Self::DeclaredByCriterion)
-    }
-}
-
 
 impl RemlLamlResult {
     /// The outer gradient an evaluation in `mode` hands its caller.
@@ -1608,9 +1582,6 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     }
     fn has_corrections(&self) -> bool {
         self.0.has_corrections()
-    }
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.0.family_outer_hessian_operator()
     }
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
         self.0.scalar_glm_ingredients()

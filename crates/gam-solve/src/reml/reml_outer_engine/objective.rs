@@ -215,43 +215,28 @@ pub(crate) fn reml_laml_evaluate(
         return Ok(result);
     }
 
-    // A family that applies its own exact Hessian over `θ` replaces the assembly.
-    let family_operator = solution.deriv_provider.family_outer_hessian_operator();
-    let choice = if family_operator.is_some() { "operator" } else { "dense" };
-    let shape = format!("n={} p={} k={total}", solution.n_observations, mode_kernel.dim());
-    log::debug!("[OUTER hessian-route] choice={choice} {shape}");
     let started = std::time::Instant::now();
-    result.hessian = match family_operator {
-        Some(operator) if operator.dim() == total => gam_problem::HessianValue::Operator(operator),
-        Some(operator) => {
-            return Err(RemlError::DimensionMismatch {
-                reason: format!(
-                    "family outer Hessian operator has dimension {}, expected {total}",
-                    operator.dim()
-                ),
-            }
-            .into());
-        }
-        None => {
-            let remainder = firth_laplace
-                .as_ref()
-                .and_then(|terms| Some((terms.pairs.as_ref()?, &terms.beta_slope)));
-            gam_problem::HessianValue::Dense(compute_outer_hessian(&first, remainder)?)
-        }
-    };
-    let cone_hessian = cone.map(|cone| cone.hessian()).transpose()?;
+    let remainder = firth_laplace
+        .as_ref()
+        .and_then(|terms| Some((terms.pairs.as_ref()?, &terms.beta_slope)));
+    let mut hessian = compute_outer_hessian(&first, remainder)?;
     let addends = [
         kkt_theta_corrections.and_then(|corrections| corrections.hessian),
         prior_cost_gradient.and_then(|(_, _, hessian)| hessian),
-        cone_hessian,
+        cone.map(|cone| cone.hessian()).transpose()?,
     ];
     for addend in addends.into_iter().flatten() {
-        crate::objective_base::add_rho_block_dense_to_hessian(&mut result.hessian, &addend)?;
+        let width = addend.nrows();
+        let mut block = hessian.slice_mut(ndarray::s![..width, ..width]);
+        block += &addend;
     }
     log::debug!(
-        "[OUTER hessian-elapsed] choice={choice} {shape} elapsed={:.3}s",
+        "[OUTER hessian-elapsed] n={} p={} k={total} elapsed={:.3}s",
+        solution.n_observations,
+        mode_kernel.dim(),
         started.elapsed().as_secs_f64(),
     );
+    result.hessian = gam_problem::HessianValue::Dense(hessian);
     result.hessian_absence = None;
     Ok(result)
 }

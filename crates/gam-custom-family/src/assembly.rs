@@ -655,7 +655,6 @@ pub(crate) fn joint_outer_evaluate(
     // row kernels (gam#2922), paired with the owned closures above.
     owned_second_correction_traces: Option<Arc<DriftSecondCorrectionTracesFn>>,
     ext_bundle: Option<ExtCoordBundle>,
-    batched_outer_hessian_operator: Option<Arc<dyn gam_problem::HessianOperator>>,
     // Universal under-identification robustness (always armed when the family can
     // expose an exact joint Hessian). The
     // outer REML logdet AND its trace derivatives must run on the same
@@ -903,7 +902,6 @@ pub(crate) fn joint_outer_evaluate(
                 compute_d2h: owned_d2h,
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: owned_second_correction_traces,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
             })
         } else {
             Box::new(BorrowedJointDerivProvider {
@@ -911,7 +909,6 @@ pub(crate) fn joint_outer_evaluate(
                 compute_dh_many,
                 compute_d2h,
                 compute_d2h_many,
-                family_outer_hessian_operator: batched_outer_hessian_operator.clone(),
             })
         };
 
@@ -1204,35 +1201,21 @@ pub(crate) fn joint_outer_evaluate(
             ),
         });
     }
-    match &outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => {
-            if hessian.iter().any(|value| !value.is_finite()) {
-                return Err(CustomFamilyError::NumericalFailure {
-                    reason: "joint outer evaluation produced a non-finite Hessian".to_string(),
-                });
-            }
-            if hessian.nrows() != expected_theta_dim || hessian.ncols() != expected_theta_dim {
-                return Err(CustomFamilyError::DimensionMismatch {
-                    reason: format!(
-                        "joint outer evaluation returned Hessian shape {}x{}, expected {}x{}",
-                        hessian.nrows(),
-                        hessian.ncols(),
-                        expected_theta_dim,
-                        expected_theta_dim
-                    ),
-                });
-            }
+    if let gam_problem::HessianValue::Dense(hessian) = &outer_hessian {
+        if hessian.iter().any(|value| !value.is_finite()) {
+            return Err(CustomFamilyError::NumericalFailure {
+                reason: "joint outer evaluation produced a non-finite Hessian".to_string(),
+            });
         }
-        gam_problem::HessianValue::Operator(op) => {
-            if op.dim() != expected_theta_dim {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "joint outer evaluation returned operator Hessian dim {}, expected {}",
-                    op.dim(),
-                    expected_theta_dim
-                )));
-            }
+        if hessian.dim() != (expected_theta_dim, expected_theta_dim) {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "joint outer evaluation returned Hessian shape {:?}, expected {expected_theta_dim} \
+                     coordinates",
+                    hessian.dim()
+                ),
+            });
         }
-        gam_problem::HessianValue::Unavailable => {}
     }
 
     let warm = ConstrainedWarmStart {
@@ -1316,7 +1299,6 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_d2h: owned_d2h,
                 compute_d2h_many: owned_compute_d2h_many,
                 second_correction_traces: None,
-                family_outer_hessian_operator: None,
             })
         } else {
             Box::new(BorrowedJointDerivProvider {
@@ -1324,7 +1306,6 @@ pub(crate) fn joint_outer_evaluate_efs(
                 compute_dh_many,
                 compute_d2h,
                 compute_d2h_many,
-                family_outer_hessian_operator: None,
             })
         };
 

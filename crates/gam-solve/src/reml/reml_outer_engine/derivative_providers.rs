@@ -220,15 +220,6 @@ pub trait HessianDerivativeProvider: Send + Sync {
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
         None
     }
-
-    /// Family-supplied exact outer Hessian operator over θ = (ρ, ψ).
-    ///
-    /// A family that can apply the full profiled outer Hessian without
-    /// enumerating θ_iθ_j pairs returns `Some(op)`, and `reml_laml_evaluate`
-    /// publishes it in place of [`compute_outer_hessian`].
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        None
-    }
 }
 
 /// Raw ingredients for the adjoint trace optimization in scalar GLMs.

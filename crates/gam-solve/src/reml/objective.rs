@@ -533,15 +533,6 @@ impl<'a> RemlState<'a> {
                 DispersionHandling::ProfiledGaussian,
                 Box::new(GaussianDerivatives),
             )
-        } else if pirls_result.derivatives_unsupported {
-            (
-                DispersionHandling::Fixed {
-                    phi: reml_fixed_glm_dispersion(&pirls_result.likelihood)?,
-                    include_logdet_h: true,
-                    include_logdet_s: true,
-                },
-                Box::new(GaussianDerivatives),
-            )
         } else {
             let (_, c_array, d_array) = self.hessian_surface_arrays(pirls_result)?;
             (
@@ -1392,15 +1383,7 @@ impl<'a> RemlState<'a> {
             mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
             laplace,
         )?;
-        let mut result = self.add_correction(result, "block quadrature", &block)?;
-        // A latched correction whose `Δ_b` has no closed-form ρ-Hessian: the
-        // spliced criterion declares none rather than the Laplace Hessian
-        // without `∂²Δ_b`. Otherwise `block` carried `∂²(−Δ_b)` in.
-        if self.block_correction_hessian_refusal().is_some() {
-            result.hessian = HessianValue::Unavailable;
-            result.hessian_absence =
-                Some(super::reml_outer_engine::OuterHessianAbsence::DeclaredByCriterion);
-        }
+        let result = self.add_correction(result, "block quadrature", &block)?;
         crate::estimate::outer_eval_capture::record_outer_criterion_components(
             result.cost,
             [
@@ -1782,7 +1765,7 @@ impl<'a> RemlState<'a> {
         let allow_second_order = matches!(
             order,
             crate::rho_optimizer::OuterEvalOrder::ValueGradientHessian
-        ) && self.analytic_outer_hessian_enabled();
+        );
         let t_eval_start = std::time::Instant::now();
         {
             let prefix: Vec<String> = p.iter().take(4).map(|v| format!("{:.3}", v)).collect();

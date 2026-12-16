@@ -355,13 +355,6 @@ impl RemlState<'_> {
                 ),
             });
         }
-        if limit_fit.derivatives_unsupported {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "this family does not expose the third-derivative curvature array the \
-                         LAML form's drift term needs"
-                    .to_string(),
-            });
-        }
         // Both honest labels are inside the form. `ObservedExact` is the
         // exact Laplace curvature; `ExpectedInformationSurrogate` on these
         // families means either a canonical link (Observed ≡ Fisher, so the

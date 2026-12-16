@@ -128,16 +128,6 @@ pub use gam_linalg::roundoff::GradientAccumulation;
 /// ```
 ///
 /// in the three-term convention of the REML/LAML gradient (penalty + trace − det).
-pub struct BatchedOuterHessianTerms {
-    /// Exact profiled outer Hessian over θ = (ρ, ψ), assembled or exposed in
-    /// operator form by the family in one amortized evaluation.
-    pub outer_hessian: crate::HessianValue,
-}
-
-/// Batched contributions used to assemble the profiled REML/LAML gradient.
-///
-/// Each vector uses the unified outer-coordinate order (smoothing coordinates
-/// followed by family hyperparameters) and must therefore have the same length.
 pub struct BatchedOuterGradientTerms {
     /// Explicit ∂J/∂θ_j contributions evaluated at the converged β̂ holding
     /// β fixed (i.e. the part that does NOT flow through H or S):
@@ -1347,39 +1337,6 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Optional batched analytic-Hessian / HVP hook.
-    ///
-    /// This is the Hessian-side analogue of
-    /// [`Self::batched_outer_gradient_terms`]: families that can share a
-    /// single factorization, row-leverage stream, or directional θθ kernel
-    /// across all explicit outer-Hessian terms return the exact profiled
-    /// Hessian here.  The evaluator uses this hook only for Hessian-capable
-    /// families and only after the inner mode has been fitted; default
-    /// `None` leaves unsupported families on their existing exact path.
-    fn batched_outer_hessian_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        rho: &Array1<f64>,
-        hessian_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    ) -> Result<Option<BatchedOuterHessianTerms>, String> {
-        assert_valid_blockspecs(specs, "batched outer Hessian terms");
-        assert_states_match_specs(block_states, specs, "batched outer Hessian terms");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "batched outer Hessian terms");
-        assert_rho_matches_specs(rho, specs, "batched outer Hessian terms");
-        validate_hessian_workspace_ready(
-            &hessian_workspace,
-            "batched outer Hessian terms",
-            crate::EvalMode::ValueGradientHessian,
-        )?;
-        Ok(self
-            .outer_hyper_hessian_operator(specs)
-            .map(|operator| BatchedOuterHessianTerms {
-                outer_hessian: crate::HessianValue::Operator(operator),
-            }))
-    }
-
     /// Explicit name for the inner coefficient-space Hessian HVP capability.
     ///
     /// Kept separate from outer hyper-Hessian capabilities so CTN/GAMLSS row
@@ -1423,31 +1380,6 @@ pub trait CustomFamily {
     fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         assert_valid_blockspecs(specs, "outer hyper-Hessian dense availability");
         true
-    }
-
-    /// Family-supplied exact outer Hessian operator over θ = (ρ, ψ).
-    ///
-    /// When a family can produce the full profiled outer Hessian as a
-    /// matrix-free Hv operator — using its own directional θθ kernels and
-    /// trace algebra rather than the generic per-pair enumeration — it
-    /// overrides this method and returns `Some(op)`.  The unified REML/LAML
-    /// evaluator wires the operator into `HessianValue::Operator` via
-    /// the `HessianDerivativeProvider::family_outer_hessian_operator` hook
-    /// the family installs on its provider; consumers see a generic
-    /// `Arc<dyn HessianOperator>` (`apply_into`, `apply_mat`, `dim`, and the
-    /// explicit materialization work model).
-    ///
-    /// Default returns `None`, leaving the family on the existing pairwise
-    /// assembly path.  This is the architectural contract for CTN, survival
-    /// (Gompertz-Makeham + timewiggle), GAMLSS location-scale, and
-    /// Bernoulli marginal-slope families to plug their directional
-    /// outer-HVP operators into the same surface.
-    fn outer_hyper_hessian_operator(
-        &self,
-        specs: &[ParameterBlockSpec],
-    ) -> Option<Arc<dyn crate::HessianOperator>> {
-        assert_valid_blockspecs(specs, "outer hyper-Hessian operator");
-        None
     }
 
     /// Optional spec-aware exact joint Hessian.

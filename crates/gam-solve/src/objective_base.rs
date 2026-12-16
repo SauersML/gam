@@ -1,7 +1,5 @@
 use ndarray::Array2;
-use std::sync::Arc;
 
-use crate::rho_optimizer::RhoBlockAdditiveHessian;
 use gam_problem::OuterStrategyError;
 
 pub use gam_problem::HessianValue;
@@ -39,27 +37,6 @@ pub fn add_rho_block_dense_to_hessian(
             sl += rho_block;
             Ok(())
         }
-        HessianValue::Operator(op) => {
-            let base = Arc::clone(op);
-            let dim = base.dim();
-            if rho_block.nrows() > dim {
-                return Err(OuterStrategyError::RhoBlockShape {
-                    reason: format!(
-                        "rho-block Hessian update dimension mismatch: got {}x{}, operator dim is {}",
-                        rho_block.nrows(),
-                        rho_block.ncols(),
-                        dim
-                    ),
-                }
-                .into());
-            }
-            *hessian = HessianValue::Operator(Arc::new(RhoBlockAdditiveHessian {
-                base,
-                rho_block: rho_block.clone(),
-                dim,
-            }));
-            Ok(())
-        }
-        HessianValue::Unavailable => Ok(()),
+        _ => Ok(()),
     }
 }

@@ -1789,8 +1789,7 @@ where
                 .as_ref()
                 .and_then(|rho| rho.as_slice())
                 .or(heuristic_log_lambdas);
-            let analytic_outer_hessian_available = reml_state.declares_analytic_outer_hessian();
-            // Every family's search consumes the declared exact outer Hessian
+            // Every family's search consumes the exact outer Hessian
             // (ARC), as profiled Gaussian identity always has. The #2359 split
             // that held non-Gaussian links to gradient-only BFGS, paying the
             // order-four family tower only at the mint audit, made binomial and
@@ -1800,11 +1799,7 @@ where
             let n_obs = y_o.len();
             let problem = OuterProblem::new(k)
                 .with_gradient(Derivative::Analytic)
-                .with_hessian(if analytic_outer_hessian_available {
-                    DeclaredHessianForm::Either
-                } else {
-                    DeclaredHessianForm::Unavailable
-                })
+                .with_hessian(DeclaredHessianForm::Either)
                 .with_barrier(
                     crate::estimate::reml::reml_outer_engine::BarrierConfig::from_constraints(
                         fit_linear_constraints.as_ref(),
@@ -3582,9 +3577,7 @@ where
             {
                 Some(crate::model_types::RankConstancyNotEvaluated::ActiveConstraintFace)
             } else if priced_pirls.finalweights.len() != rows
-                || (priced_pirls.solve_c_nontrivial
-                    && (priced_pirls.derivatives_unsupported
-                        || priced_pirls.solve_c_array.len() != rows))
+                || (priced_pirls.solve_c_nontrivial && priced_pirls.solve_c_array.len() != rows)
             {
                 Some(crate::model_types::RankConstancyNotEvaluated::NoRowCurvatureDerivative)
             } else {
@@ -4102,22 +4095,9 @@ where
             );
             match smoothing_outcome {
                 super::reml::eval::SmoothingCorrectionOutcome::Unavailable { reason, .. } => {
-                    if crate::estimate::smoothing_correction::unavailable_correction_refuses_fit(
-                        &reason,
-                    ) {
-                        return Err(EstimationError::InvalidInput(format!(
-                            "exact smoothing-corrected covariance unavailable: {reason:?}"
-                        )));
-                    }
-                    // The one reason that is not a failure: the criterion
-                    // DECLARES it has no outer ρ-Hessian, so there is no
-                    // second-order refinement of the covariance to compute and
-                    // none is missing (gam#3234, gam#1561). The fit is
-                    // converged; its point estimate and uncorrected covariance
-                    // are published, and the method stays the `None` it was
-                    // initialized to, so the fit says it carries no correction
-                    // rather than naming one it does not.
-                    smoothing_correction_method = None;
+                    return Err(EstimationError::InvalidInput(format!(
+                        "exact smoothing-corrected covariance unavailable: {reason:?}"
+                    )));
                 }
                 outcome => {
                     rho_covariance = outcome.rho_covariance().cloned();
