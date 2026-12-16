@@ -92,30 +92,33 @@ macro_rules! compiled_for_fma {
 /// The extra arithmetic hides under the memory traffic of the matrix.
 #[inline(always)]
 fn compensated_dot(a: &[f64], b: &[f64]) -> f64 {
+    type Lanes = [f64; FMA_LANES];
     #[inline(always)]
-    fn add_product(x: f64, y: f64, sum: &mut f64, compensation: &mut f64) {
-        let product = x * y;
-        let product_error = x.mul_add(y, -product);
-        let total = *sum + product;
-        let added = total - *sum;
-        let sum_error = (*sum - (total - added)) + (product - added);
-        *sum = total;
-        *compensation += product_error + sum_error;
-    }
-    assert_eq!(a.len(), b.len(), "compensated_dot: operand length mismatch");
-    let mut sum = [0.0_f64; FMA_LANES];
-    let mut compensation = [0.0_f64; FMA_LANES];
-    let (mut a_runs, mut b_runs) = (a.chunks_exact(FMA_LANES), b.chunks_exact(FMA_LANES));
-    for (x, y) in a_runs.by_ref().zip(b_runs.by_ref()) {
+    fn add_products(x: &Lanes, y: &Lanes, sum: &mut Lanes, compensation: &mut Lanes) {
         for lane in 0..FMA_LANES {
-            add_product(x[lane], y[lane], &mut sum[lane], &mut compensation[lane]);
+            let product = x[lane] * y[lane];
+            let product_error = x[lane].mul_add(y[lane], -product);
+            let total = sum[lane] + product;
+            let added = total - sum[lane];
+            let sum_error = (sum[lane] - (total - added)) + (product - added);
+            sum[lane] = total;
+            compensation[lane] += product_error + sum_error;
         }
     }
-    let (mut tail, mut tail_compensation) = (0.0, 0.0);
-    for (&x, &y) in a_runs.remainder().iter().zip(b_runs.remainder()) {
-        add_product(x, y, &mut tail, &mut tail_compensation);
+    assert_eq!(a.len(), b.len(), "compensated_dot: operand length mismatch");
+    let (mut sum, mut compensation): (Lanes, Lanes) = ([0.0; FMA_LANES], [0.0; FMA_LANES]);
+    let (a_runs, a_tail) = a.as_chunks();
+    let (b_runs, b_tail) = b.as_chunks();
+    for (x, y) in a_runs.iter().zip(b_runs) {
+        add_products(x, y, &mut sum, &mut compensation);
     }
-    let mut total = tail + tail_compensation;
+    if !a_tail.is_empty() {
+        let (mut x, mut y): (Lanes, Lanes) = ([0.0; FMA_LANES], [0.0; FMA_LANES]);
+        x[..a_tail.len()].copy_from_slice(a_tail);
+        y[..b_tail.len()].copy_from_slice(b_tail);
+        add_products(&x, &y, &mut sum, &mut compensation);
+    }
+    let mut total = 0.0;
     for lane in 0..FMA_LANES {
         total += sum[lane] + compensation[lane];
     }
