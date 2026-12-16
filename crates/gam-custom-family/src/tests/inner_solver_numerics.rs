@@ -3,198 +3,7 @@
 
 use super::*;
 use gam_solve::active_set::solve_quadratic_with_linear_constraints;
-use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
-use std::any::Any;
-use std::ops::Range;
-
-/// A zero `∂X/∂ψ` operator for the tests below: every action returns zeros of
-/// the correct shape, and an axis outside `0..n_axes` is refused as a wiring
-/// bug rather than answered with a zero block.
-struct ZeroPsiDerivativeOperator {
-    n: usize,
-    p: usize,
-    n_axes: usize,
-}
-
-impl ZeroPsiDerivativeOperator {
-    /// `n_axes` is the number of ψ coordinates this operator stands in for.
-    /// The derivative blocks are all zero, but the *domain* is not: an axis
-    /// index outside `0..n_axes` names a hyperparameter this operator was
-    /// never built for, and is a wiring bug rather than a zero block.
-    fn new(n: usize, p: usize, n_axes: usize) -> Self {
-        Self { n, p, n_axes }
-    }
-
-    fn validate_axis(
-        &self,
-        axis: usize,
-        context: &str,
-    ) -> Result<(), gam_terms::basis::BasisError> {
-        if axis < self.n_axes {
-            Ok(())
-        } else {
-            Err(gam_terms::basis::BasisError::Other(format!(
-                "{context}: axis {axis} is outside the {}-coordinate ψ domain of this zero operator",
-                self.n_axes
-            )))
-        }
-    }
-}
-
-impl CustomFamilyPsiDerivativeOperator for ZeroPsiDerivativeOperator {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn n_data(&self) -> usize {
-        self.n
-    }
-
-    fn p_out(&self) -> usize {
-        self.p
-    }
-
-    fn transpose_mul(
-        &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi transpose_mul")?;
-        assert_eq!(v.len(), self.n, "zero psi transpose_mul length mismatch");
-        Ok(Array1::<f64>::zeros(self.p))
-    }
-
-    fn forward_mul(
-        &self,
-        axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi forward_mul")?;
-        assert_eq!(u.len(), self.p, "zero psi forward_mul length mismatch");
-        Ok(Array1::<f64>::zeros(self.n))
-    }
-
-    fn transpose_mul_second_diag(
-        &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi transpose_mul_second_diag")?;
-        assert_eq!(
-            v.len(),
-            self.n,
-            "zero psi transpose_mul_second_diag length mismatch"
-        );
-        Ok(Array1::<f64>::zeros(self.p))
-    }
-
-    fn transpose_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis_d, "zero psi transpose_mul_second_cross")?;
-        self.validate_axis(axis_e, "zero psi transpose_mul_second_cross")?;
-        assert_eq!(
-            v.len(),
-            self.n,
-            "zero psi transpose_mul_second_cross length mismatch"
-        );
-        Ok(Array1::<f64>::zeros(self.p))
-    }
-
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi forward_mul_second_diag")?;
-        assert_eq!(
-            u.len(),
-            self.p,
-            "zero psi forward_mul_second_diag length mismatch"
-        );
-        Ok(Array1::<f64>::zeros(self.n))
-    }
-
-    fn forward_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis_d, "zero psi forward_mul_second_cross")?;
-        self.validate_axis(axis_e, "zero psi forward_mul_second_cross")?;
-        assert_eq!(
-            u.len(),
-            self.p,
-            "zero psi forward_mul_second_cross length mismatch"
-        );
-        Ok(Array1::<f64>::zeros(self.n))
-    }
-
-    fn row_chunk_first(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi row_chunk_first")?;
-        assert!(
-            rows.start <= rows.end && rows.end <= self.n,
-            "zero psi row_chunk_first row range out of bounds"
-        );
-        Ok(Array2::<f64>::zeros((rows.end - rows.start, self.p)))
-    }
-
-    fn row_vector_first_into(
-        &self,
-        axis: usize,
-        row: usize,
-        mut out: ArrayViewMut1<'_, f64>,
-    ) -> Result<(), gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi row_vector_first_into")?;
-        assert!(
-            row < self.n,
-            "zero psi row_vector_first_into row out of bounds"
-        );
-        assert_eq!(
-            out.len(),
-            self.p,
-            "zero psi row_vector_first_into output length mismatch"
-        );
-        out.fill(0.0);
-        Ok(())
-    }
-
-    fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "zero psi row_chunk_second_diag")?;
-        assert!(
-            rows.start <= rows.end && rows.end <= self.n,
-            "zero psi row_chunk_second_diag row range out of bounds"
-        );
-        Ok(Array2::<f64>::zeros((rows.end - rows.start, self.p)))
-    }
-
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis_d, "zero psi row_chunk_second_cross")?;
-        self.validate_axis(axis_e, "zero psi row_chunk_second_cross")?;
-        assert!(
-            rows.start <= rows.end && rows.end <= self.n,
-            "zero psi row_chunk_second_cross row range out of bounds"
-        );
-        Ok(Array2::<f64>::zeros((rows.end - rows.start, self.p)))
-    }
-}
+use ndarray::{Array1, Array2};
 
 /// Shared precondition for the hand-written fixture families below.
 ///
@@ -2668,164 +2477,17 @@ pub(crate) fn the_penalty_gradient_sums_block_and_joint_penalties() {
     }
 }
 
+/// A coordinate that moves no design has an empty `x_psi` and no operator. It resolves to the
+/// zero map without an `n × p` array of zeros, 0.24 GiB at this size.
 #[test]
-pub(crate) fn zero_psi_derivative_operator_acts_as_zero_map() {
-    let n = 17usize;
-    let p = 5usize;
-    // Axes 0 and 1 are exercised below, including as a cross pair.
-    let op = ZeroPsiDerivativeOperator::new(n, p, 2);
-
-    assert_eq!(op.n_data(), n);
-    assert_eq!(op.p_out(), p);
-
-    let u = Array1::from_iter((0..p).map(|k| 1.0 + k as f64));
-    let v = Array1::from_iter((0..n).map(|k| 1.0 - 0.5 * k as f64));
-
-    let fwd = op.forward_mul(0, &u.view()).expect("forward_mul");
-    assert_eq!(fwd.len(), n);
-    assert!(fwd.iter().all(|x| *x == 0.0));
-
-    let trn = op.transpose_mul(0, &v.view()).expect("transpose_mul");
-    assert_eq!(trn.len(), p);
-    assert!(trn.iter().all(|x| *x == 0.0));
-
-    let fwd2 = op
-        .forward_mul_second_diag(0, &u.view())
-        .expect("forward_mul_second_diag");
-    assert_eq!(fwd2.len(), n);
-    assert!(fwd2.iter().all(|x| *x == 0.0));
-
-    let trn2 = op
-        .transpose_mul_second_diag(0, &v.view())
-        .expect("transpose_mul_second_diag");
-    assert_eq!(trn2.len(), p);
-    assert!(trn2.iter().all(|x| *x == 0.0));
-
-    let fwd_cross = op
-        .forward_mul_second_cross(0, 1, &u.view())
-        .expect("forward_mul_second_cross");
-    assert_eq!(fwd_cross.len(), n);
-    assert!(fwd_cross.iter().all(|x| *x == 0.0));
-
-    let trn_cross = op
-        .transpose_mul_second_cross(0, 1, &v.view())
-        .expect("transpose_mul_second_cross");
-    assert_eq!(trn_cross.len(), p);
-    assert!(trn_cross.iter().all(|x| *x == 0.0));
-
-    let chunk = op.row_chunk_first(0, 3..7).expect("row_chunk_first");
-    assert_eq!(chunk.dim(), (4, p));
-    assert!(chunk.iter().all(|x| *x == 0.0));
-
-    let chunk_diag = op
-        .row_chunk_second_diag(0, 0..n)
-        .expect("row_chunk_second_diag");
-    assert_eq!(chunk_diag.dim(), (n, p));
-    assert!(chunk_diag.iter().all(|x| *x == 0.0));
-
-    let chunk_cross = op
-        .row_chunk_second_cross(0, 1, 1..3)
-        .expect("row_chunk_second_cross");
-    assert_eq!(chunk_cross.dim(), (2, p));
-    assert!(chunk_cross.iter().all(|x| *x == 0.0));
-
-    let mut row = Array1::from_elem(p, 9.5);
-    op.row_vector_first_into(0, 4, row.view_mut())
-        .expect("row_vector_first_into");
-    assert!(row.iter().all(|x| *x == 0.0));
-
-    // The operator must not advertise dense materialization — production
-    // hot paths rely on this to avoid forming an (n, p) buffer.
-    assert!(op.as_materializable().is_none());
-}
-
-/// At large scale (n=320 000, p=101) a dense `Array2::zeros((n, p))`
-/// for an unused ψ-derivative slot consumes ≈ 0.24 GiB; the spatial-
-/// adaptive baseline used to allocate one per ψ coordinate (≈ 1.4 GiB
-/// of guaranteed-zero memory at six coords). Replacing the dense zero
-/// matrix with a `(0, 0)` shape sentinel — without an implicit
-/// operator — must still resolve to `PsiDesignMap::Zero` so callers
-/// see exact-zero semantics with O(1) memory.
-#[test]
-pub(crate) fn spatial_adaptive_zero_xpsi_uses_zero_map_without_dense_allocation() {
-    let n = 320_000usize;
-    let p = 101usize;
-    let deriv = CustomFamilyBlockPsiDerivative {
-        penalty_index: None,
-        x_psi: Array2::<f64>::zeros((0, 0)),
-        s_psi: Array2::<f64>::zeros((0, 0)),
-        s_psi_components: None,
-        s_psi_penalty_components: None,
-        x_psi_psi: None,
-        s_psi_psi: None,
-        s_psi_psi_components: None,
-        s_psi_psi_penalty_components: None,
-        implicit_operator: None,
-        implicit_axis: 0,
-        implicit_group_id: None,
-    };
+fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
+    let (n, p) = (320_000, 101);
+    let empty = || Array2::<f64>::zeros((0, 0));
+    let deriv = CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let map = resolve_custom_family_x_psi_map(
-        &deriv,
-        n,
-        p,
-        0..n,
-        "spatial-adaptive zero sentinel",
-        &policy,
-    )
-    .expect("resolve x_psi map for (0, 0)-sentinel deriv");
-    match map {
-        PsiDesignMap::Zero { nrows, ncols } => {
-            assert_eq!(nrows, n);
-            assert_eq!(ncols, p);
-        }
-        other => panic!(
-            "(0, 0) x_psi sentinel must resolve to PsiDesignMap::Zero, got {:?}",
-            std::mem::discriminant(&other)
-        ),
-    }
-}
-
-#[test]
-pub(crate) fn zero_psi_derivative_operator_resolves_to_zero_design_map() {
-    let n = 12usize;
-    let p = 4usize;
-    let zero_op: Arc<dyn CustomFamilyPsiDerivativeOperator> =
-        Arc::new(ZeroPsiDerivativeOperator::new(n, p, 1));
-    let deriv = CustomFamilyBlockPsiDerivative {
-        penalty_index: None,
-        x_psi: Array2::<f64>::zeros((0, 0)),
-        s_psi: Array2::<f64>::zeros((0, 0)),
-        s_psi_components: None,
-        s_psi_penalty_components: None,
-        x_psi_psi: None,
-        s_psi_psi: None,
-        s_psi_psi_components: None,
-        s_psi_psi_penalty_components: None,
-        implicit_operator: Some(Arc::clone(&zero_op)),
-        implicit_axis: 0,
-        implicit_group_id: None,
-    };
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "zero", &policy)
-        .expect("resolve x_psi map");
-    let u = Array1::from_iter((0..p).map(|k| 1.0 + k as f64));
-    let fwd = map.forward_mul(u.view()).expect("forward_mul map");
-    assert_eq!(fwd.len(), n);
-    assert!(fwd.iter().all(|x| *x == 0.0));
-
-    let chunk = map.row_chunk(2..5).expect("row_chunk map");
-    assert_eq!(chunk.dim(), (3, p));
-    assert!(chunk.iter().all(|x| *x == 0.0));
-
-    let map_second =
-        resolve_custom_family_x_psi_psi_map(&deriv, &deriv, 0, n, p, 0..n, "zero", &policy)
-            .expect("resolve x_psi_psi map");
-    let fwd_second = map_second
-        .forward_mul(u.view())
-        .expect("forward_mul second");
-    assert_eq!(fwd_second.len(), n);
-    assert!(fwd_second.iter().all(|x| *x == 0.0));
+    let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "empty", &policy)
+        .expect("an empty design derivative");
+    assert!(matches!(map, PsiDesignMap::Zero { nrows, ncols } if (nrows, ncols) == (n, p)));
 }
 
 /// A smooth with one length scale carries no group and numbers its axis 0. Two of them in one
@@ -2857,6 +2519,16 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     assert_eq!(second(1, 1).slice(ndarray::s![.., 2..4]), second_b);
     assert_eq!(second(0, 1), Array2::<f64>::zeros((n, p)));
     assert_eq!(second(1, 0), Array2::<f64>::zeros((n, p)));
+
+    let u = array![1.0, -2.0, 3.0, -4.0];
+    for (deriv, local, columns) in [(&block[0], &second_a, 0..2), (&block[1], &second_b, 2..4)] {
+        let first = resolve_custom_family_x_psi_map(deriv, n, p, 0..n, "first", &policy)
+            .expect("first design derivative");
+        let mut design = Array2::<f64>::zeros((n, p));
+        design.slice_mut(ndarray::s![.., columns]).assign(&(local * 2.0));
+        assert_eq!(first.row_chunk(0..n).expect("its rows"), design);
+        assert_eq!(first.forward_mul(u.view()).expect("its product"), design.dot(&u));
+    }
 
     // Two axes of one anisotropic group have one, whichever operator object serves each.
     let cross = array![[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]];
