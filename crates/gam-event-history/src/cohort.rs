@@ -296,6 +296,29 @@ pub struct SubjectHistory {
 }
 
 impl SubjectHistory {
+    /// Add one row of an events table: an event of a mark that fires, or the reading
+    /// `value` of a measured one.
+    pub fn record(
+        &mut self,
+        kinds: &[MarkKind],
+        time: f64,
+        mark: usize,
+        value: Option<f64>,
+    ) -> Result<(), EventHistoryError> {
+        match (kinds.get(mark) == Some(&MarkKind::Measured), value) {
+            (false, None) => self.events.push(Event { time, mark }),
+            (true, Some(value)) => self.readings.push(Reading { time, mark, value }),
+            (measured, _) => {
+                return Err(invalid(format!(
+                    "subject {:?} at {time}: {}",
+                    self.id,
+                    if measured { "a measured mark needs a value" } else { "only a measured mark takes a value" }
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The terminal event that ended this subject's follow-up, if any.
     pub(crate) fn terminal_event(&self, kinds: &[MarkKind]) -> Option<&Event> {
         self.events

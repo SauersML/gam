@@ -63,6 +63,10 @@
 //! censored. The predictive mark probabilities at each event complete the
 //! diagnostic for marked processes.
 //!
+//! Readings of the measured marks move the latent state a forecast opens with, as the
+//! subject's events do, and enter no survival. A measured mark never fires, so its own
+//! expected count is zero.
+//!
 //! A forecast can be made for any history, not only a training subject's: the
 //! request brings its own covariate rows, and [`SubjectHistory::prefix`] cuts a
 //! history at an assessment time, so that a forecast made at a cutoff sees
@@ -355,7 +359,11 @@ impl EventHistoryPredictor {
             table,
             horizons,
             at_risk: (0..kinds.len())
-                .map(|d| kinds[d] != MarkKind::Once || !history.events.iter().any(|e| e.mark == d))
+                .map(|d| match kinds[d] {
+                    MarkKind::Recurrent | MarkKind::Terminal => true,
+                    MarkKind::Once => !history.events.iter().any(|e| e.mark == d),
+                    MarkKind::Measured => false,
+                })
                 .collect(),
         })
     }
@@ -398,12 +406,13 @@ impl EventHistoryPredictor {
             path: covariate_path(start, horizons, segments),
             table,
             horizons,
-            at_risk: vec![true; kinds.len()],
+            at_risk: kinds.iter().map(|kind| *kind != MarkKind::Measured).collect(),
         })
     }
 
     /// The posterior mean of every mark's baseline rate `exp(η⁰)`, `rows ×
-    /// marks`. A row is one value per covariate column, then the time. The
+    /// marks`; for a measured mark, of its mean reading in its own unit. A row is one
+    /// value per covariate column, then the time. The
     /// centring law defines what population the rate averages over; a stratum
     /// that law does not hold, or a time outside it, is refused.
     pub fn baseline_rates(&self, rows: ArrayView2<'_, f64>, stratum: usize) -> Result<Array2<f64>, EventHistoryError> {

@@ -3,7 +3,7 @@ use super::chain::{
     SplitDensity, axis_order,
 };
 use super::cohort::{
-    CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, SubjectNodes,
+    CovariateSegment, Event, EventHistoryCohort, MarkKind, Reading, SubjectHistory, SubjectNodes,
     design_rows, expand_nodes, mesh_cells,
 };
 use super::covariance::{
@@ -195,7 +195,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     // The backward interpolation reproduces a constant at every inner point
     // and a linear function wherever the inner point lies inside the hull.
     let transitions = [transition];
-    let backward = BackwardKernel::new(&gh, &to, &transitions);
+    let backward = BackwardKernel::new(&gh, &to, &transitions, None);
     let (inner, _) = gh.normal_rule(q.sqrt() / to.factor[0]);
     let ones = vec![1.0; to.size()];
     for i in 0..from.size() {
@@ -2375,7 +2375,7 @@ fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
 
 /// A start that carries the given atoms, no mark coefficients and no new atom.
 fn atoms_start(loadings: Vec<f64>, log_rates: Vec<f64>, log_lambdas: Vec<f64>, rate_held: Vec<bool>) -> RankStart {
-    RankStart { mark_betas: Vec::new(), loadings, log_rates, log_lambdas, rate_held, atom: None }
+    RankStart { mark_betas: Vec::new(), log_noise: None, loadings, log_rates, log_lambdas, rate_held, atom: None }
 }
 
 /// At zero loading the curvature in the loading is a quadratic form in the
@@ -5620,4 +5620,368 @@ fn a_centred_forecast_across_its_reference_grid_matches_its_closed_form() {
             );
         }
     }
+}
+
+/// Two measured marks read at irregular times through two atoms, with no events: node
+/// times, `[η⁰ | a | ν | ln σ]`, and the readings of every node.
+fn reading_chain(log_noise: f64) -> (SubjectNodes, Vec<f64>) {
+    let times = [0.0, 0.3, 0.35, 1.2, 2.0];
+    let mut nodes = subject(&times, &[0.0; 5], &vec![vec![0.0, 0.0]; 5]);
+    nodes.readings = vec![vec![(0, 0.6), (1, -0.3)], vec![(0, 0.9)], vec![(1, -0.2)], vec![], vec![(1, 0.5), (1, 0.55)]];
+    let mut theta = vec![0.1, -0.1, 0.2, 0.0, 0.1, 0.1, 0.0, 0.0, -0.1, 0.2];
+    theta.extend([0.8, 0.3, -0.4, 0.7]);
+    theta.extend([0.7, 2.5]);
+    theta.extend([log_noise, log_noise + 0.3]);
+    (nodes, theta)
+}
+
+/// The log density of `reading_chain`'s readings: they are jointly Gaussian, with
+/// covariance `Σ_k a_dk a_ek e^{−ν_k |s − t|}` and the noise on the diagonal.
+fn reading_chain_density(nodes: &SubjectNodes, theta: &[f64]) -> f64 {
+    let (eta0, rest) = theta.split_at(10);
+    let (a, rates, log_noise) = (&rest[..4], &rest[4..6], &rest[6..]);
+    let read: Vec<(usize, usize, f64)> = (0..nodes.len())
+        .flat_map(|n| nodes.readings[n].iter().map(move |&(d, value)| (n, d, value)))
+        .collect();
+    let m = read.len();
+    let mut factor = Array2::<f64>::zeros((m, m));
+    let mut density = -0.5 * m as f64 * (2.0 * std::f64::consts::PI).ln();
+    let mut whitened = vec![0.0; m];
+    for i in 0..m {
+        let (n, d, value) = read[i];
+        for j in 0..=i {
+            let (l, e, _) = read[j];
+            let lag = nodes.times[n] - nodes.times[l];
+            let mut c: f64 = (0..2).map(|k| a[2 * d + k] * a[2 * e + k] * (-rates[k] * lag).exp()).sum();
+            if i == j {
+                c += (2.0 * log_noise[d]).exp();
+            }
+            c -= (0..j).map(|k| factor[[i, k]] * factor[[j, k]]).sum::<f64>();
+            factor[[i, j]] = if i == j { c.sqrt() } else { c / factor[[j, j]] };
+        }
+        let carried: f64 = (0..i).map(|k| factor[[i, k]] * whitened[k]).sum();
+        whitened[i] = (value - eta0[2 * n + d] - carried) / factor[[i, i]];
+        density -= factor[[i, i]].ln() + 0.5 * whitened[i] * whitened[i];
+    }
+    density
+}
+
+fn reading_chain_marginal(nodes: &SubjectNodes, theta: &[f64], order: usize, evaluation: Evaluation) -> super::marginal::SubjectOutput<f64> {
+    let gh = GaussHermite::new(order).expect("rule");
+    subject_marginal(
+        &SubjectInputs {
+            nodes,
+            eta0: &theta[..10],
+            loadings: &theta[10..14],
+            rates: &theta[14..16],
+            time_scale: 1.0,
+            gh: &gh,
+            continuation_gap: 0.0,
+            designs: None,
+            log_normaliser: None,
+            log_noise: &[(0, theta[16]), (1, theta[17])],
+        },
+        evaluation,
+    )
+    .expect("marginal")
+}
+
+/// Readings alone leave every density Gaussian, and the grids follow it exactly: the
+/// smallest rule gives the exact likelihood, for a noise far wider than the latent
+/// state's spread and for one ten thousand times narrower.
+#[test]
+fn readings_alone_give_the_exact_gaussian_likelihood_at_any_order_2961() {
+    for log_noise in [1.0, -0.7, -9.0] {
+        let (nodes, theta) = reading_chain(log_noise);
+        let exact = reading_chain_density(&nodes, &theta);
+        for order in [3, 9] {
+            let value = reading_chain_marginal(&nodes, &theta, order, Evaluation::Value).loglik;
+            // A residual divided by σ carries its rounding `ε/σ`, squared with it.
+            let bar = 1e-9 * (1.0 + exact.abs());
+            assert!((value - exact).abs() < bar, "ln σ {log_noise}, order {order}: {value} vs exact {exact}");
+        }
+    }
+}
+
+/// The derivative pass against differences of the exact Gaussian likelihood, in every
+/// predictor, loading, rate and noise scale.
+#[test]
+fn reading_derivatives_match_the_exact_gaussian_likelihood_2961() {
+    let (nodes, theta) = reading_chain(-0.7);
+    let p = theta.len();
+    let out = reading_chain_marginal(&nodes, &theta, 21, with_derivatives());
+    assert_eq!(out.gradient.len(), p);
+    let at = |steps: &[(usize, f64)]| {
+        let mut moved = theta.clone();
+        for &(i, step) in steps {
+            moved[i] += step;
+        }
+        reading_chain_density(&nodes, &moved)
+    };
+    let (h, g) = (1e-5, 1e-3);
+    let mut wrong = Vec::new();
+    for i in 0..p {
+        let exact = (at(&[(i, h)]) - at(&[(i, -h)])) / (2.0 * h);
+        if !((out.gradient[i] - exact).abs() < 1e-6 * (1.0 + exact.abs())) {
+            wrong.push(format!("gradient {i}: {} vs {exact}", out.gradient[i]));
+        }
+        for j in 0..=i {
+            let exact = (at(&[(i, g), (j, g)]) - at(&[(i, g), (j, -g)]) - at(&[(i, -g), (j, g)])
+                + at(&[(i, -g), (j, -g)]))
+                / (4.0 * g * g);
+            let value = out.hessian[i * p + j];
+            if !((value - exact).abs() < 1e-4 * (1.0 + exact.abs())) {
+                wrong.push(format!("hessian {i},{j}: {value} vs {exact}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} entries differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// One counting and one measured mark on one atom, with a precise reading in the
+/// middle: the value against the triple integral over the states, and the derivative
+/// pass against differences of the value.
+#[test]
+fn readings_beside_events_match_the_dense_integral_2961() {
+    let mut nodes = subject(
+        &[0.0, 0.5, 0.9],
+        &[0.6, 0.0, 0.8],
+        &[vec![1.0, 0.0], vec![1.0, 0.0], vec![0.0, 0.0]],
+    );
+    nodes.exposures.column_mut(1).fill(0.0);
+    nodes.readings[1] = vec![(1, 1.3)];
+    // [η⁰ | a | ν | ln σ]
+    let theta = [-0.2, 0.1, 0.0, 0.2, 0.3, 0.0, 0.9, 0.8, 1.1, 0.06_f64.ln()];
+    let evaluate = |theta: &[f64], evaluation| {
+        let gh = GaussHermite::new(31).expect("rule");
+        let inputs = SubjectInputs {
+            nodes: &nodes,
+            eta0: &theta[..6],
+            loadings: &theta[6..8],
+            rates: &theta[8..9],
+            time_scale: 1.0,
+            gh: &gh,
+            continuation_gap: 0.0,
+            designs: None,
+            log_normaliser: None,
+            log_noise: &[(1, theta[9])],
+        };
+        subject_marginal(&inputs, evaluation).expect("marginal")
+    };
+    let (a, b, noise) = (theta[6], theta[7], theta[9].exp());
+    let points: Vec<f64> = (0..=1400).map(|i| -7.0 + 0.01 * i as f64).collect();
+    let mut density: Vec<f64> = points.iter().map(|&z| gaussian(z, 0.0, 1.0)).collect();
+    for n in 0..3 {
+        if n > 0 {
+            let phi = (-theta[8] * nodes.gaps[n - 1]).exp();
+            density = points
+                .iter()
+                .map(|&to| {
+                    let moved = points.iter().zip(&density).map(|(&from, p)| p * gaussian(to, phi * from, 1.0 - phi * phi));
+                    0.01 * moved.sum::<f64>()
+                })
+                .collect();
+        }
+        for (z, p) in points.iter().zip(density.iter_mut()) {
+            let eta = theta[2 * n] - 0.5 * a * a + a * z;
+            *p *= (nodes.counts[[n, 0]] * eta - nodes.exposures[[n, 0]] * eta.exp()).exp();
+            for &(_, value) in &nodes.readings[n] {
+                *p *= gaussian(value, theta[2 * n + 1] + b * z, noise * noise);
+            }
+        }
+    }
+    let exact = (0.01 * density.iter().sum::<f64>()).ln();
+    let out = evaluate(&theta, with_derivatives());
+    assert!((out.loglik - exact).abs() < 1e-6, "filter {} vs dense integral {exact}", out.loglik);
+    let (p, h) = (theta.len(), 1e-4);
+    for i in 0..p {
+        let (mut plus, mut minus) = (theta, theta);
+        plus[i] += h;
+        minus[i] -= h;
+        let (plus, minus) = (evaluate(&plus, with_derivatives()), evaluate(&minus, with_derivatives()));
+        let fd = (plus.loglik - minus.loglik) / (2.0 * h);
+        assert!((out.gradient[i] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "gradient {i}: {} vs {fd}", out.gradient[i]);
+        for j in 0..p {
+            let fd = (plus.gradient[j] - minus.gradient[j]) / (2.0 * h);
+            let value = out.hessian[i * p + j];
+            assert!((value - fd).abs() < 1e-3 * (1.0 + fd.abs()), "hessian {i},{j}: {value} vs {fd}");
+        }
+    }
+}
+
+/// A reading conditions the survival after it and adds nothing to it. Under a static
+/// factor every spell is a ratio of one-dimensional integrals.
+#[test]
+fn a_reading_moves_the_survival_after_it_and_adds_no_factor_2961() {
+    let mut nodes = subject(
+        &[0.5, 1.0, 1.5, 2.0],
+        &[0.7, 0.0, 0.9, 0.0],
+        &[vec![0.0, 0.0], vec![0.0, 0.0], vec![0.0, 0.0], vec![1.0, 0.0]],
+    );
+    nodes.exposures.column_mut(1).fill(0.0);
+    nodes.readings[1] = vec![(1, 1.4)];
+    let (base, a, b, noise) = (-0.4, 0.8, 0.9, 0.3_f64);
+    let gh = GaussHermite::new(33).expect("rule");
+    let eta0 = [base, 0.0, base, 0.0, base, 0.0, base, 0.0];
+    let inputs = SubjectInputs {
+        nodes: &nodes,
+        eta0: &eta0,
+        loadings: &[a, b],
+        rates: &[0.0],
+        time_scale: 1.0,
+        gh: &gh,
+        continuation_gap: 0.0,
+        designs: None,
+        log_normaliser: None,
+        log_noise: &[(1, noise.ln())],
+    };
+    let spells = super::marginal::spells(&inputs, &[true, true]).expect("spells");
+    assert_eq!(spells.len(), 1);
+    let rate = |z: f64| (base - 0.5 * a * a + a * z).exp();
+    let integral = |f: &dyn Fn(f64) -> f64| -> f64 {
+        (0..=20_000).map(|i| -10.0 + 0.001 * i as f64).map(|z| 0.001 * gaussian(z, 0.0, 1.0) * f(z)).sum()
+    };
+    let read = |z: f64| gaussian(1.4, b * z, noise * noise);
+    let before = integral(&|z| (-0.7 * rate(z)).exp());
+    let at_reading = integral(&|z| (-0.7 * rate(z)).exp() * read(z));
+    let after = integral(&|z| (-1.6 * rate(z)).exp() * read(z));
+    let exact = before * after / at_reading;
+    assert!((spells[0].log_survival - exact.ln()).abs() < 1e-7, "{} vs {}", spells[0].log_survival, exact.ln());
+    let hazard = integral(&|z| (-1.6 * rate(z)).exp() * read(z) * rate(z)) / after;
+    let intensity = spells[0].intensities.as_ref().expect("an event closes the spell")[0];
+    assert!((intensity - hazard).abs() < 1e-6 * hazard, "{intensity} vs {hazard}");
+}
+
+/// A cohort whose first diagnosis and laboratory value share an Ornstein-Uhlenbeck
+/// state: `value = 120 + 15 (0.8 z + 0.5 ε)` twice a year.
+fn simulate_measured_cohort(subjects: usize, seed: u64) -> EventHistoryCohort {
+    let mut rng = Rng(seed);
+    let (follow_up, step) = (3.0, 0.02);
+    let phi = (-0.4_f64 * step).exp();
+    let subjects = (0..subjects)
+        .map(|s| {
+            let mut z = rng.normal();
+            let mut history = SubjectHistory {
+                id: format!("s{s}"),
+                entry: 0.0,
+                exit: follow_up,
+                events: Vec::new(),
+                segments: vec![CovariateSegment { start: 0.0, row: 0 }],
+                readings: Vec::new(),
+            };
+            for i in 0..150 {
+                let time = step * f64::from(i);
+                if i % 25 == 0 {
+                    let value = 120.0 + 15.0 * (0.8 * z + 0.5 * rng.normal());
+                    history.readings.push(Reading { time, mark: 1, value });
+                }
+                let hazard = (-1.6 + 1.1 * z).exp();
+                if history.events.is_empty() && rng.uniform() < 1.0 - (-hazard * step).exp() {
+                    history.events.push(Event { time: time + 0.5 * step, mark: 0 });
+                }
+                z = phi * z + (1.0 - phi * phi).sqrt() * rng.normal();
+            }
+            history
+        })
+        .collect();
+    EventHistoryCohort {
+        mark_names: vec!["diagnosis".to_string(), "lab".to_string()],
+        mark_kinds: vec![MarkKind::Once, MarkKind::Measured],
+        covariate_names: Vec::new(),
+        covariate_levels: Vec::new(),
+        covariates: Array2::zeros((1, 0)),
+        subjects,
+    }
+}
+
+/// A laboratory value and a diagnosis that share a latent state: the fit finds the
+/// noise of the assay and the shared state, a high value raises the forecast risk, a
+/// reading after the cutoff changes nothing, and the reloaded model forecasts the same.
+#[test]
+fn a_measured_mark_moves_the_risk_it_shares_a_state_with_2961() {
+    install_diagnostic_logger();
+    let mut cohort = simulate_measured_cohort(60, 5);
+    let started = std::time::Instant::now();
+    let fit = fit_event_history_formulas(&mut cohort, &["1"], BlockwiseFitOptions::default(), None).expect("fit");
+    let noise = fit.measurement_noise();
+    emit(&format!(
+        "[2961] rank {} in {:.1} s, noise {noise:?}, covariance {:?}",
+        fit.rank(),
+        started.elapsed().as_secs_f64(),
+        fit.covariance
+    ));
+    assert_eq!(noise.len(), 1);
+    assert!((noise[0].1 - 7.5).abs() < 2.0, "the assay's noise is 7.5, the fit gives {}", noise[0].1);
+    assert!(fit.rank() >= 1 && fit.covariance[[0, 1]] > 0.0);
+    let predictor = predictor_of(&fit, &cohort);
+    let baseline = predictor.baseline_rates(array![[1.0]].view(), 0).expect("baseline");
+    assert!((baseline[[0, 1]] - 120.0).abs() < 6.0, "the mean value is 120, the fit gives {}", baseline[[0, 1]]);
+    let kinds = cohort.mark_kinds.clone();
+    let history = |values: &[(f64, f64)]| {
+        let mut history = SubjectHistory {
+            id: "new".to_string(),
+            entry: 0.0,
+            exit: 1.0,
+            events: Vec::new(),
+            segments: vec![CovariateSegment { start: 0.0, row: 0 }],
+            readings: Vec::new(),
+        };
+        for &(time, value) in values {
+            history.record(&kinds, time, 1, Some(value)).expect("a reading");
+        }
+        history
+    };
+    let risk = |predictor: &EventHistoryPredictor, history: &SubjectHistory| {
+        let forecast = predictor
+            .forecast(&ForecastRequest {
+                history,
+                covariates: cohort.covariates.view(),
+                stratum: 0,
+                horizons: &[2.0],
+                future: &[],
+            })
+            .expect("forecast");
+        assert_eq!(forecast.expected_counts[[0, 1]], 0.0, "a measured mark never fires");
+        forecast.expected_counts[[0, 0]]
+    };
+    let unread = risk(&predictor, &history(&[]));
+    let low = risk(&predictor, &history(&[(0.4, 100.0), (0.9, 102.0)]));
+    let high = risk(&predictor, &history(&[(0.4, 140.0), (0.9, 143.0)]));
+    emit(&format!("[2961] one-year risk: low {low:.4}, unread {unread:.4}, high {high:.4}"));
+    assert!(low < 0.8 * unread && high > 1.2 * unread, "low {low}, unread {unread}, high {high}");
+    let longer = SubjectHistory { exit: 1.5, ..history(&[(0.4, 140.0), (0.9, 143.0), (1.4, 90.0)]) };
+    assert_eq!(risk(&predictor, &longer.prefix(1.0, &kinds).expect("prefix")), high);
+    let text = predictor.saved_text().expect("saved");
+    let reloaded = EventHistoryPredictor::from_saved_text(&text).expect("reloaded");
+    assert_eq!(risk(&reloaded, &history(&[(0.4, 140.0), (0.9, 143.0)])), high);
+}
+
+/// What a measured mark's rows may be, and where they land.
+#[test]
+fn readings_are_checked_and_become_nodes_of_their_own_2961() {
+    let mut cohort = simulate_measured_cohort(2, 1);
+    let kinds = cohort.mark_kinds.clone();
+    let history = &mut cohort.subjects[0];
+    assert!(history.record(&kinds, 1.0, 1, None).is_err(), "a reading needs its value");
+    assert!(history.record(&kinds, 1.0, 0, Some(2.0)).is_err(), "an event has none");
+    cohort.validate().expect("valid");
+    let nodes = expand_nodes(&cohort, 3, 0).expect("nodes");
+    let (unit, first) = (&nodes.units[0], &nodes.subjects[0]);
+    let read: Vec<(f64, f64)> = (0..first.len())
+        .filter(|&n| first.only_reads(n))
+        .map(|n| (first.times[n], unit.centre + unit.scale * first.readings[n][0].1))
+        .collect();
+    let given: Vec<(f64, f64)> = cohort.subjects[0].readings.iter().map(|r| (r.time, r.value)).collect();
+    assert_eq!(read.len(), given.len());
+    for ((t, value), (at, reading)) in read.iter().zip(&given) {
+        assert!(t == at && (value - reading).abs() < 1e-9 * reading.abs(), "({t}, {value}) vs ({at}, {reading})");
+    }
+    assert!(first.exposures.column(1).iter().all(|&w| w == 0.0), "a measured mark has no compensator");
+    for (time, mark) in [(3.5, 1), (-0.1, 1), (1.0, 0)] {
+        let mut wrong = cohort.clone();
+        wrong.subjects[0].readings.push(Reading { time, mark, value: 1.0 });
+        assert!(wrong.validate().is_err(), "a reading of mark {mark} at {time} is accepted");
+    }
+    cohort.subjects[0].events = vec![Event { time: 1.0, mark: 1 }];
+    assert!(cohort.validate().is_err(), "an event of a measured mark is accepted");
 }

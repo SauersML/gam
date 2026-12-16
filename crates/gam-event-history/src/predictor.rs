@@ -22,7 +22,7 @@
 //! covariate rows.
 
 use super::chain::GaussHermite;
-use super::cohort::{EventHistoryCohort, EventHistoryError, MarkKind};
+use super::cohort::{EventHistoryCohort, EventHistoryError, MarkKind, MeasuredUnit};
 use super::family::{
     EventHistoryFit, ReferenceLawShape, ReferenceTables, RiskSetCentring, atom_rates_of,
     reference_law, reference_normalisers,
@@ -40,9 +40,10 @@ use std::path::Path;
 /// Kind of the saved event-history model in the shared saved-model envelope.
 const EVENT_HISTORY_MODEL_KIND: &str = "event-history";
 
-/// Version of the saved event-history model. Version 2 requires the coefficient
-/// posterior, and reads the loadings and rates from the coefficients.
-const EVENT_HISTORY_MODEL_VERSION: u64 = 2;
+/// Version of the saved event-history model. Version 3 holds the coefficient
+/// posterior and the measured marks' units, and reads the loadings, the rates and the
+/// noise scales from the coefficients.
+const EVENT_HISTORY_MODEL_VERSION: u64 = 3;
 
 /// The frozen schema, the law, the reference evolution and the posterior, as
 /// one document.
@@ -50,12 +51,15 @@ const EVENT_HISTORY_MODEL_VERSION: u64 = 2;
 pub(crate) struct PredictorDocument {
     mark_names: Vec<String>,
     mark_kinds: Vec<MarkKind>,
+    /// The unit of every measured mark, in mark order.
+    pub(crate) units: Vec<MeasuredUnit>,
     covariate_names: Vec<String>,
     covariate_levels: Vec<Vec<String>>,
     pub(crate) frozen_specs: Vec<TermCollectionSpec>,
     /// The column of a node row that holds time; the covariates precede it.
     pub(crate) time_column: usize,
-    /// Flat coefficients: the mark blocks in mark order, then the latent block.
+    /// Flat coefficients: the mark blocks in mark order, then the latent block, then
+    /// the log noise scales of the measured marks.
     coefficients: Vec<f64>,
     /// The width of each block, in that order.
     block_widths: Vec<usize>,
@@ -99,6 +103,8 @@ pub(crate) struct ParameterState {
     pub loadings: Vec<f64>,
     /// Each atom's dimensionless rate.
     pub rates: Vec<f64>,
+    /// Every measured mark with its log noise scale.
+    pub log_noise: Vec<(usize, f64)>,
     /// The reference evolution at these coefficients, or `None` where the
     /// baselines are centred on the stationary prior.
     pub centring: Option<RiskSetCentring>,
@@ -167,6 +173,7 @@ impl EventHistoryPredictor {
         Self::derive(PredictorDocument {
             mark_names: cohort.mark_names.clone(),
             mark_kinds: fit.mark_kinds.clone(),
+            units: fit.nodes.units.clone(),
             covariate_names: cohort.covariate_names.clone(),
             covariate_levels: cohort.covariate_levels.clone(),
             frozen_specs: fit.frozen_specs.clone(),
@@ -208,16 +215,21 @@ impl EventHistoryPredictor {
                 document.covariate_levels.len()
             )));
         }
-        // The latent block is present exactly when the model carries atoms: the
-        // loadings, then the rates that are coefficients.
-        let blocks = marks + usize::from(document.atoms > 0);
+        let measured = (0..marks).filter(|&d| document.mark_kinds[d] == MarkKind::Measured);
+        if !document.units.iter().map(|unit| unit.mark).eq(measured) {
+            return Err(inconsistent("a saved event-history model holds one unit per measured mark, in mark order"));
+        }
+        // After the marks' blocks: with atoms their loadings, then the rates that are
+        // coefficients; with measured marks their noise scales.
         let latent = marks * document.atoms + document.held_rates.iter().filter(|held| held.is_none()).count();
+        let after: Vec<usize> = [latent, document.units.len()].into_iter().filter(|&width| width > 0).collect();
+        let blocks = marks + after.len();
         if document.block_widths.len() != blocks
             || document.held_rates.len() != document.atoms
-            || (document.atoms > 0 && document.block_widths[marks] != latent)
+            || document.block_widths[marks..] != after
         {
             return Err(inconsistent(format!(
-                "a saved event-history model of {marks} marks and {} atoms needs {blocks} coefficient blocks, the latent one {latent} wide, and holds blocks of {:?} with {} rate holds",
+                "a saved event-history model of {marks} marks and {} atoms needs {blocks} coefficient blocks, those after the marks' {after:?} wide, and holds blocks of {:?} with {} rate holds",
                 document.atoms,
                 document.block_widths,
                 document.held_rates.len()
@@ -285,8 +297,7 @@ impl EventHistoryPredictor {
         Ok(state)
     }
 
-    /// The fitted coefficients: the mark blocks in mark order, then the latent
-    /// block.
+    /// The fitted coefficients, block after block.
     pub(crate) fn coefficients(&self) -> &[f64] {
         &self.document.coefficients
     }
@@ -364,6 +375,12 @@ fn uncentred_state(document: &PredictorDocument, block_offsets: &[usize], coeffi
             .collect(),
         rates: atom_rates_of(document.rate_band, &document.held_rates, loadings.len(), &Array1::from(latent.to_vec())),
         loadings,
+        log_noise: document
+            .units
+            .iter()
+            .zip(&coefficients[coefficients.len() - document.units.len()..])
+            .map(|(unit, log_noise)| (unit.mark, *log_noise))
+            .collect(),
         centring: None,
     }
 }

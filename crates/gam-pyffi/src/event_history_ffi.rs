@@ -6,7 +6,7 @@
 use crate::ffi::ffi_errors::{detach_py_result, py_value_error};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, CovariateValue, Event, EventHistoryCohort, EventHistoryFit,
+    CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryFit,
     EventHistoryPredictor, ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest,
     ReferenceStrata, SubjectHistory, code_covariate_value, fit_event_history_formulas,
     mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
@@ -247,6 +247,13 @@ impl PyEventHistoryModel {
         self.fit.fit.log_likelihood
     }
 
+    /// Every measured mark's name and the standard deviation of a reading about its
+    /// predictor and the latent state, in the mark's own unit.
+    fn measurement_noise(&self) -> Vec<(String, f64)> {
+        let names = self.predictor.mark_names();
+        self.fit.measurement_noise().into_iter().map(|(mark, sd)| (names[mark].clone(), sd)).collect()
+    }
+
     fn reml_score(&self) -> Option<f64> {
         self.fit.fit.reml_score()
     }
@@ -481,11 +488,12 @@ impl PyEventHistoryPredictor {
 
     /// Forecast a history that is not a training subject's — or a training
     /// subject's prefix — from its own records: entry and exit, events as
-    /// parallel time and mark-label vectors, covariate segments as parallel
+    /// parallel time, mark-label and value vectors (a value for a measured mark
+    /// alone), covariate segments as parallel
     /// start times and `covariates` records (one per segment, in the cohort's
     /// columns, coded here against its levels). With `cutoff`, the history is cut
     /// to what was known at the cutoff before forecasting.
-    #[pyo3(signature = (entry, exit, event_time, event_marks, segment_start, covariates, cutoff, horizons, future, stratum))]
+    #[pyo3(signature = (entry, exit, event_time, event_marks, event_values, segment_start, covariates, cutoff, horizons, future, stratum))]
     fn forecast_history<'py>(
         &self,
         py: Python<'py>,
@@ -493,6 +501,7 @@ impl PyEventHistoryPredictor {
         exit: f64,
         event_time: Vec<f64>,
         event_marks: Vec<String>,
+        event_values: Vec<Option<f64>>,
         segment_start: Vec<f64>,
         covariates: Vec<Vec<Bound<'py, PyAny>>>,
         cutoff: Option<f64>,
@@ -500,18 +509,11 @@ impl PyEventHistoryPredictor {
         future: Vec<(f64, Vec<Bound<'py, PyAny>>)>,
         stratum: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if event_time.len() != event_marks.len() {
+        if event_time.len() != event_marks.len() || event_time.len() != event_values.len() {
             return Err(py_value_error(
-                "event_time and event_marks must have equal length".to_string(),
+                "event_time, event_marks and event_values must have equal length".to_string(),
             ));
         }
-        let event_mark = event_marks
-            .iter()
-            .map(|label| {
-                mark_index_of(self.predictor.mark_names(), label)
-                    .map_err(|e| py_value_error(e.to_string()))
-            })
-            .collect::<PyResult<Vec<usize>>>()?;
         let mut table = Array2::<f64>::zeros((covariates.len(), self.predictor.covariate_names().len()));
         for (row, record) in covariates.iter().enumerate() {
             for (j, code) in coded_record(&self.predictor, record)?.into_iter().enumerate() {
@@ -525,22 +527,23 @@ impl PyEventHistoryPredictor {
                 table.nrows()
             )));
         }
-        let history = SubjectHistory {
-            readings: Vec::new(),
+        let mut history = SubjectHistory {
             id: "history".to_string(),
             entry,
             exit,
-            events: event_time
-                .iter()
-                .zip(event_mark.iter())
-                .map(|(&time, &mark)| Event { time, mark })
-                .collect(),
+            events: Vec::new(),
             segments: segment_start
                 .iter()
                 .enumerate()
                 .map(|(row, &start)| CovariateSegment { start, row })
                 .collect(),
+            readings: Vec::new(),
         };
+        for ((&time, label), &value) in event_time.iter().zip(&event_marks).zip(&event_values) {
+            mark_index_of(self.predictor.mark_names(), label)
+                .and_then(|mark| history.record(self.predictor.mark_kinds(), time, mark, value))
+                .map_err(|e| py_value_error(e.to_string()))?;
+        }
         let future = future_segments(&self.predictor, future)?;
         let predictor = Arc::clone(&self.predictor);
         let result = detach_py_result(py, "event-history forecast", move || {
@@ -566,7 +569,7 @@ impl PyEventHistoryPredictor {
 
 /// Fit an event-history model from flat arrays.
 #[pyfunction]
-#[pyo3(signature = (declared_marks, covariate_names, covariate_columns, subject_ids, entry, exit, event_subject, event_time, event_marks, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
+#[pyo3(signature = (declared_marks, covariate_names, covariate_columns, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
 fn fit_event_history(
     py: Python<'_>,
     declared_marks: Option<Vec<(String, String)>>,
@@ -578,6 +581,7 @@ fn fit_event_history(
     event_subject: Vec<usize>,
     event_time: Vec<f64>,
     event_marks: Vec<String>,
+    event_values: Vec<Option<f64>>,
     segment_subject: Vec<usize>,
     segment_start: Vec<f64>,
     segment_row: Vec<usize>,
@@ -591,9 +595,9 @@ fn fit_event_history(
             "subject_ids, entry and exit must have one entry per subject ({n})"
         )));
     }
-    if event_subject.len() != event_time.len() || event_subject.len() != event_marks.len() {
+    if [event_time.len(), event_marks.len(), event_values.len()] != [event_subject.len(); 3] {
         return Err(py_value_error(
-            "event_subject, event_time and event_marks must have equal length".to_string(),
+            "event_subject, event_time, event_marks and event_values must have equal length".to_string(),
         ));
     }
     if segment_subject.len() != segment_start.len() || segment_subject.len() != segment_row.len() {
@@ -654,23 +658,21 @@ fn fit_event_history(
         .iter()
         .zip(entry.iter().zip(exit.iter()))
         .map(|(id, (&entry, &exit))| SubjectHistory {
-            readings: Vec::new(),
             id: id.clone(),
             entry,
             exit,
             events: Vec::new(),
             segments: Vec::new(),
+            readings: Vec::new(),
         })
         .collect();
-    for ((&s, &t), &m) in event_subject
-        .iter()
-        .zip(event_time.iter())
-        .zip(event_mark.iter())
+    for (((&s, &time), &mark), &value) in
+        event_subject.iter().zip(&event_time).zip(&event_mark).zip(&event_values)
     {
         let subject = subjects
             .get_mut(s)
             .ok_or_else(|| py_value_error(format!("event subject index {s} is out of range")))?;
-        subject.events.push(Event { time: t, mark: m });
+        subject.record(&mark_kinds, time, mark, value).map_err(|e| py_value_error(e.to_string()))?;
     }
     for ((&s, &start), &row) in segment_subject
         .iter()

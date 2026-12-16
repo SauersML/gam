@@ -5,7 +5,7 @@ use crate::cli_args::FitEventsArgs;
 use crate::model_build::print_inference_summary;
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, Event, EventHistoryCohort, EventHistoryPredictor,
+    CovariateCells, CovariateSegment, EventHistoryCohort, EventHistoryPredictor,
     ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest, ReferenceStrata,
     SubjectHistory, fit_event_history_formulas, pit_uniform_distance, resolve_mark_vocabulary,
 };
@@ -85,18 +85,24 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
             ));
         }
         subjects.push(SubjectHistory {
-            readings: Vec::new(),
             id: (*id).to_string(),
             entry: parse_f64(entry, "entry")?,
             exit: parse_f64(exit, "exit")?,
             events: Vec::new(),
             segments: Vec::new(),
+            readings: Vec::new(),
         });
     }
     let (event_headers, event_rows) = read_csv(&args.events)?;
     let event_ids = column(&event_headers, &event_rows, "id", &args.events)?;
     let event_times = column(&event_headers, &event_rows, "time", &args.events)?;
     let event_marks = column(&event_headers, &event_rows, "mark", &args.events)?;
+    // The value of a measured mark's row; the column is optional, and empty elsewhere.
+    let event_values = if event_headers.iter().any(|h| h == "value") {
+        column(&event_headers, &event_rows, "value", &args.events)?
+    } else {
+        vec![""; event_rows.len()]
+    };
     // The mark vocabulary: declared with kinds, or the observed marks, all
     // recurrent; the cohort resolver also indexes every event's mark.
     if args.marks.is_empty() && event_marks.is_empty() {
@@ -119,18 +125,15 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
     };
     let (mark_names, mark_kinds, event_mark_indices) =
         resolve_mark_vocabulary(declared, &event_marks).map_err(|e| e.to_string())?;
-    for ((id, time), mark_index) in event_ids
-        .iter()
-        .zip(event_times.iter())
-        .zip(event_mark_indices.iter())
+    for (((id, time), mark_index), value) in
+        event_ids.iter().zip(&event_times).zip(&event_mark_indices).zip(&event_values)
     {
         let subject = *index
             .get(*id)
             .ok_or_else(|| format!("event subject {id:?} is not in the subjects table"))?;
-        subjects[subject].events.push(Event {
-            time: parse_f64(time, "event time")?,
-            mark: *mark_index,
-        });
+        let time = parse_f64(time, "event time")?;
+        let value = (!value.is_empty()).then(|| parse_f64(value, "value")).transpose()?;
+        subjects[subject].record(&mark_kinds, time, *mark_index, value).map_err(|e| e.to_string())?;
     }
     let (cov_headers, cov_rows) = read_csv(&args.covariates)?;
     let cov_ids = column(&cov_headers, &cov_rows, "id", &args.covariates)?;
@@ -277,6 +280,12 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
         "mark_kinds".to_string(),
         json!(mark_kinds.iter().map(|k| k.name()).collect::<Vec<_>>()),
     );
+    let noise = fit.measurement_noise();
+    if !noise.is_empty() {
+        let noise: Map<String, Value> =
+            noise.into_iter().map(|(mark, sd)| (mark_names[mark].clone(), json!(sd))).collect();
+        summary.insert("measurement_noise".to_string(), Value::Object(noise));
+    }
     summary.insert("covariates".to_string(), json!(covariate_names));
     summary.insert("covariate_levels".to_string(), json!(covariate_levels));
     summary.insert(

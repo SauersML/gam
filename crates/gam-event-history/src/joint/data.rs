@@ -984,6 +984,7 @@ impl FrozenJointSchema {
                         .iter()
                         .any(|e| e.mark == d && e.time <= subject.entry),
                     MarkKind::Recurrent | MarkKind::Terminal => true,
+                    MarkKind::Measured => false,
                 })
                 .collect();
             // A measurement on an event date observes the state the visit

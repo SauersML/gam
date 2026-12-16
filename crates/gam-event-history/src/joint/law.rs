@@ -218,7 +218,7 @@ impl JointHistory {
         let mut risk = self.initially_at_risk.clone();
         for &d in self.events.iter().flatten() {
             match marks[d] {
-                MarkKind::Recurrent => (),
+                MarkKind::Recurrent | MarkKind::Measured => (),
                 MarkKind::Once => risk[d] = false,
                 MarkKind::Terminal => return None,
             }
@@ -244,6 +244,9 @@ impl JointLikelihood {
             return Err(invalid(
                 "joint model needs marks, a baseline basis, a population basis, and a state drive basis",
             ));
+        }
+        if spec.marks.contains(&MarkKind::Measured) {
+            return Err(invalid("the joint model reads no measured mark; the event-history model does"));
         }
         if spec.measurements.iter().any(|m| {
             matches!(m,
@@ -430,7 +433,7 @@ impl JointLikelihood {
             for (d, kind) in self.spec.marks.iter().enumerate() {
                 let count = fired.iter().filter(|&&e| e == d).count();
                 match kind {
-                    MarkKind::Recurrent => (),
+                    MarkKind::Recurrent | MarkKind::Measured => (),
                     MarkKind::Once | MarkKind::Terminal if count > 1 => {
                         return Err(invalid(
                             "a once-only or terminal mark fires at most once at a node",
