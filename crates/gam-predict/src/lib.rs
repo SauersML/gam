@@ -4974,7 +4974,11 @@ mod tests {
                 panic!("`{formula}` is a standard Gaussian fit");
             };
             let fit = &fitted.fit;
-            assert_eq!(fit.geometry.as_ref().is_some_and(|g| g.constrained_posterior.is_some()), !bounds.is_empty());
+            let geometry = fit.geometry.as_ref();
+            assert_eq!(
+                geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some()),
+                !bounds.is_empty(),
+            );
             let family = fit.likelihood_family.clone().expect("the fit names its family");
             let offset = Array1::zeros(12);
             let design = fitted.design.design.clone();
