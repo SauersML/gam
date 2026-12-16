@@ -1314,6 +1314,35 @@ mod tests {
         (y, w, x, s0)
     }
 
+    /// A rho whose inner solve is refused is refused by that solve's own error on
+    /// every outer route, so the reason reaches whoever reports the fit.
+    #[test]
+    fn a_refused_inner_solve_names_itself_on_every_outer_route() {
+        use crate::rho_optimizer::OuterEvalOrder;
+        let (y, w, x, s0) = logit_reset_fixture();
+        // One step would be enough: the polish after the loop takes it to the mode.
+        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false)
+            .with_max_iterations(0);
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+        let rho = array![0.0];
+        let named = |route: &str, cost: Result<f64, EstimationError>| {
+            assert!(
+                matches!(cost, Err(EstimationError::PirlsDidNotConverge { .. })),
+                "{route} gave {cost:?}"
+            );
+        };
+        named("the value", state.compute_cost(&rho));
+        for order in [
+            OuterEvalOrder::Value,
+            OuterEvalOrder::ValueAndGradient,
+            OuterEvalOrder::ValueGradientHessian,
+        ] {
+            let eval = state.compute_outer_eval_with_order(&rho, order);
+            named(&format!("{order:?}"), eval.map(|eval| eval.cost));
+        }
+        named("the fixed-point step", state.compute_efs_steps(&rho).map(|eval| eval.cost));
+    }
+
     #[test]
     pub(crate) fn reset_outer_seed_state_drops_the_warm_started_pirls_entries() {
         // The cross-attempt cleanup contract a restart relies on: a solve
