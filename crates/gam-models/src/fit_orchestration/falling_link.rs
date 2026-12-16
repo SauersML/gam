@@ -240,56 +240,53 @@ mod tests {
     }
 
     /// With one covariate the link is a function of the index alone, so its fall can be read off
-    /// neighbouring rows.
+    /// neighbouring rows. These fits fall beyond their rows at most, so each is read a second time
+    /// with a straight part that falls by one more for every unit of the index.
     #[test]
-    fn a_fit_says_when_its_link_falls_between_its_rows() {
+    fn a_fit_says_where_its_link_falls() {
         let config = FitConfig {
             family: Some("binomial".to_string()),
             ..FitConfig::default()
         };
-        let (mut fitted, mut falling, mut beyond) = (0, 0, 0);
-        for seed in 0..12 {
+        for seed in 0..4 {
             let formula = "y ~ x + link(type=flexible(probit))";
-            let outcome = match fit_from_formula_with_notes(formula, &sample(seed), &config) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    println!("seed {seed} refused: {error}");
-                    continue;
-                }
-            };
-            let FitResult::Standard(fit) = &outcome.result else {
+            let outcome = fit_from_formula_with_notes(formula, &sample(seed), &config).expect("fit");
+            let FitResult::Standard(mut fit) = outcome.result else {
                 panic!("a binomial fit with one predictor is a standard fit");
             };
-            let shift = Array1::from(fit.wiggle_saved_index_shift.clone().expect("index shift"));
-            let [mean, warp] = fit.fit.block_states.as_slice() else {
-                panic!("a mean block and a warp block");
-            };
-            let index = &mean.eta + &fit.design.design.dot(&shift);
-            let (knots, degree) = (fit.wiggle_knots.as_ref(), fit.wiggle_degree);
-            let basis = monotone_wiggle_basis_with_derivative_order(
-                index.view(),
-                knots.expect("knots"),
-                degree.expect("degree"),
-                0,
-            );
-            let link = &mean.eta + &basis.expect("warp").dot(&warp.beta);
-            let mut order: Vec<usize> = (0..index.len()).collect();
-            order.sort_by(|&a, &b| index[a].total_cmp(&index[b]));
-            let falls = order.windows(2).any(|pair| link[pair[1]] < link[pair[0]] - 1e-9);
-            let said = |part: &str| {
-                let notes = &outcome.inference_notes.advisories;
-                notes.iter().any(|note| note.starts_with("learned link:") && note.contains(part))
-            };
-            println!(
-                "seed {seed}: falls {falls}, {:?}",
-                outcome.inference_notes.advisories
-            );
-            assert!(said("lie there") || !falls, "seed {seed} falls unsaid");
-            fitted += 1;
-            falling += usize::from(falls);
-            beyond += usize::from(said("beyond the rows"));
+            let mut told = outcome.inference_notes.advisories;
+            told.retain(|note| note.starts_with("learned link:"));
+            for tilt in [0.0, 1.0] {
+                // What leaves the coefficients goes into the shift, so the index stays.
+                let mean = &mut fit.fit.block_states[0];
+                let shift = Array1::from(fit.wiggle_saved_index_shift.clone().expect("index shift"));
+                let index = &mean.eta + &fit.design.design.dot(&shift);
+                let whole = &mean.beta + &shift;
+                mean.eta.scaled_add(-tilt, &index);
+                mean.beta.scaled_add(-tilt, &whole);
+                fit.wiggle_saved_index_shift = Some((shift + whole * tilt).to_vec());
+
+                let basis = monotone_wiggle_basis_with_derivative_order(
+                    index.view(),
+                    fit.wiggle_knots.as_ref().expect("knots"),
+                    fit.wiggle_degree.expect("degree"),
+                    0,
+                )
+                .expect("warp");
+                let link = &fit.fit.block_states[0].eta + &basis.dot(&fit.fit.block_states[1].beta);
+                let mut order: Vec<usize> = (0..index.len()).collect();
+                order.sort_by(|&a, &b| index[a].total_cmp(&index[b]));
+                let falls = order.windows(2).any(|pair| link[pair[1]] < link[pair[0]] - 1e-9);
+
+                let notes = falling_link_notes(&fit, Array1::ones(index.len()).view());
+                let said = |part: &str| notes.iter().any(|note| note.contains(part));
+                assert!(said("rows lie there") || !falls, "seed {seed}: falls unsaid, {notes:?}");
+                if tilt == 0.0 {
+                    assert_eq!(notes, told, "seed {seed}: the fit's own notes");
+                } else {
+                    assert!(falls && said("beyond the rows"), "seed {seed}: {notes:?}");
+                }
+            }
         }
-        println!("{fitted} fitted, {falling} fall within the rows, {beyond} beyond them");
-        assert!(falling > 0 && beyond > 0, "no sample here has a falling link");
     }
 }
