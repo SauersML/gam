@@ -854,10 +854,11 @@ fn flex_hessian_matvec_matches_dense_hessian() {
     let (family, states, cache, direction) = flex_hessian_matvec_fixture(96)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex Hv fixture", e));
     let dense = family
-        .exact_newton_joint_hessian_dense_from_cache(&states, &cache)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "dense Hessian", e));
+        .flex_joint_gradient_hessian(&states, &cache)
+        .unwrap_or_else(|e| panic!("{} failed: {:?}", "dense Hessian", e))
+        .hessian;
     let from_matvec = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &cache)
+        .joint_hessian_product(&direction, &states, &cache)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parallel chunked Hv", e));
     let from_dense = dense.dot(&direction);
     assert_allclose_relative(&from_matvec, &from_dense, 1.0e-13);
@@ -1916,7 +1917,7 @@ fn bernoulli_sigma_psi_terms_subsample_full_equals_unsampled() {
     let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
 
     let baseline = family
-        .sigma_exact_joint_psi_terms(&states, &specs, &BlockwiseFitOptions::default())
+        .sigma_exact_joint_psi_terms(&states, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline psi terms", e))
         .expect("baseline some");
 
@@ -1925,7 +1926,7 @@ fn bernoulli_sigma_psi_terms_subsample_full_equals_unsampled() {
         OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
     ));
     let with_full = family
-        .sigma_exact_joint_psi_terms(&states, &specs, &opts_full)
+        .sigma_exact_joint_psi_terms(&states, &opts_full)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "psi terms with full mask", e))
         .expect("some");
 
@@ -1965,7 +1966,7 @@ fn bernoulli_sigma_psi_terms_subsample_half_scales_correctly() {
         OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
     ));
     let scaled = family
-        .sigma_exact_joint_psi_terms(&states, &specs, &opts_half)
+        .sigma_exact_joint_psi_terms(&states, &opts_half)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "scaled", e))
         .expect("some");
 
@@ -1974,7 +1975,7 @@ fn bernoulli_sigma_psi_terms_subsample_half_scales_correctly() {
         even_mask, m, 0, 1.0,
     )));
     let raw = family
-        .sigma_exact_joint_psi_terms(&states, &specs, &opts_raw)
+        .sigma_exact_joint_psi_terms(&states, &opts_raw)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "raw", e))
         .expect("some");
 
@@ -2165,7 +2166,7 @@ fn bernoulli_psi_workspace_with_options_threads_subsample_to_first_order() {
 
     // Reference: call the family-level subsample-aware sigma path directly.
     let direct = family
-        .sigma_exact_joint_psi_terms(&states, &specs, &opts_half)
+        .sigma_exact_joint_psi_terms(&states, &opts_half)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "direct sigma terms with options", e))
         .expect("direct some");
 
@@ -7510,7 +7511,7 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
     let specs = vec![dummy_blockspec(1, z.len()), dummy_blockspec(1, z.len())];
 
     let terms = family
-        .sigma_exact_joint_psi_terms(&block_states, &specs, &BlockwiseFitOptions::default())
+        .sigma_exact_joint_psi_terms(&block_states, &BlockwiseFitOptions::default())
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "analytic sigma psi terms", e))
         .expect("sigma terms present");
     assert!(terms.objective_psi.is_finite());

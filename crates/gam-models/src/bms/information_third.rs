@@ -5,6 +5,7 @@
 use super::family::*;
 use super::gradient_paths::*;
 use super::hessian_paths::*;
+use super::psi_rows::{PsiAxisSpec, moves_design};
 use super::*;
 
 impl BernoulliMarginalSlopeFamily {
@@ -20,26 +21,21 @@ impl BernoulliMarginalSlopeFamily {
         if self.effective_flex_active(states)? {
             return Ok(None);
         }
-        let locate = |index| match layout.axis(index) {
-            Some(crate::custom_family::CustomFamilyHyperAxis::DesignPenalty { .. }) => {
-                psi_derivative_location(layout.design_derivative_blocks(), index).ok_or_else(|| {
-                    format!("BMS third information cannot locate design axis {index}")
-                })
-            }
-            _ => Err(format!(
-                "BMS third information requires a design hyperparameter, got axis {index}"
-            )),
+        if !moves_design(layout, psi_i) || psi_j.is_some_and(|psi_j| !moves_design(layout, psi_j)) {
+            return Err(format!(
+                "BMS third information requires design hyperparameters, got {psi_i} and {psi_j:?}"
+            ));
+        }
+        let blocks = layout.design_derivative_blocks();
+        let located = match psi_j {
+            Some(psi_j) => self
+                .psi_pair(blocks, psi_i, psi_j)?
+                .map(|pair| (pair.first, Some(pair.second), pair.second_design)),
+            None => self.psi_axis(blocks, psi_i)?.map(|axis| (axis, None, None)),
         };
-        let (block_i, local_i) = locate(psi_i)?;
-        let axis_i =
-            self.resolve_psi_axis_spec(layout.design_derivative_blocks(), block_i, local_i)?;
-        let axis_j = psi_j
-            .map(|j| {
-                let (block, local) = locate(j)?;
-                self.resolve_psi_axis_spec(layout.design_derivative_blocks(), block, local)
-                    .map(|axis| (axis, local))
-            })
-            .transpose()?;
+        let (axis_i, axis_j, map_ij) = located.ok_or_else(|| {
+            format!("BMS third information cannot locate design axes {psi_i} and {psi_j:?}")
+        })?;
         let slices = block_slices(self);
         let p = slices.total;
         let pm = slices.marginal.len();
@@ -52,28 +48,6 @@ impl BernoulliMarginalSlopeFamily {
             );
         }
         let n = self.y.len();
-        let map_ij = if let Some((j, local_j)) = axis_j.as_ref() {
-            if j.block_idx == block_i {
-                let blocks = layout.design_derivative_blocks();
-                Some(
-                    gam_custom_family::resolve_custom_family_x_psi_psi_map(
-                        &blocks[block_i][local_i],
-                        &blocks[block_i][*local_j],
-                        *local_j,
-                        n,
-                        axis_i.psi_map.ncols(),
-                        0..n,
-                        "BMS third information mixed design",
-                        &self.policy,
-                    )
-                    .map_err(|e| e.to_string())?,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let mut row_weights = vec![0.0; n];
         for row in outer_weighted_rows(options, n) {
             row_weights[row.index] = row.weight;
@@ -82,8 +56,7 @@ impl BernoulliMarginalSlopeFamily {
         let widths = [pm, p - pm];
         let axes = HyperThirdInformationAxes {
             axis_i: &axis_i,
-            block_i,
-            axis_j: axis_j.as_ref().map(|(axis, _)| axis),
+            axis_j: axis_j.as_ref(),
             map_ij: map_ij.as_ref(),
             beta_direction,
         };
@@ -121,6 +94,12 @@ impl BernoulliMarginalSlopeFamily {
             .slope_design
             .try_row_chunk(start..end)
             .map_err(|e| e.to_string())?;
+        let psi_rows = |map: &gam_custom_family::PsiDesignMap| {
+            map.row_chunk(start..end).map_err(|e| e.to_string())
+        };
+        let ri = psi_rows(&axes.axis_i.psi_map)?;
+        let rj = axes.axis_j.map(|axis| psi_rows(&axis.psi_map)).transpose()?;
+        let rij = axes.map_ij.map(psi_rows).transpose()?;
         let rows = end - start;
         let mut chunk = HyperThirdInformationRows {
             x: Array2::zeros((rows, p)),
@@ -129,7 +108,7 @@ impl BernoulliMarginalSlopeFamily {
             xuv: Array2::zeros((rows, p)),
             coefficients: vec![[[[[0.0; 4]; 2]; 2]; 2]; rows],
         };
-        let offset_i = if axes.block_i == 0 { 0 } else { pm };
+        let offset_i = if axes.axis_i.block_idx == 0 { 0 } else { pm };
         for row in start..end {
             let local = row - start;
             let ht_weight = row_weights[row];
@@ -146,28 +125,24 @@ impl BernoulliMarginalSlopeFamily {
             let mut u = [0.0; 2];
             let mut v = [0.0; 2];
             let mut uv = [0.0; 2];
-            let ri = axes
-                .axis_i
-                .psi_map
-                .row_vector(row)
-                .map_err(|e| e.to_string())?;
+            let ri = ri.row(local);
             for (a, value) in ri.iter().enumerate() {
                 chunk.xu[[local, offset_i + a]] = *value;
             }
-            u[axes.block_i] = ri.dot(&states[axes.block_i].beta);
-            if let Some(axis) = axes.axis_j {
-                let rj = axis.psi_map.row_vector(row).map_err(|e| e.to_string())?;
+            u[axes.axis_i.block_idx] = ri.dot(&states[axes.axis_i.block_idx].beta);
+            if let (Some(axis), Some(rj)) = (axes.axis_j, rj.as_ref()) {
+                let rj = rj.row(local);
                 let offset_j = if axis.block_idx == 0 { 0 } else { pm };
                 for (a, value) in rj.iter().enumerate() {
                     chunk.xv[[local, offset_j + a]] = *value;
                 }
                 v[axis.block_idx] = rj.dot(&states[axis.block_idx].beta);
-                if let Some(map) = axes.map_ij {
-                    let rij = map.row_vector(row).map_err(|e| e.to_string())?;
+                if let Some(rij) = rij.as_ref() {
+                    let rij = rij.row(local);
                     for (a, value) in rij.iter().enumerate() {
                         chunk.xuv[[local, offset_i + a]] = *value;
                     }
-                    uv[axes.block_i] = rij.dot(&states[axes.block_i].beta);
+                    uv[axes.axis_i.block_idx] = rij.dot(&states[axes.axis_i.block_idx].beta);
                 }
             } else if let Some(direction) = axes.beta_direction {
                 for a in 0..p {
@@ -228,7 +203,6 @@ impl BernoulliMarginalSlopeFamily {
 /// The moving design axes behind one ψ third-information request.
 pub(super) struct HyperThirdInformationAxes<'a> {
     pub(super) axis_i: &'a PsiAxisSpec,
-    pub(super) block_i: usize,
     pub(super) axis_j: Option<&'a PsiAxisSpec>,
     pub(super) map_ij: Option<&'a gam_custom_family::PsiDesignMap>,
     pub(super) beta_direction: Option<&'a Array1<f64>>,
@@ -286,7 +260,7 @@ pub(super) fn rigid_hyper_third_information_grams(
                     *weight = xc[local] * r[0] + xuc[local] * r[2] + xvc[local] * r[1] + xuvc[local] * r[3];
                 }
                 add_weighted_gram(&mut out[c], &rows.x, range_a.clone(), &rows.x, range_b.clone(), &weights, false);
-                if block_a == axes.block_i {
+                if block_a == axes.axis_i.block_idx {
                     for (local, weight) in weights.iter_mut().enumerate() {
                         let r = coefficient(local);
                         *weight = xc[local] * r[2] + xvc[local] * r[3];
@@ -300,13 +274,13 @@ pub(super) fn rigid_hyper_third_information_grams(
                     }
                     add_weighted_gram(&mut out[c], &rows.xv, range_a.clone(), &rows.x, range_b.clone(), &weights, true);
                 }
-                if xuv_active && block_a == axes.block_i {
+                if xuv_active && block_a == axes.axis_i.block_idx {
                     for (local, weight) in weights.iter_mut().enumerate() {
                         *weight = xc[local] * coefficient(local)[3];
                     }
                     add_weighted_gram(&mut out[c], &rows.xuv, range_a.clone(), &rows.x, range_b.clone(), &weights, true);
                 }
-                if block_a == axes.block_i && xv_block == Some(block_b) {
+                if block_a == axes.axis_i.block_idx && xv_block == Some(block_b) {
                     for (local, weight) in weights.iter_mut().enumerate() {
                         *weight = xc[local] * coefficient(local)[3];
                     }

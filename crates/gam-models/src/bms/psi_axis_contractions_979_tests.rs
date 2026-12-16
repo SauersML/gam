@@ -5,10 +5,8 @@
 //! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
-use super::hessian_paths::*;
 use super::*;
 use crate::custom_family::{BlockwiseFitOptions, CustomFamilyBlockPsiDerivative};
-use crate::marginal_slope_shared::psi_derivative_location;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
@@ -115,15 +113,10 @@ fn rigid_psi_axis_contractions_match_the_materialized_tensors_979() {
         .expect("rigid exact eval cache");
     let options = BlockwiseFitOptions::default();
     let psi_count = 3usize;
-    let axes: Vec<PsiAxisSpec> = (0..psi_count)
-        .map(|psi_index| {
-            let (block_idx, local_idx) = psi_derivative_location(&derivative_blocks, psi_index)
-                .expect("every fixture axis is a design derivative");
-            family
-                .resolve_psi_axis_spec(&derivative_blocks, block_idx, local_idx)
-                .expect("psi axis spec")
-        })
-        .collect();
+    let axes = family
+        .psi_axes(&derivative_blocks, psi_count)
+        .expect("psi axes")
+        .expect("every fixture axis moves a design");
     let kernels: Vec<Array2<f64>> = (0..p).map(|b| symmetric(p, 1.0 + b as f64)).collect();
     let mixed_weights: Vec<Array2<f64>> = (0..psi_count)
         .map(|i| symmetric(p, 11.0 + 3.0 * i as f64))

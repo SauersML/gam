@@ -1,50 +1,6 @@
 use super::family::BernoulliMarginalSlopeFamily;
 use super::*;
-
-/// Which coefficient sub-block a psi row lives in.
-///
-/// `resolve_psi_axis_spec` admits only block 0 (marginal) and block 1
-/// (slope) and rejects every other index before an axis exists, so the
-/// Hessian scatter paths only ever see those two. Carrying that as a
-/// two-variant type lets them match exhaustively — a third spatial block
-/// forces each scatter site to be revisited rather than having its
-/// contribution silently dropped by a wildcard arm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PsiBlock {
-    Marginal,
-    Slope,
-}
-
-impl PsiBlock {
-    /// Convert a spatial block index as produced by `resolve_psi_axis_spec`.
-    pub(super) fn from_index(block_idx: usize) -> Result<Self, String> {
-        match block_idx {
-            0 => Ok(Self::Marginal),
-            1 => Ok(Self::Slope),
-            other => Err(format!(
-                "bernoulli marginal-slope psi Hessian: spatial block {other} has no psi \
-                 coefficient sub-block (expected 0 = marginal or 1 = slope)"
-            )),
-        }
-    }
-}
-
-/// Block-local psi derivative row: avoids allocating a full p-vector
-/// when the psi derivative lives in a single channel (marginal or slope).
-pub(super) struct BlockPsiRow {
-    /// Which parameter block (0 = marginal, 1 = slope).
-    pub(super) block_idx: usize,
-    /// Coefficient range in global (flat) space for this block.
-    pub(super) range: std::ops::Range<usize>,
-    /// The p_block-length psi design derivative row.
-    pub(super) local_vec: Array1<f64>,
-}
-
-pub(super) struct PsiAxisSpec {
-    pub(super) block_idx: usize,
-    pub(super) idx_primary: usize,
-    pub(super) psi_map: gam_custom_family::PsiDesignMap,
-}
+use ndarray::ShapeBuilder;
 
 #[derive(Clone)]
 pub(super) struct BlockSlices {
@@ -56,6 +12,19 @@ pub(super) struct BlockSlices {
     pub(super) h: Option<std::ops::Range<usize>>,
     pub(super) w: Option<std::ops::Range<usize>>,
     pub(super) total: usize,
+}
+
+impl BlockSlices {
+    /// The coefficients of the marginal surface (0) or of the slope surface (1).
+    pub(super) fn surface(&self, block: usize) -> std::ops::Range<usize> {
+        if block == 0 { self.marginal.clone() } else { self.slope.clone() }
+    }
+
+    /// The coefficients of the score warp and the link deviation, which come last.
+    pub(super) fn deviations(&self) -> std::ops::Range<usize> {
+        let start = self.h.as_ref().or(self.w.as_ref()).map_or(self.total, |block| block.start);
+        start..self.total
+    }
 }
 
 pub(super) fn block_slices(family: &BernoulliMarginalSlopeFamily) -> BlockSlices {
@@ -120,190 +89,173 @@ pub(super) fn primary_slices(slices: &BlockSlices) -> PrimarySlices {
         total: cursor,
     }
 }
-// ── Block-local Hessian accumulator for Bernoulli marginal-slope ─────
-//
-// The two large blocks are marginal (p_m) and slope (p_g).
-// Optional h/w blocks are tiny (1-5 params each), so their contributions
-// go into a dense p_total x p_total correction matrix.  The main savings
-// is avoiding O(n * (p_m^2 + p_g^2)) dense accumulation into a full p*p target.
+/// The listed design rows, without a copy when they are consecutive rows of a
+/// materialized design.
+pub(super) fn design_rows<'a>(
+    design: &'a DesignMatrix,
+    rows: &[usize],
+) -> Result<ndarray::CowArray<'a, f64, ndarray::Ix2>, String> {
+    let first = rows.first().copied().unwrap_or(0);
+    let consecutive = rows.iter().enumerate().all(|(offset, &row)| row == first + offset);
+    if consecutive && let Some(dense) = design.as_dense_ref() {
+        return Ok(dense.slice(s![first..first + rows.len(), ..]).into());
+    }
+    design
+        .try_row_gather(rows)
+        .map(Into::into)
+        .map_err(|error| format!("bernoulli marginal-slope design rows: {error}"))
+}
 
+/// Symmetric primary matrices of a block of rows, split into the weights that the
+/// design rows of the block multiply.
+pub(super) struct RowMatrices {
+    marginal: Array1<f64>,
+    cross: Array1<f64>,
+    slope: Array1<f64>,
+    marginal_deviations: Array2<f64>,
+    slope_deviations: Array2<f64>,
+    deviations: Array2<f64>,
+}
+
+impl RowMatrices {
+    pub(super) fn new(rows: usize, primary: &PrimarySlices) -> Self {
+        let deviations = primary.total - 2;
+        Self {
+            marginal: Array1::zeros(rows),
+            cross: Array1::zeros(rows),
+            slope: Array1::zeros(rows),
+            marginal_deviations: Array2::zeros((rows, deviations)),
+            slope_deviations: Array2::zeros((rows, deviations)),
+            deviations: Array2::zeros((deviations, deviations)),
+        }
+    }
+
+    /// Sets the matrix of the block's row `local`, once per row.
+    pub(super) fn set(&mut self, local: usize, weight: f64, matrix: ArrayView2<'_, f64>) {
+        self.marginal[local] = weight * matrix[[0, 0]];
+        self.cross[local] = weight * matrix[[0, 1]];
+        self.slope[local] = weight * matrix[[1, 1]];
+        self.marginal_deviations
+            .row_mut(local)
+            .scaled_add(weight, &matrix.slice(s![0, 2..]));
+        self.slope_deviations
+            .row_mut(local)
+            .scaled_add(weight, &matrix.slice(s![1, 2..]));
+        self.deviations.scaled_add(weight, &matrix.slice(s![2.., 2..]));
+    }
+}
+
+/// `target += scale·left·rightᵀ`.
+fn add_outer(
+    target: &mut Array2<f64>,
+    scale: f64,
+    left: ArrayView1<'_, f64>,
+    right: ArrayView1<'_, f64>,
+) {
+    for (&value, mut row) in left.iter().zip(target.rows_mut()) {
+        if value != 0.0 {
+            row.scaled_add(scale * value, &right);
+        }
+    }
+}
+
+/// A symmetric joint matrix as a sum of row pullbacks: its marginal, slope and
+/// deviation blocks, and the blocks above the diagonal between them.
 pub(super) struct BernoulliBlockHessianAccumulator {
     pub(super) h_mm: Array2<f64>,
     pub(super) h_gg: Array2<f64>,
     pub(super) h_mg: Array2<f64>,
-    pub(super) dense_correction: Option<Array2<f64>>,
-    /// One-row scratch for [`Self::add_rank1_psi_cross`], which needs the
-    /// row's VALUES rather than the row-indexed `syr` the other pullbacks use.
-    ///
-    /// `try_row_chunk(row..row + 1)` returns an owned `Array2`, so reading the
-    /// two rows allocated and freed twice per call — and the ψ-hyper build
-    /// calls this three times per `(i, j)` axis pair per row. On this issue's
-    /// rigid marginal-slope arm a frame-pointer profile put 6.9 % of the whole
-    /// fit in `_int_malloc`/`_int_free` under exactly that (gam#979). The
-    /// buffers are owned by the accumulator, which is already per-worker.
-    marginal_row: Array2<f64>,
-    slope_row: Array2<f64>,
+    /// Column-major, so that a design row adds into contiguous columns.
+    marginal_deviations: Array2<f64>,
+    slope_deviations: Array2<f64>,
+    deviations: Array2<f64>,
+    /// The two design rows [`Self::add_rank1_psi_cross`] reads. It runs for every
+    /// row and axis pair, and a fresh copy of the rows there cost 7 % of a fit
+    /// (gam#979).
+    marginal_row: Array1<f64>,
+    slope_row: Array1<f64>,
 }
 
 impl BernoulliBlockHessianAccumulator {
     pub(super) fn new(slices: &BlockSlices) -> Self {
-        let p_m = slices.marginal.len();
-        let p_g = slices.slope.len();
-        let has_hw = slices.h.is_some() || slices.w.is_some();
+        let (p_m, p_g) = (slices.marginal.len(), slices.slope.len());
+        let deviations = slices.deviations().len();
         Self {
             h_mm: Array2::zeros((p_m, p_m)),
             h_gg: Array2::zeros((p_g, p_g)),
             h_mg: Array2::zeros((p_m, p_g)),
-            dense_correction: if has_hw {
-                Some(Array2::zeros((slices.total, slices.total)))
-            } else {
-                None
-            },
-            marginal_row: Array2::zeros((1, p_m)),
-            slope_row: Array2::zeros((1, p_g)),
+            marginal_deviations: Array2::zeros((p_m, deviations).f()),
+            slope_deviations: Array2::zeros((p_g, deviations).f()),
+            deviations: Array2::zeros((deviations, deviations)),
+            marginal_row: Array1::zeros(p_m),
+            slope_row: Array1::zeros(p_g),
         }
     }
 
-    /// Accumulate a primary-space Hessian into block-local matrices.
-    /// The marginal block uses H[0,0], slope uses H[1,1],
-    /// cross uses H[0,1].  All h/w cross-blocks go to dense_correction.
+    /// Adds `Jᵀ·matrix·J` for the symmetric primary matrix `matrix` of row `row`.
     pub(super) fn add_pullback(
         &mut self,
         family: &BernoulliMarginalSlopeFamily,
         row: usize,
-        slices: &BlockSlices,
-        primary: &PrimarySlices,
-        primary_hessian: &Array2<f64>,
+        matrix: &Array2<f64>,
     ) {
-        let h = primary_hessian;
-
-        // marginal x marginal: H[0,0] * x_row outer x_row
         family
             .marginal_design
-            .syr_row_into(row, h[[0, 0]], &mut self.h_mm)
+            .syr_row_into(row, matrix[[0, 0]], &mut self.h_mm)
             .expect("marginal syr_row_into dimension mismatch");
-
-        // slope x slope: H[1,1] * g_row outer g_row
         family
             .slope_design
-            .syr_row_into(row, h[[1, 1]], &mut self.h_gg)
+            .syr_row_into(row, matrix[[1, 1]], &mut self.h_gg)
             .expect("slope syr_row_into dimension mismatch");
-
-        // marginal x slope: H[0,1] * x_row outer g_row
-        if h[[0, 1]] != 0.0 {
+        if matrix[[0, 1]] != 0.0 {
             family
                 .marginal_design
                 .row_outer_into_view(
                     row,
                     &family.slope_design,
-                    h[[0, 1]],
+                    matrix[[0, 1]],
                     self.h_mg.view_mut(),
                 )
                 .expect("marginal-slope row_outer_into dimension mismatch");
         }
-
-        // h/w cross-blocks -> dense_correction
-        if let Some(ref mut dc) = self.dense_correction {
-            family.add_pullback_primary_hessian_hw_only(dc, row, slices, primary, h.view());
-        }
-    }
-
-    /// Fast-path pullback for the rigid (no flex / no h/w / no dense_correction)
-    /// joint-Hessian directional-derivative path. Takes the 2x2 contracted
-    /// Hessian as a stack `[[f64; 2]; 2]` plus a scalar weight, so the caller
-    /// does not allocate an `Array2` per row.
-    ///
-    /// Equivalent to `add_pullback` with `h[i][j] = t[i][j] * w` but skips the
-    /// `dense_correction` branch — which is `None` whenever this method is
-    /// reached because the flex-inactive path constructs the accumulator from
-    /// `BlockSlices` with no `h`/`w` ranges.
-    pub(super) fn add_pullback_rigid_2x2(
-        &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        row: usize,
-        t: &[[f64; 2]; 2],
-        w: f64,
-    ) {
-        assert!(
-            self.dense_correction.is_none(),
-            "add_pullback_rigid_2x2 called on accumulator with dense_correction"
-        );
-        let h00 = t[0][0] * w;
-        let h11 = t[1][1] * w;
-        let h01 = t[0][1] * w;
-
-        family
-            .marginal_design
-            .syr_row_into(row, h00, &mut self.h_mm)
-            .expect("marginal syr_row_into dimension mismatch");
-
-        family
-            .slope_design
-            .syr_row_into(row, h11, &mut self.h_gg)
-            .expect("slope syr_row_into dimension mismatch");
-
-        if h01 != 0.0 {
+        for (deviation, mut column) in self.marginal_deviations.columns_mut().into_iter().enumerate()
+        {
             family
                 .marginal_design
-                .row_outer_into_view(row, &family.slope_design, h01, self.h_mg.view_mut())
-                .expect("marginal-slope row_outer_into dimension mismatch");
+                .axpy_row_into(row, matrix[[0, 2 + deviation]], &mut column)
+                .expect("marginal axpy_row_into dimension mismatch");
         }
+        for (deviation, mut column) in self.slope_deviations.columns_mut().into_iter().enumerate() {
+            family
+                .slope_design
+                .axpy_row_into(row, matrix[[1, 2 + deviation]], &mut column)
+                .expect("slope axpy_row_into dimension mismatch");
+        }
+        self.deviations.scaled_add(1.0, &matrix.slice(s![2.., 2..]));
     }
 
-    pub(super) fn add_hw_pullback_only(
+    /// [`Self::add_pullback`] for a block of rows at once, given the block's design
+    /// rows.
+    pub(super) fn add_row_matrices(
         &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        row: usize,
-        slices: &BlockSlices,
-        primary: &PrimarySlices,
-        primary_hessian: &Array2<f64>,
-    ) {
-        if let Some(ref mut dc) = self.dense_correction {
-            family.add_pullback_primary_hessian_hw_only(
-                dc,
-                row,
-                slices,
-                primary,
-                primary_hessian.view(),
-            );
-        }
-    }
-
-    pub(super) fn add_weighted_design_grams(
-        &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        rows: std::ops::Range<usize>,
-        w_mm: &Array1<f64>,
-        w_mg: &Array1<f64>,
-        w_gg: &Array1<f64>,
+        marginal: &ndarray::CowArray<'_, f64, ndarray::Ix2>,
+        slope: &ndarray::CowArray<'_, f64, ndarray::Ix2>,
+        matrices: &RowMatrices,
     ) -> Result<(), String> {
-        // Zero-copy fast path: when BOTH designs are materialised dense the
-        // weighted Gram products read the chunk rows straight from the stored
-        // matrix as borrowed views. `try_row_chunk` would instead `.to_owned()`
-        // a fresh `(rows × p)` `Array2` every chunk every cycle — the dominant
-        // `OwnedRepr<f64>` alloc/`drop_in_place` churn the cold marginal-slope
-        // fit pays across its repeated inner-Newton and outer-evaluation passes.
-        // `fast_xt_diag_*` is generic over `Data<Elem = f64>`, so an
-        // `ArrayView2` slice feeds the identical BLAS-3 kernels with identical
-        // arithmetic — exact, just without the copy.
-        if let (Some(x_full), Some(g_full)) = (
-            family.marginal_design.as_dense_ref(),
-            family.slope_design.as_dense_ref(),
-        ) {
-            let x = x_full.slice(s![rows.clone(), ..]);
-            let g = g_full.slice(s![rows, ..]);
-            self.add_weighted_design_grams_from_chunks(&x, &g, w_mm, w_mg, w_gg)?;
-            return Ok(());
+        self.add_weighted_design_grams_from_chunks(
+            marginal,
+            slope,
+            &matrices.marginal,
+            &matrices.cross,
+            &matrices.slope,
+        )?;
+        if !self.deviations.is_empty() {
+            self.marginal_deviations +=
+                &gam_linalg::faer_ndarray::fast_atb(marginal, &matrices.marginal_deviations);
+            self.slope_deviations +=
+                &gam_linalg::faer_ndarray::fast_atb(slope, &matrices.slope_deviations);
+            self.deviations += &matrices.deviations;
         }
-        let x = family
-            .marginal_design
-            .try_row_chunk(rows.clone())
-            .map_err(|e| format!("bernoulli marginal_design try_row_chunk: {e}"))?;
-        let g = family
-            .slope_design
-            .try_row_chunk(rows)
-            .map_err(|e| format!("bernoulli slope_design try_row_chunk: {e}"))?;
-        self.add_weighted_design_grams_from_chunks(&x, &g, w_mm, w_mg, w_gg)?;
         Ok(())
     }
 
@@ -342,462 +294,113 @@ impl BernoulliBlockHessianAccumulator {
         Ok(())
     }
 
-    /// Batch the exact h/w pullback terms for one row chunk.
-    ///
-    /// The large marginal/slope blocks are already accumulated as chunked
-    /// weighted Gram products. The cross terms with h/w are
-    /// `X_chunk^T weights` / `G_chunk^T weights` products too, and the tiny h/w
-    /// self-blocks are summed in registers.
-    pub(super) fn add_weighted_hw_cross_terms(
-        &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        rows: std::ops::Range<usize>,
-        slices: &BlockSlices,
-        h_q: Option<&Array2<f64>>,
-        h_g: Option<&Array2<f64>>,
-        h_h: Option<&Array2<f64>>,
-        w_q: Option<&Array2<f64>>,
-        w_g: Option<&Array2<f64>>,
-        h_w: Option<&Array2<f64>>,
-        w_w: Option<&Array2<f64>>,
-    ) -> Result<(), String> {
-        let Some(dc) = self.dense_correction.as_mut() else {
-            return Ok(());
-        };
-
-        let need_marginal = h_q.is_some() || w_q.is_some();
-        let need_slope = h_g.is_some() || w_g.is_some();
-        // Zero-copy fast path: when a design is materialised dense, borrow the
-        // chunk rows as an `ArrayView2` (wrapped in `CowArray`) instead of
-        // `.to_owned()`-copying a fresh `Array2` per chunk per cycle. `fast_atb`
-        // is generic over `Data<Elem = f64>`, so the borrowed view drives the
-        // identical BLAS-3 kernel with identical arithmetic — exact, no copy.
-        let x: Option<ndarray::CowArray<'_, f64, ndarray::Ix2>> = if need_marginal {
-            Some(match family.marginal_design.as_dense_ref() {
-                Some(x_full) => x_full.slice(s![rows.clone(), ..]).into(),
-                None => family
-                    .marginal_design
-                    .try_row_chunk(rows.clone())
-                    .map_err(|e| format!("bernoulli marginal_design try_row_chunk: {e}"))?
-                    .into(),
-            })
-        } else {
-            None
-        };
-        let g: Option<ndarray::CowArray<'_, f64, ndarray::Ix2>> = if need_slope {
-            Some(match family.slope_design.as_dense_ref() {
-                Some(g_full) => g_full.slice(s![rows.clone(), ..]).into(),
-                None => family
-                    .slope_design
-                    .try_row_chunk(rows.clone())
-                    .map_err(|e| format!("bernoulli slope_design try_row_chunk: {e}"))?
-                    .into(),
-            })
-        } else {
-            None
-        };
-
-        if let (Some(block_h), Some(hq)) = (slices.h.as_ref(), h_q) {
-            let x = x.as_ref().expect("marginal chunk for h/q cross");
-            let cross = gam_linalg::faer_ndarray::fast_atb(x, hq);
-            for (local_idx, global_idx) in block_h.clone().enumerate() {
-                let col = cross.column(local_idx);
-                dc.slice_mut(s![slices.marginal.clone(), global_idx])
-                    .scaled_add(1.0, &col);
-                dc.slice_mut(s![global_idx, slices.marginal.clone()])
-                    .scaled_add(1.0, &col);
-            }
-        }
-        if let (Some(block_h), Some(hg)) = (slices.h.as_ref(), h_g) {
-            let g = g.as_ref().expect("slope chunk for h/g cross");
-            let cross = gam_linalg::faer_ndarray::fast_atb(g, hg);
-            for (local_idx, global_idx) in block_h.clone().enumerate() {
-                let col = cross.column(local_idx);
-                dc.slice_mut(s![slices.slope.clone(), global_idx])
-                    .scaled_add(1.0, &col);
-                dc.slice_mut(s![global_idx, slices.slope.clone()])
-                    .scaled_add(1.0, &col);
-            }
-        }
-        if let (Some(block_h), Some(hh)) = (slices.h.as_ref(), h_h) {
-            dc.slice_mut(s![block_h.clone(), block_h.clone()])
-                .scaled_add(1.0, hh);
-        }
-
-        if let (Some(block_w), Some(wq)) = (slices.w.as_ref(), w_q) {
-            let x = x.as_ref().expect("marginal chunk for w/q cross");
-            let cross = gam_linalg::faer_ndarray::fast_atb(x, wq);
-            for (local_idx, global_idx) in block_w.clone().enumerate() {
-                let col = cross.column(local_idx);
-                dc.slice_mut(s![slices.marginal.clone(), global_idx])
-                    .scaled_add(1.0, &col);
-                dc.slice_mut(s![global_idx, slices.marginal.clone()])
-                    .scaled_add(1.0, &col);
-            }
-        }
-        if let (Some(block_w), Some(wg)) = (slices.w.as_ref(), w_g) {
-            let g = g.as_ref().expect("slope chunk for w/g cross");
-            let cross = gam_linalg::faer_ndarray::fast_atb(g, wg);
-            for (local_idx, global_idx) in block_w.clone().enumerate() {
-                let col = cross.column(local_idx);
-                dc.slice_mut(s![slices.slope.clone(), global_idx])
-                    .scaled_add(1.0, &col);
-                dc.slice_mut(s![global_idx, slices.slope.clone()])
-                    .scaled_add(1.0, &col);
-            }
-        }
-        if let (Some(block_h), Some(block_w), Some(hw)) =
-            (slices.h.as_ref(), slices.w.as_ref(), h_w)
-        {
-            dc.slice_mut(s![block_h.clone(), block_w.clone()])
-                .scaled_add(1.0, hw);
-            dc.slice_mut(s![block_w.clone(), block_h.clone()])
-                .scaled_add(1.0, &hw.t());
-        }
-        if let (Some(block_w), Some(ww)) = (slices.w.as_ref(), w_w) {
-            dc.slice_mut(s![block_w.clone(), block_w.clone()])
-                .scaled_add(1.0, ww);
-        }
-
-        Ok(())
-    }
-
-    /// Add a rank-1 update from psi_row (in the psi block) crossed with the
-    /// pullback of a primary-space vector.  Adds both left outer right and right outer left.
-    ///
-    /// psi_row lives in block `psi_block_idx` (0=marginal, 1=slope).
-    /// right_primary is a primary-space vector; its [0] component maps to marginal,
-    /// [1] to slope, and the rest to h/w (dense correction).
-    ///
-    /// Design rows are materialized once via `try_row_chunk` and reused across
-    /// the psi-index rank-1 sweeps.  Without that, `axpy_row_into` on a Lazy
-    /// operator re-dispatches `row_chunk_into` for every nonzero psi index
-    /// (psi_dim×rank-2 = 2*psi_dim row materializations per call), which is
-    /// the dominant cost of joint-spatial Hessian builds at large scale.
+    /// Adds `psi·(Jᵀ·right)ᵀ` and its transpose for a coefficient row `psi` of the
+    /// marginal block (`psi_block` 0) or the slope block (1).
     pub(super) fn add_rank1_psi_cross(
         &mut self,
         family: &BernoulliMarginalSlopeFamily,
         row: usize,
-        slices: &BlockSlices,
-        primary: &PrimarySlices,
-        psi_block_idx: usize,
-        psi_row: &Array1<f64>,
-        right_primary: ArrayView1<'_, f64>,
+        psi_block: usize,
+        psi: ArrayView1<'_, f64>,
+        right: ArrayView1<'_, f64>,
     ) -> Result<(), String> {
-        let psi_block = PsiBlock::from_index(psi_block_idx)?;
-        let need_marg = right_primary[0] != 0.0;
-        let need_log = right_primary[1] != 0.0;
-        // Into the accumulator's own scratch, not a fresh allocation per call:
-        // `row_chunk_into` writes the same values `try_row_chunk` would have
-        // returned. See the buffers' documentation on the struct.
-        if need_marg {
+        if right[0] != 0.0 {
             family
                 .marginal_design
-                .row_chunk_into(row..row + 1, self.marginal_row.view_mut())
-                .expect("marginal row_chunk_into in add_rank1_psi_cross");
+                .row_chunk_into(
+                    row..row + 1,
+                    self.marginal_row.view_mut().insert_axis(ndarray::Axis(0)),
+                )
+                .map_err(|error| format!("bernoulli marginal design row {row}: {error}"))?;
+            if psi_block == 0 {
+                add_outer(&mut self.h_mm, right[0], psi, self.marginal_row.view());
+                add_outer(&mut self.h_mm, right[0], self.marginal_row.view(), psi);
+            } else {
+                add_outer(&mut self.h_mg, right[0], self.marginal_row.view(), psi);
+            }
         }
-        if need_log {
+        if right[1] != 0.0 {
             family
                 .slope_design
-                .row_chunk_into(row..row + 1, self.slope_row.view_mut())
-                .expect("slope row_chunk_into in add_rank1_psi_cross");
-        }
-        // Moved out so the accumulator's own blocks can be borrowed mutably
-        // below; returned to `self` at the end so the next call reuses them.
-        // There is no early exit between here and that restore.
-        let marginal_row = std::mem::take(&mut self.marginal_row);
-        let slope_row = std::mem::take(&mut self.slope_row);
-        let x_row = need_marg.then(|| marginal_row.row(0));
-        let g_row = need_log.then(|| slope_row.row(0));
-
-        // Marginal component of right_primary
-        if let Some(x_row) = x_row {
-            match psi_block {
-                PsiBlock::Marginal => {
-                    // psi=marginal, right=marginal -> h_mm, symmetric rank-2
-                    // h_mm += s * (psi outer x_row + x_row outer psi)
-                    let s = right_primary[0];
-                    let p = x_row.len();
-                    assert_eq!(psi_row.len(), p);
-                    assert_eq!(self.h_mm.nrows(), p);
-                    assert_eq!(self.h_mm.ncols(), p);
-                    for i in 0..p {
-                        let psi_i = psi_row[i];
-                        if psi_i == 0.0 {
-                            continue;
-                        }
-                        let coef = s * psi_i;
-                        let mut row_i = self.h_mm.row_mut(i);
-                        for j in 0..p {
-                            row_i[j] += coef * x_row[j];
-                        }
-                        // Transpose half: h_mm.col(i) += coef * x_row
-                        for j in 0..p {
-                            self.h_mm[[j, i]] += coef * x_row[j];
-                        }
-                    }
-                }
-                PsiBlock::Slope => {
-                    // psi=slope, right=marginal -> h_mg (marginal x slope)
-                    // h_mg += right_primary[0] * outer(x_row, psi)
-                    let s = right_primary[0];
-                    let pm = x_row.len();
-                    let pl = psi_row.len();
-                    assert_eq!(self.h_mg.nrows(), pm);
-                    assert_eq!(self.h_mg.ncols(), pl);
-                    for j in 0..pl {
-                        let psi_j = psi_row[j];
-                        if psi_j == 0.0 {
-                            continue;
-                        }
-                        let coef = s * psi_j;
-                        for i in 0..pm {
-                            self.h_mg[[i, j]] += coef * x_row[i];
-                        }
-                    }
-                }
+                .row_chunk_into(
+                    row..row + 1,
+                    self.slope_row.view_mut().insert_axis(ndarray::Axis(0)),
+                )
+                .map_err(|error| format!("bernoulli slope design row {row}: {error}"))?;
+            if psi_block == 0 {
+                add_outer(&mut self.h_mg, right[1], psi, self.slope_row.view());
+            } else {
+                add_outer(&mut self.h_gg, right[1], psi, self.slope_row.view());
+                add_outer(&mut self.h_gg, right[1], self.slope_row.view(), psi);
             }
         }
-
-        // Slope component of right_primary
-        if let Some(g_row) = g_row {
-            match psi_block {
-                PsiBlock::Marginal => {
-                    // psi=marginal, right=slope -> h_mg (marginal x slope)
-                    // h_mg += right_primary[1] * outer(psi, g_row)
-                    let s = right_primary[1];
-                    let pm = psi_row.len();
-                    let pl = g_row.len();
-                    assert_eq!(self.h_mg.nrows(), pm);
-                    assert_eq!(self.h_mg.ncols(), pl);
-                    for i in 0..pm {
-                        let psi_i = psi_row[i];
-                        if psi_i == 0.0 {
-                            continue;
-                        }
-                        let coef = s * psi_i;
-                        let mut row_i = self.h_mg.row_mut(i);
-                        for j in 0..pl {
-                            row_i[j] += coef * g_row[j];
-                        }
-                    }
-                }
-                PsiBlock::Slope => {
-                    // psi=slope, right=slope -> h_gg, symmetric rank-2
-                    // h_gg += s * (psi outer g_row + g_row outer psi)
-                    let s = right_primary[1];
-                    let p = g_row.len();
-                    assert_eq!(psi_row.len(), p);
-                    assert_eq!(self.h_gg.nrows(), p);
-                    assert_eq!(self.h_gg.ncols(), p);
-                    for i in 0..p {
-                        let psi_i = psi_row[i];
-                        if psi_i == 0.0 {
-                            continue;
-                        }
-                        let coef = s * psi_i;
-                        let mut row_i = self.h_gg.row_mut(i);
-                        for j in 0..p {
-                            row_i[j] += coef * g_row[j];
-                        }
-                        for j in 0..p {
-                            self.h_gg[[j, i]] += coef * g_row[j];
-                        }
-                    }
-                }
-            }
+        let cross = if psi_block == 0 {
+            &mut self.marginal_deviations
+        } else {
+            &mut self.slope_deviations
+        };
+        for (&value, mut column) in right.slice(s![2..]).iter().zip(cross.columns_mut()) {
+            column.scaled_add(value, &psi);
         }
-
-        // h/w components -> dense_correction
-        if let Some(ref mut dc) = self.dense_correction {
-            let psi_range = match psi_block {
-                PsiBlock::Marginal => slices.marginal.clone(),
-                PsiBlock::Slope => slices.slope.clone(),
-            };
-            if let (Some(ph), Some(bh)) = (primary.h.as_ref(), slices.h.as_ref()) {
-                let h_part = right_primary.slice(ndarray::s![ph.start..ph.end]);
-                for (li, gi) in psi_range.clone().enumerate() {
-                    for (lj, gj) in bh.clone().enumerate() {
-                        let val = psi_row[li] * h_part[lj];
-                        dc[[gi, gj]] += val;
-                        dc[[gj, gi]] += val;
-                    }
-                }
-            }
-            if let (Some(pw), Some(bw)) = (primary.w.as_ref(), slices.w.as_ref()) {
-                let w_part = right_primary.slice(ndarray::s![pw.start..pw.end]);
-                for (li, gi) in psi_range.enumerate() {
-                    for (lj, gj) in bw.clone().enumerate() {
-                        let val = psi_row[li] * w_part[lj];
-                        dc[[gi, gj]] += val;
-                        dc[[gj, gi]] += val;
-                    }
-                }
-            }
-        }
-        self.marginal_row = marginal_row;
-        self.slope_row = slope_row;
         Ok(())
     }
 
-    /// Add outer product of two psi block-local rows (possibly in different blocks).
-    /// Adds both alpha * (a outer b) and alpha * (b outer a) to maintain symmetry.
+    /// Adds `scale·(psi_i·psi_jᵀ + psi_j·psi_iᵀ)` for coefficient rows of blocks
+    /// `block_i` and `block_j`, each the marginal block (0) or the slope block (1).
     pub(super) fn add_psi_psi_outer(
         &mut self,
         block_i: usize,
-        psi_row_i: &Array1<f64>,
+        psi_i: ArrayView1<'_, f64>,
         block_j: usize,
-        psi_row_j: &Array1<f64>,
-        alpha: f64,
+        psi_j: ArrayView1<'_, f64>,
+        scale: f64,
     ) {
-        add_two_surface_psi_outer(
-            block_i,
-            psi_row_i,
-            block_j,
-            psi_row_j,
-            alpha,
-            0,
-            1,
-            &mut self.h_mm,
-            &mut self.h_gg,
-            &mut self.h_mg,
-        );
+        match (block_i, block_j) {
+            (0, 0) => {
+                add_outer(&mut self.h_mm, scale, psi_i, psi_j);
+                add_outer(&mut self.h_mm, scale, psi_j, psi_i);
+            }
+            (0, _) => add_outer(&mut self.h_mg, scale, psi_i, psi_j),
+            (_, 0) => add_outer(&mut self.h_mg, scale, psi_j, psi_i),
+            _ => {
+                add_outer(&mut self.h_gg, scale, psi_i, psi_j);
+                add_outer(&mut self.h_gg, scale, psi_j, psi_i);
+            }
+        }
     }
 
-    /// Merge another accumulator into this one (for parallel reduce).
     pub(super) fn add(&mut self, other: &BernoulliBlockHessianAccumulator) {
         self.h_mm += &other.h_mm;
         self.h_gg += &other.h_gg;
         self.h_mg += &other.h_mg;
-        if let (Some(ref mut dc), Some(odc)) = (
-            self.dense_correction.as_mut(),
-            other.dense_correction.as_ref(),
-        ) {
-            dc.scaled_add(1.0, odc);
-        }
+        self.marginal_deviations += &other.marginal_deviations;
+        self.slope_deviations += &other.slope_deviations;
+        self.deviations += &other.deviations;
     }
 
     pub(super) fn to_dense(&self, slices: &BlockSlices) -> Array2<f64> {
+        let (marginal, slope, deviations) = (&slices.marginal, &slices.slope, &slices.deviations());
         let mut out = Array2::zeros((slices.total, slices.total));
-        out.slice_mut(s![slices.marginal.clone(), slices.marginal.clone()])
-            .assign(&self.h_mm);
-        out.slice_mut(s![slices.slope.clone(), slices.slope.clone()])
-            .assign(&self.h_gg);
-        out.slice_mut(s![slices.marginal.clone(), slices.slope.clone()])
-            .assign(&self.h_mg);
-        out.slice_mut(s![slices.slope.clone(), slices.marginal.clone()])
-            .assign(&self.h_mg.t());
-        if let Some(ref dc) = self.dense_correction {
-            out += dc;
-        }
-        out
-    }
-
-    pub(super) fn into_operator(self, slices: &BlockSlices) -> BernoulliBlockHessianOperator {
-        BernoulliBlockHessianOperator {
-            h_mm: self.h_mm,
-            h_gg: self.h_gg,
-            h_mg: self.h_mg,
-            dense_correction: self.dense_correction,
-            marginal: slices.marginal.clone(),
-            slope: slices.slope.clone(),
-            total: slices.total,
-        }
-    }
-}
-
-/// Block-structured HyperOperator for Bernoulli marginal-slope psi Hessians.
-/// Stores 3 block matrices (h_mm, h_gg, h_mg) plus an optional dense correction
-/// for h/w cross-blocks.  Matvec is O(p_m^2 + p_g^2 + p_m*p_g) for the block part,
-/// plus O(p_total^2) only if h/w blocks exist (which is rare and tiny).
-pub(super) struct BernoulliBlockHessianOperator {
-    pub(super) h_mm: Array2<f64>,
-    pub(super) h_gg: Array2<f64>,
-    pub(super) h_mg: Array2<f64>,
-    pub(super) dense_correction: Option<Array2<f64>>,
-    pub(super) marginal: std::ops::Range<usize>,
-    pub(super) slope: std::ops::Range<usize>,
-    pub(super) total: usize,
-}
-
-impl HyperOperator for BernoulliBlockHessianOperator {
-    fn dim(&self) -> usize {
-        self.total
-    }
-
-    fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
-        let mut out = Array1::zeros(self.total);
-        self.mul_vec_into(v.view(), out.view_mut());
-        out
-    }
-
-    fn mul_vec_view(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
-        let mut out = Array1::zeros(self.total);
-        self.mul_vec_into(v, out.view_mut());
-        out
-    }
-
-    /// Write the block-structured matrix-vector product directly into caller-
-    /// owned storage. Avoids the two intermediate `Array1` allocations that
-    /// the default `mul_vec_into → mul_vec_view → to_owned + mul_vec` chain
-    /// would incur. The psi-Hessian outer-eval path calls this once per
-    /// ψ-direction per trace sweep; at large scale (rank ≈ 32) the saving
-    /// is ~64 allocations per REML gradient step.
-    fn mul_vec_into(&self, v: ArrayView1<'_, f64>, mut out: ArrayViewMut1<'_, f64>) {
-        let v_m = v.slice(s![self.marginal.clone()]);
-        let v_g = v.slice(s![self.slope.clone()]);
-        out.fill(0.0);
+        for (block, matrix) in
+            [(marginal, &self.h_mm), (slope, &self.h_gg), (deviations, &self.deviations)]
         {
-            let mut o_m = out.slice_mut(s![self.marginal.clone()]);
-            o_m += &self.h_mm.dot(&v_m);
-            o_m += &self.h_mg.dot(&v_g);
+            out.slice_mut(s![block.clone(), block.clone()]).assign(matrix);
         }
-        {
-            let mut o_g = out.slice_mut(s![self.slope.clone()]);
-            o_g += &self.h_mg.t().dot(&v_m);
-            o_g += &self.h_gg.dot(&v_g);
-        }
-        if let Some(ref dc) = self.dense_correction {
-            out += &dc.dot(&v.to_owned());
-        }
-    }
-
-    fn bilinear(&self, v: &Array1<f64>, u: &Array1<f64>) -> f64 {
-        let v_m = v.slice(s![self.marginal.clone()]);
-        let v_g = v.slice(s![self.slope.clone()]);
-        let u_m = u.slice(s![self.marginal.clone()]);
-        let u_g = u.slice(s![self.slope.clone()]);
-        // Diagonal blocks
-        let mut total = v_m.dot(&self.h_mm.dot(&u_m));
-        total += v_g.dot(&self.h_gg.dot(&u_g));
-        // Off-diagonal blocks (symmetric)
-        total += v_m.dot(&self.h_mg.dot(&u_g));
-        total += v_g.dot(&self.h_mg.t().dot(&u_m));
-        // Dense correction
-        if let Some(ref dc) = self.dense_correction {
-            total += v.dot(&dc.dot(u));
-        }
-        total
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::zeros((self.total, self.total));
-        out.slice_mut(s![self.marginal.clone(), self.marginal.clone()])
-            .assign(&self.h_mm);
-        out.slice_mut(s![self.slope.clone(), self.slope.clone()])
-            .assign(&self.h_gg);
-        out.slice_mut(s![self.marginal.clone(), self.slope.clone()])
-            .assign(&self.h_mg);
-        out.slice_mut(s![self.slope.clone(), self.marginal.clone()])
-            .assign(&self.h_mg.t());
-        if let Some(ref dc) = self.dense_correction {
-            out += dc;
+        for (rows, columns, matrix) in [
+            (marginal, slope, &self.h_mg),
+            (marginal, deviations, &self.marginal_deviations),
+            (slope, deviations, &self.slope_deviations),
+        ] {
+            out.slice_mut(s![rows.clone(), columns.clone()]).assign(matrix);
+            out.slice_mut(s![columns.clone(), rows.clone()]).assign(&matrix.t());
         }
         out
     }
 
-    fn is_implicit(&self) -> bool {
-        false
+    pub(super) fn into_operator(self, slices: &BlockSlices) -> gam_problem::DenseMatrixHyperOperator {
+        gam_problem::DenseMatrixHyperOperator {
+            matrix: self.to_dense(slices),
+        }
     }
 }
 
@@ -954,44 +557,6 @@ impl BernoulliMarginalSlopeFlexRowScratch {
     }
 }
 
-/// Accumulate a flex-block (h or w) per-row gradient and Hessian
-/// contribution from the primary-space scratch buffer into the
-/// block-local accumulators.
-///
-/// The flex blocks (link wiggle h, time wiggle w) sit at
-/// `primary_range = [start, start+len)` inside the per-row primary-space
-/// gradient `scratch.grad` and Hessian `scratch.hess`. Their primary
-/// scalars equal the block coefficients (no design pull-back), so the
-/// block accumulators are simple sums of the per-row sub-vector and
-/// symmetric sub-matrix.
-///
-/// Mathematical equivalence with the previous index-by-index loop:
-/// * `grad[i] += -scratch.grad[start + i]` — applies the
-///   `exact_newton_score_component_from_objective_gradient` sign
-///   convention (which is just negation) elementwise.
-/// * `hess[r, c] += scratch.hess[start + r, start + c]` — full square
-///   block, identical to the prior nested for-loop.
-///
-/// Implementation uses ndarray slice arithmetic so the loop becomes
-/// vectorisable contiguous memory traffic instead of a doubly-nested
-/// scalar `Array2` `[[r, c]]` index, which was bounds-checked twice
-/// per element.
-#[inline]
-fn accumulate_flex_block_grad_hess(
-    primary_range: &std::ops::Range<usize>,
-    scratch: &BernoulliMarginalSlopeFlexRowScratch,
-    grad: &mut Array1<f64>,
-    hess: &mut Array2<f64>,
-) {
-    let start = primary_range.start;
-    let end = primary_range.end;
-    let src_g = scratch.grad.slice(s![start..end]);
-    // grad += -src_g  (negate to convert objective gradient to score component)
-    grad.scaled_add(-1.0, &src_g);
-    let src_h = scratch.hess.slice(s![start..end, start..end]);
-    *hess += &src_h;
-}
-
 pub(super) const COEFF_SUPPORT_BHW: CoeffSupport = CoeffSupport {
     include_primary: true,
     include_h: true,
@@ -1007,118 +572,6 @@ pub(super) const COEFF_SUPPORT_W: CoeffSupport = CoeffSupport {
     include_h: false,
     include_w: true,
 };
-
-pub(super) struct BernoulliExactNewtonAccumulator {
-    pub(super) ll: f64,
-    pub(super) grad_marginal: Array1<f64>,
-    pub(super) grad_slope: Array1<f64>,
-    pub(super) hess_marginal: Array2<f64>,
-    pub(super) hess_slope: Array2<f64>,
-    pub(super) grad_h: Option<Array1<f64>>,
-    pub(super) grad_w: Option<Array1<f64>>,
-    pub(super) hess_h: Option<Array2<f64>>,
-    pub(super) hess_w: Option<Array2<f64>>,
-}
-
-impl BernoulliExactNewtonAccumulator {
-    pub(super) fn new(slices: &BlockSlices) -> Self {
-        Self {
-            ll: 0.0,
-            grad_marginal: Array1::zeros(slices.marginal.len()),
-            grad_slope: Array1::zeros(slices.slope.len()),
-            hess_marginal: Array2::zeros((slices.marginal.len(), slices.marginal.len())),
-            hess_slope: Array2::zeros((slices.slope.len(), slices.slope.len())),
-            grad_h: slices.h.as_ref().map(|range| Array1::zeros(range.len())),
-            grad_w: slices.w.as_ref().map(|range| Array1::zeros(range.len())),
-            hess_h: slices
-                .h
-                .as_ref()
-                .map(|range| Array2::zeros((range.len(), range.len()))),
-            hess_w: slices
-                .w
-                .as_ref()
-                .map(|range| Array2::zeros((range.len(), range.len()))),
-        }
-    }
-
-    /// Pull one independent row's flexible primary derivatives back into the
-    /// block-diagonal working sets. This method is intentionally row-local:
-    /// callers invoke it only on Rayon thread-local accumulators, then merge
-    /// whole accumulators after the row sweep completes.
-    pub(super) fn add_pullback_block_diagonals(
-        &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        row: usize,
-        primary: &PrimarySlices,
-        row_neglog: f64,
-        scratch: &BernoulliMarginalSlopeFlexRowScratch,
-    ) -> Result<(), String> {
-        self.ll -= row_neglog;
-        {
-            let mut marginal = self.grad_marginal.view_mut();
-            family.marginal_design.axpy_row_into(
-                row,
-                BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-                    scratch.grad[0],
-                ),
-                &mut marginal,
-            )?;
-        }
-        {
-            let mut slope = self.grad_slope.view_mut();
-            family.slope_design.axpy_row_into(
-                row,
-                BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-                    scratch.grad[1],
-                ),
-                &mut slope,
-            )?;
-        }
-        family
-            .marginal_design
-            .syr_row_into(row, scratch.hess[[0, 0]], &mut self.hess_marginal)?;
-        family
-            .slope_design
-            .syr_row_into(row, scratch.hess[[1, 1]], &mut self.hess_slope)?;
-
-        if let (Some(primary_h), Some(grad_h), Some(hess_h)) = (
-            primary.h.as_ref(),
-            self.grad_h.as_mut(),
-            self.hess_h.as_mut(),
-        ) {
-            accumulate_flex_block_grad_hess(primary_h, scratch, grad_h, hess_h);
-        }
-        if let (Some(primary_w), Some(grad_w), Some(hess_w)) = (
-            primary.w.as_ref(),
-            self.grad_w.as_mut(),
-            self.hess_w.as_mut(),
-        ) {
-            accumulate_flex_block_grad_hess(primary_w, scratch, grad_w, hess_w);
-        }
-        Ok(())
-    }
-
-    pub(super) fn add(&mut self, other: &Self) {
-        self.ll += other.ll;
-        self.grad_marginal += &other.grad_marginal;
-        self.grad_slope += &other.grad_slope;
-        self.hess_marginal += &other.hess_marginal;
-        self.hess_slope += &other.hess_slope;
-        add_optional_vector(&mut self.grad_h, &other.grad_h);
-        add_optional_vector(&mut self.grad_w, &other.grad_w);
-        add_optional_matrix(&mut self.hess_h, &other.hess_h);
-        add_optional_matrix(&mut self.hess_w, &other.hess_w);
-    }
-}
-
-pub(super) fn add_weighted_chunk_gradient<S: ndarray::Data<Elem = f64>>(
-    chunk: &ndarray::ArrayBase<S, ndarray::Ix2>,
-    weights: &[f64],
-    target: &mut Array1<f64>,
-) {
-    let weights_view = ndarray::ArrayView1::from(weights);
-    *target += &gam_linalg::faer_ndarray::fast_atv(chunk, &weights_view);
-}
 
 /// Convert an admitted CUDA Gram result into the BMS fail-closed contract.
 ///
@@ -1294,25 +747,6 @@ pub(super) fn new_cell_moment_cache_stats() -> Arc<exact_kernel::CellMomentCache
     Arc::new(exact_kernel::CellMomentCacheStats::default())
 }
 
-pub(super) fn add_weighted_chunk_gram<S: ndarray::Data<Elem = f64>>(
-    chunk: &ndarray::ArrayBase<S, ndarray::Ix2>,
-    weights: &[f64],
-    target: &mut Array2<f64>,
-) -> Result<(), String> {
-    // Biobank-scale lever: route the chunked `Xᵀ diag(w) X` Gram to the CUDA
-    // f64 GEMM when a device is present and the chunk clears the device flop
-    // floor. CPU execution occurs only when policy declines CUDA before launch;
-    // a selected device operation must return its Gram or surface an error.
-    match try_gpu_xt_diag_x(chunk, ndarray::ArrayView1::from(weights))? {
-        Some(gpu_gram) => *target += &gpu_gram,
-        None => {
-            let weights_view = ndarray::ArrayView1::from(weights);
-            *target += &gam_linalg::faer_ndarray::fast_xt_diag_x(chunk, &weights_view);
-        }
-    }
-    Ok(())
-}
-
 // Chunk-size and budget constants for row-primary Hessian caches live in
 // `super::*` (see BMS_ROW_PRIMARY_HESSIAN_* in `mod.rs`). The trailing
 // rationale comments below documented their derivation:
@@ -1336,25 +770,6 @@ pub(super) fn add_weighted_chunk_gram<S: ndarray::Data<Elem = f64>>(
 mod selected_cuda_gram_tests {
     use super::*;
 
-    fn assert_call_sites_propagate_result(source: &str, call: &str, expected: usize) {
-        let sites = source.match_indices(call).collect::<Vec<_>>();
-        assert_eq!(
-            sites.len(),
-            expected,
-            "unexpected number of `{call}` call sites"
-        );
-        for (offset, _) in sites {
-            let statement = source[offset..]
-                .split_once(';')
-                .map(|(statement, _)| statement)
-                .expect("Gram call statement must end with a semicolon");
-            assert!(
-                statement.trim_end().ends_with('?'),
-                "Gram call does not propagate its Result: {statement}"
-            );
-        }
-    }
-
     #[test]
     fn admitted_cuda_gram_without_a_result_is_fail_closed_932() {
         let error =
@@ -1367,10 +782,9 @@ mod selected_cuda_gram_tests {
     }
 
     #[test]
-    fn every_bms_gram_caller_propagates_selected_cuda_errors_932() {
+    fn the_rigid_joint_hessian_rejects_a_missing_cuda_result_932() {
         let hessian_source = include_str!("hessian_paths.rs");
         let row_kernel_source = include_str!("row_kernel.rs");
-        let axis_source = include_str!("axis_direction_search.rs");
 
         assert!(!hessian_source.contains(concat!("and_then(|w| ", "try_gpu_xt_diag")));
         assert!(!hessian_source.contains(concat!("if let Some(gpu_gram) = ", "try_gpu_xt_diag_x")));
@@ -1391,17 +805,5 @@ mod selected_cuda_gram_tests {
         assert!(policy_gate < fail_closed);
         assert!(rigid_source.contains("return Ok(None);"));
         assert!(rigid_source.contains("try_fast_joint_hessian_2x2("));
-
-        assert_call_sites_propagate_result(
-            row_kernel_source,
-            "add_weighted_design_grams_from_chunks(",
-            4,
-        );
-        assert_call_sites_propagate_result(
-            axis_source,
-            "add_weighted_design_grams_from_chunks(",
-            2,
-        );
-        assert_call_sites_propagate_result(axis_source, "add_weighted_chunk_gram(", 4);
     }
 }

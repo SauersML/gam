@@ -260,16 +260,17 @@ fn rigid_hyper_third_information_grams_match_triple_sum_979() {
                 .expect("Gram-assembled psi third information")
                 .expect("the rigid path assembles psi third information");
             let axis_i = family
-                .resolve_psi_axis_spec(layout.design_derivative_blocks(), psi_i, 0)
-                .expect("first moving design axis");
+                .psi_axis(layout.design_derivative_blocks(), psi_i)
+                .expect("first moving design axis")
+                .expect("the axis moves a design");
             let axis_j = psi_j.map(|j| {
                 family
-                    .resolve_psi_axis_spec(layout.design_derivative_blocks(), j, 0)
+                    .psi_axis(layout.design_derivative_blocks(), j)
                     .expect("second moving design axis")
+                    .expect("the axis moves a design")
             });
             let axes = super::information_third::HyperThirdInformationAxes {
                 axis_i: &axis_i,
-                block_i: psi_i,
                 axis_j: axis_j.as_ref(),
                 map_ij: None,
                 beta_direction,
@@ -1057,20 +1058,22 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
     let direction =
         Array1::from_iter((0..cached.slices.total).map(|idx| 0.02 * ((idx % 5) as f64 - 2.0)));
     let hv_cached = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &cached)
+        .joint_hessian_product(&direction, &states, &cached)
         .expect("cached Hv");
     let hv_uncached = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &uncached)
+        .joint_hessian_product(&direction, &states, &uncached)
         .expect("uncached Hv");
     let rel = rel_diff_array1(&hv_cached, &hv_uncached);
     assert!(rel < 5e-11, "cached Hv drift rel {rel}");
 
     let dense_cached = family
-        .exact_newton_joint_hessian_dense_from_cache(&states, &cached)
-        .expect("cached dense Hessian");
+        .flex_joint_gradient_hessian(&states, &cached)
+        .expect("cached dense Hessian")
+        .hessian;
     let dense_uncached = family
-        .exact_newton_joint_hessian_dense_from_cache(&states, &uncached)
-        .expect("uncached dense Hessian");
+        .flex_joint_gradient_hessian(&states, &uncached)
+        .expect("uncached dense Hessian")
+        .hessian;
     let rel_dense = rel_diff_array2(&dense_cached, &dense_uncached);
     assert!(
         rel_dense < 5e-11,
@@ -1078,10 +1081,10 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
     );
 
     let diag_cached = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &cached)
+        .joint_hessian_diagonal(&states, &cached)
         .expect("cached diag");
     let diag_uncached = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &uncached)
+        .joint_hessian_diagonal(&states, &uncached)
         .expect("uncached diag");
     let rel_diag = rel_diff_array1(&diag_cached, &diag_uncached);
     assert!(rel_diag < 5e-11, "cached diag drift rel {rel_diag}");
@@ -1136,19 +1139,19 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
     let direction =
         Array1::from_iter((0..host_cache.slices.total).map(|idx| 0.015 * ((idx % 7) as f64 - 3.0)));
     let hv_host = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &host_cache)
+        .joint_hessian_product(&direction, &states, &host_cache)
         .expect("host Hv");
     let hv_tiled = family
-        .exact_newton_joint_hessian_matvec_from_cache(&direction, &states, &tiled_cache)
+        .joint_hessian_product(&direction, &states, &tiled_cache)
         .expect("tiled Hv");
     let rel_hv = rel_diff_array1(&hv_host, &hv_tiled);
     assert!(rel_hv < 5e-11, "tiled Hv drift rel {rel_hv}");
 
     let diag_host = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &host_cache)
+        .joint_hessian_diagonal(&states, &host_cache)
         .expect("host diag");
     let diag_tiled = family
-        .exact_newton_joint_hessian_diagonal_from_cache(&states, &tiled_cache)
+        .joint_hessian_diagonal(&states, &tiled_cache)
         .expect("tiled diag");
     let rel_diag = rel_diff_array1(&diag_host, &diag_tiled);
     assert!(rel_diag < 5e-11, "tiled diag drift rel {rel_diag}");
@@ -1165,19 +1168,13 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
             v_cols[[idx, col]] = 0.013 * ((idx % (5 + col)) as f64 - 2.0) + 0.001 * col as f64;
         }
     }
-    let mut batched = Array2::<f64>::zeros((total, n_rhs));
-    family
-        .exact_newton_joint_hessian_matvec_mat_from_cache_into(
-            &v_cols,
-            &states,
-            &tiled_cache,
-            &mut batched,
-        )
+    let batched = family
+        .joint_hessian_products(v_cols.view(), &states, &tiled_cache)
         .expect("tiled batched Hv");
     for col in 0..n_rhs {
         let col_dir = v_cols.column(col).to_owned();
         let hv_col = family
-            .exact_newton_joint_hessian_matvec_from_cache(&col_dir, &states, &tiled_cache)
+            .joint_hessian_product(&col_dir, &states, &tiled_cache)
             .expect("tiled per-column Hv");
         let rel_col = rel_diff_array1(&hv_col, &batched.column(col).to_owned());
         assert!(

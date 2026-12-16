@@ -16,12 +16,11 @@ use crate::fit_orchestration::drivers::{
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    CoeffSupport, ObservedDenestedCellPartials, SparsePrimaryCoeffJetView, add_optional_matrix,
-    add_optional_vector, add_two_surface_psi_outer,
-    build_denested_partition_cells as shared_denested_partition_cells, chunked_row_reduction,
+    CoeffSupport, ObservedDenestedCellPartials, SparsePrimaryCoeffJetView,
+    build_denested_partition_cells as shared_denested_partition_cells,
     eval_coeff4_at, first_parameter_directional_order2_terms, first_parameter_order2_terms,
     observed_denested_calibration_newton_coefficients as shared_observed_denested_calibration_newton_coefficients,
-    observed_denested_cell_partials as shared_observed_denested_cell_partials, outer_row_indices,
+    observed_denested_cell_partials as shared_observed_denested_cell_partials,
     outer_weighted_rows, parameter_block_specs_match_rows, probit_frailty_scale,
     psi_derivative_location, scale_coeff4, second_parameter_order2_terms,
 };
@@ -4102,68 +4101,6 @@ pub(crate) fn weighted_tail_mass(
 // Cross-module constants — declared here so all submodules can reach them
 // via `use super::*` without promoting implementation details to pub(crate).
 // ---------------------------------------------------------------------------
-/// Upper bound (and large-`n` default) for rows-per-chunk in the parallel
-/// row-accumulation phases.
-///
-/// This is also a hard *ceiling* the [`bms_row_chunk_size`] chunk sizing must
-/// respect: several per-chunk fast paths (block-Hessian / block-gradient
-/// assembly) allocate fixed `[0.0f64; ROW_CHUNK_SIZE]` stack buffers and index
-/// them by the chunk's local row position, so a chunk may never carry more than
-/// `ROW_CHUNK_SIZE` rows.
-pub(super) const ROW_CHUNK_SIZE: usize = 1024;
-/// Floor for rows-per-chunk: below it the per-chunk scratch allocation +
-/// scheduler hand-off cost dominates the row arithmetic. Small enough that a
-/// moderate `n` on a many-core box still carves several chunks per worker.
-pub(super) const ROW_CHUNK_MIN: usize = 64;
-/// Target number of row-chunks per rayon worker for the BMS exact-Newton
-/// row-fan-out phases (gradient / HVP / diagonal directional-derivative sweeps).
-///
-/// Several chunks per worker keeps the pool load-balanced across the uneven
-/// per-row cost tail (work-stealing moves whole chunks, never partial sums) so
-/// the heavy coord-corrections / row-stream phases saturate the cores instead
-/// of stranding the tail on one worker.
-pub(super) const ROW_CHUNKS_PER_WORKER: usize = 4;
-
-/// Pool-aware rows-per-chunk for the BMS exact-Newton row fan-outs.
-///
-/// A *fixed* `ROW_CHUNK_SIZE` divisor makes the chunk **count** scale with `n`,
-/// so at moderate `n` (e.g. `n = 10·ROW_CHUNK_SIZE` on a 64-core box) the
-/// `into_par_iter` over `⌈n/ROW_CHUNK_SIZE⌉` chunks has far fewer tasks than
-/// workers and most cores idle — the measured ~30-90% core utilization on the
-/// biobank coord-corrections / row-stream phases. This sizes the chunk so the
-/// chunk count targets `ROW_CHUNKS_PER_WORKER × worker_count` (the same policy
-/// `chunked_row_reduction` uses), clamped to `[ROW_CHUNK_MIN, ROW_CHUNK_SIZE]`:
-///
-/// * the `ROW_CHUNK_SIZE` ceiling is mandatory — the block-assembly fast paths
-///   index fixed `[…; ROW_CHUNK_SIZE]` stack buffers by local row, so a chunk
-///   can never exceed it. At large `n` the per-1024-row count already exceeds
-///   the worker count, so the clamp costs nothing there;
-/// * the `ROW_CHUNK_MIN` floor stops sub-floor fan-out at tiny `n`.
-///
-/// Reproducibility contract (#1045): the worker count used here is the
-/// process-stable machine parallelism (`reproducible_chunk_parallelism`), NOT
-/// the live `rayon::current_num_threads()` of the executing (possibly scoped,
-/// possibly shrunk) pool. Keying the chunk *count* — and hence the chunk
-/// boundaries `chunk_idx·chunk → (chunk_idx+1)·chunk` — to the transient pool
-/// size made the per-chunk row sums regroup when the pool was narrowed, so a
-/// fit reduced over these chunks and fed into the iterative REML optimizer moved
-/// its `(ρ, λ)` selection with the pool size. Anchoring to a process constant
-/// makes the boundaries — and therefore the `try_fold`/`try_reduce` reduction
-/// tree that round-trips through them — invariant to how many workers run the
-/// fit, while rayon still fans the chunks across whatever workers exist. For a
-/// given `n` the returned chunk size is stable across calls and pool sizes.
-#[inline]
-pub(super) fn bms_row_chunk_size(n: usize) -> usize {
-    if n == 0 {
-        return ROW_CHUNK_SIZE;
-    }
-    let workers = crate::marginal_slope_shared::reproducible_chunk_parallelism();
-    let target_chunks = workers.saturating_mul(ROW_CHUNKS_PER_WORKER).max(1);
-    // Rows per chunk that yields ≈ `target_chunks` chunks, clamped into
-    // `[ROW_CHUNK_MIN, ROW_CHUNK_SIZE]`.
-    n.div_ceil(target_chunks)
-        .clamp(ROW_CHUNK_MIN, ROW_CHUNK_SIZE)
-}
 /// Row count from which `log_exact_work` turns on the BMS exact-path stage logs.
 ///
 /// Work bound (#2469): result-invariant. Every `log_exact_work` gate encloses
@@ -4542,12 +4479,13 @@ mod stacked_first_stage_sandwich_2484_tests {
     }
 }
 
-pub(crate) mod axis_direction_search;
 mod calibration_cells;
 pub(crate) mod cell_moment_assembly;
 pub(crate) mod custom_family_impl;
 mod empirical_flex_row;
 pub(crate) mod empirical_measure_sensitivity;
+mod joint_rows;
+pub(crate) mod psi_rows;
 pub(crate) mod row_primary_hessian;
 mod second_correction_traces;
 mod standard_normal_flex_fifth;

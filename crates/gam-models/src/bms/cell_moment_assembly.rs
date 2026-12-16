@@ -1676,12 +1676,12 @@ impl BernoulliMarginalSlopeFamily {
         Ok((terms.objective, terms.grad, terms.hess))
     }
 
-    pub(super) fn row_sigma_primary_directional_terms(
+    pub(super) fn row_sigma_primary_directional_hessian(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         direction: &[f64; 2],
-    ) -> Result<(Array1<f64>, Array2<f64>), String> {
+    ) -> Result<Array2<f64>, String> {
         let primaries = [block_states[0].eta[row], block_states[1].eta[row]];
         let scale = self.sigma_scale_derivatives()?;
         let terms = first_parameter_directional_order2_terms(
@@ -1693,227 +1693,7 @@ impl BernoulliMarginalSlopeFamily {
                 self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
             },
         )?;
-        Ok((terms.grad, terms.hess))
-    }
-
-    pub(super) fn accumulate_rigid_sigma_pullback(
-        &self,
-        row: usize,
-        slices: &BlockSlices,
-        primary_grad: &Array1<f64>,
-        primary_hessian: &Array2<f64>,
-        score: &mut Array1<f64>,
-        hessian: &mut BernoulliBlockHessianAccumulator,
-    ) -> Result<(), String> {
-        {
-            let mut marginal = score.slice_mut(s![slices.marginal.clone()]);
-            self.marginal_design
-                .axpy_row_into(row, primary_grad[0], &mut marginal)?;
-        }
-        {
-            let mut slope = score.slice_mut(s![slices.slope.clone()]);
-            self.slope_design
-                .axpy_row_into(row, primary_grad[1], &mut slope)?;
-        }
-        hessian.add_pullback(self, row, slices, &primary_slices(slices), primary_hessian);
-        Ok(())
-    }
-
-    /// The objective, score and Hessian operator of the frailty scale's derivative,
-    /// over every row, or over the rows of `options.outer_score_subsample` with their
-    /// Horvitz-Thompson weights.
-    pub(crate) fn sigma_exact_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "bernoulli marginal-slope sigma psi terms: specs/block_states length mismatch {} vs {}",
-                specs.len(),
-                block_states.len()
-            ));
-        }
-        if self.effective_flex_active(block_states)? {
-            return Err("bernoulli marginal-slope log-sigma hyperderivatives are implemented for the rigid probit marginal-slope kernel; flexible score/link kernels require the analytic denested cell-tensor sigma path"
-                        .to_string());
-        }
-        if self.gaussian_frailty_sd.is_none() {
-            return Ok(None);
-        }
-        let slices = block_slices(self);
-        let n = self.y.len();
-        let row_iter = outer_row_indices(options, n).to_vec();
-        // Per-row HT weighting: each row's (obj, grad, hess) is multiplied by
-        // its inverse-inclusion weight `w_i` *before* accumulation, so the
-        // final operator is the unbiased Horvitz-Thompson estimator. A single
-        // post-sum scalar is biased under stratified subsampling because
-        // per-stratum sampling fractions differ. In the full-data path every
-        // `w_i == 1.0`, so we skip the dense O(n) weight vector entirely (it
-        // is otherwise re-allocated and zero-filled on every outer eval over
-        // n≈3e5 rows) and the per-row scaling becomes a no-op.
-        let row_weights = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|_| crate::marginal_slope_shared::outer_row_weights_by_index(options, n));
-        let (objective_psi, score_psi, acc) = chunked_row_reduction(
-            row_iter.as_slice(),
-            || {
-                (
-                    0.0,
-                    Array1::<f64>::zeros(slices.total),
-                    BernoulliBlockHessianAccumulator::new(&slices),
-                )
-            },
-            |row, acc| -> Result<(), String> {
-                let (mut obj, mut grad, mut hess) =
-                    self.row_sigma_primary_terms(row, block_states, false)?;
-                if let Some(ref weights) = row_weights {
-                    let w = weights[row];
-                    if w != 1.0 {
-                        obj *= w;
-                        grad.mapv_inplace(|v| v * w);
-                        hess.mapv_inplace(|v| v * w);
-                    }
-                }
-                acc.0 += obj;
-                self.accumulate_rigid_sigma_pullback(
-                    row, &slices, &grad, &hess, &mut acc.1, &mut acc.2,
-                )?;
-                Ok(())
-            },
-            |total, chunk| {
-                total.0 += chunk.0;
-                total.1 += &chunk.1;
-                total.2.add(&chunk.2);
-            },
-        )?;
-        Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi: Array2::zeros((0, 0)),
-            hessian_psi_operator: Some(Arc::new(acc.into_operator(&slices))),
-        }))
-    }
-
-    /// The second-order counterpart of [`Self::sigma_exact_joint_psi_terms`].
-    pub(crate) fn sigma_exact_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if self.effective_flex_active(block_states)? {
-            return Err("bernoulli marginal-slope second log-sigma hyperderivatives are implemented for the rigid probit marginal-slope kernel; flexible score/link kernels require the analytic denested cell-tensor sigma path"
-                        .to_string());
-        }
-        if self.gaussian_frailty_sd.is_none() {
-            return Ok(None);
-        }
-        let slices = block_slices(self);
-        let n = self.y.len();
-        let row_iter = outer_row_indices(options, n).to_vec();
-        // Full-data path carries `w_i == 1.0` for every row, so skip the dense
-        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms`).
-        let row_weights = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|_| crate::marginal_slope_shared::outer_row_weights_by_index(options, n));
-        let (objective_psi_psi, score_psi_psi, acc) = chunked_row_reduction(
-            row_iter.as_slice(),
-            || {
-                (
-                    0.0,
-                    Array1::<f64>::zeros(slices.total),
-                    BernoulliBlockHessianAccumulator::new(&slices),
-                )
-            },
-            |row, acc| -> Result<(), String> {
-                let (mut obj, mut grad, mut hess) =
-                    self.row_sigma_primary_terms(row, block_states, true)?;
-                if let Some(ref weights) = row_weights {
-                    let w = weights[row];
-                    if w != 1.0 {
-                        obj *= w;
-                        grad.mapv_inplace(|v| v * w);
-                        hess.mapv_inplace(|v| v * w);
-                    }
-                }
-                acc.0 += obj;
-                self.accumulate_rigid_sigma_pullback(
-                    row, &slices, &grad, &hess, &mut acc.1, &mut acc.2,
-                )?;
-                Ok(())
-            },
-            |total, chunk| {
-                total.0 += chunk.0;
-                total.1 += &chunk.1;
-                total.2.add(&chunk.2);
-            },
-        )?;
-        Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi,
-            score_psi_psi,
-            hessian_psi_psi: Array2::zeros((0, 0)),
-            hessian_psi_psi_operator: Some(Arc::new(acc.into_operator(&slices))),
-        }))
-    }
-
-    /// The frailty scale's derivative of the Hessian along a direction, on the rows
-    /// [`Self::sigma_exact_joint_psi_terms`] reads.
-    pub(crate) fn sigma_exact_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if self.effective_flex_active(block_states)? {
-            return Err("bernoulli marginal-slope log-sigma Hessian directional derivatives are implemented for the rigid probit marginal-slope kernel; flexible score/link kernels require the analytic denested cell-tensor sigma path"
-                        .to_string());
-        }
-        if self.gaussian_frailty_sd.is_none() {
-            return Ok(None);
-        }
-        let slices = block_slices(self);
-        if d_beta_flat.len() != slices.total {
-            return Err(format!(
-                "bernoulli marginal-slope d_beta length mismatch for sigma Hessian derivative: got {}, expected {}",
-                d_beta_flat.len(),
-                slices.total
-            ));
-        }
-        let n = self.y.len();
-        let primary = primary_slices(&slices);
-        let row_iter = outer_row_indices(options, n).to_vec();
-        // Full-data path carries `w_i == 1.0` for every row, so skip the dense
-        // O(n) HT-weight vector (see `sigma_exact_joint_psi_terms`).
-        let row_weights = options
-            .outer_score_subsample
-            .as_ref()
-            .map(|_| crate::marginal_slope_shared::outer_row_weights_by_index(options, n));
-        let acc = chunked_row_reduction(
-            row_iter.as_slice(),
-            || BernoulliBlockHessianAccumulator::new(&slices),
-            |row, acc| -> Result<(), String> {
-                let row_dir =
-                    self.row_primary_direction_from_flat(row, &slices, &primary, d_beta_flat)?;
-                let direction = [row_dir[0], row_dir[1]];
-                let (_, mut hess) =
-                    self.row_sigma_primary_directional_terms(row, block_states, &direction)?;
-                if let Some(ref weights) = row_weights {
-                    let w = weights[row];
-                    if w != 1.0 {
-                        hess.mapv_inplace(|v| v * w);
-                    }
-                }
-                acc.add_pullback(self, row, &slices, &primary, &hess);
-                Ok(())
-            },
-            |total, chunk| {
-                total.add(&chunk);
-            },
-        )?;
-        Ok(Some(acc.into_operator(&slices).to_dense()))
+        Ok(terms.hess)
     }
 
     #[inline]
@@ -1926,13 +1706,6 @@ impl BernoulliMarginalSlopeFamily {
         objective_gradient_component: f64,
     ) -> f64 {
         -objective_gradient_component
-    }
-
-    #[inline]
-    pub(super) fn exact_newton_score_from_objective_gradient(
-        objective_gradient: Array1<f64>,
-    ) -> Array1<f64> {
-        -objective_gradient
     }
 
     #[inline]

@@ -27,6 +27,7 @@ use super::exact_eval_cache::*;
 use super::family::*;
 use super::gradient_paths::contract_fourth_full;
 use super::hessian_paths::*;
+use super::psi_rows::{PsiAxisSpec, PsiPair, moves_design};
 use super::*;
 use crate::custom_family::JeffreysInformationMotion;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
@@ -433,17 +434,8 @@ fn expected_information_design_motion(
         .row_vector(row)
         .map_err(|error| format!("BMS expected information psi map row {row}: {error}"))?;
     let mut motion = Array1::<f64>::zeros(primary.total);
-    motion[axis.idx_primary] = design_row.dot(&block_states[axis.block_idx].beta);
+    motion[axis.block_idx] = design_row.dot(&block_states[axis.block_idx].beta);
     Ok((design_row, motion))
-}
-
-/// The coefficient range of the design block a ψ axis moves.
-fn psi_block_range(slices: &BlockSlices, axis: &PsiAxisSpec) -> std::ops::Range<usize> {
-    if axis.block_idx == 0 {
-        slices.marginal.clone()
-    } else {
-        slices.slope.clone()
-    }
 }
 
 /// `axes[start + a] += design_row[a]·moved`: a primary motion `e_q·design_row[a]` scattered
@@ -459,14 +451,6 @@ fn add_design_row_scaled(
             axes[start + local].scaled_add(scale, moved);
         }
     }
-}
-
-/// The two design axes of a ψ pair, with the second design map `∂²X/∂ψ_i∂ψ_j` when both
-/// axes move one block.
-pub(super) struct ExpectedInformationPsiPair {
-    first: PsiAxisSpec,
-    second: PsiAxisSpec,
-    second_design: Option<gam_custom_family::PsiDesignMap>,
 }
 
 /// One derivative of a row's log-likelihood per unit weight with its primary gradient and
@@ -649,7 +633,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut slope_row = Array2::<f64>::zeros((1, slices.slope.len()));
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -675,7 +659,7 @@ impl BernoulliMarginalSlopeFamily {
                             None => state.first_directional(&unit),
                         };
                         let mut pulled = BernoulliBlockHessianAccumulator::new(slices);
-                        pulled.add_pullback(self, row, slices, primary, &basis);
+                        pulled.add_pullback(self, row, &basis);
                         let pulled = pulled.to_dense(slices);
                         for (coefficient_axis, scale) in primary_axis_coefficients(
                             slices,
@@ -733,7 +717,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut slope_row = Array2::<f64>::zeros((1, slices.slope.len()));
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -763,7 +747,7 @@ impl BernoulliMarginalSlopeFamily {
                             &x, &y, &third_x, &third_y, &fourth, axis,
                         );
                         let mut pulled = BernoulliBlockHessianAccumulator::new(slices);
-                        pulled.add_pullback(self, row, slices, primary, &basis);
+                        pulled.add_pullback(self, row, &basis);
                         let pulled = pulled.to_dense(slices);
                         for (coefficient_axis, scale) in primary_axis_coefficients(
                             slices,
@@ -817,21 +801,19 @@ impl BernoulliMarginalSlopeFamily {
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
                     let (psi_row, motion) = expected_information_psi_motion(axis, block_states, primary, row)?;
-                    accumulator.add_pullback(self, row, slices, primary, &state.first_directional(&motion));
+                    accumulator.add_pullback(self, row, &state.first_directional(&motion));
                     let information = state.information();
                     accumulator.add_rank1_psi_cross(
                         self,
                         row,
-                        slices,
-                        primary,
                         axis.block_idx,
-                        &psi_row,
-                        information.row(axis.idx_primary),
+                        psi_row.view(),
+                        information.row(axis.block_idx),
                     )?;
                 }
                 Ok(accumulator)
@@ -867,7 +849,7 @@ impl BernoulliMarginalSlopeFamily {
             // parallel fold so no worker races its lazy construction.
             self.prewarm_flex_cell_bundle(block_states, &cache, 15)?;
         }
-        let psi_block = psi_block_range(slices, axis);
+        let psi_block = slices.surface(axis.block_idx);
         let empty = || vec![Array2::<f64>::zeros((total, total)); total];
         let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
             self.y.len(),
@@ -878,7 +860,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut slope_row = Array2::<f64>::zeros((1, slices.slope.len()));
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -900,18 +882,14 @@ impl BernoulliMarginalSlopeFamily {
                         pulled.add_pullback(
                             self,
                             row,
-                            slices,
-                            primary,
                             &state.second_directional(&unit, &motion, &third_along_motion),
                         );
                         pulled.add_rank1_psi_cross(
                             self,
                             row,
-                            slices,
-                            primary,
                             axis.block_idx,
-                            &psi_row,
-                            first.row(axis.idx_primary),
+                            psi_row.view(),
+                            first.row(axis.block_idx),
                         )?;
                         let pulled = pulled.to_dense(slices);
                         for (coefficient_axis, scale) in primary_axis_coefficients(
@@ -925,9 +903,9 @@ impl BernoulliMarginalSlopeFamily {
                                 axes[coefficient_axis].scaled_add(scale, &pulled);
                             }
                         }
-                        if primary_axis == axis.idx_primary {
+                        if primary_axis == axis.block_idx {
                             let mut first_pulled = BernoulliBlockHessianAccumulator::new(slices);
-                            first_pulled.add_pullback(self, row, slices, primary, &first);
+                            first_pulled.add_pullback(self, row, &first);
                             moved_design_axis = Some(first_pulled.to_dense(slices));
                         }
                     }
@@ -962,7 +940,7 @@ impl BernoulliMarginalSlopeFamily {
     pub(super) fn expected_jeffreys_information_psi_second_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        pair: &ExpectedInformationPsiPair,
+        pair: &PsiPair,
     ) -> Result<Array2<f64>, String> {
         let cache = self.build_exact_eval_cache_with_order(block_states)?;
         let slices = &cache.slices;
@@ -976,7 +954,7 @@ impl BernoulliMarginalSlopeFamily {
             "expected Jeffreys information psi pair",
         )?;
         let (axis_i, axis_j) = (&pair.first, &pair.second);
-        let (q_i, q_j) = (axis_i.idx_primary, axis_j.idx_primary);
+        let (q_i, q_j) = (axis_i.block_idx, axis_j.block_idx);
         let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
             self.y.len(),
             |rows| -> Result<_, String> {
@@ -984,7 +962,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -1001,37 +979,25 @@ impl BernoulliMarginalSlopeFamily {
                         accumulator.add_rank1_psi_cross(
                             self,
                             row,
-                            slices,
-                            primary,
                             axis_i.block_idx,
-                            &row_ij,
+                            row_ij.view(),
                             information.row(q_i),
                         )?;
                     }
-                    accumulator.add_pullback(self, row, slices, primary, &moved);
-                    accumulator.add_rank1_psi_cross(
-                        self,
-                        row,
-                        slices,
-                        primary,
-                        axis_i.block_idx,
-                        &row_i,
+                    accumulator.add_pullback(self, row, &moved);
+                    accumulator.add_rank1_psi_cross(self, row, axis_i.block_idx,
+                        row_i.view(),
                         state.first_directional(&motion_j).row(q_i),
                     )?;
-                    accumulator.add_rank1_psi_cross(
-                        self,
-                        row,
-                        slices,
-                        primary,
-                        axis_j.block_idx,
-                        &row_j,
+                    accumulator.add_rank1_psi_cross(self, row, axis_j.block_idx,
+                        row_j.view(),
                         state.first_directional(&motion_i).row(q_j),
                     )?;
                     accumulator.add_psi_psi_outer(
                         axis_i.block_idx,
-                        &row_i,
+                        row_i.view(),
                         axis_j.block_idx,
-                        &row_j,
+                        row_j.view(),
                         information[[q_i, q_j]],
                     );
                 }
@@ -1057,7 +1023,7 @@ impl BernoulliMarginalSlopeFamily {
     pub(super) fn expected_jeffreys_information_psi_second_derivative_all_axes(
         &self,
         block_states: &[ParameterBlockState],
-        pair: &ExpectedInformationPsiPair,
+        pair: &PsiPair,
     ) -> Result<Vec<Array2<f64>>, String> {
         let cache = self.build_exact_eval_cache_with_order(block_states)?;
         let slices = &cache.slices;
@@ -1072,8 +1038,8 @@ impl BernoulliMarginalSlopeFamily {
             "expected Jeffreys information psi pair drift",
         )?;
         let (axis_i, axis_j) = (&pair.first, &pair.second);
-        let (q_i, q_j) = (axis_i.idx_primary, axis_j.idx_primary);
-        let (block_i, block_j) = (psi_block_range(slices, axis_i), psi_block_range(slices, axis_j));
+        let (q_i, q_j) = (axis_i.block_idx, axis_j.block_idx);
+        let (block_i, block_j) = (slices.surface(axis_i.block_idx), slices.surface(axis_j.block_idx));
         let empty = || vec![Array2::<f64>::zeros((total, total)); total];
         let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
             self.y.len(),
@@ -1084,7 +1050,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut slope_row = Array2::<f64>::zeros((1, slices.slope.len()));
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -1146,37 +1112,31 @@ impl BernoulliMarginalSlopeFamily {
                             pulled.add_rank1_psi_cross(
                                 self,
                                 row,
-                                slices,
-                                primary,
                                 axis_i.block_idx,
-                                row_ij,
+                                row_ij.view(),
                                 first.row(q_i),
                             )?;
                         }
-                        pulled.add_pullback(self, row, slices, primary, &basis);
+                        pulled.add_pullback(self, row, &basis);
                         pulled.add_rank1_psi_cross(
                             self,
                             row,
-                            slices,
-                            primary,
                             axis_i.block_idx,
-                            &row_i,
+                            row_i.view(),
                             along_j.row(q_i),
                         )?;
                         pulled.add_rank1_psi_cross(
                             self,
                             row,
-                            slices,
-                            primary,
                             axis_j.block_idx,
-                            &row_j,
+                            row_j.view(),
                             along_i.row(q_j),
                         )?;
                         pulled.add_psi_psi_outer(
                             axis_i.block_idx,
-                            &row_i,
+                            row_i.view(),
                             axis_j.block_idx,
-                            &row_j,
+                            row_j.view(),
                             first[[q_i, q_j]],
                         );
                         let pulled = pulled.to_dense(slices);
@@ -1193,33 +1153,29 @@ impl BernoulliMarginalSlopeFamily {
                         }
                         if primary_axis == q_i {
                             let mut moved = BernoulliBlockHessianAccumulator::new(slices);
-                            moved.add_pullback(self, row, slices, primary, &along_j);
+                            moved.add_pullback(self, row, &along_j);
                             moved.add_rank1_psi_cross(
                                 self,
                                 row,
-                                slices,
-                                primary,
                                 axis_j.block_idx,
-                                &row_j,
+                                row_j.view(),
                                 first.row(q_j),
                             )?;
                             add_design_row_scaled(&mut axes, block_i.start, &row_i, &moved.to_dense(slices));
                             if let Some((row_ij, _, _)) = second_design.as_ref() {
                                 let mut moved = BernoulliBlockHessianAccumulator::new(slices);
-                                moved.add_pullback(self, row, slices, primary, &first);
+                                moved.add_pullback(self, row, &first);
                                 add_design_row_scaled(&mut axes, block_i.start, row_ij, &moved.to_dense(slices));
                             }
                         }
                         if primary_axis == q_j {
                             let mut moved = BernoulliBlockHessianAccumulator::new(slices);
-                            moved.add_pullback(self, row, slices, primary, &along_i);
+                            moved.add_pullback(self, row, &along_i);
                             moved.add_rank1_psi_cross(
                                 self,
                                 row,
-                                slices,
-                                primary,
                                 axis_i.block_idx,
-                                &row_i,
+                                row_i.view(),
                                 first.row(q_i),
                             )?;
                             add_design_row_scaled(&mut axes, block_j.start, &row_j, &moved.to_dense(slices));
@@ -1270,9 +1226,9 @@ impl BernoulliMarginalSlopeFamily {
             21,
             "expected Jeffreys information psi second drift",
         )?;
-        let psi_block = psi_block_range(slices, axis);
+        let psi_block = slices.surface(axis.block_idx);
         let block_direction = direction.slice(s![psi_block.clone()]);
-        let q = axis.idx_primary;
+        let q = axis.block_idx;
         let empty = || vec![Array2::<f64>::zeros((total, total)); total];
         let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
             self.y.len(),
@@ -1283,7 +1239,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut slope_row = Array2::<f64>::zeros((1, slices.slope.len()));
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -1332,14 +1288,12 @@ impl BernoulliMarginalSlopeFamily {
                         );
                         basis += &state.second_directional(&unit, &design_motion, &third_design);
                         let mut pulled = BernoulliBlockHessianAccumulator::new(slices);
-                        pulled.add_pullback(self, row, slices, primary, &basis);
+                        pulled.add_pullback(self, row, &basis);
                         pulled.add_rank1_psi_cross(
                             self,
                             row,
-                            slices,
-                            primary,
                             axis.block_idx,
-                            &psi_row,
+                            psi_row.view(),
                             along_second.row(q),
                         )?;
                         let pulled = pulled.to_dense(slices);
@@ -1356,7 +1310,7 @@ impl BernoulliMarginalSlopeFamily {
                         }
                         if primary_axis == q {
                             let mut moved = BernoulliBlockHessianAccumulator::new(slices);
-                            moved.add_pullback(self, row, slices, primary, &along_second);
+                            moved.add_pullback(self, row, &along_second);
                             add_design_row_scaled(&mut axes, psi_block.start, &psi_row, &moved.to_dense(slices));
                         }
                     }
@@ -1440,23 +1394,13 @@ impl BernoulliMarginalSlopeFamily {
                         self.expected_information_log_frailty_parts(row, block_states, &state, false)?;
                     match order {
                         LogFrailtyOrder::Value => {
-                            accumulator.add_pullback(
-                                self,
-                                row,
-                                slices,
-                                primary,
-                                &state.first_directional_parts(t_along, &t_moved),
+                            accumulator.add_pullback(self, row, &state.first_directional_parts(t_along, &t_moved),
                             );
                         }
                         LogFrailtyOrder::Second => {
                             let (tt_along, tt_moved, _) =
                                 self.expected_information_log_frailty_parts(row, block_states, &state, true)?;
-                            accumulator.add_pullback(
-                                self,
-                                row,
-                                slices,
-                                primary,
-                                &state.second_directional_parts(
+                            accumulator.add_pullback(self, row, &state.second_directional_parts(
                                     t_along,
                                     state.odds * t_along,
                                     &t_moved,
@@ -1471,12 +1415,7 @@ impl BernoulliMarginalSlopeFamily {
                         LogFrailtyOrder::Design(axis) => {
                             let (psi_row, motion) =
                                 expected_information_psi_motion(axis, block_states, primary, row)?;
-                            accumulator.add_pullback(
-                                self,
-                                row,
-                                slices,
-                                primary,
-                                &state.second_directional_parts(
+                            accumulator.add_pullback(self, row, &state.second_directional_parts(
                                     state.gradient.dot(&motion),
                                     state.scaled.dot(&motion),
                                     &state.hessian.dot(&motion),
@@ -1487,14 +1426,9 @@ impl BernoulliMarginalSlopeFamily {
                                     &t_curvature.dot(&motion),
                                 ),
                             );
-                            accumulator.add_rank1_psi_cross(
-                                self,
-                                row,
-                                slices,
-                                primary,
-                                axis.block_idx,
-                                &psi_row,
-                                state.first_directional_parts(t_along, &t_moved).row(axis.idx_primary),
+                            accumulator.add_rank1_psi_cross(self, row, axis.block_idx,
+                                psi_row.view(),
+                                state.first_directional_parts(t_along, &t_moved).row(axis.block_idx),
                             )?;
                         }
                     }
@@ -1657,18 +1591,16 @@ impl BernoulliMarginalSlopeFamily {
                             }
                         };
                         let mut pulled = BernoulliBlockHessianAccumulator::new(slices);
-                        pulled.add_pullback(self, row, slices, primary, &basis);
+                        pulled.add_pullback(self, row, &basis);
                         if let (LogFrailtyAxesOrder::Design(axis), Some((psi_row, _))) =
                             (order, design_motion.as_ref())
                         {
                             pulled.add_rank1_psi_cross(
                                 self,
                                 row,
-                                slices,
-                                primary,
                                 axis.block_idx,
-                                psi_row,
-                                unit_with_t.row(axis.idx_primary),
+                                psi_row.view(),
+                                unit_with_t.row(axis.block_idx),
                             )?;
                         }
                         let pulled = pulled.to_dense(slices);
@@ -1686,13 +1618,13 @@ impl BernoulliMarginalSlopeFamily {
                         // `D_β δ[e_a] = e_q·r[a]` moves primary `q` on the ψ block's axes.
                         if let (LogFrailtyAxesOrder::Design(axis), Some((psi_row, _))) =
                             (order, design_motion.as_ref())
-                            && primary_axis == axis.idx_primary
+                            && primary_axis == axis.block_idx
                         {
                             let mut moved = BernoulliBlockHessianAccumulator::new(slices);
-                            moved.add_pullback(self, row, slices, primary, &unit_with_t);
+                            moved.add_pullback(self, row, &unit_with_t);
                             add_design_row_scaled(
                                 &mut axes,
-                                psi_block_range(slices, axis).start,
+                                slices.surface(axis.block_idx).start,
                                 psi_row,
                                 &moved.to_dense(slices),
                             );
@@ -1884,73 +1816,30 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// The design axis behind hyperparameter `psi_index`, or `None` for an axis that moves no
-    /// design.
+    /// The design derivative behind hyperparameter `psi_index`, or `None` when it moves
+    /// no design.
     pub(super) fn expected_information_psi_axis(
         &self,
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<Option<PsiAxisSpec>, String> {
-        let Some(crate::custom_family::CustomFamilyHyperAxis::DesignPenalty { .. }) =
-            hyper_layout.axis(psi_index)
-        else {
+        if !moves_design(hyper_layout, psi_index) {
             return Ok(None);
-        };
-        let (block_idx, local_idx) = crate::marginal_slope_shared::psi_derivative_location(
-            hyper_layout.design_derivative_blocks(),
-            psi_index,
-        )
-        .ok_or_else(|| {
-            format!("BMS expected Jeffreys information cannot locate design axis {psi_index}")
-        })?;
-        self.resolve_psi_axis_spec(hyper_layout.design_derivative_blocks(), block_idx, local_idx)
-            .map(Some)
+        }
+        self.psi_axis(hyper_layout.design_derivative_blocks(), psi_index)
     }
 
-    /// Both design axes of a ψ pair and, when they move one block, its second design map.
+    /// Both designs of a ψ pair, or `None` when one of the two moves no design.
     pub(super) fn expected_information_psi_pair(
         &self,
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_i: usize,
         psi_j: usize,
-    ) -> Result<Option<ExpectedInformationPsiPair>, String> {
-        let (Some(first), Some(second)) = (
-            self.expected_information_psi_axis(hyper_layout, psi_i)?,
-            self.expected_information_psi_axis(hyper_layout, psi_j)?,
-        ) else {
+    ) -> Result<Option<PsiPair>, String> {
+        if [psi_i, psi_j].iter().any(|&psi_index| !moves_design(hyper_layout, psi_index)) {
             return Ok(None);
-        };
-        let second_design = if first.block_idx == second.block_idx {
-            let blocks = hyper_layout.design_derivative_blocks();
-            let locate = |psi_index: usize| {
-                crate::marginal_slope_shared::psi_derivative_location(blocks, psi_index).ok_or_else(|| {
-                    format!("BMS expected Jeffreys information cannot locate design axis {psi_index}")
-                })
-            };
-            let (block, local_i) = locate(psi_i)?;
-            let (_, local_j) = locate(psi_j)?;
-            let n = self.y.len();
-            Some(
-                gam_custom_family::resolve_custom_family_x_psi_psi_map(
-                    &blocks[block][local_i],
-                    &blocks[block][local_j],
-                    local_j,
-                    n,
-                    first.psi_map.ncols(),
-                    0..n,
-                    "BMS expected information second design",
-                    &self.policy,
-                )
-                .map_err(|error| error.to_string())?,
-            )
-        } else {
-            None
-        };
-        Ok(Some(ExpectedInformationPsiPair {
-            first,
-            second,
-            second_design,
-        }))
+        }
+        self.psi_pair(hyper_layout.design_derivative_blocks(), psi_i, psi_j)
     }
 
     /// `T[·, ·, direction]` of a row's log-likelihood per unit weight: the flexible row program
@@ -2039,51 +1928,14 @@ impl BernoulliMarginalSlopeFamily {
         row: usize,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        flexible: bool,
         scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
     ) -> Result<Option<ExpectedInformationRow>, String> {
-        if !flexible {
-            let marginal = self.marginal_link_map(block_states[0].eta[row])?;
-            let slope = block_states[1].eta[row];
-            let (negative_log_likelihood, gradient, hessian) =
-                self.rigid_row_kernel_eval(row, marginal, slope)?;
-            let gradient = Array1::from_vec(gradient.to_vec());
-            let hessian = Array2::from_shape_fn((2, 2), |(a, b)| hessian[a][b]);
-            return Ok(ExpectedInformationRow::from_negative_log_likelihood(
-                self.weights[row],
-                negative_log_likelihood,
-                gradient.view(),
-                hessian.view(),
-            ));
-        }
-        if let Some(((negative_log_likelihood, gradient), hessian)) =
-            Self::cached_row_primary_eval(cache, row).zip(Self::cached_row_primary_hessian(cache, row))
-        {
-            return Ok(ExpectedInformationRow::from_negative_log_likelihood(
-                self.weights[row],
-                negative_log_likelihood,
-                gradient,
-                hessian,
-            ));
-        }
-        let negative_log_likelihood = self.lower_bms_flex_row_order2_with_moments(
-            row,
-            block_states,
-            &cache.primary,
-            Self::row_ctx(cache, row),
-            cache
-                .row_cell_moments
-                .as_ref()
-                .and_then(|bundle| bundle.row(row, 9)),
-            cache.cell_family_forest.as_ref(),
-            true,
-            scratch,
-        )?;
+        let state = self.row_order_two(row, block_states, cache, true, scratch)?;
         Ok(ExpectedInformationRow::from_negative_log_likelihood(
             self.weights[row],
-            negative_log_likelihood,
-            scratch.grad.view(),
-            scratch.hess.view(),
+            state.neg_log_lik,
+            state.gradient,
+            state.hessian,
         ))
     }
 
@@ -2116,7 +1968,7 @@ impl BernoulliMarginalSlopeFamily {
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
                 for row in rows {
                     let Some(state) =
-                        self.expected_information_row_state(row, block_states, &cache, flexible, &mut scratch)?
+                        self.expected_information_row_state(row, block_states, &cache, &mut scratch)?
                     else {
                         continue;
                     };
@@ -2145,7 +1997,7 @@ impl BernoulliMarginalSlopeFamily {
                                 unit[column] = 1.0;
                                 let mut pulled = Array1::<f64>::zeros(slices.total);
                                 self.pullback_primary_vector_add_into(
-                                    row, slices, primary, &unit, &mut pulled,
+                                    row, slices, unit.view(), &mut pulled.view_mut(),
                                 )?;
                                 weight_in_primary
                                     .column_mut(column)
@@ -2156,7 +2008,7 @@ impl BernoulliMarginalSlopeFamily {
                             state.contracted_trace_hessian(&weight_in_primary, &third)
                         }
                     };
-                    accumulator.add_pullback(self, row, slices, primary, &matrix);
+                    accumulator.add_pullback(self, row, &matrix);
                 }
                 Ok(accumulator)
             },
@@ -2612,41 +2464,12 @@ mod expected_information_2922_tests {
             let states = states_at(&beta);
             let p = beta.len();
             let label = if flexible { "flexible" } else { "rigid" };
-            let axis_at = |blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>], psi: usize| {
-                let (block_idx, local_idx) =
-                    crate::marginal_slope_shared::psi_derivative_location(blocks, psi)
-                        .expect("the fixture axis is a design derivative");
-                family
-                    .resolve_psi_axis_spec(blocks, block_idx, local_idx)
-                    .expect("psi axis spec")
-            };
             let base_blocks = blocks_at(0.0);
             for (psi_i, psi_j, block_j, x_j) in [(0usize, 1usize, 0usize, &x_b), (0, 2, 1, &x_c), (2, 2, 1, &x_c)] {
-                let (first, second) = (axis_at(&base_blocks, psi_i), axis_at(&base_blocks, psi_j));
-                let second_design = (first.block_idx == second.block_idx).then(|| {
-                    let (block, local_i) =
-                        crate::marginal_slope_shared::psi_derivative_location(&base_blocks, psi_i)
-                            .expect("first axis location");
-                    let (_, local_j) =
-                        crate::marginal_slope_shared::psi_derivative_location(&base_blocks, psi_j)
-                            .expect("second axis location");
-                    gam_custom_family::resolve_custom_family_x_psi_psi_map(
-                        &base_blocks[block][local_i],
-                        &base_blocks[block][local_j],
-                        local_j,
-                        n,
-                        first.psi_map.ncols(),
-                        0..n,
-                        "expected information test second design",
-                        &family.policy,
-                    )
-                    .expect("second design map")
-                });
-                let pair = ExpectedInformationPsiPair {
-                    first,
-                    second,
-                    second_design,
-                };
+                let pair = family
+                    .psi_pair(&base_blocks, psi_i, psi_j)
+                    .expect("psi pair")
+                    .expect("the fixture axes move designs");
                 let what = format!("{label} d_psi{psi_j} d_psi{psi_i} I");
                 let value = family
                     .expected_jeffreys_information_psi_second_derivative(&states, &pair)
@@ -2655,7 +2478,7 @@ mod expected_information_2922_tests {
                     let (displaced, moved) = displaced_design(&family, &states, block_j, x_j, t);
                     let t_ab = if (psi_i, psi_j) == (0, 1) { t } else { 0.0 };
                     displaced
-                        .expected_jeffreys_information_psi_derivative(&moved, &axis_at(&blocks_at(t_ab), psi_i))
+                        .expected_jeffreys_information_psi_derivative(&moved, &axis_at(&family, &blocks_at(t_ab), psi_i))
                         .expect("displaced d_psi I")
                 }));
                 let drifts = family
@@ -2681,7 +2504,7 @@ mod expected_information_2922_tests {
             }
             let direction = fixture_direction(p, 3, 1, 7, 0.4);
             for psi in [0usize, 2] {
-                let axis = axis_at(&base_blocks, psi);
+                let axis = axis_at(&family, &base_blocks, psi);
                 let analytic = family
                     .expected_jeffreys_information_psi_directional_second_all_axes(&states, &axis, &direction)
                     .expect("d_psi D2 I");
@@ -2731,12 +2554,7 @@ mod expected_information_2922_tests {
         };
         let x_psi = Array2::from_shape_fn((6, 2), |(i, j)| 0.3 * ((i + 2 * j) as f64 * 0.41).sin());
         let derivative_blocks = vec![vec![design_psi_derivative(x_psi)], Vec::new()];
-        let (block_idx, local_idx) =
-            crate::marginal_slope_shared::psi_derivative_location(&derivative_blocks, 0)
-                .expect("the fixture axis is a design derivative");
-        let axis = family
-            .resolve_psi_axis_spec(&derivative_blocks, block_idx, local_idx)
-            .expect("psi axis spec");
+        let axis = axis_at(&family, &derivative_blocks, 0);
         let published = |order: LogFrailtyOrder<'_>, at: &BernoulliMarginalSlopeFamily, states: &[ParameterBlockState]| {
             at.expected_jeffreys_information_log_frailty(states, order)
                 .expect("frailty-scale derivative")
@@ -2760,7 +2578,7 @@ mod expected_information_2922_tests {
             let (_, _, hessian) = family
                 .row_sigma_primary_terms(row, &states, false)
                 .expect("observed frailty-scale terms");
-            observed.add_pullback(&family, row, &cache.slices, &cache.primary, &hessian);
+            observed.add_pullback(&family, row, &hessian);
         }
         let control = difference_misses(
             "observed d_t H against d_t I",
@@ -3126,11 +2944,7 @@ mod expected_information_2922_tests {
     ) -> Vec<(String, Array2<f64>)> {
         let n = family.y.len();
         let derivative_blocks = vec![vec![design_psi_derivative(Array2::from_elem((n, 1), 0.3))], Vec::new()];
-        let (block_idx, local_idx) = crate::marginal_slope_shared::psi_derivative_location(&derivative_blocks, 0)
-            .expect("the design axis is a design derivative");
-        let axis = family
-            .resolve_psi_axis_spec(&derivative_blocks, block_idx, local_idx)
-            .expect("psi axis spec");
+        let axis = axis_at(family, &derivative_blocks, 0);
         let direction = Array1::from_vec(vec![0.6, -0.8]);
         let mut out = Vec::new();
         for (label, order) in [
@@ -3276,6 +3090,17 @@ mod expected_information_2922_tests {
         assert!(band_hits > 0, "the sweep never reached the band where 2κ overflows");
     }
 
+    fn axis_at(
+        family: &BernoulliMarginalSlopeFamily,
+        blocks: &[Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>],
+        psi: usize,
+    ) -> PsiAxisSpec {
+        family
+            .psi_axis(blocks, psi)
+            .expect("psi axis")
+            .expect("the fixture axis moves a design")
+    }
+
     /// A design hyperparameter derivative that moves only the design (no penalty motion).
     fn design_psi_derivative(x_psi: Array2<f64>) -> crate::custom_family::CustomFamilyBlockPsiDerivative {
         let width = x_psi.ncols();
@@ -3339,12 +3164,7 @@ mod expected_information_2922_tests {
             let p = beta.len();
             let x_psi = Array2::from_shape_fn((6, 2), |(i, j)| 0.3 * ((i + 2 * j) as f64 * 0.41).sin());
             let derivative_blocks = vec![vec![design_psi_derivative(x_psi.clone())], Vec::new()];
-            let (block_idx, local_idx) =
-                crate::marginal_slope_shared::psi_derivative_location(&derivative_blocks, 0)
-                    .expect("the fixture axis is a design derivative");
-            let axis = family
-                .resolve_psi_axis_spec(&derivative_blocks, block_idx, local_idx)
-                .expect("psi axis spec");
+            let axis = axis_at(&family, &derivative_blocks, 0);
             let label = if flexible { "flexible" } else { "rigid" };
             let value = family
                 .expected_jeffreys_information_psi_derivative(&states, &axis)

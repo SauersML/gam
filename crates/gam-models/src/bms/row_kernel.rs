@@ -838,33 +838,17 @@ fn row_set_gram_chunks(rows: &RowSet, n: usize) -> Vec<(usize, usize)> {
     (0..m).step_by(chunk_rows).map(|start| (start, (start + chunk_rows).min(m))).collect()
 }
 
-/// Design rows at walk positions `start..end` of `rows`. Under `RowSet::All`
-/// this is the contiguous full-data block: a zero-copy slice of a materialised
-/// design, one `try_row_chunk` of an operator-backed one. Under a subsample it
-/// is the stored rows gathered in walk order. A failed materialisation is a
-/// hard error: the design row buffer is fixed for the whole fit.
+/// The design rows at walk positions `start..end` of `rows`.
 fn row_set_design_rows<'a>(
-    design: &'a gam_linalg::matrix::DesignMatrix,
+    design: &'a DesignMatrix,
     rows: &RowSet,
     (start, end): (usize, usize),
-    what: &str,
 ) -> Result<ndarray::CowArray<'a, f64, ndarray::Ix2>, String> {
-    match rows {
-        RowSet::All => match design.as_dense_ref() {
-            Some(full) => Ok(full.slice(s![start..end, ..]).into()),
-            None => design
-                .try_row_chunk(start..end)
-                .map(Into::into)
-                .map_err(|e| format!("{what} try_row_chunk({start}..{end}): {e}")),
-        },
-        RowSet::Subsample { rows: stored, .. } => {
-            let indices = stored[start..end].iter().map(|row| row.index).collect::<Vec<_>>();
-            design
-                .try_row_gather(&indices)
-                .map(Into::into)
-                .map_err(|e| format!("{what} try_row_gather over positions {start}..{end}: {e}"))
-        }
-    }
+    let indices = match rows {
+        RowSet::All => (start..end).collect::<Vec<_>>(),
+        RowSet::Subsample { rows, .. } => rows[start..end].iter().map(|row| row.index).collect(),
+    };
+    super::hessian_paths::design_rows(design, &indices)
 }
 
 /// Whole-design GPU dispatch for the rigid `Xᵀ diag(w) X` joint Hessian.
@@ -979,9 +963,9 @@ impl BernoulliRigidRowKernel {
                 let mut w_mg = Array1::<f64>::zeros(len);
                 let mut w_gg = Array1::<f64>::zeros(len);
                 let x_chunk =
-                    row_set_design_rows(&self.family.marginal_design, rows, (start, end), "bernoulli rigid marginal_design")?;
+                    row_set_design_rows(&self.family.marginal_design, rows, (start, end))?;
                 let g_chunk =
-                    row_set_design_rows(&self.family.slope_design, rows, (start, end), "bernoulli rigid slope_design")?;
+                    row_set_design_rows(&self.family.slope_design, rows, (start, end))?;
                 for local in 0..len {
                     let (row, w) = rows.row_at(start + local);
                     let h = &row_hessians[row];
@@ -1060,9 +1044,9 @@ impl BernoulliRigidRowKernel {
                     let mut w_mg = Array1::<f64>::zeros(len);
                     let mut w_gg = Array1::<f64>::zeros(len);
                     let x_chunk =
-                    row_set_design_rows(&self.family.marginal_design, rows, (start, end), "bernoulli rigid marginal_design")?;
+                    row_set_design_rows(&self.family.marginal_design, rows, (start, end))?;
                     let g_chunk =
-                    row_set_design_rows(&self.family.slope_design, rows, (start, end), "bernoulli rigid slope_design")?;
+                    row_set_design_rows(&self.family.slope_design, rows, (start, end))?;
                     let marginal_projected =
                         gam_linalg::faer_ndarray::fast_ab(&x_chunk, &marginal_dir_mat);
                     let slope_projected =
@@ -1181,9 +1165,9 @@ impl BernoulliRigidRowKernel {
         for &(start, end) in &chunks {
             gam_problem::with_nested_parallel(|| -> Result<(), String> {
                 let x_chunk =
-                    row_set_design_rows(&self.family.marginal_design, rows, (start, end), "bernoulli rigid marginal_design")?;
+                    row_set_design_rows(&self.family.marginal_design, rows, (start, end))?;
                 let g_chunk =
-                    row_set_design_rows(&self.family.slope_design, rows, (start, end), "bernoulli rigid slope_design")?;
+                    row_set_design_rows(&self.family.slope_design, rows, (start, end))?;
                 let uq_chunk = gam_linalg::faer_ndarray::fast_ab(&x_chunk, &u_marg_mat);
                 let ug_chunk = gam_linalg::faer_ndarray::fast_ab(&g_chunk, &u_logs_mat);
                 for position in start..end {
@@ -1216,9 +1200,9 @@ impl BernoulliRigidRowKernel {
                         let len = end - start;
                         let mut acc = BernoulliBlockHessianAccumulator::new(slices);
                         let x_chunk =
-                    row_set_design_rows(&self.family.marginal_design, rows, (start, end), "bernoulli rigid marginal_design")?;
+                    row_set_design_rows(&self.family.marginal_design, rows, (start, end))?;
                         let g_chunk =
-                    row_set_design_rows(&self.family.slope_design, rows, (start, end), "bernoulli rigid slope_design")?;
+                    row_set_design_rows(&self.family.slope_design, rows, (start, end))?;
                         let mut w_mm = Array1::<f64>::zeros(len);
                         let mut w_mg = Array1::<f64>::zeros(len);
                         let mut w_gg = Array1::<f64>::zeros(len);
@@ -1356,9 +1340,9 @@ impl BernoulliRigidRowKernel {
                         let len = end - start;
                         let mut acc = BernoulliBlockHessianAccumulator::new(slices);
                         let x_chunk =
-                    row_set_design_rows(&self.family.marginal_design, rows, (start, end), "bernoulli rigid marginal_design")?;
+                    row_set_design_rows(&self.family.marginal_design, rows, (start, end))?;
                         let g_chunk =
-                    row_set_design_rows(&self.family.slope_design, rows, (start, end), "bernoulli rigid slope_design")?;
+                    row_set_design_rows(&self.family.slope_design, rows, (start, end))?;
                         let mut w_mm = Array1::<f64>::zeros(len);
                         let mut w_mg = Array1::<f64>::zeros(len);
                         let mut w_gg = Array1::<f64>::zeros(len);
@@ -1417,12 +1401,8 @@ pub(super) struct BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
     pub(super) family: BernoulliMarginalSlopeFamily,
     pub(super) block_states: Vec<ParameterBlockState>,
     pub(super) cache: Arc<BernoulliMarginalSlopeExactEvalCache>,
-    pub(super) matvec_calls: AtomicUsize,
     pub(super) fused_gradient_dense:
         OnceLock<Result<Arc<ExactNewtonJointFusedDenseEvaluation>, String>>,
-    #[cfg(target_os = "linux")]
-    pub(super) device_joint_gradient:
-        OnceLock<Result<Arc<ExactNewtonJointGradientEvaluation>, String>>,
     /// Outer-only joint-Hessian directional-derivative options. The
     /// `outer_score_subsample` field is the row mask threaded through the
     /// directional-derivative helpers so the cached joint
@@ -1439,7 +1419,6 @@ pub(super) struct ExactNewtonJointFusedDenseEvaluation {
 pub(super) struct BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
     pub(super) family: BernoulliMarginalSlopeFamily,
     pub(super) block_states: Vec<ParameterBlockState>,
-    pub(super) specs: Vec<ParameterBlockSpec>,
     pub(super) hyper_layout: crate::custom_family::CustomFamilyHyperLayout,
     pub(super) cache: Arc<BernoulliMarginalSlopeExactEvalCache>,
     /// Outer-only ψ-calculus options. The `outer_score_subsample` field is

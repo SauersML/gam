@@ -342,11 +342,6 @@ impl RowPrimaryEvalTiles {
     }
 
     #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
-    #[inline]
     pub(super) fn tile_for_row(&self, row: usize) -> Option<(&RowPrimaryEvalTile, usize)> {
         // Tiles are built at a uniform `tile_rows` stride starting at row 0, so
         // the owning tile index is `row / tile_rows`. Resolve it directly and
@@ -372,10 +367,6 @@ impl RowPrimaryEvalTiles {
         None
     }
 
-    #[inline]
-    pub(super) fn total_bytes(&self) -> u64 {
-        self.tiles.iter().map(|tile| tile.rows.bytes).sum()
-    }
 }
 
 impl RowPrimaryEvalPin {
@@ -428,10 +419,8 @@ impl Drop for RowPrimaryEvalPin {
 /// Variants:
 /// - `Empty`: cache not materialized (rigid path or caller opted out).
 /// - `Host`: all three arrays live in host RAM.
-///   Consumed by the CPU per-row Hv / diagonal / direct-product loops and by
-///   the fused gradient+dense-H path via
-///   [`BernoulliMarginalSlopeFamily::cached_row_primary_hessian`] and
-///   [`BernoulliMarginalSlopeFamily::cached_row_primary_eval`].
+///   Every host row pass reads them through
+///   [`BernoulliMarginalSlopeFamily::row_order_two`].
 /// - `Device` (Linux/CUDA only): row value, gradient, Hessian, and designs live
 ///   on the GPU. Log-likelihood / score / HVP / diagonal / dense consumers route
 ///   through device entry points. Widths above the direct dense kernel's
