@@ -8,14 +8,15 @@ use super::{PredictInputError, prediction_design};
 use crate::inference::model::{FittedModel, PredictModelClass};
 use crate::inference::predict_io::PredictInput;
 use crate::transformation_normal::{
-    CtnPredictiveQuadrature, CtnResponseChart, CtnRowGeometry, CtnTransformTable,
+    CTN_LOCATION_COLUMNS, CtnPredictiveQuadrature, CtnResponseChart, CtnRowGeometry, CtnTransformTable,
     ctn_laplace_quantile_correction, ctn_row_geometry, ctn_scores,
 };
 use gam_linalg::faer_ndarray::fast_abt;
 use gam_linalg::matrix::DesignMatrix;
+use gam_problem::PRIMAL_FEASIBILITY_TOL;
 use gam_runtime::resource::{LIBRARY_ROW_CHUNK_TARGET_BYTES, rows_for_target_bytes};
 use gam_terms::smooth::TermCollectionPredictionDesign;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -73,6 +74,24 @@ fn response_chart(model: &FittedModel) -> Result<&CtnResponseChart, PredictInput
         .ok_or_else(|| missing("response chart"))
 }
 
+/// `α_k(x_i) = ψ_iᵀA[k, :]` (`n × p_resp`).
+///
+/// The fit holds a shape coordinate at zero to the solver's tolerance, relative to
+/// `‖ψ_i‖`. A coordinate inside that band is zero here: the monotonicity floor would
+/// not outweigh it between two close knots.
+fn coordinates(covariate_rows: &Array2<f64>, coefficients: &ArrayView2<'_, f64>) -> Array2<f64> {
+    let mut alpha = fast_abt(covariate_rows, coefficients);
+    for (mut row, psi) in alpha.rows_mut().into_iter().zip(covariate_rows.rows()) {
+        let band = PRIMAL_FEASIBILITY_TOL * psi.dot(&psi).sqrt();
+        for value in row.iter_mut().skip(CTN_LOCATION_COLUMNS) {
+            if *value < 0.0 && *value >= -band {
+                *value = 0.0;
+            }
+        }
+    }
+    alpha
+}
+
 /// The response bases at a set of responses.
 struct ResponseRows {
     y: Array1<f64>,
@@ -116,7 +135,7 @@ impl<'a> CtnRows<'a> {
         let covariate_rows = design.design.try_row_chunk(rows).map_err(invalid)?;
         Ok(Self {
             chart,
-            alpha: fast_abt(&covariate_rows, &coefficients),
+            alpha: coordinates(&covariate_rows, &coefficients),
             covariate_rows,
             offset,
         })
@@ -527,6 +546,18 @@ pub fn build_transformation_normal_observed_scores(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::array;
+
+    #[test]
+    fn a_shape_coordinate_on_the_cone_to_the_solvers_tolerance_is_zero() {
+        // `‖ψ‖ = 5`, so the band is 5e-8.
+        let psi = array![[3.0, 4.0]];
+        let coefficients = array![[-1.0e-8, 0.0], [-1.0e-8, 0.0], [-2.0e-8, 0.0], [0.1, 0.0]];
+        let alpha = coordinates(&psi, &coefficients.view());
+        // The location is free, the third coordinate is outside the band.
+        assert_eq!((alpha[[0, 1]], alpha[[0, 3]]), (0.0, 3.0 * 0.1));
+        assert!((alpha[[0, 0]] + 3.0e-8).abs() < 1e-20 && (alpha[[0, 2]] + 6.0e-8).abs() < 1e-20);
+    }
 
     /// On an affine transformation `ĥ(t) = b + γt` with `s²(t) = ε(v₀ + 2ct + vt²)`.
     #[test]

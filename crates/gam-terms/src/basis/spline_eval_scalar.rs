@@ -821,17 +821,17 @@ pub(crate) fn create_ispline_dense(
             &mut local,
             &mut scratch,
         );
-        let total = local.iter().copied().sum::<f64>();
-        // A column wholly left of the support block has accumulated the full
-        // active mass, `R_j(x) = total`, and is anchored like every other column.
-        let lead_end = start.min(num_bspline_basis);
+        // A column up to the start of the support block has accumulated all of the
+        // local B-splines, and those sum to 1. The computed sum misses 1 by a
+        // rounding that changes with `x`, so a constant column would rise and fall.
+        let lead_end = (start + 1).min(num_bspline_basis);
         for j in 1..lead_end {
-            let value = total - left_offsets[j];
-            let band = offset_growth * (total + left_offsets[j]);
+            let value = 1.0 - left_offsets[j];
+            let band = offset_growth * (1.0 + left_offsets[j]);
             out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
         let mut running = 0.0f64;
-        for offset in (0..support).rev() {
+        for offset in (1..support).rev() {
             let j = start + offset;
             if j >= num_bspline_basis {
                 continue;
