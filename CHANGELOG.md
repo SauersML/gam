@@ -24,6 +24,11 @@
 - **The censoring curve behind the IPCW Brier score counts a tied death as already gone.** On
   rounded times, survivors past the horizon got too small a weight.
 
+- **A Bernoulli marginal-slope fit no longer depends on timing.** Its smoothing search runs from
+  several starts at once and stops the rest when two agree. Which start won, and with it the last
+  digits of the fit, depended on which finished first. Now the first start in order wins among
+  those that agree.
+
 - **A multinomial model predicts new rows by their factor labels.** It read the new table's own
   level numbers as the training ones, so one row with group "c" was scored as group "a", and so
   was a label the fit had never seen. Such a label is now refused, except in a `group()` term.

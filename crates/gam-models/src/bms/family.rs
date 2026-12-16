@@ -10,8 +10,10 @@ use crate::wiggle::WarpKnotEnds;
 /// fit's own derived start when the request names none (gnomon#2359): on that
 /// issue's 200-row calibration the derived start certified a basin 1.49 nats
 /// above the one `ρ = −2` reaches. Each is a common log-smoothing level for
-/// every coordinate; `+∞` is the upper face of the search box.
-pub(super) const DEFAULT_OUTER_START_LEVELS: [f64; 5] = [0.0, f64::INFINITY, 2.0, 4.0, -2.0];
+/// every coordinate; `+∞` is the upper face of the search box. It comes last because
+/// it is the slow one and has never won (#3325), and only seeds after a quorum's are
+/// released.
+pub(super) const DEFAULT_OUTER_START_LEVELS: [f64; 5] = [0.0, 2.0, 4.0, -2.0, f64::INFINITY];
 
 #[derive(Clone)]
 pub(super) struct BernoulliMarginalSlopeFamily {
