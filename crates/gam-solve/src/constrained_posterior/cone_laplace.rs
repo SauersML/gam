@@ -41,9 +41,11 @@
 //! ```
 //!
 //! where `c_i` is the normalizer that gives site `i`'s Gaussian the tilted mass of its cavity.
-//! - **No `M⁻¹`.** Nothing forms `M⁻¹`, `W` or `ln|M|`. `Λ` is positive definite wherever the mode
-//!   is a strict minimum on the cone at Laplace order, because an active site's precision is about
-//!   `μ²`.
+//! - **No `M⁻¹`.** Nothing forms `M⁻¹`, `W` or `ln|M|`. An active site's precision is about `μ²`,
+//!   so `Λ` is positive definite where `M`'s curvature along the binding rows' normals stays above
+//!   `−μ²`. A multiplier alone makes a strict minimum of a mode with less curvature than that.
+//!   Below about `−0.28μ²` the continued variance of one row is already negative, so such a mode
+//!   has no Laplace term and is refused.
 //! - **Continuation.** A cavity with non-positive precision along its normal reads its tilted
 //!   moments off the principal-value continuation of the half-line integral, which is exact for
 //!   one row on either side of `σ = 0`.

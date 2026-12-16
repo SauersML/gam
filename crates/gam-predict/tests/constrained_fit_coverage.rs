@@ -1,5 +1,6 @@
-//! The smoothing-corrected law of a constrained fit is `N(ĉ, Σ + J·V_ρ·Jᵀ)` truncated once to
-//! the constraints (gam#3229). Two consequences are checked here on whole fits.
+//! The posterior of a constrained standard fit is that of the free fit, each draw moved to its
+//! nearest feasible point, and its smoothing-corrected law starts from the draws of
+//! `N(ĉ, Σ + J·V_ρ·Jᵀ)`. Three consequences are checked here on whole fits.
 //!
 //! A bound far outside the data's reach is no information, so it may not move a standard error.
 //! When the corrected law was an average of truncated laws over a normal law for `log λ`, such a
@@ -9,6 +10,10 @@
 //! The 95 % intervals cover the truth 95 % of the time, averaged over the curve or the groups
 //! and over datasets whose truth is drawn anew (Nychka 1988), for a smooth whose constraint
 //! binds along part of the curve and for the shrunken groups.
+//!
+//! A true constraint costs no accuracy. The mean of the normal law truncated to it lies inside
+//! the constraints by a standard deviation for every one that binds, which made a monotone
+//! smooth with flat stretches half again as far from the truth as the smooth without `shape`.
 
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
@@ -82,8 +87,8 @@ fn fitted(formula: &str, data: &EncodedDataset) -> StandardFitResult {
     }
 }
 
-/// The interval of the mean at every row the model was fitted to.
-fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> (Array1<f64>, Array1<f64>) {
+/// The interval and the value of the mean at every row the model was fitted to.
+fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> [Array1<f64>; 3] {
     let design = fit.design.design.clone();
     let offset = Array1::zeros(design.nrows());
     let options = PredictUncertaintyOptions {
@@ -97,7 +102,7 @@ fn interval(fit: &StandardFitResult, mode: InferenceCovarianceMode) -> (Array1<f
     let predicted =
         predict_gamwith_uncertainty(design, fit.beta.view(), offset.view(), family, fit, &options)
             .expect("an interval at the fitted rows");
-    (predicted.mean_lower, predicted.mean_upper)
+    [predicted.mean_lower, predicted.mean_upper, predicted.mean]
 }
 
 /// Audit the share of the first `points` rows whose interval holds the truth, dataset by dataset.
@@ -119,7 +124,7 @@ fn assert_covers(
         let simulated = simulate(&mut rng);
         let fit = fitted(formula, &simulated.data);
         for (mode, (covered, width)) in modes.into_iter().zip(covered.iter_mut().zip(&mut width)) {
-            let (lower, upper) = interval(&fit, mode);
+            let [lower, upper, _] = interval(&fit, mode);
             let hits = (0..points)
                 .filter(|&row| (lower[row]..=upper[row]).contains(&simulated.truth[row]))
                 .count();
@@ -153,7 +158,7 @@ fn a_bound_out_of_reach_moves_no_standard_error() {
         InferenceCovarianceMode::SmoothingCorrected,
     ] {
         let widths = [&free, &bounded].map(|fit| {
-            let (lower, upper) = interval(fit, mode);
+            let [lower, upper, _] = interval(fit, mode);
             upper - lower
         });
         let ratio = &widths[1] / &widths[0];
@@ -178,6 +183,27 @@ fn a_monotone_smooth_covers_at_its_level() {
         0x3229_0002,
         monotone_curve,
     );
+}
+
+#[test]
+fn a_true_constraint_costs_no_accuracy() {
+    const PAIRS: usize = 60;
+    let mut rng = CalibrationRng::new(0x3229_0004);
+    let mut error = [0.0; 2];
+    for _ in 0..PAIRS {
+        let simulated = monotone_curve(&mut rng);
+        for (formula, error) in
+            ["y ~ s(x)", "y ~ s(x, shape=increasing)"].into_iter().zip(&mut error)
+        {
+            let fit = fitted(formula, &simulated.data);
+            let [_, _, mean] = interval(&fit, InferenceCovarianceMode::Conditional);
+            let squares = mean.iter().zip(&simulated.truth).map(|(mean, truth)| (mean - truth).powi(2));
+            *error += (squares.sum::<f64>() / mean.len() as f64).sqrt() / PAIRS as f64;
+        }
+    }
+    let [free, increasing] = error;
+    eprintln!("[coverage] root mean square error: free {free:.4}, increasing {increasing:.4}");
+    assert!(increasing <= 1.1 * free, "increasing {increasing:.4} against {free:.4} without it");
 }
 
 #[test]
