@@ -75,3 +75,21 @@ def test_nobody_has_failed_at_time_zero_from_any_cause() -> None:
     result = model.predict({"time": [5.0], "event": [1.0], "x": [0.5]}, interval=0.9)
     assert result.covariance_source == "smoothing-corrected"
     assert np.all(np.asarray(result.cif_se)[:, 1:] > 0.0)
+
+
+def test_a_latent_score_does_not_move_the_blocks_of_the_terms() -> None:
+    rng = np.random.default_rng(7)
+    x, w, score = rng.standard_normal((3, 180))
+    failure, censoring = sample(rng, x + score, 0.3), rng.exponential(6.0, x.size)
+    exit_time, event = np.minimum(failure, censoring), 1.0 * (failure <= censoring)
+    data = {"entry": np.zeros(180), "exit": exit_time, "event": event}
+    model = gamfit.fit(
+        data | {"x": x, "w": w, "score": score},
+        "Surv(entry, exit, event) ~ x + w",
+        survival_likelihood="marginal-slope",
+        z_column="score",
+        slope_formula="w",
+    )
+    blocks = {block.name: (block.kind, block.start, block.end) for block in model.term_blocks}
+    assert blocks["intercept"] == ("intercept", 0, 1)
+    assert (blocks["x"], blocks["w"]) == (("linear", 1, 2), ("linear", 2, 3))

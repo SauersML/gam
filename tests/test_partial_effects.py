@@ -125,6 +125,15 @@ def test_a_smooth_by_a_number_gives_its_coefficient_function(gaussian):
     _assert_effect(effect, *_block(gaussian, term, {"x": effect.x, "z": np.ones(21)}))
 
 
+def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):
+    """The number was once moved to the ends of its training range, here 0.5 and 2."""
+    z = np.array([-0.5, 0.0, 1.0, 3.0, 4.0])
+    (value,) = gaussian.partial_dependence("s(x, by=z, k=8)", grid=[0.25]).fit
+    intercept = gaussian.summary().coefficients[0]["estimate"]
+    predicted = gaussian.predict({"x": np.full(5, 0.25), "z": z})
+    np.testing.assert_allclose(predicted, intercept + z * value, rtol=0.0, atol=1e-9)
+
+
 def test_the_level_and_the_estimated_scale_set_the_width(gaussian):
     stats = pytest.importorskip("scipy.stats")
     effects = [gaussian.partial_dependence("s(x, by=z, k=8)", 20 * [0.5], level=0.95)] + [
