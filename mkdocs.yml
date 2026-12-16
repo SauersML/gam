@@ -128,7 +128,6 @@ nav:
     - Event histories: event-history.md
     - Circles, cylinders and spheres: manifold-smooths.md
     - Responses on manifolds: response-geometry.md
-    - Manifold SAE dictionary: manifold-sae.md
   - Use a fitted model:
     - Predictions: predictions.md
     - Term effects: partial-effects.md
@@ -136,7 +135,6 @@ nav:
     - p-values: pvalues.md
     - Posterior sampling: posterior-sampling.md
     - scikit-learn: sklearn.md
-    - PyTorch: torch.md
     - Saving and loading: persistence.md
   - Look something up:
     - Command line: cli.md
@@ -149,5 +147,3 @@ nav:
   - Changelog: changelog.md
   - Design notes:
     - Latent event signatures: latent-signatures.md
-    - In-frame curved atoms: inframe-curved-frames.md
-    - Block REML in PyTorch: reml_scaling.md

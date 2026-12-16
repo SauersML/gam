@@ -11,6 +11,7 @@ Put it under Changed, Added or Fixed. Commit messages hold the rest.
 - Competing risks: `cif_lower`, `cif_upper` and the `failure_prob_*_lower` and `_upper` columns are gone, because no valid band is known for them. `cif_se` remains.
 - Full conformal prediction now chooses the smoothing again for Poisson models and for logistic and Poisson models with several smooths, and its results are the same on every call.
 - `gam parameter-decomposition` and `gamfit.examples` are removed. Example scripts are in `examples/`.
+- Sparse autoencoders and the PyTorch bridge moved to [gam-sae](https://github.com/SauersML/gam-sae): `gamfit.sae`, `gamfit.torch`, `gamfit.identifiability` and `gam crosscoder` are gone, and `gamfit.load` no longer reads saved manifold SAEs.
 - The documentation is shorter, and each model family has an example script.
 
 ### Added
