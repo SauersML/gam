@@ -350,7 +350,6 @@ fn run_canonical_standard_fit(
                     dataset.headers.clone(),
                     dataset.feature_ranges(),
                 );
-                payload.weight_column = fit_config.weight_column.clone();
                 apply_request_metadata(&mut payload, fit_config, outcome.inference_notes);
                 write_payload_json(out, payload)?;
             }

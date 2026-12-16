@@ -32,13 +32,7 @@ use serde::Serialize;
 pub fn prediction_model_class_label(model: &FittedModel) -> String {
     let payload = model.payload();
     match &payload.family_state {
-        FittedFamily::Survival {
-            survival_likelihood,
-            ..
-        } => match survival_likelihood
-            .as_deref()
-            .or(payload.survival_likelihood.as_deref())
-        {
+        FittedFamily::Survival { .. } => match payload.survival_likelihood() {
             _ if payload
                 .survival_cause_count
                 .is_some_and(|cause_count| cause_count > 1) =>
@@ -347,7 +341,7 @@ fn summary_predictor_blocks<'a>(
     for block in &fit.blocks {
         let formula = match block.role {
             BlockRole::Location => Some(("marginal", payload.resolved_termspec.as_ref(), "resolved_termspec")),
-            BlockRole::Scale => Some(("slope", payload.resolved_slopespec.as_ref(), "resolved_slopespec")),
+            BlockRole::Scale => Some(("slope", payload.resolved_slopespec(), "resolved_slopespec")),
             _ => None,
         };
         if let Some((predictor, spec, spec_field)) = formula {
@@ -484,7 +478,6 @@ fn replayed_penalty_offset(
     match predictor.placement {
         SummaryBlockPlacement::Leading => {
             crate::inference::model::saved_lambdas_index_rebuilt_layout(
-                predictor.spec,
                 design.penalties.len(),
                 fit,
                 context,
@@ -1152,8 +1145,8 @@ struct FitToNull {
 /// deviance, and a negative proportion is the true statement that it does.
 fn deviance_explained(fit: &UnifiedFitResult, model: &FittedModel) -> Result<FitToNull, &'static str> {
     let null_deviance = fit.artifacts.null_deviance.ok_or(
-        "the fit recorded no intercept-only deviance: it has no single intercept, carries an \
-         offset, or was saved before the null deviance was recorded",
+        "the fit recorded no intercept-only deviance: it has no single intercept or carries an \
+         offset",
     )?;
     if !(null_deviance > 0.0) {
         return Err("the intercept-only deviance is zero: the response is constant");
@@ -1365,8 +1358,8 @@ pub struct SummaryCurvatureRow {
 /// Measured AT FIT TIME and persisted with the model, because the residual
 /// lack-of-fit score needs the converged IRLS row state (weights, working
 /// response, linear predictor) and a saved model carries none of it. A caller
-/// holding the training rows can recompute the whole table — including on a
-/// model saved before this existed — via `basis_adequacy_json` (Python
+/// holding the training rows can recompute the whole table via
+/// `basis_adequacy_json` (Python
 /// `Model.basis_check(data)`), which refits at the frozen spec first.
 ///
 /// `p_value` is present exactly when `provenance == "radial_enrichment"`; every
@@ -1422,8 +1415,7 @@ pub struct SummaryPayload {
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
     pub deviance: f64,
     /// Deviance of the intercept-only model on the training data, recorded at
-    /// fit time. `None` for a fit with no single intercept, with an offset, or
-    /// saved before it was recorded.
+    /// fit time. `None` for a fit with no single intercept or with an offset.
     pub null_deviance: Option<f64>,
     /// `1 − deviance/null_deviance`, unclamped.
     pub deviance_explained: Option<f64>,
@@ -1457,8 +1449,7 @@ pub struct SummaryPayload {
     /// `compare_models` refuses two candidates whose fingerprints disagree: an
     /// AIC gap is an evidence ratio only between two fits of ONE experiment, and
     /// equal `n_obs` is necessary for that and does not establish it. `None`
-    /// means this summary's fit established none — a model saved before the
-    /// field existed, a route whose response is not a `(response, weights)`
+    /// means this summary's fit established none — a route whose response is not a `(response, weights)`
     /// pair, or a summary kind with no fit — and a comparison then falls back to
     /// the necessary conditions it can test, which it says in its refusal.
     #[serde(skip)]
@@ -1526,7 +1517,7 @@ pub struct SummaryPayload {
     pub curvature_estimands: Vec<SummaryCurvatureRow>,
     /// Per-smooth basis-adequacy evidence (#2774): does the fit's residual still
     /// carry structure in each smooth's covariates that its realized basis
-    /// cannot represent? Empty for a model saved before the check existed, or
+    /// cannot represent? Empty for a model
     /// fitted through a route that retains no IRLS row state. The convergence
     /// certificate below covers the OPTIMIZER only — it makes no statement about
     /// the adequacy of the basis it converged on, and this table is where that

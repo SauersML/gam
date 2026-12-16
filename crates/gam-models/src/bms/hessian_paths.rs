@@ -815,6 +815,100 @@ pub(super) struct CachedDenestedCellMoments {
     pub(super) state: exact_kernel::CellDerivativeMomentState,
 }
 
+/// The kernel's derivative contractions over one cell, of coefficient polynomials in the
+/// global `z`.
+impl CachedDenestedCellMoments {
+    pub(super) fn first(
+        &self,
+        r: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_first_derivative_from_moments(
+            r,
+            &self.state.moments,
+        )
+    }
+
+    pub(super) fn second(
+        &self,
+        cell: exact_kernel::DenestedCubicCell,
+        r: &[f64],
+        s: &[f64],
+        rs: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_second_derivative_from_moments(
+            cell,
+            r,
+            s,
+            rs,
+            &self.state.moments,
+        )
+    }
+
+    pub(super) fn third(
+        &self,
+        cell: exact_kernel::DenestedCubicCell,
+        r: &[f64],
+        s: &[f64],
+        t: &[f64],
+        rs: &[f64],
+        rt: &[f64],
+        st: &[f64],
+        rst: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_third_derivative_from_moments(
+            cell,
+            r,
+            s,
+            t,
+            rs,
+            rt,
+            st,
+            rst,
+            &self.state.moments,
+        )
+    }
+
+    pub(super) fn fourth(
+        &self,
+        cell: exact_kernel::DenestedCubicCell,
+        r: &[f64],
+        s: &[f64],
+        t: &[f64],
+        u: &[f64],
+        rs: &[f64],
+        rt: &[f64],
+        ru: &[f64],
+        st: &[f64],
+        su: &[f64],
+        tu: &[f64],
+        rst: &[f64],
+        rsu: &[f64],
+        rtu: &[f64],
+        stu: &[f64],
+        rstu: &[f64],
+    ) -> Result<f64, String> {
+        exact_kernel::cell_fourth_derivative_from_moments(
+            cell,
+            r,
+            s,
+            t,
+            u,
+            rs,
+            rt,
+            ru,
+            st,
+            su,
+            tu,
+            rst,
+            rsu,
+            rtu,
+            stu,
+            rstu,
+            &self.state.moments,
+        )
+    }
+}
+
 /// Pre-built per-row cell moments for the current β snapshot. Built once at
 /// the top of the joint-Newton cycle (after row intercepts are solved) and
 /// reused by every gradient/Hessian/Hv/diagonal/derivative-tensor pass at the

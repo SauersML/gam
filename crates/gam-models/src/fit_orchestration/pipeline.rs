@@ -267,6 +267,7 @@ pub(super) fn fit_once(
         FitRequest::Standard(request) => fit_standard(request, &mut inference_notes)?,
         request => fit_model(request)?,
     };
+    inference_notes.advisories.extend(result.advisories());
     Ok(FormulaFitResult {
         formula: formula.to_string(),
         result,
