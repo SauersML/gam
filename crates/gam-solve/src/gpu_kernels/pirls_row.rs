@@ -114,12 +114,14 @@ impl PirlsRowModel {
             .resolved_scale()
             .map_err(|error| gam_problem::EstimationError::InvalidInput(error.to_string()))?;
         let gamma_shape = match scale {
-            ResolvedLikelihoodScale::Gamma { estimated: true, .. } => return Ok(None),
-            ResolvedLikelihoodScale::Gamma { .. } => Some(
-                likelihood
-                    .resolved_gamma_shape()
-                    .map_err(|error| gam_problem::EstimationError::InvalidInput(error.to_string()))?,
-            ),
+            ResolvedLikelihoodScale::Gamma {
+                estimated: true, ..
+            } => return Ok(None),
+            ResolvedLikelihoodScale::Gamma { .. } => {
+                Some(likelihood.resolved_gamma_shape().map_err(|error| {
+                    gam_problem::EstimationError::InvalidInput(error.to_string())
+                })?)
+            }
             _ => None,
         };
         let curvature =
@@ -128,7 +130,11 @@ impl PirlsRowModel {
             } else {
                 HessianCurvatureKind::Fisher
             };
-        Ok(Some(Self { family, curvature, gamma_shape }))
+        Ok(Some(Self {
+            family,
+            curvature,
+            gamma_shape,
+        }))
     }
 }
 
@@ -164,7 +170,13 @@ struct ModuleKey {
 #[cfg(target_os = "linux")]
 impl std::fmt::Display for ModuleKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?} {}/{:?}", self.mode, self.family.as_str(), self.curvature)
+        write!(
+            f,
+            "{:?} {}/{:?}",
+            self.mode,
+            self.family.as_str(),
+            self.curvature
+        )
     }
 }
 
@@ -186,7 +198,11 @@ impl PirlsRowBackend {
         rows: &PirlsRowModel,
         mode: KernelMode,
     ) -> Result<Arc<CudaModule>, GpuError> {
-        let key = ModuleKey { family: rows.family, curvature: rows.curvature, mode };
+        let key = ModuleKey {
+            family: rows.family,
+            curvature: rows.curvature,
+            mode,
+        };
         // #1551: the keyed cache compiles through the device-arch-pinned
         // options — the ladder uses `atomicAdd(double*, double)`, which NVRTC
         // rejects under its default sub-sm_60 arch.
@@ -1072,7 +1088,10 @@ mod tests {
         scale: LikelihoodScaleMetadata,
     ) -> Option<PirlsRowModel> {
         let link = InverseLink::Standard(link);
-        let likelihood = GlmLikelihoodSpec { spec: LikelihoodSpec::new(response, link.clone()), scale };
+        let likelihood = GlmLikelihoodSpec {
+            spec: LikelihoodSpec::new(response, link.clone()),
+            scale,
+        };
         PirlsRowModel::for_likelihood(&likelihood, &link).expect("a resolvable scale")
     }
 
@@ -1081,13 +1100,41 @@ mod tests {
     #[test]
     fn non_canonical_links_request_observed_curvature() {
         use HessianCurvatureKind::{Fisher, Observed};
-        let unit = LikelihoodScaleMetadata::Unspecified;
+        let unit = LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 };
         let binomial = ResponseFamily::Binomial;
         for (response, link, scale, family, curvature, gamma_shape) in [
-            (binomial.clone(), StandardLink::Logit, unit.clone(), PirlsRowFamily::BernoulliLogit, Fisher, None),
-            (binomial.clone(), StandardLink::Probit, unit.clone(), PirlsRowFamily::BernoulliProbit, Observed, None),
-            (binomial, StandardLink::CLogLog, unit.clone(), PirlsRowFamily::BernoulliCLogLog, Observed, None),
-            (ResponseFamily::Poisson, StandardLink::Log, unit, PirlsRowFamily::PoissonLog, Fisher, None),
+            (
+                binomial.clone(),
+                StandardLink::Logit,
+                unit.clone(),
+                PirlsRowFamily::BernoulliLogit,
+                Fisher,
+                None,
+            ),
+            (
+                binomial.clone(),
+                StandardLink::Probit,
+                unit.clone(),
+                PirlsRowFamily::BernoulliProbit,
+                Observed,
+                None,
+            ),
+            (
+                binomial,
+                StandardLink::CLogLog,
+                unit.clone(),
+                PirlsRowFamily::BernoulliCLogLog,
+                Observed,
+                None,
+            ),
+            (
+                ResponseFamily::Poisson,
+                StandardLink::Log,
+                unit,
+                PirlsRowFamily::PoissonLog,
+                Fisher,
+                None,
+            ),
             (
                 ResponseFamily::Gamma,
                 StandardLink::Log,
@@ -1099,7 +1146,11 @@ mod tests {
         ] {
             assert_eq!(
                 row_model(response, link, scale),
-                Some(PirlsRowModel { family, curvature, gamma_shape })
+                Some(PirlsRowModel {
+                    family,
+                    curvature,
+                    gamma_shape
+                })
             );
         }
     }
@@ -1113,8 +1164,16 @@ mod tests {
                 StandardLink::Log,
                 LikelihoodScaleMetadata::EstimatedGammaShape { shape: 2.5 },
             ),
-            (ResponseFamily::Gaussian, StandardLink::Identity, LikelihoodScaleMetadata::ProfiledGaussian),
-            (ResponseFamily::Poisson, StandardLink::Identity, LikelihoodScaleMetadata::Unspecified),
+            (
+                ResponseFamily::Gaussian,
+                StandardLink::Identity,
+                LikelihoodScaleMetadata::ProfiledGaussian,
+            ),
+            (
+                ResponseFamily::Poisson,
+                StandardLink::Identity,
+                LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
+            ),
         ] {
             assert_eq!(row_model(response, link, scale), None);
         }

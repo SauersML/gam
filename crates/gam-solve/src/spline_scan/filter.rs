@@ -374,7 +374,8 @@ impl<const L: usize> LogProduct<L> {
     fn push(&mut self, factor: Lanes<L>) {
         let bits: [u64; L] = from_fn(|l| (self.significand.0[l] * factor.0[l]).to_bits());
         for l in 0..L {
-            self.exponent[l] += ((bits[l] & Self::EXPONENT_BITS) >> 52) as i64 - Self::EXPONENT_BIAS;
+            self.exponent[l] +=
+                ((bits[l] & Self::EXPONENT_BITS) >> 52) as i64 - Self::EXPONENT_BIAS;
         }
         self.significand = Lanes(from_fn(|l| {
             f64::from_bits((bits[l] & !Self::EXPONENT_BITS) | ((Self::EXPONENT_BIAS as u64) << 52))
@@ -382,9 +383,7 @@ impl<const L: usize> LogProduct<L> {
     }
 
     fn ln(self) -> [f64; L] {
-        from_fn(|l| {
-            self.significand.0[l].ln() + self.exponent[l] as f64 * std::f64::consts::LN_2
-        })
+        from_fn(|l| self.significand.0[l].ln() + self.exponent[l] as f64 * std::f64::consts::LN_2)
     }
 }
 
@@ -519,11 +518,8 @@ pub(super) fn run<const M: usize, const L: usize>(
         let innovation_curvature = -mean[2][0];
 
         let level_image = observation_part.unit[0];
-        let (covariance, observed, observed_recip) = observation_part.observe(
-            level_image,
-            Lanes::splat(noise),
-            Lanes::splat(node.w),
-        );
+        let (covariance, observed, observed_recip) =
+            observation_part.observe(level_image, Lanes::splat(noise), Lanes::splat(node.w));
         let process_level = process_part[0][0];
 
         let gain: [Lanes<L>; M];
@@ -669,7 +665,13 @@ impl<const M: usize, const C: usize> Conditional<M, C> {
     }
 
     /// Condition on `known·a + next·α_next = rowᵀα + noise`.
-    pub(super) fn observe(&mut self, row: &[f64; M], noise: f64, known: &[f64; C], next: &[f64; M]) {
+    pub(super) fn observe(
+        &mut self,
+        row: &[f64; M],
+        noise: f64,
+        known: &[f64; C],
+        next: &[f64; M],
+    ) {
         let image = from_fn(|j| {
             let mut entry = Lanes::ZERO;
             for i in 0..=j {

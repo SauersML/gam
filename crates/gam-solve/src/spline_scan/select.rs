@@ -110,9 +110,9 @@ impl<const M: usize> Criterion<'_, M> {
     pub(super) fn evaluate(&self, rhos: &[f64]) -> Result<Vec<Point>, SplineScanError> {
         let mut points = Vec::with_capacity(rhos.len());
         for batch in rhos.chunks(LANES) {
-            let lanes: [f64; LANES] =
-                std::array::from_fn(|l| batch[l.min(batch.len() - 1)]);
-            let sums = filter::run::<M, LANES>(&self.data.nodes, lanes.map(|rho| (-rho).exp()), None);
+            let lanes: [f64; LANES] = std::array::from_fn(|l| batch[l.min(batch.len() - 1)]);
+            let sums =
+                filter::run::<M, LANES>(&self.data.nodes, lanes.map(|rho| (-rho).exp()), None);
             for (lane, &rho) in batch.iter().enumerate() {
                 points.push(self.point(&sums, lane, rho)?);
             }
@@ -129,8 +129,7 @@ impl<const M: usize> Criterion<'_, M> {
         let nodes = self.data.nodes.len() as f64;
         let (dof, modes) = (self.residual_dof(), self.modes());
         let energy = sums.energy.0[lane] + self.data.within_ties;
-        let resolution =
-            nodes * f64::EPSILON * f64::EPSILON * sums.response_energy.0[lane];
+        let resolution = nodes * f64::EPSILON * f64::EPSILON * sums.response_energy.0[lane];
         if energy <= resolution {
             return Err(SplineScanError::NoResidual {
                 log_lambda: rho,
@@ -139,8 +138,7 @@ impl<const M: usize> Criterion<'_, M> {
             });
         }
         let energy_share = sums.energy_slope.0[lane] / energy;
-        let energy_complement =
-            (sums.energy_complement.0[lane] + self.data.within_ties) / energy;
+        let energy_complement = (sums.energy_complement.0[lane] + self.data.within_ties) / energy;
         let process_share = sums.process_share.0[lane];
         let observation_share = sums.observation_share.0[lane];
         let log_scale = (energy / dof).ln();
@@ -292,7 +290,11 @@ impl<const M: usize> Criterion<'_, M> {
         }
 
         let midpoint = 0.5 * (left.rho + right.rho);
-        let higher = if left.value >= right.value { left } else { right };
+        let higher = if left.value >= right.value {
+            left
+        } else {
+            right
+        };
         if !(left.rho < midpoint && midpoint < right.rho) {
             return Verdict::Maximum(higher);
         }

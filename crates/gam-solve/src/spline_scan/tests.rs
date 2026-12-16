@@ -113,10 +113,19 @@ fn dense_restricted_likelihood<const M: usize>(data: &PooledData, rho: f64) -> f
                 row[j] -= factor * pivot_row[j];
             }
         }
-        whitened.push(pivot_row[n..].iter().map(|value| value / pivot.sqrt()).collect());
+        whitened.push(
+            pivot_row[n..]
+                .iter()
+                .map(|value| value / pivot.sqrt())
+                .collect(),
+        );
     }
     let mut gram: Vec<Vec<f64>> = (0..=M)
-        .map(|a| (0..=M).map(|b| whitened.iter().map(|row| row[a] * row[b]).sum()).collect())
+        .map(|a| {
+            (0..=M)
+                .map(|b| whitened.iter().map(|row| row[a] * row[b]).sum())
+                .collect()
+        })
         .collect();
     for column in 0..M {
         let pivot_row = gram[column].clone();
@@ -143,7 +152,10 @@ fn criterion_matches_dense_likelihood_and_differences() {
     let mut uniform = Uniform(0x51ab_77);
     let mut x: Vec<f64> = (0..16).map(|_| uniform.next()).collect();
     (x[3], x[5], x[10]) = (x[7], x[7], x[2]);
-    let y: Vec<f64> = x.iter().map(|&x| (6.0 * x).sin() + 0.3 * uniform.normal()).collect();
+    let y: Vec<f64> = x
+        .iter()
+        .map(|&x| (6.0 * x).sin() + 0.3 * uniform.normal())
+        .collect();
     let w: Vec<f64> = x.iter().map(|_| 0.4 + 2.0 * uniform.next()).collect();
     for_each_order!(M => {
         let data = PooledData::new(&x, &y, &w, M).expect("pooled data");
@@ -214,17 +226,24 @@ fn log_mixture_derivative_bounds_hold() {
         }
         let [_, r1, r2, r3, r4, r5] = moments.map(|moment| moment / mass);
         let second = r2 - r1 * r1;
-        let fifth = r5 - 5.0 * r4 * r1 - 10.0 * r3 * r2
-            + 20.0 * r3 * r1 * r1
-            + 30.0 * r2 * r2 * r1
+        let fifth = r5 - 5.0 * r4 * r1 - 10.0 * r3 * r2 + 20.0 * r3 * r1 * r1 + 30.0 * r2 * r2 * r1
             - 60.0 * r2 * r1.powi(3)
             + 24.0 * r1.powi(5);
         let product = r1 * (1.0 - r1);
-        assert!(second.abs() <= product + 1e-13, "second derivative {second} above {product}");
-        assert!(fifth.abs() <= 12.25 * product + 1e-12, "fifth derivative {fifth} above bound");
+        assert!(
+            second.abs() <= product + 1e-13,
+            "second derivative {second} above {product}"
+        );
+        assert!(
+            fifth.abs() <= 12.25 * product + 1e-12,
+            "fifth derivative {fifth} above bound"
+        );
         tightest = tightest.max(fifth.abs() / product);
     }
-    assert!(tightest > 0.9, "the sample must reach the bound's own scale, got {tightest}");
+    assert!(
+        tightest > 0.9,
+        "the sample must reach the bound's own scale, got {tightest}"
+    );
 }
 
 /// The factored process noise reproduces the closed form, and reversing time
@@ -360,7 +379,9 @@ fn near_tied_leading_abscissae_match_the_tie() {
                     gap <= 1e-4 * scale
                         && (split.var[knot + 1] - tied.var[knot]).abs() <= 1e-4 * tied.var[knot],
                     "order {order}, log lambda {log_lambda}, knot {knot}: mean gap {gap:e}, \
-                     variance {} against {}", split.var[knot + 1], tied.var[knot]
+                     variance {} against {}",
+                    split.var[knot + 1],
+                    tied.var[knot]
                 );
             }
         }
@@ -379,7 +400,10 @@ fn leading_abscissae_equal_to_rounding_fit_as_the_tie() {
     for order in 1..=MAX_ORDER {
         let tied = fit_spline_scan(&x, &y, &w, order).expect("tied");
         let split = fit_spline_scan(&near, &y, &w, order).expect("rounded");
-        assert_eq!(split.knots.len(), tied.knots.len() + usize::from(order == 1));
+        assert_eq!(
+            split.knots.len(),
+            tied.knots.len() + usize::from(order == 1)
+        );
         assert!((split.log_lambda() - tied.log_lambda()).abs() <= 1e-6);
         assert!((split.sigma2 - tied.sigma2).abs() <= 1e-9 * tied.sigma2);
     }
@@ -476,8 +500,7 @@ fn log_lambda_domain_is_covariate_and_weight_scale_equivariant_2902() {
         let (scaled_lo, scaled_hi) =
             log_lambda_domain(&scaled_data.nodes, order).expect("scaled derived domain");
         let shift = (2 * order - 1) as f64 * covariate_scale.ln() + weight_scale.ln();
-        let tolerance =
-            f64::EPSILON.sqrt() * (1.0 + shift.abs() + lo.abs().max(hi.abs()));
+        let tolerance = f64::EPSILON.sqrt() * (1.0 + shift.abs() + lo.abs().max(hi.abs()));
         assert!(
             (scaled_lo - lo - shift).abs() <= tolerance
                 && (scaled_hi - hi - shift).abs() <= tolerance,
@@ -593,8 +616,8 @@ fn fixed_scan_evaluator_uses_a_response_translation_free_chart_2790() {
     let w = [0.3, 1.7, 2.25, 0.6, 1.4, 3.1, 0.75, 2.6];
 
     for order in 1..=MAX_ORDER {
-        let plain = fit_spline_scan_at(&x, &y, &w, -1.25, None, order)
-            .expect("plain fixed-lambda scan");
+        let plain =
+            fit_spline_scan_at(&x, &y, &w, -1.25, None, order).expect("plain fixed-lambda scan");
         let shifted = fit_spline_scan_at(&x, &shifted_y, &w, -1.25, None, order)
             .expect("shifted fixed-lambda scan");
         assert!(
@@ -611,7 +634,11 @@ fn fixed_scan_evaluator_uses_a_response_translation_free_chart_2790() {
                 plain.restricted_loglik,
                 shifted.restricted_loglik,
             ),
-            ("Gaussian log likelihood", plain.log_likelihood, shifted.log_likelihood),
+            (
+                "Gaussian log likelihood",
+                plain.log_likelihood,
+                shifted.log_likelihood,
+            ),
             ("data SSE", plain.data_sse, shifted.data_sse),
             ("EDF", plain.edf(), shifted.edf()),
         ] {
@@ -682,17 +709,13 @@ fn full_gaussian_log_likelihood_keeps_raw_weight_normalizer_and_round_trips() {
     let y = [0.2, -0.1, 0.8, 1.4];
     let w = [0.5, 2.0, 1.5, 3.0];
     let sigma2 = 1.7;
-    let fit = fit_spline_scan_at(&x, &y, &w, 0.2, Some(sigma2), 1)
-        .expect("weighted order-1 fit");
+    let fit = fit_spline_scan_at(&x, &y, &w, 0.2, Some(sigma2), 1).expect("weighted order-1 fit");
 
     let sum_log_weights = w.iter().map(|weight| weight.ln()).sum::<f64>();
     let expected = -0.5
-        * (fit.deviance() / sigma2
-            + x.len() as f64 * (std::f64::consts::TAU.ln() + sigma2.ln())
+        * (fit.deviance() / sigma2 + x.len() as f64 * (std::f64::consts::TAU.ln() + sigma2.ln())
             - sum_log_weights);
-    assert!(
-        (fit.log_likelihood - expected).abs() <= 1e-12 * expected.abs().max(1.0)
-    );
+    assert!((fit.log_likelihood - expected).abs() <= 1e-12 * expected.abs().max(1.0));
 
     let pooled_log_weights = fit
         .node_weight
@@ -700,8 +723,7 @@ fn full_gaussian_log_likelihood_keeps_raw_weight_normalizer_and_round_trips() {
         .map(|weight| weight.ln())
         .sum::<f64>();
     let pooled_wrong = -0.5
-        * (fit.deviance() / sigma2
-            + x.len() as f64 * (std::f64::consts::TAU.ln() + sigma2.ln())
+        * (fit.deviance() / sigma2 + x.len() as f64 * (std::f64::consts::TAU.ln() + sigma2.ln())
             - pooled_log_weights);
     assert!(
         (fit.log_likelihood - pooled_wrong).abs() > 1e-3,
@@ -732,14 +754,18 @@ fn prediction_is_continuous_across_knots() {
     for order in 1..=MAX_ORDER {
         let fit = fit_spline_scan(&x, &y, &w, order).expect("fit");
         for (knot, &at) in fit.knots.iter().enumerate() {
-            assert_eq!(fit.predict(at).expect("knot"), (fit.mean[knot], fit.var[knot]));
+            assert_eq!(
+                fit.predict(at).expect("knot"),
+                (fit.mean[knot], fit.var[knot])
+            );
             for beside in [at - 1e-11, at + 1e-11] {
                 let (mean, variance) = fit.predict(beside).expect("beside a knot");
                 assert!(
                     (mean - fit.mean[knot]).abs() <= 1e-6 * fit.var[knot].sqrt()
                         && (variance - fit.var[knot]).abs() <= 1e-6 * fit.var[knot],
                     "order {order}, knot {knot}: ({mean}, {variance}) against ({}, {})",
-                    fit.mean[knot], fit.var[knot]
+                    fit.mean[knot],
+                    fit.var[knot]
                 );
             }
         }

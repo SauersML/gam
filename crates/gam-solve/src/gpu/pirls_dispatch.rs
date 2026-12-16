@@ -134,11 +134,26 @@ mod tests {
         let ones = Array1::<f64>::ones(n);
         let offset = Array1::<f64>::zeros(n);
         let start = Array1::<f64>::zeros(3);
-        let unit = LikelihoodScaleMetadata::Unspecified;
+        let unit = LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 };
         for (response, link, scale, y) in [
-            (ResponseFamily::Binomial, StandardLink::Logit, unit.clone(), &binary),
-            (ResponseFamily::Binomial, StandardLink::Probit, unit.clone(), &binary),
-            (ResponseFamily::Binomial, StandardLink::CLogLog, unit, &binary),
+            (
+                ResponseFamily::Binomial,
+                StandardLink::Logit,
+                unit.clone(),
+                &binary,
+            ),
+            (
+                ResponseFamily::Binomial,
+                StandardLink::Probit,
+                unit.clone(),
+                &binary,
+            ),
+            (
+                ResponseFamily::Binomial,
+                StandardLink::CLogLog,
+                unit,
+                &binary,
+            ),
             (
                 ResponseFamily::Gamma,
                 StandardLink::Log,
@@ -147,8 +162,10 @@ mod tests {
             ),
         ] {
             let link = InverseLink::Standard(link);
-            let likelihood =
-                GlmLikelihoodSpec { spec: LikelihoodSpec::new(response, link.clone()), scale };
+            let likelihood = GlmLikelihoodSpec {
+                spec: LikelihoodSpec::new(response, link.clone()),
+                scale,
+            };
             let model = || {
                 GamWorkingModel::new(
                     Some(DesignMatrix::from(x.clone())),
@@ -193,10 +210,14 @@ mod tests {
             };
 
             let mut device = model();
-            let reported =
-                certify_device_mode(&mut device, &options, curvature, mode(expected.beta.as_ref()))
-                    .expect("the state is representable")
-                    .unwrap_or_else(|| panic!("{link:?}: the CPU loop's own mode was declined"));
+            let reported = certify_device_mode(
+                &mut device,
+                &options,
+                curvature,
+                mode(expected.beta.as_ref()),
+            )
+            .expect("the state is representable")
+            .unwrap_or_else(|| panic!("{link:?}: the CPU loop's own mode was declined"));
             assert_eq!(reported.state.gradient, expected.state.gradient);
             assert_eq!(reported.state.deviance, expected.state.deviance);
             assert_eq!(reported.state.log_likelihood, expected.state.log_likelihood);
@@ -219,7 +240,10 @@ mod tests {
             let mut elsewhere = model();
             let declined = certify_device_mode(&mut elsewhere, &options, curvature, mode(&start))
                 .expect("a decline is not an error");
-            assert!(declined.is_none(), "{link:?}: a point that is not stationary was accepted");
+            assert!(
+                declined.is_none(),
+                "{link:?}: a point that is not stationary was accepted"
+            );
             assert!(elsewhere.assembled_hessian.is_none());
         }
     }

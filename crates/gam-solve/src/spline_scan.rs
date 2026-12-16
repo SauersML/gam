@@ -141,7 +141,8 @@ impl PooledData {
     /// before the filter sees the data.
     fn new(x: &[f64], y: &[f64], w: &[f64], order: usize) -> Result<Self, SplineScanError> {
         let rows = x.len();
-        let invalid = |reason: String| SplineScanError::InvalidInput(format!("spline scan: {reason}"));
+        let invalid =
+            |reason: String| SplineScanError::InvalidInput(format!("spline scan: {reason}"));
         if y.len() != rows || w.len() != rows {
             return Err(invalid(format!(
                 "length mismatch x={rows}, y={}, w={}",
@@ -166,7 +167,9 @@ impl PooledData {
         for i in sorted {
             let centred = y[i] - origin;
             if !centred.is_finite() {
-                return Err(invalid(format!("the centred response overflows at row {i}")));
+                return Err(invalid(format!(
+                    "the centred response overflows at row {i}"
+                )));
             }
             match nodes.last_mut() {
                 Some(last) if last.x == x[i] => within_ties += last.absorb(centred, w[i]),
@@ -210,9 +213,8 @@ fn pool_leading_near_ties(nodes: &mut Vec<PooledNode>, order: usize) -> f64 {
     let mut scatter = 0.0;
     while taken < nodes.len() {
         let stretch = leading[order].x - leading[0].x;
-        let tight = (0..order).find(|&i| {
-            leading[i + 1].x - leading[i].x < f64::EPSILON.sqrt() * stretch
-        });
+        let tight =
+            (0..order).find(|&i| leading[i + 1].x - leading[i].x < f64::EPSILON.sqrt() * stretch);
         let Some(i) = tight else { break };
         let merged = leading.remove(i + 1);
         scatter += leading[i].absorb(merged.y, merged.w);
@@ -397,7 +399,11 @@ fn smooth<const M: usize>(
     }
     if !(restricted_loglik.is_finite()
         && log_likelihood.is_finite()
-        && state.iter().chain(&cov).chain(&gain).all(|value| value.is_finite()))
+        && state
+            .iter()
+            .chain(&cov)
+            .chain(&gain)
+            .all(|value| value.is_finite()))
     {
         return Err(SplineScanError::Arithmetic {
             log_lambda,
@@ -495,9 +501,7 @@ fn dot<const M: usize>(left: &[f64; M], right: &[f64; M]) -> f64 {
 }
 
 fn product<const M: usize>(left: &Matrix<M>, right: &Matrix<M>) -> Matrix<M> {
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| (0..M).map(|k| left[i][k] * right[k][j]).sum())
-    })
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..M).map(|k| left[i][k] * right[k][j]).sum()))
 }
 
 /// `rowᵀ S row`.
@@ -729,9 +733,7 @@ impl SplineScanFit {
 
     /// Mean, and variance at unit `σ²`, of `f(x_new)`.
     fn level_at<const M: usize>(&self, x_new: f64) -> (f64, f64) {
-        let state = |knot: usize| -> [f64; M] {
-            std::array::from_fn(|i| self.state[knot * M + i])
-        };
+        let state = |knot: usize| -> [f64; M] { std::array::from_fn(|i| self.state[knot * M + i]) };
         let q = (-self.log_lambda).exp();
         let after = self.knots.partition_point(|&knot| knot <= x_new);
         if after == 0 || after == self.knots.len() {
@@ -747,7 +749,10 @@ impl SplineScanFit {
         let before = after - 1;
         let behind = x_new - self.knots[before];
         if behind == 0.0 {
-            return (state(before)[0], load_symmetric::<M>(&self.cov, before)[0][0]);
+            return (
+                state(before)[0],
+                load_symmetric::<M>(&self.cov, before)[0][0],
+            );
         }
         let mut bridge = Conditional::<M, M> {
             factor: filter::noise_factor(behind, filter::noise_pivots(behind), q),

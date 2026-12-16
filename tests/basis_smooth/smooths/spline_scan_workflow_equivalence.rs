@@ -361,58 +361,17 @@ fn scan_routed_fit_recovers_truth_at_least_as_well_as_dense_path() {
     );
 }
 
-/// #1030, #2627: the scan recovers the truth at the largest size this lane can
-/// run, and reports a sane EDF there.
+/// #1030, #2627: at 200,000 rows the scan recovers the truth as well as the dense
+/// reduced-rank route and reports a sane EDF.
 ///
-/// # What this test used to assert, and why it no longer does
-///
-/// It fitted `n = 1e5` and `n = 1e6` and gated `t_big <= 30 * t_small` as a
-/// sub-quadratic check, under the name `..._scales_linearly_...`. Three things
-/// were wrong with that and #2627 measured all of them.
-///
-/// **The fit is not linear.** Its cost is `evaluations x O(n)`, and the left
-/// factor is not flat: the certified log-lambda search spends
-/// `411.7 + 5.67*sqrt(n)` criterion evaluations, measured across two disjoint
-/// size ranges agreeing on the coefficient to 5%. Per evaluation the cost is
-/// cleanly linear, exponent `0.994`. The fit is therefore `n^1.5`. The
-/// attribution names the mechanism: the growth is the dominated-cell census of
-/// the subdivision search, not its enclosure.
-///
-/// **The bar admitted the defect.** On that law the ratio from `1e5` to `1e6` is
-/// `27.6` against a bar of `30`, so the test passed with 8% to spare while the
-/// cost was superlinear, and its comment attributed the slack to a logarithmic
-/// search overhead that is really the square-root census.
-///
-/// **The sizes could not run.** One fit at `n = 1e5` is about 4.5 hours and at
-/// `n = 1e6` about 123 hours, from a law that reproduces the three measured
-/// wall-clocks to within 2%.
-///
-/// The deterministic content — how the evaluation count grows — is now asserted
-/// directly against the search's own subdivision budget in
-/// `certified_search_evaluation_count_stays_inside_its_subdivision_budget_2627`
-/// (`gam-solve`, about 285 s). A deterministic assertion on the mechanism beats
-/// a wall-clock ratio in a shared binary, which measures the machine as much as
-/// the code. Nothing here times anything.
-///
-/// # What it asserts now
-///
-/// Truth recovery and the EDF, at `n = 4_000`: the largest size that stays well
-/// inside the per-test cap, at about 230 s measured. The recovery bar is
-/// match-or-beat against the dense reduced-rank path on the same formula, the
-/// shape `scan_routed_fit_recovers_truth_at_least_as_well_as_dense_path` already
-/// uses, which needs no absolute constant. The retired `mse < 1e-3` was chosen
-/// for `n = 1e6` and does not transfer: the variance floor `sigma^2*edf/n`, with
-/// the fixture's injected `sigma^2 = 0.0075` and an EDF near 50, is `9.4e-5` at
-/// `n = 4_000` against `3.8e-7` at `n = 1e6`, so an absolute bar would have to
-/// move with `n` while a match-or-beat does not.
-///
-/// This is not biobank scale, and it does not claim to be. That the scan cannot
-/// be exercised at biobank scale in any lane until the evaluation count is fixed
-/// is the finding, recorded on #2627, not something for a bar to paper over.
+/// The fixture's noise is a low-discrepancy sequence, which averages out far below
+/// its variance, so both errors are a small part of the posterior variance and their
+/// ratio says nothing. The bar is an excess a user could see: a hundredth of that
+/// variance.
 #[test]
 fn spline_scan_recovers_truth_and_a_sane_edf_at_scale() {
     init_parallelism();
-    const N: usize = 4_000;
+    const N: usize = 200_000;
     let cfg = gaussian_config();
     let (x, y) = training_xy(N);
     let data = encode_xy(&x, &y);
@@ -436,6 +395,7 @@ fn spline_scan_recovers_truth_and_a_sane_edf_at_scale() {
     let dense_pred = design.design.apply(&dense.fit.beta).to_vec();
 
     let mut scan_sse = 0.0;
+    let mut scan_variance = 0.0;
     let mut dense_sse = 0.0;
     for (i, &t) in grid.iter().enumerate() {
         let truth = truth_fn(t);
@@ -445,20 +405,18 @@ fn spline_scan_recovers_truth_and_a_sane_edf_at_scale() {
             "scan prediction must be finite with positive variance at x={t}"
         );
         scan_sse += (mean - truth) * (mean - truth);
+        scan_variance += var;
         dense_sse += (dense_pred[i] - truth) * (dense_pred[i] - truth);
     }
     let scan_mse = scan_sse / grid.len() as f64;
     let dense_mse = dense_sse / grid.len() as f64;
+    let variance = scan_variance / grid.len() as f64;
     let edf = scan.edf();
-    eprintln!(
-        "[spline-scan scale] n={N} scan MSE={scan_mse:.6e} dense MSE={dense_mse:.6e} edf={edf:.3}"
-    );
 
-    // Match-or-beat the dense reduced-rank path on the same formula, at a size
-    // where both estimators are solvable.
     assert!(
-        scan_mse <= 1.10 * dense_mse + 1e-12,
-        "scan-routed fit worse than dense path at n={N}: scan MSE={scan_mse}, dense MSE={dense_mse}"
+        scan_mse <= dense_mse + 0.01 * variance,
+        "scan-routed fit worse than dense path at n={N}: scan MSE={scan_mse}, dense \
+         MSE={dense_mse}, posterior variance {variance}"
     );
 
     // A real smooth was fit: above the unpenalized null-space dimension and far

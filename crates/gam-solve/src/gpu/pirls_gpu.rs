@@ -3,9 +3,9 @@
 //! [`solve_pirls_on_device`] runs Newton's method with every row operation, `XᵀWX` and Cholesky factorization
 //! on the device. `pirls_dispatch` decides which fits come here and certifies what comes back.
 
-use ndarray::{Array2, ArrayView1, ArrayView2};
 #[cfg(target_os = "linux")]
 use crate::gpu_kernels::pirls_row::PirlsRowModel;
+use ndarray::{Array2, ArrayView1, ArrayView2};
 
 /// The rows of one fit on the device.
 #[cfg(target_os = "linux")]
@@ -347,7 +347,16 @@ pub(crate) mod cuda {
         let mut h_dev = stream
             .alloc_zeros::<f64>(p.checked_mul(p).ok_or("H size overflow")?)
             .map_err(|e| format!("cuda alloc H: {e}"))?;
-        gemm(&blas, cublasOperation_t::CUBLAS_OP_T, p, p, n, &x_dev, &wx_dev, &mut h_dev)?;
+        gemm(
+            &blas,
+            cublasOperation_t::CUBLAS_OP_T,
+            p,
+            p,
+            n,
+            &x_dev,
+            &wx_dev,
+            &mut h_dev,
+        )?;
         let h_col = stream
             .clone_dtoh(&h_dev)
             .map_err(|e| format!("download H: {e}"))?;
@@ -423,7 +432,11 @@ pub(crate) mod cuda {
         c: &mut CudaSlice<f64>,
     ) -> Result<(), String> {
         let (m, n, k) = (to_i32(m)?, to_i32(n)?, to_i32(k)?);
-        let lda = if matches!(transa, cublasOperation_t::CUBLAS_OP_N) { m } else { k };
+        let lda = if matches!(transa, cublasOperation_t::CUBLAS_OP_N) {
+            m
+        } else {
+            k
+        };
         let cfg = GemmConfig::<f64> {
             transa,
             transb: cublasOperation_t::CUBLAS_OP_N,
@@ -1006,7 +1019,15 @@ extern "C" __global__ void status_first_ladder(
 
         // η = X·(Qs·β) + offset.
         let plain = cublasOperation_t::CUBLAS_OP_N;
-        gemv(&ws.blas, plain, p, p, &ws.qs_dev, &loop_ws.beta_dev, &mut ws.beta_orig_dev)?;
+        gemv(
+            &ws.blas,
+            plain,
+            p,
+            p,
+            &ws.qs_dev,
+            &loop_ws.beta_dev,
+            &mut ws.beta_orig_dev,
+        )?;
         gemv(
             &ws.blas,
             plain,
@@ -1016,7 +1037,14 @@ extern "C" __global__ void status_first_ladder(
             &ws.beta_orig_dev,
             &mut loop_ws.eta_dev,
         )?;
-        axpy(&ws.stream, &axpy_n, 1.0, &shared.offset_dev, &mut loop_ws.eta_dev, n)?;
+        axpy(
+            &ws.stream,
+            &axpy_n,
+            1.0,
+            &shared.offset_dev,
+            &mut loop_ws.eta_dev,
+            n,
+        )?;
         launch_solve_row_on_stream(
             backend,
             rows,
@@ -1060,7 +1088,15 @@ extern "C" __global__ void status_first_ladder(
                 "direction norm",
             )?;
             // xδ = X·(Qs·δ).
-            gemv(&ws.blas, plain, p, p, &ws.qs_dev, &loop_ws.direction_dev, &mut ws.dir_orig_dev)?;
+            gemv(
+                &ws.blas,
+                plain,
+                p,
+                p,
+                &ws.qs_dev,
+                &loop_ws.direction_dev,
+                &mut ws.dir_orig_dev,
+            )?;
             gemv(
                 &ws.blas,
                 plain,
@@ -1144,8 +1180,22 @@ extern "C" __global__ void status_first_ladder(
             if alpha == 0.0 {
                 return Ok(None);
             }
-            axpy(&ws.stream, &axpy_n, alpha, &loop_ws.direction_dev, &mut loop_ws.beta_dev, p)?;
-            axpy(&ws.stream, &axpy_n, alpha, &loop_ws.xd_dev, &mut loop_ws.eta_dev, n)?;
+            axpy(
+                &ws.stream,
+                &axpy_n,
+                alpha,
+                &loop_ws.direction_dev,
+                &mut loop_ws.beta_dev,
+                p,
+            )?;
+            axpy(
+                &ws.stream,
+                &axpy_n,
+                alpha,
+                &loop_ws.xd_dev,
+                &mut loop_ws.eta_dev,
+                n,
+            )?;
             launch_solve_row_on_stream(
                 backend,
                 rows,
@@ -1202,7 +1252,10 @@ extern "C" __global__ void status_first_ladder(
         let n = shared.n;
         let p = shared.p;
         let x = &shared.x_original_dev;
-        let (plain, transposed) = (cublasOperation_t::CUBLAS_OP_N, cublasOperation_t::CUBLAS_OP_T);
+        let (plain, transposed) = (
+            cublasOperation_t::CUBLAS_OP_N,
+            cublasOperation_t::CUBLAS_OP_T,
+        );
         if let Some(ref mut wx) = ws.wx_dev {
             left_scale_rows(&ws.blas, &ws.stream, n, p, x, w, wx)?;
             gemm(&ws.blas, transposed, p, p, n, x, wx, &mut ws.xtwx_dev)?;
@@ -1210,8 +1263,26 @@ extern "C" __global__ void status_first_ladder(
             launch_xtwx_lower(&ws.stream, &shared.ctx, n, p, x, w, &mut ws.xtwx_dev)?;
             launch_symmetrize_lower(&ws.stream, &shared.ctx, p, &mut ws.xtwx_dev)?;
         }
-        gemm(&ws.blas, plain, p, p, p, &ws.xtwx_dev, &ws.qs_dev, &mut ws.qs_tmp_dev)?;
-        gemm(&ws.blas, transposed, p, p, p, &ws.qs_dev, &ws.qs_tmp_dev, &mut ws.h_dev)?;
+        gemm(
+            &ws.blas,
+            plain,
+            p,
+            p,
+            p,
+            &ws.xtwx_dev,
+            &ws.qs_dev,
+            &mut ws.qs_tmp_dev,
+        )?;
+        gemm(
+            &ws.blas,
+            transposed,
+            p,
+            p,
+            p,
+            &ws.qs_dev,
+            &ws.qs_tmp_dev,
+            &mut ws.h_dev,
+        )?;
         geam_add_inplace(&ws.blas, &ws.stream, p, &mut ws.h_dev, &ws.penalty_dev)
     }
 
@@ -1236,7 +1307,15 @@ extern "C" __global__ void status_first_ladder(
         } else {
             launch_xtscore(&ws.stream, &shared.ctx, n, p, x, score, &mut ws.rhs_dev)?;
         }
-        gemv(&ws.blas, transposed, p, p, &ws.qs_dev, &ws.rhs_dev, &mut ws.beta_orig_dev)?;
+        gemv(
+            &ws.blas,
+            transposed,
+            p,
+            p,
+            &ws.qs_dev,
+            &ws.rhs_dev,
+            &mut ws.beta_orig_dev,
+        )?;
         ws.stream
             .memcpy_dtod(&ws.beta_orig_dev, &mut ws.rhs_dev)
             .map_err(|e| format!("copy the projected score: {e}"))?;
@@ -1481,7 +1560,10 @@ fn weighted_crossprod_cpu(
 ) -> Result<Array2<f64>, String> {
     let (n, p) = x.dim();
     if weights.len() != n {
-        return Err(format!("weights length {} does not match rows {n}", weights.len()));
+        return Err(format!(
+            "weights length {} does not match rows {n}",
+            weights.len()
+        ));
     }
     if n == 0 || p == 0 {
         return Err("the cross-product of an empty design is not defined".to_string());
@@ -1561,7 +1643,9 @@ mod device_loop_tests {
     /// `X` from a fixed sine pattern, `y` a deterministic Bernoulli draw from a small `β`, and a `1e-3` ridge.
     fn logit_fixture(n: usize, p: usize) -> (Array2<f64>, Array1<f64>, Array2<f64>) {
         let beta = Array1::from_shape_fn(p, |j| 0.05 * (j as f64 - 0.5 * p as f64) / p as f64);
-        let x = Array2::from_shape_fn((n, p), |(i, j)| ((i as f64 + j as f64 * 17.0) * 0.001).sin());
+        let x = Array2::from_shape_fn((n, p), |(i, j)| {
+            ((i as f64 + j as f64 * 17.0) * 0.001).sin()
+        });
         let y = x
             .dot(&beta)
             .iter()
@@ -1609,7 +1693,10 @@ mod device_loop_tests {
         let p = 44;
         let (x, y, penalty) = logit_fixture(4_000, p);
         let (score, _) = logit_score(&x, &y, &penalty, &logit_newton(&x, &y, &penalty, 30));
-        assert!(score.iter().all(|s| s.abs() <= 1e-6), "the host reference did not converge");
+        assert!(
+            score.iter().all(|s| s.abs() <= 1e-6),
+            "the host reference did not converge"
+        );
 
         let start = Array1::<f64>::zeros(p);
         let device = gam_gpu::device_runtime::GpuRuntime::resolve(gam_gpu::GpuPolicy::Auto)
@@ -1629,7 +1716,10 @@ mod device_loop_tests {
                 1e-6,
             )
             .expect_err("no device on this host, yet the device loop returned a result");
-            assert!(refusal.contains("cannot run P-IRLS on a device"), "{refusal}");
+            assert!(
+                refusal.contains("cannot run P-IRLS on a device"),
+                "{refusal}"
+            );
             return;
         }
 
@@ -1673,7 +1763,11 @@ mod device_loop_tests {
         let (score, w) = logit_score(&x, &y, &penalty, &mode.beta);
         assert!(score.iter().all(|s| s.abs() <= 1e-6));
         let hessian = x.t().dot(&(&x * &w.insert_axis(ndarray::Axis(1)))) + &penalty;
-        assert!((&mode.penalized_hessian - &hessian).iter().all(|d| d.abs() <= 1e-10 * n as f64));
+        assert!(
+            (&mode.penalized_hessian - &hessian)
+                .iter()
+                .all(|d| d.abs() <= 1e-10 * n as f64)
+        );
         eprintln!(
             "[hill_climb] n={n} p={p}: device {device_seconds:.3}s, host {host_seconds:.3}s over {} iterations",
             mode.iterations
@@ -1695,7 +1789,10 @@ mod device_loop_tests {
         let start = Array1::<f64>::zeros(2);
         for (y, penalty) in [
             // Collinear columns without a penalty: H is singular, and −S is indefinite.
-            (Array1::from(vec![1.0, 0.0, 0.0, 1.0]), Array2::eye(2) * -1.0),
+            (
+                Array1::from(vec![1.0, 0.0, 0.0, 1.0]),
+                Array2::eye(2) * -1.0,
+            ),
             // A response outside [0, 1] is refused by the row kernel.
             (Array1::from(vec![1.0, 0.0, 2.0, 1.0]), Array2::eye(2)),
         ] {
