@@ -2637,7 +2637,7 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
 /// have to be built as well.
 #[test]
 fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
-    use gam_model_api::OuterEvalOrder;
+    use gam_problem::OuterEvalOrder;
     let n = 60usize;
     let data = Array2::from_shape_fn((n, 3), |(i, axis)| match axis {
         0 => i as f64 / (n as f64 - 1.0),
