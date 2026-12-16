@@ -1,4 +1,3 @@
-mod families;
-pub(crate) mod misc;
+mod misc;
 mod optimization;
-pub(crate) mod smooths;
+mod smooths;

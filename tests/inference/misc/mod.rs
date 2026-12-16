@@ -8,6 +8,7 @@ mod nuts_leapfrog_identity_posterior_recovery;
 mod random_effect_recovers_group_means;
 mod riesz_functionals_contract;
 mod saved_posterior_draws;
+mod smoothing_priors;
 mod uncertainty_integration;
 mod interval_coverage;
 mod term_p_values;
