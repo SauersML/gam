@@ -3530,9 +3530,40 @@ fn production_kappa_route_psi_gradient_matches_its_value_under_an_estimated_gamm
     );
 }
 
+/// The same gate under an estimated negative-binomial `θ`. The first solve of the route
+/// estimated `θ` for itself and every later one held another, so the value the search
+/// started from was up to 11 above that of the same point afterwards.
+#[test]
+fn production_kappa_route_holds_the_theta_of_the_fit_it_starts_from() {
+    let n = 120usize;
+    let mut data = Array2::<f64>::zeros((n, 2));
+    let mut y = Array1::<f64>::zeros(n);
+    for i in 0..n {
+        let x0 = i as f64 / (n as f64 - 1.0);
+        let x1 = (i as f64 * 0.17).sin();
+        data[[i, 0]] = x0;
+        data[[i, 1]] = x1;
+        // Counts with more spread than Poisson ones, so the estimated `θ` is finite.
+        let spread = (0.9 * (2.3 * i as f64).sin()).exp();
+        y[i] = ((1.2 + 0.8 * (3.0 * x0).sin() + 0.5 * x1).exp() * spread).round();
+    }
+    let family = LikelihoodSpec::try_new(
+        ResponseFamily::NegativeBinomial { theta: 1.0, theta_fixed: false },
+        gam_problem::InverseLink::Standard(gam_problem::StandardLink::Log),
+    )
+    .expect("negative binomial with a log link");
+    assert_production_kappa_route_psi_gradient_matches_its_value(
+        "negative binomial",
+        &data,
+        &y,
+        &family,
+    );
+}
+
 /// Production's spatial κ route at the monotone Matérn fixture's θ0: the analytic
 /// ∂V/∂ψ against a Richardson extrapolation of central differences of the route's
-/// own value, and the negated slope as a control.
+/// own value, and the negated slope as a control. For a negative binomial the route's
+/// first value also has to be that of a later look and of the fit it starts from.
 fn assert_production_kappa_route_psi_gradient_matches_its_value(
     label: &str,
     data: &Array2<f64>,
@@ -3602,6 +3633,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         data.view(),
         &resolvedspec,
         &best,
+        family,
         &spatial_terms,
     )
     .unwrap_or_else(|e| panic!("seed failed: {e:?}"));
@@ -3616,7 +3648,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         weights.view(),
         offset.view(),
         &best.design,
-        family,
+        &seed.family,
         &fit_opts,
     )
     .unwrap_or_else(|e| panic!("{label}: route inputs failed: {e:?}"));
@@ -3629,7 +3661,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         &inputs.external_opts,
         &resolvedspec,
         &best.design,
-        family,
+        &seed.family,
         &fit_opts,
         &spatial_terms,
         &seed.dims_per_term,
@@ -3640,7 +3672,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
     )
     .unwrap_or_else(|e| panic!("route preparation failed: {e:?}"));
     let psi = seed.rho_dim;
-    let (_, gradient, _) = route
+    let (first_value, gradient, _) = route
         .ctx
         .eval_full(
             &seed.theta0,
@@ -3649,6 +3681,7 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
         )
         .unwrap_or_else(|e| panic!("analytic evaluation failed: {e:?}"));
     let analytic = gradient[psi];
+    let incumbent_score = fit_score(&best.fit);
     let mut cost_at = |shift: f64| -> f64 {
         let mut theta = seed.theta0.clone();
         theta[psi] += shift;
@@ -3673,6 +3706,15 @@ fn assert_production_kappa_route_psi_gradient_matches_its_value(
          so neither the gate nor its negated control decides anything",
         reference.abs()
     );
+    if matches!(family.response, ResponseFamily::NegativeBinomial { .. }) {
+        let later = cost_at(0.0);
+        for (name, value) in [("the same point later", later), ("the fit it starts from", incumbent_score)] {
+            assert!(
+                (first_value - value).abs() <= 1.0e-6 * (1.0 + value.abs()),
+                "{label}: the route starts at {first_value:.12e}, {name} has {value:.12e}"
+            );
+        }
+    }
     assert!(
         (analytic - reference).abs() <= bar,
         "{label}: production's analytic dV/dpsi {analytic:+.10e} disagrees with differences of \

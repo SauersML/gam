@@ -325,11 +325,10 @@ mod tests {
 
     /// Every partial against a difference of one order less, down to the log-likelihood.
     /// The last two links predict a success, or a failure, with probability 1e-89. There the
-    /// partials change by a factor over a step of one, but their terms cancel to 1e-11 of their
-    /// size, so a step below 1e-4 differences rounding.
+    /// partials are small differences of large terms, and a shorter step measures their rounding.
     #[test]
     fn a_learned_link_row_matches_differences_up_to_certainty() {
-        const STEP: f64 = 1e-4;
+        const STEP: f64 = 1e-3;
         for point in [[-0.23, 0.17, 0.41], [-3.7, 0.2, 0.1], [3.7, 0.2, 0.1]] {
             for y in [0.0, 0.3, 1.0] {
                 let at = |axis: usize, step: f64| {

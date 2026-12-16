@@ -224,12 +224,13 @@ fn try_exact_joint_spatial_length_scale_optimization(
 
     let ExactJointSpatialSeed {
         kind,
+        family: searched_family,
         rho_dim,
         dims_per_term,
         theta0,
         lower,
         upper,
-    } = exact_joint_spatial_seed(data, resolvedspec, best, spatial_terms)?;
+    } = exact_joint_spatial_seed(data, resolvedspec, best, &family, spatial_terms)?;
     let has_constant_curvature_term = !constant_curvature_term_indices(resolvedspec).is_empty();
 
     // ───────────────────────────────────────────────────────────────────────
@@ -251,7 +252,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
         offset,
         resolvedspec,
         &best.design,
-        family.clone(),
+        searched_family,
         options,
         spatial_terms,
         &dims_per_term,
@@ -437,6 +438,8 @@ fn try_exact_joint_spatial_length_scale_optimization(
 /// domains.
 struct ExactJointSpatialSeed {
     kind: SpatialHyperKind,
+    /// The family of the criterion that is searched ([`family_held_at_incumbent`]).
+    family: LikelihoodSpec,
     rho_dim: usize,
     dims_per_term: Vec<usize>,
     theta0: Array1<f64>,
@@ -444,10 +447,32 @@ struct ExactJointSpatialSeed {
     upper: Array1<f64>,
 }
 
+/// `family` with an estimated negative-binomial `θ` held where the incumbent has it.
+///
+/// `θ` is no coordinate of the [ρ, ψ] search. Estimated inside it, each solve takes its own, and
+/// the search compares values of different criteria. The refit at the chosen length scale
+/// estimates it again.
+fn family_held_at_incumbent(
+    family: &LikelihoodSpec,
+    incumbent: &UnifiedFitResult,
+) -> LikelihoodSpec {
+    let mut held = family.clone();
+    if let ResponseFamily::NegativeBinomial { theta, theta_fixed } = &mut held.response
+        && !*theta_fixed
+        && let Some(ResponseFamily::NegativeBinomial { theta: fitted, .. }) =
+            incumbent.likelihood_family.as_ref().map(|fitted| &fitted.response)
+    {
+        *theta = *fitted;
+        *theta_fixed = true;
+    }
+    held
+}
+
 fn exact_joint_spatial_seed(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,
     best: &FittedTermCollection,
+    family: &LikelihoodSpec,
     spatial_terms: &[usize],
 ) -> Result<ExactJointSpatialSeed, EstimationError> {
     let rho_dim = best.fit.lambdas.len();
@@ -617,6 +642,7 @@ fn exact_joint_spatial_seed(
     };
     Ok(ExactJointSpatialSeed {
         kind,
+        family: family_held_at_incumbent(family, &best.fit),
         rho_dim,
         dims_per_term,
         theta0,
