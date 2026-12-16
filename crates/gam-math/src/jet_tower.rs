@@ -30,35 +30,14 @@
 //! drop (#736's residual gap) cannot be dropped here: there is no separate
 //! "channel" to forget — every derivative of the one expression is carried.
 //!
-//! # Why this exists (the bug genus)
+//! A hand-written tower keeps value, gradient and cross blocks in separate
+//! code, where one of them can drift (#736 was a sign flip in a cross-Hessian
+//! block that no consumer had read yet). Here the value channel is the
+//! production loss expression, so its derivative channels cannot disagree
+//! with it.
 //!
-//! Every family today hand-writes its tower: value in one function,
-//! gradient in another, `pdfthird_derivative`/`pdffourth_derivative`,
-//! entry/exit-specific cross blocks — thousands of lines of calculus that
-//! drift. #736 was a sign flip in a hand-written cross-Hessian block,
-//! invisible until a new consumer touched it; #948 is a derivative path
-//! that is not the derivative of the evaluated row loss (clamped-μ
-//! surrogate); the objective↔gradient desync class is the same disease at
-//! the criterion level. A tower-derived kernel is exact-by-construction:
-//! the value channel IS the production loss expression, so its derivative
-//! channels cannot desync from it.
-//!
-//! # Relation to `jet_partitions::MultiDirJet`
-//!
-//! The tree already carries a *directional* jet (bitmask coefficients over
-//! distinct seeded directions, heap-allocated, Bell-partition compose) used
-//! inside the marginal-slope and latent-survival families. It answers "the
-//! derivative along THESE specific directions" and must be re-seeded and
-//! re-evaluated per direction tuple (e.g. 10 symmetric `(a,b)` pairs for a
-//! K=4 fourth contraction). `Tower4` answers ALL of them from one
-//! evaluation: contraction happens AFTER differentiation, as plain linear
-//! algebra on the stored tensors. Use `MultiDirJet` when you need a handful
-//! of directions of a huge-K expression; use `Tower4` when you need the
-//! complete small-K tower — which is exactly the `RowKernel<K≤4>` shape.
-//! The `[f64; 5]` unary-derivative stacks
-//! (`unary_derivatives_neglog_phi`, …) are signature-compatible with
-//! [`Tower4::compose_unary`], so the families' existing special-function
-//! stacks are directly reusable.
+//! The `[f64; 5]` unary-derivative stacks (`unary_derivatives_neglog_phi`, …)
+//! plug into [`Tower4::compose_unary`] directly.
 //!
 //! # Stability discipline (why this is NOT autodiff)
 //!
@@ -83,27 +62,7 @@
 //! doubles where 35 would do. This is deliberate clarity-over-speed for the
 //! oracle role — indexing is trivially auditable, contraction loops are
 //! obvious, and the redundancy is itself a checked invariant (the algebra
-//! only ever writes symmetric values). Symmetric packing is a later,
-//! profile-justified optimization behind the same API.
-//!
-//! # Deployment ladder (#932)
-//!
-//! 1. This module: the algebra + the program seam + the oracle.
-//! 2. Universal oracle: every hand-written `RowKernel` gains a CI test
-//!    asserting channel-by-channel agreement with a [`RowProgram`] written
-//!    once, through a comparator that refuses non-finite and corrupted
-//!    channels (for example `rigid_full_tower_matches_independent_algebra_932`
-//!    and `tensor_oracle_rejects_wrong_channels_and_nonfinite_values_932` in
-//!    gam-models). This alone would have caught #736 at introduction.
-//! 3. Derive every channel through [`program_row_kernel`],
-//!    [`program_third_contracted`], [`program_fourth_contracted`], or
-//!    [`program_full_tower`], selecting only the representation its consumer
-//!    needs while retaining one expression.
-//! 4. New families (#914/#916/#917 ZI/ordinal/expectile, #921's location-
-//!    scale port) implement ONLY [`RowProgram`] and get an exact fourth-order
-//!    tower for the price of writing the likelihood.
-
-use crate::jet_algebra;
+//! only ever writes symmetric values).
 
 /// Truncated fourth-order multivariate Taylor scalar in `K` variables.
 ///
@@ -152,45 +111,11 @@ impl<const K: usize> Tower4<K> {
         out
     }
 
-    /// Read the (fully symmetric) derivative tensor entry whose differentiation
-    /// axes are `labels` (length 0..=4): value, `g`, `h`, `t3`, `t4`.
-    #[inline]
-    fn deriv(&self, labels: &[usize]) -> f64 {
-        assert!(
-            labels.len() <= 4,
-            "Tower4 carries at most fourth-order derivatives"
-        );
-        match labels.len() {
-            0 => self.v,
-            1 => self.g[labels[0]],
-            2 => self.h[labels[0]][labels[1]],
-            3 => self.t3[labels[0]][labels[1]][labels[2]],
-            _ => self.t4[labels[0]][labels[1]][labels[2]][labels[3]],
-        }
-    }
-
     /// Exact truncated Leibniz product `D_S(ab) = Σ_{T ⊆ S} D_T(a) · D_{S∖T}(b)`.
     ///
-    /// # Codegen
-    ///
-    /// Each output entry's `2^m` subset sum is written as a compact straight-line
-    /// expression instead of the shared `jet_algebra::leibniz_product` subset
-    /// walker (which, per entry, builds `SlotBuf`s and `match`-dispatches the
-    /// `deriv` closure across all `2^m` subsets). The loop nest over `(i,j,k,l)`
-    /// is unchanged — only the inner per-entry sum is unrolled — so this does NOT
-    /// unroll over `K` and does NOT bloat code: on a `Tower4<9>` mul-and-read
-    /// consumer the new form is faster AND smaller (asm: 34 outlined walker `bl`
-    /// calls → 0, 21.1 KiB → 14.3 KiB, +100 NEON `.2d` ops).
-    ///
-    /// BIT-IDENTICAL to the walker: each entry's terms are in the walker's exact
-    /// subset-enumeration order (subset bit `b` ↔ position `b`, `sub = 0..2^m`),
-    /// and the per-entry `acc` accumulator mirrors the walker's `total = 0.0`
-    /// start so a signed-zero leading product collapses to `+0.0` identically —
-    /// which matters because real jets carry exact-`0.0` channels
-    /// (`constant`/`variable` towers). Proven `to_bits`-identical on
-    /// `v`/`g`/`h`/`t3`/`t4` across `K ∈ {2,3,4,9}`, 5000 inputs each with ~30 %
-    /// exact-`0.0` channels and signed values (a no-leading-`0.0` form fails this
-    /// stress — the accumulator start is load-bearing).
+    /// The subset sum of each entry is written out, which keeps the loops over
+    /// the axes vectorisable.
+    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -288,27 +213,8 @@ impl<const K: usize> Tower4<K> {
     /// (Bell(3) = 5 terms at order 3, Bell(4) = 15 at order 4), grouped by
     /// block count: each partition into r blocks contributes
     /// `f⁽ʳ⁾ · Π_blocks D_block(u)`.
-    ///
-    /// # Codegen
-    ///
-    /// Evaluated as a compact closed form (the Bell(4)=15 set-partitions of
-    /// `t4`, Bell(3)=5 of `t3`, …) instead of routing through the recursive
-    /// `jet_algebra::faa_di_bruno` walker (per-output `for_each_partition`
-    /// recursion + per-block `SlotBuf` + closure dispatch). The loop nest is
-    /// identical to the walker's (`for i,j,k,l`); only the per-entry partition
-    /// sum is straight-line, so this does NOT unroll over `K` and does NOT
-    /// bloat code — measured on a `Tower4<9>` compose-and-read consumer the new
-    /// form is both faster and SMALLER (asm: 94 outlined walker `bl` calls → 0,
-    /// 47.5 KiB → 16.7 KiB, +197 NEON `.2d` ops).
-    ///
-    /// BIT-IDENTICAL to the walker: each channel's terms are emitted in the
-    /// walker's exact partition-enumeration order, each term's block products
-    /// are left-associated exactly as the walker's `prod *= block`, and the
-    /// per-channel `acc` accumulator mirrors the walker's `total = 0.0` start
-    /// (so signed-zero products collapse to `+0.0` identically). The order-4
-    /// term sequence was generated from the walker's own enumeration. Proven
-    /// `to_bits`-identical on `v`/`g`/`h`/`t3`/`t4` across `K ∈ {2,3,4,9}`,
-    /// 5000 random inputs each (zeroed / sign-varied stacks included).
+    /// The sums are written out, which keeps the loops over the axes vectorisable.
+    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
     pub fn compose_unary(&self, d: [f64; 5]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -328,7 +234,7 @@ impl<const K: usize> Tower4<K> {
         for i in 0..K {
             for j in 0..K {
                 for k in 0..K {
-                    // walker partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
+                    // partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
                     let mut acc = 0.0;
                     acc += d[1] * self.t3[i][j][k];
                     acc += d[2] * self.h[i][j] * self.g[k];
@@ -343,7 +249,7 @@ impl<const K: usize> Tower4<K> {
             for j in 0..K {
                 for k in 0..K {
                     for l in 0..K {
-                        // Bell(4)=15 partitions, walker enumeration order.
+                        // the 15 partitions of {i,j,k,l}
                         let mut acc = 0.0;
                         acc += d[1] * self.t4[i][j][k][l];
                         acc += d[2] * self.t3[i][j][k] * self.g[l];
@@ -423,50 +329,6 @@ impl<const K: usize> Tower4<K> {
     }
 }
 
-impl<const K: usize> jet_algebra::JetAlgebra<5> for Tower4<K> {
-    #[inline]
-    fn derivative(&self, labels: &[usize]) -> f64 {
-        self.deriv(labels)
-    }
-
-    fn map_derivatives<F>(&self, mut f: F) -> Self
-    where
-        F: FnMut(&[usize]) -> f64,
-    {
-        let mut out = Self::zero();
-        out.v = f(&[]);
-        for i in 0..K {
-            let labels = [i];
-            out.g[i] = f(&labels);
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let labels = [i, j];
-                out.h[i][j] = f(&labels);
-            }
-        }
-        for i in 0..K {
-            for j in 0..K {
-                for k in 0..K {
-                    let labels = [i, j, k];
-                    out.t3[i][j][k] = f(&labels);
-                }
-            }
-        }
-        for i in 0..K {
-            for j in 0..K {
-                for k in 0..K {
-                    for l in 0..K {
-                        let labels = [i, j, k, l];
-                        out.t4[i][j][k][l] = f(&labels);
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
 /// Truncated SECOND-order multivariate Taylor scalar in `K` variables.
 ///
 /// This is the value/gradient/Hessian-only sibling of [`Tower4`]. Every
@@ -519,48 +381,13 @@ impl<const K: usize> Tower2<K> {
         out
     }
 
-    /// Read the derivative tensor entry whose differentiation axes are
-    /// `labels` (length 0..=2): value, `g`, `h`.
-    #[inline]
-    fn deriv(&self, labels: &[usize]) -> f64 {
-        assert!(
-            labels.len() <= 2,
-            "Tower2 carries at most second-order derivatives"
-        );
-        match labels.len() {
-            0 => self.v,
-            1 => self.g[labels[0]],
-            _ => self.h[labels[0]][labels[1]],
-        }
-    }
-
     /// Exact truncated (order ≤ 2) Leibniz product. The `v`/`g`/`h` upper
     /// triangle matches [`Tower4::mul`] term-for-term.
     ///
-    /// # Symmetry fast path
-    ///
-    /// The order-≤2 Leibniz Hessian
-    /// `h[i][j] = a.v·b.h[i][j] + a.g[i]·b.g[j] + a.g[j]·b.g[i] + a.h[i][j]·b.v`
-    /// is symmetric under `i ↔ j` whenever the operand Hessians are — which they
-    /// always are: `constant`/`variable` seed a symmetric (zero) `h`, and
-    /// `mul`/`compose_unary`/`add`/`scale` each preserve symmetry, so the
-    /// invariant holds for every tower a row program can build. We therefore
-    /// compute only the upper triangle `j ≥ i` and mirror it into the lower
-    /// triangle. At the `K = 9` survival width that is `K(K+1)/2 = 45` four-product
-    /// entry evaluations instead of `K² = 81`, and the win is larger in wall-clock
-    /// because the `648`-entry `h` spills at `K = 9` — halving the expensive
-    /// stores/reloads roughly halves the kernel (measured ≈2× on a `Tower2<9>`
-    /// mul-and-read throughput microbench; the dominant `mul` under every packed
-    /// scalar bottoms out here).
-    ///
-    /// The upper-triangle entries are BIT-IDENTICAL to the old rectangular form
-    /// (same term/accumulation order). The lower triangle now equals its mirror
-    /// exactly, where the rectangular form rounded `h[i][j]` and `h[j][i]`
-    /// independently (the two cross products accumulate in opposite order) and
-    /// left a ≤1-ulp asymmetry; mirroring removes it, so the result is exactly
-    /// symmetric — strictly closer to the true symmetric Hessian, not merely a
-    /// reordering. Dense-`h` consumers are all tolerance-gated (rel-tol ≥ 1e-11 ≫
-    /// 1e-16).
+    /// The Hessian of a product of symmetric jets is symmetric, and every
+    /// tower a row program can build is symmetric, so only the upper triangle
+    /// is computed and then mirrored. At `K = 9` that is 45 entries instead of
+    /// 81, and the result is exactly symmetric.
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -587,26 +414,9 @@ impl<const K: usize> Tower2<K> {
     /// approximation. The full-order `[f64; 5]` derivative stacks the families
     /// already produce can be passed by slicing their first three entries.
     ///
-    /// # Codegen
-    ///
-    /// Order-≤2 Faà di Bruno is a tiny closed form, so this evaluates it
-    /// directly instead of routing through the generic
-    /// `jet_algebra::faa_di_bruno` set-partition walker (recursion + per-block
-    /// closure dispatch). That matters because this is the kernel under EVERY
-    /// packed scalar — [`crate::jet_scalar::Order2`] / `OneSeed` / `TwoSeed`
-    /// composition all bottom out here — so the straight-line form (whose inner
-    /// loops auto-vectorise to NEON/SSE 2-wide and which emits zero outlined
-    /// walker calls) lifts all of them at once.
-    ///
-    /// The term and accumulation order is BIT-IDENTICAL to the walker it
-    /// replaces: each output channel mirrors the walker's `total = 0.0` start
-    /// (the explicit `acc` accumulator), so a signed-zero product collapses to
-    /// `+0.0` exactly as `total += prod` does. Proven `to_bits`-identical on
-    /// `v`/`g`/`h` across `K ∈ {2,3,4,9}`, 5000 random inputs each (incl.
-    /// zeroed / sign-varied stacks). The order-≤2 walker partitions are:
-    ///   `g[i]`   = `f′·u_i`                   (single block `{i}`)
-    ///   `h[i][j]` = `f′·u_ij + (f″·u_i)·u_j`  (blocks `{ij}` then `{i}{j}`),
-    /// with `f′ = d[1]`, `f″ = d[2]`, `u_* = self.{g,h}`.
+    /// [`crate::jet_scalar::Order2`], `OneSeed` and `TwoSeed` all compose through
+    /// this function.
+    /// Each sum starts at `0.0`, so a signed-zero product collapses to `+0.0`.
     pub fn compose_unary(&self, d: [f64; 3]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -648,32 +458,6 @@ impl<const K: usize> Tower2<K> {
     /// √self. Caller guarantees positivity.
     pub fn sqrt(&self) -> Self {
         self.compose_unary(sqrt_derivative_stack(self.v))
-    }
-}
-
-impl<const K: usize> jet_algebra::JetAlgebra<3> for Tower2<K> {
-    #[inline]
-    fn derivative(&self, labels: &[usize]) -> f64 {
-        self.deriv(labels)
-    }
-
-    fn map_derivatives<F>(&self, mut f: F) -> Self
-    where
-        F: FnMut(&[usize]) -> f64,
-    {
-        let mut out = Self::zero();
-        out.v = f(&[]);
-        for i in 0..K {
-            let labels = [i];
-            out.g[i] = f(&labels);
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let labels = [i, j];
-                out.h[i][j] = f(&labels);
-            }
-        }
-        out
     }
 }
 
@@ -770,36 +554,8 @@ impl<const K: usize> Tower3<K> {
         out
     }
 
-    /// Read the (fully symmetric) derivative tensor entry whose differentiation
-    /// axes are `labels` (length 0..=3): value, `g`, `h`, `t3`.
-    #[inline]
-    fn deriv(&self, labels: &[usize]) -> f64 {
-        assert!(
-            labels.len() <= 3,
-            "Tower3 carries at most third-order derivatives"
-        );
-        match labels.len() {
-            0 => self.v,
-            1 => self.g[labels[0]],
-            2 => self.h[labels[0]][labels[1]],
-            _ => self.t3[labels[0]][labels[1]][labels[2]],
-        }
-    }
-
     /// Exact truncated (order ≤ 3) Leibniz product. The `v`/`g`/`h`/`t3`
     /// channels match [`Tower4::mul`] term-for-term.
-    ///
-    /// # Codegen
-    ///
-    /// Straight-line per-entry subset sums instead of the
-    /// `jet_algebra::leibniz_product` walker — the order-≤3 sibling of
-    /// [`Tower4::mul`] (no `t4`). Loop nest unchanged, no unroll over `K`, no
-    /// code bloat; auto-vectorises. BIT-IDENTICAL: terms in the walker's exact
-    /// subset order with an `acc = 0.0` accumulator start (load-bearing for the
-    /// signed-zero leading product on exact-`0.0` jet channels). Proven
-    /// `to_bits`-identical on `v`/`g`/`h`/`t3` across `K ∈ {2,3,4,9}`, 5000
-    /// zero/sign-stressed inputs each (these channel formulas are exactly the
-    /// `g`/`h`/`t3` of the [`Tower4::mul`] oracle, which passes that stress).
     pub fn mul(&self, o: &Self) -> Self {
         let a = self;
         let b = o;
@@ -864,19 +620,6 @@ impl<const K: usize> Tower3<K> {
     /// truncation, not an approximation. The full-order `[f64; 5]` derivative
     /// stacks the families already produce can be passed by slicing their first
     /// four entries.
-    ///
-    /// # Codegen
-    ///
-    /// Order-≤3 Faà di Bruno written as a compact closed form instead of the
-    /// recursive `jet_algebra::faa_di_bruno` walker — the order-≤2 sibling of
-    /// [`Tower4::compose_unary`], one tensor order shallower. The loop nest is
-    /// unchanged (no unroll over `K`, no code bloat: measured on a `Tower3<9>`
-    /// compose-and-read consumer the new form is faster and SMALLER — asm: 71
-    /// walker `bl` calls → 0, 39.5 KiB → 13.9 KiB, +197 NEON `.2d` ops).
-    /// BIT-IDENTICAL: terms in the walker's exact partition order, left-
-    /// associated block products, `acc = 0.0` accumulator start. Proven
-    /// `to_bits`-identical on `v`/`g`/`h`/`t3` across `K ∈ {2,3,4,9}`, 5000
-    /// random inputs each.
     pub fn compose_unary(&self, d: [f64; 4]) -> Self {
         let mut out = Self::zero();
         out.v = d[0];
@@ -896,7 +639,7 @@ impl<const K: usize> Tower3<K> {
         for i in 0..K {
             for j in 0..K {
                 for k in 0..K {
-                    // walker partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
+                    // partitions: {ijk} {ij}{k} {ik}{j} {i}{jk} {i}{j}{k}
                     let mut acc = 0.0;
                     acc += d[1] * self.t3[i][j][k];
                     acc += d[2] * self.h[i][j] * self.g[k];
@@ -930,40 +673,6 @@ impl<const K: usize> Tower3<K> {
                 out.h[i][j] *= s;
                 for k in 0..K {
                     out.t3[i][j][k] *= s;
-                }
-            }
-        }
-        out
-    }
-}
-
-impl<const K: usize> jet_algebra::JetAlgebra<4> for Tower3<K> {
-    #[inline]
-    fn derivative(&self, labels: &[usize]) -> f64 {
-        self.deriv(labels)
-    }
-
-    fn map_derivatives<F>(&self, mut f: F) -> Self
-    where
-        F: FnMut(&[usize]) -> f64,
-    {
-        let mut out = Self::zero();
-        out.v = f(&[]);
-        for i in 0..K {
-            let labels = [i];
-            out.g[i] = f(&labels);
-        }
-        for i in 0..K {
-            for j in 0..K {
-                let labels = [i, j];
-                out.h[i][j] = f(&labels);
-            }
-        }
-        for i in 0..K {
-            for j in 0..K {
-                for k in 0..K {
-                    let labels = [i, j, k];
-                    out.t3[i][j][k] = f(&labels);
                 }
             }
         }
@@ -1609,29 +1318,6 @@ impl<const K: usize> std::ops::Mul<f64> for Tower4<K> {
         self.scale(c)
     }
 }
-
-// ── Implicit-function and moving-boundary seams (#932 flex) ──────────
-//
-// The flexible survival marginal-slope row loss is NOT a free composition
-// of the primaries: it threads an IMPLICIT calibration intercept `a(θ)`
-// solving a constraint `F(a, θ) = 0`, and integrates a density over cells
-// whose edges `z_L(θ), z_R(θ)` MOVE with θ through that intercept. Plain
-// `Tower4` Faà di Bruno cannot express either — so the flex tower was the
-// last hand-written one in the codebase, and the genus of #736-class
-// drift bugs (the (g,w0) deviation-cross third was 3× short for exactly
-// this reason). These two combinators close that gap: once the constraint
-// `F` and the integrand/boundaries are themselves towers, the intercept's
-// derivative tower and the integral's derivative tower come out EXACTLY at
-// every order — there is no order left to hand-code and forget.
-
-// ── The program seam ─────────────────────────────────────────────────
-
-// ── The canonical single-source seam (#932 consolidation) ────────────
-//
-// `RowProgram<K>` is the ONE row-program interface #932 converges every family
-// onto. Its generic `eval<S: JetScalar<K>>` body is the go-forward derivation
-// surface for every calculus channel; `program_*` selects only the derivative
-// representation each consumer needs.
 
 /// The single source of truth #932 asks for: a family's row negative
 /// log-likelihood written ONCE over the generic [`crate::jet_scalar::JetScalar`]
@@ -2346,7 +2032,7 @@ mod tests {
         let g0 = 0.85_f64; // the slope value b (the g-primary IS the slope)
                            // Stand-in intercept tower a(θ): nonzero value, gradient, Hessian in the
                            // two live axes so a_u and a_uv are both exercised. (In production this
-                           // comes from `filtered_implicit_solve_scalar`; here we plant known derivatives.)
+                           // comes from `filtered_implicit_solve_runtime_scalar`; here we plant known derivatives.)
         let mut a = Tower4::<3>::constant(0.45);
         a.g[0] = 0.7;
         a.g[1] = -0.3;
@@ -2404,7 +2090,7 @@ mod tests {
     /// production base path drops (and only adds in the dir twins, causing the
     /// #932 desync). Here `a` is independent (NOT yet substituted with a(θ)),
     /// so `z_aa = 0` and there is no `a_uv` chain — the implicit intercept solve
-    /// (`filtered_implicit_solve_scalar`) introduces that later. Pins the
+    /// (`filtered_implicit_solve_runtime_scalar`) introduces that later. Pins the
     /// constant before the constraint-tower wiring.
     #[test]
     fn crossing_edge_constraint_frame_matches_bare_velocity_constants() {

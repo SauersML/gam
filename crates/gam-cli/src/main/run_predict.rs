@@ -1920,18 +1920,16 @@ pub(crate) fn latent_window_plugin_survival(
     mu: f64,
     sigma: f64,
 ) -> Result<LatentWindowPluginJet, String> {
-    let row = gam::families::survival::lognormal_kernel::LatentSurvivalRow::right_censored(
-        q_entry.exp(),
-        q_exit.exp(),
-        unloaded_mass_entry,
-        unloaded_mass_exit,
-    );
-    let jet = gam::families::survival::lognormal_kernel::LatentSurvivalRowJet::evaluate(
-        quadctx, &row, mu, sigma,
+    let log_survival = gam::families::survival::latent_window_log_survival(
+        quadctx,
+        (q_entry, q_exit),
+        (unloaded_mass_entry, unloaded_mass_exit),
+        mu,
+        sigma,
     )
     .map_err(|e| format!("latent hazard-window prediction failed: {e}"))?;
     Ok(LatentWindowPluginJet {
-        survival: jet.log_lik.exp().clamp(0.0, 1.0),
+        survival: log_survival.exp().clamp(0.0, 1.0),
     })
 }
 

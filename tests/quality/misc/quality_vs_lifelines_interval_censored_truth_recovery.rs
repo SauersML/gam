@@ -50,9 +50,8 @@
 //!
 //! There is no skip path: a missing `lifelines` is a real failure.
 use csv::StringRecord;
-use gam::families::survival::lognormal_kernel::{
-    FrailtyScale, FrailtySpec, HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet,
-};
+use gam::families::survival::latent_window_log_survival;
+use gam::families::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use gam::quadrature::QuadratureContext;
 use gam::test_support::reference::{Column, run_python};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
@@ -66,10 +65,9 @@ use ndarray::{Array1, Array2};
 /// Marginal survival S(t) = K_{0, t}(μ, σ) through the gam kernel, used only to
 /// build the synthetic truth.
 fn marginal_survival(ctx: &QuadratureContext, b_t: f64, mu: f64, sigma: f64) -> f64 {
-    let row = LatentSurvivalRow::right_censored(0.0, b_t, 0.0, 0.0);
-    let jet = LatentSurvivalRowJet::evaluate(ctx, &row, mu, sigma)
-        .expect("right-censored survival mass must evaluate");
-    jet.log_lik.exp()
+    latent_window_log_survival(ctx, (f64::NEG_INFINITY, b_t.ln()), (0.0, 0.0), mu, sigma)
+        .expect("right-censored survival mass must evaluate")
+        .exp()
 }
 
 #[test]
