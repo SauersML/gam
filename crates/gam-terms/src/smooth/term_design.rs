@@ -240,12 +240,8 @@ fn build_planned_term_collection(
     for term in &smooth.terms {
         let columns = smooth_start + term.coeff_range.start..smooth_start + term.coeff_range.end;
         for ActivePenalty { matrix, nullity, info, .. } in &term.active_penalties {
-            let penalty = match &info.kronecker_factors {
-                Some(factors) => {
-                    BlockwisePenalty::kronecker(columns.clone(), matrix.clone(), factors.clone())
-                }
-                None => BlockwisePenalty::new(columns.clone(), matrix.clone()),
-            };
+            let penalty = BlockwisePenalty::new(columns.clone(), matrix.clone())
+                .with_energy_factor(info.energy_factor.clone());
             own(penalty, *nullity, Some(term.name.clone()), info.clone());
         }
     }
