@@ -6,7 +6,7 @@ and re-exported by ``gamfit.errors`` under its public name. The class caught by
 constructs; there is no parallel Python-defined class.
 
 The engine classifies every failure into one ``ErrorCategory``
-(``crates/gam-spec/src/error_category.rs``). The FFI boundary raises a class
+(``crates/gam-problem/src/error_category.rs``). The FFI boundary raises a class
 under the category's base, and the CLI exits with the category's code, so both
 front ends classify a failure identically without reading its message::
 
