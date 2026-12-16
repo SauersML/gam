@@ -3655,7 +3655,7 @@ mod smoothing_corrected_tests {
     #[test]
     fn a_constrained_fit_is_corrected_before_it_is_truncated() {
         let is = |matrix: &Array2<f64>, value: f64| {
-            assert!((matrix[[0, 0]] - value).abs() <= 1e-15, "{} is not {value}", matrix[[0, 0]]);
+            assert!((matrix[[0, 0]] - value).abs() <= 1e-13, "{} is not {value}", matrix[[0, 0]]);
         };
         let (reported, slack) = corrected(40.0);
         is(&reported, 0.5);

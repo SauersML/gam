@@ -6,7 +6,9 @@ use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_model, materialize};
 use gam_models::inference::model::FittedModel;
-use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_models::inference::model_payload_builders::{
+    StandardPayloadInputs, assemble_standard_payload, fit_formula_to_payload,
+};
 use gam_models::inference::saved_summary::saved_model_summary;
 use gam_models::inference::summary_text::render_summary_text;
 use gam_solve::estimate::UnifiedFitResult;
@@ -137,7 +139,15 @@ fn weightless_rows_change_no_statistic_of_the_fit() {
         let FitResult::Standard(result) = fit_model(request).expect("the fit certifies") else {
             panic!("a standard formula gave another kind of fit");
         };
-        result.fit
+        assemble_standard_payload(StandardPayloadInputs {
+            formula: formula.to_string(),
+            dataset: &data,
+            fit_config: &config,
+            result,
+        })
+        .expect("a payload")
+        .fit_result
+        .expect("a standard payload carries its fit")
     };
     let weighted = || (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, y, 1.0]);
     let weightless = (0..ROWS).map(|i| row(i)).map(|[x, z, y]| [x, z, 9.0 - y, 0.0]);
