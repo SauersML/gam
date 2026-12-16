@@ -1,0 +1,31 @@
+name: save-warm-target
+description: >
+  Save this build of main as the target directory warm-target restores for its
+  kind, and delete the one it replaces. Needs actions: write.
+inputs:
+  kind:
+    description: "check or test"
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        git rev-parse HEAD > target/built-at-${{ inputs.kind }}
+        du -sh target
+    - uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: target-${{ inputs.kind }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KIND: ${{ inputs.kind }}
+      run: |
+        gh cache list -R "$GITHUB_REPOSITORY" --key "target-$KIND-" --limit 100 --json id,key |
+          jq -r --arg sha "$GITHUB_SHA" '.[] | select(.key | endswith($sha) | not) | .id' |
+          xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
