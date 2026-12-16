@@ -214,7 +214,7 @@ fn cylinder_tensor_via_te_formula_scales_and_seam_wraps() {
     // coverage above isolates basis hot loops; this full REML path is kept
     // small so debug test runs remain practical.
     use csv::StringRecord;
-    use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+    use gam::{FitResult, encode_recordswith_inferred_schema, fit_from_formula};
     use std::f64::consts::TAU;
     let n: usize = 100;
     let headers = vec!["theta".to_string(), "h".to_string(), "y".to_string()];

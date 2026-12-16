@@ -189,10 +189,5 @@ fn ds_predict_eta(
     fit: &gam::StandardFitResult,
     x: &[f64],
 ) -> Vec<f64> {
-    use gam::matrix::LinearOperator;
-    use gam::smooth::build_term_collection_design;
-    use ndarray::Array2;
-    let col = ds.column_map();
-    let x_idx = col["x"];
-    eta_at(fit, ds.headers.len(), &[(x_idx, x)])
+    eta_at(fit, ds.headers.len(), &[(ds.column_map()["x"], x)])
 }

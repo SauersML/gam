@@ -66,7 +66,8 @@ fn grouped(
 /// block with a λ of its own, which says nothing about the level smooths.
 fn smooth_lambdas(fit: &StandardFitResult) -> usize {
     let design = &fit.design;
-    let smooth = design.smooth.terms.iter().map(|term| term.active_penalties.len()).sum();
+    let smooth: usize =
+        design.smooth.terms.iter().map(|term| term.active_penalties.len()).sum();
     assert_eq!(
         fit.fit.lambdas.len(),
         design.leading_penalty_blocks_before_smooth() + smooth,

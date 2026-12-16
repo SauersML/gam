@@ -34,7 +34,7 @@
 //!    the predict surfaces' shared request a row far off the web must get the
 //!    wider band.
 
-use crate::common::{eta_at, fit_standard};
+use crate::common::fit_standard;
 use csv::StringRecord;
 use gam::basis::{CenterStrategy, MeasureJetIdentifiability};
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;

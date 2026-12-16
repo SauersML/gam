@@ -160,7 +160,8 @@ fn fit_at_anchor(
         ),
     )
     .expect("write fit-request document");
-    cli_fit(train_path, "--request", &[&request_path], &model_path);
+    let request = request_path.to_str().expect("UTF-8 path");
+    cli_fit(train_path, "--request", &[request], &model_path);
 
     let model = FittedModel::load_from_path(&model_path).expect("load saved survival model");
     // The unified coefficient vector, which the transformation family carries
