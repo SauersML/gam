@@ -5,7 +5,9 @@
   with more columns, and then kept its first fit. An `s(x)` now reads from the finished fit whether
   the next size would have the better criterion, and a `te(x, z)` splits a margin only when the
   residuals follow the columns this would add. Whether a larger basis is kept is decided by the
-  refit's criterion, as before.
+  refit's criterion, as before. A `te(x, z)` can therefore end with a smaller basis than before, and
+  its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three simulated data sets of
+  3,000 rows, with no larger error against the truth.
 
 - **The summary of a survival location-scale fit gives p-values for its smooth terms** (gam#3568).
   They were missing before. A coefficient that the fit holds at a bound now counts as fixed in the
@@ -43,6 +45,9 @@
 - **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
   for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
   word. Fits that run at the same time in one process still share the setting of the latest.
+
+- **Two parts of the Rust crates that no fit called are gone**: the mixed-precision device solve
+  `gam_gpu::solver::cholesky_solve_only_gpu`, and `gam_linalg::gaussian_weighted_ridge_backward`.
 
 - **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
   to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
