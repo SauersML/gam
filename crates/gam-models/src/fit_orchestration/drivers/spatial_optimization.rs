@@ -5112,13 +5112,6 @@ impl<'d> ExactJointDesignCache<'d> {
         }
     }
 
-    /// Revoke objective values when the row measure changes while retaining
-    /// the realized design at the current theta.
-    fn invalidate_objective_memo(&mut self) {
-        self.last_cost = None;
-        self.last_eval = None;
-    }
-
     fn specs(&self) -> Vec<&TermCollectionSpec> {
         self.realizers.iter().map(|r| r.spec()).collect()
     }
