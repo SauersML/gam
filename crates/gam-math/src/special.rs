@@ -917,9 +917,7 @@ fn certify_legendre_rule(n: usize, roots: &[DoubleDouble]) -> CertifiedGaussLege
 // weight evaluation is built from. Each is written so that its result is
 // accurate in the regime where the naive formula cancels (small arguments,
 // probabilities near the boundary) and so that no branch forms an intermediate
-// that overflows before the final, representable value. They are consumed by
-// the CPU PIRLS deviance path and by the host reference of the device PIRLS
-// row kernels; the two used to carry byte-identical private copies (#2470).
+// that overflows before the final, representable value (#2470).
 // ---------------------------------------------------------------------------
 
 /// `softplus(x) = ln(1 + e^x)`, evaluated as `max(x, 0) + ln(1 + e^{-|x|})`
