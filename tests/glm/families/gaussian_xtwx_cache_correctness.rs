@@ -38,6 +38,7 @@ fn stored_products_and_rows_give_the_penalized_solution() {
         xtwx_orig: x.t().dot(&weighted),
         xtwy_orig: weighted.t().dot(&centered),
         centered_weighted_y_sq: (&weights * &centered).dot(&centered),
+        reference: None,
         row_prediction_is_stale: false,
         xtwx_sparse_orig: None,
         frozen_rows: None,

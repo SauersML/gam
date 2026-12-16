@@ -150,9 +150,7 @@ impl<'a> WorkingRowRule<'a> {
                 [w, c, d, e]
             }
             Self::Identity { inv_phi } => [prior_weight * inv_phi, 0.0, 0.0, 0.0],
-            Self::LogLink(rule) => {
-                rule.observed_information(y, crate::mixture_link::log_link_solver_exp(eta)?, prior_weight)
-            }
+            Self::LogLink(rule) => rule.observed_information(y, eta, prior_weight),
             Self::Generic { cell, phi } => cell.observed_row(*phi, row, y, eta, prior_weight)?,
             Self::BetaLogit { phi } => {
                 beta_logit_observed_information(y, eta, *phi).map(|value| prior_weight * value)
