@@ -2057,15 +2057,18 @@ fn select_thin_plate_knot_rows(
         }
         distance2
     };
+    let place_cmp = |i: usize, j: usize| {
+        (0..d)
+            .map(|c| data[[i, c]].total_cmp(&data[[j, c]]))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
     // Reduce an already-`O(1)`-tied candidate list to the rows attaining the
     // lexicographically least sorted support-distance profile. The `O(n log n)`
-    // key is built once per candidate and serves both the choice and the class
-    // filter; a lone candidate — the common case, and every case on data without
-    // an exact symmetry — builds none at all. See
-    // [`crate::basis::invariant_tie_break`] for why this is the same total
-    // preorder the two-profile comparator scan applied.
+    // key is built once per distinct place among several, and not at all on data
+    // without an exact symmetry (see [`crate::basis::invariant_tie_break`]).
     let resolve_profile_tie = |tied: &[usize], builds: &mut usize| -> Vec<usize> {
-        resolve_sorted_profile_tie(n, tied, &pair_dist2, &mut |built: usize| *builds += built)
+        resolve_sorted_profile_tie(n, tied, &place_cmp, &pair_dist2, &mut |built: usize| *builds += built)
     };
 
     let distinct_orbit = |candidates: &[usize], already_selected: &[usize]| -> Vec<usize> {
