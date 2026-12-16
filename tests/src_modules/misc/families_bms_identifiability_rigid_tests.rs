@@ -122,9 +122,7 @@ fn default_test_family() -> BernoulliMarginalSlopeFamily {
         cell_moment_lru: Arc::new(exact_kernel::CellMomentLruCache::new(1024)),
         cell_moment_cache_stats: Arc::new(exact_kernel::CellMomentCacheStats::default()),
         intercept_warm_starts: None,
-        auto_subsample_phase_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         outer_start_levels: None,
-        auto_subsample_last_rho: Arc::new(std::sync::Mutex::new(None)),
     }
 }
 
