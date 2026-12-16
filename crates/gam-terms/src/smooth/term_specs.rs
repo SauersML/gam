@@ -849,7 +849,9 @@ pub fn collection_linear_constraints(
     let bounds: Vec<_> = linear_terms.iter().map(LinearTermSpec::bound_rows).collect();
     LinearInequalityConstraints::embed_blocks(
         width,
-        (bounds.iter().enumerate())
+        bounds
+            .iter()
+            .enumerate()
             .filter_map(|(index, rows)| Some((first_linear + index, rows.as_ref()?)))
             .chain(smooth.terms.iter().filter_map(|term| {
                 Some((
