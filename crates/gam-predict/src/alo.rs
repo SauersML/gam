@@ -936,7 +936,7 @@ mod tests {
         let alo = replay(&model);
         assert_eq!(alo.coordinate_names, ["q-entry", "q-exit", "qdot-exit", "q-right", "mu"]);
         let variances = |alo: &SavedModelAloDiagnostics| {
-            alo.diagnostics.predictive_variance.iter().map(Array1::sum).sum::<f64>()
+            alo.diagnostics.predictive_variance.iter().map(|row| row.sum()).sum::<f64>()
         };
         let (truncated, ambient) = (variances(&reported), variances(&alo));
         assert!(0.0 < truncated && truncated < ambient, "{truncated} of {ambient}");

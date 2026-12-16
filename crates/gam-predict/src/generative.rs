@@ -398,8 +398,7 @@ mod tests {
             data.schema.clone(),
             data.headers.clone(),
             data.feature_ranges(),
-        )
-        .expect("payload");
+        );
         payload.weight_column = Some("w".to_string());
         let model = FittedModel::from_payload(payload);
 

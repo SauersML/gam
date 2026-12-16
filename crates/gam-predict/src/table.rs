@@ -182,7 +182,7 @@ pub fn predict_table(
         let point = |row: usize| -> Vec<f64> {
             columns.iter().map(|&j| table.values[[row, j]]).collect()
         };
-        return residual_cascade_prediction(fit, rows, point, weights.as_ref(), options);
+        return residual_cascade_prediction(&fit, rows, point, weights.as_ref(), options);
     }
 
     let fit = saved_fit_result(model)?;

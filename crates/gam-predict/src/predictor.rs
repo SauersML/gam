@@ -213,7 +213,7 @@ pub(crate) fn law_moments(
     posterior: &EtaPosterior<'_>,
 ) -> Result<MeanMoments, EstimationError> {
     let probability = matches!(
-        law.family().response,
+        law.spec.response,
         ResponseFamily::Binomial | ResponseFamily::Beta { .. } | ResponseFamily::RoystonParmar
     );
     let normal = |eta: f64, error: f64| {
@@ -345,8 +345,8 @@ pub fn with_posterior<T>(
     read: impl FnOnce(&Posterior<'_>) -> T,
 ) -> Result<T, EstimationError> {
     let law = predictor.law();
-    let (spec, width) = (law.family(), predictor.coefficients());
-    let label = format!("{} prediction", law.name());
+    let (spec, width) = (&law.spec, predictor.coefficients());
+    let label = format!("{} prediction", spec.name());
     let integrates = spec.has_curved_mean();
     let shift = fit.posterior_shift()?;
     let conditional = InferenceCovarianceMode::Conditional;
@@ -389,7 +389,7 @@ pub fn with_posterior<T>(
             Ok::<_, EstimationError>(Bands {
                 request,
                 reference: IntervalReference::of_fit(fit)?,
-                domain: EtaDomain::of_spec(&spec)?,
+                domain: EtaDomain::of_spec(spec)?,
             })
         })
         .transpose()?;
@@ -565,7 +565,7 @@ impl Posterior<'_> {
         moments: &MeanMoments,
         weights: Option<ArrayView1<'_, f64>>,
     ) -> Result<Option<ObservationBand>, EstimationError> {
-        let response = self.law.family().response;
+        let response = &self.law.spec.response;
         let variance = match self.predictor.fitted_scale() {
             // The noise integrates the posterior behind `moments`, so that both terms of the law of
             // total variance are one law's (gam#4326).
@@ -573,13 +573,13 @@ impl Posterior<'_> {
                 let noise = scale.scale_moments(posterior.input, posterior.covariance)?;
                 Some(noise.square + &moments.variance)
             }
-            None => fresh_response_variance(&response, moments, self.fit, weights)?,
+            None => fresh_response_variance(response, moments, self.fit, weights)?,
         };
         let Some(variance) = variance else {
             return Ok(None);
         };
         observation_band(
-            &response,
+            response,
             moments,
             &variance,
             weights.filter(|_| self.fit.artifacts.binomial_trial_counts),
@@ -719,7 +719,7 @@ mod tests {
             let family = LikelihoodSpec::poisson_log();
             let found = predict(array![[1.0], [1.0]], &family, &fit, bands, terms);
             let mean = found.expect("a prediction").mean;
-            for (mean, variance) in mean.iter().zip([0.16, 0.25]) {
+            for (mean, variance) in mean.iter().zip([0.16_f64, 0.25]) {
                 assert!((mean / (0.5 + 0.5 * variance).exp() - 1.0_f64).abs() < 1e-12, "{mean}");
             }
         }

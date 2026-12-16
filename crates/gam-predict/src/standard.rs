@@ -136,9 +136,9 @@ impl Predictor for StandardPredictor {
     ) -> Result<MeanMoments, EstimationError> {
         let mut moments = law_moments(&self.law, posterior)?;
         if let Some(covariance) = &self.link_covariance {
-            let link = self.law.family().link;
+            let link = &self.law.spec.link;
             for (variance, &eta) in moments.variance.iter_mut().zip(posterior.eta) {
-                let gradient = link_parameter_gradient(&link, eta)?;
+                let gradient = link_parameter_gradient(link, eta)?;
                 if covariance.dim() != (gradient.len(), gradient.len()) {
                     return Err(EstimationError::InvalidInput(format!(
                         "the covariance of {} fitted link parameters is {:?}",
