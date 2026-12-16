@@ -704,6 +704,7 @@ _NATIVE = {
     "PyInt": ("int", "int"),
     "PyBool": ("bool", "bool"),
     "PyType": ("type", "type"),
+    "Numbers": ("ArrayLike", "ArrayLike"),
 }
 
 
@@ -894,7 +895,7 @@ from collections.abc import Sequence
 from typing import Any, ClassVar, final
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 '''
 
 PROTOCOL_HEADER = '''\
@@ -914,7 +915,7 @@ from collections.abc import Sequence
 from typing import Any, Protocol
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from . import _rust
 '''

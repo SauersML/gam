@@ -1577,21 +1577,12 @@ fn dataset_from_xy_arrays(
     y: ArrayView2<'_, f64>,
     formula: &str,
 ) -> Result<EncodedDataset, String> {
-    if x.nrows() == 0 || y.nrows() == 0 {
-        return Err("array data cannot be empty".to_string());
-    }
     if x.nrows() != y.nrows() {
         return Err(format!(
             "X/Y row mismatch: X has {} rows but Y has {} rows",
             x.nrows(),
             y.nrows()
         ));
-    }
-    if x.ncols() == 0 {
-        return Err("X must have at least one column".to_string());
-    }
-    if y.ncols() == 0 {
-        return Err("Y must have at least one column".to_string());
     }
     let response_name = response_column_name(formula).unwrap_or_else(|| "y".to_string());
     let mut headers = Vec::<String>::with_capacity(y.ncols() + x.ncols());
@@ -2010,22 +2001,8 @@ fn smoothness_penalty_impl(
 }
 
 #[cfg(test)]
-mod batch_tests {
+mod prediction_column_tests {
     use super::*;
-    use ndarray::{array, s};
-
-    fn assert_close(lhs: ArrayView2<'_, f64>, rhs: ArrayView2<'_, f64>, tol: f64) {
-        assert_eq!(lhs.dim(), rhs.dim());
-        for ((i, j), value) in lhs.indexed_iter() {
-            let diff = (*value - rhs[[i, j]]).abs();
-            assert!(
-                diff <= tol,
-                "matrix mismatch at ({i}, {j}): lhs={}, rhs={}, diff={diff}",
-                value,
-                rhs[[i, j]]
-            );
-        }
-    }
 
     #[test]
     fn ordered_prediction_columns_places_noise_scale_after_mean_columns() {

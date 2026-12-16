@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import gamfit.errors
-from gamfit._api import gaussian_reml_fit
+from gamfit.reml import gaussian_reml_fit
 
 
 def _second_difference_penalty(p: int) -> np.ndarray:

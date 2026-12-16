@@ -29,7 +29,7 @@ def block_problem():
     y = np.sin(4 * x) + 0.5 * z**2 + 0.15 * rng.normal(size=60)
     weights = rng.uniform(0.5, 2.0, size=60)
     args = ([first, second], [s_first, s_second], y)
-    base = gamfit.reml.gaussian_reml_fit_blocks_forward(*args, weights=weights)
+    base = gamfit.reml.gaussian_reml_fit_blocks(*args, weights=weights)
     return args, weights, base
 
 
@@ -40,15 +40,15 @@ def test_block_reml_response_perturbation_is_continuous(block_problem, row, sign
     (designs, penalties, y), weights, base = block_problem
     shifted = y.copy()
     shifted[row] += sign * 1e-6
-    fit = gamfit.reml.gaussian_reml_fit_blocks_forward(designs, penalties, shifted, weights=weights)
+    fit = gamfit.reml.gaussian_reml_fit_blocks(designs, penalties, shifted, weights=weights)
     assert np.max(np.abs(np.asarray(fit["fitted"]) - np.asarray(base["fitted"]))) < 1e-4
 
 
 @pytest.mark.parametrize("initial_rho", [5.0, 10.0, 15.0, 20.0, 25.0, 28.0, 30.0, 32.0, 35.0, 40.0])
 def test_block_reml_initial_strength_does_not_change_the_fit(block_problem, initial_rho):
     args, weights, base = block_problem
-    fit = gamfit.reml.gaussian_reml_fit_blocks_forward(
-        *args, weights=weights, init_rhos=np.array([-7.37, initial_rho])
+    fit = gamfit.reml.gaussian_reml_fit_blocks(
+        *args, weights=weights, init_lambdas=np.exp([-7.37, initial_rho])
     )
     assert np.max(np.abs(np.asarray(fit["fitted"]) - np.asarray(base["fitted"]))) < 1e-4
 
@@ -60,7 +60,7 @@ def constrained_problem():
     design, penalty = spline_block(t)
     y = np.sin(5 * t) + 0.2 * rng.normal(size=50)
     weights = rng.uniform(0.5, 2.0, size=50)
-    free = gamfit.reml.gaussian_reml_fit_with_constraints_forward(design, y, penalty, weights=weights)
+    free = gamfit.reml.gaussian_reml_fit(design, y, penalty, weights=weights)
     return design, penalty, y, weights, np.asarray(free["coefficients"]).ravel()
 
 
@@ -72,15 +72,14 @@ def test_binding_constraint_with_derivative_penalty(constrained_problem, column,
     a = np.zeros((1, design.shape[1]))
     a[0, column] = sign
     b = np.array([sign * free[column] + 0.3])
-    kwargs = dict(weights=weights, a_inequality=a, b_inequality=b)
-    fit = gamfit.reml.gaussian_reml_fit_with_constraints_forward(design, y, penalty, **kwargs)
+    fit = gamfit.reml.gaussian_reml_fit_constrained(design, y, penalty, a, b, weights=weights)
     beta = np.asarray(fit["coefficients"]).ravel()
     assert np.isfinite(beta).all()
     assert np.all(a @ beta >= b - 1e-8)
     np.testing.assert_array_equal(fit["active_indices"], [0])
     np.testing.assert_allclose(a @ beta, b, atol=1e-8, rtol=0)
-    perturbed = gamfit.reml.gaussian_reml_fit_with_constraints_forward(
-        design, y, penalty + 1e-10 * np.eye(penalty.shape[0]), **kwargs
+    perturbed = gamfit.reml.gaussian_reml_fit_constrained(
+        design, y, penalty + 1e-10 * np.eye(penalty.shape[0]), a, b, weights=weights
     )
     np.testing.assert_allclose(fit["fitted"], perturbed["fitted"], atol=1e-3, rtol=0)
 
@@ -126,18 +125,3 @@ def test_firth_preserves_fittability_of_the_plain_binomial_model(seed):
         predicted = np.asarray(fit.predict(data, return_type="pandas")["posterior_mean"])
         assert np.isfinite(predicted).all()
         assert np.corrcoef(predicted, probability)[0, 1] > 0.80
-
-
-def test_cached_adjoint_cannot_drop_an_identity_penalty_mode():
-    t = np.linspace(0.1, 0.9, 12)
-    powers = np.arange(5)
-    x = t[:, None] ** powers * 10.0 ** -powers
-    y = np.sin(9 * t)[:, None]
-    penalty = np.eye(5)
-    fit = gamfit.reml.gaussian_reml_fit(x, y, penalty)
-    assert fit["cache_penalty_rank"] == 5
-    corrupted = dict(fit, cache_penalty_rank=4, cache_nullity=1)
-    with pytest.raises(gamfit.errors.GamfitError, match="null modes must be exactly zero"):
-        gamfit.reml.gaussian_reml_fit_backward(
-            x, y, penalty, grad_reml_score=1.0, forward_state=corrupted
-        )

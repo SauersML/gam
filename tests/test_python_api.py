@@ -1012,105 +1012,6 @@ def test_periodic_spline_curve_basis_is_periodic_and_partitions_unity() -> None:
     assert np.allclose(penalty @ ones, 0.0, atol=1e-10)
 
 
-def test_constrained_reml_backward_envelope_at_interior_cert() -> None:
-    """At an interior cert (the shape constraint is not binding under the
-    data), the constrained Gaussian REML backward must produce gradients
-    that match the unconstrained ``gaussian_reml_fit_backward`` to
-    round-off — both invoke the same envelope-theorem identity in p-space.
-    """
-    from gamfit.reml import (
-        gaussian_reml_fit,
-        gaussian_reml_fit_backward,
-        gaussian_reml_fit_with_constraints_backward,
-        gaussian_reml_fit_with_constraints_forward,
-    )
-
-    rng = np.random.default_rng(7)
-    n = 60
-    p = 8
-    x_np = np.asarray(rng.standard_normal((n, p)), dtype=np.float64)
-    # Truth is a clean linear function so the unpenalised fit is already
-    # monotone-friendly in the coefficient direction — but the constraint
-    # we use here is purely synthetic and never binds under any β̂.
-    beta_true = np.linspace(-0.4, 0.6, p)
-    y_np = (x_np @ beta_true + 0.05 * rng.standard_normal(n)).reshape(-1, 1)
-    # A penalty that is a small ridge so the system is well-conditioned.
-    penalty_np = np.eye(p)
-    a_np = np.zeros((1, p))
-    b_np = -np.ones(1)
-
-    out_fwd = gaussian_reml_fit_with_constraints_forward(
-        x_np,
-        y_np,
-        penalty_np,
-        a_inequality=a_np,
-        b_inequality=b_np,
-    )
-    active_for_backward = np.asarray(out_fwd["active_indices"], dtype=np.uint64)
-    assert active_for_backward.size == 0
-
-    # Pick a downstream loss with non-trivial gradient on every output.
-    grad_coef = np.ones((p, 1)) * 0.7
-    grad_fitted = np.ones((n, 1)) * 0.3
-    grad_lambda = 0.4
-    grad_reml_score = 0.2
-    grad_edf = 0.1
-
-    cstr_grads = gaussian_reml_fit_with_constraints_backward(
-        x_np,
-        y_np,
-        penalty_np,
-        a_inequality=a_np,
-        b_inequality=b_np,
-        log_lambda_at_optimum=out_fwd["log_lambda"],
-        coefficients_at_optimum=out_fwd["coefficients"],
-        fitted_at_optimum=out_fwd["fitted"],
-        active_indices=active_for_backward,
-        grad_coefficients=grad_coef,
-        grad_fitted=grad_fitted,
-        grad_lambda=grad_lambda,
-        grad_reml_score=grad_reml_score,
-        grad_edf=grad_edf,
-    )
-
-    # Compare against the unconstrained backward at the same upstreams.
-    # Both paths should land at (essentially) the same λ̂ because the
-    # constraint is not binding.
-    unc_fit = gaussian_reml_fit(x_np, y_np, penalty_np)
-    assert abs(unc_fit["lambda"] - out_fwd["lambda"]) <= 1e-4 * max(
-        1.0, unc_fit["lambda"]
-    ), (
-        "unconstrained vs constrained λ̂ should agree at an interior cert; "
-        f"got {unc_fit['lambda']} vs {out_fwd['lambda']}"
-    )
-    unc_grads = gaussian_reml_fit_backward(
-        x_np,
-        y_np,
-        penalty_np,
-        grad_lambda=grad_lambda,
-        grad_coefficients=grad_coef,
-        grad_fitted=grad_fitted,
-        grad_reml_score=grad_reml_score,
-        grad_edf=grad_edf,
-    )
-
-    for key in ("grad_x", "grad_y", "grad_penalty"):
-        c = np.asarray(cstr_grads[key], dtype=np.float64)
-        u = np.asarray(unc_grads[key], dtype=np.float64)
-        assert c.shape == u.shape, f"{key} shape mismatch: {c.shape} vs {u.shape}"
-        diff = np.abs(c - u).max()
-        scale = max(1.0, float(np.abs(u).max()))
-        # Both paths run the same closed-form Gaussian REML; the only
-        # source of slop is the inner solver landing at slightly
-        # different λ̂s for the (unbinding) constrained vs unconstrained
-        # problems. A few ULPs of REML-criterion difference produces
-        # ~1e-6-relative gradient differences here.
-        assert diff <= 1e-5 * scale, (
-            f"{key} disagrees between constrained and unconstrained REML "
-            f"backward at interior cert: max|Δ|={diff:.3e}, scale={scale:.3e}"
-        )
-
-
 def test_partial_dependence_and_variance_share() -> None:
     """partial_dependence + variance_share on a multi-term GAM (smoke test)."""
     rng = np.random.default_rng(20260522)
@@ -1236,58 +1137,7 @@ def test_periodic_spline_curve_basis_constant_nullspace_and_shapes() -> None:
     np.testing.assert_allclose(penalty @ ones, 0.0, atol=1e-10)
 
 
-def test_gaussian_reml_fit_blocks_forward_recovers_per_smooth_lambda_numpy() -> None:
-    """Direct (numpy) call to gaussian_reml_fit_blocks_forward — λ vector
-    has matching length, λ > 0, EDFs finite, fitted matches design shape."""
-    rng = np.random.default_rng(20260522)
-    n = 60
-    p_per = 5
-    x1 = rng.standard_normal((n, p_per))
-    x2 = rng.standard_normal((n, p_per))
-    s1 = np.eye(p_per)
-    s2 = np.eye(p_per)
-    y = rng.standard_normal((n, 1))
-
-    out = gamfit.reml.gaussian_reml_fit_blocks_forward([x1, x2], [s1, s2], y)
-    assert "lambdas" in out and out["lambdas"].shape == (2,)
-    assert np.all(np.isfinite(out["lambdas"]))
-    assert np.all(out["lambdas"] > 0.0)
-    assert "edf" in out and out["edf"].shape == (2,)
-    assert "fitted" in out and out["fitted"].shape == (n, 1)
-    assert "coefficients" in out and out["coefficients"].shape[0] == 2 * p_per
-
-
-def test_gaussian_reml_fit_blocks_backward_returns_finite_grads_numpy() -> None:
-    """Direct (numpy) call to gaussian_reml_fit_blocks_backward — gradients
-    have correct shapes and are finite given a unit grad_fitted seed."""
-    rng = np.random.default_rng(2026052200)
-    n = 24
-    p_per = 4
-    x1 = rng.standard_normal((n, p_per))
-    x2 = rng.standard_normal((n, p_per))
-    s1 = np.eye(p_per)
-    s2 = np.eye(p_per)
-    y = rng.standard_normal((n, 1))
-    fwd = gamfit.reml.gaussian_reml_fit_blocks_forward([x1, x2], [s1, s2], y)
-    log_lam = np.log(np.maximum(fwd["lambdas"], 1e-12))
-    grad_fitted = np.ones((n, 1), dtype=float)
-    back = gamfit.reml.gaussian_reml_fit_blocks_backward(
-        [x1, x2], [s1, s2], y, log_lam,
-        grad_fitted=grad_fitted,
-    )
-    for k in ("grad_designs", "grad_penalties", "grad_y"):
-        assert k in back, f"missing key {k!r} in backward result"
-    assert len(back["grad_designs"]) == 2
-    assert len(back["grad_penalties"]) == 2
-    assert back["grad_designs"][0].shape == (n, p_per)
-    assert back["grad_designs"][1].shape == (n, p_per)
-    assert back["grad_penalties"][0].shape == (p_per, p_per)
-    assert back["grad_y"].shape == (n, 1)
-    for arr in (*back["grad_designs"], *back["grad_penalties"], back["grad_y"]):
-        assert np.all(np.isfinite(arr)), "non-finite entries in backward result"
-
-
-def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> None:
+def test_a_monotone_smooth_does_not_decrease() -> None:
     """High-level monotone constraint yields non-decreasing fitted values."""
     rng = np.random.default_rng(202605221)
     n = 120
@@ -1310,7 +1160,7 @@ def test_gaussian_reml_fit_with_constraints_forward_monotone_on_x_squared() -> N
     "kind",
     ["monotone_increasing", "monotone_decreasing", "convex", "concave"],
 )
-def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None:
+def test_every_shape_constraint_fits_data_that_bind_it(kind: str) -> None:
     """Regression for #376.
 
     All four documented univariate shape-constraint kinds — not just
@@ -1383,23 +1233,6 @@ def test_gaussian_reml_fit_all_shape_constraints_do_not_panic(kind: str) -> None
             assert (second <= gtol).all(), (
                 f"concave violated; max second-diff={second.max()}"
             )
-
-
-def test_gaussian_reml_fit_with_constraints_forward_no_constraints_matches_unconstrained() -> None:
-    """With no inequality system (``a_inequality=None``), the constrained
-    REML forward must reproduce the unconstrained Gaussian REML fit."""
-    rng = np.random.default_rng(2026052299)
-    n = 50
-    p = 6
-    x = rng.standard_normal((n, p))
-    y = rng.standard_normal((n, 1))
-    s = np.eye(p)
-
-    a = gamfit.reml.gaussian_reml_fit_with_constraints_forward(x, y, s)
-    b = gamfit.reml.gaussian_reml_fit(x, y, s)
-    fit_a = np.asarray(a["fitted"], dtype=float).reshape(-1)
-    fit_b = np.asarray(b["fitted"], dtype=float).reshape(-1)
-    np.testing.assert_allclose(fit_a, fit_b, rtol=1e-6, atol=1e-8)
 
 
 def test_model_term_blocks_sorted_and_typed() -> None:

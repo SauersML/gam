@@ -35,7 +35,6 @@ from ._tables import (
     normalize_table,
     numpy_table_width,
     restore_output_table,
-    table_columns,
 )
 
 # What a prediction says about its own uncertainty; it travels beside the columns.
@@ -572,13 +571,8 @@ class Model:
         with ``gam predict --covariance-mode``).
         """
         try:
-            rust = rust_module()
-            result = rust.predict_array(
-                self._prediction_model,
-                rust.numeric_matrix_f64(X, "X"),
-                interval,
-                covariance_mode,
-                observation_interval,
+            result = rust_module().predict_array(
+                self._prediction_model, X, interval, covariance_mode, observation_interval
             )
         except Exception as exc:
             raise map_exception(exc) from exc
@@ -1246,12 +1240,8 @@ class Model:
     def design_matrix_array(self, X: Any) -> AffineDesign:
         """Exact fitted affine predictor design for a numeric feature matrix."""
         try:
-            rust = rust_module()
             return _affine_design_from_payload(
-                rust.affine_design_array(
-                    self._prediction_model,
-                    rust.numeric_matrix_f64(X, "X"),
-                )
+                rust_module().affine_design_array(self._prediction_model, X)
             )
         except Exception as exc:
             raise map_exception(exc) from exc
