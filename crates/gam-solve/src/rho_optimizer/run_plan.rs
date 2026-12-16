@@ -1402,6 +1402,24 @@ pub(crate) fn run_outer_with_plan(
                         Arc::clone(&last_objective_error),
                     );
 
+                    // The cubic weight bounds how fast the curvature may change along a step. The
+                    // criterion's terms are rational in `λ`, so in `log λ` their third derivatives
+                    // are of the size of the second ones, and the seed Hessian's norm is that
+                    // weight per e-fold: the first step then follows a negative curvature for at
+                    // most one e-fold. A fixed weight does not grow with the criterion. At
+                    // 100,000 rows it let the first step run 17 e-folds to the bound, onto a tail
+                    // that no local test leaves.
+                    let regularization = config.arc_initial_regularization.or_else(|| {
+                        seed_hessian
+                            .as_ref()
+                            .map(|h| {
+                                h.rows()
+                                    .into_iter()
+                                    .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
+                                    .fold(0.0, f64::max)
+                            })
+                            .filter(|norm| norm.is_finite() && *norm > 0.0)
+                    });
                     let initial_sample = SecondOrderSample {
                         value: seed_eval.cost,
                         gradient: seed_eval.gradient,
@@ -1414,7 +1432,7 @@ pub(crate) fn run_outer_with_plan(
                         .with_gradient_tolerance(grad_tol)
                         .with_max_iterations(max_iter)
                         .with_initial_sample(seed.clone(), initial_sample);
-                    if let Some(sigma) = config.arc_initial_regularization {
+                    if let Some(sigma) = regularization {
                         optimizer = optimizer.with_initial_regularization(sigma);
                     }
                     // Same reason as the matrix-free route above: the census
