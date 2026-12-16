@@ -1,24 +1,15 @@
-//! What every posterior sampler shares: its configuration, its result, the mixing
-//! diagnostics and the burn-in they end. Also the NUTS run over the smoothing
-//! parameters, and the block-local quadrature that corrects the Laplace marginal
-//! likelihood.
+//! What every posterior sampler shares: its configuration, its result, and the mixing
+//! that ends its burn-in. Also the block-local quadrature that corrects the Laplace
+//! marginal likelihood.
 
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, fast_ab};
 use gam_linalg::matrix::DesignMatrix;
-use gam_linalg::roundoff::SymmetricAssembly;
 use gam_solve::model_types::InferenceCovarianceMode;
-use general_mcmc::generic_hmc::HamiltonianTarget;
-pub use general_mcmc::generic_nuts::NUTSMassMatrixConfig;
-use general_mcmc::generic_nuts::{GenericNUTS, MixingTargets};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
-use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-
-use crate::mixing::worst_rhat_and_ess;
-use crate::truncated_gaussian::standard_normal;
 
 /// Typed error variants for the HMC / NUTS sampling module.
 ///
@@ -56,118 +47,6 @@ impl From<HmcError> for String {
     fn from(err: HmcError) -> String {
         err.to_string()
     }
-}
-
-/// Solve L^T * X = I where L is lower triangular.
-///
-/// Returns X = L^{-T} (the inverse transpose of L).
-///
-/// `l` is a strict Cholesky factor, so every pivot is positive and finite and
-/// divides without a guard: its caller factors a certified SPD Hessian, and a
-/// non-positive pivot is refused by that factorization, never absorbed here.
-///
-/// This is the correct way to compute the whitening transform matrix:
-/// Given H = L L^T (Cholesky), we need W where W W^T = H^{-1}
-/// Since H^{-1} = L^{-T} L^{-1}, we have W = L^{-T}.
-///
-/// Implementation strategy (math-equivalent to back-substitution on L^T):
-/// We compute L^{-1} column-wise via forward substitution on L, then the
-/// result is `L^{-1}` transposed. Forward-substituting column `c` of L^{-1}
-/// uses `L`'s rows (which are contiguous in row-major `Array2`), giving
-/// stride-1 inner loops instead of the strided `l[[j, i]]` (column-major
-/// access pattern) and double-indexed writes of the original. We also
-/// exploit the triangular structure of `L^{-1}` (entries above the diagonal
-/// are zero), skipping ~half of the inner work compared to the previous
-/// version which traversed `i = (0..dim).rev()` for every column.
-///
-/// Total cost: ~dim^3 / 6 multiply-adds (down from dim^3 / 2), with all
-/// inner loops on contiguous slices.
-fn solve_upper_triangular_transpose(l: &Array2<f64>, dim: usize) -> Array2<f64> {
-    let mut result = Array2::<f64>::zeros((dim, dim));
-    if dim == 0 {
-        return result;
-    }
-
-    // Pull contiguous row slice access from L (row-major standard layout).
-    // Falls back to a one-time owned copy if `l` is not standard-layout
-    // (e.g. a transposed view); both branches feed the same inner loop.
-    let l_owned;
-    let l_rows: &[f64] = if let Some(s) = l.as_slice() {
-        s
-    } else {
-        l_owned = l.to_owned();
-        l_owned
-            .as_slice()
-            .expect("owned standard-layout Array2 has contiguous storage")
-    };
-
-    // Scratch column for L^{-1}[:, col]; reused across columns.
-    let mut y = vec![0.0_f64; dim];
-
-    for col in 0..dim {
-        // Forward-substitute L * y = e_col. y[i] = 0 for i < col.
-        // Diagonal term:
-        let d_col = l_rows[col * dim + col];
-        y[col] = 1.0 / d_col;
-
-        // Below-diagonal entries: y[i] = -(sum_{j=col..i} L[i,j] * y[j]) / L[i,i].
-        // Each inner loop is a stride-1 dot product on row `i` of L (contiguous).
-        for i in (col + 1)..dim {
-            let row_off = i * dim;
-            let l_row = &l_rows[row_off + col..row_off + i];
-            let y_seg = &y[col..i];
-            // Both operands are contiguous slices of equal length; the loop
-            // is a straight-line stride-1 reduction the optimizer can
-            // auto-vectorize.
-            let mut sum = 0.0_f64;
-            for k in 0..l_row.len() {
-                sum += l_row[k] * y_seg[k];
-            }
-            y[i] = -sum / l_rows[row_off + i];
-        }
-
-        // Write the column into result transposed: result[col, i] = y[i] for i >= col.
-        // result[i, col] is left at zero for i < col (upper-triangular L^{-T}).
-        // That matches `result[col, i]` filling row `col` from column `col` rightward.
-        let res_row_start = col * dim + col;
-        let res_row = &mut result.as_slice_mut().expect("owned Array2 contiguous")
-            [res_row_start..res_row_start + (dim - col)];
-        for (k, slot) in res_row.iter_mut().enumerate() {
-            *slot = y[col + k];
-        }
-
-        // Clear scratch positions we wrote, so the next column starts clean above.
-        for slot in &mut y[col..dim] {
-            *slot = 0.0;
-        }
-    }
-
-    result
-}
-
-struct WhiteningTransform {
-    chol: Array2<f64>,
-    chol_t: Array2<f64>,
-}
-
-/// `assembly` is how `hessian` was assembled; it fixes the symmetry band the
-/// SPD certification enforces.
-fn hessian_whitening_transform(
-    hessian: ArrayView2<f64>,
-    assembly: SymmetricAssembly,
-    dim: usize,
-    cholesky_error_prefix: &str,
-) -> Result<WhiteningTransform, String> {
-    let hessian_owned = hessian.to_owned();
-    gam_linalg::utils::certified_spd_factorize(&hessian_owned, assembly, cholesky_error_prefix)
-        .map_err(|error| error.to_string())?;
-    let chol_factor = hessian_owned
-        .cholesky(Side::Lower)
-        .map_err(|e| format!("{cholesky_error_prefix}: {:?}", e))?;
-    let l_h = chol_factor.lower_triangular();
-    let chol = solve_upper_triangular_transpose(&l_h, dim);
-    let chol_t = chol.t().to_owned();
-    Ok(WhiteningTransform { chol, chol_t })
 }
 
 #[cfg(test)]
@@ -997,6 +876,25 @@ mod tests {
         }
     }
 
+    /// Enumerate the product rule over `rules`, one rule per axis, appending every
+    /// node with the log of its product weight.
+    fn enumerate_product_rule(
+        rules: &[Vec<(f64, f64)>],
+        axis: usize,
+        z: &mut Array1<f64>,
+        log_w: f64,
+        out: &mut Vec<(Array1<f64>, f64)>,
+    ) {
+        if axis == rules.len() {
+            out.push((z.clone(), log_w));
+            return;
+        }
+        for &(node, weight) in &rules[axis] {
+            z[axis] = node;
+            enumerate_product_rule(rules, axis + 1, z, log_w + weight.ln(), out);
+        }
+    }
+
     /// The fine rule as it was evaluated before streaming (#784): every node enumerated
     /// by the recursive product, all `N` draws in one matrix and one batch call, then
     /// the same node-order accumulation of the value and the explicit gradient.
@@ -1012,7 +910,7 @@ mod tests {
             })
             .collect();
         let mut nodes = Vec::new();
-        crate::rho_posterior::enumerate_gh_product(
+        enumerate_product_rule(
             &rules,
             0,
             &mut Array1::zeros(m),
@@ -2028,34 +1926,6 @@ pub(crate) const fn chain_stream_seed(seed: u64, chain: usize, stream: u64) -> u
     )
 }
 
-#[inline]
-fn nuts_transition_seed(seed: u64, stream: u64) -> u64 {
-    gam_linalg::utils::splitmix64_hash(seed ^ stream ^ 0xA24B_AED4_963E_E407)
-}
-
-/// Dual-averaging acceptance target shared by every NUTS run. It is not a
-/// user option (#3263): the sampler runs in the Laplace-whitened space, where
-/// the leapfrog cost-optimal average acceptance lies in [0.6, 0.9] and its
-/// upper end is the choice robust to departures from Gaussianity (Betancourt,
-/// Byrne & Girolami 2014). At the pinned general-mcmc every target from 0.6 to
-/// 0.99 ends the open warmup on a 4-D unit Gaussian, in 124 to 508 transitions
-/// per chain, so the choice is not forced by the warmup (#3263).
-const NUTS_TARGET_ACCEPT: f64 = 0.9;
-
-fn jittered_initial_positions(
-    seed: u64,
-    dim: usize,
-    scale: f64,
-    stream: u64,
-) -> Vec<Array1<f64>> {
-    (0..NUTS_CHAINS)
-        .map(|chain| {
-            let mut rng = StdRng::seed_from_u64(chain_stream_seed(seed, chain, stream));
-            Array1::from_shape_fn(dim, |_| standard_normal(&mut rng) * scale)
-        })
-        .collect()
-}
-
 impl Default for NutsConfig {
     fn default() -> Self {
         Self {
@@ -2143,32 +2013,14 @@ pub struct NutsResult {
     pub covariance: InferenceCovarianceMode,
 }
 
-/// Every coordinate's split R-hat below 1.1 and ESS above 100: when a sampler run
-/// counts as converged, and when its burn-in hands over to collecting draws.
-pub(crate) const NUTS_CONVERGENCE: MixingTargets = MixingTargets {
-    max_rhat: 1.1,
-    min_ess: 100.0,
-};
+/// Every coordinate's split R-hat below this and its ESS above [`MIN_ESS`]: when a
+/// sampler run counts as converged, and when its burn-in hands over to collecting draws.
+pub(crate) const MAX_RHAT: f64 = 1.1;
+pub(crate) const MIN_ESS: f64 = 100.0;
 
 #[inline]
 pub(crate) fn mixing_converged(rhat: f64, ess: f64) -> bool {
-    rhat < NUTS_CONVERGENCE.max_rhat && ess > NUTS_CONVERGENCE.min_ess
-}
-
-/// Fewer criterion value+gradient evaluations than any converged
-/// [`run_rho_criterion_nuts`] run spends. The ESS estimator bounds the
-/// autocorrelation time below by one, so a window's pooled ESS never exceeds its
-/// pooled draw count: the warmup window that meets [`NUTS_CONVERGENCE`] holds
-/// more than `min_ess` pooled transitions, and the collection that follows it
-/// holds at least as many. Every transition takes at least one leapfrog step,
-/// which is one evaluation.
-pub(crate) const RHO_NUTS_MIN_EVALUATIONS: usize = 2 * NUTS_CONVERGENCE.min_ess as usize;
-
-/// Draws of the smoothing parameters, with diagnostics measured on their chains.
-pub(crate) struct RhoDraws {
-    pub(crate) samples: Array2<f64>,
-    pub(crate) rhat: f64,
-    pub(crate) ess: f64,
+    rhat < MAX_RHAT && ess > MIN_ESS
 }
 
 impl NutsResult {
@@ -2214,215 +2066,6 @@ impl NutsResult {
             gam_math::quantile::quantile_from_sorted(&values, upper_pct / 100.0),
         )
     }
-}
-
-/// Tier-2 of the marginal-smoothing inference stack (#938): the whitened
-/// `ρ`-criterion Hamiltonian target.
-///
-/// This reuses the module's β-level whitening design ONE LEVEL UP: the target
-/// log-density is `logp(ρ) = −(criterion(ρ) − criterion(ρ̂))` — i.e.
-/// `π(ρ|y) ∝ exp(−LAML(ρ))`, the exact profiled criterion the outer optimizer
-/// minimizes — expressed in the whitened coordinates `ρ = ρ̂ + L z` with
-/// `L Lᵀ = H_ρ⁻¹` built from the exact outer Hessian at `ρ̂`. The gradient is
-/// the caller's exact profiled `ρ`-gradient pushed through the chain rule:
-/// `∇_z logp = −Lᵀ ∇_ρ criterion`.
-///
-/// The criterion closure is `FnMut` (each evaluation is one warm inner profile
-/// solve with interior caches), so it is serialized behind a `Mutex`; chains
-/// take turns evaluating, which also keeps the inner warm-start trajectory
-/// coherent.
-///
-/// The criterion is `π(ρ|y)` on all of `ρ`-space, so a position it cannot value
-/// is not a zero-density region: the first such failure is recorded in
-/// `evaluation_failure`, the position is rejected, and the run is failed with
-/// that reason rather than sampled from a density invented for it.
-struct WhitenedRhoCriterionTarget<F> {
-    /// `ρ ↦ (criterion(ρ), ∇_ρ criterion(ρ))`, or why it cannot be valued.
-    criterion_and_grad: Mutex<F>,
-    /// The first position the criterion could not value, and why.
-    evaluation_failure: Arc<Mutex<Option<String>>>,
-    /// The whitening center: the sampled density's mode.
-    mode: Array1<f64>,
-    /// `L` with `L Lᵀ = H⁻¹`: maps whitened `z` to `ρ = mode + L z`.
-    chol: Array2<f64>,
-    /// `Lᵀ`, for the gradient chain rule.
-    chol_t: Array2<f64>,
-    /// `criterion(ρ̂)`, subtracted for numerical stability (cancels in MCMC).
-    cost_hat: f64,
-}
-
-impl<F> HamiltonianTarget<Array1<f64>> for WhitenedRhoCriterionTarget<F>
-where
-    F: FnMut(&Array1<f64>) -> Result<(f64, Array1<f64>), String> + Send,
-{
-    fn logp_and_grad(&self, position: &Array1<f64>, grad: &mut Array1<f64>) -> f64 {
-        let rho = &self.mode + &self.chol.dot(position);
-        let eval = {
-            let mut criterion = self
-                .criterion_and_grad
-                .lock()
-                .expect("rho-criterion mutex poisoned");
-            (*criterion)(&rho)
-        };
-        let failure = match eval {
-            Ok((cost, g))
-                if cost.is_finite()
-                    && g.len() == position.len()
-                    && g.iter().all(|v| v.is_finite()) =>
-            {
-                let grad_z = self.chol_t.dot(&g);
-                for (gi, &v) in grad.iter_mut().zip(grad_z.iter()) {
-                    *gi = -v;
-                }
-                return -(cost - self.cost_hat);
-            }
-            Ok((cost, g)) => format!(
-                "criterion at rho {rho:?} is {cost} with a {}-entry gradient {g:?}",
-                g.len()
-            ),
-            Err(detail) => format!("criterion unavailable at rho {rho:?}: {detail}"),
-        };
-        self.evaluation_failure
-            .lock()
-            .expect("rho-criterion failure mutex poisoned")
-            .get_or_insert(failure);
-        grad.fill(0.0);
-        f64::NEG_INFINITY
-    }
-}
-
-/// Run NUTS over the smoothing parameters `ρ` with the exact profiled criterion
-/// and gradient (#938 Tier 2).
-///
-/// * `rho_hat` — the whitening center and chain seed: the sampled density's
-///   mode (#3293).
-/// * `outer_hessian` — finite symmetric positive-definite Hessian of the
-///   sampled density at that center, factored without perturbation for
-///   whitening.
-/// * `criterion_and_grad` — `ρ ↦ (LAML(ρ), ∇_ρ LAML(ρ))`, both exact, or the
-///   reason it cannot value `ρ`; any such position fails the run with that
-///   reason. Each call is one warm inner profile solve.
-/// * `seed` — determinism comes from the seed through the same splitmix64
-///   chain/transition streams as every other NUTS entry point (no clock, no
-///   global RNG).
-///
-/// The draw count is not an option (#3187). The open warmup ends at the first
-/// window whose pooled draws meet [`NUTS_CONVERGENCE`], and no window is longer
-/// than the warmup's transitions per chain; so the run collects as many draws
-/// per chain as the warmup took transitions, at least a window's worth at the
-/// adapted step size.
-///
-/// Returns draws in the ORIGINAL `ρ` space (un-whitened), with split-R̂/ESS
-/// diagnostics.
-pub(crate) fn run_rho_criterion_nuts<F>(
-    rho_hat: ArrayView1<f64>,
-    outer_hessian: ArrayView2<f64>,
-    mut criterion_and_grad: F,
-    seed: u64,
-) -> Result<RhoDraws, String>
-where
-    F: FnMut(&Array1<f64>) -> Result<(f64, Array1<f64>), String> + Send,
-{
-    let dim = rho_hat.len();
-    if dim == 0 {
-        return Err("rho-posterior NUTS: zero-dimensional rho".to_string());
-    }
-    if outer_hessian.nrows() != dim || outer_hessian.ncols() != dim {
-        return Err(format!(
-            "rho-posterior NUTS: outer Hessian shape {:?} does not match rho dim {dim}",
-            outer_hessian.dim()
-        ));
-    }
-
-    let mode = rho_hat.to_owned();
-    // The outer ρ-Hessian is symmetric only up to its assembly; the metric is
-    // its symmetric part, which is all the whitening quadratic form reads.
-    let mut outer_metric = outer_hessian.to_owned();
-    gam_linalg::matrix::symmetrize_in_place(&mut outer_metric);
-    let whitening = hessian_whitening_transform(
-        outer_metric.view(),
-        SymmetricAssembly::Mirrored,
-        dim,
-        "rho-posterior NUTS: outer-Hessian Cholesky failed",
-    )?;
-
-    let cost_hat = match criterion_and_grad(&mode) {
-        Ok((cost, _)) if cost.is_finite() => cost,
-        Ok((cost, _)) => {
-            return Err(format!("rho-posterior NUTS: criterion at rho_hat is {cost}"));
-        }
-        Err(detail) => {
-            return Err(format!(
-                "rho-posterior NUTS: criterion is unavailable at rho_hat itself: {detail}"
-            ));
-        }
-    };
-
-    let chol = whitening.chol;
-    let evaluation_failure = Arc::new(Mutex::new(None));
-    let target = WhitenedRhoCriterionTarget {
-        criterion_and_grad: Mutex::new(criterion_and_grad),
-        evaluation_failure: Arc::clone(&evaluation_failure),
-        mode: mode.clone(),
-        chol: chol.clone(),
-        chol_t: whitening.chol_t,
-        cost_hat,
-    };
-    let take_failure = || {
-        evaluation_failure
-            .lock()
-            .expect("rho-criterion failure mutex poisoned")
-            .take()
-    };
-    let initial_positions = jittered_initial_positions(seed, dim, 0.1, 0x3D8A_91C4_E27B_5F60);
-    // The rho target is already whitened by the exact outer Hessian at rho_hat,
-    // so the local mass matrix in z-space is identity. Re-adapting a diagonal or
-    // dense metric during warmup would spend expensive profile solves estimating
-    // curvature we have already supplied analytically.
-    let mut sampler = GenericNUTS::new_with_mass_matrix(
-        target,
-        initial_positions,
-        NUTS_TARGET_ACCEPT,
-        NUTSMassMatrixConfig::disabled(),
-    )
-    .set_seed(nuts_transition_seed(seed, 0x6B42_E9A1_05D7_C83F));
-    // A position the criterion could not value is the run's failure, whether or
-    // not the sampler itself then stopped.
-    let warmup_run = sampler.run_adaptive(MIN_NUTS_SAMPLES, NUTS_CONVERGENCE);
-    if let Some(failure) = take_failure() {
-        return Err(format!("rho-posterior NUTS: {failure}"));
-    }
-    let (head, _, warmup) =
-        warmup_run.map_err(|e| format!("rho-posterior NUTS sampling failed: {e}"))?;
-    // Continue each chain from its last collected draw at the adapted step size:
-    // `run` returns that draw as its first row, then one row per transition.
-    let continuation = sampler.run(warmup.transitions.saturating_sub(MIN_NUTS_SAMPLES) + 1, 0);
-    if let Some(failure) = take_failure() {
-        return Err(format!("rho-posterior NUTS: {failure}"));
-    }
-    let samples_array =
-        ndarray::concatenate(Axis(1), &[head.view(), continuation.slice(s![.., 1.., ..])])
-            .map_err(|e| format!("rho-posterior NUTS: joining the collected draws failed: {e}"))?;
-    let (rhat, ess) = worst_rhat_and_ess(samples_array.view());
-    let draws = samples_array.len() / dim;
-    let mut samples = Array2::<f64>::zeros((draws, dim));
-    for (mut row, z) in samples
-        .rows_mut()
-        .into_iter()
-        .zip(samples_array.rows())
-    {
-        row.assign(&(&mode + &chol.dot(&z)));
-    }
-    log::debug!(
-        "rho-posterior NUTS (#938 tier 2): sampling complete dim={dim} warmup: {} transitions \
-         per chain over {} windows; {} draws per chain, rhat={:.4} ess={:.1}",
-        warmup.transitions,
-        warmup.windows,
-        samples_array.shape()[1],
-        rhat,
-        ess
-    );
-    Ok(RhoDraws { samples, rhat, ess })
 }
 
 // ============================================================================
@@ -2763,7 +2406,7 @@ fn log_weight_gh_rule(rule: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 }
 
 /// A product Gauss–Hermite rule over per-axis `(node, ln weight)` tables, enumerated
-/// lazily in [`crate::rho_posterior::enumerate_gh_product`]'s order: axis 0 is the
+/// lazily in the order of nested loops over the axes: axis 0 is the
 /// most significant digit and the last axis turns fastest, and a node's log weight
 /// is the left fold `((0 + ln w₀) + ln w₁) + …` in axis order. Every node and log
 /// weight is therefore bitwise the one the recursive enumeration produces, while

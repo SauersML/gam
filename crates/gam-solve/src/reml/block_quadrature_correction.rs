@@ -104,8 +104,7 @@ impl<'a> RemlState<'a> {
     ///
     /// `want_hessian` says whether the evaluation asks for the ρ-Hessian. Its
     /// second-order pass over the nodes is paid only then: a value or
-    /// value+gradient evaluation (a line search, the ρ-posterior sampler's
-    /// leapfrog steps) never reads it.
+    /// value+gradient evaluation (a line search) never reads it.
     ///
     /// `laplace` is the evaluation this correction splices into. Its band is the
     /// order target wherever the admission certified none (#3004).

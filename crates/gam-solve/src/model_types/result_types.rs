@@ -1989,10 +1989,6 @@ pub struct FitOptions {
     pub sas_link: Option<SasLinkSpec>,
     pub optimize_sas: bool,
     pub compute_inference: bool,
-    /// Internal lifecycle knob for fits whose result will be immediately
-    /// superseded. Keeps ordinary inference work but skips the live-objective
-    /// rho posterior adequacy diagnostic/escalation until the returned model is known.
-    pub skip_rho_posterior_inference: bool,
     pub max_iter: usize,
     pub tol: f64,
     pub nullspace_dims: Vec<usize>,
@@ -2003,11 +1999,8 @@ pub struct FitOptions {
     /// evaluator so baseline fits, spatial hyperparameter evaluations, outer
     /// line searches, final refits, and inference all optimize the same target.
     pub firth_bias_reduction: bool,
-    /// Fixed prior on smoothing parameters for explicit joint HMC sampling
-    /// flows.
-    ///
-    /// This prior is part of the sampled target itself, unlike `rho_mode`,
-    /// which is only used to initialize chains near the REML solution.
+    /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
+    /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Explicit cross-process warm-start capability. `None` is disk-silent;
     /// `Some` carries one lazy/opened caller-configured store through every
@@ -2025,7 +2018,6 @@ impl Default for FitOptions {
             sas_link: None,
             optimize_sas: false,
             compute_inference: true,
-            skip_rho_posterior_inference: false,
             max_iter: 100,
             tol: 1e-6,
             nullspace_dims: Vec::new(),
@@ -2432,9 +2424,7 @@ mod shipped_criterion_identity_tests {
              lambda -> infinity tail on one of the first 8 coordinates. The shipped deterministic \
              criterion is then REML + a rho-prior (MAP in rho), which SPEC forbids, and no \
              lambda = infinity face exists for any rail certificate to prove. A caller that \
-             wants a prior passes one explicitly; joint HMC gets a proper prior from \
-             rho_prior_distribution_correction, which fills unset coordinates without touching the \
-             criterion."
+             wants a prior passes one explicitly."
         );
     }
 }
@@ -2704,22 +2694,6 @@ pub struct FitArtifacts {
     /// published. `None` on every other route, and on a model that predates it.
     #[serde(default)]
     pub lower_face_probe: Option<FaceProbe>,
-    /// What the Tier-0 marginal-smoothing (`ρ`-uncertainty) PSIS adequacy seam
-    /// concluded (#938, #2627): the Pareto-`k̂` grade that says whether the
-    /// plug-in + first-order `V_ρ` correction is adequate, or the typed reason it
-    /// was not formed or was refused. Computed against the live REML objective at
-    /// the converged `ρ̂` (see `RemlState::rho_posterior_inference`); a route that
-    /// never passes that seam carries `NotComputed(NotFormedOnThisRoute)`, and a
-    /// fit run without inference `NotComputed(InferenceNotRequested)`. It persists
-    /// with the fit, so a reloaded model carries the same outcome.
-    pub rho_posterior: gam_problem::rho_posterior::RhoPosteriorOutcome,
-    /// Escalation outcome (#938) when the Tier-0 grade read `Escalate`:
-    /// the Tier-1 quadrature mixture or the Tier-2 NUTS draws (whichever tier
-    /// needs fewer criterion evaluations), or an honest `Unavailable` report.
-    /// `None` whenever the grade did not escalate (or was not formed). Computed at the same
-    /// live-objective seam as the grade; re-derivable, not serialized.
-    #[serde(default, skip_serializing, skip_deserializing)]
-    pub rho_posterior_escalation: Option<gam_problem::rho_posterior::RhoPosteriorEscalation>,
     /// Regularized inverse REML/LAML outer Hessian over `rho = log(lambda)`,
     /// aligned with [`UnifiedFitResult::lambdas`]. This is the narrow #740
     /// handoff consumed by estimated-lambda Lawley LR corrections; it is
@@ -3046,8 +3020,6 @@ impl std::fmt::Debug for FitArtifacts {
             )
             .field("criterion_certificate", &self.criterion_certificate)
             .field("lower_face_probe", &self.lower_face_probe)
-            .field("rho_posterior", &self.rho_posterior)
-            .field("rho_posterior_escalation", &self.rho_posterior_escalation)
             .field(
                 "rho_covariance",
                 &self.rho_covariance.as_ref().map(|m| m.dim()),
