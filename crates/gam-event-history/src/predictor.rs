@@ -30,7 +30,7 @@
 //! derived: `reference_tables` builds them by crossing the profiles with the
 //! grid times and handing those rows to the same `build_term_collection_design`
 //! under the same frozen specification, so
-//! [`ReferenceTables::for_prediction`](super::family::ReferenceTables) rebuilds
+//! [`ReferenceTables::new`](super::family::ReferenceTables) rebuilds
 //! them bit for bit from what the document does hold. Loading checks that
 //! rebuild against the block widths the document records, so a payload whose
 //! schema and law disagree is refused rather than forecast from.
@@ -123,7 +123,7 @@ impl PredictionModel<'_> {
     /// The reference evolution at a coefficient vector, or `None` where the
     /// baselines are centred on the stationary prior.
     ///
-    /// This is the fit's own `reference_at` without its typed-refusal relay:
+    /// This is the fit's own `refresh_normaliser` without its typed-refusal relay:
     /// the relay exists so the custom-family engine, which sees an error only
     /// as text, can read a `ReferenceStep` refusal back typed, and a
     /// prediction has no engine to read it back through — it returns the
@@ -327,7 +327,7 @@ impl EventHistoryPredictor {
             .map_err(|error| inconsistent(error.to_string()))?;
         let reference = match document.centring.as_ref() {
             Some(centring) => {
-                let tables = ReferenceTables::for_prediction(
+                let tables = ReferenceTables::new(
                     centring.grid.clone(),
                     centring.profiles.clone(),
                     document.mark_kinds.clone(),

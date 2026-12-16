@@ -49,17 +49,8 @@ pub(crate) trait Directional: JetField + Send + Sync {
     fn eps_del(&self) -> f64;
 }
 
-#[inline]
-fn validate_seed_directions(directions: [f64; 2]) {
-    assert!(
-        directions.into_iter().all(f64::is_finite),
-        "event-history derivative seed directions must be finite",
-    );
-}
-
 impl Directional for f64 {
-    fn seeded(value: f64, u: f64, v: f64) -> Self {
-        validate_seed_directions([u, v]);
+    fn seeded(value: f64, _: f64, _: f64) -> Self {
         value
     }
     fn eps(&self) -> f64 {
@@ -75,8 +66,7 @@ fn scalar0(value: f64) -> Order2<0> {
 }
 
 impl Directional for OneSeed<0> {
-    fn seeded(value: f64, u: f64, v: f64) -> Self {
-        validate_seed_directions([u, v]);
+    fn seeded(value: f64, u: f64, _: f64) -> Self {
         OneSeed {
             base: scalar0(value),
             eps: scalar0(u),
@@ -292,27 +282,20 @@ pub(crate) struct ReferenceTables {
     pub(crate) strata: usize,
     /// Per cohort node: its subject's stratum, the reference node below it and
     /// the weight of the one above. These are the only training-shaped fields
-    /// here, they are read by [`Self::carry_rows`] alone, and a table built
-    /// for prediction ([`Self::for_prediction`]) leaves them empty — a serving
-    /// artifact has no training nodes to place, and [`Self::check_carry`]
-    /// refuses such a table at fit time for exactly that reason (gam#2966).
+    /// here, they are read by [`Self::carry_rows`] alone, and a table without a
+    /// cohort ([`Self::new`]) leaves them empty: a saved predictor has no
+    /// training nodes to place, and [`Self::check_carry`] refuses such a table
+    /// at fit time.
     node_stratum: Vec<usize>,
     node_lower: Vec<usize>,
     node_weight: Vec<f64>,
 }
 
 impl ReferenceTables {
-    /// The reference population's tables rebuilt for prediction, from the
-    /// grid, the profiles, the mark kinds and the frozen term specifications
-    /// — everything a saved predictor carries and nothing else (gam#2966).
-    ///
-    /// The designs are not saved because they are derived: [`reference_tables`]
-    /// builds them by crossing the profiles with the grid times and handing
-    /// those rows to `build_term_collection_design` under the same frozen
-    /// specification, and nothing of the training cohort enters. Running the
-    /// same function over the same rows returns the same bits, so a reloaded
-    /// predictor evaluates the reference law the fit evaluated.
-    pub(crate) fn for_prediction(
+    /// The tables of a reference population from its grid, its profiles, the
+    /// mark kinds and the frozen term specifications: everything a saved
+    /// predictor carries, so it evaluates the law the fit evaluated.
+    pub(crate) fn new(
         grid: ReferenceGrid,
         profiles: Array2<f64>,
         kinds: Vec<MarkKind>,
@@ -438,11 +421,6 @@ impl EventHistoryFamily {
         self.cache = Arc::new(Mutex::new(None));
         self.reference_refusal = Arc::new(Mutex::new(None));
         self
-    }
-
-    /// The reference law at exactly the supplied coefficient state.
-    pub(crate) fn refresh_normaliser(&self, states: &[ParameterBlockState]) -> Result<RiskSetCentring, EventHistoryError> {
-        self.computed_reference(states)
     }
 
     /// Start of an evaluation: a refusal an earlier evaluation left is gone.
@@ -635,11 +613,15 @@ impl EventHistoryFamily {
         states: &[ParameterBlockState],
         u: Option<&Array1<f64>>,
         v: Option<&Array1<f64>>,
-        derivatives: bool,
     ) -> Result<(S, Vec<S>, Vec<S>), String> {
         self.validate_states(states)?;
+        for direction in [u, v].into_iter().flatten() {
+            if direction.len() != self.total_width() || direction.iter().any(|x| !x.is_finite()) {
+                return Err("invalid event-history derivative direction".to_string());
+            }
+        }
         if self.differentiates_the_computed_path() {
-            return self.computed_joint(states, u, v, derivatives);
+            return self.computed_joint(states, u, v);
         }
         let marks = self.marks();
         let atoms = self.atoms;
@@ -652,24 +634,6 @@ impl EventHistoryFamily {
         } else {
             &empty
         };
-        for direction in [u, v].into_iter().flatten() {
-            if direction.len() != total {
-                return Err(format!(
-                    "event-history direction has length {}, expected {total}",
-                    direction.len()
-                ));
-            }
-            if let Some((index, value)) = direction
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite())
-            {
-                return Err(format!(
-                    "event-history direction contains non-finite value {value} at coefficient {index}",
-                ));
-            }
-        }
         let component =
             |dir: Option<&Array1<f64>>, index: usize| -> f64 { dir.map_or(0.0, |d| d[index]) };
         let loadings: Vec<S> = (0..marks * atoms)
@@ -720,11 +684,7 @@ impl EventHistoryFamily {
         let subjects = &self.nodes.subjects;
         let gh = &self.gh;
         let time_scale = self.time_scale;
-        let evaluation = if derivatives {
-            Evaluation::Derivatives { tolerance: self.quadrature_tolerance }
-        } else {
-            Evaluation::Value
-        };
+        let evaluation = Evaluation::Derivatives { tolerance: self.quadrature_tolerance };
         let row_direction = |dir: Option<&Array1<f64>>, d: usize, row: usize| -> f64 {
             dir.map_or(0.0, |dir| {
                 let design = &designs[d];
@@ -763,13 +723,12 @@ impl EventHistoryFamily {
                     time_scale,
                     gh,
                     continuation_gap: 0.0,
-                    designs: derivatives.then_some(views.as_slice()),
+                    designs: Some(views.as_slice()),
                     log_normaliser: None,
                 };
                 let local = subject_marginal(&inputs, evaluation).map_err(|e| e.to_string())?;
-                if derivatives
-                    && (local.gradient.len() != local_total
-                        || local.hessian.len() != local_total * local_total)
+                if local.gradient.len() != local_total
+                    || local.hessian.len() != local_total * local_total
                 {
                     return Err(format!(
                         "subject {} produced {} gradient entries for {local_total} local coordinates",
@@ -787,64 +746,62 @@ impl EventHistoryFamily {
             .ok_or_else(|| "event-history family has no subjects".to_string())?;
         let subject_logliks: Vec<S> = per_subject.iter().map(|(l, _, _)| l.clone()).collect();
         let loglik = pairwise_sum(&subject_logliks, &zero);
-        let mut gradient = vec![zero.clone(); if derivatives { total } else { 0 }];
-        let mut hessian = vec![zero.clone(); if derivatives { total * total } else { 0 }];
-        if derivatives {
-            for (_, g, hh) in &per_subject {
-                for (q, x) in g.iter().enumerate() {
-                    if let Some(gq) = global_index[q] {
-                        gradient[gq] = gradient[gq].add(x);
-                    }
-                }
-                for q in 0..local_total {
-                    let Some(gq) = global_index[q] else { continue };
-                    for r in 0..local_total {
-                        let Some(gr) = global_index[r] else { continue };
-                        let acc = &mut hessian[gq * total + gr];
-                        *acc = acc.add(&hh[q * local_total + r]);
-                    }
+        let mut gradient = vec![zero.clone(); total];
+        let mut hessian = vec![zero; total * total];
+        for (_, g, hh) in &per_subject {
+            for (q, x) in g.iter().enumerate() {
+                if let Some(gq) = global_index[q] {
+                    gradient[gq] = gradient[gq].add(x);
                 }
             }
-            // The rate slots, from the rate to its chart coordinate: with
-            // `ν = ν(u)`, `∂ℓ/∂u = ∂ℓ/∂ν · ν'`, `∂²ℓ/∂u² = ∂²ℓ/∂ν² · ν'² +
-            // ∂ℓ/∂ν · ν''`, `∂²ℓ/∂u∂x = ∂²ℓ/∂ν∂x · ν'`. The factors are
-            // jets of the seeded coordinate, so every directional channel of
-            // the conversion rides along.
-            let chart_slots: Vec<(usize, S, S)> = charts
-                .iter()
-                .zip(slots.iter())
-                .filter_map(|(chart, slot)| {
-                    chart.as_ref().zip(*slot).map(|(chart, slot)| {
-                        let (first, second) = rate_chart_derivatives(band, chart);
-                        (latent_offset + slot, first, second)
-                    })
+            for q in 0..local_total {
+                let Some(gq) = global_index[q] else { continue };
+                for r in 0..local_total {
+                    let Some(gr) = global_index[r] else { continue };
+                    let acc = &mut hessian[gq * total + gr];
+                    *acc = acc.add(&hh[q * local_total + r]);
+                }
+            }
+        }
+        // The rate slots, from the rate to its chart coordinate: with
+        // `ν = ν(u)`, `∂ℓ/∂u = ∂ℓ/∂ν · ν'`, `∂²ℓ/∂u² = ∂²ℓ/∂ν² · ν'² +
+        // ∂ℓ/∂ν · ν''`, `∂²ℓ/∂u∂x = ∂²ℓ/∂ν∂x · ν'`. The factors are
+        // jets of the seeded coordinate, so every directional channel of
+        // the conversion rides along.
+        let chart_slots: Vec<(usize, S, S)> = charts
+            .iter()
+            .zip(slots.iter())
+            .filter_map(|(chart, slot)| {
+                chart.as_ref().zip(*slot).map(|(chart, slot)| {
+                    let (first, second) = rate_chart_derivatives(band, chart);
+                    (latent_offset + slot, first, second)
                 })
-                .collect();
-            let rate_gradients: Vec<S> = chart_slots
-                .iter()
-                .map(|(slot, _, _)| gradient[*slot].clone())
-                .collect();
-            for (a, (slot_a, first_a, second_a)) in chart_slots.iter().enumerate() {
-                for (b, (slot_b, first_b, _)) in chart_slots.iter().enumerate() {
-                    let raw = hessian[slot_a * total + slot_b].clone();
-                    hessian[slot_a * total + slot_b] = if a == b {
-                        raw.mul(first_a)
-                            .mul(first_a)
-                            .add(&rate_gradients[a].mul(second_a))
-                    } else {
-                        raw.mul(first_a).mul(first_b)
-                    };
-                }
-                for q in 0..total {
-                    if chart_slots.iter().any(|(slot, _, _)| *slot == q) {
-                        continue;
-                    }
-                    let value = hessian[slot_a * total + q].mul(first_a);
-                    hessian[slot_a * total + q] = value.clone();
-                    hessian[q * total + slot_a] = value;
-                }
-                gradient[*slot_a] = rate_gradients[a].mul(first_a);
+            })
+            .collect();
+        let rate_gradients: Vec<S> = chart_slots
+            .iter()
+            .map(|(slot, _, _)| gradient[*slot].clone())
+            .collect();
+        for (a, (slot_a, first_a, second_a)) in chart_slots.iter().enumerate() {
+            for (b, (slot_b, first_b, _)) in chart_slots.iter().enumerate() {
+                let raw = hessian[slot_a * total + slot_b].clone();
+                hessian[slot_a * total + slot_b] = if a == b {
+                    raw.mul(first_a)
+                        .mul(first_a)
+                        .add(&rate_gradients[a].mul(second_a))
+                } else {
+                    raw.mul(first_a).mul(first_b)
+                };
             }
+            for q in 0..total {
+                if chart_slots.iter().any(|(slot, _, _)| *slot == q) {
+                    continue;
+                }
+                let value = hessian[slot_a * total + q].mul(first_a);
+                hessian[slot_a * total + q] = value.clone();
+                hessian[q * total + slot_a] = value;
+            }
+            gradient[*slot_a] = rate_gradients[a].mul(first_a);
         }
         Ok((loglik, gradient, hessian))
     }
@@ -1021,7 +978,7 @@ impl EventHistoryFamily {
         {
             return Ok(Arc::clone(value));
         }
-        let (loglik, computed_gradient, hessian) = self.evaluate_generic::<f64>(states, None, None, true)?;
+        let (loglik, computed_gradient, hessian) = self.evaluate_generic::<f64>(states, None, None)?;
         let gradient = if self.reference.is_some() && self.atoms > 0 { computed_gradient } else { self.exact_gradient(states)? };
         let total = self.total_width();
         let mut negative_hessian = Array2::<f64>::zeros((total, total));
@@ -1044,8 +1001,9 @@ impl EventHistoryFamily {
     /// Log-likelihood only (forward filter, no derivatives).
     pub fn log_likelihood(&self, states: &[ParameterBlockState]) -> Result<f64, String> {
         self.clear_reference_refusal();
-        let (loglik, _, _) = self.evaluate_generic::<f64>(states, None, None, false)?;
-        Ok(loglik)
+        self.validate_states(states)?;
+        let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
+        Ok(self.path_value(states, &beta)?)
     }
 
     /// `D_β H[u]` for the negative log-likelihood Hessian `H`.
@@ -1056,7 +1014,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, _, hessian) = self.evaluate_generic::<OneSeed<0>>(states, Some(u), None, true)?;
+        let (_, _, hessian) = self.evaluate_generic::<OneSeed<0>>(states, Some(u), None)?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1076,7 +1034,7 @@ impl EventHistoryFamily {
         self.clear_reference_refusal();
         let total = self.total_width();
         let (_, _, hessian) =
-            self.evaluate_generic::<TwoSeed<0>>(states, Some(u), Some(v), true)?;
+            self.evaluate_generic::<TwoSeed<0>>(states, Some(u), Some(v))?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1132,7 +1090,7 @@ pub(crate) fn atom_rates_of(
 /// population's own grid and profiles beside the evolution those coefficients
 /// gave it.
 ///
-/// One assembly, two callers. `EventHistoryFamily::reference_at` produces the
+/// One assembly, two callers. [`EventHistoryFamily::refresh_normaliser`] produces the
 /// normalisers through the family, which relays a `ReferenceStep` refusal back
 /// typed for the custom-family engine; a prediction produces them through
 /// `reference_normalisers` and has no engine to relay through
@@ -2019,7 +1977,20 @@ pub(crate) struct RankStart {
 }
 
 impl RankStart {
+    /// The start a converged fit gives: its own atoms, and `atom` beside them.
+    fn of(fit: &EventHistoryFit, atom: Option<NewAtom>) -> Self {
+        Self {
+            mark_betas: fit.fit.block_states[..fit.marks()].iter().map(|s| s.beta.clone()).collect(),
+            loadings: fit.loadings.iter().copied().collect(),
+            log_rates: fit.log_rates.clone(),
+            log_lambdas: fit.atom_log_lambdas.clone(),
+            rate_held: fit.rate_held.clone(),
+            atom,
+        }
+    }
+
     /// A start that carries the given atoms and grows by none.
+    #[cfg(test)]
     pub fn carried(
         mark_betas: Vec<Array1<f64>>,
         loadings: Vec<f64>,
@@ -2161,6 +2132,26 @@ pub struct RankStep {
     /// atom. The returned model is the certified incumbent, and its rank is
     /// not one the evidence selected over the next.
     pub growth_unresolved: Option<UnresolvedGrowth>,
+}
+
+impl RankStep {
+    /// The step for a proposed atom before anything is decided about it.
+    fn proposed(rank: usize, atom: &NewAtom, time_scale: f64) -> Self {
+        Self {
+            rank,
+            score_eigenvalue: atom.eigenvalue,
+            standardised_gain: atom.standardised_gain,
+            proposed_rate: atom.log_rate.exp() / time_scale,
+            at_resolution_limit: atom.at_upper_limit,
+            rate_held: atom.rate_held(),
+            ridge_log_lambda: atom.ridge.log_lambda,
+            evidence_gain: 0.0,
+            log_likelihood_gain: 0.0,
+            accepted: false,
+            converged: false,
+            growth_unresolved: None,
+        }
+    }
 }
 
 /// An integral a rank decision reads.
@@ -2405,7 +2396,6 @@ fn reference_tables(
     nodes: &CohortNodes,
 ) -> Result<ReferenceTables, EventHistoryError> {
     strata.validate(cohort.subjects.len(), cohort.covariates.nrows())?;
-    let marks = cohort.marks();
     let entry = cohort
         .subjects
         .iter()
@@ -2450,56 +2440,19 @@ fn reference_tables(
             ),
         });
     }
-    let mut node_data = Array2::<f64>::zeros((strata.strata() * grid.len(), cohort.covariates.ncols() + 1));
-    for (s, &profile) in strata.rows.iter().enumerate() {
-        for (n, &time) in grid.times.iter().enumerate() {
-            let row = s * grid.len() + n;
-            for c in 0..cohort.covariates.ncols() { node_data[[row, c]] = cohort.covariates[[profile, c]]; }
-            node_data[[row, cohort.covariates.ncols()]] = time;
-        }
-    }
-    let mut designs = Vec::with_capacity(marks);
-    let mut offsets = Vec::with_capacity(marks);
-    for d in 0..marks {
-        let design = build_term_collection_design(node_data.view(), &frozen_specs[d])
-            .map_err(|error| EventHistoryError::Fit {
-                reason: format!("reference design for mark {d}: {error}"),
-            })?;
-        let dense = design
-            .design
-            .try_to_dense_arc("event-history reference design")
-            .map_err(|error| EventHistoryError::Fit {
-                reason: error.to_string(),
-            })?;
-        designs.push(dense);
-        offsets.push(design.affine_offset.clone());
-    }
+    let profiles = cohort.covariates.select(ndarray::Axis(0), &strata.rows);
+    let mut tables = ReferenceTables::new(grid, profiles, cohort.mark_kinds.clone(), frozen_specs)?;
     // Every cohort node's place on the reference grid: its subject's stratum,
     // the reference node below it and the weight of the one above.
-    let total = nodes.total_nodes;
-    let mut node_stratum = vec![0usize; total];
-    let mut node_lower = vec![0usize; total];
-    let mut node_weight = vec![0.0; total];
-    for (i, subject) in nodes.subjects.iter().enumerate() {
-        for (n, &time) in subject.times.iter().enumerate() {
-            let row = subject.first_row + n;
-            let (lower, weight) = grid.locate(time)?;
-            node_stratum[row] = strata.subject[i];
-            node_lower[row] = lower;
-            node_weight[row] = weight;
+    for (subject, &stratum) in nodes.subjects.iter().zip(&strata.subject) {
+        for &time in &subject.times {
+            let (lower, weight) = tables.grid.locate(time)?;
+            tables.node_stratum.push(stratum);
+            tables.node_lower.push(lower);
+            tables.node_weight.push(weight);
         }
     }
-    Ok(ReferenceTables {
-        grid,
-        profiles: cohort.covariates.select(ndarray::Axis(0), &strata.rows),
-        kinds: cohort.mark_kinds.clone(),
-        designs,
-        offsets,
-        strata: strata.rows.len(),
-        node_stratum,
-        node_lower,
-        node_weight,
-    })
+    Ok(tables)
 }
 
 /// What the memory of one family evaluation depends on beside its order.
@@ -2761,14 +2714,11 @@ pub(crate) fn fit_at_rank(
             .family
             .exact_gradient(&fit.block_states)
             .map_err(|reason| typed_failure(&built.family, reason))?;
+        let unchecked = |candidate| RefinementCheck { candidate, coefficient_shift: 0.0, log_likelihood: value };
         // Without a latent block there is no latent integral to certify.
         let next_order = 2 * order - 1;
         let gauss_hermite = if atoms == 0 || pinned.is_some() {
-            RefinementCheck {
-                candidate: order,
-                coefficient_shift: 0.0,
-                log_likelihood: value,
-            }
+            unchecked(order)
         } else {
             let order_candidate = build(next_order, refinement)?;
             let mut gauss_hermite =
@@ -2786,29 +2736,16 @@ pub(crate) fn fit_at_rank(
             }
             gauss_hermite
         };
+        let quadrature = |gauss_hermite, mesh| QuadratureCertificate {
+            gauss_hermite_order: order,
+            mesh_refinement: refinement,
+            log_likelihood: value,
+            gauss_hermite,
+            mesh,
+        };
         if pinned.is_some() {
-            let mesh = RefinementCheck {
-                candidate: refinement,
-                coefficient_shift: 0.0,
-                log_likelihood: value,
-            };
-            return assemble(
-                cohort,
-                spec,
-                frozen_specs,
-                time_scale,
-                Assembled {
-                    built,
-                    fit,
-                    covariance,
-                    atoms,
-                    order,
-                    refinement,
-                    value,
-                    gauss_hermite,
-                    mesh,
-                },
-            );
+            let quadrature = quadrature(gauss_hermite, unchecked(refinement));
+            return assemble(cohort, spec, frozen_specs, built, fit, &covariance, quadrature);
         }
         if refinement + 1 > mesh_ceiling {
             return Err(EventHistoryError::NumericalFailure {
@@ -2831,38 +2768,9 @@ pub(crate) fn fit_at_rank(
             warm(&mut built, &fit);
             continue;
         }
-        return assemble(
-            cohort,
-            spec,
-            frozen_specs,
-            time_scale,
-            Assembled {
-                built,
-                fit,
-                covariance,
-                atoms,
-                order,
-                refinement,
-                value,
-                gauss_hermite,
-                mesh,
-            },
-        );
+        let quadrature = quadrature(gauss_hermite, mesh);
+        return assemble(cohort, spec, frozen_specs, built, fit, &covariance, quadrature);
     }
-}
-
-/// The fitted model at one rank and one certified discretisation.
-struct Assembled {
-    built: Built,
-    fit: UnifiedFitResult,
-    /// The fit's posterior covariance over every coefficient.
-    covariance: Array2<f64>,
-    atoms: usize,
-    order: usize,
-    refinement: usize,
-    value: f64,
-    gauss_hermite: RefinementCheck,
-    mesh: RefinementCheck,
 }
 
 /// The latent objects a fit reports, read from the latent block's mode and
@@ -2990,20 +2898,13 @@ fn assemble(
     cohort: &EventHistoryCohort,
     spec: &EventHistorySpec,
     frozen_specs: Vec<TermCollectionSpec>,
-    time_scale: f64,
-    assembled: Assembled,
+    built: Built,
+    fit: UnifiedFitResult,
+    covariance: &Array2<f64>,
+    quadrature: QuadratureCertificate,
 ) -> Result<EventHistoryFit, EventHistoryError> {
-    let Assembled {
-        built,
-        fit,
-        covariance,
-        atoms,
-        order,
-        refinement,
-        value,
-        gauss_hermite,
-        mesh,
-    } = assembled;
+    let atoms = built.family.atoms();
+    let time_scale = built.family.time_scale();
     let marks = cohort.marks();
     let empty = Array1::<f64>::zeros(0);
     let latent: &Array1<f64> = if atoms > 0 {
@@ -3020,7 +2921,7 @@ fn assemble(
         .skip(n_lambda.saturating_sub(atoms))
         .copied()
         .collect();
-    let report = latent_report(&built.family, latent, &covariance, &atom_log_lambdas)?;
+    let report = latent_report(&built.family, latent, covariance, &atom_log_lambdas)?;
     let rates: Vec<f64> = report
         .log_rates
         .iter()
@@ -3055,14 +2956,8 @@ fn assemble(
         atom_log_lambdas: report.atom_log_lambdas,
         time_scale,
         quadrature_order: spec.quadrature_order,
-        mesh_refinement: refinement,
-        quadrature: QuadratureCertificate {
-            gauss_hermite_order: order,
-            mesh_refinement: refinement,
-            log_likelihood: value,
-            gauss_hermite,
-            mesh,
-        },
+        mesh_refinement: quadrature.mesh_refinement,
+        quadrature,
         rank_path: Vec::new(),
         atom_evidence: Vec::new(),
         reference_refinements: Vec::new(),
@@ -3072,28 +2967,38 @@ fn assemble(
     })
 }
 
-/// Construct the enlarged model with a zero new loading and fixed rates.
-fn added_atom_probe(fit: &EventHistoryFit, log_rate: f64) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
+/// The model one atom up at `fit`'s coefficients: a zero new loading, every
+/// rate fixed, on the given nodes with the marks' designs, block states and
+/// reference tables there.
+fn added_atom_probe(
+    fit: &EventHistoryFit,
+    log_rate: f64,
+    nodes: Arc<CohortNodes>,
+    designs: Vec<Arc<Array2<f64>>>,
+    mut states: Vec<ParameterBlockState>,
+    reference: Option<Arc<ReferenceTables>>,
+) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
     let marks = fit.marks();
     let atoms = fit.rank() + 1;
-    let mut rates: Vec<Option<f64>> = fit.log_rates.iter().map(|r| Some(r.exp())).collect();
-    rates.push(Some(log_rate.exp()));
-    let probe = EventHistoryFamily::new(fit.nodes.clone(), fit.family.designs.clone(),
-        atoms, fit.family.gh.order, fit.time_scale, rates, fit.family.quadrature_tolerance)?
-        .with_reference(fit.family.reference.clone());
-    preflight(fit.family.gh.order, EvaluationSize::of(&probe))?;
-    let mut states = fit.fit.block_states[..marks].to_vec();
+    let order = fit.family.gh.order;
+    let rates = fit.log_rates.iter().chain([&log_rate]).map(|rate| Some(rate.exp())).collect();
     let mut loadings = Array1::zeros(marks * atoms);
     for d in 0..marks {
-        for k in 0..fit.rank() { loadings[d * atoms + k] = fit.loadings[[d, k]]; }
+        for k in 0..fit.rank() {
+            loadings[d * atoms + k] = fit.loadings[[d, k]];
+        }
     }
-    states.push(ParameterBlockState { beta: loadings, eta: Array1::zeros(fit.nodes.total_nodes) });
+    states.push(ParameterBlockState { beta: loadings, eta: Array1::zeros(nodes.total_nodes) });
+    let probe = EventHistoryFamily::new(
+        nodes, designs, atoms, order, fit.time_scale, rates, fit.family.quadrature_tolerance,
+    )?
+    .with_reference(reference);
+    preflight(order, EvaluationSize::of(&probe))?;
     Ok((probe, states))
 }
 
-/// [`added_atom_probe`] on the time mesh at `refinement`: the fit's own
-/// coefficients, its frozen bases evaluated on that mesh's nodes, and the
-/// reference tables built on those nodes, so an integral the rank decision
+/// [`added_atom_probe`] on the time mesh at `refinement`: the frozen bases and
+/// the reference tables on that mesh's nodes, so an integral the rank decision
 /// reads can be read one mesh rung up at the same coefficients.
 fn added_atom_probe_on_mesh(
     fit: &EventHistoryFit,
@@ -3103,66 +3008,29 @@ fn added_atom_probe_on_mesh(
     log_rate: f64,
     reference_refinement: usize,
 ) -> Result<(EventHistoryFamily, Vec<ParameterBlockState>), EventHistoryError> {
-    let marks = fit.marks();
-    let atoms = fit.rank() + 1;
     let nodes = Arc::new(expand_nodes(cohort, spec.quadrature_order, refinement)?);
-    let mut dense = Vec::with_capacity(marks);
-    let mut states = Vec::with_capacity(marks + 1);
-    for d in 0..marks {
-        let design = build_term_collection_design(nodes.node_data.view(), &fit.frozen_specs[d])
-            .map_err(|error| EventHistoryError::Fit {
-                reason: format!("design for mark {d} on mesh refinement {refinement}: {error}"),
-            })?;
+    let mut dense = Vec::with_capacity(fit.marks());
+    let mut states = Vec::with_capacity(fit.marks() + 1);
+    for (d, frozen) in fit.frozen_specs.iter().enumerate() {
+        let failed = |error: String| EventHistoryError::Fit {
+            reason: format!("design for mark {d} on mesh refinement {refinement}: {error}"),
+        };
+        let design = build_term_collection_design(nodes.node_data.view(), frozen)
+            .map_err(|error| failed(error.to_string()))?;
         let matrix = design
             .design
             .try_to_dense_arc("event-history mark design")
-            .map_err(|error| EventHistoryError::Fit {
-                reason: error.to_string(),
-            })?;
-        let beta = fit.fit.block_states[d].beta.clone();
+            .map_err(|error| failed(error.to_string()))?;
+        let beta = fit.mark_coefficients(d).clone();
         let eta = matrix.dot(&beta) + &design.affine_offset;
         states.push(ParameterBlockState { beta, eta });
         dense.push(matrix);
     }
-    let reference = match &spec.reference {
-        Some(strata) => Some(Arc::new(reference_tables(
-            cohort,
-            strata,
-            &fit.frozen_specs,
-            &dense.iter().map(|design| design.ncols()).collect::<Vec<_>>(),
-            spec.quadrature_order,
-            reference_refinement,
-            &nodes,
-        )?)),
-        None => None,
-    };
-    let mut rates: Vec<Option<f64>> = fit.log_rates.iter().map(|r| Some(r.exp())).collect();
-    rates.push(Some(log_rate.exp()));
-    let probe = EventHistoryFamily::new(
-        Arc::clone(&nodes),
-        dense,
-        atoms,
-        fit.family.gh.order,
-        fit.time_scale,
-        rates,
-        fit.family.quadrature_tolerance,
-    )?
-    .with_reference(reference);
-    preflight(fit.family.gh.order, EvaluationSize::of(&probe))?;
-    let mut loadings = Array1::zeros(marks * atoms);
-    for d in 0..marks {
-        for k in 0..fit.rank() {
-            loadings[d * atoms + k] = fit.loadings[[d, k]];
-        }
-    }
-    states.push(ParameterBlockState {
-        beta: loadings,
-        eta: Array1::zeros(nodes.total_nodes),
-    });
-    probe
-        .validate_states(&states)
-        .map_err(|reason| EventHistoryError::InvalidInput { reason })?;
-    Ok((probe, states))
+    let widths: Vec<usize> = dense.iter().map(|design| design.ncols()).collect();
+    let reference = spec.reference.as_ref().map(|strata| reference_tables(
+        cohort, strata, &fit.frozen_specs, &widths, spec.quadrature_order, reference_refinement, &nodes,
+    )).transpose()?.map(Arc::new);
+    added_atom_probe(fit, log_rate, nodes, dense, states, reference)
 }
 
 /// The added-factor curvature at a probe's Gauss-Hermite order and one ladder
@@ -3178,7 +3046,14 @@ struct CurvaturePair {
 /// under the full observation law and differentiates reference centring too.
 /// `None` where no ladder rung remains to check it against.
 fn added_atom_curvature(fit: &EventHistoryFit, log_rate: f64) -> Result<Option<CurvaturePair>, EventHistoryError> {
-    let (probe, states) = added_atom_probe(fit, log_rate)?;
+    let (probe, states) = added_atom_probe(
+        fit,
+        log_rate,
+        Arc::clone(&fit.nodes),
+        fit.family.designs.clone(),
+        fit.fit.block_states[..fit.marks()].to_vec(),
+        fit.family.reference.clone(),
+    )?;
     added_factor_curvature_pair(&probe, &states)
 }
 
@@ -3297,16 +3172,12 @@ fn propose_atom(
     let marks = fit.marks();
     let rank = fit.rank();
     let order = fit.family.gh.order;
-    let curvature = match added_atom_curvature(fit, atom.log_rate) {
-        Ok(Some(curvature)) => curvature,
-        Ok(None) => {
-            return Ok(Proposal::Unresolved(
-                DecisionIntegral::AddedFactorCurvature,
-                Rung::GaussHermite,
-                format!("no Gauss-Hermite rung above order {order} checks the added-factor curvature"),
-            ));
-        }
-        Err(error) => return Err(error),
+    let Some(curvature) = added_atom_curvature(fit, atom.log_rate)? else {
+        return Ok(Proposal::Unresolved(
+            DecisionIntegral::AddedFactorCurvature,
+            Rung::GaussHermite,
+            format!("no Gauss-Hermite rung above order {order} checks the added-factor curvature"),
+        ));
     };
     // `coordinate_hessian` writes each mirrored pair from one channel, so both
     // curvatures and their difference are mirrored.
@@ -3736,43 +3607,21 @@ fn fit_event_history_on_grid(
                         continue;
                     }
                     None => {
-                        rank_path.push(RankStep {
-                            rank,
-                            score_eigenvalue: proposed.eigenvalue,
-                            standardised_gain: proposed.standardised_gain,
-                            proposed_rate: proposed.log_rate.exp() / time_scale,
-                            at_resolution_limit: proposed.at_upper_limit,
-                            rate_held: proposed.rate_held(),
-                            ridge_log_lambda: proposed.ridge.log_lambda,
-                            evidence_gain: 0.0,
-                            log_likelihood_gain: 0.0,
-                            accepted: false,
-                            converged: false,
-                            growth_unresolved: Some(UnresolvedGrowth {
-                                gauss_hermite_order: fit.quadrature.gauss_hermite_order,
-                                integral,
-                                reason,
-                            }),
+                        let mut step = RankStep::proposed(rank, &proposed, time_scale);
+                        step.growth_unresolved = Some(UnresolvedGrowth {
+                            gauss_hermite_order: fit.quadrature.gauss_hermite_order,
+                            integral,
+                            reason,
                         });
+                        rank_path.push(step);
                         break;
                     }
                 }
             }
         };
-        let mut step = RankStep {
-            rank,
-            score_eigenvalue: atom.eigenvalue,
-            standardised_gain: atom.standardised_gain,
-            proposed_rate: atom.log_rate.exp() / time_scale,
-            at_resolution_limit: atom.at_upper_limit,
-            rate_held: atom.rate_held(),
-            ridge_log_lambda: atom.ridge.log_lambda,
-            evidence_gain: 0.0,
-            log_likelihood_gain: 0.0,
-            accepted: atom.ridge.accepted,
-            converged: true,
-            growth_unresolved: None,
-        };
+        let mut step = RankStep::proposed(rank, &atom, time_scale);
+        step.accepted = atom.ridge.accepted;
+        step.converged = true;
         let limit = if atom.at_lower_limit {
             " (held: a static frailty)"
         } else if atom.at_upper_limit {
@@ -3794,17 +3643,7 @@ fn fit_event_history_on_grid(
             rank_path.push(step);
             break;
         }
-        let start = RankStart {
-            mark_betas: fit.fit.block_states[..marks]
-                .iter()
-                .map(|s| s.beta.clone())
-                .collect(),
-            loadings: fit.loadings.iter().copied().collect(),
-            log_rates: fit.log_rates.clone(),
-            log_lambdas: fit.atom_log_lambdas.clone(),
-            rate_held: fit.rate_held.clone(),
-            atom: Some(atom.clone()),
-        };
+        let start = RankStart::of(&fit, Some(atom.clone()));
         // A candidate fit is a whole solve of the next rank's model, and the
         // path runs one per step whether or not the evidence accepts it, so a
         // cohort that judges more candidates pays for them even at the same
@@ -3863,16 +3702,7 @@ fn fit_event_history_on_grid(
                 );
                 atom_evidence.push(step.evidence_gain);
                 rank_path.push(step);
-                let start = RankStart::carried(
-                    candidate.fit.block_states[..marks]
-                        .iter()
-                        .map(|s| s.beta.clone())
-                        .collect(),
-                    candidate.loadings.iter().copied().collect(),
-                    candidate.log_rates.clone(),
-                    candidate.atom_log_lambdas.clone(),
-                    candidate.rate_held.clone(),
-                );
+                let start = RankStart::of(&candidate, None);
                 // The accepted model is certified from the mesh its rank was
                 // decided at, never below it. The candidate is a converged fit
                 // of the model the ladder certifies, at the setting it starts
@@ -4055,16 +3885,7 @@ fn raise_incumbent(
             next
         }
     };
-    let start = RankStart::carried(
-        fit.fit.block_states[..fit.marks()]
-            .iter()
-            .map(|s| s.beta.clone())
-            .collect(),
-        fit.loadings.iter().copied().collect(),
-        fit.log_rates.clone(),
-        fit.atom_log_lambdas.clone(),
-        fit.rate_held.clone(),
-    );
+    let start = RankStart::of(fit, None);
     certified_rank(cohort, rank_spec, rank, Some(&start), None, from_refinement, reference_refinement).map(Some)
 }
 

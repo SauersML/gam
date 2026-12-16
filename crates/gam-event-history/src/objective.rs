@@ -48,30 +48,17 @@ impl EventHistoryFamily {
         }
     }
 
-    pub(super) fn computed_reference(&self, states: &[ParameterBlockState]) -> Result<RiskSetCentring, EventHistoryError> {
+    /// The reference law at a coefficient state.
+    pub(crate) fn refresh_normaliser(&self, states: &[ParameterBlockState]) -> Result<RiskSetCentring, EventHistoryError> {
         self.validate_states(states).map_err(|reason| EventHistoryError::InvalidInput { reason })?;
-        let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-        self.reference_at(&beta)
-    }
-
-    /// The same reference law from the coefficients alone.
-    ///
-    /// The evolution is a function of `beta` and of the reference tables; the
-    /// node predictors a [`ParameterBlockState`] also carries never enter it.
-    /// A prediction that has to evaluate the law at a coefficient vector the
-    /// fit never took — every state of a posterior-predictive average
-    /// (`super::posterior`) — therefore does not have to fabricate node
-    /// predictors of the training cohort's length to ask for it.
-    pub(super) fn reference_at(&self, beta: &[f64]) -> Result<RiskSetCentring, EventHistoryError> {
-        let latent_offset = self.block_offsets()[self.marks()];
-        let latent = Array1::from(beta[latent_offset..].to_vec());
-        let rates = self.atom_rates(&latent);
-        let out = self.reference_values(beta,
-            &beta[latent_offset..latent_offset + self.marks() * self.atoms], &rates)?;
         let tables = self.reference.as_ref().ok_or_else(|| EventHistoryError::InvalidInput {
             reason: "reference centring requires reference tables".to_string(),
         })?;
-        Ok(crate::family::reference_law(tables, beta, out))
+        let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
+        let latent = Array1::from(beta[self.block_offsets()[self.marks()]..].to_vec());
+        let loadings = &latent.as_slice().expect("a vector is contiguous")[..self.marks() * self.atoms];
+        let values = self.reference_values(&beta, loadings, &self.atom_rates(&latent))?;
+        Ok(crate::family::reference_law(tables, &beta, values))
     }
 
     /// The reference law is evaluated with the same jet as the subject
@@ -325,23 +312,15 @@ impl EventHistoryFamily {
         Ok(traces)
     }
 
+    /// Value, gradient and Hessian of the computed log-likelihood, seeded
+    /// along `u` and `v`.
     pub(super) fn computed_joint<S: Directional>(
-        &self, states: &[ParameterBlockState], u: Option<&Array1<f64>>,
-        v: Option<&Array1<f64>>, derivatives: bool,
+        &self, states: &[ParameterBlockState], u: Option<&Array1<f64>>, v: Option<&Array1<f64>>,
     ) -> Result<(S, Vec<S>, Vec<S>), String> {
         let values: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-        let total = values.len();
-        for direction in [u, v].into_iter().flatten() {
-            if direction.len() != total || direction.iter().any(|x| !x.is_finite()) {
-                return Err("invalid event-history derivative direction".to_string());
-            }
-        }
         let beta: Vec<S> = values.iter().enumerate().map(|(q, value)|
             S::seeded(*value, u.map_or(0.0, |x| x[q]), v.map_or(0.0, |x| x[q]))).collect();
-        if !derivatives {
-            return Ok((self.path_value(states, &beta)?, Vec::new(), Vec::new()));
-        }
-        let coordinates: Vec<usize> = (0..total).collect();
+        let coordinates: Vec<usize> = (0..values.len()).collect();
         Ok(self.coordinate_hessian(states, &beta, &coordinates)?)
     }
 
@@ -840,8 +819,8 @@ mod tests {
         for order in orders {
             let (family, states) = fixture(order);
             assert!(!family.differentiates_the_computed_path(), "{label}: the fixture takes the Louis sweep");
-            let (_, _, sweep) = family.evaluate_generic::<Bound>(&states, None, None, true).unwrap();
-            let (_, _, block) = family.computed_joint::<Bound>(&states, None, None, true).unwrap();
+            let (_, _, sweep) = family.evaluate_generic::<Bound>(&states, None, None).unwrap();
+            let (_, _, block) = family.computed_joint::<Bound>(&states, None, None).unwrap();
             louis.push(sweep);
             computed.push(block);
         }
@@ -996,7 +975,7 @@ mod tests {
 
             let started = std::time::Instant::now();
             let (_, _, hessian) = family
-                .computed_joint::<f64>(&states, None, None, true)
+                .computed_joint::<f64>(&states, None, None)
                 .expect("the cost model needs the forward dense Hessian this fixture can take");
             let hessian_wall = started.elapsed().as_secs_f64();
 
@@ -1180,21 +1159,21 @@ mod tests {
         assert_eq!(total, 17);
         let u = Array1::from_iter((0..total).map(|q| 1.0 / (q + 1) as f64));
         let v = Array1::from_iter((0..total).map(|q| if q % 2 == 0 { 0.5 } else { -0.25 }));
-        let (value, gradient, hessian) = family.computed_joint::<f64>(&states, None, None, true).unwrap();
+        let (value, gradient, hessian) = family.computed_joint::<f64>(&states, None, None).unwrap();
         let (oracle_value, oracle_gradient, oracle_hessian) = pair_replay::<f64>(&family, &states, None, None);
         assert_eq!(value, oracle_value);
         assert_eq!(gradient, oracle_gradient);
         assert_eq!(hessian, oracle_hessian);
         assert!(oracle_hessian.iter().all(|entry| *entry != 0.0), "every Hessian entry must be material");
 
-        let (_, _, first) = family.computed_joint::<OneSeed<0>>(&states, Some(&u), None, true).unwrap();
+        let (_, _, first) = family.computed_joint::<OneSeed<0>>(&states, Some(&u), None).unwrap();
         let (_, _, oracle_first) = pair_replay::<OneSeed<0>>(&family, &states, Some(&u), None);
         let first: Vec<f64> = first.iter().map(Directional::eps).collect();
         let oracle_first: Vec<f64> = oracle_first.iter().map(Directional::eps).collect();
         assert_eq!(first, oracle_first);
         assert!(oracle_first.iter().all(|entry| *entry != 0.0), "every first directional derivative entry must be material");
 
-        let (_, _, second) = family.computed_joint::<TwoSeed<0>>(&states, Some(&u), Some(&v), true).unwrap();
+        let (_, _, second) = family.computed_joint::<TwoSeed<0>>(&states, Some(&u), Some(&v)).unwrap();
         let (_, _, oracle_second) = pair_replay::<TwoSeed<0>>(&family, &states, Some(&u), Some(&v));
         let second: Vec<f64> = second.iter().map(Directional::eps_del).collect();
         let oracle_second: Vec<f64> = oracle_second.iter().map(Directional::eps_del).collect();
