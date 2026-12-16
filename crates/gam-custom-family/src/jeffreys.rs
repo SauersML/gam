@@ -143,79 +143,29 @@ pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     Ok(Some(z_joint))
 }
 
-/// Conditioning pre-check: can the always-on Jeffreys term be PROVABLY skipped
-/// at this working point, before the `custom_family_joint_jeffreys_*` formation?
+/// Whether the always-on Jeffreys term is provably the zero term at this working point, decided on
+/// the inner Newton step's own joint Hessian before anything of the term is formed
+/// ([`jeffreys_term_skippable`](gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable)).
 ///
-/// On the FULL span (`Z_J = I`) the reduced information is `H_id = H`, so the
-/// conditioning gate only needs `H`'s extreme eigenvalues. They are first bounded
-/// conservatively from a few Hessian-vector products against the SAME
-/// `joint_hessian_source` operator the inner Newton already built (matrix-free on
-/// the large-`p` path, dense otherwise). When the bounds clear both gates with a
-/// safe margin (see `jeffreys_term_skippable_via_matvec`), the exact gate is
-/// CERTAIN to return the zero term, so the caller skips the dense `H`
-/// materialization, the `Z_JᵀHZ_J` build, the eigendecomposition, the `∇Φ`/`H_Φ`
-/// assembly, and the Q1 outer drift entirely — returning the EXACT-ZERO term,
-/// byte-identical to the gated-off dense path.
-///
-/// When the bounds do not certify, `H` is formed once (a clone for the dense
-/// source, `total_p` products for the operator) and its exact spectrum decides,
-/// so a well-conditioned cycle the bounds' margin refuses still skips the
-/// formation and all-axes sweep a non-skipped cycle pays (#1389). No joint
-/// dimension selects between the two (#2900): a `false` from both flows to the
-/// exact formation, which forms and eigendecomposes the same information anyway.
-///
-/// Matrix-free preservation: the bounds issue only `O(p·k)` (`k≤12`) matvecs
-/// through `source` and form nothing dense at `p`-scale; on a well-conditioned
-/// large-`p` matrix-free fit (the common case) they certify and NOTHING dense is
-/// ever built.
+/// The proof is about the OBSERVED Hessian. A family that overrides
+/// `joint_jeffreys_information_with_specs` with the expected information gates on another matrix,
+/// which can decay on saturated rows where this one grows (gam#1020), so callers ask only when
+/// `family.joint_jeffreys_information_matches_observed_hessian()`.
 pub(crate) fn jeffreys_term_skippable_for_source(
     source: &JointHessianSource,
     total_p: usize,
 ) -> Result<bool, CustomFamilyError> {
-    // Matrix-free Hessian-vector product against the OBSERVED joint information.
-    // For families whose Jeffreys information IS the observed Hessian (the trait
-    // default), `joint_jeffreys_term`'s reduced information is `Z_JᵀHZ_J` with
-    // `Z_J = I`, i.e. exactly the UNRIDGED likelihood joint Hessian `H` that
-    // `exact_newton_joint_hessian_with_specs` materializes; the `Operator::apply`
-    // / `Dense` here is that SAME `H` (the workspace's `hessian_matvec`, which the
-    // dense source also reconstructs). So the pre-check estimates the spectrum of
-    // precisely the matrix the dense path eigendecomposes — the skip decision and
-    // the exact gate are consistent by construction, with no ridge discrepancy
-    // (the solver's separate ridged solve operator is not involved here).
-    //
-    // EXPECTED-INFORMATION CAVEAT (gam#1020): when the family overrides
-    // `joint_jeffreys_information_with_specs` with the expected Fisher
-    // information, the gate eigendecomposes a DIFFERENT matrix than this matvec
-    // probes, and the certificate does not transfer (observed information grows
-    // on saturated misclassified rows where the expected information decays).
-    // Callers must gate this pre-check on
-    // `family.joint_jeffreys_information_matches_observed_hessian()`.
-    // Display boundary (gam#2689): the gam-solve pre-check is declared over
-    // `Result<_, String>`, so the typed operator error is rendered here rather
-    // than by a silent blanket `From`.
-    let hv = |v: &Array1<f64>| -> Result<Array1<f64>, String> {
-        match source {
-            JointHessianSource::Dense(matrix) => Ok(matrix.dot(v)),
-            JointHessianSource::Operator { apply, .. } => {
-                apply(v).map_err(|error| error.to_string())
-            }
-        }
-    };
-    // The exact spectrum's `H`, built as the dense Newton step builds it: a clone
-    // for the dense source, and for the operator the workspace's structural dense
-    // build or one batched multi-RHS sweep, never `total_p` single products that
-    // each re-walk every row. A formation the dense budget or a non-finite entry
-    // refuses cannot certify, so the exact term runs.
+    // Display boundary (gam#2689): the gam-solve pre-check is declared over `Result<_, String>`.
     let dense = || -> Result<Option<Array2<f64>>, String> {
         crate::joint_newton::materialize_joint_hessian_source(
             source,
             total_p,
-            "Jeffreys exact conditioning pre-check",
+            "Jeffreys conditioning pre-check",
         )
         .map(Some)
         .map_err(|error| error.to_string())
     };
-    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(hv, total_p, dense)
+    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_term_skippable(total_p, dense)
         .map_err(CustomFamilyError::trial_point)
 }
 
