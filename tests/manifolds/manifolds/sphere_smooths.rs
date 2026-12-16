@@ -233,14 +233,19 @@ fn a_saved_sphere_model_has_one_value_at_each_pole() {
     let folder = tempfile::tempdir().expect("tempdir");
     let [train, model, new, out] =
         ["train.csv", "model.gam", "new.csv", "out.csv"].map(|name| folder.path().join(name));
-    let rows = scatter(400, -85.0, 85.0);
+    // A Fibonacci lattice. The response has a different limit at the pole from each side.
+    let turn = 180.0 * (3.0 - 5.0_f64.sqrt());
+    let rows: Vec<Vec<f64>> = (0..800)
+        .map(|i| (1.0 - f64::from(2 * i + 1) / 800.0, turn * f64::from(i)))
+        .map(|(z, lon)| vec![z.asin().to_degrees(), (lon + 180.0) % 360.0 - 180.0])
+        .collect();
     let y: Vec<f64> = rows.iter().map(|row| row[1].to_radians().cos()).collect();
     let longitudes: Vec<f64> = (0..24).map(|i| 15.0 * f64::from(i) - 180.0).collect();
     for (unit, option) in [(1.0, "false"), (1.0_f64.to_radians(), "true")] {
         let scaled = |angles: &[f64]| -> Vec<f64> { angles.iter().map(|a| a * unit).collect() };
         let [lat, lon] = [0, 1].map(|j| scaled(&column(&rows, j)));
         write_csv(&train, &[("lat", &lat), ("lon", &lon), ("y", &y)]);
-        let formula = format!("y ~ sphere(lat, lon, k=50, radians={option})");
+        let formula = format!("y ~ sphere(lat, lon, radians={option})");
         cli_fit(&train, &formula, &["--family", "gaussian"], &model);
         let spread = |lat: f64| {
             write_csv(&new, &[("lat", &scaled(&[lat; 24])), ("lon", &scaled(&longitudes))]);

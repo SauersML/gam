@@ -63,13 +63,22 @@ fn fit_bits() -> String {
 
 /// `fit_bits` on its own thread, failing the test if it does not return
 /// within [`HANG_BOUND`].
+///
+/// A joined thread stays in the list of threads for a moment, where it would
+/// look like one that the fit started.
 fn bounded_fit_bits(what: &str) -> String {
     let (sender, receiver) = mpsc::channel();
-    let fit = std::thread::spawn(move || drop(sender.send(fit_bits())));
-    let bits = receiver
+    let fit = std::thread::spawn(move || {
+        // SAFETY: `gettid` only reads the id of the calling thread.
+        drop(sender.send((fit_bits(), unsafe { libc::gettid() })));
+    });
+    let (bits, tid) = receiver
         .recv_timeout(HANG_BOUND)
         .unwrap_or_else(|err| panic!("{what}: fit did not finish in {HANG_BOUND:?}: {err}"));
     fit.join().expect("the fit thread returned");
+    while std::path::Path::new(&format!("/proc/self/task/{tid}")).exists() {
+        std::thread::yield_now();
+    }
     bits
 }
 
