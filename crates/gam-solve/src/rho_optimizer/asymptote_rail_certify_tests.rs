@@ -19,15 +19,18 @@ fn test_config() -> OuterConfig {
     }
 }
 
-/// Publish coordinate 0's gradient parts the way the REML assembly does beside
-/// a rail: the component `g` is the small difference of an `O(scale)` penalty
-/// channel and an `O(scale)` log-determinant channel, so its rounding bound is
-/// set by `scale`, not by `|g|`. The `e^{±ρ}` amplification of that bound in
-/// the pencil constant is what makes the probes nearest a rail unresolved.
-fn publish_cancelling_parts(rho: f64, g: f64, scale: f64) {
-    crate::estimate::outer_eval_capture::record_certificate_parts(&[
-        crate::estimate::outer_eval_capture::RhoGradientParts {
-            index: 0,
+/// Publish each coordinate's `(ρ, g)` gradient parts the way the REML assembly
+/// does beside a rail: the component `g` is the small difference of an
+/// `O(scale)` penalty channel and an `O(scale)` log-determinant channel, so its
+/// rounding bound is set by `scale`, not by `|g|`. The `e^{±ρ}` amplification
+/// of that bound in the pencil constant is what makes the probes nearest a rail
+/// unresolved.
+fn publish_cancelling_parts(coordinates: &[(f64, f64)], scale: f64) {
+    let parts: Vec<_> = coordinates
+        .iter()
+        .enumerate()
+        .map(|(index, &(rho, g))| crate::estimate::outer_eval_capture::RhoGradientParts {
+            index,
             lambda: rho.exp(),
             block_quadratic: 0.0,
             rank: 1,
@@ -38,8 +41,9 @@ fn publish_cancelling_parts(rho: f64, g: f64, scale: f64) {
             mode_response_logdet_h: 0.0,
             logdet_s: 0.0,
             total: g,
-        },
-    ]);
+        })
+        .collect();
+    crate::estimate::outer_eval_capture::record_certificate_parts(&parts);
 }
 
 /// A proven λ=∞ face certifies on the proof alone, whatever the depth of the
@@ -335,7 +339,7 @@ fn upper_tail_objective(
             evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let r = rho[0];
             let g = -scale * (c + drift_amp * r) * (-r).exp();
-            publish_cancelling_parts(r, g, scale);
+            publish_cancelling_parts(&[(r, g)], scale);
             Ok(OuterEval {
                 cost: value(r),
                 gradient: array![g],
@@ -465,7 +469,7 @@ fn tail_probe_resolves_narrow_regular_band_before_finite_box_2358() {
             in_eval.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tau = (-rho[0]).exp();
             let g = -c * tau - d * tau * tau;
-            publish_cancelling_parts(rho[0], g, 1.0);
+            publish_cancelling_parts(&[(rho[0], g)], 1.0);
             Ok(OuterEval {
                 cost: c * tau + 0.5 * d * tau * tau,
                 gradient: array![g],
@@ -633,7 +637,7 @@ fn tail_probe_ladder_never_leaves_the_coordinate_box_2388() {
             } else {
                 -c * (-r).exp()
             };
-            publish_cancelling_parts(r, grad, 1.0);
+            publish_cancelling_parts(&[(r, grad)], 1.0);
             Ok(OuterEval {
                 cost: (c * (-r).exp()).abs(),
                 gradient: array![grad],
@@ -762,7 +766,7 @@ fn upper_tail_with_interior(c: f64, a: f64) -> impl OuterObjective {
         move |_: &mut (), rho: &Array1<f64>| Ok((c * (-rho[0]).exp()).abs()),
         move |_: &mut (), rho: &Array1<f64>| {
             let r = rho[0];
-            publish_cancelling_parts(r, -c * (-r).exp(), 1.0);
+            publish_cancelling_parts(&[(r, -c * (-r).exp())], 1.0);
             Ok(OuterEval {
                 cost: (c * (-r).exp()).abs(),
                 gradient: array![-c * (-r).exp(), 0.0],
@@ -828,6 +832,67 @@ fn asymptote_rail_requires_psd_interior_sub_block() {
         reason.contains("not PSD") || reason.contains("interior"),
         "the decline must name the refusing gate, got: {reason}"
     );
+}
+
+/// The resolution bounds what the whole face leaves, not what each rail leaves.
+///
+/// `V = c(e^{−ρ₀} + e^{−ρ₁})` with each tail worth 0.6 of the criterion's
+/// resolution at `ρ̂`: either rail alone is inside it, both together leave 1.2
+/// of it, and a resolution twice as wide admits the pair.
+#[test]
+fn asymptote_rails_share_one_value_resolution() {
+    let config = test_config();
+    let resolution = outer_criterion_resolution(&config);
+    let rho = array![12.0, 12.0];
+    let c = 0.6 * resolution * rho[0].exp();
+    let mut obj = OuterProblem::new(2)
+        .with_gradient(Derivative::Analytic)
+        .build_objective(
+            (),
+            move |_: &mut (), rho: &Array1<f64>| Ok(c * rho.mapv(|r| (-r).exp()).sum()),
+            move |_: &mut (), rho: &Array1<f64>| {
+                let tails = rho.mapv(|r| c * (-r).exp());
+                publish_cancelling_parts(&[(rho[0], -tails[0]), (rho[1], -tails[1])], 1.0);
+                Ok(OuterEval {
+                    cost: tails.sum(),
+                    gradient: -&tails,
+                    hessian: HessianValue::Unavailable,
+                    inner_beta_hint: Some(rho.mapv(|r| (-r).exp())),
+                })
+            },
+            None::<fn(&mut ())>,
+            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+        );
+    let projected = array![0.0, 0.0];
+    let hessian = Array2::<f64>::eye(2);
+    let bounds = (array![-30.0, -30.0], array![30.0, 30.0]);
+    let mut certify = |railed: &[usize], objective_tol: f64| {
+        let inputs = AsymptoteRailInputs {
+            rho: &rho,
+            projected_gradient: &projected,
+            railed,
+            layout: OuterThetaLayout::new(2, 0),
+            hessian: &hessian,
+            bounds: &bounds,
+            stationarity_bound: StationarityBound::from_ladder(
+                1.0e-6,
+                StationarityBoundSource::SolverBand,
+            ),
+            objective_tol,
+            context: "two rails, one resolution",
+            config: &config,
+        };
+        try_certify_asymptote_rail(&mut obj, &inputs).expect("certification must not error")
+    };
+    for alone in [0usize, 1] {
+        let (_, _, rails) = certify(&[alone], resolution).expect("one tail is inside the resolution");
+        assert_eq!(rails.len(), 1);
+        assert!((rails[0].value_gap / resolution - 0.6).abs() < 1.0e-6);
+    }
+    let reason = certify(&[0, 1], resolution).expect_err("two tails leave 1.2 resolutions");
+    assert!(reason.contains("2 settled tails together"), "{reason}");
+    let (_, _, rails) = certify(&[0, 1], 2.0 * resolution).expect("the pair fits a wider resolution");
+    assert_eq!(rails.len(), 2);
 }
 
 /// #2453: what authorizes the asymptote certificate is the coordinate
