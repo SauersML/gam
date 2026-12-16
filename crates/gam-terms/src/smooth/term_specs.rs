@@ -536,6 +536,22 @@ impl SmoothBasisSpec {
         )
     }
 
+    /// Whether the smooth is a random curve for every level, with a prior on all of it: `re`,
+    /// and `fs` unless its null space is left free. The average over the levels is a part of
+    /// the draw. `x` or `s(x)` beside it must not take that part over: they would get the
+    /// standard error for these levels, not the one for the levels they were drawn from.
+    pub(crate) fn is_random_curve(&self) -> bool {
+        match self {
+            Self::ByVariable { inner, .. } => inner.is_random_curve(),
+            Self::FactorSmooth { spec } => match spec.flavour {
+                FactorSmoothFlavour::Re => true,
+                FactorSmoothFlavour::Fs { .. } => spec.marginal.double_penalty,
+                FactorSmoothFlavour::Sz | FactorSmoothFlavour::LevelSlopes => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Feature columns this basis consumes, used alongside `structural_kind`
     /// to disambiguate two same-kind smooths on different axes. Wrapper
     /// variants delegate to their inner basis.
@@ -2731,6 +2747,9 @@ pub struct TermCollectionDesign {
     /// instead of recomputing.
     pub linear_function_masses: Vec<Option<f64>>,
     pub random_effect_ranges: Vec<(String, Range<usize>)>,
+    /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
+    /// the curves of `fs` and the lines of `re`, but not a fixed factor.
+    pub exchangeable_ranges: Vec<Range<usize>>,
     pub random_effect_levels: Vec<(String, Vec<u64>)>,
     pub smooth: SmoothDesign,
 }

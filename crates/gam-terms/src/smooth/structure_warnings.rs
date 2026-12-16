@@ -178,7 +178,7 @@ pub(crate) fn collect_linear_smooth_overlap_warnings(
                 })
             })
             .collect::<Vec<_>>();
-        if overlaps.is_empty() {
+        if overlaps.is_empty() || smooth.basis.is_random_curve() {
             continue;
         }
         let overlap_features = overlaps
