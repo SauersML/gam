@@ -243,6 +243,26 @@ fn a_fit_does_not_depend_on_the_order_of_the_rows() {
     }
 }
 
+/// 1,000 noisy rows of a surface that is a sum of two curves and `product` times x z.
+fn surface(seed: u64, product: f64) -> ([Vec<f64>; 2], Vec<f64>) {
+    let mut rng = TestRng::new(seed);
+    let points: [Vec<f64>; 2] = [0, 1].map(|_| (0..1000).map(|_| rng.unit()).collect());
+    let y = (0..1000)
+        .map(|i| (points[0][i], points[1][i]))
+        .map(|(x, z)| (3.0 * x).sin() + 0.8 * z * z + (2.0 * z).cos() + product * x * z)
+        .map(|mean| mean + 0.3 * rng.normal())
+        .collect();
+    (points, y)
+}
+
+#[test]
+fn a_tensor_product_does_not_depend_on_the_units_of_one_margin() {
+    let (points, y) = surface(1, 1.5);
+    let moved = [points[0].clone(), each(&points[1], |z| 7.0 + 100.0 * z)];
+    let [one, other] = [&points, &moved].map(|points| curve("te(x, z)", points, &y, points));
+    assert_same("te(x, 7 + 100 z)", &one, &other, [1e-4, 1e-2]);
+}
+
 /// The search once ended at other smoothing parameters, and moved the fit by 2 to 10 % of
 /// its range (#1593).
 #[test]
@@ -253,13 +273,7 @@ fn a_fit_does_not_depend_on_the_order_of_the_terms_and_the_margins() {
         ("s(x) + s(z) + ti(x, z, k=[6,6])", "s(z) + s(x) + ti(z, x, k=[6,6])", 1.5, 1e-3),
     ] {
         for seed in [1, 3, 5] {
-            let mut rng = TestRng::new(seed);
-            let points: [Vec<f64>; 2] = [0, 1].map(|_| (0..1000).map(|_| rng.unit()).collect());
-            let y: Vec<f64> = (0..1000)
-                .map(|i| (points[0][i], points[1][i]))
-                .map(|(x, z)| (3.0 * x).sin() + 0.8 * z * z + (2.0 * z).cos() + product * x * z)
-                .map(|mean| mean + 0.3 * rng.normal())
-                .collect();
+            let (points, y) = surface(seed, product);
             let [one, other] = [terms, swapped].map(|terms| curve(terms, &points, &y, &points));
             assert_same(&format!("{terms}, seed {seed}"), &one, &other, [gap, 0.5]);
         }
@@ -334,7 +348,7 @@ fn a_gaussian_fit_moves_and_scales_with_its_response() {
 /// a constant was added.
 #[test]
 fn an_exact_quintic_fit_moves_with_its_response() {
-    for seed in 0..3 {
+    for seed in 0..6 {
         let [x, y] = noisy_curve(100, seed, 0.2, |x| (TAU * x).sin());
         let fit = |level: f64| {
             let terms = "s(x, degree=5, penalty_order=3, double_penalty=false)";

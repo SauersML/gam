@@ -31,7 +31,11 @@ def test_what_a_user_reads_has_the_shape(shape: str) -> None:
     plugin = model.predict({"x": grid}, return_type="dict")["linear_predictor_plugin"]
     (term,) = [block.name for block in model.term_blocks if block.kind != "intercept"]
     partial = np.asarray(model.partial_dependence(term, grid=grid).fit, float)
-    curves = {"the plug-in curve": plugin, "the partial dependence": partial}
+    curves = {
+        "the plug-in curve": plugin,
+        "the partial dependence": partial,
+        "the posterior mean": np.asarray(table["posterior_mean"], float),
+    }
     order, sign = SHAPES[shape]
     if order == 1:
         # Every curve in the posterior is monotone, so its quantiles at a point are too.

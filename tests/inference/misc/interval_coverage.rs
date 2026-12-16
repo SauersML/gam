@@ -140,14 +140,15 @@ fn gaussian_predictive_interval_covers_new_observation_at_nominal() {
     assert_gaussian_coverage(0x1891_9E_D1_C7_10, 0x1891_DE_517_B1, mode, Target::NewObservation);
 }
 
-/// The band of one of two terms, on the scale of the linear predictor. The term is the curve
-/// less its mean over the rows.
+/// The band of one of three terms, on the scale of the linear predictor. The term is the curve
+/// less its mean over the rows. The third term has no effect, and its band may be too wide.
 #[test]
 fn the_band_of_a_term_covers_its_curve() {
     for (family, seed) in [("gaussian", 0x1891_7E_21), ("binomial", 0x1891_7E_22)] {
         let mut design = CalibrationRng::new(0x1891_DE_7E);
         let mut column = || -> Vec<f64> { (0..250).map(|_| design.unit()).collect() };
-        let (x1, x2) = (column(), column());
+        let (x1, x2, x3) = (column(), column(), column());
+        let mut missed = 0;
         let interior: Vec<f64> =
             x1.iter().copied().filter(|x| (0.1..0.9).contains(x)).collect();
         assert_coverage(&format!("a term, {family}"), seed, 120, |rng| {
@@ -159,19 +160,23 @@ fn the_band_of_a_term_covers_its_curve() {
             };
             let y: Vec<f64> =
                 x1.iter().zip(&x2).map(|(&a, &b)| respond(first(a) + second(b))).collect();
-            let data = dataset(&[("x1", &x1), ("x2", &x2), ("y", &y)]);
-            let model = saved("y ~ s(x1) + s(x2)", &data, &config(family));
+            let data = dataset(&[("x1", &x1), ("x2", &x2), ("x3", &x3), ("y", &y)]);
+            let model = saved("y ~ s(x1) + s(x2) + s(x3)", &data, &config(family));
             let place = interior[pick(rng, interior.len())];
             let mean = x1.iter().map(|&x| first(x)).sum::<f64>() / x1.len() as f64;
-            let interval = |&claim: &f64| {
+            let interval = |term: &str, claim: f64| {
                 let grid = PartialDependenceGrid::Explicit(array![[place]]);
-                let effect = partial_effect(&model, "s(x1)", grid, claim).expect("a band");
+                let effect = partial_effect(&model, term, grid, claim).expect("a band");
                 let mode = effect.covariance_source;
                 assert!(matches!(mode, InferenceCovarianceMode::SmoothingCorrected), "{mode:?}");
                 Interval { lower: effect.bands.lower[0], upper: effect.bands.upper[0], claim }
             };
-            (first(place) - mean, LEVELS.iter().map(interval).collect())
+            let nothing = interval("s(x3)", 0.95);
+            missed += usize::from(nothing.lower > 0.0 || nothing.upper < 0.0);
+            (first(place) - mean, LEVELS.iter().map(|&claim| interval("s(x1)", claim)).collect())
         });
+        // Three standard errors above the 6 that are due.
+        assert!(missed <= 13, "{family}: {missed} of 120 bands miss an effect of zero");
     }
 }
 
@@ -327,8 +332,8 @@ fn bands(fit: &StandardFitResult, places: &[f64], level: f64) -> Vec<[f64; 2]> {
 }
 
 /// Fit 2,000 rows and require that 40,000 new observations at 200 places fall below the 95 %
-/// band in a share from `least` to 3.5 %, and above it in at most 3.5 %. The symmetric band
-/// around the true mean must break these limits, or the data show nothing.
+/// band in a share from `least` to 3.5 %, and above it likewise. The symmetric band around the
+/// true mean must break these limits, or the data show nothing.
 #[track_caller]
 fn assert_tails(
     family: &str,
@@ -357,7 +362,7 @@ fn assert_tails(
         }
     }
     eprintln!("{family}: below and above {fitted:.4?}, symmetric {symmetric:.4?}");
-    let holds = |[below, above]: [f64; 2]| below >= least && below.max(above) <= 0.035;
+    let holds = |shares: [f64; 2]| shares.iter().all(|share| (least..=0.035).contains(share));
     assert!(!holds(symmetric), "{family}: a symmetric band passes with {symmetric:?}");
     assert!(holds(fitted), "{family}: the shares below and above are {fitted:?}");
 }

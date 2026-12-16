@@ -79,28 +79,39 @@ fn draws_respect_coefficient_bounds() {
     }
 }
 
-/// The slope is near its upper limit. The draws were once those of a normal law, with a sixth
-/// of them above the limit (#1508), and they spread without regard to the noise (#1514).
+/// The slope is near its upper limit. The draws were once those of a normal law, with many of
+/// them above the limit (#1508), and they spread without regard to the noise (#1514). With a
+/// flat prior the law is a normal one between the limits, by default it is normal in the logit.
 #[test]
 fn draws_of_a_bounded_coefficient_follow_its_posterior() {
-    for family in ["gaussian", "binomial"] {
+    let flat = "y ~ bounded(x, min=0, max=1, prior=uniform)";
+    let default = "y ~ bounded(x, min=0, max=1)";
+    for (formula, family) in [(flat, "gaussian"), (flat, "binomial"), (default, "gaussian")] {
         let mut rng = TestRng::new(1508);
         let x: Vec<f64> = (0..300).map(|_| 2.0 * rng.unit() - 1.0).collect();
         let y: Vec<f64> = match family {
-            "gaussian" => x.iter().map(|x| 2.0 + 0.9 * x + rng.normal()).collect(),
+            "gaussian" => x.iter().map(|x| 2.0 + 0.94 * x + 0.3 * rng.normal()).collect(),
             _ => x.iter().map(|x| f64::from(rng.unit() < logistic(0.9 * x))).collect(),
         };
         let data = dataset(&[("x", &x), ("y", &y)]);
-        let formula = "y ~ bounded(x, min=0, max=1, prior=uniform)";
         let model = saved(formula, &data, &config(family));
         let fit = model.unified().expect("a saved fit");
-        let slope = fit.beta[1];
-        let error = fit.beta_standard_errors().expect("standard errors")[1];
-        let draws = draws(&model, &data, data.values.view()).column(1).to_owned();
-        assert!(draws.iter().all(|&d| 0.0 < d && d < 1.0), "{family}: a draw is outside");
-        let (mean, spread) = (draws.mean().expect("draws"), draws.std(1.0));
-        assert!((mean - slope).abs() < 0.2 * error, "{family}: the mean is {mean}, not {slope}");
-        assert!((spread / error - 1.0).abs() < 0.2, "{family}: a spread of {spread}, not {error}");
+        let mut slope = fit.beta[1];
+        let mut error = fit.beta_standard_errors().expect("standard errors")[1];
+        let mut draws = draws(&model, &data, data.values.view()).column(1).to_owned();
+        assert!(draws.iter().all(|&d| 0.0 < d && d < 1.0), "`{formula}`: a draw is outside");
+        if formula == default {
+            // 0.031 is the error of the slope without limits.
+            assert!((error / 0.031 - 1.0).abs() < 0.3, "`{formula}`: the error is {error}");
+            let logit = |p: f64| (p / (1.0 - p)).ln();
+            error /= slope * (1.0 - slope);
+            slope = logit(slope);
+            draws.mapv_inplace(logit);
+        }
+        let off = (draws.mean().expect("draws") - slope) / error;
+        let spread = draws.std(1.0) / error;
+        assert!(off.abs() < 0.2, "`{formula}`, {family}: the mean is off by {off} errors");
+        assert!((spread - 1.0).abs() < 0.2, "`{formula}`, {family}: they spread {spread} errors");
     }
 }
 

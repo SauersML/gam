@@ -166,7 +166,7 @@ fn radial_smooths_recover_the_truth_on_every_draw() {
         ("y ~ matern(x)", 1, 200, 5, wave),
         ("y ~ matern(x, z)", 2, 150, 5, surface),
         ("y ~ matern(x, z)", 2, 400, 5, surface),
-        ("y ~ duchon(x, z)", 2, 300, 10, surface),
+        ("y ~ duchon(x, z)", 2, 300, 20, surface),
     ] {
         for (draw, rows) in cube(draws * n, d).chunks(n).enumerate() {
             let [x, z] = [0, d - 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());

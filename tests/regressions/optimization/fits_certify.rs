@@ -60,7 +60,7 @@ fn small_binomial_samples_certify_3239() {
 fn eight_smooths_with_a_block_correction_certify() {
     let data = load("pygam_conv_fuzz_additive/case0_binomial_n1000.csv");
     let smooths = [0, 1, 2, 3, 4, 5, 6, 7].map(|j| format!("s(x{j})")).join(" + ");
-    certifies(&format!("y ~ {smooths}"), &data, "binomial");
+    assert_corrected(&certifies(&format!("y ~ {smooths}"), &data, "binomial").fit);
 }
 
 /// The block correction, 0.03 here, was once switched on and off along the search. The

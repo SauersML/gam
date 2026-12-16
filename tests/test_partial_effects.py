@@ -82,7 +82,10 @@ def test_an_effect_is_the_block_of_its_term(data, model, term):
     # and the levels of a group, which share the error of the intercept.
     columns, _, covariance = blocks[0]
     correlation = columns @ covariance @ columns.T / np.outer(effect.se, effect.se)
-    wider = effect.simultaneous_critical > 1.04 * effect.pointwise_critical
+    ratio = effect.simultaneous_critical / effect.pointwise_critical
+    # The numerator is simulated.
+    assert ratio > 0.97
+    wider = ratio > 1.04
     assert wider == (correlation.min() < 0.9), correlation.min()
     assert wider or term in ("v", "g")
     for name, values in swept.items():
