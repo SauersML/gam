@@ -30,63 +30,13 @@
 //! and the surviving ridge is a genuine double-penalty coordinate (it shrinks
 //! only the constrained curvature seminorm's null space).
 
-use gam::basis::{
-    CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec,
-    OneDimensionalBoundary, PenaltySource, SpatialIdentifiability,
-};
+use crate::regressions::misc::regression_2726_joint_psi_seed_shares_theta0::spec_1d;
+use gam::basis::PenaltySource;
 use gam::smooth::{
-    ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec,
-    build_term_collection_design, freeze_term_collection_from_design,
+    SmoothBasisSpec, TermCollectionSpec, build_term_collection_design,
+    freeze_term_collection_from_design,
 };
 use ndarray::{Array2, ArrayView2};
-
-/// The `perf_scale::misc::kappa_loop_n_scaling` fixture: a 1-D hybrid Duchon
-/// (`length_scale = Some`) with every operator penalty active, on the default
-/// `OrthogonalToParametric` identifiability. That combination is what puts a
-/// `DoublePenaltyNullspace` trend ridge and a non-trivial global gauge in the
-/// same term, which is the configuration the two builders disagreed on.
-fn spec_1d(length_scale: f64) -> TermCollectionSpec {
-    TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "duchon_1d".to_string(),
-            basis: SmoothBasisSpec::Duchon {
-                feature_cols: vec![0],
-                spec: DuchonBasisSpec {
-                    radial_reparam: None,
-                    center_strategy: CenterStrategy::FarthestPoint { num_centers: 12 },
-                    periodic: None,
-                    length_scale: Some(gam::basis::MaternLengthScale::auto_resolved(length_scale)),
-                    power: 1.0,
-                    nullspace_order: DuchonNullspaceOrder::Linear,
-                    identifiability: SpatialIdentifiability::default(),
-                    aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
-                    boundary: OneDimensionalBoundary::Open,
-                },
-                input_scale: None,
-            },
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    }
-}
 
 fn covariate(n: usize) -> Array2<f64> {
     let mut x = Array2::<f64>::zeros((n, 1));

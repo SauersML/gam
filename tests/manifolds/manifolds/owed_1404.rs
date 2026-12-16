@@ -45,26 +45,11 @@
 //!    kernel across the series/closed-form κ = 0 seam. This is the per-distance
 //!    correctness underlying the `psi_kappa[..]` outer-gradient audit.
 
+use crate::identifiability::smooths::constant_curvature_smooth::chart_points;
 use gam::basis::{CenterStrategy, ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, build_constant_curvature_basis, constant_curvature_kernel_matrix};
 use gam::terms::basis::{BasisMetadata, PenaltySource};
-use ndarray::{Array2, array};
 
 const LENGTH_SCALE: f64 = 1.5;
-
-/// Chart points inside the unit disk so every κ ∈ [−1, 1] keeps all points
-/// in-chart (the κ = −1 chart is the open unit ball).
-fn chart_points() -> Array2<f64> {
-    array![
-        [0.05, -0.10],
-        [-0.42, 0.31],
-        [0.58, 0.22],
-        [-0.15, -0.66],
-        [0.33, 0.49],
-        [-0.71, -0.05],
-        [0.12, 0.07],
-        [0.46, -0.39],
-    ]
-}
 
 /// #1404 (1): the κ = 1 kernel is the great-circle geodesic-exponential. The
 /// diagonal self-distance is analytically zero, so the diagonal kernel is

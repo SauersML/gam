@@ -1,10 +1,10 @@
 mod factors;
-mod families;
+pub(crate) mod families;
 mod gpu;
 mod manifolds;
-mod misc;
+pub(crate) mod misc;
 mod optimization;
 mod predict;
 mod sae;
 mod smooths;
-mod survival;
+pub(crate) mod survival;

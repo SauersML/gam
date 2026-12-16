@@ -1,4 +1,3 @@
-mod cylinder_fit_profile;
 mod cylinder_periodic;
 mod cylinder_torus_advanced_periodicity;
 mod cylinder_torus_quality_batch_d;
@@ -20,7 +19,7 @@ mod sphere_polar_latitude_band_profile;
 mod sphere_pole_continuity;
 mod sphere_quality_batch_a;
 mod sphere_response_robustness;
-mod sphere_seam_zero_to_two_pi;
+pub(crate) mod sphere_seam_zero_to_two_pi;
 mod sphere_single_hemisphere_data_does_not_blow_up;
 mod sphere_single_hemisphere_extrapolation;
 mod sphere_small_k_corner_cases;

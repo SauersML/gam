@@ -11,26 +11,12 @@
 //! rungs (curvature `Primary`, amplitude `OperatorMass`, the affine trend ridge)
 //! stay single, so a smooth, linearly-useful axis keeps its slope.
 
+use super::duchon_collocation_conditioning::synthetic_data;
 use gam::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
     OneDimensionalBoundary, PenaltySource, SpatialIdentifiability, build_duchon_basis,
 };
 use ndarray::Array2;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use rand_distr::{Distribution, Uniform};
-
-fn synthetic_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let dist = Uniform::new(-1.0_f64, 1.0).expect("uniform params valid");
-    let mut data = Array2::<f64>::zeros((n, d));
-    for i in 0..n {
-        for j in 0..d {
-            data[[i, j]] = dist.sample(&mut rng);
-        }
-    }
-    data
-}
 
 /// A 2-D cubic Duchon spec (`s = (d−1)/2 = 0.5`), with `scale_dims` toggled via
 /// the presence of `aniso_log_scales`.

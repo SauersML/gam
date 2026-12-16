@@ -21,6 +21,7 @@
 //! constraint (monotone / convex / concave) on a held-out grid with a genuine
 //! response span. The unconstrained `s(x)` control must also succeed.
 
+use super::cli_ffi_fit_parity_1196::sqrt_dataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
@@ -73,37 +74,6 @@ fn range_of(v: &[f64]) -> f64 {
     let lo = v.iter().cloned().fold(f64::INFINITY, f64::min);
     let hi = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     hi - lo
-}
-
-/// Deterministic `y = sqrt(x) + N(0, 0.05²)` on x ∈ [0,1], strictly increasing
-/// AND concave in expectation — so it exercises both the monotone and the
-/// concave constraints as non-binding, and convex/monotone_decreasing as
-/// mildly binding. Self-contained SplitMix64 + Box-Muller keeps it reproducible.
-fn sqrt_dataset(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut state: u64 = 11;
-    let mut next_unit = move || -> f64 {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut x = vec![0.0f64; n];
-    for xi in x.iter_mut() {
-        *xi = next_unit();
-    }
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let y: Vec<f64> = x
-        .iter()
-        .map(|&xi| {
-            let u1 = next_unit().max(1e-300);
-            let u2 = next_unit();
-            let noise = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-            xi.sqrt() + 0.05 * noise
-        })
-        .collect();
-    (x, y)
 }
 
 #[test]

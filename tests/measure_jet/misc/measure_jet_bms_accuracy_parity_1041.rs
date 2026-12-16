@@ -77,6 +77,7 @@
 //!   component below, never a fixed coefficient toll fused into this
 //!   estimand"*).
 
+use gam::test_support::rng::TestRng;
 use gam::families::bms::BernoulliMarginalSlopeFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
@@ -87,29 +88,6 @@ use ndarray::Array2;
 const N_TRAIN: usize = 1_500;
 const N_TEST: usize = 600;
 const CENTERS: usize = 10;
-
-use gam::utils::splitmix64;
-/// SplitMix64 — same data law as `measure_jet_bms_backend.rs` so the two
-/// tests share one generative construction.
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn next_unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit().max(1e-12);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
 
 /// Planted slope truth: monotone in x1, flat in x2.
 fn beta_true(x1: f64) -> f64 {
@@ -192,31 +170,31 @@ fn fit_bms(body: &str, ds: &gam::data::EncodedDataset) -> BernoulliMarginalSlope
 /// One replicate draw of the fixture's generator, offset so the arms are fixed
 /// before the run rather than chosen after it.
 ///
-/// SplitMix64's golden-gamma stride is modular by construction (2*gamma already
+/// TestRng's golden-gamma stride is modular by construction (2*gamma already
 /// exceeds `u64::MAX`), so it has to be spelled as a wrapping multiply. Written
 /// as `*` this panicked at `rep = 2` in any debug build, which is why #2754's
 /// replication estimate had never been computed from more than two draws.
 fn draw(rep: usize) -> (gam::data::EncodedDataset, Vec<(f64, f64)>) {
     let off = (rep as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut rng = SplitMix64::new(0x1041_2026_0613_0001u64.wrapping_add(off));
+    let mut rng = TestRng::new(0x1041_2026_0613_0001u64.wrapping_add(off));
     let mut x1 = vec![0.0; N_TRAIN];
     let mut x2 = vec![0.0; N_TRAIN];
     let mut z = vec![0.0; N_TRAIN];
     for i in 0..N_TRAIN {
-        x1[i] = rng.next_unit();
-        x2[i] = rng.next_unit();
-        z[i] = rng.next_normal();
+        x1[i] = rng.unit();
+        x2[i] = rng.unit();
+        z[i] = rng.normal();
     }
-    let mut rng_y = SplitMix64::new(0x1041_2026_0613_0002u64.wrapping_add(off));
+    let mut rng_y = TestRng::new(0x1041_2026_0613_0002u64.wrapping_add(off));
     let mut y = vec![0.0; N_TRAIN];
     for i in 0..N_TRAIN {
         let eta = alpha_true(x1[i], x2[i]) + beta_true(x1[i]) * z[i];
         let p = normal_cdf(eta).clamp(1e-9, 1.0 - 1e-9);
-        y[i] = if rng_y.next_unit() < p { 1.0 } else { 0.0 };
+        y[i] = if rng_y.unit() < p { 1.0 } else { 0.0 };
     }
-    let mut rng_g = SplitMix64::new(0x1041_2026_0613_0003u64.wrapping_add(off));
+    let mut rng_g = TestRng::new(0x1041_2026_0613_0003u64.wrapping_add(off));
     let grid: Vec<(f64, f64)> = (0..N_TEST)
-        .map(|_| (rng_g.next_unit(), rng_g.next_unit()))
+        .map(|_| (rng_g.unit(), rng_g.unit()))
         .collect();
     (build_dataset(&x1, &x2, &y, &z), grid)
 }

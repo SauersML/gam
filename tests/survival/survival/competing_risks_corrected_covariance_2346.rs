@@ -23,30 +23,11 @@
 //!    REML fit on finite data are not known exactly);
 //! 4. symmetry + finiteness of the corrected matrix.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::model_types::SmoothingCorrectionMethod;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use gam_linalg::faer_ndarray::FaerEigh;
-
-/// Deterministic SplitMix64 → byte-identical data run-to-run (no external RNG,
-/// and no library helper whose removal could take this fixture with it).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        gam_linalg::utils::splitmix64(&mut self.state)
-    }
-
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-}
 
 #[test]
 fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
@@ -54,7 +35,7 @@ fn competing_risks_fit_carries_smoothing_corrected_covariance_2346() {
     // (cause 1 rises with x, cause 2 falls) — the same generator shape as the
     // #1593 invariance guard, smaller n for a CI-affordable REML solve.
     let n = 600usize;
-    let mut rng = SplitMix64::new(2346);
+    let mut rng = TestRng::new(2346);
     let horizon = 6.0_f64;
     let mut rows = Vec::with_capacity(n);
     for _ in 0..n {

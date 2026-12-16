@@ -1,3 +1,4 @@
+use super::autodiff_custom_family_joint_laml::design_hyper_layout;
 use gam::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
     ParameterBlockState, PenaltyMatrix,
@@ -10,21 +11,6 @@ use gam::matrix::SymmetricMatrix;
 use gam_problem::ExactNewtonJointPsiTerms;
 use ndarray::{Array1, Array2, array};
 use num_dual::{DualNum, first_derivative};
-
-/// Wrap raw per-block design psi derivatives into the typed
-/// [`CustomFamilyHyperLayout`] the joint-hyper evaluation now consumes
-/// (design axes only; no family-local axes).
-fn design_hyper_layout(
-    design_derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>>,
-) -> CustomFamilyHyperLayout {
-    let axis_count: usize = design_derivative_blocks.iter().map(Vec::len).sum();
-    CustomFamilyHyperLayout::new(
-        design_derivative_blocks,
-        Vec::new(),
-        Array1::zeros(axis_count),
-    )
-    .expect("test design-hyper layout must satisfy the typed axis contract")
-}
 
 #[derive(Clone)]
 struct ScalarPseudoLaplaceRhoFamily {

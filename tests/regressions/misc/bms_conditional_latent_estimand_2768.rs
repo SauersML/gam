@@ -72,7 +72,7 @@ fn next_gauss(state: &mut u64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-fn standardized(mut v: Vec<f64>) -> Vec<f64> {
+pub(crate) fn standardized(mut v: Vec<f64>) -> Vec<f64> {
     let n = v.len() as f64;
     let mean = v.iter().sum::<f64>() / n;
     let sd = (v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n)

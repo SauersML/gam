@@ -30,54 +30,10 @@
 //! Tsang gamma → beta sampler), mirroring
 //! `beta_phi_smooth_plus_parametric`.
 
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-
-use gam::utils::splitmix64;
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn unif(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / (1u64 << 53) as f64)
-    }
-    fn normal(&mut self) -> f64 {
-        let u1 = self.unif();
-        let u2 = self.unif();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-    }
-    fn gamma_ge1(&mut self, shape: f64) -> f64 {
-        let d = shape - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
-        for _ in 0..10_000 {
-            let x = self.normal();
-            let v = (1.0 + c * x).powi(3);
-            if v <= 0.0 {
-                continue;
-            }
-            let u = self.unif();
-            if u < 1.0 - 0.0331 * x.powi(4) {
-                return d * v;
-            }
-            if u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
-                return d * v;
-            }
-        }
-        d
-    }
-    fn beta(&mut self, a: f64, b: f64) -> f64 {
-        let ga = self.gamma_ge1(a);
-        let gb = self.gamma_ge1(b);
-        ga / (ga + gb)
-    }
-}
 
 const N: usize = 800;
 /// True precision of the pure-noise response. Well away from the φ = 1 seed and
@@ -89,7 +45,7 @@ const MU: f64 = 0.5;
 
 /// `y ~ Beta(MU·PHI, (1−MU)·PHI)` with `x` an independent covariate.
 fn make_pure_noise_dataset() -> (Vec<f64>, Vec<f64>) {
-    let mut rng = SplitMix64::new(0x2369_2369_2369_2369);
+    let mut rng = TestRng::new(0x2369_2369_2369_2369);
     let mut x = Vec::with_capacity(N);
     let mut y = Vec::with_capacity(N);
     for _ in 0..N {
@@ -161,7 +117,7 @@ fn beta_parametric_fit_certifies_and_recovers_slope() {
     const B0: f64 = 0.3;
     const B1: f64 = 0.9;
 
-    let mut rng = SplitMix64::new(0x0FED_CBA9_8765_4321);
+    let mut rng = TestRng::new(0x0FED_CBA9_8765_4321);
     let mut x = Vec::with_capacity(N);
     let mut y = Vec::with_capacity(N);
     for _ in 0..N {

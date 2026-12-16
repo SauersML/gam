@@ -33,7 +33,9 @@
 //! magnitude headroom is what makes
 //! this a genuine scale-invariance test rather than a tolerance-tweak test.
 
-use gam::inference::model::FittedModel;
+use super::nonnegative_constraint_kkt_abort_with_free_term::constrained_x_estimands;
+use super::nonnegative_constraint_kkt_abort_with_free_term::write_probe_csv;
+use super::nonnegative_constraint_kkt_abort_with_free_term::read_means;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -59,47 +61,6 @@ fn write_training_csv(path: &Path) {
             .expect("write training row");
     }
     writer.flush().expect("flush training csv");
-}
-
-/// Four probe rows: a pair isolating the `x` slope (x2 held at 0.4) and a pair
-/// isolating the `x2` slope (x held at 0.5).
-fn write_probe_csv(path: &Path) {
-    let mut writer = csv::Writer::from_path(path).expect("create probe csv");
-    writer.write_record(["x", "x2", "y"]).expect("write header");
-    for &(x, x2) in &[(0.0_f64, 0.4_f64), (0.8, 0.4), (0.5, 0.0), (0.5, 1.0)] {
-        writer
-            .write_record([format!("{x:.12}"), format!("{x2:.12}"), "0.0".to_string()])
-            .expect("write probe row");
-    }
-    writer.flush().expect("flush probe csv");
-}
-
-fn read_means(path: &Path) -> Vec<f64> {
-    let mut reader = csv::Reader::from_path(path).expect("open predictions csv");
-    let headers = reader.headers().expect("predict csv headers").clone();
-    let mean_idx = headers
-        .iter()
-        .position(|h| h == "posterior_mean")
-        .expect("standard predict csv has a posterior_mean column");
-    reader
-        .records()
-        .map(|rec| {
-            rec.expect("predict csv row")[mean_idx]
-                .parse::<f64>()
-                .expect("numeric prediction")
-        })
-        .collect()
-}
-
-fn constrained_x_estimands(model_path: &Path) -> (f64, f64) {
-    let model = FittedModel::load_from_path(model_path).expect("load constrained saved model");
-    let fit = model.unified().expect("saved model carries unified fit");
-    let posterior = fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .expect("nonnegative coefficient persists its constrained posterior");
-    (posterior.mode[1], fit.beta[1])
 }
 
 fn try_fit(dir: &Path, label: &str, formula: &str) -> (bool, PathBuf, String) {

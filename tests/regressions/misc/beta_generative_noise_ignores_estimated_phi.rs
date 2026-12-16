@@ -27,6 +27,7 @@
 //! RNG-free and deterministic: a fixed-seed inline Beta sampler builds the data.
 //! The assertion mirrors exactly what the generate CLI composes.
 
+use gam::test_support::rng::TestRng;
 use gam::generative::NoiseModel;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
@@ -34,59 +35,13 @@ use gam::{
 
 // ----- deterministic sampling primitives (no external RNG crate) -----
 
-use gam::utils::splitmix64;
 use gam_math::special::logistic;
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn unif(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / (1u64 << 53) as f64)
-    }
-    fn normal(&mut self) -> f64 {
-        let u1 = self.unif();
-        let u2 = self.unif();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-    }
-    fn gamma_ge1(&mut self, shape: f64) -> f64 {
-        let d = shape - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
-        for _ in 0..10_000 {
-            let x = self.normal();
-            let v = (1.0 + c * x).powi(3);
-            if v <= 0.0 {
-                continue;
-            }
-            let u = self.unif();
-            if u < 1.0 - 0.0331 * x.powi(4) {
-                return d * v;
-            }
-            if u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
-                return d * v;
-            }
-        }
-        d
-    }
-    fn beta(&mut self, a: f64, b: f64) -> f64 {
-        let ga = self.gamma_ge1(a);
-        let gb = self.gamma_ge1(b);
-        ga / (ga + gb)
-    }
-}
-
 /// High-precision Beta data: `logit(mu) = 0.4 + 0.8*x1 - 0.5*x2`, precision
 /// `phi = 20`. `eta` is clamped so every Beta shape stays >= 1.
 fn make_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     const N: usize = 6000;
     const PHI: f64 = 20.0;
-    let mut rng = SplitMix64::new(0x0BADF00D_DEADBEEF);
+    let mut rng = TestRng::new(0x0BADF00D_DEADBEEF);
     let mut x1 = Vec::with_capacity(N);
     let mut x2 = Vec::with_capacity(N);
     let mut y = Vec::with_capacity(N);
@@ -105,7 +60,7 @@ fn make_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (y, x1, x2)
 }
 
-fn encode(y: &[f64], x1: &[f64], x2: &[f64]) -> gam::inference::data::EncodedDataset {
+pub(crate) fn encode(y: &[f64], x1: &[f64], x2: &[f64]) -> gam::inference::data::EncodedDataset {
     let headers = vec!["y".to_string(), "x1".to_string(), "x2".to_string()];
     let rows: Vec<csv::StringRecord> = (0..y.len())
         .map(|i| {

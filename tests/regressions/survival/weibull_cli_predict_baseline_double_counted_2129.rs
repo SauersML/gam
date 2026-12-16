@@ -28,6 +28,7 @@
 //! lives entirely in a structural time basis with a zero parametric offset), so
 //! any failure below is specific to the Weibull likelihood mode.
 
+use super::weibull_cli_library_predict_parity_2129::write_training_csv;
 use std::path::Path;
 use std::process::Command;
 
@@ -69,24 +70,6 @@ fn build_training_rows() -> Vec<(f64, i64, f64)> {
         rows.push((exit, event, x));
     }
     rows
-}
-
-fn write_training_csv(path: &Path, rows: &[(f64, i64, f64)]) {
-    let mut writer = csv::Writer::from_path(path).expect("create training csv");
-    writer
-        .write_record(["t0", "t1", "event", "x"])
-        .expect("write header");
-    for (exit, event, x) in rows {
-        writer
-            .write_record([
-                "0.0".to_string(),
-                format!("{exit:.12}"),
-                event.to_string(),
-                format!("{x:.12}"),
-            ])
-            .expect("write training row");
-    }
-    writer.flush().expect("flush training csv");
 }
 
 fn write_grid_csv(path: &Path) {
@@ -143,7 +126,7 @@ fn fit(train: &Path, likelihood: &str, model: &Path) {
     );
 }
 
-fn predict(model: &Path, grid: &Path, out: &Path) {
+pub(crate) fn predict(model: &Path, grid: &Path, out: &Path) {
     let mut cmd = Command::new(gam::gam_binary!());
     cmd.arg("predict")
         .arg(model)

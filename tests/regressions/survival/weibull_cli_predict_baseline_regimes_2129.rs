@@ -33,6 +33,8 @@
 //! baseline covariate (`x = 0`), asserting `eta = log H(t)` is linear in `log t`
 //! with slope ≈ the true shape `k` and the survival curve tracks the truth.
 
+use super::weibull_cli_predict_baseline_double_counted_2129::predict as predict_plugin;
+use crate::prediction::predict::predict_linear_term_extrapolation_se_grows::read_column;
 use std::path::Path;
 use std::process::Command;
 
@@ -139,24 +141,6 @@ fn write_grid_csv(path: &Path) {
     writer.flush().expect("flush grid csv");
 }
 
-fn read_column(path: &Path, name: &str) -> Vec<f64> {
-    let mut reader = csv::Reader::from_path(path).expect("open predictions csv");
-    let headers = reader.headers().expect("predict csv headers").clone();
-    let idx = headers
-        .iter()
-        .position(|h| h == name)
-        .unwrap_or_else(|| panic!("predict csv missing `{name}` column: {headers:?}"));
-    reader
-        .records()
-        .map(|rec| {
-            let rec = rec.expect("predict csv row");
-            rec[idx]
-                .parse::<f64>()
-                .unwrap_or_else(|err| panic!("non-numeric `{name}`: {:?} ({err})", &rec[idx]))
-        })
-        .collect()
-}
-
 fn fit(train: &Path, formula: &str, model: &Path) {
     let mut cmd = Command::new(gam::gam_binary!());
     cmd.arg("fit")
@@ -167,16 +151,6 @@ fn fit(train: &Path, formula: &str, model: &Path) {
         .arg(model);
     run_or_panic(cmd, &format!("gam fit `{formula}` (weibull)"));
     assert!(model.is_file(), "gam fit did not write {model:?}");
-}
-
-fn predict_plugin(model: &Path, grid: &Path, out: &Path) {
-    let mut cmd = Command::new(gam::gam_binary!());
-    cmd.arg("predict")
-        .arg(model)
-        .arg(grid)
-        .arg("--out")
-        .arg(out);
-    run_or_panic(cmd, "gam predict");
 }
 
 /// Least-squares slope of `y` regressed on `x`.

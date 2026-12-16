@@ -16,7 +16,7 @@ mod gamma_observation_interval_symmetric_skew_miscoverage;
 mod gamma_parametric_reml_nonfinite_cost;
 mod gamma_smooth_reml_highvar_rejects_all_seeds_2128;
 mod gamma_smooth_reml_startup_rejects_all_seeds;
-mod gaussian_duchon_inference_nuts_not_quadratic;
+pub(crate) mod gaussian_duchon_inference_nuts_not_quadratic;
 mod gaussian_reml_lambda_invariant_to_response_rescale;
 mod gaussian_sample_refit_dispersion_collapse;
 mod gaussian_smooth_high_leverage_alo_hessian_abort;

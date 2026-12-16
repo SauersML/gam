@@ -1,5 +1,6 @@
 mod event_history_scaling;
 mod kappa_loop_n_scaling;
+mod kappa_loop_n_scaling_ladder_probe;
 mod large_scale_accuracy_sweep;
 mod large_scale_ctn_bootstrap_repro;
 mod large_scale_perf_benchmark;
@@ -10,5 +11,4 @@ mod rho_outer_loop_n_scaling;
 mod rho_posterior_tier0_real_fit;
 mod row_metric_contract;
 mod row_metric_loud_vs_loadbearing;
-mod sparse_dense_imbalance_diagnose;
 mod trust_region_step_is_radius_bounded;

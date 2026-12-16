@@ -32,7 +32,7 @@ use ndarray::{Array2, ArrayView2, array};
 /// `include_intercept = false` keep the columns the bare kernel values, and the
 /// literal entry honors an explicit all-zero η as the isotropic metric — exactly
 /// the function the public input-location jet claims to differentiate (#437, #1042).
-fn forward_kernel(
+pub(crate) fn forward_kernel(
     points: ArrayView2<'_, f64>,
     centers: &Array2<f64>,
     length_scale: f64,

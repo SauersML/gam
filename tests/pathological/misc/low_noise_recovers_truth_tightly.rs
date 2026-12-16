@@ -8,36 +8,12 @@
 //! plateauing too early, (b) a hidden penalty floor that prevents
 //! λ → 0, or (c) a basis representation defect.
 
-use csv::StringRecord;
+use crate::basis_smooth::smooths::matern_nu_sweep_easy_truth::build_data;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use rand_distr::{Distribution, Normal, Uniform};
-
-fn build_data(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let ux = Uniform::new(0.0, 1.0).expect("uniform");
-    let noise = Normal::new(0.0, sigma).expect("normal");
-    let mut x: Vec<f64> = (0..n).map(|_| ux.sample(&mut rng)).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let y: Vec<f64> = x
-        .iter()
-        .map(|&t| (2.0 * std::f64::consts::PI * t).sin() + noise.sample(&mut rng))
-        .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    let rows: Vec<StringRecord> = x
-        .iter()
-        .zip(y.iter())
-        .map(|(a, b)| StringRecord::from(vec![a.to_string(), b.to_string()]))
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
 
 fn fit_predict(formula: &str, data: &gam::data::EncodedDataset, x_test: &[f64]) -> Vec<f64> {
     let cfg = FitConfig {

@@ -5,43 +5,18 @@
 //! (the probit scale `c(a) = √(1 + rᵀΣr)` via `quadratic_form`,
 //! and `normal_cdf`) so the test file is self-contained.
 
+use gam::test_support::rng::TestRng;
 use gam::families::bms::MarginalSlopeCovariance;
 use gam::families::survival::marginal_slope::{RigidVectorValueWorkspace, survival_marginal_slope_vector_neglog};
 use ndarray::{Array1, Array2};
 
 // -------- inline splitmix64 PRNG ----------------------------------------
 
-use gam::utils::splitmix64;
-#[derive(Clone, Copy)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform in (0, 1), never 0 or 1.
-    fn next_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11; // 53 bits
-        (bits as f64 + 0.5) * (1.0 / (1u64 << 53) as f64)
-    }
-
-    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.next_unit()
-    }
-}
-
 // -------- closed-form neglog from primitives ----------------------------
 
 // -------- fixture generators --------------------------------------------
 
-fn make_full_psd(rng: &mut SplitMix64, k: usize) -> MarginalSlopeCovariance {
+fn make_full_psd(rng: &mut TestRng, k: usize) -> MarginalSlopeCovariance {
     // Sigma = L L^T + 0.1 I, symmetric PSD.
     let mut l = Array2::<f64>::zeros((k, k));
     for i in 0..k {
@@ -70,7 +45,7 @@ fn make_full_psd(rng: &mut SplitMix64, k: usize) -> MarginalSlopeCovariance {
     MarginalSlopeCovariance::full(sigma).unwrap()
 }
 
-fn make_diagonal(rng: &mut SplitMix64, k: usize) -> MarginalSlopeCovariance {
+fn make_diagonal(rng: &mut TestRng, k: usize) -> MarginalSlopeCovariance {
     let mut diag = Array1::<f64>::zeros(k);
     for i in 0..k {
         diag[i] = rng.uniform(0.05, 2.0);
@@ -78,7 +53,7 @@ fn make_diagonal(rng: &mut SplitMix64, k: usize) -> MarginalSlopeCovariance {
     MarginalSlopeCovariance::diagonal(diag).unwrap()
 }
 
-fn make_low_rank(rng: &mut SplitMix64, k: usize, rank: usize) -> MarginalSlopeCovariance {
+fn make_low_rank(rng: &mut TestRng, k: usize, rank: usize) -> MarginalSlopeCovariance {
     let r = rank.max(1).min(k + 1);
     let mut factor = Array2::<f64>::zeros((k, r));
     for i in 0..k {
@@ -89,11 +64,11 @@ fn make_low_rank(rng: &mut SplitMix64, k: usize, rank: usize) -> MarginalSlopeCo
     MarginalSlopeCovariance::low_rank(factor).unwrap()
 }
 
-fn random_slopes(rng: &mut SplitMix64, k: usize) -> Vec<f64> {
+fn random_slopes(rng: &mut TestRng, k: usize) -> Vec<f64> {
     (0..k).map(|_| rng.uniform(-0.6, 0.6)).collect()
 }
 
-fn random_z(rng: &mut SplitMix64, k: usize) -> Vec<f64> {
+fn random_z(rng: &mut TestRng, k: usize) -> Vec<f64> {
     (0..k).map(|_| rng.uniform(-1.5, 1.5)).collect()
 }
 
@@ -158,7 +133,7 @@ fn neglog_event_zero_is_bitwise_invariant_under_qd1() {
 #[test]
 fn neglog_errors_when_derivative_guard_is_violated() {
     for k in [1usize, 2, 3] {
-        let mut rng = SplitMix64::new(0xDEAD_BEEF_0000 ^ (k as u64));
+        let mut rng = TestRng::new(0xDEAD_BEEF_0000 ^ (k as u64));
         let covariance = make_full_psd(&mut rng, k);
         let slopes = random_slopes(&mut rng, k);
         let z = random_z(&mut rng, k);
@@ -337,7 +312,7 @@ fn neglog_invariant_under_joint_negation_of_z_and_slopes() {
     for &k in &ks {
         for fixture in 0..50u64 {
             seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut rng = SplitMix64::new(seed ^ (k as u64) ^ fixture);
+            let mut rng = TestRng::new(seed ^ (k as u64) ^ fixture);
             let shape_id = fixture % 3;
             let covariance = match shape_id {
                 0 => make_diagonal(&mut rng, k),

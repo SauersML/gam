@@ -58,40 +58,15 @@
 //! convergence scale by the weighted response variance, mirroring the existing
 //! column conditioning), this test passes unchanged.
 
-use csv::StringRecord;
+use super::gaussian_reml_lambda_invariant_to_response_rescale::dataset_with_scale;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use rand_distr::{Distribution, Normal, Uniform};
-
-/// Fixed synthetic Gaussian dataset `y0 = sin(2π x) + N(0, 0.3)`, with every
-/// response multiplied by `a`. The covariate column and the noise realization
-/// are identical for every `a` (same seed), so the only difference between two
-/// datasets is the multiplicative response scale.
-fn dataset_with_scale(a: f64, n: usize) -> gam::data::EncodedDataset {
-    let mut rng = StdRng::seed_from_u64(20240615);
-    let u = Uniform::new(0.0_f64, 1.0).expect("uniform");
-    let noise = Normal::new(0.0, 0.3).expect("normal");
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|_| {
-            let x = u.sample(&mut rng);
-            let y0 = (2.0 * std::f64::consts::PI * x).sin() + noise.sample(&mut rng);
-            let y = y0 * a;
-            StringRecord::from(vec![x.to_string(), y.to_string()])
-        })
-        .collect();
-    let headers = ["x", "y"].into_iter().map(String::from).collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
 
 /// Fit `y ~ s(x)` (Gaussian) and return the fitted linear predictor on a fixed
 /// grid of `x` values.
-fn fit_grid_predictions(data: &gam::data::EncodedDataset) -> Vec<f64> {
+pub(crate) fn fit_grid_predictions(data: &gam::data::EncodedDataset) -> Vec<f64> {
     let cfg = FitConfig {
         family: Some("gaussian".to_string()),
         ..FitConfig::default()

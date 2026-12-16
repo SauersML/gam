@@ -1,3 +1,5 @@
+use gam::test_support::rng::TestRng;
+
 // ── Phase 7: joint-Hessian directional-derivative subsample tests ──
 
 #[test]
@@ -3483,37 +3485,6 @@ fn murphy_topel_test_calibration_basis2() -> LatentZConditionalCalibration {
     }
 }
 
-use gam_linalg::utils::splitmix64;
-/// Deterministic splitmix64 → standard-normal sampler for the Monte-Carlo
-/// oracle below (self-contained so the test carries no RNG dev-dependency and
-/// is bit-reproducible across machines).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform in (0, 1).
-    fn next_unit(&mut self) -> f64 {
-        // 53-bit mantissa, shifted off exact 0.
-        ((self.next_u64() >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0)
-    }
-
-    /// Standard normal via Box–Muller (one draw per call).
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit();
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// Shifts component `k` of `θ₁ = (mean_coeffs, variance stage)` by `delta`, in
 /// the order of [`LatentZConditionalCalibration::zeta_theta1_jacobian_row`]: the
 /// variance stage is `log_var_coeffs` when the Breusch-Pagan stage fired and
@@ -3579,11 +3550,11 @@ fn murphy_topel_correction_matches_two_stage_sampling_variance() {
     let c = Array1::from_iter((0..n).map(|i| (i as f64) / (n as f64 - 1.0) * 2.0 - 1.0));
     let a_block = c.clone().insert_axis(ndarray::Axis(1));
 
-    let mut rng = SplitMix64::new(0x1028_BEEF_C0DE_2026);
+    let mut rng = TestRng::new(0x1028_BEEF_C0DE_2026);
     // --- ONE fixed dataset ---
-    let u = Array1::from_iter((0..n).map(|_| rng.next_normal()));
+    let u = Array1::from_iter((0..n).map(|_| rng.normal()));
     let z = Array1::from_iter((0..n).map(|i| gamma * c[i] + z_noise_sd * u[i]));
-    let y = Array1::from_iter((0..n).map(|i| beta_true * u[i] + sigma * rng.next_normal()));
+    let y = Array1::from_iter((0..n).map(|i| beta_true * u[i] + sigma * rng.normal()));
     let weights = Array1::ones(n);
 
     // --- STAGE 1: the production conditional-location gate, fit ONCE ---
@@ -3758,7 +3729,7 @@ fn murphy_topel_correction_matches_two_stage_sampling_variance() {
     let mut boot_m2 = 0.0_f64;
     for b in 0..boot {
         // θ̂₁* = θ̂₁ + s·L·standard-normal (shrunk perturbation, see above).
-        let stdn: Vec<f64> = (0..dim_theta1).map(|_| rng.next_normal()).collect();
+        let stdn: Vec<f64> = (0..dim_theta1).map(|_| rng.normal()).collect();
         let mut cal_star = cal.clone();
         for r in 0..dim_theta1 {
             let mut delta = 0.0_f64;

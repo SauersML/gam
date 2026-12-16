@@ -29,7 +29,7 @@ use ndarray::{Array2, array};
 
 const LENGTH_SCALE: f64 = 1.5;
 
-fn chart_points() -> Array2<f64> {
+pub(crate) fn chart_points() -> Array2<f64> {
     // Inside the unit disk so every κ ∈ [-1, 1] keeps all points in-chart
     // (κ = -1 chart is the open unit ball).
     array![

@@ -38,6 +38,7 @@
 //! confirmed deterministic, so any cross-anchor drift would be a real seam-phase
 //! dependence and not refit noise.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -47,31 +48,6 @@ use ndarray::{Array1, Array2};
 
 const TWO_PI: f64 = std::f64::consts::TAU;
 
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 → byte-identical data run-to-run (no external RNG),
-/// so any cross-anchor disagreement is a fit property, not sampling noise.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    /// Standard normal via Box–Muller (one of the pair).
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit(), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// A genuinely periodic true curve on the circle `[0, 2π)` with several
 /// harmonics so the smooth has real wiggle (a flat fit would make the invariant
 /// vacuous) and a definite, asymmetric shape so a seam-phase-dependent fit would
@@ -79,7 +55,7 @@ impl SplitMix64 {
 /// non-trivial part of the curve.
 fn build(seed: u64) -> (gam::data::EncodedDataset, Vec<f64>) {
     let n = 300usize;
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut thetas = Vec::with_capacity(n);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     for _ in 0..n {

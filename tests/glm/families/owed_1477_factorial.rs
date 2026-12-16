@@ -33,25 +33,6 @@
 //! FACTORS (a full Cartesian sweep):
 //!   * family         ∈ {Gaussian, Tweedie(p=1.5)}
 //!   * double_penalty ∈ {off, on}
-//!   * ρ-prior        ∈ {flat, default}
-//!
-//! ρ-PRIOR FACTOR — public-API reachability note. The bending-λ ρ-prior is NOT
-//! reachable through any public fit entry point. `fit_from_formula` builds its
-//! `FitOptions` in `solver::fit_orchestration::entry`, which hardcodes
-//! `rho_prior: Default::default()` with NO override path on `FitConfig`,
-//! the formula DSL, or any CLI flag (verified by source inspection on the fixed
-//! tree). `RhoPrior::default()` is `Normal{ mean: 0.0, sd: 3.0 }` (the #1089
-//! symmetric termination cap, centred at λ=1) — i.e. the "default ρ-prior" of
-//! the issue. There is therefore no public way to request a genuinely flat
-//! prior: both prior levels collapse to the SAME reachable prior at this API
-//! surface. Rather than fabricate an unreachable distinction, the `flat` /
-//! `default` levels are enumerated as cells (so the factorial contract is
-//! explicit and the count is honest), and BOTH are fitted through the only
-//! reachable path; the masking-axis content of the factorial is fully carried
-//! by the family × double_penalty interaction, which IS reachable and which is
-//! exactly where the bug lived. If a public ρ-prior override is ever added, the
-//! `RhoPriorLevel::Flat` arm becomes a genuine second prior with no other
-//! change to this file.
 //!
 //! ASSERTIONS PER CELL:
 //!   * truth recovery — RMSE-to-truth on a dense grid below a principled,
@@ -64,13 +45,12 @@
 //!     null direction, and P charges the null function);
 //!   * (double_penalty on) no genuine smooth collapses to EDF≈0 — a real,
 //!     high-curvature truth must spend real degrees of freedom.
-//!
-//! No `let _`, no `#[allow(...)]`, no env vars, no `#[cfg(feature=...)]`, no
-//! `#[ignore]`. R-free: every bar is OBJECTIVE truth recovery / a spectral
-//! identity, never "reproduce a reference tool's fitted output".
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
+use faer::Side;
 use gam::basis::PenaltySource;
+use gam::faer_ndarray::FaerEigh;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
@@ -81,86 +61,9 @@ use ndarray::{Array2, ArrayView2};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
-// Deterministic RNG (SplitMix64 + compound-Poisson–Gamma Tweedie sampler).
+// Deterministic RNG (TestRng + compound-Poisson–Gamma Tweedie sampler).
 // Mirrors tests/owed_1477.rs so the data generation is identical and seeded.
 // ---------------------------------------------------------------------------
-
-use gam::utils::splitmix64;
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn next_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11; // 53 bits
-        ((bits as f64) + 0.5) / (1u64 << 53) as f64
-    }
-    /// Standard normal via Box–Muller off the unit stream.
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit();
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
-    }
-    /// Poisson(rate) by Knuth's product-of-uniforms method.
-    fn next_poisson(&mut self, rate: f64) -> u64 {
-        if !(rate.is_finite() && rate > 0.0) {
-            return 0;
-        }
-        let l = (-rate).exp();
-        let mut k: u64 = 0;
-        let mut prod = 1.0;
-        loop {
-            prod *= self.next_unit();
-            if prod <= l {
-                return k;
-            }
-            k += 1;
-            if k > 10_000 {
-                return k; // safety valve; never reached at these rates
-            }
-        }
-    }
-    /// Gamma(shape, scale) for real shape > 0 via Marsaglia–Tsang.
-    fn next_gamma(&mut self, shape: f64, scale: f64) -> f64 {
-        if shape < 1.0 {
-            let g = self.next_gamma(shape + 1.0, scale);
-            let u = self.next_unit();
-            return g * u.powf(1.0 / shape);
-        }
-        let d = shape - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
-        loop {
-            let n = self.next_normal();
-            let v = (1.0 + c * n).powi(3);
-            if v <= 0.0 {
-                continue;
-            }
-            let u = self.next_unit();
-            if u.ln() < 0.5 * n * n + d - d * v + d * (v.ln()) {
-                return d * v * scale;
-            }
-        }
-    }
-    /// Tweedie(mean=mu, power=p, dispersion=phi) for p in (1,2): compound
-    /// Poisson–Gamma. E[Y] = mu (0 when the Poisson count is 0).
-    fn next_tweedie(&mut self, mu: f64, p: f64, phi: f64) -> f64 {
-        let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-        let alpha = (2.0 - p) / (p - 1.0);
-        let theta = phi * (p - 1.0) * mu.powf(p - 1.0);
-        let n = self.next_poisson(lambda);
-        let mut y = 0.0;
-        for _ in 0..n {
-            y += self.next_gamma(alpha, theta);
-        }
-        y
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Ground truth + factor enumeration.
@@ -235,39 +138,21 @@ impl DoublePenalty {
     }
 }
 
-/// ρ-prior factor. See the module-level "public-API reachability note": both
-/// levels currently fit through the single reachable prior; the level is kept
-/// in the cell enumeration so the factorial is explicit and honest.
-#[derive(Clone, Copy)]
-enum RhoPriorLevel {
-    Flat,
-    Default,
-}
-
-impl RhoPriorLevel {
-    fn label(self) -> &'static str {
-        match self {
-            RhoPriorLevel::Flat => "rho_flat",
-            RhoPriorLevel::Default => "rho_default",
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Data generation per (family, seed).
 // ---------------------------------------------------------------------------
 
 fn build_data(family: Family, seed: u64) -> gam::data::EncodedDataset {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut x = Vec::with_capacity(N);
     let mut y = Vec::with_capacity(N);
     for _ in 0..N {
-        let xi = rng.next_unit();
+        let xi = rng.unit();
         let mu = truth_mean(xi);
         let yi = match family {
             // Gaussian additive noise on the (identity-link) response scale.
-            Family::Gaussian => mu + GAUSS_SIGMA * rng.next_normal(),
-            Family::Tweedie => rng.next_tweedie(mu, P_TWEEDIE, PHI),
+            Family::Gaussian => mu + GAUSS_SIGMA * rng.normal(),
+            Family::Tweedie => rng.tweedie(mu, P_TWEEDIE, PHI),
         };
         assert!(yi.is_finite(), "response must be finite");
         if matches!(family, Family::Tweedie) {
@@ -462,61 +347,13 @@ fn extract_constrained_penalties(
 /// scaled to the spectral magnitude (matches the crate's effective-rank
 /// convention: |λ| > tol·max|λ|).
 fn symmetric_rank(m: ArrayView2<'_, f64>) -> usize {
-    let evals = symmetric_eigenvalues(m);
+    let (evals, _) = m.to_owned().eigh(Side::Lower).expect("penalty spectrum");
     let max_abs = evals.iter().fold(0.0_f64, |acc, &e| acc.max(e.abs()));
     if max_abs == 0.0 {
         return 0;
     }
     let tol = 1e-9 * max_abs;
     evals.iter().filter(|&&e| e.abs() > tol).count()
-}
-
-/// Symmetric eigenvalues via a small Jacobi sweep — keeps this gate free of any
-/// in-crate decomposition helper, so it only touches the PUBLIC surface.
-fn symmetric_eigenvalues(m: ArrayView2<'_, f64>) -> Vec<f64> {
-    let n = m.nrows();
-    assert_eq!(n, m.ncols(), "matrix must be square");
-    let mut a = m.to_owned();
-    for _sweep in 0..100 {
-        // Largest off-diagonal magnitude.
-        let mut off = 0.0_f64;
-        let (mut p, mut q) = (0usize, 1usize);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let v = a[[i, j]].abs();
-                if v > off {
-                    off = v;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if off < 1e-14 {
-            break;
-        }
-        let app = a[[p, p]];
-        let aqq = a[[q, q]];
-        let apq = a[[p, q]];
-        let phi = 0.5 * (2.0 * apq).atan2(aqq - app);
-        let (c, s) = (phi.cos(), phi.sin());
-        for k in 0..n {
-            let akp = a[[k, p]];
-            let akq = a[[k, q]];
-            a[[k, p]] = c * akp - s * akq;
-            a[[k, q]] = s * akp + c * akq;
-        }
-        for k in 0..n {
-            let apk = a[[p, k]];
-            let aqk = a[[q, k]];
-            a[[p, k]] = c * apk - s * aqk;
-            a[[q, k]] = s * apk + c * aqk;
-        }
-    }
-    (0..n).map(|i| a[[i, i]]).collect()
-}
-
-fn frobenius(m: ArrayView2<'_, f64>) -> f64 {
-    m.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
 // ---------------------------------------------------------------------------
@@ -544,7 +381,6 @@ fn double_penalty_projector_holds_across_family_dp_prior_factorial_1477_1476() {
 
     let families = [Family::Gaussian, Family::Tweedie];
     let dps = [DoublePenalty::Off, DoublePenalty::On];
-    let priors = [RhoPriorLevel::Flat, RhoPriorLevel::Default];
 
     // Primary unbiasedness bar: recover the mean within a noise-scaled fraction
     // of the signal range. The bug's median Tweedie RMSE ≈ 0.47 with
@@ -557,138 +393,122 @@ fn double_penalty_projector_holds_across_family_dp_prior_factorial_1477_1476() {
     let boundary_hi = 1.6_f64;
     let boundary_lo = 0.55_f64;
 
-    let mut total_cells = 0usize;
     for &family in &families {
         for &dp in &dps {
-            for &prior in &priors {
-                total_cells += 1;
-                let cell = format!("{}/{}/{}", family.label(), dp.label(), prior.label());
+            let cell = format!("{}/{}", family.label(), dp.label());
 
-                let mut rmses = Vec::with_capacity(seeds.len());
-                let mut worst_boundary_ratio = 0.0_f64;
-                let mut min_edf = f64::INFINITY;
+            let mut rmses = Vec::with_capacity(seeds.len());
+            let mut worst_boundary_ratio = 0.0_f64;
+            let mut min_edf = f64::INFINITY;
 
-                for &seed in seeds {
-                    let data = build_data(family, seed);
-                    let fitres = fit_cell(family, dp, &data, &grid);
+            for &seed in seeds {
+                let data = build_data(family, seed);
+                let fitres = fit_cell(family, dp, &data, &grid);
 
-                    let cell_rmse = rmse(&fitres.mean_on_grid, &truth);
-                    rmses.push(cell_rmse);
+                let cell_rmse = rmse(&fitres.mean_on_grid, &truth);
+                rmses.push(cell_rmse);
 
-                    let boundary_pred = fitres.mean_on_grid[last];
-                    let boundary_ratio = boundary_pred / boundary_truth;
-                    worst_boundary_ratio = worst_boundary_ratio.max(boundary_ratio);
-                    min_edf = min_edf.min(fitres.edf_total);
+                let boundary_pred = fitres.mean_on_grid[last];
+                let boundary_ratio = boundary_pred / boundary_truth;
+                worst_boundary_ratio = worst_boundary_ratio.max(boundary_ratio);
+                min_edf = min_edf.min(fitres.edf_total);
 
-                    eprintln!(
-                        "[#1477/#1476] cell={cell} seed={seed} rmse={cell_rmse:.4} \
-                         edf_total={:.2} x=1.0 pred={boundary_pred:.3} truth={boundary_truth:.3} \
-                         ratio={boundary_ratio:.3}",
-                        fitres.edf_total
-                    );
-
-                    // PER-SEED right-boundary bound (the literal #1477 symptom).
-                    assert!(
-                        boundary_ratio < boundary_hi && boundary_ratio > boundary_lo,
-                        "cell {cell} seed {seed}: right-boundary mean at x=1.0 is \
-                         {boundary_pred:.3} vs truth {boundary_truth:.3} (ratio \
-                         {boundary_ratio:.3}); a blown-up boundary is the #1477 defect."
-                    );
-
-                    // The #1476 ridge contract — asserted
-                    // DIRECTLY on the public constrained-chart penalty matrices
-                    // for every dp=on cell, on every seed (it is data-driven only
-                    // through the fixed centering transform, but we re-check each
-                    // fit so a regression at any return site is caught).
-                    if let Some((s_c, p_null)) = &fitres.penalties {
-                        let rank_s = symmetric_rank(s_c.view());
-                        let rank_p = symmetric_rank(p_null.view());
-                        let nullity_s = s_c.nrows() - rank_s;
-
-                        // rank(P) == nullity(S_c): the ridge penalizes exactly
-                        // one direction per null direction (rank-1 after
-                        // sum-to-zero centering for this k=10 order-2 P-spline),
-                        // not the rank-2 congruence of the raw projector.
-                        assert_eq!(
-                            rank_p,
-                            nullity_s,
-                            "cell {cell} seed {seed}: rank(P)={rank_p} must equal \
-                             nullity(S_c)={nullity_s} (= p - rank(S_c) = {} - {rank_s}); \
-                             the pre-fix raw-chart ridge had rank 2 here.",
-                            s_c.nrows()
-                        );
-                        assert!(
-                            nullity_s >= 1,
-                            "cell {cell} seed {seed}: the constrained bend penalty must \
-                             leave a non-trivial polynomial null space (got nullity 0)."
-                        );
-
-                        // rank(S_c + P) == p: P charges the null function S_c
-                        // leaves unpenalized, so with the rank equality above the
-                        // pair penalizes every direction once and log|λ₁S_c + λ₂P|
-                        // separates in ρ. P is not spectrally complementary to
-                        // S_c: the default ridge penalizes the mean slope
-                        // (#1561), which a curvature mode can carry, so
-                        // ‖S_c·P‖_F is printed and not asserted. The #1476 defect
-                        // was a SECOND penalized direction, which the rank
-                        // equality refuses.
-                        let rank_joint = symmetric_rank((s_c + p_null).view());
-                        let sp_norm = frobenius(s_c.dot(p_null).view());
-                        eprintln!(
-                            "[#1476] cell={cell} seed={seed} rank(S_c)={rank_s} rank(P)={rank_p} \
-                             nullity(S_c)={nullity_s} rank(S_c+P)={rank_joint} ‖S_c·P‖_F={sp_norm:e}"
-                        );
-                        assert_eq!(
-                            rank_joint,
-                            s_c.nrows(),
-                            "cell {cell} seed {seed}: rank(S_c + P)={rank_joint} must be the full \
-                             chart dimension {}; the null-space ridge does not charge the null \
-                             function S_c leaves unpenalized (#1476).",
-                            s_c.nrows()
-                        );
-                    }
-                }
-
-                rmses.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let median = rmses[rmses.len() / 2];
                 eprintln!(
-                    "[#1477/#1476] cell={cell} median_rmse={median:.4} bar={rmse_bar:.4} \
-                     worst_boundary_ratio={worst_boundary_ratio:.3} min_edf={min_edf:.2} \
-                     mu_range={mu_range:.3}"
+                    "[#1477/#1476] cell={cell} seed={seed} rmse={cell_rmse:.4} \
+                     edf_total={:.2} x=1.0 pred={boundary_pred:.3} truth={boundary_truth:.3} \
+                     ratio={boundary_ratio:.3}",
+                    fitres.edf_total
                 );
 
-                // PRIMARY unbiasedness gate per cell.
+                // PER-SEED right-boundary bound (the literal #1477 symptom).
                 assert!(
-                    median <= rmse_bar,
-                    "cell {cell}: median RMSE-to-truth {median:.4} > {rmse_bar:.4} \
-                     (0.30·range) — the fitted mean is systematically biased."
+                    boundary_ratio < boundary_hi && boundary_ratio > boundary_lo,
+                    "cell {cell} seed {seed}: right-boundary mean at x=1.0 is \
+                     {boundary_pred:.3} vs truth {boundary_truth:.3} (ratio \
+                     {boundary_ratio:.3}); a blown-up boundary is the #1477 defect."
                 );
 
-                // (dp=on) No genuine smooth collapses to EDF≈0. The single
-                // `s(x)` model carries an intercept (EDF 1) plus the smooth; a
-                // high-curvature truth must spend real degrees of freedom on the
-                // smooth, so edf_total must clear the intercept-plus-one floor by
-                // a wide margin. A collapsed smooth (the #1476 concurvity
-                // failure) drives edf_total toward 1.0.
-                if matches!(dp, DoublePenalty::On) {
+                // The #1476 ridge contract — asserted
+                // DIRECTLY on the public constrained-chart penalty matrices
+                // for every dp=on cell, on every seed (it is data-driven only
+                // through the fixed centering transform, but we re-check each
+                // fit so a regression at any return site is caught).
+                if let Some((s_c, p_null)) = &fitres.penalties {
+                    let rank_s = symmetric_rank(s_c.view());
+                    let rank_p = symmetric_rank(p_null.view());
+                    let nullity_s = s_c.nrows() - rank_s;
+
+                    // rank(P) == nullity(S_c): the ridge penalizes exactly
+                    // one direction per null direction (rank-1 after
+                    // sum-to-zero centering for this k=10 order-2 P-spline),
+                    // not the rank-2 congruence of the raw projector.
+                    assert_eq!(
+                        rank_p,
+                        nullity_s,
+                        "cell {cell} seed {seed}: rank(P)={rank_p} must equal \
+                         nullity(S_c)={nullity_s} (= p - rank(S_c) = {} - {rank_s}); \
+                         the pre-fix raw-chart ridge had rank 2 here.",
+                        s_c.nrows()
+                    );
                     assert!(
-                        min_edf >= 2.5,
-                        "cell {cell}: min edf_total {min_edf:.2} across seeds is too low — a \
-                         genuine high-curvature smooth has collapsed toward the intercept \
-                         (EDF≈0 smooth), the #1476 double-penalty collapse."
+                        nullity_s >= 1,
+                        "cell {cell} seed {seed}: the constrained bend penalty must \
+                         leave a non-trivial polynomial null space (got nullity 0)."
+                    );
+
+                    // rank(S_c + P) == p: P charges the null function S_c
+                    // leaves unpenalized, so with the rank equality above the
+                    // pair penalizes every direction once and log|λ₁S_c + λ₂P|
+                    // separates in ρ. P is not spectrally complementary to
+                    // S_c: the default ridge penalizes the mean slope
+                    // (#1561), which a curvature mode can carry. The #1476 defect
+                    // was a SECOND penalized direction, which the rank
+                    // equality refuses.
+                    let rank_joint = symmetric_rank((s_c + p_null).view());
+                    eprintln!(
+                        "[#1476] cell={cell} seed={seed} rank(S_c)={rank_s} rank(P)={rank_p} \
+                         nullity(S_c)={nullity_s} rank(S_c+P)={rank_joint}"
+                    );
+                    assert_eq!(
+                        rank_joint,
+                        s_c.nrows(),
+                        "cell {cell} seed {seed}: rank(S_c + P)={rank_joint} must be the full \
+                         chart dimension {}; the null-space ridge does not charge the null \
+                         function S_c leaves unpenalized (#1476).",
+                        s_c.nrows()
                     );
                 }
             }
+
+            rmses.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = rmses[rmses.len() / 2];
+            eprintln!(
+                "[#1477/#1476] cell={cell} median_rmse={median:.4} bar={rmse_bar:.4} \
+                 worst_boundary_ratio={worst_boundary_ratio:.3} min_edf={min_edf:.2} \
+                 mu_range={mu_range:.3}"
+            );
+
+            // PRIMARY unbiasedness gate per cell.
+            assert!(
+                median <= rmse_bar,
+                "cell {cell}: median RMSE-to-truth {median:.4} > {rmse_bar:.4} \
+                 (0.30·range) — the fitted mean is systematically biased."
+            );
+
+            // (dp=on) No genuine smooth collapses to EDF≈0. The single
+            // `s(x)` model carries an intercept (EDF 1) plus the smooth; a
+            // high-curvature truth must spend real degrees of freedom on the
+            // smooth, so edf_total must clear the intercept-plus-one floor by
+            // a wide margin. A collapsed smooth (the #1476 concurvity
+            // failure) drives edf_total toward 1.0.
+            if matches!(dp, DoublePenalty::On) {
+                assert!(
+                    min_edf >= 2.5,
+                    "cell {cell}: min edf_total {min_edf:.2} across seeds is too low — a \
+                     genuine high-curvature smooth has collapsed toward the intercept \
+                     (EDF≈0 smooth), the #1476 double-penalty collapse."
+                );
+            }
         }
     }
-
-    assert_eq!(
-        total_cells,
-        families.len() * dps.len() * priors.len(),
-        "the factorial must sweep every {}×{}×{} cell",
-        families.len(),
-        dps.len(),
-        priors.len()
-    );
-    eprintln!("[#1477/#1476] all {total_cells} factorial cells passed");
 }

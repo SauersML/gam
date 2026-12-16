@@ -49,13 +49,9 @@
 //! fold that constant into the intercept, mirroring the existing column
 //! conditioning. This test then passes unchanged.
 
+use super::gaussian_smooth_not_invariant_to_small_response_rescale::fit_grid_predictions;
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -77,27 +73,6 @@ fn dataset_with_offset(c: f64, n: usize) -> gam::data::EncodedDataset {
         .collect();
     let headers = ["x", "y"].into_iter().map(String::from).collect();
     encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
-
-/// Fit `y ~ s(x)` (Gaussian) and return the fitted linear predictor on a fixed
-/// grid of `x` values.
-fn fit_grid_predictions(data: &gam::data::EncodedDataset) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula("y ~ s(x)", data, &cfg).expect("fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected a standard Gaussian fit");
-    };
-    let probes: Vec<f64> = (0..25).map(|i| 0.02 + 0.96 * (i as f64) / 24.0).collect();
-    let mut grid = Array2::<f64>::zeros((probes.len(), 2));
-    for (i, &v) in probes.iter().enumerate() {
-        grid[[i, 0]] = v;
-        grid[[i, 1]] = 0.0;
-    }
-    let design = build_term_collection_design(grid.view(), &fit.resolvedspec).expect("design");
-    design.design.apply(&fit.fit.beta).to_vec()
 }
 
 /// Subtract the mean: isolate the smooth shape from the (legitimate) intercept

@@ -1,4 +1,4 @@
 mod families;
-mod predict;
+pub(crate) mod predict;
 mod smooths;
-mod survival;
+pub(crate) mod survival;

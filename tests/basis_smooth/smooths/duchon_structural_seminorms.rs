@@ -32,6 +32,7 @@
 //! spaces. We assert the structural pattern with absolute energy bounds tied to the
 //! penalty normalization, not to any reference tool.
 
+use super::duchon_collocation_conditioning::synthetic_data;
 use faer::Side;
 use gam::basis::{
     CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
@@ -39,24 +40,8 @@ use gam::basis::{
 };
 use gam::faer_ndarray::FaerCholesky;
 use ndarray::{Array1, Array2};
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use rand_distr::{Distribution, Uniform};
 
 // ── fixtures ────────────────────────────────────────────────────────────────
-
-/// `n` rows in `[-1, 1]^d`, deterministic from `seed`.
-fn synthetic_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let dist = Uniform::new(-1.0_f64, 1.0).expect("uniform params valid");
-    let mut data = Array2::<f64>::zeros((n, d));
-    for i in 0..n {
-        for j in 0..d {
-            data[[i, j]] = dist.sample(&mut rng);
-        }
-    }
-    data
-}
 
 fn duchon_spec(k: usize, order: DuchonNullspaceOrder) -> DuchonBasisSpec {
     DuchonBasisSpec {

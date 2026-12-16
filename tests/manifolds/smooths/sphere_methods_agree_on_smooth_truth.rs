@@ -22,13 +22,9 @@
 //! Diagnostic numbers (from `sphere_methods_diagnose.rs`) at the matched
 //! 48-col resource budget: max |Wahba − Harmonic| ≈ 0.012, rmse ≈ 0.004.
 
+use crate::manifolds::manifolds::sphere_seam_zero_to_two_pi::predict as predict_at;
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -63,32 +59,6 @@ fn make_sphere_dataset(
         }
     }
     encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
-
-fn predict_at(
-    formula: &str,
-    data: &gam::data::EncodedDataset,
-    lats: &[f64],
-    lons: &[f64],
-) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("sphere fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = lats.len();
-    let mut m = Array2::<f64>::zeros((n, 3));
-    for i in 0..n {
-        m[[i, 0]] = lats[i];
-        m[[i, 1]] = lons[i];
-        m[[i, 2]] = 0.0;
-    }
-    let design =
-        build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild predict design");
-    design.design.apply(&fit.fit.beta).to_vec()
 }
 
 #[test]

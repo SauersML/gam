@@ -19,9 +19,10 @@
 //!   * a 1-D `tp` term is untouched (anisotropy is meaningless on one axis);
 //!   * WITHOUT `scale_dimensions` a `tp` term stays canonical thin-plate.
 
+use super::duchon_collocation_conditioning::synthetic_data;
 use gam::basis::{
-    CenterStrategy, DuchonNullspaceOrder, PenaltySource, SpatialIdentifiability,
-    ThinPlateBasisSpec, build_duchon_basis,
+    CenterStrategy, DuchonNullspaceOrder, PenaltySource, SpatialIdentifiability, ThinPlateBasisSpec,
+    build_duchon_basis,
 };
 use gam::estimate::FitOptions;
 use gam::smooth::{
@@ -61,18 +62,6 @@ fn minimal_fit_options() -> FitOptions {
         rho_prior: Default::default(),
         persistent_warm_start_store: None,
     }
-}
-
-fn synthetic_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let dist = Uniform::new(-1.0_f64, 1.0).expect("uniform params valid");
-    let mut data = Array2::<f64>::zeros((n, d));
-    for i in 0..n {
-        for j in 0..d {
-            data[[i, j]] = dist.sample(&mut rng);
-        }
-    }
-    data
 }
 
 fn thin_plate_term(d: usize, num_centers: usize) -> TermCollectionSpec {

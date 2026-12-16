@@ -1,1 +1,1 @@
-mod predict_parametric_survival_linear_covariate;
+pub(crate) mod predict_parametric_survival_linear_covariate;

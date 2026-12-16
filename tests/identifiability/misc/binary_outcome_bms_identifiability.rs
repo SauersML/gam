@@ -21,7 +21,7 @@ use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam::{FitConfig, FitResult, fit_from_formula};
 use ndarray::Array2;
 
-fn binary_outcome_shape_dataset() -> EncodedDataset {
+pub(crate) fn binary_outcome_shape_dataset() -> EncodedDataset {
     let n = 96usize;
     let headers = vec![
         "event",
@@ -152,7 +152,7 @@ fn binary_outcome_shape_dataset() -> EncodedDataset {
     }
 }
 
-fn duplicate_pc_binary_outcome_shape_dataset() -> EncodedDataset {
+pub(crate) fn duplicate_pc_binary_outcome_shape_dataset() -> EncodedDataset {
     let n = 160usize;
     let headers = vec![
         "event",

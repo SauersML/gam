@@ -32,7 +32,8 @@
 //! must contain the true S(t⋆ | x⋆) at the nominal rate, audited by the shared
 //! Wilson verdict over the 80/90/95 sweep; both tails gate (#3534).
 
-use std::path::Path;
+use crate::regressions::survival::reduced_aft_location_scale_predict_surface::write_training_csv as write_location_scale_training_csv;
+use crate::prediction::survival::predict_parametric_survival_linear_covariate::write_training_csv;
 use std::process::Command;
 
 use csv::StringRecord;
@@ -85,24 +86,6 @@ impl SurvivalTruth {
         let s = self.scale(x);
         (-(t / s).powf(WEIBULL_SHAPE)).exp()
     }
-}
-
-fn write_training_csv(path: &Path, x: &[f64], exit: &[f64], event: &[f64]) {
-    let mut writer = csv::Writer::from_path(path).expect("create training csv");
-    writer
-        .write_record(["entry", "exit", "event", "x"])
-        .expect("write header");
-    for i in 0..x.len() {
-        writer
-            .write_record([
-                "0.0".to_string(),
-                format!("{:.12}", exit[i]),
-                format!("{}", event[i] as i64),
-                format!("{:.12}", x[i]),
-            ])
-            .expect("write training row");
-    }
-    writer.flush().expect("flush training csv");
 }
 
 #[test]
@@ -254,21 +237,6 @@ fn lognormal_survival(t: f64, mu: f64, sigma: f64) -> f64 {
         return 1.0;
     }
     1.0 - gam_math::probability::normal_cdf((t.ln() - mu) / sigma)
-}
-
-fn write_location_scale_training_csv(path: &Path, x: &[f64], exit: &[f64], event: &[f64]) {
-    let mut writer = csv::Writer::from_path(path).expect("create training csv");
-    writer.write_record(["t", "d", "x"]).expect("write header");
-    for i in 0..x.len() {
-        writer
-            .write_record([
-                format!("{:.12}", exit[i]),
-                format!("{}", event[i] as i64),
-                format!("{:.12}", x[i]),
-            ])
-            .expect("write training row");
-    }
-    writer.flush().expect("flush training csv");
 }
 
 #[test]

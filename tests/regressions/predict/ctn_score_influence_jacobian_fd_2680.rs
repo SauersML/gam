@@ -42,6 +42,7 @@
 //! near zero, where a central difference has nothing left but truncation and the
 //! test would be reporting its own step size.
 
+use gam::test_support::rng::TestRng;
 use gam::smooth::build_term_collection_design;
 use gam::{
     FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, fit_model,
@@ -50,28 +51,6 @@ use gam::{
 use gam_models::marginal_slope_orthogonal::score_influence_jacobian;
 use gam_models::transformation_normal::TransformationNormalFitResult;
 use ndarray::{Array1, Array2};
-
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        gam_linalg::utils::splitmix64(&mut self.state)
-    }
-    fn next_uniform(&mut self) -> f64 {
-        let u = ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
-        u.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON)
-    }
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_uniform();
-        let u2 = self.next_uniform();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
 
 #[test]
 fn ctn_score_influence_jacobian_matches_its_own_finite_difference_2680() {
@@ -85,7 +64,7 @@ fn ctn_score_influence_jacobian_matches_its_own_finite_difference_2680() {
     // twice.
     const N: usize = 400;
 
-    let mut rng = SplitMix64::new(4271);
+    let mut rng = TestRng::new(4271);
     let headers = vec![
         "x1".to_string(),
         "x2".to_string(),
@@ -95,10 +74,10 @@ fn ctn_score_influence_jacobian_matches_its_own_finite_difference_2680() {
     let mut records = Vec::with_capacity(N);
     let mut data = Array2::<f64>::zeros((N, 4));
     for i in 0..N {
-        let x1 = rng.next_normal();
-        let x2 = 0.3 * x1 + (1.0 - 0.09_f64).sqrt() * rng.next_normal();
-        let x3 = rng.next_normal();
-        let y = 0.4 * x1 - 0.2 * x2 + 0.15 * x3 + 0.9 * rng.next_normal();
+        let x1 = rng.normal();
+        let x2 = 0.3 * x1 + (1.0 - 0.09_f64).sqrt() * rng.normal();
+        let x3 = rng.normal();
+        let y = 0.4 * x1 - 0.2 * x2 + 0.15 * x3 + 0.9 * rng.normal();
         records.push(csv::StringRecord::from(vec![
             format!("{x1:.17e}"),
             format!("{x2:.17e}"),

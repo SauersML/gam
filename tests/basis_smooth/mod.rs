@@ -1,5 +1,5 @@
 mod families;
-mod misc;
+pub(crate) mod misc;
 mod optimization;
 mod predict;
-mod smooths;
+pub(crate) mod smooths;

@@ -73,13 +73,12 @@ use gam::{
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::seq::SliceRandom;
 use rand_distr::{Distribution, Normal, Uniform};
 
 
 /// Signed ulp distance between two `f64`s, using the monotone ordering of their
 /// bit patterns so the count stays meaningful across zero.
-fn ulp_distance(left: f64, right: f64) -> i128 {
+pub(crate) fn ulp_distance(left: f64, right: f64) -> i128 {
     let order = |value: f64| -> i128 {
         let bits = value.to_bits() as i64;
         if bits < 0 {

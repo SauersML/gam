@@ -22,36 +22,13 @@
 //! carries the trend across the gap. It does NOT gate coverage / standard errors
 //! (that is the separate contract-5 under-dispersion issue, not #1845).
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
-
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 → no Python, no external RNG crate.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    /// Standard normal via Box–Muller (one of the pair).
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit(), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
 
 /// Truth slope of the linear signal across the input range.
 const TRUE_SLOPE: f64 = 3.0;
@@ -67,7 +44,7 @@ fn truth(x: f64) -> f64 {
 /// Training frame: n rows with x ~ U(0,1) EXCLUDING the gap (0.42, 0.62),
 /// y = TRUE_SLOPE·(x − 0.5) + N(0, 0.15). Returns the encoded dataset.
 fn build(seed: u64, n: usize) -> gam::data::EncodedDataset {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     let mut made = 0usize;
     while made < n {

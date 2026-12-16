@@ -23,59 +23,26 @@
 //!
 //! Broken (pre-fix) seeds 770013 / 900005 ship EDF ≈ 24; the correct EDF is
 //! ~8-9. Healthy seed 900000 already lands at EDF ~9.4 (control). The RNG is a
-//! deterministic SplitMix64 so the test is reproducible with no Python.
+//! deterministic TestRng so the test is reproducible with no Python.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
-
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 stream of uniforms in (0, 1).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform in (0, 1), 53-bit mantissa, nudged off the open endpoints so an
-    /// inverse-CDF `-ln(1-u)` exponential draw stays finite.
-    fn next_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11; // 53 bits
-        ((bits as f64) + 0.5) / (1u64 << 53) as f64
-    }
-
-    /// One Exponential(1) draw via inverse CDF.
-    fn next_exp1(&mut self) -> f64 {
-        -(1.0 - self.next_unit()).ln()
-    }
-
-    /// One Gamma(shape=2, scale) draw: sum of two Exponential(scale) draws.
-    /// (Exact for integer shape: Gamma(k, θ) = Σ_{i=1..k} Exp(θ).)
-    fn next_gamma_shape2(&mut self, scale: f64) -> f64 {
-        scale * (self.next_exp1() + self.next_exp1())
-    }
-}
 
 /// Build the issue's gamma/log DGP at `seed`, returning the encoded dataset.
 fn build_data(seed: u64) -> gam::data::EncodedDataset {
     let n = 1500usize;
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
 
     let truth_mean = |x: f64| ((0.6 * (2.0 * std::f64::consts::PI * x).sin()) + 0.6).exp();
 
     let mut x = Vec::with_capacity(n);
     let mut y = Vec::with_capacity(n);
     for _ in 0..n {
-        let xi = rng.next_unit();
+        let xi = rng.unit();
         let mu = truth_mean(xi);
         // Gamma(shape=2, scale=mu/2) has mean mu and CV = 1/sqrt(2).
-        let yi = rng.next_gamma_shape2(mu / 2.0);
+        let yi = mu / 2.0 * (rng.exponential() + rng.exponential());
         assert!(
             yi.is_finite() && yi > 0.0,
             "constructed y must be positive finite"
@@ -104,6 +71,12 @@ fn fit_edf(data: &gam::data::EncodedDataset) -> f64 {
     let FitResult::Standard(fit) = result else {
         panic!("expected a standard GAM fit");
     };
+    // The overfit used to be reported as converged at |g| ≈ 10.9.
+    let gradient = fit.fit.outer_gradient_norm;
+    assert!(
+        gradient.is_none_or(|g| g <= 1.0),
+        "certified fit with outer gradient norm {gradient:?}"
+    );
     fit.fit.edf_total().expect("gam reports total edf")
 }
 

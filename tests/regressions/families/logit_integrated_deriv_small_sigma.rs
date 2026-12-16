@@ -12,28 +12,10 @@
 //! Reference: dense composite-Simpson quadrature over +/-18 sigma, independently
 //! validated by finite-differencing the mean (matches to < 1e-6).
 
+use super::cloglog_integrated_large_sigma::gaussian_expectation;
 use gam::inference::quadrature::{QuadratureContext, integrated_inverse_link_mean_and_derivative};
 use gam::types::LinkFunction;
 use gam_math::special::logistic;
-
-/// E[f(eta)] for eta ~ N(mu, sigma^2) via composite Simpson over +/-18 sigma.
-fn gaussian_expectation(f: impl Fn(f64) -> f64, mu: f64, sigma: f64) -> f64 {
-    let lo = mu - 18.0 * sigma;
-    let hi = mu + 18.0 * sigma;
-    let n = 1_000_000usize;
-    let h = (hi - lo) / n as f64;
-    let pdf = |x: f64| {
-        let z = (x - mu) / sigma;
-        (-0.5 * z * z).exp() / (sigma * (2.0 * std::f64::consts::PI).sqrt())
-    };
-    let mut acc = f(lo) * pdf(lo) + f(hi) * pdf(hi);
-    for i in 1..n {
-        let x = lo + i as f64 * h;
-        let w = if i % 2 == 1 { 4.0 } else { 2.0 };
-        acc += w * f(x) * pdf(x);
-    }
-    acc * h / 3.0
-}
 
 #[test]
 fn logit_integrated_derivative_matches_expected_integrand() {

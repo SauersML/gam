@@ -59,6 +59,7 @@
 //! about what `β` means, the moments of either one are not the interesting
 //! number.
 
+use gam::test_support::rng::TestRng;
 use gam::data::EncodedDataset;
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
@@ -66,37 +67,13 @@ use gam::predict::input::build_transformation_normal_observed_scores;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use ndarray::Array1;
 
-/// Tiny deterministic PRNG (SplitMix64) so the fixture is identical on every
-/// platform without pulling in an RNG crate.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        gam_linalg::utils::splitmix64(&mut self.state)
-    }
-    fn next_uniform(&mut self) -> f64 {
-        let u = ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
-        u.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON)
-    }
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_uniform();
-        let u2 = self.next_uniform();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// #2680's fixture shape: correlated Gaussian covariates, a response linear in
 /// them plus homoscedastic noise, at a size where the squared chart's `c` is
 /// well away from 1. A conditionally-Gaussian response is the *easiest* possible
 /// conditional transformation (`h` is affine in `y`), which is what makes a
 /// miscalibrated score here unambiguous.
 fn build_fixture(n: usize, seed: u64) -> (Vec<String>, Vec<csv::StringRecord>, Vec<f64>) {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let headers = vec![
         "x1".to_string(),
         "x2".to_string(),
@@ -106,10 +83,10 @@ fn build_fixture(n: usize, seed: u64) -> (Vec<String>, Vec<csv::StringRecord>, V
     let mut records = Vec::with_capacity(n);
     let mut responses = Vec::with_capacity(n);
     for _ in 0..n {
-        let x1 = rng.next_normal();
-        let x2 = 0.3 * x1 + (1.0 - 0.09_f64).sqrt() * rng.next_normal();
-        let x3 = rng.next_normal();
-        let y = 0.4 * x1 - 0.2 * x2 + 0.15 * x3 + 0.9 * rng.next_normal();
+        let x1 = rng.normal();
+        let x2 = 0.3 * x1 + (1.0 - 0.09_f64).sqrt() * rng.normal();
+        let x3 = rng.normal();
+        let y = 0.4 * x1 - 0.2 * x2 + 0.15 * x3 + 0.9 * rng.normal();
         records.push(csv::StringRecord::from(vec![
             format!("{x1:.17e}"),
             format!("{x2:.17e}"),

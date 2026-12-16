@@ -4,7 +4,7 @@
 //!
 //! Pattern mirrored from `tests/marginal_slope_neyman_orthogonal_reference.rs`
 //! (the shipped `fit_from_formula` + `FitConfig{family, slope_formula,
-//! z_column}` arm, its SplitMix64 data law, and its Sim-B truth-recovery
+//! z_column}` arm, its TestRng data law, and its Sim-B truth-recovery
 //! bound): a known smooth marginal surface alpha(x1, x2) plus a planted
 //! slope surface beta(x1) = 0.2 + 0.9*x1 drive a single principled
 //! Bernoulli-probit draw per row on the latent driver z ~ N(0,1), which is
@@ -27,6 +27,7 @@
 //!       band+1 penalties, with the band read off the frozen quadrature the
 //!       fit persisted onto the resolved spec.
 
+use gam::test_support::rng::TestRng;
 use gam::families::bms::BernoulliMarginalSlopeFitResult;
 use gam::terms::smooth::{SmoothBasisSpec, TermCollectionSpec, build_term_collection_design};
 use gam::test_support::reference::pearson;
@@ -42,38 +43,9 @@ use ndarray::Array2;
 /// the full BMS hyper path, not a dial-frozen shortcut.
 const MJS_SURFACE: &str = "mjs(x1, x2, centers=16, scales=3)";
 
-use gam::utils::splitmix64;
 // ---------------------------------------------------------------------------
-// Deterministic RNG — SplitMix64, copied from the template so every platform
+// Deterministic RNG — TestRng, copied from the template so every platform
 // draws the identical data without pulling an RNG crate into the test.
-// ---------------------------------------------------------------------------
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform on (0, 1).
-    fn next_unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-
-    /// Standard normal via Box-Muller (one of the pair, regenerated per call
-    /// so downstream consumption order does not perturb the stream).
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit().max(1.0e-300);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// Planted slope truth: monotone in x1, flat in x2 — the template Sim B's
 /// slope law lifted onto the 2-covariate surface.
 fn beta_true(x1: f64) -> f64 {
@@ -174,21 +146,21 @@ fn bms_marginal_slope_accepts_measure_jet_backbone() {
     // Covariates, latent driver, and a single principled Bernoulli draw per
     // row from the generative law eta = alpha(x1,x2) + beta(x1)*z — the
     // template Sim B's construction with the surface lifted to 2 covariates.
-    let mut rng = SplitMix64::new(0x315A_2026_0612_0001);
+    let mut rng = TestRng::new(0x315A_2026_0612_0001);
     let mut x1 = vec![0.0; N];
     let mut x2 = vec![0.0; N];
     let mut z = vec![0.0; N];
     for i in 0..N {
-        x1[i] = rng.next_unit();
-        x2[i] = rng.next_unit();
-        z[i] = rng.next_normal();
+        x1[i] = rng.unit();
+        x2[i] = rng.unit();
+        z[i] = rng.normal();
     }
-    let mut rng_y = SplitMix64::new(0x315A_2026_0612_0002);
+    let mut rng_y = TestRng::new(0x315A_2026_0612_0002);
     let mut y = vec![0.0; N];
     for i in 0..N {
         let eta = alpha_true(x1[i], x2[i]) + beta_true(x1[i]) * z[i];
         let p = normal_cdf(eta).clamp(1e-9, 1.0 - 1e-9);
-        y[i] = if rng_y.next_unit() < p { 1.0 } else { 0.0 };
+        y[i] = if rng_y.unit() < p { 1.0 } else { 0.0 };
     }
 
     let data = build_dataset(&x1, &x2, &y, &z);

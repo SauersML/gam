@@ -39,6 +39,7 @@
 //! under the SAME labelling is confirmed deterministic, so any cross-labelling
 //! drift would be a real frame dependence and not refit noise.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::families::survival::assemble_competing_risks_cif;
 use gam::matrix::LinearOperator;
@@ -47,26 +48,6 @@ use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
 use ndarray::{Array2, Array3};
-
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 → byte-identical data run-to-run (no external RNG),
-/// so any cross-labelling disagreement is a fit property, not sampling noise.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-}
 
 /// Synthetic competing-risks data with TWO causes on the same physical event
 /// times, with deliberately ASYMMETRIC cause-specific hazards (cause 1's hazard
@@ -86,7 +67,7 @@ struct CrData {
 
 fn build(seed: u64) -> CrData {
     let n = 1500usize;
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut x = Vec::with_capacity(n);
     let mut time = Vec::with_capacity(n);
     let mut code = Vec::with_capacity(n);

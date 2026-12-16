@@ -83,7 +83,7 @@ fn build_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     (x, exit, event)
 }
 
-fn write_training_csv(path: &Path, x: &[f64], exit: &[f64], event: &[f64]) {
+pub(crate) fn write_training_csv(path: &Path, x: &[f64], exit: &[f64], event: &[f64]) {
     let mut writer = csv::Writer::from_path(path).expect("create training csv");
     writer
         .write_record(["entry", "exit", "event", "x"])

@@ -24,6 +24,7 @@
 //! - truth recovery of the magic-default refinement loop with its
 //!   certificates.
 
+use super::residual_cascade_auto_route_quality::truth;
 use gam::solver::residual_cascade::{ResidualCascadeDesign, ResidualCascadeError, ResidualCascadeFit, ResidualCascadeState, fit_residual_cascade};
 
 /// SplitMix64 — deterministic test stream, no external RNG dependency.
@@ -88,17 +89,6 @@ fn dense_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
         z[i] = s / l[i * p + i];
     }
     z
-}
-
-/// Planted smooth: smooth, bounded, with genuine multiscale structure.
-fn truth(p: &[f64]) -> f64 {
-    let base =
-        (2.0 * std::f64::consts::PI * p[0]).sin() * (2.0 * std::f64::consts::PI * p[1]).sin();
-    match p.len() {
-        2 => base,
-        3 => base * (0.6 + 0.8 * p[2]),
-        _ => unreachable!("truth: dim must be 2 or 3"),
-    }
 }
 
 /// Scattered d-D sample on the unit cube with mildly heterogeneous weights.

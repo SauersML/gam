@@ -2,7 +2,7 @@ use ad_trait::AD;
 use ad_trait::differentiable_function::{DifferentiableFunctionTrait, ForwardAD};
 use ad_trait::forward_ad::adfn::adfn;
 use ad_trait::function_engine::FunctionEngine;
-use autodiff::{F1, Float, diff};
+use autodiff::{F1, diff};
 use gam::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
     ParameterBlockState, PenaltyMatrix,
@@ -19,7 +19,7 @@ use std::marker::PhantomData;
 /// Wrap raw per-block design psi derivatives into the typed
 /// [`CustomFamilyHyperLayout`] the joint-hyper evaluation now consumes
 /// (design axes only; no family-local axes).
-fn design_hyper_layout(
+pub(crate) fn design_hyper_layout(
     design_derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>>,
 ) -> CustomFamilyHyperLayout {
     let axis_count: usize = design_derivative_blocks.iter().map(Vec::len).sum();

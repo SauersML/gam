@@ -27,43 +27,26 @@
 //! the resolver's reaching is asserted on that record, independently of the
 //! fit.
 
+use gam::test_support::rng::TestRng;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam::utils::splitmix64;
 use gam::test_support::capture_logs;
 use log::LevelFilter;
 
 const N: usize = 600;
 
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_unit(&mut self) -> f64 {
-        ((splitmix64(&mut self.state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit().max(1.0e-300);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 fn dataset() -> gam::data::EncodedDataset {
-    let mut rng = SplitMix64::new(0x2754_2026_0811_00c7);
+    let mut rng = TestRng::new(0x2754_2026_0811_00c7);
     let headers = vec!["x1".to_string(), "x2".to_string(), "w".to_string()];
     let records: Vec<csv::StringRecord> = (0..N)
         .map(|_| {
-            let x1 = rng.next_unit();
-            let x2 = rng.next_unit();
+            let x1 = rng.unit();
+            let x2 = rng.unit();
             let surface = -0.2
                 + 0.7 * (std::f64::consts::PI * x1).sin()
                 + 0.3 * (std::f64::consts::PI * x2).cos();
-            let w = (0.8 * surface + 0.5 * rng.next_normal()).exp();
+            let w = (0.8 * surface + 0.5 * rng.normal()).exp();
             csv::StringRecord::from(vec![
                 format!("{x1:.17e}"),
                 format!("{x2:.17e}"),

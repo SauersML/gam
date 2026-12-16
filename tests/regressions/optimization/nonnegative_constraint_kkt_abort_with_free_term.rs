@@ -88,7 +88,7 @@ fn write_training_csv(path: &Path) {
 
 /// Four probe rows: a pair that isolates the `x` slope (x2 held at 0.4) and a
 /// pair that isolates the `x2` slope (x held at 0.5).
-fn write_probe_csv(path: &Path) {
+pub(crate) fn write_probe_csv(path: &Path) {
     let mut writer = csv::Writer::from_path(path).expect("create probe csv");
     writer.write_record(["x", "x2", "y"]).expect("write header");
     for &(x, x2) in &[(0.0_f64, 0.4_f64), (0.8, 0.4), (0.5, 0.0), (0.5, 1.0)] {
@@ -100,7 +100,7 @@ fn write_probe_csv(path: &Path) {
 }
 
 /// Read the explicit posterior-mean column from a standard prediction CSV.
-fn read_means(path: &Path) -> Vec<f64> {
+pub(crate) fn read_means(path: &Path) -> Vec<f64> {
     let mut reader = csv::Reader::from_path(path).expect("open predictions csv");
     let headers = reader.headers().expect("predict csv headers").clone();
     let mean_idx = headers
@@ -117,7 +117,7 @@ fn read_means(path: &Path) -> Vec<f64> {
         .collect()
 }
 
-fn constrained_x_estimands(model_path: &Path) -> (f64, f64) {
+pub(crate) fn constrained_x_estimands(model_path: &Path) -> (f64, f64) {
     let model = FittedModel::load_from_path(model_path).expect("load constrained saved model");
     let fit = model.unified().expect("saved model carries unified fit");
     let posterior = fit

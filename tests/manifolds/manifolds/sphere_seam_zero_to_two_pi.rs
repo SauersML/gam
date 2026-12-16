@@ -47,7 +47,7 @@ fn make_sphere_radians(n: usize, seed: u64) -> gam::data::EncodedDataset {
     encode_recordswith_inferred_schema(headers, rows).expect("encode")
 }
 
-fn predict(
+pub(crate) fn predict(
     formula: &str,
     data: &gam::data::EncodedDataset,
     lats: &[f64],

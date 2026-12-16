@@ -23,7 +23,8 @@
 //!    an informative likelihood the firth-general default recovers the truth
 //!    essentially as well as flat REML (no material over-shrinkage).
 
-use gam::estimate::{FitOptions, PenaltySpec, fit_gam_with_penalty_specs};
+use crate::basis_smooth::misc::penalized_complexity_prior::fit_options;
+use gam::estimate::{PenaltySpec, fit_gam_with_penalty_specs};
 use gam::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink};
 use ndarray::{Array1, Array2};
@@ -43,26 +44,6 @@ impl Rng {
         let u1 = self.next_u().max(1e-300);
         let u2 = self.next_u();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
-fn fit_options(rho_prior: RhoPrior) -> FitOptions {
-    FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: false,
-        skip_rho_posterior_inference: false,
-        max_iter: 100,
-        tol: 1e-8,
-        nullspace_dims: Vec::new(),
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior,
-        persistent_warm_start_store: None,
     }
 }
 

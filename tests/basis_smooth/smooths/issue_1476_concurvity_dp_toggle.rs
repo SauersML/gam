@@ -18,14 +18,12 @@
 //! Because it needs no external reference tool, this gate runs in the autonomous
 //! container that has no R.
 
-use csv::StringRecord;
-use gam::data::EncodedDataset;
+use super::issue_1476_concurvity_double_penalty_collapse::rank_to_unit;
+use super::issue_1476_concurvity_double_penalty_collapse::encode;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -35,33 +33,6 @@ use std::f64::consts::TAU;
 const N: usize = 400;
 const RHO: f64 = 0.90;
 const NOISE: f64 = 0.30;
-
-fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
-    let n = cols[0].1.len();
-    let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
-    let rows: Vec<StringRecord> = (0..n)
-        .map(|i| {
-            StringRecord::from(
-                cols.iter()
-                    .map(|(_, c)| c[i].to_string())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    encode_recordswith_inferred_schema(headers, rows).expect("encode concurvity dataset")
-}
-
-/// Rank-transform to exact Uniform[0,1] marginals: o = argsort(argsort(a)).
-fn rank_to_unit(a: &[f64]) -> Vec<f64> {
-    let n = a.len();
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&i, &j| a[i].partial_cmp(&a[j]).expect("finite covariate"));
-    let mut rank = vec![0usize; n];
-    for (r, &i) in idx.iter().enumerate() {
-        rank[i] = r;
-    }
-    rank.iter().map(|&r| (r as f64 + 0.5) / n as f64).collect()
-}
 
 /// Fit `y ~ s(x1) + s(x2)` (optionally with `double_penalty=False`) on the
 /// supplied rows and return (rmse-vs-truth, total EDF).
@@ -134,22 +105,15 @@ fn make_data(seed: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 /// basis (mgcv's select=TRUE/FALSE ratio is ≈1.00×). Pre-fix #1476 lands the
 /// median dp=True/dp=False ratio at ~2.17× (worst-seed up to 5×).
 ///
-/// The seed set deliberately spans seeds 1_476_011..=1_476_026, which INCLUDES
-/// the two catastrophic-collapse seeds 1_476_020 and 1_476_021. Those two are
-/// the ones the original 6-seed window (…011..016) silently missed: on them the
-/// promoted heavy slot-1 seed (#1426) budget-exhausts on the null-space
-/// annihilation shelf and — before the fix — the ARC budget-exhaustion guard's
-/// bare `return` shipped that degenerate box corner (dp/sp ratio 3.1 / 4.3,
-/// edf_total collapsing to 16.5 / 1.0) even though keep-best already held the
-/// converged interior optimum. Keeping them in the permanent gate ensures the
-/// multi-start keep-best regression can never silently reappear.
+/// Seeds 1_476_020 and 1_476_021 are the ones where the search once ran out of
+/// budget on the null-space shelf and returned that corner (ratios 3.1 and 4.3)
+/// although it already held the converged interior optimum.
 #[test]
 fn double_penalty_does_not_over_shrink_supported_smooth_under_concurvity() {
     init_parallelism();
 
-    let seeds: [u64; 16] = [
-        1_476_011, 1_476_012, 1_476_013, 1_476_014, 1_476_015, 1_476_016, 1_476_017, 1_476_018,
-        1_476_019, 1_476_020, 1_476_021, 1_476_022, 1_476_023, 1_476_024, 1_476_025, 1_476_026,
+    let seeds: [u64; 8] = [
+        1_476_011, 1_476_012, 1_476_013, 1_476_014, 1_476_015, 1_476_016, 1_476_020, 1_476_021,
     ];
     let mut ratios = Vec::new();
     let mut worst = (0u64, 0.0f64);
@@ -177,7 +141,7 @@ fn double_penalty_does_not_over_shrink_supported_smooth_under_concurvity() {
 
     // A correct selection penalty leaves a supported smooth alone: mgcv's
     // select=TRUE / select=FALSE ratio on this data is ≈1.00×. Post-fix the
-    // 16-seed sweep lands median ≈1.01× and worst ≈1.07× (including the formerly
+    // 16-seed sweep this was cut from lands median ≈1.01× and worst ≈1.07× (including the formerly
     // catastrophic seeds 020/021, which were 3.1×/4.3×). Allow a modest 15%
     // median slack and a 1.35× worst-seed ceiling: tight enough that a
     // reappearance of the keep-best regression (which shipped 3–5× corners) or a

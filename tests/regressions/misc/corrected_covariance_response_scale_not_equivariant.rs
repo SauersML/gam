@@ -32,7 +32,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam_math::roundoff::accumulation_growth;
 use ndarray::{Array1, Array2};
 
-fn fit_options() -> FitOptions {
+pub(crate) fn fit_options() -> FitOptions {
     FitOptions {
         resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
         latent_cloglog: None,

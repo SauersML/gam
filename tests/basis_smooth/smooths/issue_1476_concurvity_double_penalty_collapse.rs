@@ -41,7 +41,7 @@ const RHO: f64 = 0.90;
 const NOISE: f64 = 0.30;
 const SEED: u64 = 1_476_011; // a moderate-concurvity draw that triggers the collapse
 
-fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
+pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
     let n = cols[0].1.len();
     let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
     let rows: Vec<StringRecord> = (0..n)
@@ -57,7 +57,7 @@ fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
 }
 
 /// Rank-transform to exact Uniform[0,1] marginals: o = argsort(argsort(a)).
-fn rank_to_unit(a: &[f64]) -> Vec<f64> {
+pub(crate) fn rank_to_unit(a: &[f64]) -> Vec<f64> {
     let n = a.len();
     let mut idx: Vec<usize> = (0..n).collect();
     idx.sort_by(|&i, &j| a[i].partial_cmp(&a[j]).expect("finite covariate"));

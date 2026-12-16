@@ -32,6 +32,7 @@
 //! `bug_hunt_predict_linear_term_clamped_to_training_range.rs`) never fires and
 //! cannot confound this guard.
 
+use gam::test_support::rng::TestRng;
 use gam::test_support::cli_harness::{fit_then_predict_gaussian, write_predict_csv_rows};
 use std::path::Path;
 
@@ -51,50 +52,18 @@ fn truth_mean(x0: f64, x1: f64) -> f64 {
     B0 + B1 * x0 + B2 * x1 + G * x0 * x1
 }
 
-use gam::utils::splitmix64;
-/// Deterministic, dependency-free pseudo-random stream in `[0, 1)`. A simple
-/// SplitMix64 keeps the dataset reproducible across runs without pulling in an
-/// RNG crate, and the two covariates are drawn from independent sub-streams so
-/// `x0`, `x1` (and hence `x0·x1`) are genuinely identifiable.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform in `[0, 1)`.
-    fn next_unit(&mut self) -> f64 {
-        // 53-bit mantissa fraction.
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Standard normal via Box-Muller (one of the pair).
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit().max(f64::MIN_POSITIVE);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// Write the training CSV: `n` rows of `(x0, x1, y)` with
 /// `y = truth_mean(x0, x1) + N(0, NOISE_SD²)`.
 fn write_training_csv(path: &Path, n: usize) {
-    let mut rng = SplitMix64::new(0xC0FF_EE12_3456_789A);
+    let mut rng = TestRng::new(0xC0FF_EE12_3456_789A);
     let mut writer = csv::Writer::from_path(path).expect("create training csv");
     writer
         .write_record(["x0", "x1", "y"])
         .expect("write header");
     for _ in 0..n {
-        let x0 = (2.0 * rng.next_unit() - 1.0) * TRAIN_HALF_RANGE;
-        let x1 = (2.0 * rng.next_unit() - 1.0) * TRAIN_HALF_RANGE;
-        let y = truth_mean(x0, x1) + NOISE_SD * rng.next_normal();
+        let x0 = (2.0 * rng.unit() - 1.0) * TRAIN_HALF_RANGE;
+        let x1 = (2.0 * rng.unit() - 1.0) * TRAIN_HALF_RANGE;
+        let y = truth_mean(x0, x1) + NOISE_SD * rng.normal();
         writer
             .write_record([format!("{x0:.12}"), format!("{x1:.12}"), format!("{y:.12}")])
             .expect("write training row");

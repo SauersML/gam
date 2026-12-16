@@ -38,7 +38,7 @@ use rand_distr::{Distribution, Normal, Uniform};
 /// multiplied by `a`. The covariate column and the noise realization are
 /// identical for every `a` (same seed), so two datasets differ only by the
 /// multiplicative response scale.
-fn dataset_with_scale(a: f64, n: usize) -> gam::data::EncodedDataset {
+pub(crate) fn dataset_with_scale(a: f64, n: usize) -> gam::data::EncodedDataset {
     let mut rng = StdRng::seed_from_u64(20240615);
     let u = Uniform::new(0.0_f64, 1.0).expect("uniform");
     let noise = Normal::new(0.0, 0.3).expect("normal");

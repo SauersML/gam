@@ -17,30 +17,11 @@
 //! makes A and B identical. The test asserts λ, EDF, dispersion φ̂, and the
 //! fitted coefficients all match to machine precision (#584).
 
-use gam::estimate::{FitOptions, fit_gamwith_heuristic_log_lambdas};
+use super::corrected_covariance_response_scale_not_equivariant::fit_options;
+use gam::estimate::fit_gamwith_heuristic_log_lambdas;
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2};
-
-fn fit_options() -> FitOptions {
-    FitOptions {
-        resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        latent_cloglog: None,
-        mixture_link: None,
-        optimize_mixture: false,
-        sas_link: None,
-        optimize_sas: false,
-        compute_inference: true,
-        skip_rho_posterior_inference: false,
-        max_iter: 120,
-        tol: 1e-10,
-        nullspace_dims: vec![0],
-        linear_constraints: None,
-        firth_bias_reduction: false,
-        rho_prior: Default::default(),
-        persistent_warm_start_store: None,
-    }
-}
 
 /// Deterministic, RNG-free `y ~ s(x)` base dataset (the n=200 reference B).
 fn base_design() -> (Array2<f64>, Array1<f64>, Array2<f64>) {

@@ -116,7 +116,7 @@ fn class(label: &str) -> MultinomialSmoothContrast {
 
 /// Two-sided one-sample Kolmogorov–Smirnov test of `values` against U(0, 1):
 /// returns `(D, asymptotic p-value)`.
-fn ks_uniform(values: &[f64]) -> (f64, f64) {
+pub(crate) fn ks_uniform(values: &[f64]) -> (f64, f64) {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let m = sorted.len() as f64;

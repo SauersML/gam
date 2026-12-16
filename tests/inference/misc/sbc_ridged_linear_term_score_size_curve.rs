@@ -20,6 +20,7 @@
 //!   `U(0, 1)` at level 0.01 — conservative is as much a defect as liberal.
 //!   A power control requires a real slope to be found.
 
+use super::sbc_multinomial_smooth_significance_size_curve::ks_uniform;
 use csv::StringRecord;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
@@ -31,7 +32,6 @@ use ndarray::{Array1, Array2, Axis};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Poisson, Uniform};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::f64::consts::PI;
 
 const N_OBS: usize = 200;
@@ -254,32 +254,6 @@ fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
             );
         }
     }
-}
-
-/// Two-sided one-sample Kolmogorov–Smirnov test of `values` against `U(0, 1)`:
-/// the distance `D = sup |F_m − F|` and its asymptotic p-value `Q(√m·D)`.
-fn ks_uniform(values: &[f64]) -> (f64, f64) {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let m = sorted.len() as f64;
-    let distance = sorted
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| ((i as f64 + 1.0) / m - p).max(p - i as f64 / m))
-        .fold(0.0_f64, f64::max);
-    let lambda = m.sqrt() * distance;
-    let mut sum = 0.0;
-    let mut k = 1.0_f64;
-    loop {
-        let term = (-2.0 * k * k * lambda * lambda).exp();
-        let signed = if (k as u64) % 2 == 1 { term } else { -term };
-        if sum + signed == sum {
-            break;
-        }
-        sum += signed;
-        k += 1.0;
-    }
-    (distance, (2.0 * sum).clamp(0.0, 1.0))
 }
 
 fn assert_null_size_within_monte_carlo_error(family: Family) {

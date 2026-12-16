@@ -15,10 +15,9 @@ use gam::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam::smooth::BlockwisePenalty;
 use gam::terms::sae::manifold::EuclideanPatchEvaluator;
 use gam::terms::{
-    latent::LatentManifold, sae::manifold::AssignmentMode,
-    sae::manifold::PeriodicHarmonicEvaluator, sae::manifold::SaeAssignment,
-    sae::manifold::SaeAtomBasisKind, sae::manifold::SaeBasisEvaluator,
-    sae::manifold::SaeManifoldAtom, sae::manifold::SaeManifoldRho, sae::manifold::SaeManifoldTerm,
+    latent::LatentManifold, sae::manifold::AssignmentMode, sae::manifold::PeriodicHarmonicEvaluator,
+    sae::manifold::SaeAssignment, sae::manifold::SaeAtomBasisKind, sae::manifold::SaeManifoldAtom,
+    sae::manifold::SaeManifoldRho, sae::manifold::SaeManifoldTerm,
 };
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
@@ -814,7 +813,7 @@ impl CustomFamily for PenalizedQuadraticFamily {
     }
 }
 
-fn penalized_quadratic_specs(
+pub(crate) fn penalized_quadratic_specs(
     target: &Array1<f64>,
     penalty: Array2<f64>,
 ) -> Vec<ParameterBlockSpec> {
@@ -834,7 +833,7 @@ fn penalized_quadratic_specs(
     }]
 }
 
-fn custom_family_opts() -> BlockwiseFitOptions {
+pub(crate) fn custom_family_opts() -> BlockwiseFitOptions {
     BlockwiseFitOptions {
         use_remlobjective: true,
         compute_covariance: false,

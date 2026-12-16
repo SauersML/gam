@@ -52,7 +52,7 @@ fn next_gauss(state: &mut u64) -> f64 {
 /// Build a `TermCollectionSpec` for a `curv(...)` formula. Mirrors the e2e
 /// inference test's builder: a 3-column `[y, x1, x2]` continuous schema so the
 /// `curv(x1, x2)` term resolves and is not rejected as a constant-column smooth.
-fn termspec_for(formula: &str, frame: &Array2<f64>) -> gam::smooth::TermCollectionSpec {
+pub(crate) fn termspec_for(formula: &str, frame: &Array2<f64>) -> gam::smooth::TermCollectionSpec {
     let parsed = parse_formula(formula).expect("formula parses");
     let headers = vec!["y".to_string(), "x1".to_string(), "x2".to_string()];
     let ds = EncodedDataset {

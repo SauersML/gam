@@ -36,7 +36,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::time::Instant;
 
-fn duchon2_smooth(name: &str, centers: usize) -> SmoothTermSpec {
+pub(crate) fn duchon2_smooth(name: &str, centers: usize) -> SmoothTermSpec {
     SmoothTermSpec {
         frozen_parametric_residualization: None,
         name: name.to_string(),

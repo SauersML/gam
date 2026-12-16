@@ -30,6 +30,7 @@
 //! curves — a fallback that collapsed loglog/cauchit onto the logit/cloglog map
 //! would fail this.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{LinkFunction, ResponseFamily};
@@ -38,31 +39,13 @@ use gam_math::special::logistic;
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
-use gam::utils::splitmix64;
-// --- deterministic splitmix64 RNG — no external deps -------------------------
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-}
-
 /// `n` rows of a single-covariate binomial dataset with `x ~ U(-1.6, 1.6)` and
 /// `P(y=1|x) = logistic(1.6·x)` — a genuinely covariate-driven, monotone,
 /// separable-ish signal that any reasonable binomial link can fit. The truth is
 /// logistic, but the point of the test is only that loglog/cauchit *fit* it and
 /// recover the monotone trend, not that they match the logit shape exactly.
 fn binomial_dataset(n: usize, seed: u64) -> gam::data::EncodedDataset {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
     for _ in 0..n {
         let x = -1.6 + 3.2 * rng.unit();

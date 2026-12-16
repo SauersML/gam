@@ -36,6 +36,7 @@
 //! because that is what makes the agreement of the surfaces a statement about
 //! the reparameterization rather than about two identical models.
 
+use crate::prediction::survival::predict_parametric_survival_linear_covariate::write_training_csv;
 use std::path::Path;
 use std::process::Command;
 
@@ -74,24 +75,6 @@ fn build_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         event.push(if t_event <= t_cens { 1.0 } else { 0.0 });
     }
     (x, exit, event)
-}
-
-fn write_training_csv(path: &Path, x: &[f64], exit: &[f64], event: &[f64]) {
-    let mut writer = csv::Writer::from_path(path).expect("create training csv");
-    writer
-        .write_record(["entry", "exit", "event", "x"])
-        .expect("write header");
-    for i in 0..x.len() {
-        writer
-            .write_record([
-                "0.0".to_string(),
-                format!("{:.12}", exit[i]),
-                format!("{}", event[i] as i64),
-                format!("{:.12}", x[i]),
-            ])
-            .expect("write training row");
-    }
-    writer.flush().expect("flush training csv");
 }
 
 fn predict_rows() -> EncodedDataset {

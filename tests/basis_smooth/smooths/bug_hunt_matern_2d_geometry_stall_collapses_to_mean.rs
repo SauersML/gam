@@ -23,6 +23,7 @@
 //! before the fix (matern fitted std ≈ 0.023 vs truth std ≈ 0.705) and GREEN
 //! after the driver retreats to a data-adaptive geometry on a stalled solve.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -30,36 +31,12 @@ use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_for
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
 
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 → no Python, no external RNG crate.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    /// Standard normal via Box–Muller (one of the pair).
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit(), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// The #2122 frame: n=400, x,z ~ U(0,1), u ~ U(-2,2),
 /// truth = sin(2πx) + 0.5 z, y = truth + 0.3 u + N(0, 0.2).
 /// Returns the encoded dataset, the (x,z) grid, and the noise-free `truth`.
 fn build(seed: u64) -> (gam::data::EncodedDataset, Vec<(f64, f64)>, Vec<f64>) {
     let n = 400usize;
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut pts = Vec::with_capacity(n);
     let mut truth = Vec::with_capacity(n);
     let mut rows: Vec<StringRecord> = Vec::with_capacity(n);

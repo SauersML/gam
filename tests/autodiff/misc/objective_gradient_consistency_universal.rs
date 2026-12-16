@@ -70,19 +70,19 @@
 //!   covered structurally here even though their family adapters are not
 //!   reachable through a generic public value+gradient shim.
 
+use super::contract_gradient_gates::custom_family_opts;
+use super::contract_gradient_gates::penalized_quadratic_specs;
 use gam::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation, ParameterBlockSpec,
-    ParameterBlockState, PenaltyMatrix,
+    ParameterBlockState,
 };
-use gam::estimate::{
-    ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient,
-};
+use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
 use gam::families::custom_family::{
     CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, EvalMode,
     evaluate_custom_family_joint_hyper,
 };
 use gam::inference::row_metric::{MetricProvenance, RowMetric};
-use gam::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
+use gam::matrix::SymmetricMatrix;
 use gam::smooth::BlockwisePenalty;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
@@ -739,36 +739,6 @@ impl CustomFamily for PenalizedQuadraticFamily {
             return Err("direction dimension mismatch".to_string());
         }
         Ok(Some(Array2::<f64>::zeros((m, m))))
-    }
-}
-
-fn penalized_quadratic_specs(
-    target: &Array1<f64>,
-    penalty: Array2<f64>,
-) -> Vec<ParameterBlockSpec> {
-    let m = target.len();
-    vec![ParameterBlockSpec {
-        name: "penalized-quadratic".to_string(),
-        design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::eye(m))),
-        offset: Array1::<f64>::zeros(m),
-        penalties: vec![PenaltyMatrix::Dense(penalty)],
-        nullspace_dims: vec![0],
-        initial_log_lambdas: Array1::<f64>::zeros(1),
-        initial_beta: Some(Array1::<f64>::zeros(m)),
-        gauge_priority: 100,
-        jacobian_callback: None,
-        stacked_design: None,
-        stacked_offset: None,
-    }]
-}
-
-fn custom_family_opts() -> BlockwiseFitOptions {
-    BlockwiseFitOptions {
-        use_remlobjective: true,
-        compute_covariance: false,
-        ridge_floor: 1e-12,
-        inner_tol: 1e-10,
-        ..BlockwiseFitOptions::default()
     }
 }
 

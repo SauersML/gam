@@ -41,13 +41,9 @@
 //! The 1.4× budget is preserved unchanged — it is now enforced on the bias-
 //! resolving pooled statistic rather than on a single noise draw.
 
+use super::sphere_seam_zero_to_two_pi::predict;
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -79,32 +75,6 @@ fn make_training_data(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedData
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
-
-fn predict(
-    formula: &str,
-    data: &gam::data::EncodedDataset,
-    lats: &[f64],
-    lons: &[f64],
-) -> Vec<f64> {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("sphere fit ok");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let n = lats.len();
-    let mut m = Array2::<f64>::zeros((n, 3));
-    for i in 0..n {
-        m[[i, 0]] = lats[i];
-        m[[i, 1]] = lons[i];
-        m[[i, 2]] = 0.0;
-    }
-    let design =
-        build_term_collection_design(m.view(), &fit.resolvedspec).expect("rebuild predict design");
-    design.design.apply(&fit.fit.beta).to_vec()
 }
 
 fn rmse_in_lat_band(

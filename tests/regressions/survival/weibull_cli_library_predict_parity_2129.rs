@@ -69,7 +69,7 @@ fn build_training_rows() -> Vec<(f64, i64, f64)> {
     rows
 }
 
-fn write_training_csv(path: &Path, rows: &[(f64, i64, f64)]) {
+pub(crate) fn write_training_csv(path: &Path, rows: &[(f64, i64, f64)]) {
     let mut writer = csv::Writer::from_path(path).expect("create training csv");
     writer
         .write_record(["t0", "t1", "event", "x"])

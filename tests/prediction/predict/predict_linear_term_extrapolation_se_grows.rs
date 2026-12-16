@@ -46,7 +46,7 @@ fn write_training_csv(path: &Path) {
     writer.flush().expect("flush training csv");
 }
 
-fn read_column(path: &Path, name: &str) -> Vec<f64> {
+pub(crate) fn read_column(path: &Path, name: &str) -> Vec<f64> {
     let mut reader = csv::Reader::from_path(path).expect("open predictions csv");
     let headers = reader.headers().expect("predict csv headers").clone();
     let idx = headers

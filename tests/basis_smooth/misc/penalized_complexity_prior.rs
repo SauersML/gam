@@ -45,7 +45,7 @@ impl Rng {
     }
 }
 
-fn fit_options(rho_prior: RhoPrior) -> FitOptions {
+pub(crate) fn fit_options(rho_prior: RhoPrior) -> FitOptions {
     FitOptions {
         resource_policy: gam_runtime::resource::ResourcePolicy::default_library(),
         latent_cloglog: None,

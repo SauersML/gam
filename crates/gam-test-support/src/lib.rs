@@ -12,6 +12,7 @@ pub mod cli_harness;
 pub mod fd_derivative;
 pub mod log_capture;
 pub mod reference;
+pub mod rng;
 pub mod synthetic;
 
 pub use fd_derivative::FdDerivativeJudgement;

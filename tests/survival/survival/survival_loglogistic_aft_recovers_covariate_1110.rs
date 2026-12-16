@@ -25,28 +25,11 @@
 //! (b) close to the known data-generating slope, and that the whole coefficient
 //! vector is not the cold-start zero — the precise signatures of the bug.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 — no RNG crate, no seed drift.
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn next_open_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        (bits as f64 + 0.5) / (1u64 << 53) as f64
-    }
-}
 
 #[test]
 fn loglogistic_aft_recovers_location_slope_not_pinned_to_zero() {
@@ -65,17 +48,17 @@ fn loglogistic_aft_recovers_location_slope_not_pinned_to_zero() {
         .collect();
     let x_mean = x_vals.iter().sum::<f64>() / n as f64;
 
-    let mut rng = SplitMix64::new(0x5EED_1110_C0DE_A17F);
+    let mut rng = TestRng::new(0x5EED_1110_C0DE_A17F);
     let mut time = Vec::with_capacity(n);
     let mut event = Vec::with_capacity(n);
     for &x in &x_vals {
         let x_c = x - x_mean;
         let mu = b0 + b_x * x_c;
-        let u = rng.next_open_unit();
+        let u = rng.unit();
         let eps = (u / (1.0 - u)).ln();
         let t_event = (mu + true_sigma * eps).exp();
         // Independent log-logistic censoring time → partial censoring.
-        let uc = rng.next_open_unit();
+        let uc = rng.unit();
         let epsc = (uc / (1.0 - uc)).ln();
         let t_cens = (b0 + 0.9 + true_sigma * epsc).exp();
         let observed = t_event.min(t_cens);

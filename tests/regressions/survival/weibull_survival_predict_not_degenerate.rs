@@ -22,7 +22,7 @@
 //! and monotone non-increasing in `t`. With the double-counting removed the
 //! surface tracks the fitted Weibull and the assertions hold.
 
-use std::path::Path;
+use super::survival_surface_independent_of_predict_exit::write_training_csv;
 use std::process::Command;
 
 use csv::StringRecord;
@@ -70,24 +70,6 @@ fn build_dataset() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         event.push(ev);
     }
     (age, exit, event)
-}
-
-fn write_training_csv(path: &Path, age: &[f64], exit: &[f64], event: &[f64]) {
-    let mut writer = csv::Writer::from_path(path).expect("create training csv");
-    writer
-        .write_record(["entry", "exit", "event", "age"])
-        .expect("write header");
-    for i in 0..age.len() {
-        writer
-            .write_record([
-                "0.0".to_string(),
-                format!("{:.12}", exit[i]),
-                format!("{}", event[i] as i64),
-                format!("{:.12}", age[i]),
-            ])
-            .expect("write training row");
-    }
-    writer.flush().expect("flush training csv");
 }
 
 /// One predict row with a LARGE `exit` placeholder so every query time is inside

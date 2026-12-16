@@ -8,14 +8,10 @@
 //! 0.05–0.10 band. We assert RMSE ≤ 0.30 (30% of peak amplitude),
 //! a budget that even a moderately-tuned smooth should hit.
 
+use crate::basis_smooth::misc::te_k_consistency_easy_truth::predict_grid;
 use csv::StringRecord;
-use gam::matrix::LinearOperator;
-use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
-use ndarray::Array2;
+use gam::{encode_recordswith_inferred_schema, init_parallelism};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -36,37 +32,6 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
         })
         .collect();
     encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
-
-fn predict_grid(
-    formula: &str,
-    data: &gam::data::EncodedDataset,
-    g: &[f64],
-) -> (Vec<f64>, Vec<(f64, f64)>) {
-    let cfg = FitConfig {
-        family: Some("gaussian".to_string()),
-        ..FitConfig::default()
-    };
-    let result = fit_from_formula(formula, data, &cfg).expect("te fit");
-    let FitResult::Standard(fit) = result else {
-        panic!("expected standard fit")
-    };
-    let m = g.len();
-    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(m * m);
-    let mut design_in = Array2::<f64>::zeros((m * m, 3));
-    let mut row = 0;
-    for &a in g {
-        for &b in g {
-            design_in[[row, 0]] = a;
-            design_in[[row, 1]] = b;
-            design_in[[row, 2]] = 0.0;
-            pts.push((a, b));
-            row += 1;
-        }
-    }
-    let design =
-        build_term_collection_design(design_in.view(), &fit.resolvedspec).expect("rebuild");
-    (design.design.apply(&fit.fit.beta).to_vec(), pts)
 }
 
 #[test]

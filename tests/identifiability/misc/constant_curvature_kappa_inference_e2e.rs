@@ -18,16 +18,13 @@
 //! needs many replicates); sign-recovery and the flatness direction are the
 //! issue's headline claims and are the stable single-dataset statements.
 
+use super::constant_curvature_kappa_coverage_sims::termspec_for;
 use gam::estimate::FitOptions;
 use gam::geometry::curvature_estimand::CurvatureVerdict;
-use gam::inference::data::EncodedDataset;
-use gam::inference::formula_dsl::parse_formula;
-use gam::inference::model::{ColumnKindTag, DataSchema, SchemaColumn};
 use gam::smooth::{
     CurvatureInference, SpatialLengthScaleOptimizationOptions, curvature_inference_forspec,
     fit_term_collectionwith_spatial_length_scale_optimization,
 };
-use gam::terms::term_builder::build_termspec;
 use gam::types::LikelihoodSpec;
 use ndarray::{Array1, Array2};
 
@@ -67,35 +64,6 @@ fn next_gauss(state: &mut u64) -> f64 {
 /// from THIS spec's realized centers and range, so a change here that did not
 /// reach the generator would silently re-misspecify the fixture.
 const FIT_FORMULA: &str = "y ~ curv(x1, x2, centers=10)";
-
-fn termspec_for(formula: &str, frame: &Array2<f64>) -> gam::smooth::TermCollectionSpec {
-    let parsed = parse_formula(formula).expect("formula parses");
-    let headers = vec!["y".to_string(), "x1".to_string(), "x2".to_string()];
-    let ds = EncodedDataset {
-        headers: headers.clone(),
-        values: frame.clone(),
-        schema: DataSchema {
-            columns: headers
-                .iter()
-                .map(|name| SchemaColumn {
-                    name: name.clone(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                })
-                .collect(),
-        },
-        column_kinds: vec![ColumnKindTag::Continuous; 3],
-    };
-    let col_map = ds.column_map();
-    let mut notes = Vec::new();
-    build_termspec(
-        &parsed.terms,
-        &ds,
-        &col_map,
-        &mut notes,
-    )
-    .expect("term spec")
-}
 
 /// `n` chart points uniformly in a disk of radius `radius`, with a Gaussian
 /// response built so that the curvature is genuinely IDENTIFIABLE (#944):

@@ -373,7 +373,7 @@ fn large_scale_survival_marginal_slope_canonical_gauge_fix() {
 /// "(drops " that marks the start of the parenthesised clause.
 /// We look for the substring `"<field>="` and parse the digits that follow.
 /// Returns `None` when the pattern is not present.
-fn parse_drops_field(line: &str, field: &str) -> Option<usize> {
+pub(crate) fn parse_drops_field(line: &str, field: &str) -> Option<usize> {
     // Only search inside the drops parenthesis to avoid false matches on the
     // "time X→Y" section of the same line.
     let drops_start = line.find("(drops ")?;

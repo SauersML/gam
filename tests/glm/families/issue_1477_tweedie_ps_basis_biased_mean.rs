@@ -47,7 +47,7 @@ fn true_mu(x: f64) -> f64 {
     (0.5 + (TAU * x).sin()).exp()
 }
 
-fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
+pub(crate) fn encode(cols: &[(&str, &[f64])]) -> EncodedDataset {
     let n = cols[0].1.len();
     let headers: Vec<String> = cols.iter().map(|(h, _)| (*h).to_string()).collect();
     let rows: Vec<StringRecord> = (0..n)
@@ -75,7 +75,7 @@ fn gam_eta(fit: &StandardFitResult, width: usize, x_idx: usize, xs: &[f64]) -> V
 }
 
 /// Knuth Poisson sampler — adequate for the small-λ Tweedie DGP.
-fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
+pub(crate) fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
     if lambda <= 0.0 {
         return 0;
     }
@@ -95,7 +95,7 @@ fn poisson_sample(lambda: f64, rng: &mut StdRng, unif: &Uniform<f64>) -> u32 {
 }
 
 /// Marsaglia–Tsang gamma sampler (shape > 0) with the given scale.
-fn gamma_sample(shape: f64, scale: f64, rng: &mut StdRng) -> f64 {
+pub(crate) fn gamma_sample(shape: f64, scale: f64, rng: &mut StdRng) -> f64 {
     let normal = Normal::new(0.0, 1.0).expect("normal");
     let unif = Uniform::new(0.0_f64, 1.0).expect("uniform");
     if shape < 1.0 {

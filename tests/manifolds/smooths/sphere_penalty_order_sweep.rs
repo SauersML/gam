@@ -3,40 +3,12 @@
 //! statistic of its own posterior, at a Bonferroni share of a stated
 //! family-wise size.
 
-use csv::StringRecord;
+use super::sphere_both_kernels_fit_smooth_truth::make_dataset;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::calibration::{AcrossFunctionCoverage, audit_across_function_coverage};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism};
 use ndarray::{Array1, Array2};
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use rand_distr::{Distribution, Normal, Uniform};
-
-fn make_dataset(n: usize) -> gam::data::EncodedDataset {
-    let mut rng = StdRng::seed_from_u64(7);
-    let u_lat = Uniform::new(-80.0_f64, 80.0).expect("uniform");
-    let u_lon = Uniform::new(-179.0_f64, 179.0).expect("uniform");
-    let noise = Normal::new(0.0, 0.05).expect("normal");
-    let headers = ["lat", "lon", "y"].into_iter().map(String::from).collect();
-    let mut rows = Vec::with_capacity(n);
-    for _ in 0..n {
-        let lat = u_lat.sample(&mut rng);
-        let lon = u_lon.sample(&mut rng);
-        let y = 0.5
-            + 0.6 * lat.to_radians().sin()
-            + 0.3 * lat.to_radians().cos() * lon.to_radians().cos()
-            + noise.sample(&mut rng);
-        rows.push(StringRecord::from(vec![
-            lat.to_string(),
-            lon.to_string(),
-            y.to_string(),
-        ]));
-    }
-    encode_recordswith_inferred_schema(headers, rows).expect("encode")
-}
 
 /// Family-wise upper-tail size of each sweep's coverage gates.
 const FAMILY_ALPHA: f64 = 0.01;

@@ -42,31 +42,14 @@
 //! freezes the dial itself (its coupled marginal/slope pair cannot carry a
 //! design-moving coordinate), so its realized range IS the seed.
 
+use gam::test_support::rng::TestRng;
 use gam::families::bms::BernoulliMarginalSlopeFitResult;
 use gam::terms::smooth::{SmoothBasisSpec, TermCollectionSpec};
-use gam::utils::splitmix64;
 use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use gam_math::probability::normal_cdf;
 
 const N: usize = 800;
 const CENTERS: usize = 10;
-
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_unit(&mut self) -> f64 {
-        ((splitmix64(&mut self.state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit().max(1.0e-300);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
 
 fn beta_true(x1: f64) -> f64 {
     0.2 + 0.9 * x1
@@ -96,7 +79,7 @@ fn alpha_true(x1: f64, x2: f64) -> f64 {
 /// a smooth surface at that noise level and the REML optimum is genuinely at the
 /// edge. A gate has to run its family on a problem that family can solve.
 fn dataset() -> gam::data::EncodedDataset {
-    let mut rng = SplitMix64::new(0x2754_2026_0811_0007);
+    let mut rng = TestRng::new(0x2754_2026_0811_0007);
     let headers = vec![
         "x1".to_string(),
         "x2".to_string(),
@@ -104,15 +87,15 @@ fn dataset() -> gam::data::EncodedDataset {
         "z".to_string(),
         "w".to_string(),
     ];
-    let mut rng_y = SplitMix64::new(0x2754_2026_0811_0008);
+    let mut rng_y = TestRng::new(0x2754_2026_0811_0008);
     let records: Vec<csv::StringRecord> = (0..N)
         .map(|_| {
-            let x1 = rng.next_unit();
-            let x2 = rng.next_unit();
-            let z = rng.next_normal();
+            let x1 = rng.unit();
+            let x2 = rng.unit();
+            let z = rng.normal();
             let p = normal_cdf(alpha_true(x1, x2) + beta_true(x1) * z).clamp(1e-9, 1.0 - 1e-9);
-            let y = f64::from(rng_y.next_unit() < p);
-            let w = (0.8 * alpha_true(x1, x2) + 0.5 * rng_y.next_normal()).exp();
+            let y = f64::from(rng_y.unit() < p);
+            let w = (0.8 * alpha_true(x1, x2) + 0.5 * rng_y.normal()).exp();
             csv::StringRecord::from(vec![
                 format!("{x1:.17e}"),
                 format!("{x2:.17e}"),

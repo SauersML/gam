@@ -86,6 +86,7 @@
 //! Failures name the first offending coordinate and its ulp distance, so a
 //! regression reports how far it moved rather than only that it moved.
 
+use crate::basis_smooth::smooths::owed_1378::ulp_distance;
 use gam::inference::data::load_csvwith_inferred_schema;
 use gam::init_parallelism;
 use gam::solver::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
@@ -114,20 +115,6 @@ struct ArmOutcome {
     /// `‖V_ρ‖∞`, the max absolute row sum of the published inverse outer
     /// Hessian over ρ, when the fit publishes one.
     rho_covariance_inf_norm: Option<f64>,
-}
-
-/// Signed ulp distance between two `f64`s, using the standard
-/// monotone-ordering trick so the count stays meaningful across zero.
-fn ulp_distance(left: f64, right: f64) -> i128 {
-    let order = |value: f64| -> i128 {
-        let bits = value.to_bits() as i64;
-        if bits < 0 {
-            (i64::MIN - bits) as i128
-        } else {
-            bits as i128
-        }
-    };
-    order(left) - order(right)
 }
 
 /// DERIVED. Ulp budget for the outer criterion — the load-bearing assertion of

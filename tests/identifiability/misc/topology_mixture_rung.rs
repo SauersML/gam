@@ -11,6 +11,7 @@
 //! data), never against a reference tool's output. All randomness is a fixed
 //! splitmix64 stream seeded by an integer — there is no clock randomness.
 
+use gam::test_support::rng::TestRng;
 use gam::solver::evidence::StackingConfig;
 use gam::solver::topology_selector::{AutoTopologyKind, EvidenceCertification, Headline, HeldOutDensityProvider, PredictiveCandidateKind, PredictiveRaceCandidate, STACKING_CV_FOLDS, STACKING_CV_SEED, adjudicate_predictive_race};
 use ndarray::{Array2, ArrayView2};
@@ -18,30 +19,6 @@ use ndarray::{Array2, ArrayView2};
 // ---------------------------------------------------------------------------
 // Deterministic RNG (fixed integer seed, no clock).
 // ---------------------------------------------------------------------------
-
-use gam::utils::splitmix64;
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn next_unit(&mut self) -> f64 {
-        // 53-bit mantissa uniform in [0, 1).
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-    fn next_gaussian(&mut self) -> f64 {
-        // Box-Muller; deterministic from the stream.
-        let u1 = self.next_unit().max(1e-12);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Planted generators at MATCHED SNR.
@@ -60,12 +37,12 @@ const N_OBS: usize = 350;
 fn sample_circle(seed: u64) -> Array2<f64> {
     let radius = 1.0_f64;
     let noise = radius / SNR; // matched SNR
-    let mut rng = SplitMix64::new(seed ^ 0xC18C1E_u64);
+    let mut rng = TestRng::new(seed ^ 0xC18C1E_u64);
     let mut out = Array2::<f64>::zeros((N_OBS, 2));
     for i in 0..N_OBS {
-        let theta = std::f64::consts::TAU * rng.next_unit();
-        let x = radius * theta.cos() + noise * rng.next_gaussian();
-        let y = radius * theta.sin() + noise * rng.next_gaussian();
+        let theta = std::f64::consts::TAU * rng.unit();
+        let x = radius * theta.cos() + noise * rng.normal();
+        let y = radius * theta.sin() + noise * rng.normal();
         out[[i, 0]] = x;
         out[[i, 1]] = y;
     }

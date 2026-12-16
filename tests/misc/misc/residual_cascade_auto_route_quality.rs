@@ -73,7 +73,7 @@ fn sample(dim: usize, n: usize) -> gam::data::EncodedDataset {
 /// Smooth, noise-free truth. Matches the certification suite's construction so
 /// the recovery bound is meaningful: a separable sinusoid, lifted by a mild
 /// linear modulation on the third axis in 3-D.
-fn truth(p: &[f64]) -> f64 {
+pub(crate) fn truth(p: &[f64]) -> f64 {
     let base =
         (2.0 * std::f64::consts::PI * p[0]).sin() * (2.0 * std::f64::consts::PI * p[1]).sin();
     match p.len() {

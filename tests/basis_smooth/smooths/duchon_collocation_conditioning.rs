@@ -91,7 +91,7 @@ const RESOLVED_WAVELENGTHS_PER_SPACING: f64 = 6.0;
 const MAX_UNREPRESENTED_FRACTION: f64 = 0.031_622_776_6; // (1 − 0.999).sqrt()
 
 /// `n` rows in `[-1, 1]^d`, deterministic from `seed`.
-fn synthetic_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
+pub(crate) fn synthetic_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
     let mut rng = StdRng::seed_from_u64(seed);
     let dist = Uniform::new(-1.0_f64, 1.0).expect("uniform params valid");
     let mut data = Array2::<f64>::zeros((n, d));

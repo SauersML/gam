@@ -42,7 +42,7 @@ use std::io::Write;
 /// Deterministic `y = sqrt(x) + N(0, 0.05²)` on x ∈ [0,1] (the #1191 fixture):
 /// strictly increasing and concave in expectation, so it exercises both binding
 /// and non-binding shape constraints. Self-contained SplitMix64 + Box–Muller.
-fn sqrt_dataset(n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn sqrt_dataset(n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut state: u64 = 11;
     let mut next_unit = move || -> f64 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);

@@ -30,66 +30,12 @@
 //! refit of one order is confirmed deterministic, so any cross-order drift would
 //! be a real frame dependence and not refit noise.
 
-use csv::StringRecord;
+use super::bug_hunt_te_tensor_smooth_not_invariant_to_margin_order::build;
 use gam::smooth::build_term_collection_design;
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
+use gam::{FitConfig, FitResult, fit_from_formula};
 use gam_predict::predict_gam;
 use ndarray::{Array1, Array2};
-
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 → byte-identical data run-to-run (no external RNG),
-/// so any cross-order disagreement is a fit property, not sampling noise.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    /// Uniform on (0, 1).
-    fn unit(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-    /// Standard normal via Box–Muller (one of the pair).
-    fn normal(&mut self) -> f64 {
-        let (u1, u2) = (self.unit(), self.unit());
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
-/// An asymmetric true surface with genuine `x·z` interaction plus distinct
-/// per-margin main effects, so the ANOVA split is non-trivial and each margin
-/// has a different roughness — a margin-order-dependent λ̂ selection would have
-/// something to disagree about (this is the same fixture shape the `te` bug-hunt
-/// uses, where `te` drifts but `ti` does not).
-fn build(seed: u64) -> (gam::data::EncodedDataset, Vec<(f64, f64)>) {
-    let n = 1200usize;
-    let mut rng = SplitMix64::new(seed);
-    let mut pts = Vec::with_capacity(n);
-    let mut rows: Vec<StringRecord> = Vec::with_capacity(n);
-    for _ in 0..n {
-        let x = rng.unit();
-        let z = rng.unit();
-        let f = (3.0 * x).sin() + 0.8 * z * z + 1.5 * x * z + (2.0 * z).cos();
-        let y = f + 0.3 * rng.normal();
-        pts.push((x, z));
-        rows.push(StringRecord::from(vec![
-            x.to_string(),
-            z.to_string(),
-            y.to_string(),
-        ]));
-    }
-    let headers = ["x", "z", "y"].into_iter().map(String::from).collect();
-    (
-        encode_recordswith_inferred_schema(headers, rows).expect("encode dataset"),
-        pts,
-    )
-}
 
 /// Fit `formula` (Gaussian identity) and return the fitted mean at every point
 /// in `pts`, produced through the public design + `predict_gam` path so it is

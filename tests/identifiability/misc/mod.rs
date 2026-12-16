@@ -1,4 +1,4 @@
-mod binary_outcome_bms_identifiability;
+pub(crate) mod binary_outcome_bms_identifiability;
 mod certificate_ledger_unified;
 mod channel_aware_identifiability_audit;
 mod constant_curvature_kappa_coverage_sims;

@@ -39,17 +39,14 @@
 //!    is the scenario the channel-aware identifiability audit is designed to
 //!    handle correctly (shared basis ≠ unresolvable alias when channels differ).
 
+use super::duchon_collocation_conditioning::synthetic_data;
 use faer::Side;
 use gam::basis::{
-    BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
-    DuchonOperatorPenaltySpec, OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basis,
-    duchon_nullspace_dimension,
+    BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
+    OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basis, duchon_nullspace_dimension,
 };
 use gam::faer_ndarray::FaerCholesky;
 use ndarray::{Array2, s};
-use rand::SeedableRng;
-use rand::rngs::StdRng;
-use rand_distr::{Distribution, Uniform};
 
 // ── helpers ────────────────────────────────────────────────────────────────────
 
@@ -64,19 +61,6 @@ fn binom(n: usize, k: usize) -> usize {
         result = result * (n - i) / (i + 1);
     }
     result
-}
-
-/// Synthetic data: n rows in R^d, drawn uniformly from [−1, 1]^d.
-fn synthetic_data(n: usize, d: usize, seed: u64) -> Array2<f64> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let dist = Uniform::new(-1.0_f64, 1.0).expect("uniform params valid");
-    let mut data = Array2::<f64>::zeros((n, d));
-    for i in 0..n {
-        for j in 0..d {
-            data[[i, j]] = dist.sample(&mut rng);
-        }
-    }
-    data
 }
 
 /// Build a Duchon basis spec with the given settings.  `identifiability`

@@ -37,7 +37,7 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
     encode_recordswith_inferred_schema(headers, rows).expect("encode")
 }
 
-fn predict_grid(
+pub(crate) fn predict_grid(
     formula: &str,
     data: &gam::data::EncodedDataset,
     g: &[f64],

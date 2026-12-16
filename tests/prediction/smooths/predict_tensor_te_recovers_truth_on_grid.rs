@@ -36,6 +36,7 @@
 //! (`[-0.8, 0.8]²` ⊂ training `[-1, 1]²`) so the unrelated predict-time input
 //! clamp (`FittedModel::axis_clip_to_training_ranges`) never fires.
 
+use gam::test_support::rng::TestRng;
 use gam::test_support::cli_harness::{fit_then_predict_gaussian, write_predict_csv_rows};
 use std::path::Path;
 
@@ -52,46 +53,17 @@ fn truth_surface(x: f64, z: f64) -> f64 {
     (std::f64::consts::PI * x).sin() * z + 0.5 * (std::f64::consts::PI * z).cos() * x
 }
 
-use gam::utils::splitmix64;
-/// Deterministic, dependency-free pseudo-random stream in `[0, 1)` (SplitMix64),
-/// matching the sibling predict-on-grid regression tests.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-
-    /// Uniform in `[0, 1)`.
-    fn next_unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Standard normal via Box-Muller (one of the pair).
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_unit().max(f64::MIN_POSITIVE);
-        let u2 = self.next_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-    }
-}
-
 /// Write the training CSV: `n` rows of `(x, z, y)` with
 /// `y = truth_surface(x, z) + N(0, NOISE_SD²)`, both covariates uniform on
 /// `[-TRAIN_HALF_RANGE, TRAIN_HALF_RANGE]`.
 fn write_training_csv(path: &Path, n: usize) {
-    let mut rng = SplitMix64::new(0x5EED_7E50_4ABC_1234);
+    let mut rng = TestRng::new(0x5EED_7E50_4ABC_1234);
     let mut writer = csv::Writer::from_path(path).expect("create training csv");
     writer.write_record(["x", "z", "y"]).expect("write header");
     for _ in 0..n {
-        let x = (2.0 * rng.next_unit() - 1.0) * TRAIN_HALF_RANGE;
-        let z = (2.0 * rng.next_unit() - 1.0) * TRAIN_HALF_RANGE;
-        let y = truth_surface(x, z) + NOISE_SD * rng.next_normal();
+        let x = (2.0 * rng.unit() - 1.0) * TRAIN_HALF_RANGE;
+        let z = (2.0 * rng.unit() - 1.0) * TRAIN_HALF_RANGE;
+        let y = truth_surface(x, z) + NOISE_SD * rng.normal();
         writer
             .write_record([format!("{x:.12}"), format!("{z:.12}"), format!("{y:.12}")])
             .expect("write training row");

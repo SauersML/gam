@@ -25,6 +25,7 @@
 //! R-free / Python-free: the contrast is gam-internal (double vs single penalty),
 //! not a tool comparison. No `let _`, no `#[allow]`, no env vars.
 
+use gam::test_support::rng::TestRng;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
@@ -34,75 +35,6 @@ use gam::{
 };
 use ndarray::Array2;
 use std::f64::consts::PI;
-
-use gam::utils::splitmix64;
-/// Deterministic SplitMix64 → Tweedie(p, φ) compound Poisson–Gamma draws.
-struct SplitMix64 {
-    state: u64,
-}
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-    fn next_u64(&mut self) -> u64 {
-        splitmix64(&mut self.state)
-    }
-    fn next_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) / (1u64 << 53) as f64
-    }
-    fn next_poisson(&mut self, rate: f64) -> u64 {
-        if !(rate.is_finite() && rate > 0.0) {
-            return 0;
-        }
-        let l = (-rate).exp();
-        let mut k = 0u64;
-        let mut prod = 1.0;
-        loop {
-            prod *= self.next_unit();
-            if prod <= l {
-                return k;
-            }
-            k += 1;
-            if k > 10_000 {
-                return k;
-            }
-        }
-    }
-    fn next_gamma(&mut self, shape: f64, scale: f64) -> f64 {
-        if shape < 1.0 {
-            let g = self.next_gamma(shape + 1.0, scale);
-            let u = self.next_unit();
-            return g * u.powf(1.0 / shape);
-        }
-        let d = shape - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
-        loop {
-            let u1 = self.next_unit();
-            let u2 = self.next_unit();
-            let nrm = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
-            let v = (1.0 + c * nrm).powi(3);
-            if v <= 0.0 {
-                continue;
-            }
-            let u = self.next_unit();
-            if u.ln() < 0.5 * nrm * nrm + d - d * v + d * (v.ln()) {
-                return d * v * scale;
-            }
-        }
-    }
-    fn next_tweedie(&mut self, mu: f64, p: f64, phi: f64) -> f64 {
-        let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-        let alpha = (2.0 - p) / (p - 1.0);
-        let theta = phi * (p - 1.0) * mu.powf(p - 1.0);
-        let n = self.next_poisson(lambda);
-        let mut y = 0.0;
-        for _ in 0..n {
-            y += self.next_gamma(alpha, theta);
-        }
-        y
-    }
-}
 
 const N: usize = 600;
 const P_TWEEDIE: f64 = 1.5;
@@ -120,12 +52,12 @@ struct FitOut {
 }
 
 fn build_data(seed: u64) -> gam::data::EncodedDataset {
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = TestRng::new(seed);
     let mut x = Vec::with_capacity(N);
     let mut y = Vec::with_capacity(N);
     for _ in 0..N {
-        let xi = rng.next_unit();
-        let yi = rng.next_tweedie(truth_mean(xi), P_TWEEDIE, PHI);
+        let xi = rng.unit();
+        let yi = rng.tweedie(truth_mean(xi), P_TWEEDIE, PHI);
         assert!(
             yi.is_finite() && yi >= 0.0,
             "Tweedie y must be non-negative finite"

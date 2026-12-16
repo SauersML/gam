@@ -32,6 +32,7 @@
 //!    consumes the closed form, and its prediction averaged under the TRUE law
 //!    stays within the tolerance claim 1 holds the default to.
 
+use super::bms_conditional_latent_estimand_2768::standardized;
 use csv::StringRecord;
 use gam::solver::fit_orchestration::DeclaredLatentLaw;
 use gam::utils::splitmix64;
@@ -50,20 +51,8 @@ fn next_gauss(state: &mut u64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-fn standardized(mut v: Vec<f64>) -> Vec<f64> {
-    let n = v.len() as f64;
-    let mean = v.iter().sum::<f64>() / n;
-    let sd = (v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n)
-        .sqrt()
-        .max(1e-12);
-    for value in v.iter_mut() {
-        *value = (*value - mean) / sd;
-    }
-    v
-}
-
 /// Root of a strictly increasing function by bisection on `[-40, 40]`.
-fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
+pub(crate) fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
     let (mut low, mut high) = (-40.0_f64, 40.0_f64);
     for _ in 0..200 {
         let mid = 0.5 * (low + high);

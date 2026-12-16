@@ -21,38 +21,9 @@
 //! `identifiability = None` (bare kernel columns) so the design is exactly the
 //! kernel matrix `Φ_{n,k} = φ(r)`.
 
-use gam::terms::basis::{
-    CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternNu,
-    build_matern_basis_literal_aniso,
-};
+use super::matern_aniso_input_loc::forward_kernel;
+use gam::terms::basis::MaternNu;
 use ndarray::{Array2, ArrayView2, array};
-
-/// Raw (un-projected) Matérn kernel design for the supplied anisotropy, built
-/// through the **public** forward entry (`build_matern_basis_literal_aniso`, the
-/// one the `matern_basis` FFI uses) which honors an explicit all-zero η as the
-/// isotropic metric rather than the κ-optimizer's geometry-seeding sentinel.
-fn forward_kernel(
-    points: ArrayView2<'_, f64>,
-    centers: &Array2<f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    aniso: Option<&[f64]>,
-) -> Array2<f64> {
-    let spec = MaternBasisSpec {
-        periodic: None,
-        center_strategy: CenterStrategy::UserProvided(centers.clone()),
-        length_scale: gam::terms::basis::MaternLengthScale::fixed(length_scale),
-        nu,
-        include_intercept: false,
-        double_penalty: false,
-        identifiability: MaternIdentifiability::None,
-        aniso_log_scales: aniso.map(<[f64]>::to_vec),
-    };
-    build_matern_basis_literal_aniso(points, &spec)
-        .expect("forward Matérn kernel should build")
-        .design
-        .to_dense()
-}
 
 /// Closed-form isotropic Matérn-3/2 reference, `r = Euclidean distance`:
 /// `φ(r) = (1 + √3 r/ℓ) · exp(−√3 r/ℓ)`.

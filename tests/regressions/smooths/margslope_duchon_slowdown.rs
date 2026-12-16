@@ -32,19 +32,13 @@
 //!   cargo test --release --test bug_hunt_979_margslope_duchon_slowdown \
 //!       duchon_gaussian_smooth_baseline_is_fast -- --nocapture
 
+use crate::regressions::families::gaussian_duchon_inference_nuts_not_quadratic::duchon2_smooth;
 use gam::ResourcePolicy;
-use gam::basis::{
-    CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
-    OneDimensionalBoundary, SpatialIdentifiability,
-};
 use gam::estimate::FitOptions;
 use gam::families::bms::BernoulliMarginalSlopeTermSpec;
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::survival::lognormal_kernel::FrailtySpec;
-use gam::smooth::{
-    ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, SpatialLengthScaleOptimizationOptions,
-    TermCollectionSpec,
-};
+use gam::smooth::{SpatialLengthScaleOptimizationOptions, TermCollectionSpec};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{BernoulliMarginalSlopeFitRequest, FitRequest, FitResult, fit_model};
 use gam_math::probability::normal_cdf;
@@ -52,37 +46,6 @@ use ndarray::{Array1, Array2};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::time::Instant;
-
-/// Pure scale-free Duchon over data columns 0,1 (d=2) with the magic cubic
-/// default resolved for d=2: `duchon_cubic_default(2) = (Linear, 0.5)`. This is
-/// exactly the basis `duchon(x1, x2, centers=10)` lowers to in the formula DSL.
-fn duchon2_smooth(name: &str, centers: usize) -> SmoothTermSpec {
-    SmoothTermSpec {
-        frozen_parametric_residualization: None,
-        name: name.to_string(),
-        basis: SmoothBasisSpec::Duchon {
-            feature_cols: vec![0, 1],
-            spec: DuchonBasisSpec {
-                radial_reparam: None,
-                center_strategy: CenterStrategy::FarthestPoint {
-                    num_centers: centers,
-                },
-                length_scale: None,
-                // Magic cubic default for d=2: s = (d-1)/2 = 0.5.
-                power: 0.5,
-                nullspace_order: DuchonNullspaceOrder::Linear,
-                identifiability: SpatialIdentifiability::default(),
-                aniso_log_scales: Some(vec![0.0; 2]),
-                operator_penalties: DuchonOperatorPenaltySpec::default(),
-                periodic: None,
-                boundary: OneDimensionalBoundary::Open,
-            },
-            input_scale: None,
-        },
-        shape: ShapeConstraint::None.into(),
-        joint_null_rotation: None,
-    }
-}
 
 /// Shared simulator: two spatial coordinates in columns 0,1, a latent score `z`,
 /// a smooth spatial field plus a spatially-varying slope. Returns the data

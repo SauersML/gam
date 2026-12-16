@@ -21,6 +21,7 @@
 //!   * every β coefficient is finite,
 //!   * predictions on training rows are finite.
 
+use super::integration_large_scale_survival_marginal_slope::parse_drops_field as dropped;
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::{
@@ -247,18 +248,3 @@ fn survival_marginal_slope_large_scale_repro_vm_exact_engages_and_converges() {
     }
 }
 
-/// The count of `field` in a log line's `(drops time=T, marginal=M, slope=G)`
-/// clause, or `None` when the line has no such clause.
-fn dropped(line: &str, field: &str) -> Option<usize> {
-    // Only search inside the drops parenthesis to avoid false matches on the
-    // "time X→Y" section of the same line.
-    let drops_start = line.find("(drops ")?;
-    let drops_section = &line[drops_start..];
-    let needle = format!("{field}=");
-    let after_eq = drops_section.find(needle.as_str())? + needle.len();
-    let rest = &drops_section[after_eq..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse::<usize>().ok()
-}

@@ -25,7 +25,7 @@ fn cloglog_d1(x: f64) -> f64 {
 }
 
 /// E[f(eta)] for eta ~ N(mu, sigma^2) via composite Simpson over +/-18 sigma.
-fn gaussian_expectation(f: impl Fn(f64) -> f64, mu: f64, sigma: f64) -> f64 {
+pub(crate) fn gaussian_expectation(f: impl Fn(f64) -> f64, mu: f64, sigma: f64) -> f64 {
     let lo = mu - 18.0 * sigma;
     let hi = mu + 18.0 * sigma;
     let n = 1_000_000usize;

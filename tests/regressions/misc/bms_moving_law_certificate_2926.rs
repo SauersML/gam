@@ -23,10 +23,9 @@
 //!    fits' own coefficients do between pools (#1045 holds those to 1e-7 of their
 //!    scale): here at most 1e-6 of each difference's standard error.
 
+use super::bms_estimated_latent_law_2926::increasing_root;
 use csv::StringRecord;
-use gam::families::bms::{
-    LatentLawConsumed, LatentMeasureKind, MovingLawArm, MovingLawCertificate,
-};
+use gam::families::bms::{LatentLawConsumed, LatentMeasureKind, MovingLawArm, MovingLawCertificate};
 use gam::utils::splitmix64;
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
@@ -41,20 +40,6 @@ fn next_gauss(state: &mut u64) -> f64 {
     let u1 = next_unit(state).max(f64::MIN_POSITIVE);
     let u2 = next_unit(state);
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// Root of a strictly increasing function by bisection on `[-40, 40]`.
-fn increasing_root(f: impl Fn(f64) -> f64, target: f64) -> f64 {
-    let (mut low, mut high) = (-40.0_f64, 40.0_f64);
-    for _ in 0..200 {
-        let mid = 0.5 * (low + high);
-        if f(mid) < target {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    0.5 * (low + high)
 }
 
 /// The slope of the planted model on the raw score.
