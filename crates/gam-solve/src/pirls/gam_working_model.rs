@@ -39,7 +39,8 @@ fn augmented_root_represents_working_system(
 
 pub(crate) struct GamWorkingModel<'a> {
     pub(crate) x_original: DesignMatrix,
-    pub(crate) coordinate_design: WorkingCoordinateDesign,
+    /// `Qs` when the iteration runs in the penalty's coordinates, nothing when in the design's.
+    pub(crate) transform: Option<WorkingReparamTransform>,
     pub(crate) offset: Array1<f64>,
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) priorweights: ArrayView1<'a, f64>,
@@ -157,7 +158,6 @@ pub(crate) struct GamWorkingModel<'a> {
 
 pub(crate) struct GamModelFinalState {
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) coordinate_frame: PirlsCoordinateFrame,
     pub(crate) finalmu: Array1<f64>,
     pub(crate) finalweights: Array1<f64>,
     pub(crate) scoreweights: Array1<f64>,
@@ -264,7 +264,6 @@ impl<'a> GamWorkingModel<'a> {
 
     pub(crate) fn new(
         x_original: DesignMatrix,
-        coordinate_frame: PirlsCoordinateFrame,
         offset: ArrayView1<f64>,
         y: ArrayView1<'a, f64>,
         priorweights: ArrayView1<'a, f64>,
@@ -275,25 +274,14 @@ impl<'a> GamWorkingModel<'a> {
         transform: Option<WorkingReparamTransform>,
         glm_first_step_gram: Option<Array2<f64>>,
     ) -> Self {
-        let coordinate_design = match coordinate_frame {
-            PirlsCoordinateFrame::OriginalSparseNative => {
-                WorkingCoordinateDesign::OriginalSparseNative
-            }
-            PirlsCoordinateFrame::TransformedQs => WorkingCoordinateDesign::TransformedImplicit {
-                transform: transform.expect("the TransformedQs frame comes with its transform"),
-            },
-        };
-        let PirlsPenalty::Dense { s_transformed, .. } = &penalty;
-        let sparse_penalty = matches!(
-            coordinate_design,
-            WorkingCoordinateDesign::OriginalSparseNative
-        )
-        .then(|| dense_to_sparse_symmetric_upper(s_transformed));
+        let sparse_penalty = transform
+            .is_none()
+            .then(|| dense_to_sparse_symmetric_upper(&penalty.gram));
         let n = x_original.nrows();
         let stiff_penalty = penalty.requires_root_solve();
         GamWorkingModel {
             x_original,
-            coordinate_design,
+            transform,
             offset: offset.to_owned(),
             y,
             priorweights,
@@ -354,11 +342,9 @@ impl<'a> GamWorkingModel<'a> {
             )
         };
         // The factor lives in the basis of the inner objective.
-        let factor = Arc::new(match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                build(&fast_ab(x_original, &transform.materialize_dense()))?
-            }
-            WorkingCoordinateDesign::OriginalSparseNative => build(x_original)?,
+        let factor = Arc::new(match &self.transform {
+            Some(transform) => build(&fast_ab(x_original, &transform.0))?,
+            None => build(x_original)?,
         });
         self.firth_design_factor = Some(factor.clone());
         Ok(factor)
@@ -389,13 +375,12 @@ impl<'a> GamWorkingModel<'a> {
             out.assign(&factor.x_dense.slice(ndarray::s![rows, ..]));
             return Ok(());
         }
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit {
-                transform: WorkingReparamTransform::Dense(qs),
-            } => self.x_original.row_chunk_matmul_into(rows, qs.view(), out),
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.row_chunk_into(rows, out)
+        match &self.transform {
+            Some(transform) => {
+                self.x_original
+                    .row_chunk_matmul_into(rows, transform.0.view(), out)
             }
+            None => self.x_original.row_chunk_into(rows, out),
         }
         .map_err(|error| {
             EstimationError::InvalidInput(format!(
@@ -495,7 +480,7 @@ impl<'a> GamWorkingModel<'a> {
             for i in start.max(n)..end.min(penalty_end) {
                 let mut row = block.row_mut(i - start);
                 row.slice_mut(ndarray::s![..p])
-                    .assign(&self.penalty.root().row(i - n));
+                    .assign(&self.penalty.root.row(i - n));
                 row[p] = penalty_residual[i - n];
             }
             for i in start.max(penalty_end)..end {
@@ -531,7 +516,6 @@ impl<'a> GamWorkingModel<'a> {
     /// See response.md Section 3 for the mathematical justification.
     pub(crate) fn into_final_state(self) -> GamModelFinalState {
         let GamWorkingModel {
-            coordinate_design,
             lastmu,
             lastweights,
             lastz,
@@ -546,17 +530,8 @@ impl<'a> GamWorkingModel<'a> {
             last_rows,
             ..
         } = self;
-        let coordinate_frame = match coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                PirlsCoordinateFrame::OriginalSparseNative
-            }
-            WorkingCoordinateDesign::TransformedImplicit { .. } => {
-                PirlsCoordinateFrame::TransformedQs
-            }
-        };
         GamModelFinalState {
             likelihood: self.likelihood.clone(),
-            coordinate_frame,
             finalmu: lastmu,
             finalweights: lasthessian_weights,
             scoreweights: lastweights,
@@ -573,8 +548,8 @@ impl<'a> GamWorkingModel<'a> {
     /// Compute X_transformed * β into a pre-allocated buffer, avoiding
     /// per-iteration allocation in the dense case.
     pub(crate) fn transformed_matvec_into(&self, beta: &Coefficients, out: &mut Array1<f64>) {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
+        match &self.transform {
+            Some(transform) => {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
                 let beta_orig = transform.apply(beta.as_ref());
@@ -584,21 +559,15 @@ impl<'a> GamWorkingModel<'a> {
                     out.assign(&self.x_original.apply(&beta_orig));
                 }
             }
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                out.assign(&self.x_original.matrixvectormultiply(beta));
-            }
+            None => out.assign(&self.x_original.matrixvectormultiply(beta)),
         }
     }
 
     pub(crate) fn transformed_transpose_matvec(&self, vec: &Array1<f64>) -> Array1<f64> {
-        match &self.coordinate_design {
-            WorkingCoordinateDesign::OriginalSparseNative => {
-                self.x_original.transpose_vector_multiply(vec)
-            }
-            WorkingCoordinateDesign::TransformedImplicit { transform } => {
-                let xtv = self.x_original.transpose_vector_multiply(vec);
-                transform.apply_transpose(&xtv)
-            }
+        let xtv = self.x_original.transpose_vector_multiply(vec);
+        match &self.transform {
+            Some(transform) => transform.apply_transpose(&xtv),
+            None => xtv,
         }
     }
 
@@ -653,7 +622,7 @@ impl<'a> GamWorkingModel<'a> {
             gram,
             column_norms,
             score,
-            self.penalty.root(),
+            &self.penalty.root,
             &self.penalty.root_residual(beta.as_ref()),
         )
     }
@@ -682,12 +651,12 @@ impl<'a> GamWorkingModel<'a> {
             None => Self::compute_xtwx_blas(&self.x_original, weights)?,
         };
         let norms = self.keeps_state_root().then(|| gram_column_norms(&xtwx));
-        let (mut h, norms) = match &self.coordinate_design {
-            WorkingCoordinateDesign::TransformedImplicit { transform } => (
+        let (mut h, norms) = match &self.transform {
+            Some(transform) => (
                 transform.conjugate_matrix(&xtwx),
                 norms.map(|norms| transform.column_norms(&norms)),
             ),
-            WorkingCoordinateDesign::OriginalSparseNative => (xtwx, norms),
+            None => (xtwx, norms),
         };
         let data_gram = norms.map(|norms| (h.clone(), norms));
         self.penalty.add_to_hessian(&mut h);

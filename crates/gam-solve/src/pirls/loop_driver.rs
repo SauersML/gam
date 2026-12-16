@@ -559,115 +559,37 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let use_sparse_native = matches!(solver_decision.path, PirlsLinearSolvePath::SparseNative);
 
-    // Run the eigendecomposition engine for the dense-transformed path. The
-    // sparse-native path also needs it, but only to obtain a penalty that is
-    // *consistent with the REML penalty log-determinant it reports* — see the
-    // sparse-native `reparam` below. The dense path keeps `qs ≠ I`; the
-    // sparse-native path discards `qs` (identity coords) and reuses only the
-    // declared `s_transformed`/`e_transformed`.
-    let dense_reparam_result = if !use_sparse_native {
-        Some(stable_reparameterization_engine_canonical(
-            penalty.canonical_penalties,
-            lambdas_slice,
-            EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
-            penalty.reparam_invariant,
-        )?)
+    // The weighted penalty with its root, log-determinant and derivatives. REML reads this same
+    // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. The
+    // sparse solve stays in the design's coordinates (`qs = I`), and its penalty is decomposed
+    // block by block: a random effect with thousands of levels never meets a p×p factorization.
+    let reparameterize = if use_sparse_native {
+        stable_reparameterization_original_frame
     } else {
-        None
+        stable_reparameterization_engine_canonical
     };
-    // Sparse-native reparameterization in identity (original) coordinates:
-    // the same declared penalty, log-determinant and traces as the engine,
-    // computed block by block so a random effect with thousands of levels
-    // never meets a p×p factorization or frame change.
-    let sparse_native_reparam = if use_sparse_native {
-        Some(stable_reparameterization_original_frame(
-            penalty.canonical_penalties,
-            lambdas_slice,
-            EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
-            penalty.reparam_invariant,
-        )?)
-    } else {
-        None
+    let reparam = reparameterize(
+        penalty.canonical_penalties,
+        lambdas_slice,
+        EngineDims::new(penalty.p, penalty.canonical_penalties.len()),
+        penalty.reparam_invariant,
+    )?;
+    let transform_active =
+        (!use_sparse_native).then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
+    let penalty_active = PirlsPenalty {
+        gram: reparam.s_transformed.clone(),
+        root: reparam.e_transformed.clone(),
     };
-    let qs_arc = dense_reparam_result
-        .as_ref()
-        .map(|reparam_result| Arc::new(reparam_result.qs.clone()));
-    let transform_active = if use_sparse_native {
-        None
-    } else {
-        Some(WorkingReparamTransform::Dense(Arc::clone(
-            qs_arc
-                .as_ref()
-                .expect("dense Qs should exist for the transformed path"),
-        )))
-    };
-    let penalty_active = if use_sparse_native {
-        // Sparse-native inner penalty in original (identity) coordinates. Use
-        // the reparameterized declared root and Gram so `H = XᵀWX + S` matches
-        // the penalty whose log-determinant REML reports.
-        let sparse_reparam = sparse_native_reparam
-            .as_ref()
-            .expect("sparse_native_reparam should be present for sparse-native path");
-        PirlsPenalty::Dense {
-            s_transformed: sparse_reparam.s_transformed.clone(),
-            e_transformed: sparse_reparam.e_transformed.clone(),
-        }
-    } else {
-        let dense = dense_reparam_result
-            .as_ref()
-            .expect("dense reparam result should be present on the dense path");
-        PirlsPenalty::Dense {
-            s_transformed: dense.s_transformed.clone(),
-            e_transformed: dense.e_transformed.clone(),
-        }
-    };
-    // Build transformed constraints now that dense_reparam_result is available.
-    let linear_constraints = if let Some(reparam) = dense_reparam_result.as_ref() {
-        let tb = build_transformed_lower_bound_constraints(
-            &reparam.qs,
-            penalty.coefficient_lower_bounds,
-        )?;
-        let tl =
-            build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?;
-        merge_linear_constraints(tb, tl)?
-    } else {
-        // Sparse-native without dense reparam: constraints stay in original
-        // coordinates (identity Qs).  Use an identity matrix of appropriate size.
-        let p = penalty.p;
-        let qs_identity = Array2::<f64>::eye(p);
-        let tb = build_transformed_lower_bound_constraints(
-            &qs_identity,
-            penalty.coefficient_lower_bounds,
-        )?;
-        let tl =
-            build_transformed_linear_constraints(&qs_identity, penalty.linear_constraints_original)?;
-        merge_linear_constraints(tb, tl)?
-    };
+    let linear_constraints = merge_linear_constraints(
+        build_transformed_lower_bound_constraints(&reparam.qs, penalty.coefficient_lower_bounds)?,
+        build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?,
+    )?;
 
     let coordinate_frame = if use_sparse_native {
         PirlsCoordinateFrame::OriginalSparseNative
     } else {
         PirlsCoordinateFrame::TransformedQs
     };
-    let materialize_final_reparam_result = || -> Result<ReparamResult, EstimationError> {
-        if use_sparse_native {
-            // Sparse-native path: reuse the engine result already computed for
-            // `penalty_active` (with the shrinkage floor folded in and mapped to
-            // identity coordinates). This is both correct — the REML
-            // log-determinant now matches the penalty the inner solve used — and
-            // cheaper, since the eigendecomposition is no longer run twice.
-            Ok(sparse_native_reparam
-                .as_ref()
-                .expect("sparse_native_reparam should be present for sparse-native path")
-                .clone())
-        } else {
-            Ok(dense_reparam_result
-                .as_ref()
-                .expect("dense reparam result should be present on the dense path")
-                .clone())
-        }
-    };
-
     if matches!(link_function, LinkFunction::Identity)
         && likelihood.spec.is_gaussian_identity()
         && linear_constraints.is_none()
@@ -1036,8 +958,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         // above (shared O(1) from the frozen bundle on the skip path); the exact
         // per-callback `computeworkingweight_derivatives_from_eta` re-computation
         // that used to run here is folded into that synthesis.
-        let reparam_result = materialize_final_reparam_result()?;
-        let qs_arc_final = Arc::new(reparam_result.qs.clone());
         let pirls_result = PirlsResult {
             likelihood: config.likelihood.clone(),
             beta_transformed,
@@ -1076,8 +996,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             constraint_kkt: working_summary.constraint_kkt.clone(),
         final_kkt_tolerance: working_summary.final_kkt_tolerance,
             linear_constraints_transformed: linear_constraints.clone(),
-            reparam_result,
-            x_transformed: make_reparam_operator(&x_original, &qs_arc_final, use_sparse_native),
+            reparam_result: reparam,
+            x_transformed: make_reparam_operator(&x_original, transform_active.as_ref()),
             coordinate_frame,
             used_device: false,
             cache_compacted: false,
@@ -1090,7 +1010,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let x_original_for_result = x_original.clone();
     let mut working_model = GamWorkingModel::new(
         x_original.clone(),
-        coordinate_frame,
         offset,
         y,
         priorweights,
@@ -1877,7 +1796,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let final_state = working_model.into_final_state();
     let GamModelFinalState {
         likelihood: final_likelihood,
-        coordinate_frame,
         finalmu,
         finalweights,
         scoreweights,
@@ -1915,10 +1833,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     // Store a lazy ReparamOperator instead of materializing X·Qs.
     // Consumers that truly need dense access can call .to_dense() on demand.
-    let reparam_result_final = materialize_final_reparam_result()?;
-    let qs_arc_final = Arc::new(reparam_result_final.qs.clone());
     let x_transformed_final =
-        make_reparam_operator(&x_original_for_result, &qs_arc_final, use_sparse_native);
+        make_reparam_operator(&x_original_for_result, transform_active.as_ref());
 
     let finalmu = finalmu.into_shared();
     let pirls_result = PirlsResult {
@@ -1959,7 +1875,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         constraint_kkt: working_summary.constraint_kkt.clone(),
         final_kkt_tolerance: working_summary.final_kkt_tolerance,
         linear_constraints_transformed: linear_constraints,
-        reparam_result: reparam_result_final,
+        reparam_result: reparam,
         x_transformed: x_transformed_final,
         coordinate_frame,
         used_device: false,
@@ -2018,18 +1934,16 @@ pub(super) fn assert_symmetric_tol(matrix: &Array2<f64>, label: &str, tol: f64) 
     );
 }
 
-/// Build a DesignMatrix wrapping a lazy ReparamOperator (or the original for sparse-native).
+/// The design in the coordinates of the inner iteration: `X Qs` as a lazy operator, or `X`.
 pub(crate) fn make_reparam_operator(
     x_original: &DesignMatrix,
-    qs_arc: &Arc<Array2<f64>>,
-    use_sparse_native: bool,
+    transform: Option<&WorkingReparamTransform>,
 ) -> DesignMatrix {
-    if use_sparse_native {
-        x_original.clone()
-    } else {
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
-            ReparamOperator::new(x_original.clone(), Arc::clone(qs_arc)),
-        )))
+    match transform {
+        None => x_original.clone(),
+        Some(transform) => DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
+            Arc::new(ReparamOperator::new(x_original.clone(), Arc::clone(&transform.0))),
+        )),
     }
 }
 

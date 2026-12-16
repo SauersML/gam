@@ -217,14 +217,13 @@ pub(super) fn solve_penalized_least_squares_implicit(
         && !rows_stale_without_sparse_gram
         && let Some(x_sparse) = x_original.as_sparse()
     {
-        let PirlsPenalty::Dense { s_transformed, .. } = penalty;
         // 1. H = X'diag(w)X + S_λ, with no stabilization ridge (#2901 V22). The
         //    product is the cached one for a Gaussian-identity fit, whose weights
         //    never move, and the factor of the SPD check serves the solve.
         let (h_sparse, factor) = certify_sparse_penalized_hessian(sparse_penalized_hessian(
             x_sparse,
             &weights.to_owned(),
-            &dense_to_sparse_symmetric_upper(s_transformed),
+            &dense_to_sparse_symmetric_upper(&penalty.gram),
             gaussian_fixed_cache.and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
         )?)?;
 
@@ -367,13 +366,8 @@ fn minimum_norm_pls_solve(
         rank += 1;
         let v = eigenvectors.column(k);
         beta.scaled_add(v.dot(rhs) / lambda, &v);
-        let penalty_energy = match penalty {
-            PirlsPenalty::Dense { e_transformed, .. } => {
-                let root_v = e_transformed.dot(&v);
-                root_v.dot(&root_v)
-            }
-        };
-        penalty_trace += penalty_energy / lambda;
+        let root_v = penalty.root.dot(&v);
+        penalty_trace += root_v.dot(&root_v) / lambda;
     }
     if !array_is_finite(&beta) || !penalty_trace.is_finite() {
         return Err(EstimationError::LinearSystemSolveFailed(
