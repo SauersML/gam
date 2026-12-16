@@ -71,7 +71,7 @@ use gam::smooth::{
 };
 use gam::solver::gauge::Gauge;
 use gam::types::{
-    InverseLink, LikelihoodScaleMetadata, LinkComponent, LogLikelihoodNormalization,
+    InverseLink, LikelihoodScaleMetadata, LinkComponent, LinkFunction, LogLikelihoodNormalization,
     ResponseColumnKind, StandardLink, WigglePenaltyConfig,
 };
 use gam_predict::{
@@ -5430,6 +5430,27 @@ fn parse_link_choice_rejects_flexible_blended_link() {
         err.to_string()
             .contains("does not support blended(...)/mixture(...)")
     );
+}
+
+#[test]
+fn parse_link_choice_accepts_binomial_aliases() {
+    let probit = parse_link_choice(Some("binomial-probit"))
+        .expect("parse binomial-probit")
+        .expect("link choice");
+    assert!(matches!(probit.link, LinkFunction::Probit));
+    assert!(probit.mixture_components.is_none());
+
+    let logit = parse_link_choice(Some("binomial-logit"))
+        .expect("parse binomial-logit")
+        .expect("link choice");
+    assert!(matches!(logit.link, LinkFunction::Logit));
+    assert!(logit.mixture_components.is_none());
+
+    let cloglog = parse_link_choice(Some("binomial-cloglog"))
+        .expect("parse binomial-cloglog")
+        .expect("link choice");
+    assert!(matches!(cloglog.link, LinkFunction::CLogLog));
+    assert!(cloglog.mixture_components.is_none());
 }
 
 fn parse_survival_inverse_link(
