@@ -6,8 +6,8 @@
 //!
 //! Every bound here rests only on IEEE-754 binary64 semantics under round-to-nearest, with no overflow:
 //! - [`DoubleDouble::two_sum`] (Knuth, *TAOCP* Vol. 2, §4.2.2; Møller 1965) gives `s + t = a + b` exactly.
-//! - `test_support::two_product` forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is correctly
-//!   rounded, so `|p + e − ab|` is at most `η/2` with `η = 2⁻¹⁰⁷⁴`, and zero while `|ab| ≥ 2⁻⁹⁷⁰`.
+//! - [`two_product`] forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is correctly rounded, so
+//!   `|p + e − ab|` is at most `η/2` with `η = 2⁻¹⁰⁷⁴`, and zero while `|ab| ≥ 2⁻⁹⁷⁰`.
 //! - Any other correctly rounded `+ − × ÷ √` errs by at most `u·|x| + η/2` of its exact result `x`, with `u = ε/2`.
 //!   Against the computed result that is at most `u·|fl(x)|/(1 − u) + η/2`.
 //!
@@ -46,6 +46,16 @@ impl DoubleDouble {
             high: sum,
             low: (a - (sum - virtual_b)) + (b - virtual_b),
         }
+    }
+}
+
+/// `p = fl(ab)` and the remainder `e = fma(a, b, −p)`: `|p + e − ab| ≤ η/2`.
+#[inline(always)]
+pub(crate) fn two_product(a: f64, b: f64) -> DoubleDouble {
+    let product = a * b;
+    DoubleDouble {
+        high: product,
+        low: a.mul_add(b, -product),
     }
 }
 
@@ -134,18 +144,8 @@ pub(crate) fn accurate_sum(parts: &mut [f64], products: usize) -> (f64, f64) {
 /// The bounded arithmetic of the proofs: `probability::normal_table`'s certified Taylor models.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{DoubleDouble, SMALLEST_SUBNORMAL};
+    use super::{DoubleDouble, SMALLEST_SUBNORMAL, two_product};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};
-
-    /// `p = fl(ab)` and the remainder `e = fma(a, b, −p)`: `|p + e − ab| ≤ η/2`.
-    #[inline(always)]
-    pub(crate) fn two_product(a: f64, b: f64) -> DoubleDouble {
-        let product = a * b;
-        DoubleDouble {
-            high: product,
-            low: a.mul_add(b, -product),
-        }
-    }
 
     /// A double-double value with a rigorous bound on its distance from the exact result.
     #[derive(Clone, Copy, Debug)]
