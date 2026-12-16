@@ -819,14 +819,7 @@ impl CustomFamilyPsiDesignAction {
         row_range: Range<usize>,
         label: &str,
     ) -> Result<Self, CustomFamilyError> {
-        if row_range.end > total_rows {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "{label} row range {}..{} exceeds total rows {total_rows}",
-                    row_range.start, row_range.end
-                ),
-            });
-        }
+        check_psi_rows(&row_range, total_rows, label)?;
         if let Some(op) = deriv.implicit_operator.as_ref()
             && op.n_data() == total_rows
             && op.p_out() == p
@@ -845,10 +838,6 @@ impl CustomFamilyPsiDesignAction {
             deriv.x_psi.nrows(),
             deriv.x_psi.ncols(),
         ) })
-    }
-
-    pub fn is_implicit(&self) -> bool {
-        true
     }
 
     pub fn nrows(&self) -> usize {
@@ -962,14 +951,7 @@ impl CustomFamilyPsiSecondDesignAction {
         row_range: Range<usize>,
         label: &str,
     ) -> Result<Option<Self>, CustomFamilyError> {
-        if row_range.end > total_rows {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "{label} row range {}..{} exceeds total rows {total_rows}",
-                    row_range.start, row_range.end
-                ),
-            });
-        }
+        check_psi_rows(&row_range, total_rows, label)?;
         let Some(op) = deriv_i.implicit_operator.as_ref() else {
             return Ok(None);
         };
@@ -1187,40 +1169,19 @@ pub enum PsiDesignMap {
 
 impl PsiDesignMap {
     pub fn ncols(&self) -> usize {
-        match self {
-            Self::Zero { ncols, .. } => *ncols,
-            Self::Dense { matrix } => matrix.ncols(),
-            Self::First { action } => action.p,
-            Self::Second { action } => action.p,
-        }
+        self.as_linear_map_ref().ncols()
     }
 
     pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Result<Array1<f64>, CustomFamilyError> {
-        match self {
-            Self::Zero { nrows, .. } => Ok(Array1::<f64>::zeros(*nrows)),
-            Self::Dense { matrix } => Ok(matrix.dot(&u)),
-            Self::First { action } => Ok(action.forward_mul(u)),
-            Self::Second { action } => Ok(action.forward_mul(u)),
-        }
+        Ok(self.as_linear_map_ref().forward_mul(u))
     }
 
     pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
-        let ncols = self.ncols();
-        match self {
-            Self::Zero { .. } => Ok(Array2::<f64>::zeros((rows.end - rows.start, ncols))),
-            Self::Dense { matrix } => Ok(matrix.slice(ndarray::s![rows, ..]).to_owned()),
-            Self::First { action } => action.row_chunk(rows),
-            Self::Second { action } => action.row_chunk(rows),
-        }
+        self.as_linear_map_ref().row_chunk(rows)
     }
 
     pub fn row_vector(&self, row: usize) -> Result<Array1<f64>, CustomFamilyError> {
-        match self {
-            Self::Zero { ncols, .. } => Ok(Array1::<f64>::zeros(*ncols)),
-            Self::Dense { matrix } => Ok(matrix.row(row).to_owned()),
-            Self::First { action } => action.row_vector(row),
-            Self::Second { action } => action.row_vector(row),
-        }
+        self.as_linear_map_ref().row_vector(row)
     }
 
     /// Borrow this map as a `CustomFamilyPsiLinearMapRef`, handling every
@@ -1237,19 +1198,12 @@ impl PsiDesignMap {
         }
     }
 
-    /// Return a reference to the first-derivative operator action if this map
-    /// holds one. Useful for callers that need to pass ownership of the action
-    /// into downstream operator builders.
-    pub(crate) fn as_first_action(&self) -> Option<&CustomFamilyPsiDesignAction> {
-        match self {
-            Self::First { action } => Some(action),
-            _ => None,
-        }
-    }
-
     /// Clone the first-derivative operator action if this map holds one.
     pub fn cloned_first_action(&self) -> Option<CustomFamilyPsiDesignAction> {
-        self.as_first_action().cloned()
+        match self {
+            Self::First { action } => Some(action.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -1394,9 +1348,6 @@ pub struct CustomFamilyJointPsiOperator {
     pub(crate) total_dim: usize,
     pub(crate) channels: Vec<CustomFamilyJointDesignChannel>,
     pub(crate) pair_contributions: Vec<CustomFamilyJointDesignPairContribution>,
-    /// Optional dense correction for small cross-blocks (e.g. h/w parameters)
-    /// that don't warrant their own weighted-Gram channel.
-    pub(crate) dense_correction: Option<Array2<f64>>,
 }
 
 impl CustomFamilyJointPsiOperator {
@@ -1409,8 +1360,20 @@ impl CustomFamilyJointPsiOperator {
             total_dim,
             channels,
             pair_contributions,
-            dense_correction: None,
         }
+    }
+
+    /// Each channel's predictor at `v`, with that predictor's ψ derivative.
+    fn predictors(&self, v: &Array1<f64>) -> Vec<(Array1<f64>, Option<Array1<f64>>)> {
+        assert_eq!(v.len(), self.total_dim);
+        self.channels
+            .iter()
+            .map(|channel| {
+                let coefficients = v.slice(ndarray::s![channel.range.clone()]);
+                let moved = channel.psi_derivative.as_ref();
+                (channel.apply(v), moved.map(|derivative| derivative.forward_mul(coefficients)))
+            })
+            .collect()
     }
 }
 
@@ -1420,160 +1383,43 @@ impl HyperOperator for CustomFamilyJointPsiOperator {
     }
 
     fn mul_vec(&self, v: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(v.len(), self.total_dim);
-        let base_vals: Vec<Array1<f64>> = self
-            .channels
-            .iter()
-            .map(|channel| channel.apply(v))
-            .collect();
-        let deriv_vals: Vec<Option<Array1<f64>>> = self
-            .channels
-            .iter()
-            .map(|channel| {
-                channel
-                    .psi_derivative
-                    .as_ref()
-                    .map(|deriv| deriv.forward_mul(v.slice(ndarray::s![channel.range.clone()])))
-            })
-            .collect();
-
-        let mut out = if let Some(ref corr) = self.dense_correction {
-            corr.dot(v)
-        } else {
-            Array1::<f64>::zeros(self.total_dim)
-        };
+        let predictors = self.predictors(v);
+        let mut out = Array1::<f64>::zeros(self.total_dim);
         for pair in &self.pair_contributions {
             let left = &self.channels[pair.left_channel];
-            let right_base = &base_vals[pair.right_channel];
-            let weighted_drift = &pair.drift_weights * right_base;
-            let mut contrib = left.apply_transpose(&weighted_drift);
-
-            if let Some(left_deriv) = left.psi_derivative.as_ref() {
-                let weighted_right = &pair.weights * right_base;
-                contrib += &left_deriv.transpose_mul(weighted_right.view());
+            let (right, right_moved) = &predictors[pair.right_channel];
+            let mut contrib = left.apply_transpose(&(&pair.drift_weights * right));
+            if let Some(left_derivative) = left.psi_derivative.as_ref() {
+                contrib += &left_derivative.transpose_mul((&pair.weights * right).view());
             }
-
-            if let Some(right_deriv) = deriv_vals[pair.right_channel].as_ref() {
-                let weighted_right = &pair.weights * right_deriv;
-                contrib += &left.apply_transpose(&weighted_right);
+            if let Some(right_moved) = right_moved {
+                contrib += &left.apply_transpose(&(&pair.weights * right_moved));
             }
-
             let mut out_slice = out.slice_mut(ndarray::s![left.range.clone()]);
             out_slice += &contrib;
         }
-
         out
     }
 
     fn bilinear(&self, v: &Array1<f64>, u: &Array1<f64>) -> f64 {
-        assert_eq!(v.len(), self.total_dim);
-        assert_eq!(u.len(), self.total_dim);
-        let base_v: Vec<Array1<f64>> = self
-            .channels
-            .iter()
-            .map(|channel| channel.apply(v))
-            .collect();
-        let base_u: Vec<Array1<f64>> = self
-            .channels
-            .iter()
-            .map(|channel| channel.apply(u))
-            .collect();
-        let deriv_v: Vec<Option<Array1<f64>>> = self
-            .channels
-            .iter()
-            .map(|channel| {
-                channel
-                    .psi_derivative
-                    .as_ref()
-                    .map(|deriv| deriv.forward_mul(v.slice(ndarray::s![channel.range.clone()])))
-            })
-            .collect();
-        let deriv_u: Vec<Option<Array1<f64>>> = self
-            .channels
-            .iter()
-            .map(|channel| {
-                channel
-                    .psi_derivative
-                    .as_ref()
-                    .map(|deriv| deriv.forward_mul(u.slice(ndarray::s![channel.range.clone()])))
-            })
-            .collect();
-
-        let mut total = if let Some(ref corr) = self.dense_correction {
-            v.dot(&corr.dot(u))
-        } else {
-            0.0
-        };
+        let (at_v, at_u) = (self.predictors(v), self.predictors(u));
+        let mut total = 0.0;
         for pair in &self.pair_contributions {
-            let left_base_u = &base_u[pair.left_channel];
-            let right_base_v = &base_v[pair.right_channel];
-            total += left_base_u.dot(&(&pair.drift_weights * right_base_v));
-
-            if let Some(left_deriv_u) = deriv_u[pair.left_channel].as_ref() {
-                total += left_deriv_u.dot(&(&pair.weights * right_base_v));
+            let (left, left_moved) = &at_u[pair.left_channel];
+            let (right, right_moved) = &at_v[pair.right_channel];
+            total += left.dot(&(&pair.drift_weights * right));
+            if let Some(left_moved) = left_moved {
+                total += left_moved.dot(&(&pair.weights * right));
             }
-            if let Some(right_deriv_v) = deriv_v[pair.right_channel].as_ref() {
-                total += left_base_u.dot(&(&pair.weights * right_deriv_v));
+            if let Some(right_moved) = right_moved {
+                total += left.dot(&(&pair.weights * right_moved));
             }
         }
-
         total
     }
 
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = self
-            .dense_correction
-            .clone()
-            .unwrap_or_else(|| Array2::<f64>::zeros((self.total_dim, self.total_dim)));
-        let mut basis = Array1::<f64>::zeros(self.total_dim);
-        for j in 0..self.total_dim {
-            basis[j] = 1.0;
-            // Use mul_vec without the dense_correction part (already in `out`).
-            let base_vals: Vec<Array1<f64>> = self
-                .channels
-                .iter()
-                .map(|channel| channel.apply(&basis))
-                .collect();
-            let deriv_vals: Vec<Option<Array1<f64>>> = self
-                .channels
-                .iter()
-                .map(|channel| {
-                    channel.psi_derivative.as_ref().map(|deriv| {
-                        deriv.forward_mul(basis.slice(ndarray::s![channel.range.clone()]))
-                    })
-                })
-                .collect();
-            let mut col = Array1::<f64>::zeros(self.total_dim);
-            for pair in &self.pair_contributions {
-                let left = &self.channels[pair.left_channel];
-                let right_base = &base_vals[pair.right_channel];
-                let weighted_drift = &pair.drift_weights * right_base;
-                let mut contrib = left.apply_transpose(&weighted_drift);
-                if let Some(left_deriv) = left.psi_derivative.as_ref() {
-                    let weighted_right = &pair.weights * right_base;
-                    contrib += &left_deriv.transpose_mul(weighted_right.view());
-                }
-                if let Some(right_deriv) = deriv_vals[pair.right_channel].as_ref() {
-                    let weighted_right = &pair.weights * right_deriv;
-                    contrib += &left.apply_transpose(&weighted_right);
-                }
-                col.slice_mut(ndarray::s![left.range.clone()])
-                    .scaled_add(1.0, &contrib);
-            }
-            out.column_mut(j).scaled_add(1.0, &col);
-            basis[j] = 0.0;
-        }
-        out
-    }
-
     fn is_implicit(&self) -> bool {
-        self.dense_correction.is_none()
-            && self.channels.iter().any(|channel| {
-                channel
-                    .psi_derivative
-                    .as_ref()
-                    .is_some_and(|d| d.is_implicit())
-            })
+        self.channels.iter().any(|channel| channel.psi_derivative.is_some())
     }
 }
 
@@ -1623,6 +1469,55 @@ pub fn shared_dense_arc(x: &Array2<f64>) -> Arc<Array2<f64>> {
     }
 }
 
+fn check_psi_rows(rows: &Range<usize>, n: usize, label: &str) -> Result<(), CustomFamilyError> {
+    if rows.end > n {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "{label}: row range {}..{} exceeds total rows {n}",
+                rows.start, rows.end
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The map of a dense derivative `slot`. An empty one says that the design stands still.
+fn dense_psi_design_map(
+    dense: &Array2<f64>,
+    slot: &str,
+    n: usize,
+    p: usize,
+    rows: Range<usize>,
+    label: &str,
+    policy: &ResourcePolicy,
+) -> Result<PsiDesignMap, CustomFamilyError> {
+    let still = PsiDesignMap::Zero { nrows: rows.len(), ncols: p };
+    if dense.is_empty() {
+        return Ok(still);
+    }
+    if dense.dim() != (n, p) {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!("{label}: {slot} shape {:?} does not match ({n}, {p})", dense.dim()),
+        });
+    }
+    if matches!(
+        policy.derivative_storage_mode,
+        DerivativeStorageMode::AnalyticOperatorRequired
+    ) {
+        if is_zero_array(dense) {
+            return Ok(still);
+        }
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: format!(
+                "{label}: dense {slot} fallback disabled by AnalyticOperatorRequired"
+            ),
+        });
+    }
+    Ok(PsiDesignMap::Dense {
+        matrix: Arc::new(dense.slice(ndarray::s![rows, ..]).to_owned()),
+    })
+}
+
 pub fn resolve_custom_family_x_psi_map(
     deriv: &CustomFamilyBlockPsiDerivative,
     n: usize,
@@ -1631,18 +1526,10 @@ pub fn resolve_custom_family_x_psi_map(
     label: &str,
     policy: &ResourcePolicy,
 ) -> Result<PsiDesignMap, CustomFamilyError> {
-    if row_range.end > n {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "{label}: row range {}..{} exceeds total rows {n}",
-                row_range.start, row_range.end
-            ),
-        });
-    }
-
+    check_psi_rows(&row_range, n, label)?;
     // An explicitly supplied operator is authoritative. A width mismatch is a
     // coordinate-frame error, not permission to reinterpret the derivative as
-    // the empty/zero sentinel below.
+    // a design that stands still.
     if let Some(op) = deriv.implicit_operator.as_ref() {
         if op.n_data() != n || op.p_out() != p {
             return Err(CustomFamilyError::DimensionMismatch {
@@ -1659,53 +1546,7 @@ pub fn resolve_custom_family_x_psi_map(
             )?,
         });
     }
-
-    // Dense fallback guarded by policy.
-    if deriv.x_psi.nrows() == n && deriv.x_psi.ncols() == p {
-        match policy.derivative_storage_mode {
-            DerivativeStorageMode::AnalyticOperatorRequired => {
-                if is_zero_array(&deriv.x_psi) {
-                    return Ok(PsiDesignMap::Zero {
-                        nrows: row_range.end - row_range.start,
-                        ncols: p,
-                    });
-                }
-                return Err(CustomFamilyError::UnsupportedConfiguration {
-                    reason: format!(
-                        "{label}: dense x_psi fallback disabled by AnalyticOperatorRequired"
-                    ),
-                });
-            }
-            DerivativeStorageMode::MaterializeIfSmall | DerivativeStorageMode::DiagnosticsOnly => {
-                let matrix = if row_range.start == 0 && row_range.end == n {
-                    Arc::new(deriv.x_psi.clone())
-                } else {
-                    Arc::new(
-                        deriv
-                            .x_psi
-                            .slice(ndarray::s![row_range.clone(), ..])
-                            .to_owned(),
-                    )
-                };
-                return Ok(PsiDesignMap::Dense { matrix });
-            }
-        }
-    }
-
-    // Empty / zero sentinel.
-    if deriv.x_psi.nrows() == 0 || deriv.x_psi.ncols() == 0 {
-        return Ok(PsiDesignMap::Zero {
-            nrows: row_range.end - row_range.start,
-            ncols: p,
-        });
-    }
-
-    Err(CustomFamilyError::DimensionMismatch {
-        reason: format!(
-            "{label}: x_psi shape {:?} does not match ({n}, {p})",
-            deriv.x_psi.dim()
-        ),
-    })
+    dense_psi_design_map(&deriv.x_psi, "x_psi", n, p, row_range, label, policy)
 }
 
 pub fn resolve_custom_family_x_psi_psi_map(
@@ -1718,15 +1559,7 @@ pub fn resolve_custom_family_x_psi_psi_map(
     label: &str,
     policy: &ResourcePolicy,
 ) -> Result<PsiDesignMap, CustomFamilyError> {
-    if row_range.end > n {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "{label}: row range {}..{} exceeds total rows {n}",
-                row_range.start, row_range.end
-            ),
-        });
-    }
-
+    check_psi_rows(&row_range, n, label)?;
     // As for the first derivative, a supplied operator is authoritative: one of another
     // shape is an error, not a design that stands still.
     if deriv_i.implicit_operator.is_some() {
@@ -1747,95 +1580,25 @@ pub fn resolve_custom_family_x_psi_psi_map(
         });
     }
 
-    // Dense fallback guarded by policy, reading from the per-second-derivative
-    // slot `x_psi_psi[local_j]` if provided.
-    if let Some(x_psi_psi) = deriv_i.x_psi_psi.as_ref()
-        && let Some(x_ab) = x_psi_psi.get(local_j)
-    {
-        if x_ab.nrows() == n && x_ab.ncols() == p {
-            match policy.derivative_storage_mode {
-                DerivativeStorageMode::AnalyticOperatorRequired => {
-                    if is_zero_array(x_ab) {
-                        return Ok(PsiDesignMap::Zero {
-                            nrows: row_range.end - row_range.start,
-                            ncols: p,
-                        });
-                    }
-                    return Err(CustomFamilyError::UnsupportedConfiguration {
-                        reason: format!(
-                            "{label}: dense x_psi_psi fallback disabled by AnalyticOperatorRequired"
-                        ),
-                    });
-                }
-                DerivativeStorageMode::MaterializeIfSmall
-                | DerivativeStorageMode::DiagnosticsOnly => {
-                    let matrix = if row_range.start == 0 && row_range.end == n {
-                        Arc::new(x_ab.clone())
-                    } else {
-                        Arc::new(x_ab.slice(ndarray::s![row_range.clone(), ..]).to_owned())
-                    };
-                    return Ok(PsiDesignMap::Dense { matrix });
-                }
-            }
-        }
-        if x_ab.is_empty() {
-            return Ok(PsiDesignMap::Zero {
-                nrows: row_range.end - row_range.start,
-                ncols: p,
-            });
-        }
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "{label}: x_psi_psi shape {:?} does not match ({n}, {p})",
-                x_ab.dim()
-            ),
-        });
+    match deriv_i.x_psi_psi.as_ref().and_then(|slots| slots.get(local_j)) {
+        Some(dense) => dense_psi_design_map(dense, "x_psi_psi", n, p, row_range, label, policy),
+        None => Ok(PsiDesignMap::Zero {
+            nrows: row_range.len(),
+            ncols: p,
+        }),
     }
-
-    // No operator, no dense slot: treat as zero.
-    Ok(PsiDesignMap::Zero {
-        nrows: row_range.end - row_range.start,
-        ncols: p,
-    })
 }
 
+/// What a family computed once for each ψ axis.
 pub struct ExactNewtonJointPsiDirectCache<T> {
-    pub(crate) entries: Vec<Mutex<Option<Option<Arc<T>>>>>,
-    pub(crate) lru: Mutex<std::collections::VecDeque<usize>>,
-    pub(crate) limit: usize,
+    entries: Vec<OnceLock<Option<Arc<T>>>>,
 }
 
 impl<T> ExactNewtonJointPsiDirectCache<T> {
     pub fn new(len: usize) -> Self {
         Self {
-            entries: (0..len).map(|_| Mutex::new(None)).collect(),
-            lru: Mutex::new(std::collections::VecDeque::new()),
-            limit: len,
+            entries: (0..len).map(|_| OnceLock::new()).collect(),
         }
-    }
-
-    pub(crate) fn touch_lru(&self, index: usize) -> Result<(), CustomFamilyError> {
-        let mut lru = self
-            .lru
-            .lock()
-            .map_err(|_| "joint psi direct cache lru poisoned".to_string())?;
-        lru.retain(|&existing| existing != index);
-        lru.push_back(index);
-        while lru.len() > self.limit {
-            let Some(evict_index) = lru.pop_front() else {
-                break;
-            };
-            if evict_index == index {
-                continue;
-            }
-            if let Some(entry) = self.entries.get(evict_index) {
-                let mut guard = entry
-                    .lock()
-                    .map_err(|_| "joint psi direct cache poisoned".to_string())?;
-                *guard = None;
-            }
-        }
-        Ok(())
     }
 
     pub fn get_or_try_init<F>(&self, index: usize, init: F) -> Result<Option<Arc<T>>, CustomFamilyError>
@@ -1850,28 +1613,10 @@ impl<T> ExactNewtonJointPsiDirectCache<T> {
                 ),
             });
         };
-        {
-            let guard = entry
-                .lock()
-                .map_err(|_| "joint psi direct cache poisoned".to_string())?;
-            if let Some(cached) = guard.as_ref() {
-                let cached = cached.clone();
-                // release-early-on-purpose: update LRU after releasing the entry mutex.
-                drop(guard);
-                self.touch_lru(index)?;
-                return Ok(cached);
-            }
+        if let Some(cached) = entry.get() {
+            return Ok(cached.clone());
         }
-
         let computed = init()?.map(Arc::new);
-        let mut guard = entry
-            .lock()
-            .map_err(|_| "joint psi direct cache poisoned".to_string())?;
-        let cached = guard.get_or_insert_with(|| computed.clone());
-        let out = cached.clone();
-        // release-early-on-purpose: update LRU after releasing the entry mutex.
-        drop(guard);
-        self.touch_lru(index)?;
-        Ok(out)
+        Ok(entry.get_or_init(|| computed).clone())
     }
 }
