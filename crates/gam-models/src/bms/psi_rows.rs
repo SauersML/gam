@@ -963,7 +963,7 @@ impl BernoulliMarginalSlopeFamily {
                         quadratic[2 * p + b] = dot(&x[pm..], &kx1[pm..]);
                     }
                     for (i, axis) in axes.iter().enumerate() {
-                        let psi_primary = axis.idx_primary;
+                        let psi_primary = axis.block_idx;
                         let offset = if psi_primary == 0 { 0 } else { pm };
                         let psi_row = xpsi[i].row(local_row);
                         let u = psi_row.dot(&states[axis.block_idx].beta);
