@@ -1884,15 +1884,6 @@ impl From<LinalgError> for EstimationError {
             // hands it the penalized Hessian, so a numeric pivot loss there is
             // ρ-local, while the symbolic stages read only the sparsity
             // pattern and are structural (#4468).
-            LinalgError::SingularFactorPivot {
-                context,
-                index,
-                pivot,
-            } => EstimationError::SingularFactorPivot {
-                context,
-                index,
-                pivot,
-            },
             LinalgError::PenalizedPivotUnresolvedAtRho { context } => {
                 EstimationError::InnerSolveUnresolvedAtRho { context }
             }

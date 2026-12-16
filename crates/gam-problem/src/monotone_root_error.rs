@@ -8,14 +8,6 @@ pub enum MonotoneRootError {
         a: f64,
         source: String,
     },
-    /// `eval(a)` returned a non-finite tuple component (f, f', or f'').
-    NonFiniteEval {
-        label: String,
-        a: f64,
-        f: f64,
-        fp: f64,
-        fpp: f64,
-    },
     /// Derivative at the initial / current point is zero or non-finite —
     /// monotonicity hypothesis violated.
     DegenerateDerivative { label: String, a: f64, fp: f64 },
@@ -87,9 +79,6 @@ impl std::fmt::Display for MonotoneRootError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MonotoneRootError::EvalFailed { source, .. } => f.write_str(source),
-            MonotoneRootError::NonFiniteEval { label, a, .. } => {
-                write!(f, "{label}: non-finite evaluation at a={a:.6}")
-            }
             MonotoneRootError::DegenerateDerivative { label, a, .. } => {
                 write!(
                     f,
@@ -167,20 +156,6 @@ mod tests {
             source: "inner error msg".to_string(),
         };
         assert_eq!(err.to_string(), "inner error msg");
-    }
-
-    #[test]
-    fn non_finite_eval_shows_label_and_a() {
-        let err = MonotoneRootError::NonFiniteEval {
-            label: "myroot".to_string(),
-            a: 3.5,
-            f: f64::NAN,
-            fp: 0.0,
-            fpp: 0.0,
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("myroot"), "message: {msg}");
-        assert!(msg.contains("3.5") || msg.contains("a=3"), "message: {msg}");
     }
 
     #[test]
