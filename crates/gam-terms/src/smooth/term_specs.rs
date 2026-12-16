@@ -5681,14 +5681,9 @@ pub fn matern_operator_penalty_triplet_at_length_scale(
         // matrix to build an energy factor from: the collocation builder emits
         // its energy as a closed-form Gram and `CollocationOperatorMatrices`
         // carries `d0`, `d1`, `d2` and `third_order_gram`, with no `d3`. So it
-        // goes through the dense bridge, whose cutoff is the SPECTRUM'S
-        // ROUNDING BAND `dim·ε·‖H‖₂` (`spectral_tolerance`), not a fixed
-        // relative cut. #1561 briefly replaced this with
-        // `unit_frobenius_from_gram_within_rounding_band` on the belief that
-        // the bridge still cut at `dim·1e-10·max|ev|`; that constant was
-        // removed by `0f72c1e70e` (#2901) and the replacement admitted every
-        // positive eigenvalue, including modes BELOW the band the
-        // decomposition can resolve them from zero by. Reverted.
+        // goes through the dense bridge, which keeps the eigenvalues above the
+        // spectrum's rounding band `dim·ε·‖H‖₂` (`spectral_tolerance`). Smaller
+        // positive ones cannot be told from zero.
         let sym = (gram + &gram.t()) * 0.5;
         let (matrix, normalization_scale) = normalize_penalty_in_constrained_space(&sym)?;
         candidates.push(PenaltyCandidate {
