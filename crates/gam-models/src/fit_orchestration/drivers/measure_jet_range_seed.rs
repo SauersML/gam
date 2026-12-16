@@ -797,51 +797,40 @@ mod range_screen_tests {
         }
     }
 
-    /// The slope at the middle of equally spaced samples, by the least-squares cubic, and the
-    /// half-width of its two-sided Student-t interval at level `1e-4`.
-    ///
-    /// The samples carry the criterion's rounding, which is set by the conditioning of
-    /// everything between `ln ℓ` and the value and not by the size of the value (#4586). The
-    /// residual about the cubic measures it, and what a cubic misses widens the interval too.
-    fn measured_slope(samples: &[f64], step: f64) -> (f64, f64) {
-        let half = samples.len() / 2;
-        // Offsets from the middle sample, so the sums round at the variation of the samples
-        // and not at their level.
-        let points: Vec<(f64, f64)> = samples
-            .iter()
+    /// Integral of equally spaced samples, by Simpson's rule.
+    fn simpson(samples: impl ExactSizeIterator<Item = f64>, step: f64) -> f64 {
+        let last = samples.len() - 1;
+        assert!(last.is_multiple_of(2), "Simpson's rule needs an even number of intervals");
+        let sum: f64 = samples
             .enumerate()
-            .map(|(i, value)| (i as f64 - half as f64, value - samples[half]))
-            .collect();
-        let power = |k: i32| points.iter().map(|(t, _)| t.powi(k)).sum::<f64>();
-        let moment = |k: i32| points.iter().map(|(t, value)| t.powi(k) * value).sum::<f64>();
-        // Even and odd powers are orthogonal on a symmetric grid.
-        let solve = |a: f64, b: f64, c: f64, f: f64, g: f64| {
-            let determinant = a * c - b * b;
-            ((c * f - b * g) / determinant, (a * g - b * f) / determinant)
-        };
-        let (even0, even2) = solve(power(0), power(2), power(4), moment(0), moment(2));
-        let (odd1, odd3) = solve(power(2), power(4), power(6), moment(1), moment(3));
-        let residual = points
-            .iter()
-            .map(|(t, value)| (value - even0 - t * (odd1 + t * (even2 + t * odd3))).powi(2))
-            .sum::<f64>();
-        let freedom = (points.len() - 4) as f64;
-        let slope_variance = power(6) / (power(2) * power(6) - power(4).powi(2));
-        let quantile = gam_math::probability::student_t_quantile(1.0 - 0.5e-4, freedom)
-            .expect("a Student-t quantile at positive degrees of freedom");
-        (
-            odd1 / step,
-            quantile * (residual / freedom * slope_variance).sqrt() / step,
-        )
+            .map(|(i, value)| match i {
+                0 => value,
+                i if i == last => value,
+                i if i % 2 == 1 => 4.0 * value,
+                _ => 2.0 * value,
+            })
+            .sum();
+        sum * step / 3.0
     }
 
-    /// #2902, #4586: the screen's exact `ln ℓ` jet against slopes measured on its own value
-    /// and gradient. The first range keeps every direction; at the later ones the section
-    /// damps and drops some and the screen's own cut drops more, so the jet has to carry how
-    /// the columns turn and scale. The screen then returns a range inside the window that no
-    /// node of the scale band beats.
+    /// #2902, #4586: the screen's `ln ℓ` jet against the changes of its own value. On a
+    /// stretch `[c − h, c + h]` where the kept directions stay the same,
+    ///
+    /// ```text
+    /// V(c + h) − V(c − h)         = ∫ V′(c + t) dt,
+    /// V(c + h) − 2V(c) + V(c − h) = ∫ (h − |t|) V″(c + t) dt.
+    /// ```
+    ///
+    /// Where directions lie close to the cut, rounding moves the value by up to 5e-7 and a
+    /// single `V′` by 2e-4, so neither a slope over a short window nor one value of the jet
+    /// can be told from noise there. Over these stretches it averages out.
+    ///
+    /// The first stretch keeps every direction; at the later ones the section damps and drops
+    /// some and the screen's own cut drops more, so the jet has to carry how the columns turn
+    /// and scale. The screen then returns a range inside the window that no node of the scale
+    /// band beats.
     #[test]
-    fn range_screen_jet_matches_central_differences_2902() {
+    fn range_screen_jet_integrates_to_the_change_of_the_value_2902() {
         let data = chart();
         let y = response(&data);
         let spec = spec();
@@ -851,31 +840,45 @@ mod range_screen_tests {
             measure_jet_range_screen_jet(data.view(), y.view(), None, &spec, ln_ell)
                 .expect("the screen jet at a representable range")
         };
-        let step = 1.25e-4;
-        // The criterion steps by 3e-5 just above 1.0, so the second window ends below it.
-        for offset in [0.4_f64, 0.995, 1.6, 3.2, 3.8] {
-            let at = lower + offset;
-            let jets: Vec<(f64, f64, f64)> =
-                (-16..=16).map(|k| jet(at + f64::from(k) * step)).collect();
-            let values: Vec<f64> = jets.iter().map(|jet| jet.0).collect();
-            let gradients: Vec<f64> = jets.iter().map(|jet| jet.1).collect();
-            for (name, exact, (slope, band)) in [
-                ("V′", jets[16].1, measured_slope(&values, step)),
-                ("V″", jets[16].2, measured_slope(&gradients, step)),
+        // A direction is dropped at 0.888, 0.991, 1.598 and 3.773, where the value jumps by
+        // more than 0.5. No stretch contains one of these.
+        for (offset, half) in [(0.4, 0.02), (0.965, 0.02), (1.57, 0.02), (3.17, 0.02), (3.785, 0.01)] {
+            let step = half / 16.0;
+            let jets: Vec<(f64, f64, f64)> = (-16..=16)
+                .map(|k| jet(lower + offset + f64::from(k) * step))
+                .collect();
+            let (first, middle, last) = (jets[0].0, jets[16].0, jets[32].0);
+            // The weight h − |t| has a corner in the middle: one integral on each side.
+            let bent = |side: &[(f64, f64, f64)], rising: bool| {
+                let weighted = side.iter().enumerate().map(|(k, jet)| {
+                    let t = if rising { k } else { 16 - k };
+                    t as f64 * step * jet.2
+                });
+                simpson(weighted, step)
+            };
+            for (name, change, integral, size, tolerance) in [
+                (
+                    "V′",
+                    last - first,
+                    simpson(jets.iter().map(|jet| jet.1), step),
+                    2.0 * half * (1.0 + jets[16].1.abs()),
+                    1e-5,
+                ),
+                (
+                    "V″",
+                    (last - middle) - (middle - first),
+                    bent(&jets[..=16], true) + bent(&jets[16..], false),
+                    half * half * (1.0 + jets[16].2.abs()),
+                    1e-2,
+                ),
             ] {
-                eprintln!(
-                    "[4586] ln ℓ = {at:.4}: {name} {exact:.9e}, measured {slope:.9e}, apart by \
-                     {:.2e}, band {band:.2e}",
-                    (exact - slope).abs()
-                );
+                let gap = (integral - change).abs() / size;
+                eprintln!("[4586] offset {offset}: {name} is off by {gap:.1e} of its size");
                 assert!(
-                    (exact - slope).abs() <= band,
-                    "ln ℓ = {at}: {name} {exact} vs measured slope {slope}, band {band:e}"
-                );
-                assert!(
-                    band <= 1e-3 * (1.0 + slope.abs()),
-                    "ln ℓ = {at}: {name} is measured only to {band:e}, too coarsely to test a \
-                     jet of size {slope:e}"
+                    gap <= tolerance,
+                    "around ln ℓ = {}: {name} integrates to {integral:e}, but the value changes \
+                     by {change:e}",
+                    lower + offset
                 );
             }
         }
