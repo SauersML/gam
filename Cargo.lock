@@ -1379,7 +1379,6 @@ dependencies = [
  "gam-workspace-hack",
  "log",
  "ndarray",
- "rand 0.10.2",
  "statrs",
 ]
 
