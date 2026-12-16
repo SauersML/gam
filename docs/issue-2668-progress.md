@@ -4,8 +4,10 @@ The acceptance scope is every one of the issue's original 30 entries, including
 the two deleted contracts. Moving failures to another issue is not completion.
 The issue remains unresolved.
 
-`tests/data/issue_2668_regressions.json` records all 30 original identities. It
-explicitly maps the remaining renamed seed test. The original irrelevant-term
+`tests/data/issue_2668_regressions.json` records 27 of the 30 original
+identities. The three autoencoder tests moved to SauersML/gam-sae with their
+code, where they keep their names in `latent_sae_gated.rs`. The list explicitly
+maps the remaining renamed seed test. The original irrelevant-term
 shrinkage test has since been restored, so its mapping again uses its original
 identity. Each entry also names the test binary that holds it: `regressions` or
 `gam-predict-lib` (#2899 moved rows 5 and 18 into gam-predict's lib tests). The

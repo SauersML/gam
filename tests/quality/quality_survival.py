@@ -410,7 +410,7 @@ REAL = [
         "heart_flexible", heart, "Surv(t, event) ~ te(age, ejection_fraction) + group(sex)", {"survival_likelihood": "transformation"},
         {
             "coxph": (COXPH % "Surv(t, event) ~ pspline(age, df = 0) + pspline(ejection_fraction, df = 0) + sex", ("survival",)),
-            "rstpm2": (pstpm2("Surv(t, event) ~ sex", "~ s(log(t)) + s(age, ejection_fraction)"), ("rstpm2",)),
+            "rstpm2": (pstpm2("Surv(t, event) ~ sex", "~ s(log(t)) + te(age, ejection_fraction)"), ("rstpm2",)),
         }, 0.62,
     ),
     Real(
