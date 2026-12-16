@@ -31,9 +31,6 @@ fn install_production_correctors() {
             gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
         )),
     );
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-        Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-    ));
 }
 
 fn dataset(csv_text: &str) -> EncodedDataset {

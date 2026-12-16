@@ -4,25 +4,38 @@ use super::*;
 // Response-direction basis construction
 // ---------------------------------------------------------------------------
 
-/// Build the response-direction basis: an unconstrained location column plus
+/// The response side of a CTN fit: everything fixed by the response and the
+/// configuration, and by neither the covariate geometry nor the coefficients.
+/// Built once per fit and shared by the family at every trial geometry.
+#[derive(Debug)]
+pub struct ResponseBasis {
+    /// `[1, I_1(y_i), …]` (`n × p_resp`).
+    pub(crate) value: Arc<Array2<f64>>,
+    /// `[0, M_1(y_i), …]` (`n × p_resp`), the y-derivative of `value`.
+    pub(crate) slope: Array2<f64>,
+    /// `value` and `slope` in their local windows.
+    pub(crate) windows: ResponseWindows,
+    /// Function roughness penalties, with an unpenalized location row and column.
+    pub(crate) penalties: Vec<Array2<f64>>,
+    pub(crate) chart: CtnResponseChart,
+    pub(crate) response: Array1<f64>,
+    /// `ε (y_i − median)`.
+    pub(crate) floor_offset: Array1<f64>,
+}
+
+impl ResponseBasis {
+    /// Response columns `[1, I_1, …, I_K]`.
+    pub(crate) fn p_resp(&self) -> usize {
+        self.value.ncols()
+    }
+}
+
+/// Build the response side of a CTN fit: an unconstrained location column plus
 /// I-spline values `I_k(y)` with derivatives `M_k(y) = I'_k(y)`.
-///
-/// Returns (value_basis = `[1, I_k]`, derivative_basis = `[0, M_k]`,
-/// penalties embedded with an unpenalized location row/column, regenerated
-/// I-spline knots, identity coef_transform for the I-spline shape block).
 pub(crate) fn build_response_basis(
     response: &Array1<f64>,
     config: &TransformationNormalConfig,
-) -> Result<
-    (
-        Array2<f64>,
-        Array2<f64>,
-        Vec<Array2<f64>>,
-        Array1<f64>,
-        Array2<f64>,
-    ),
-    String,
-> {
+) -> Result<ResponseBasis, String> {
     let n = response.len();
     if n < 4 {
         return Err(TransformationNormalError::InvalidInput {
@@ -48,43 +61,21 @@ pub(crate) fn build_response_basis(
         }
         .into());
     }
-    // The knot vector fixes both the response-basis chart and the anchors of
-    // its affine tails. A caller that has already resolved it supplies it
-    // verbatim; see `ctn_response_knots` for why the cross-fit must.
-    let knots = ctn_resolved_response_knots(
-        response.view(),
+    let mut sorted = response.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let chart = CtnResponseChart::new(
+        ctn_response_knots(
+            response.view(),
+            response_degree,
+            config.response_num_internal_knots,
+        )?,
         response_degree,
-        config.response_num_internal_knots,
-        config.response_knots_pinned.as_ref(),
+        0.5 * (sorted[(n - 1) / 2] + sorted[n / 2]),
     )?;
-
-    // Response-direction value / derivative bases `[1, I_k(y)]` / `[0, M_k(y)]`,
-    // assembled by the chart module so the fit and every replay path (predict,
-    // observed score, generated-regressor Jacobian) prepend the location column
-    // the same way. Passing `None` for the coefficient transform IS the identity
-    // chart this builder then returns below — the fit is the definition of the
-    // chart, so it evaluates the untransformed frame. See gam#2680.
-    let (resp_val, resp_deriv) =
-        ctn_response_bases_at(response.view(), knots.view(), response_degree, None)?;
+    let knots = chart.knots();
+    let (resp_val, resp_deriv) = chart.bases_at(response.view())?;
     let p_resp = resp_val.ncols();
     let p_shape = p_resp - CTN_LOCATION_COLUMNS;
-    if resp_val.nrows() != n || resp_deriv.nrows() != n {
-        return Err(TransformationNormalError::InvalidInput {
-            reason: format!(
-                "response basis row counts ({}, {}) do not match n = {n}",
-                resp_val.nrows(),
-                resp_deriv.nrows()
-            ),
-        }
-        .into());
-    }
-
-    // SCOP-CTN coef-transform is identity: the direct-α chart (gam#2306) keeps
-    // the I-spline shape coordinates as-is (no square, no reparameterization),
-    // and I-splines carry no constant in their span, so no column folding is
-    // needed.
-    let transform = Array2::<f64>::eye(p_shape);
-
     // SPEC-5: the response-direction penalty is the EXACT function-space
     // roughness of the represented I-spline value function, not a
     // coefficient-difference operator. For derivative order `m` the shape
@@ -178,7 +169,15 @@ pub(crate) fn build_response_basis(
         add_penalty(order, &mut resp_penalties)?;
     }
 
-    Ok((resp_val, resp_deriv, resp_penalties, knots, transform))
+    Ok(ResponseBasis {
+        windows: ResponseWindows::new(&resp_val, &resp_deriv),
+        value: Arc::new(resp_val),
+        slope: resp_deriv,
+        penalties: resp_penalties,
+        floor_offset: response.mapv(|y| chart.floor(y)[0]),
+        response: response.clone(),
+        chart,
+    })
 }
 
 /// Length of the interval the I-spline roughness Grams integrate over.
@@ -400,25 +399,4 @@ pub fn effective_response_num_internal_knots(
         .min(tensor_cap)
         .min(complexity_cap)
         .max(min_internal)
-}
-
-// ---------------------------------------------------------------------------
-// Tensor product construction
-// ---------------------------------------------------------------------------
-
-pub(crate) fn assert_rowwise_kronecker_dimensions(
-    n: usize,
-    p_resp: usize,
-    p_cov: usize,
-    context: &str,
-) -> Result<(), String> {
-    if p_resp == 0 || p_cov == 0 {
-        return Err(TransformationNormalError::InvalidInput {
-            reason: format!(
-                "{context} rowwise Kronecker dimensions must be non-empty: n={n}, p_resp={p_resp}, p_cov={p_cov}"
-            ),
-        }
-        .into());
-    }
-    Ok(())
 }

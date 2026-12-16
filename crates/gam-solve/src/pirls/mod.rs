@@ -93,7 +93,7 @@ use edf::{
 };
 
 pub(crate) use penalty::PirlsPenalty;
-use penalty::{WorkingCoordinateDesign, WorkingReparamTransform};
+use penalty::WorkingReparamTransform;
 
 use pls_solver::solve_penalized_least_squares_implicit;
 
@@ -120,7 +120,7 @@ pub use state::{
 use loop_driver::assert_symmetric_tol;
 
 pub(crate) use loop_driver::fit_model_for_fixed_rho_configured;
-pub(crate) use start::{start_coefficients, start_working_weights};
+pub(crate) use start::{start_coefficients, start_working_weights, working_rows};
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,

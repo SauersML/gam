@@ -128,18 +128,6 @@ pub fn full_conformal_prediction_columns(
             "conformal_level must be in (0, 1), got {conformal_level}"
         )));
     }
-    if model
-        .saved_spline_scan()
-        .map_err(|err| err.to_string())?
-        .is_some()
-    {
-        return Err(FullConformalError::Unsupported(
-            "exact full-conformal intervals require a penalised-spline (B-spline) model; \
-             this model was fit by the exact O(n) state-space scan. Refit with \
-             double_penalty=true to obtain the standard model that carries the frozen penalty."
-                .to_string(),
-        ));
-    }
     if let Some(weight_column) = model.weight_column.as_ref() {
         return Err(FullConformalError::PriorWeights {
             weight_column: weight_column.clone(),
@@ -259,7 +247,7 @@ pub fn full_conformal_prediction_columns(
                 y_labeled,
                 offset_labeled,
                 penalty.s_lambda().clone(),
-                penalty.penalty_count(),
+                Some(penalty.penalty_count()),
                 fit.beta.clone(),
             )?
             .with_components(penalty.components().to_vec())?;
@@ -314,7 +302,7 @@ pub fn full_conformal_prediction_columns(
             covariance_mode: fit.published_covariance_mode(),
             observation_interval: false,
             observation_prior_weights: None,
-            extrapolation_variance: None,
+            extrapolation_variance: model.extrapolation_variance(test.data, test.col_map)?,
         },
     )
     .map_err(|err| format!("full conformal point prediction failed: {err}"))?;
@@ -360,19 +348,6 @@ pub fn split_conformal_prediction_columns(
             "conformal_level must be in (0, 1), got {conformal_level}"
         ));
     }
-    // Split-conformal calibration is built on the dense predictor + fit_result,
-    // neither of which a scan-routed model carries. Point and posterior-interval
-    // prediction (the scan-aware predict path) work for these models, so direct
-    // users there rather than failing with the cryptic missing-resolved_termspec
-    // error (#1046).
-    if let Some((feature_column, _)) = model.saved_spline_scan().map_err(|err| err.to_string())? {
-        return Err(format!(
-            "s({feature_column}) is fit by the exact O(n) state-space spline scan, which \
-             does not carry the dense predictor split-conformal calibration needs. Use a \
-             posterior interval (scan-aware), or refit with double_penalty=true for \
-             conformal intervals."
-        ));
-    }
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
         return Err("conformal prediction currently supports only standard GAM models".to_string());
     }
@@ -397,6 +372,7 @@ pub fn split_conformal_prediction_columns(
         covariance_mode,
         includeobservation_interval: observation_interval,
         conformal_level: Some(conformal_level),
+        extrapolation_variance: model.extrapolation_variance(test.data, test.col_map)?,
         ..PredictUncertaintyOptions::default()
     };
 
@@ -433,6 +409,8 @@ pub fn split_conformal_prediction_columns(
     let calibration_fold = ConformalCalibrationFold {
         input: cal_input,
         y: cal_y.view(),
+        extrapolation_variance: model
+            .extrapolation_variance(calibration.data, calibration.col_map)?,
     };
     let prediction = predict_full_uncertainty_conformal(
         predictor.as_ref(),
@@ -457,7 +435,7 @@ pub fn split_conformal_prediction_columns(
             covariance_mode,
             observation_interval: false,
             observation_prior_weights: None,
-            extrapolation_variance: None,
+            extrapolation_variance: uncertainty_options.extrapolation_variance.clone(),
         },
     )
     .map_err(|err| format!("conformal point prediction failed: {err}"))?;
