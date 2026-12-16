@@ -4056,21 +4056,26 @@ fn certified_ln1p_forward_error() -> f64 {
     add_nonnegative_upward(wilkinson_roundoff(1.0, operations), log_series_tail_max())
 }
 
+/// Unit roundoffs in one directed operation, which rounds to nearest and then
+/// steps outward by one ulp.
+const DIRECTED_ROUNDINGS: usize = 3;
+
 /// Roundings, each of relative size at most one unit roundoff `u`, between
 /// [`certified_exp`]'s reduced argument and either endpoint of its result.
 ///
-/// A directed operation rounds to nearest and then steps outward by one ulp:
-/// three. A step of Horner's order makes nine before its addition: a product, a
+/// A step of Horner's order makes nine before its addition: a product, a
 /// reciprocal and its product. The reduced argument, at most `1/16`, scales
 /// those and the error the step inherits by less than `1/13`, so the Taylor sum
 /// ends within `(3 + 9/13)/(1 - 1/13) = 4`, and its widening by the tail adds
 /// three. Each squaring doubles what it inherits, so six of them multiply the
 /// sum's by 64 and make `3 * 63` of their own. The product with `2^k` is the
-/// last three.
+/// last three, and the only ones where gradual underflow matters: every result
+/// before it is near one or is added to one.
 const EXP_ROUNDINGS: usize = {
-    let directed = 3;
     let restored = 1 << EXP_RANGE_SQUARINGS;
-    (4 + directed) * restored + directed * (restored - 1) + directed
+    (4 + DIRECTED_ROUNDINGS) * restored
+        + DIRECTED_ROUNDINGS * (restored - 1)
+        + DIRECTED_ROUNDINGS
 };
 
 /// Relative forward error of either endpoint of [`certified_exp`], and so of
@@ -4108,7 +4113,7 @@ fn certified_exp_forward_error(input: ClosedInterval, output: ClosedInterval) ->
     }
     add_nonnegative_upward(
         next_up(output.max_abs() * certified_exp_relative_rounding(input)),
-        wilkinson_roundoff(0.0, EXP_ROUNDINGS),
+        wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS),
     )
 }
 
@@ -4127,7 +4132,7 @@ fn certified_exp_relative_forward_error(input: ClosedInterval, output: ClosedInt
     }
     add_nonnegative_upward(
         certified_exp_relative_rounding(input),
-        next_up(wilkinson_roundoff(0.0, EXP_ROUNDINGS) / output.lo),
+        next_up(wilkinson_roundoff(0.0, DIRECTED_ROUNDINGS) / output.lo),
     )
 }
 
@@ -5591,6 +5596,8 @@ mod tests {
         let mut inputs: Vec<f64> = (-40..=40).map(|k| 17.3 * f64::from(k)).collect();
         inputs.extend((-50..=50).map(|k| 0.0069 * f64::from(k)));
         inputs.push(0.131_390_833_635_584_46);
+        // Subnormal results, down to the last one above zero.
+        inputs.extend((0..=36).map(|k| -709.0 - f64::from(k)));
         for value in inputs {
             let enclosure = certified_exp(value).expect("certified exponential");
             let input = ClosedInterval::point(value);
