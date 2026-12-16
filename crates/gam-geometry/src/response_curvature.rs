@@ -12,13 +12,16 @@
 //!
 //! where the second sum is the volume element of the chart and of the exponential map. It holds
 //! the curvature in place: distances alone would shrink for as long as the sphere does. `V` grows
-//! like `(n/2)·ln κ`, so `κ` needs no upper bound. Below, the chart ends at `κ = −1/max q`.
+//! like `(n/2)·ln κ`, so `κ` needs no upper bound. Below, the chart ends at `κ = −1/max q`, and
+//! right at its end `V` can fall without bound, so the estimate is the minimum next to `κ = 0`.
 //!
-//! The center is the mean of the responses for `κ ≤ 0`. On a sphere a response near the far point
-//! can drag the mean anywhere, so there the center minimizes `V` as well. The noise is symmetric
-//! around the center, so in large samples the errors of the center and of `κ` do not depend on
-//! each other, and the two rules agree at `κ = 0`.
+//! The center minimizes `V` too; at `κ = 0` it is the mean of the responses. Elsewhere the mean
+//! will not do. On a sphere a response near the far point can drag it anywhere. In a wide cloud
+//! in hyperbolic space the responses crowd at the end of the chart, and the chart around a mean
+//! that is a little off does not hold them all at the true curvature, however many there are.
 
+use faer::Side;
+use gam_linalg::faer_ndarray::FaerEigh;
 use gam_math::probability::chi_square_sf;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 
@@ -70,11 +73,20 @@ struct Point {
     /// The first two derivatives of `value` in `kappa`.
     slope: f64,
     bend: f64,
-    /// `−½ ∂V/∂m`, which is a weighted sum of the `y − m`, and the sum of its weights.
+    /// `−½ ∂V/∂m` and `½ ∂²V/∂m²`.
     pull: Array1<f64>,
-    pull_weight: f64,
+    stiffness: Array2<f64>,
     /// `Σ w q T²`: a quarter of the weighted sum of the squared distances.
     squares: f64,
+    /// The largest `q`.
+    farthest: f64,
+}
+
+impl Point {
+    /// `kappa`, or the curvature halfway to the end of the chart if `kappa` is beyond that.
+    fn toward(&self, kappa: f64) -> f64 {
+        kappa.max(0.5 * (self.kappa - 1.0 / self.farthest))
+    }
 }
 
 struct Cloud {
@@ -83,8 +95,6 @@ struct Cloud {
     /// Their weights, with mean one.
     weights: Array1<f64>,
     mean: Array1<f64>,
-    /// The largest `q` around the mean.
-    farthest: f64,
 }
 
 impl Cloud {
@@ -100,28 +110,28 @@ impl Cloud {
         let mut points = values.select(Axis(0), &kept);
         let mean = points.t().dot(&weights) / rows;
         points -= &mean;
-        let farthest = points.outer_iter().map(|point| point.dot(&point)).fold(0.0, f64::max);
-        if farthest == 0.0 {
+        if points.iter().all(|&offset| offset == 0.0) {
             return Err("a curvature needs responses at more than one point".to_string());
         }
         Ok(Self {
             points,
             weights,
             mean,
-            farthest,
         })
     }
 
+    /// The value is not a number when the chart around `center` does not hold every response.
     fn at(&self, kappa: f64, center: Array1<f64>) -> Point {
         let across = center.len() as f64 - 1.0;
         let half = 0.5 * self.points.len() as f64;
         let mut offset = center.clone();
         // Each with its first two derivatives in `kappa`.
         let (mut squares, mut volume) = ([0.0; 3], [0.0; 3]);
-        let mut volume_size = 0.0;
+        let (mut volume_size, mut farthest) = (0.0, 0.0_f64);
         let mut pull_of_squares = Array1::<f64>::zeros(center.len());
         let mut pull_of_volume = pull_of_squares.clone();
-        let (mut weight_of_squares, mut weight_of_volume) = (0.0, 0.0);
+        let mut stiffness_of_squares = Array2::<f64>::zeros((center.len(), center.len()));
+        let mut stiffness_of_volume = stiffness_of_squares.clone();
         for (point, &weight) in self.points.outer_iter().zip(&self.weights) {
             offset.assign(&point);
             offset -= &center;
@@ -146,16 +156,30 @@ impl Cloud {
                 power *= q;
             }
             volume_size += stretch[0].abs();
-            // The derivative of `w q T(κq)²` in `q`.
+            farthest = farthest.max(q);
+            // The first two derivatives of `w q T(κq)²` and of the volume in `q`.
             let growth = weight * (square[0] + u * square[1]);
+            let growth_bend = weight * kappa * (2.0 * square[1] + u * square[2]);
+            let (swell, swell_bend) = (kappa * stretch[1], kappa * kappa * stretch[2]);
             pull_of_squares.scaled_add(growth, &offset);
-            weight_of_squares += growth;
-            pull_of_volume.scaled_add(stretch[1], &offset);
-            weight_of_volume += stretch[1];
+            pull_of_volume.scaled_add(swell, &offset);
+            for ((row, column), entry) in stiffness_of_squares.indexed_iter_mut() {
+                let across_both = 2.0 * offset[row] * offset[column];
+                *entry += growth_bend * across_both;
+                stiffness_of_volume[[row, column]] += swell_bend * across_both;
+                if row == column {
+                    *entry += growth;
+                    stiffness_of_volume[[row, column]] += swell;
+                }
+            }
         }
         let relative = squares[1] / squares[0];
         let log_squares = squares[0].ln();
         let share = half / squares[0];
+        let mut stiffness = stiffness_of_squares * share + stiffness_of_volume;
+        for ((row, column), entry) in stiffness.indexed_iter_mut() {
+            *entry -= 2.0 * share / squares[0] * pull_of_squares[row] * pull_of_squares[column];
+        }
         Point {
             kappa,
             center,
@@ -163,37 +187,44 @@ impl Cloud {
             noise: f64::EPSILON * (half * (1.0 + log_squares.abs()) + volume_size),
             slope: half * relative + volume[1],
             bend: half * (squares[2] / squares[0] - relative * relative) + volume[2],
-            pull: pull_of_squares * share + pull_of_volume * kappa,
-            pull_weight: weight_of_squares * share + weight_of_volume * kappa,
+            pull: pull_of_squares * share + pull_of_volume,
+            stiffness,
             squares: squares[0],
+            farthest,
         }
     }
 
-    /// The best center at `kappa`, looked for from the one of `near`.
-    ///
-    /// For `kappa > 0` each response adds to `V` a concave function of its `q`, so the mean of
-    /// the responses with the weights in `pull` is never worse than the center it is taken at.
-    fn settle(&self, kappa: f64, near: &Point) -> Point {
-        if kappa <= 0.0 {
-            return self.at(kappa, Array1::zeros(self.mean.len()));
-        }
+    /// The best center at `kappa` next to the one of `near`, by Newton steps. Along a direction in
+    /// which `V` bends down a step has the length for the opposite bend, and a step that does not
+    /// lower `V`, or that leaves the chart, is halved.
+    fn settle(&self, kappa: f64, near: &Point) -> Result<Point, String> {
         let mut at = self.at(kappa, near.center.clone());
-        while at.pull.dot(&at.pull) > at.noise * at.pull_weight {
-            let center = &at.center + &(&at.pull / at.pull_weight);
-            at = self.at(kappa, center);
+        loop {
+            let (bends, axes) = at.stiffness.eigh(Side::Lower).map_err(|error| error.to_string())?;
+            // A bend below this is rounding, and may be zero.
+            let least = f64::EPSILON * bends.iter().fold(0.0, |most: f64, bend| most.max(bend.abs()));
+            let along = axes.t().dot(&at.pull) / bends.mapv(|bend| bend.abs().max(least));
+            let mut step = axes.dot(&along);
+            let mut drop = at.pull.dot(&step);
+            let better = loop {
+                if !(drop > at.noise) {
+                    return Ok(at);
+                }
+                let moved = self.at(kappa, &at.center + &step);
+                if moved.value < at.value {
+                    break moved;
+                }
+                step *= 0.5;
+                drop *= 0.5;
+            };
+            at = better;
         }
-        at
-    }
-
-    /// Whether every response lies inside the chart around the mean.
-    fn holds(&self, kappa: f64) -> bool {
-        1.0 + kappa * self.farthest > 0.0
     }
 
     /// The minimum of `V`, by Newton steps that stay between a curvature where `V` falls and one
     /// where it rises.
     fn minimum(&self, flat: &Point) -> Result<Point, String> {
-        let (mut low, mut high) = (-1.0 / self.farthest, f64::INFINITY);
+        let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
         let mut at = flat.clone();
         while !(at.bend > 0.0 && 0.5 * at.slope * at.slope / at.bend <= at.noise) {
             if at.slope < 0.0 {
@@ -209,20 +240,21 @@ impl Cloud {
             } else {
                 0.5 * (low + high)
             };
-            if !(next > low && next < high && self.holds(next)) {
+            let next = at.toward(next);
+            if !(next > low && next < high) {
                 return Err(
                     "these responses do not determine a curvature: the more negative it is, the \
                      better it fits them. There may be too few of them"
                         .to_string(),
                 );
             }
-            at = self.settle(next, &at);
+            at = self.settle(next, &at)?;
         }
         Ok(at)
     }
 
     /// Where `V` has risen by `rise` above its minimum `best`, on the side that `step` points to.
-    fn end(&self, best: &Point, mut step: f64, rise: f64) -> f64 {
+    fn end(&self, best: &Point, mut step: f64, rise: f64) -> Result<f64, String> {
         let target = best.value + rise;
         let mut at = best.clone();
         let (mut within, mut beyond) = (best.kappa, None);
@@ -240,22 +272,14 @@ impl Cloud {
                     0.5 * (within + beyond)
                 }
             } else {
-                let next = at.kappa + step;
                 step *= 2.0;
-                if self.holds(next) {
-                    next
-                } else {
-                    0.5 * (at.kappa - 1.0 / self.farthest)
-                }
+                at.kappa + 0.5 * step
             };
-            if (at.value - target).abs() <= at.noise
-                || next == within
-                || Some(next) == beyond
-                || !self.holds(next)
-            {
-                return if beyond.is_some() { at.kappa } else { step.signum() * f64::INFINITY };
+            let next = at.toward(next);
+            if (at.value - target).abs() <= at.noise || next == within || Some(next) == beyond {
+                return Ok(if beyond.is_some() { at.kappa } else { step.signum() * f64::INFINITY });
             }
-            at = self.settle(next, &at);
+            at = self.settle(next, &at)?;
         }
     }
 }
@@ -300,7 +324,7 @@ pub fn estimate_curvature(
     let flatness_statistic = (2.0 * (flat.value - best.value)).max(0.0);
     Ok(CurvatureEstimate {
         curvature: best.kappa,
-        interval: (cloud.end(&best, -step, rise), cloud.end(&best, step, rise)),
+        interval: (cloud.end(&best, -step, rise)?, cloud.end(&best, step, rise)?),
         flatness_statistic,
         flatness_p_value: chi2_1_sf(flatness_statistic),
         center: cloud.mean + &best.center,
@@ -415,24 +439,32 @@ mod tests {
                 let ends = [-step, step].map(|by| {
                     let mut moved = center.clone();
                     moved[axis] += by;
-                    cloud.at(kappa, moved).value
+                    cloud.at(kappa, moved)
                 });
-                let slope = (ends[1] - ends[0]) / (2.0 * step);
+                let slope = (ends[1].value - ends[0].value) / (2.0 * step);
                 let error = (slope + 2.0 * at.pull[axis]).abs();
                 assert!(error < 1.0e-8, "axis {axis} at {kappa}: {error:.1e}");
+                let bends = (&ends[0].pull - &ends[1].pull) / (2.0 * step);
+                for (other, bend) in bends.iter().enumerate() {
+                    let error = (bend - at.stiffness[[axis, other]]).abs();
+                    assert!(error < 1.0e-8, "axes {axis} and {other} at {kappa}: {error:.1e}");
+                }
             }
         }
     }
 
     /// At curvature 2.5 the angles from the center have a standard deviation of 0.63. An upper
     /// bound on the curvature from distances in flat space, and the mean as center, gave 1.06
-    /// here, and one interval of twenty held the truth.
+    /// here, and one interval of twenty held the truth. The scale 0.7 at curvature -2 is a wide
+    /// cloud, where no interval around the mean held it.
     #[test]
     fn the_intervals_hold_the_curvature() {
-        for (dimension, kappa) in [(3, -2.0), (3, 0.0), (3, 2.5), (1, 2.5)] {
+        for (dimension, kappa, scale) in
+            [(3, -2.0, 0.7), (3, -2.0, 0.2), (3, 0.0, 0.2), (3, 2.5, 0.2), (1, 2.5, 0.2)]
+        {
             let (mut held, mut curved) = (0, 0);
             for seed in 1..=20 {
-                let values = draw(240, dimension, kappa, 0.2, seed);
+                let values = draw(240, dimension, kappa, scale, seed);
                 let fit = estimate_curvature(values.view(), None, 0.95).expect("an estimate");
                 assert!(fit.interval.0 < fit.curvature && fit.curvature < fit.interval.1);
                 held += usize::from(fit.interval.0 <= kappa && kappa <= fit.interval.1);

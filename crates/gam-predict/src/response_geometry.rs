@@ -17,7 +17,6 @@ use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
-use gam_terms::inference::formula_dsl::parse_formula;
 use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
 
