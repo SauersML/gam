@@ -172,8 +172,7 @@ fn sphere_constant_curvature_and_pca_obey_their_non_euclidean_gauges_2315() {
         &loadings,
         true,
         Some(&mean),
-        None,
-        32,
+        true,
     )
     .unwrap();
     for factor in [1e-9_f64, 1.0, 1e9] {
@@ -183,8 +182,7 @@ fn sphere_constant_curvature_and_pca_obey_their_non_euclidean_gauges_2315() {
             &loadings.mapv(|value| value / factor),
             true,
             Some(&mean.mapv(|value| factor * value)),
-            None,
-            32,
+            true,
         )
         .unwrap();
         assert_geometry_scaled(&actual, &reference, 1.0, 2e-10);

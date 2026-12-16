@@ -1259,7 +1259,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         // rather than drop them (#2791).
         ("re", "s(x, g, bs='re'", FACTOR_SMOOTH_OPTION_KEYS),
     ];
-    // `pca(...)` reads its basis from a file, which its own integration tests write.
+    // `pca(...)` can't do without its option, and has a test of its own.
 
     let (mut honoured, mut refused, mut inert) = (0usize, 0usize, Vec::new());
     for (kind, term, keys) in kinds {
@@ -1446,6 +1446,39 @@ fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
 
 fn factor_dataset_l3() -> Dataset {
     curve_and_factor(&["a", "b", "c"], (0..30).map(|i| (i as f64 / 29.0, i % 3)))
+}
+
+/// The scores of `pca()` once came from a file with the rows of the fit, so other rows got
+/// those as well. One row was refused, because the penalty needs as many as projections.
+#[test]
+fn pca_projects_the_rows_it_is_given() {
+    let ds = square(30);
+    let (design, frozen) = fitted_and_frozen("y ~ pca(x, z, basis=[[1, 0.5], [-2, 1e-1]])", &ds);
+    let projections = array![[1.0, 0.5], [-2.0, 0.1]];
+    let mean = ds.values.mean_axis(ndarray::Axis(0)).expect("rows");
+    let scores = |rows: &Array2<f64>| (rows - &mean).slice(s![.., 1..3]).dot(&projections);
+    let fitted = design.design.to_dense().slice(s![.., 1..]).to_owned();
+    assert!(largest_gap(&fitted, &scores(&ds.values)) < 1e-14);
+    assert_eq!(design.penalties.len(), 1);
+    for new in [array![[0.0, 0.3, 4.0]], ds.values.slice(s![..;-1, ..]).to_owned()] {
+        let built = crate::smooth::build_term_collection_prediction_design(new.view(), &frozen)
+            .unwrap_or_else(|error| panic!("{} new rows: {error}", new.nrows()));
+        let built = built.design.to_dense().slice(s![.., 1..]).to_owned();
+        assert!(largest_gap(&built, &scores(&new)) < 1e-14, "{} new rows", new.nrows());
+    }
+    let (raw, _) = fitted_and_frozen("y ~ pca(x, z, basis=[[1], [0]], centered=false)", &ds);
+    assert_eq!(raw.design.to_dense().column(1), ds.values.column(1));
+    for (options, reason) in [
+        ("", "needs its projections"),
+        (", basis=[[1, 2]]", "1 rows and the term 2 variables"),
+        (", basis=[[1, 2], [3]]", "one list of numbers per row"),
+        (", basis=[1, 2]", "one list of numbers per row"),
+        (", basis=[[a], [b]]", "one list of numbers per row"),
+        (", basis=[[], []]", "one list of numbers per row"),
+    ] {
+        let error = formula_error(&format!("y ~ pca(x, z{options})"), &ds);
+        assert!(error.contains(reason), "{options}: {error}");
+    }
 }
 
 /// `s(x, g, bs="re")` is a random intercept and a random slope, each with a ridge of its own. The

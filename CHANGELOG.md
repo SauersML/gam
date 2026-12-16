@@ -8,6 +8,13 @@
   **Breaking (Rust):** `FitConfig::coefficient_groups`, its types and the fits that took it are
   removed. No formula, command or Python call could set it.
 
+- **`pca()` takes its projections, `pca(x1, x2, basis=[[0.6, 0], [0.8, 1]])`.** It took a file with
+  one row of scores for each row of the fit, and never read its variables. A prediction for as many
+  new rows returned the values of the training rows, and any other number of rows was refused. The
+  projections are now part of the model, and new rows are projected.
+  **Breaking:** `lazy_path=`, `chunk_size=` and `k=` of `pca()` are gone, and so are `lazy_path` and
+  `chunk_size` of `gamfit.smooth.Pca`.
+
 - **The effects of an interaction share one ridge, and no level of a factor is a reference.** In
   `y ~ x*g` every level of `g` but the first had a slope with its own smoothing parameter, measured
   from the slope of the first level, so the fit depended on how the levels were named. The slopes are

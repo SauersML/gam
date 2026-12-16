@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import reduce
 from itertools import product
-from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -673,10 +672,7 @@ class Pca(Smooth):
         are given, every evaluation path projects through the FIRST ``K``
         basis columns (``basis[:, :K]``) and ``basis_size`` reports ``K``.
     basis : array-like of shape ``(D, K)``. A fixed precomputed projection
-        matrix, e.g. ``_pca_basis.load_pc_basis(K=64)``. Every in-memory fit
-        and evaluation path requires it; only the Rust formula path's
-        ``lazy_path`` scores replace it.
-    lazy_path : optional path to a memmap-able ``.npy`` scores matrix ``(N, K)``.
+        matrix, e.g. ``_pca_basis.load_pc_basis(K=64)``.
     centered : if True, subtract the training feature mean before projection.
         The mean is resolved once — from ``mean`` when supplied, otherwise
         from the rows of the FIRST evaluation (the fit/transform contract,
@@ -691,8 +687,6 @@ class Pca(Smooth):
 
     K: int | None = None
     basis: Any | None = None
-    lazy_path: Path | None = None
-    chunk_size: int = 4096
     centered: bool = True
     mean: Any | None = None
     double_penalty: bool | None = field(default=False, kw_only=True)
@@ -737,9 +731,6 @@ class Pca(Smooth):
             out["K"] = int(self.K)
         if self.basis is not None:
             out["basis"] = _array_to_list(self.basis)
-        if self.lazy_path is not None:
-            out["lazy_path"] = str(self.lazy_path)
-        out["chunk_size"] = int(self.chunk_size)
         out["centered"] = bool(self.centered)
         return out
 

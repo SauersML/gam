@@ -710,8 +710,10 @@ path through a distinct `bs=`:
   decouples `ρ̂` from the range (in the `exp` gauge `ρ̂` falls one-for-one with
   `ln ℓ`, so a wide range box walks the smoothing parameter into its own bound
   for no statistical reason).
-- `pca(..., lazy_path="scores.npy")` — a smooth on the leading principal components of
-  its variables, whose scores are read from a file `chunk_size` rows at a time.
+- `pca(x1, x2, x3, basis=[[0.6, 0], [0.8, 0], [0, 1]])` is a linear function of a few
+  projections of many variables, such as their first principal components. `basis` has a row for
+  each variable and a column for each projection. The variables are centered at their means in the
+  training data unless `centered=false`. One ridge shrinks the function towards zero.
 
 `mjs` and `curv` also take `centers` or `k`.
 

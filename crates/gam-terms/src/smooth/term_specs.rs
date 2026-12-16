@@ -215,16 +215,14 @@ pub enum SmoothBasisSpec {
         spec: DuchonBasisSpec,
         input_scale: Option<crate::IsotropicScale>,
     },
+    /// A linear function of a few projections of the columns. `basis_matrix` has one row for each
+    /// column and one column for each projection.
     Pca {
         feature_cols: Vec<usize>,
         basis_matrix: Array2<f64>,
         centered: bool,
         #[serde(default)]
         center_mean: Option<Array1<f64>>,
-        #[serde(default)]
-        pca_basis_path: Option<PathBuf>,
-        #[serde(default = "default_pca_chunk_size")]
-        chunk_size: usize,
     },
     /// Tensor-product smooth built from 1D B-spline marginals.
     ///
@@ -763,10 +761,6 @@ fn column_product(data: ArrayView2<'_, f64>, cols: &[usize]) -> Result<Array1<f6
     Ok(product)
 }
 
-pub(crate) const fn default_pca_chunk_size() -> usize {
-    4096
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TermCollectionSpec {
     pub linear_terms: Vec<LinearTermSpec>,
@@ -956,10 +950,9 @@ impl SmoothBasisSpec {
             Self::Pca {
                 centered,
                 center_mean,
-                pca_basis_path,
                 ..
             } => require(&[(
-                !centered || center_mean.is_some() || pca_basis_path.is_some(),
+                !centered || center_mean.is_some(),
                 "centered Pca missing center_mean",
             )]),
             Self::MeasureJet {
@@ -5373,343 +5366,6 @@ pub struct LocalSmoothTermBuild {
     pub linear_constraints: Option<LinearInequalityConstraints>,
 }
 
-#[derive(Clone)]
-pub(crate) struct PcaScoresMemmapDesignOperator {
-    mmap: Arc<memmap2::Mmap>,
-    data_offset: usize,
-    nrows: usize,
-    ncols: usize,
-    chunk_size: usize,
-}
-
-impl PcaScoresMemmapDesignOperator {
-    fn open(path: PathBuf, chunk_size: usize) -> Result<Self, BasisError> {
-        let file = File::open(&path).map_err(|err| {
-            BasisError::InvalidInput(format!(
-                "failed to open lazy Pca .npy scores '{}': {err}",
-                path.display()
-            ))
-        })?;
-        // The .npy scores file is read-only training-cache data; this
-        // module never mutates it. The error path below converts mmap
-        // failure to a typed `BasisError::InvalidInput`.
-        // SAFETY: `memmap2::Mmap::map` requires no concurrent writers; the
-        // contract is held by this module's read-only access pattern.
-        let mmap = unsafe {
-            memmap2::Mmap::map(&file).map_err(|err| {
-                BasisError::InvalidInput(format!(
-                    "failed to memmap lazy Pca .npy scores '{}': {err}",
-                    path.display()
-                ))
-            })?
-        };
-        let (data_offset, nrows, ncols) = parse_f64_2d_npy_header(&mmap, &path)?;
-        let expected = data_offset
-            .checked_add(nrows.saturating_mul(ncols).saturating_mul(8))
-            .ok_or_else(|| {
-                BasisError::InvalidInput(format!(
-                    "lazy Pca .npy scores '{}' shape is too large",
-                    path.display()
-                ))
-            })?;
-        if mmap.len() < expected {
-            crate::bail_invalid_basis!(
-                "lazy Pca .npy scores '{}' is truncated: header expects {} bytes, file has {}",
-                path.display(),
-                expected,
-                mmap.len()
-            );
-        }
-        Ok(Self {
-            mmap: Arc::new(mmap),
-            data_offset,
-            nrows,
-            ncols,
-            chunk_size: chunk_size.max(1),
-        })
-    }
-
-    fn value(&self, row: usize, col: usize) -> f64 {
-        let offset = self.data_offset + (row * self.ncols + col) * 8;
-        let mut bytes = [0_u8; 8];
-        bytes.copy_from_slice(&self.mmap[offset..offset + 8]);
-        f64::from_le_bytes(bytes)
-    }
-
-    fn chunk_rows(&self) -> usize {
-        self.chunk_size.min(self.nrows.max(1))
-    }
-}
-
-impl LinearOperator for PcaScoresMemmapDesignOperator {
-    fn nrows(&self) -> usize {
-        self.nrows
-    }
-
-    fn ncols(&self) -> usize {
-        self.ncols
-    }
-
-    fn apply(&self, vector: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(
-            vector.len(),
-            self.ncols,
-            "lazy Pca apply vector length mismatch"
-        );
-        let mut out = Array1::<f64>::zeros(self.nrows);
-        for start in (0..self.nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(self.nrows);
-            for row in start..end {
-                let mut acc = 0.0;
-                for col in 0..self.ncols {
-                    acc += self.value(row, col) * vector[col];
-                }
-                out[row] = acc;
-            }
-        }
-        out
-    }
-
-    fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(
-            vector.len(),
-            self.nrows,
-            "lazy Pca apply_transpose vector length mismatch"
-        );
-        let mut out = Array1::<f64>::zeros(self.ncols);
-        for start in (0..self.nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(self.nrows);
-            for row in start..end {
-                let scale = vector[row];
-                if scale == 0.0 {
-                    continue;
-                }
-                for col in 0..self.ncols {
-                    out[col] += scale * self.value(row, col);
-                }
-            }
-        }
-        out
-    }
-
-    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        if weights.len() != self.nrows {
-            return Err(format!(
-                "lazy Pca diag_xtw_x weight length mismatch: weights={}, nrows={}",
-                weights.len(),
-                self.nrows
-            ));
-        }
-        FiniteSignedWeightsView::try_from_array(weights)
-            .map_err(|reason| format!("lazy Pca diag_xtw_x: {reason}"))?;
-        let mut gram = Array2::<f64>::zeros((self.ncols, self.ncols));
-        for start in (0..self.nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(self.nrows);
-            for row in start..end {
-                let w = weights[row];
-                if w == 0.0 {
-                    continue;
-                }
-                for a in 0..self.ncols {
-                    let xa = self.value(row, a);
-                    if xa == 0.0 {
-                        continue;
-                    }
-                    for b in a..self.ncols {
-                        gram[[a, b]] += w * xa * self.value(row, b);
-                    }
-                }
-            }
-        }
-        for a in 0..self.ncols {
-            for b in 0..a {
-                gram[[a, b]] = gram[[b, a]];
-            }
-        }
-        Ok(gram)
-    }
-
-    fn apply_weighted_normal(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-        vector: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-        ridge: f64,
-    ) -> Array1<f64> {
-        assert_eq!(
-            weights.len(),
-            self.nrows,
-            "lazy Pca weighted-normal weight mismatch"
-        );
-        assert_eq!(
-            vector.len(),
-            self.ncols,
-            "lazy Pca weighted-normal vector mismatch"
-        );
-        let weights = weights.view();
-        let mut out = Array1::<f64>::zeros(self.ncols);
-        for start in (0..self.nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(self.nrows);
-            for row in start..end {
-                let w = weights[row];
-                if w == 0.0 {
-                    continue;
-                }
-                let mut row_dot = 0.0;
-                for col in 0..self.ncols {
-                    row_dot += self.value(row, col) * vector[col];
-                }
-                if row_dot == 0.0 {
-                    continue;
-                }
-                let scaled = w * row_dot;
-                for col in 0..self.ncols {
-                    out[col] += scaled * self.value(row, col);
-                }
-            }
-        }
-        if let Some(pen) = penalty {
-            out += &pen.dot(vector);
-        }
-        if ridge > 0.0 {
-            out += &vector.mapv(|x| ridge * x);
-        }
-        out
-    }
-}
-
-impl DenseDesignOperator for PcaScoresMemmapDesignOperator {
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if weights.len() != self.nrows || y.len() != self.nrows {
-            return Err(format!(
-                "lazy Pca compute_xtwy dimension mismatch: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                self.nrows
-            ));
-        }
-        FiniteSignedWeightsView::try_from_array(weights)
-            .map_err(|reason| format!("lazy Pca compute_xtwy: {reason}"))?;
-        let mut out = Array1::<f64>::zeros(self.ncols);
-        for start in (0..self.nrows).step_by(self.chunk_rows()) {
-            let end = (start + self.chunk_rows()).min(self.nrows);
-            for row in start..end {
-                let scale = weights[row] * y[row];
-                if scale == 0.0 {
-                    continue;
-                }
-                for col in 0..self.ncols {
-                    out[col] += scale * self.value(row, col);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn row_chunk_into(
-        &self,
-        rows: Range<usize>,
-        mut out: ArrayViewMut2<'_, f64>,
-    ) -> Result<(), MatrixMaterializationError> {
-        if rows.end > self.nrows || rows.start > rows.end {
-            return Err(MatrixMaterializationError::MissingRowChunk {
-                context: "lazy Pca row range out of bounds",
-            });
-        }
-        if out.nrows() != rows.end - rows.start || out.ncols() != self.ncols {
-            return Err(MatrixMaterializationError::MissingRowChunk {
-                context: "lazy Pca row_chunk_into shape mismatch",
-            });
-        }
-        for (local, row) in (rows.start..rows.end).enumerate() {
-            for col in 0..self.ncols {
-                out[[local, col]] = self.value(row, col);
-            }
-        }
-        Ok(())
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.nrows, self.ncols));
-        self.row_chunk_into(0..self.nrows, out.view_mut())
-            .expect("lazy Pca full materialization failed");
-        out
-    }
-}
-
-pub(crate) fn parse_f64_2d_npy_header(
-    bytes: &[u8],
-    path: &PathBuf,
-) -> Result<(usize, usize, usize), BasisError> {
-    let mut reader = std::io::Cursor::new(bytes);
-    let header = npyz::NpyHeader::from_reader(&mut reader).map_err(|err| {
-        BasisError::InvalidInput(format!(
-            "lazy Pca scores '{}' has an invalid .npy header: {err}",
-            path.display()
-        ))
-    })?;
-    let is_little_endian_f64 = matches!(
-        header.dtype(),
-        npyz::DType::Plain(ref dtype)
-            if dtype.type_char() == npyz::TypeChar::Float
-                && dtype.size_field() == 8
-                && dtype.endianness() == npyz::Endianness::Little
-    );
-    if !is_little_endian_f64 {
-        crate::bail_invalid_basis!(
-            "lazy Pca scores '{}' must be scalar little-endian float64 .npy, got {}",
-            path.display(),
-            header.dtype().descr()
-        );
-    }
-    if header.order() != npyz::Order::C {
-        crate::bail_invalid_basis!(
-            "lazy Pca scores '{}' must be C-contiguous, not Fortran-ordered",
-            path.display()
-        );
-    }
-    if header.shape().len() != 2 {
-        crate::bail_invalid_basis!(
-            "lazy Pca scores '{}' must have shape (N, K), got {:?}",
-            path.display(),
-            header.shape()
-        );
-    }
-    let nrows = usize::try_from(header.shape()[0]).map_err(|_| {
-        BasisError::InvalidInput(format!(
-            "lazy Pca scores '{}' row count {} exceeds this platform's address space",
-            path.display(),
-            header.shape()[0]
-        ))
-    })?;
-    let ncols = usize::try_from(header.shape()[1]).map_err(|_| {
-        BasisError::InvalidInput(format!(
-            "lazy Pca scores '{}' column count {} exceeds this platform's address space",
-            path.display(),
-            header.shape()[1]
-        ))
-    })?;
-    let data_offset = usize::try_from(reader.position()).map_err(|_| {
-        BasisError::InvalidInput(format!(
-            "lazy Pca scores '{}' header offset exceeds this platform's address space",
-            path.display()
-        ))
-    })?;
-    Ok((data_offset, nrows, ncols))
-}
-
-pub(crate) fn pca_center_mean(x: ArrayView2<'_, f64>) -> Result<Array1<f64>, BasisError> {
-    if x.nrows() == 0 {
-        crate::bail_invalid_basis!("Pca basis requires at least one row to compute center mean");
-    }
-    let mut mean = Array1::<f64>::zeros(x.ncols());
-    for row in x.rows() {
-        mean += &row;
-    }
-    mean.mapv_inplace(|v| v / x.nrows() as f64);
-    Ok(mean)
-}
-
 /// Build the empirical final-function mass penalty from the raw score Gram.
 ///
 /// For the realized PCA score design `Z`, the quadratic form is
@@ -5753,9 +5409,8 @@ fn pca_function_mass_penalty(
 
     // Rank of the realized score design, read off the Gram's spectrum against
     // the Gram's own resolution. `G = ZᵀZ` is accumulated over `n_rows` rows,
-    // each entry product rounding at most twice (the streamed operator forms
-    // `x·w·x`), so its formation error is bounded in spectral norm by
-    // `γ_{n+1}·tr G` ([`gam_linalg::roundoff::weighted_gram_assembly_band`]);
+    // so its formation error is bounded in spectral norm by
+    // `γ_n·tr G` ([`gam_linalg::roundoff::weighted_gram_assembly_band`]);
     // the eigensolver adds its own `k·ε·λ_max`. An eigenvalue inside that band
     // is not resolved from zero: an exactly dependent score column lands there.
     //
@@ -5769,7 +5424,7 @@ fn pca_function_mass_penalty(
         .map_err(BasisError::LinalgError)?;
     let eigenvalues = eigenvalues.to_vec();
     let trace: f64 = raw_score_gram.diag().iter().sum();
-    let formation_band = gam_linalg::roundoff::weighted_gram_assembly_band(n_rows, 2, trace);
+    let formation_band = gam_linalg::roundoff::weighted_gram_assembly_band(n_rows, 1, trace);
     let rank = gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, formation_band);
     if rank != k {
         // Name the columns the pivoted order places last: the pivot sequence
@@ -5791,61 +5446,17 @@ fn pca_function_mass_penalty(
     Ok(raw_score_gram)
 }
 
+/// The columns of `basis_matrix` applied to the variables, less the means of the training rows
+/// when `centered`. The penalty is the mean square of the function on the data, and is left out
+/// of a build that needs only the design.
 pub fn build_pca_smooth_basis(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
     basis_matrix: &Array2<f64>,
     centered: bool,
     center_mean: Option<&Array1<f64>>,
-    pca_basis_path: Option<&PathBuf>,
-    chunk_size: usize,
+    realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
-    if data.nrows() == 0 {
-        crate::bail_invalid_basis!("Pca basis requires at least one data row");
-    }
-
-    if let Some(path) = pca_basis_path {
-        let op = PcaScoresMemmapDesignOperator::open(path.clone(), chunk_size)?;
-        if op.nrows != data.nrows() {
-            crate::bail_dim_basis!(
-                "lazy Pca scores row mismatch: .npy has {}, data has {}",
-                op.nrows,
-                data.nrows()
-            );
-        }
-        // The out-of-core scores are already the realized final-function
-        // design. Stream Z^T Z without materializing its n-by-k rows.
-        let raw_score_gram = op
-            .diag_xtw_x(&Array1::<f64>::ones(op.nrows))
-            .map_err(|err| {
-                BasisError::InvalidInput(format!(
-                    "lazy Pca function-mass Gram construction failed: {err}"
-                ))
-            })?;
-        let penalty = pca_function_mass_penalty(raw_score_gram, op.nrows)?;
-        let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-            matrix: ConstructiveQuadratic::try_from_dense_psd(
-                penalty,
-                "lazy PCA function-mass penalty",
-            )?,
-            source: PenaltySource::OperatorMass,
-            normalization_scale: 1.0,
-        }])?;
-        return Ok(BasisBuildResult {
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))),
-            affine_offset: None,
-            active_penalties: filtered.active,
-            dropped_penalties: filtered.dropped,
-            metadata: BasisMetadata::Pca {
-                feature_cols: feature_cols.to_vec(),
-                basis_matrix: basis_matrix.clone(),
-                centered,
-                center_mean: center_mean.cloned(),
-                pca_basis_path: Some(path.clone()),
-                chunk_size: chunk_size.max(1),
-            },
-        });
-    }
     if basis_matrix.nrows() != feature_cols.len() {
         crate::bail_dim_basis!(
             "Pca basis row mismatch: basis rows={}, feature columns={}",
@@ -5854,27 +5465,27 @@ pub fn build_pca_smooth_basis(
         );
     }
     let mut x = select_columns(data, feature_cols)?;
-    let mean = if centered {
-        match center_mean {
-            Some(mean) => mean.clone(),
-            None => pca_center_mean(x.view())?,
-        }
-    } else {
-        Array1::<f64>::zeros(feature_cols.len())
+    let mean = match (centered, center_mean) {
+        (false, _) => None,
+        (true, Some(mean)) => Some(mean.clone()),
+        (true, None) => x.mean_axis(Axis(0)),
     };
-    if centered {
-        for mut row in x.rows_mut() {
-            row -= &mean;
-        }
+    if let Some(mean) = &mean {
+        x -= mean;
     }
     let design = fast_ab(&x, basis_matrix);
-    let raw_score_gram = gam_linalg::faer_ndarray::fast_ata(&design);
-    let penalty = pca_function_mass_penalty(raw_score_gram, design.nrows())?;
-    let filtered = filter_penalty_candidates(vec![PenaltyCandidate {
-        matrix: ConstructiveQuadratic::try_from_dense_psd(penalty, "PCA function-mass penalty")?,
-        source: PenaltySource::OperatorMass,
-        normalization_scale: 1.0,
-    }])?;
+    let candidates = if realize_penalties {
+        let raw_score_gram = gam_linalg::faer_ndarray::fast_ata(&design);
+        let penalty = pca_function_mass_penalty(raw_score_gram, design.nrows())?;
+        vec![PenaltyCandidate {
+            matrix: ConstructiveQuadratic::try_from_dense_psd(penalty, "PCA function-mass penalty")?,
+            source: PenaltySource::OperatorMass,
+            normalization_scale: 1.0,
+        }]
+    } else {
+        Vec::new()
+    };
+    let filtered = filter_penalty_candidates(candidates)?;
     Ok(BasisBuildResult {
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
         affine_offset: None,
@@ -5884,9 +5495,7 @@ pub fn build_pca_smooth_basis(
             feature_cols: feature_cols.to_vec(),
             basis_matrix: basis_matrix.clone(),
             centered,
-            center_mean: centered.then_some(mean),
-            pca_basis_path: None,
-            chunk_size: chunk_size.max(1),
+            center_mean: mean,
         },
     })
 }
@@ -6602,8 +6211,6 @@ pub(crate) fn build_single_local_smooth_term_for(
             basis_matrix,
             centered,
             center_mean,
-            pca_basis_path,
-            chunk_size,
         } => {
             build_pca_smooth_basis(
                 data,
@@ -6611,8 +6218,7 @@ pub(crate) fn build_single_local_smooth_term_for(
                 basis_matrix,
                 *centered,
                 center_mean.as_ref(),
-                pca_basis_path.as_ref(),
-                *chunk_size,
+                realize_penalties,
             )?
         }
         SmoothBasisSpec::TensorBSpline { feature_cols, spec } => {

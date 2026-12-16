@@ -4,10 +4,6 @@
 //! and picks a size where the formula gives none. A size nobody chose is marked so,
 //! and the fit may then refine it.
 
-use std::path::PathBuf;
-
-use ndarray::Array2;
-
 use super::periodicity::{declares_a_wrap, parse_wraps};
 use super::*;
 use crate::basis::{
@@ -75,14 +71,11 @@ pub(super) const DUCHON_SMOOTH_OPTION_KEYS: &[&str] = &[
     "periodic", "period", "scale_dims",
 ];
 
-const PCA_SMOOTH_OPTION_KEYS: &[&str] = &["bs", "k", "lazy_path", "chunk_size", "centered"];
+const PCA_SMOOTH_OPTION_KEYS: &[&str] = &["bs", "basis", "centered"];
 
 /// The `lmax=` of a truncated Sobolev kernel, whose upper end is compiled into the
 /// device kernel.
 const SPHERE_TRUNCATION_LMAX_RANGE: std::ops::RangeInclusive<usize> = 5..=200;
-
-/// Rows of a `pca()` smooth read from its file at a time.
-const DEFAULT_PCA_CHUNK_SIZE: usize = 4096;
 
 /// The basis of a smooth: the one `bs=` names, else a P-spline of one variable and a
 /// thin plate of several.
@@ -1058,24 +1051,27 @@ impl Smooth<'_> {
         })
     }
 
-    /// Scores on principal components, read from a file in blocks of rows.
+    /// A linear function of a few projections of the variables, one for each column of `basis=`.
     fn pca(&self) -> Result<SmoothBasisSpec, String> {
         let options = self.options;
         validate_known_options("pca", options, PCA_SMOOTH_OPTION_KEYS)?;
-        let Some(path) = options.get("lazy_path") else {
-            return Err(TermBuilderError::incompatible_config(
-                "pca() needs the file of its scores, lazy_path=<path>",
-            )
-            .to_string());
-        };
-        let k = option_usize(options, "k")?.unwrap_or(0);
+        let refuse = |what: String| TermBuilderError::incompatible_config(what).to_string();
+        let rows = options.get("basis").ok_or_else(|| {
+            refuse("pca() needs its projections as basis=[[...], ...], a row per variable".into())
+        })?;
+        let basis_matrix = parse_number_rows("basis", rows)?;
+        if basis_matrix.nrows() != self.dim() {
+            return Err(refuse(format!(
+                "basis= of pca() has {} rows and the term {} variables; it needs a row per variable",
+                basis_matrix.nrows(),
+                self.dim()
+            )));
+        }
         Ok(SmoothBasisSpec::Pca {
             feature_cols: self.cols.to_vec(),
-            basis_matrix: Array2::<f64>::zeros((self.dim(), k)),
+            basis_matrix,
             centered: option_bool(options, "centered")?.unwrap_or(true),
             center_mean: None,
-            pca_basis_path: Some(PathBuf::from(strip_quotes(path))),
-            chunk_size: option_usize(options, "chunk_size")?.unwrap_or(DEFAULT_PCA_CHUNK_SIZE),
         })
     }
 }

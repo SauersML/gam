@@ -13,7 +13,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ndarray::{Array1, Array2, ArrayView2};
@@ -114,10 +113,7 @@ pub enum LatentBasisKind {
     },
     Pca {
         basis_matrix: Array2<f64>,
-        centered: bool,
-        center_mean_fingerprint: Option<u64>,
-        pca_basis_path: Option<PathBuf>,
-        chunk_size: usize,
+        center_mean: Option<Array1<f64>>,
     },
 }
 
@@ -248,35 +244,12 @@ impl LatentBasisKind {
                     hasher.write_f64_array1(axis_knots);
                 }
             }
-            Self::Pca {
-                basis_matrix,
-                centered,
-                center_mean_fingerprint,
-                pca_basis_path,
-                chunk_size,
-            } => {
+            Self::Pca { basis_matrix, center_mean } => {
                 hasher.write_usize(5);
-                hasher.write_u8(*centered as u8);
-                if let Some(fp) = center_mean_fingerprint {
-                    hasher.write_u64(*fp);
+                hasher.write_u8(u8::from(center_mean.is_some()));
+                if let Some(mean) = center_mean {
+                    hasher.write_f64_array1(mean);
                 }
-                if let Some(path) = pca_basis_path {
-                    hasher.write_u8(1);
-                    hasher.write_bytes(path.to_string_lossy().as_bytes());
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        hasher.write_u64(meta.len());
-                        if let Ok(modified) = meta.modified()
-                            && let Ok(elapsed) =
-                                modified.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                        {
-                            hasher.write_u64(elapsed.as_secs());
-                            hasher.write_u64(elapsed.subsec_nanos() as u64);
-                        }
-                    }
-                } else {
-                    hasher.write_u8(0);
-                }
-                hasher.write_usize(*chunk_size);
                 hasher.write_usize(basis_matrix.nrows());
                 hasher.write_usize(basis_matrix.ncols());
                 hasher.write_f64_array2(basis_matrix);
@@ -284,15 +257,6 @@ impl LatentBasisKind {
         }
         hasher.finalize()
     }
-}
-
-pub fn pca_center_mean_fingerprint(mean: &Array1<f64>) -> u64 {
-    let mut hasher = Fingerprinter::new();
-    hasher.write_usize(mean.len());
-    for &value in mean.iter() {
-        hasher.write_f64(value);
-    }
-    hasher.finish_u64()
 }
 
 fn matern_nu_signature(nu: MaternNu) -> usize {

@@ -95,9 +95,8 @@ fn basis_has_frozen_identifiability(basis: &SmoothBasisSpec) -> bool {
         SmoothBasisSpec::Pca {
             centered,
             center_mean,
-            pca_basis_path,
             ..
-        } => !*centered || center_mean.is_some() || pca_basis_path.is_some(),
+        } => !*centered || center_mean.is_some(),
         SmoothBasisSpec::TensorBSpline { spec, .. } => matches!(
             spec.identifiability,
             TensorBSplineIdentifiability::FrozenTransform { .. }

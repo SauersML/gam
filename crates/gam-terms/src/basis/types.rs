@@ -1602,8 +1602,6 @@ pub enum BasisMetadata {
         basis_matrix: Array2<f64>,
         centered: bool,
         center_mean: Option<Array1<f64>>,
-        pca_basis_path: Option<std::path::PathBuf>,
-        chunk_size: usize,
     },
     TensorBSpline {
         feature_cols: Vec<usize>,

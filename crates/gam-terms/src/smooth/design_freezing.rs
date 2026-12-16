@@ -381,16 +381,12 @@ fn freeze_smooth_basis_from_metadata(
                 basis_matrix,
                 centered,
                 center_mean,
-                pca_basis_path,
-                chunk_size,
             },
             BasisMetadata::Pca {
                 feature_cols: fitted_cols,
                 basis_matrix: fitted_basis,
                 centered: fitted_centered,
                 center_mean: fitted_mean,
-                pca_basis_path: fitted_path,
-                chunk_size: fitted_chunk_size,
             },
         ) => {
             // With the mean of the training rows, which a rebuild must not take from its own (#2627).
@@ -398,8 +394,6 @@ fn freeze_smooth_basis_from_metadata(
             basis_matrix.clone_from(fitted_basis);
             *centered = *fitted_centered;
             center_mean.clone_from(fitted_mean);
-            pca_basis_path.clone_from(fitted_path);
-            *chunk_size = *fitted_chunk_size;
         }
         _ => {
             crate::bail_invalid_estim!(

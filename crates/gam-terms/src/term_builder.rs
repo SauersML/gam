@@ -9,7 +9,7 @@ mod periodicity;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ndarray::{ArrayView1, ArrayView2};
+use ndarray::{Array2, ArrayView1, ArrayView2};
 
 use crate::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
@@ -954,6 +954,24 @@ fn parse_numeric_expr(raw: &str) -> Result<f64, String> {
         };
     }
     Ok(product)
+}
+
+/// A matrix written as the list of its rows, such as `[[0, 1], [2, 3]]`.
+fn parse_number_rows(key: &str, raw: &str) -> Result<Array2<f64>, String> {
+    let number = |text: &str| parse_numeric_expr(text).ok().filter(|value| value.is_finite());
+    let row = |text: &str| -> Option<Vec<f64>> { option_list(text)?.into_iter().map(number).collect() };
+    let rows: Option<Vec<Vec<f64>>> =
+        option_list(raw).and_then(|rows| rows.into_iter().map(row).collect());
+    let width = rows.as_ref().and_then(|rows| rows.first()).map_or(0, Vec::len);
+    match rows {
+        Some(rows) if width > 0 && rows.iter().all(|row| row.len() == width) => {
+            Ok(Array2::from_shape_fn((rows.len(), width), |(i, j)| rows[i][j]))
+        }
+        _ => Err(TermBuilderError::invalid_option(format!(
+            "{key}= must be a list with one list of numbers per row, such as [[0, 1], [2, 3]]"
+        ))
+        .to_string()),
+    }
 }
 
 /// The value named by `key=`, one of the `choices` this smooth has for it.

@@ -27,17 +27,14 @@ use gam_problem::EstimationError;
 use gam_linalg::faer_ndarray::fast_ab;
 
 use gam_linalg::matrix::{
-    BlockDesignOperator, DenseDesignOperator, DesignBlock, DesignMatrix, FiniteSignedWeightsView,
-    LinearOperator, TensorProductDesignOperator,
+    BlockDesignOperator, DesignBlock, DesignMatrix, LinearOperator, TensorProductDesignOperator,
 };
 
 use gam_problem::LinearInequalityConstraints;
 
-use gam_runtime::resource::MatrixMaterializationError;
-
 use faer::sparse::{SparseColMat, Triplet};
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,11 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use std::f64;
 
-use std::fs::File;
-
 use std::ops::Range;
-
-use std::path::PathBuf;
 
 use std::sync::Arc;
 

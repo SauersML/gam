@@ -30,7 +30,6 @@
 use ndarray::{Array1, Array2};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 use crate::basis::{
     BSplineBasisSpec, BSplineKnotSpec, CenterStrategy, ConstantCurvatureBasisSpec, DuchonBasisSpec,
@@ -1013,8 +1012,6 @@ fn apply_pca(
         feature_cols,
         basis_matrix,
         centered,
-        pca_basis_path,
-        chunk_size,
         ..
     } = basis
     else {
@@ -1043,8 +1040,6 @@ fn apply_pca(
             }
         }
         *basis_matrix = parsed;
-        // An explicit dense basis overrides any lazy memmap path.
-        *pca_basis_path = None;
     } else if let Some(k) = descriptor_u64(descriptor, "K", symbol)? {
         if k as usize != basis_matrix.ncols() {
             return Err(format!(
@@ -1055,13 +1050,6 @@ fn apply_pca(
         }
     }
 
-    if let Some(lazy_val) = descriptor.get("lazy_path") {
-        let path = lazy_val.as_str().ok_or_else(|| {
-            format!("smooths[{symbol:?}].lazy_path must be a string filesystem path")
-        })?;
-        *pca_basis_path = Some(PathBuf::from(path));
-    }
-
     if let Some(c) = descriptor_bool(descriptor, "centered", symbol)? {
         *centered = c;
     }
@@ -1070,10 +1058,6 @@ fn apply_pca(
         return Err(format!(
             "smooths[{symbol:?}].smooth_penalty is not a Pca option: REML selects the strength of the function-mass penalty"
         ));
-    }
-
-    if let Some(cs) = descriptor_u64(descriptor, "chunk_size", symbol)? {
-        *chunk_size = (cs as usize).max(1);
     }
 
     Ok(())
@@ -1950,39 +1934,29 @@ mod tests {
     }
 
     #[test]
-    fn pca_basis_sets_matrix_and_clears_lazy_path() {
+    fn pca_basis_sets_the_projections() {
         // PCA over two feature columns; basis must have 2 rows.
         let mut basis = SmoothBasisSpec::Pca {
             feature_cols: vec![0, 1],
             basis_matrix: Array2::<f64>::zeros((2, 1)),
             centered: true,
             center_mean: None,
-            pca_basis_path: Some(PathBuf::from("/tmp/scores.npy")),
-            chunk_size: 4096,
         };
         let descriptor = obj(json!({
             "kind": "pca",
             "basis": [[1.0, 0.0, 2.0], [0.0, 1.0, 3.0]],
             "K": 3,
             "centered": false,
-            "chunk_size": 0,
         }));
         apply_pca(&mut basis, &descriptor, "x").unwrap();
         match basis {
             SmoothBasisSpec::Pca {
                 basis_matrix,
                 centered,
-                pca_basis_path,
-                chunk_size,
                 ..
             } => {
                 assert_eq!(basis_matrix.shape(), &[2, 3]);
                 assert!(!centered);
-                assert!(
-                    pca_basis_path.is_none(),
-                    "explicit basis must clear lazy path"
-                );
-                assert_eq!(chunk_size, 1, "chunk_size 0 must clamp to 1");
             }
             other => panic!("expected Pca, got {other:?}"),
         }
@@ -1995,8 +1969,6 @@ mod tests {
             basis_matrix: Array2::<f64>::zeros((3, 1)),
             centered: true,
             center_mean: None,
-            pca_basis_path: None,
-            chunk_size: 4096,
         };
         // 2 rows but 3 feature columns.
         let descriptor = obj(json!({"kind": "pca", "basis": [[1.0], [2.0]]}));
@@ -2012,8 +1984,6 @@ mod tests {
             basis_matrix: Array2::<f64>::zeros((2, 4)),
             centered: true,
             center_mean: None,
-            pca_basis_path: None,
-            chunk_size: 4096,
         };
         let err = apply_pca(&mut basis, &obj(json!({"kind": "pca", "K": 7})), "x")
             .expect_err("K must match built basis column count");

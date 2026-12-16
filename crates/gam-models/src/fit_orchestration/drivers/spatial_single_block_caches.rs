@@ -595,33 +595,11 @@ impl SingleBlockLatentCoordDesignCache {
             }),
             (
                 SmoothBasisSpec::Pca { .. },
-                BasisMetadata::Pca {
-                    basis_matrix,
-                    centered,
-                    center_mean,
-                    pca_basis_path,
-                    chunk_size,
-                    ..
-                },
-            ) => {
-                let center_mean_fingerprint = if *centered && pca_basis_path.is_none() {
-                    let mean = center_mean.as_ref().ok_or_else(|| {
-                        SmoothError::invalid_config(
-                            "latent-coordinate Pca cache key requires center_mean when centered",
-                        )
-                    })?;
-                    Some(gam_solve::latent_cache::pca_center_mean_fingerprint(mean))
-                } else {
-                    None
-                };
-                Ok(gam_solve::latent_cache::LatentBasisKind::Pca {
-                    basis_matrix: basis_matrix.clone(),
-                    centered: *centered,
-                    center_mean_fingerprint,
-                    pca_basis_path: pca_basis_path.clone(),
-                    chunk_size: *chunk_size,
-                })
-            }
+                BasisMetadata::Pca { basis_matrix, center_mean, .. },
+            ) => Ok(gam_solve::latent_cache::LatentBasisKind::Pca {
+                basis_matrix: basis_matrix.clone(),
+                center_mean: center_mean.clone(),
+            }),
             _ => Err(SmoothError::invalid_config(
                 "latent-coordinate design cache could not key the realized latent smooth basis"
                     .to_string(),

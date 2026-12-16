@@ -649,10 +649,8 @@ mod tensor_function_space_runtime_tests {
 
 #[cfg(test)]
 mod pca_function_mass_tests {
-    use super::{PenaltySource, build_pca_smooth_basis, parse_f64_2d_npy_header};
+    use super::{PenaltySource, build_pca_smooth_basis};
     use ndarray::{Array1, Array2, array};
-    use std::io::Write;
-    use std::path::PathBuf;
 
     fn quadratic_form(matrix: &Array2<f64>, coefficients: &Array1<f64>) -> f64 {
         coefficients.dot(&matrix.dot(coefficients))
@@ -666,80 +664,11 @@ mod pca_function_mass_tests {
         );
     }
 
-    fn write_f64_npy(scores: &Array2<f64>) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "gam_terms_pca_function_mass_{}.npy",
-            std::process::id()
-        ));
-        let mut header = format!(
-            "{{'descr': '<f8', 'fortran_order': False, 'shape': ({}, {}), }}",
-            scores.nrows(),
-            scores.ncols()
-        );
-        while (10 + header.len() + 1) % 16 != 0 {
-            header.push(' ');
-        }
-        header.push('\n');
-        let header_len = u16::try_from(header.len()).expect("test .npy header fits u16");
-
-        let mut file = std::fs::File::create(&path).expect("create test .npy");
-        file.write_all(b"\x93NUMPY").expect("write .npy magic");
-        file.write_all(&[1, 0]).expect("write .npy version");
-        file.write_all(&header_len.to_le_bytes())
-            .expect("write .npy header length");
-        file.write_all(header.as_bytes())
-            .expect("write .npy header");
-        for &value in scores {
-            file.write_all(&value.to_le_bytes())
-                .expect("write .npy score");
-        }
-        path
-    }
-
-    fn npy_v1_bytes(mut header: String) -> Vec<u8> {
-        while (10 + header.len() + 1) % 16 != 0 {
-            header.push(' ');
-        }
-        header.push('\n');
-        let header_len = u16::try_from(header.len()).expect("test header fits v1");
-        let mut bytes = b"\x93NUMPY".to_vec();
-        bytes.extend_from_slice(&[1, 0]);
-        bytes.extend_from_slice(&header_len.to_le_bytes());
-        bytes.extend_from_slice(header.as_bytes());
-        bytes
-    }
-
-    #[test]
-    fn npy_header_parser_uses_exact_ast_fields_2293() {
-        let path = PathBuf::from("scores.npy");
-        let bytes = npy_v1_bytes(
-            "{'shape':(3, 2), 'note':'True', 'descr':'<f8', 'fortran_order':False,}".to_string(),
-        );
-        let (offset, rows, cols) =
-            parse_f64_2d_npy_header(&bytes, &path).expect("valid reordered header");
-        assert_eq!((rows, cols), (3, 2));
-        assert_eq!(offset, bytes.len());
-
-        for header in [
-            "{'descr':'<f8','fortran_order':True,'shape':(3,2),}",
-            "{'descr':'>f8','fortran_order':False,'shape':(3,2),}",
-            "{'descr':'<f8','shape':(3,2),}",
-            "{'descr':'<f8','fortran_order':'False','shape':(3,2),}",
-            "{'descr':'<f8','fortran_order':False,'shape':(6,),}",
-        ] {
-            let invalid = npy_v1_bytes(header.to_string());
-            assert!(
-                parse_f64_2d_npy_header(&invalid, &path).is_err(),
-                "{header}"
-            );
-        }
-    }
-
     #[test]
     fn pca_penalty_quadratic_equals_empirical_fitted_function_norm() {
         let data = array![[1.0, 2.0], [-1.0, 0.5], [2.0, -0.5], [0.25, -1.5]];
         let basis = array![[1.0, 0.5], [-0.25, 2.0]];
-        let built = build_pca_smooth_basis(data.view(), &[0, 1], &basis, false, None, None, 2)
+        let built = build_pca_smooth_basis(data.view(), &[0, 1], &basis, false, None, true)
             .expect("full-rank PCA basis");
         let coefficients = array![0.7, -1.2];
         let design = built.design.to_dense();
@@ -765,10 +694,10 @@ mod pca_function_mass_tests {
         // transform * transformed_coefficients == base_coefficients.
         let transformed_coefficients = array![1.5, -4.4];
 
-        let base = build_pca_smooth_basis(scores.view(), &[0, 1], &identity, false, None, None, 2)
+        let base = build_pca_smooth_basis(scores.view(), &[0, 1], &identity, false, None, true)
             .expect("base PCA chart");
         let transformed =
-            build_pca_smooth_basis(scores.view(), &[0, 1], &transform, false, None, None, 2)
+            build_pca_smooth_basis(scores.view(), &[0, 1], &transform, false, None, true)
                 .expect("reparameterized PCA chart");
 
         let fitted_base = base.design.to_dense().dot(&base_coefficients);
@@ -794,8 +723,7 @@ mod pca_function_mass_tests {
             &Array2::<f64>::eye(2),
             false,
             None,
-            None,
-            2,
+            true,
         );
         let err = result.err().expect("zero score column must be rejected");
         let message = err.to_string();
@@ -832,7 +760,7 @@ mod pca_function_mass_tests {
             let data = Array2::from_shape_fn((rows, 2), |_| uniform());
             for (label, basis) in [("duplicated", &duplicated), ("summed", &summed)] {
                 let result =
-                    build_pca_smooth_basis(data.view(), &[0, 1], basis, false, None, None, 16);
+                    build_pca_smooth_basis(data.view(), &[0, 1], basis, false, None, true);
                 let err = result.err().unwrap_or_else(|| {
                     panic!("{label} component in dataset {dataset} must be rejected")
                 });
@@ -842,50 +770,6 @@ mod pca_function_mass_tests {
                     "{label} dataset {dataset}: unexpected error: {message}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn lazy_and_dense_pca_function_mass_penalties_match() {
-        let scores = array![[1.0, 2.0], [-1.0, 0.5], [2.0, -0.5], [0.25, -1.5]];
-        let path = write_f64_npy(&scores);
-        let dense = build_pca_smooth_basis(
-            scores.view(),
-            &[0, 1],
-            &Array2::<f64>::eye(2),
-            false,
-            None,
-            None,
-            2,
-        )
-        .expect("dense PCA basis");
-        let lazy_data = Array2::<f64>::zeros((scores.nrows(), 0));
-        let lazy = build_pca_smooth_basis(
-            lazy_data.view(),
-            &[],
-            &Array2::<f64>::zeros((0, scores.ncols())),
-            false,
-            None,
-            Some(&path),
-            2,
-        )
-        .expect("lazy PCA basis");
-        std::fs::remove_file(&path).expect("remove test .npy");
-
-        for (&left, &right) in dense.active_penalties[0]
-            .matrix
-            .iter()
-            .zip(lazy.active_penalties[0].matrix.iter())
-        {
-            assert_close(left, right);
-        }
-        for (&left, &right) in dense
-            .design
-            .to_dense()
-            .iter()
-            .zip(lazy.design.to_dense().iter())
-        {
-            assert_close(left, right);
         }
     }
 }
