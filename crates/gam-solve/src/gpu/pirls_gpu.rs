@@ -67,7 +67,6 @@ pub struct SigmaPirlsGpuWorkspace {
     pub(crate) potrf_info_dev: cudarc::driver::CudaSlice<i32>,
     /// Deferred POTRS info scalar. Mirrors the POTRF discipline.
     pub(crate) potrs_info_dev: cudarc::driver::CudaSlice<i32>,
-    pub(crate) n: usize,
     pub(crate) p: usize,
 }
 
@@ -306,7 +305,6 @@ pub(crate) mod cuda {
                 potrf_lwork,
                 potrf_info_dev,
                 potrs_info_dev,
-                n,
                 p,
             })
         }

@@ -293,7 +293,7 @@ pub enum FitResult {
     /// `SplineScanFit` via `assemble_spline_scan_payload`.
     SplineScan(gam_solve::spline_scan::SplineScanFit),
     /// O(n log n) multiresolution residual-cascade smooth (#1032). UNLIKE the
-    /// 1-D scan, the cascade is NOT the same posterior as the Duchon/Matérn term
+    /// 1-D scan, the cascade is NOT the same posterior as the Matérn term
     /// it stands in for (a different finite basis — the multilevel Wendland
     /// frame), so it is never a silent swap: this variant is produced only when
     /// the structural detector [`residual_cascade_fast_path`] fires on an

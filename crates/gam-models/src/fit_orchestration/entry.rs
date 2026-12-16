@@ -3014,7 +3014,7 @@ fn fit_materialized_once_with_notes(
             });
         }
         // O(n log n) multiresolution residual-cascade fast path (#1032): a
-        // scattered low-d Gaussian-identity Duchon/Matérn smooth past the
+        // scattered low-d Gaussian-identity Matérn smooth past the
         // dense-kernel cliff. UNLIKE the scan, the cascade is a DIFFERENT
         // posterior from the dense radial term, so it only ever fires as an
         // explicit alternative estimator on the exact structural signature
@@ -4159,7 +4159,7 @@ fn dense_radial_design_bytes(n: usize, centers: usize) -> usize {
         .saturating_mul(std::mem::size_of::<f64>())
 }
 
-/// Map a Duchon/Matérn smoothness order onto the cascade's Sobolev order,
+/// Map a Matérn smoothness order onto the cascade's Sobolev order,
 /// clamped into the Wendland-(3,1) native window `(d/2, (d+3)/2]` (issue
 /// caveat 1: the multilevel frame can only represent up to `H^{(d+3)/2}`).
 fn cascade_sobolev_order(requested: f64, d: usize) -> f64 {
@@ -4202,10 +4202,12 @@ pub struct ResidualCascadeSignature {
 ///   hyperprior machinery is engaged;
 /// - the model is exactly one smooth term — no linear terms, no random
 ///   effects, no by-variables;
-/// - that smooth is a scattered radial spatial smooth (`Duchon` or `Matern`)
-///   over `d ∈ {2, 3}` coordinates with no shape constraint, no periodic axis
-///   and no per-axis anisotropy (the cascade's open unit metric represents
-///   neither);
+/// - that smooth is a scattered Matérn smooth over `d ∈ {2, 3}` coordinates
+///   with no shape constraint, no periodic axis and no per-axis anisotropy (the
+///   cascade's open unit metric represents neither). A Duchon smooth stays on
+///   the dense route, which has no length scale to search and is faster and
+///   closer to the truth past the cliff: at n = 525,000 in 2-D it took 14 s
+///   against 50 s, and in 3-D it fits where the cascade refuses;
 /// - the offset is identically zero, every weight is finite and positive, and
 ///   every coordinate and response value is finite.
 ///
@@ -4246,46 +4248,18 @@ pub fn residual_cascade_structural_signature(
     if !term.shape.is_none() || term.joint_null_rotation.is_some() {
         return None;
     }
-    // Only scattered radial spatial smooths (Duchon / Matérn) over 2–3 axes.
-    // The Duchon spectral power `p + s` and the Matérn order set the requested
-    // Sobolev smoothness; both clamp into the Wendland native window.
-    let (feature_cols, requested_s) = match &term.basis {
-        gam_terms::smooth::SmoothBasisSpec::Duchon {
-            feature_cols, spec, ..
-        } => {
-            // Pure-Duchon native order is `p + s` (kernel exponent 2(p+s)−d);
-            // the multilevel frame targets the same continuum smoothness. `p`
-            // is the polynomial nullspace degree, `s` the spectral power.
-            if radial_geometry_leaves_cascade_metric(
-                spec.periodic.as_deref(),
-                spec.aniso_log_scales.as_deref(),
-            ) {
-                return None;
-            }
-            let p = match spec.nullspace_order {
-                gam_terms::basis::DuchonNullspaceOrder::Zero => 0.0,
-                gam_terms::basis::DuchonNullspaceOrder::Linear => 1.0,
-                gam_terms::basis::DuchonNullspaceOrder::Degree(k) => k as f64,
-            };
-            (feature_cols, spec.power + p)
-        }
-        gam_terms::smooth::SmoothBasisSpec::Matern {
-            feature_cols, spec, ..
-        } => {
-            if radial_geometry_leaves_cascade_metric(
-                spec.periodic.as_deref(),
-                spec.aniso_log_scales.as_deref(),
-            ) {
-                return None;
-            }
-            // Matérn smoothness ν sets native Sobolev order ν + d/2; the cascade
-            // frame represents up to (d+3)/2, so the fast path's clamp applies
-            // the ceiling. (d is known just below from feature_cols.)
-            let nu = spec.nu.half_integer_value();
-            (feature_cols, nu + feature_cols.len() as f64 / 2.0)
-        }
-        _ => return None,
+    let gam_terms::smooth::SmoothBasisSpec::Matern {
+        feature_cols, spec, ..
+    } = &term.basis
+    else {
+        return None;
     };
+    if radial_geometry_leaves_cascade_metric(
+        spec.periodic.as_deref(),
+        spec.aniso_log_scales.as_deref(),
+    ) {
+        return None;
+    }
     let d = feature_cols.len();
     if !(2..=3).contains(&d) {
         return None;
@@ -4308,9 +4282,11 @@ pub fn residual_cascade_structural_signature(
     {
         return None;
     }
+    // Matérn smoothness ν sets the native Sobolev order ν + d/2; the cascade
+    // represents up to (d+3)/2, and the fast path clamps to that.
     Some(ResidualCascadeSignature {
         feature_cols: feature_cols.to_vec(),
-        requested_sobolev_order: requested_s,
+        requested_sobolev_order: spec.nu.half_integer_value() + d as f64 / 2.0,
     })
 }
 
@@ -4319,7 +4295,7 @@ pub fn residual_cascade_structural_signature(
 ///
 /// This mirrors [`spline_scan_fast_path`] in shape but carries one CRITICAL
 /// difference dictated by the issue: the cascade is **not** the same posterior
-/// as the Duchon/Matérn term it stands in for (a different finite basis — the
+/// as the Matérn term it stands in for (a different finite basis — the
 /// multilevel Wendland frame, not the reduced-rank radial kernel). So unlike
 /// the 1-D scan, which silently swaps an identical posterior, this path must
 /// only fire as an explicit alternative estimator on the structural signature
@@ -5266,27 +5242,18 @@ mod residual_cascade_geometry_tests {
     #[test]
     fn anisotropic_radial_smooth_is_not_a_cascade_candidate() {
         let data = scattered_2d(600);
-        for formula in ["y ~ duchon(x1, x2)", "y ~ matern(x1, x2)"] {
-            let control = standard_request(formula, &data, &gaussian(false));
-            assert!(
-                residual_cascade_structural_signature(&control).is_some(),
-                "`{formula}` (isotropic) is the eligible control"
-            );
-            let global = standard_request(formula, &data, &gaussian(true));
-            assert!(
-                residual_cascade_structural_signature(&global).is_none(),
-                "`{formula}` with scale_dimensions must not take the unit-metric cascade"
+        for (formula, scale_dimensions, eligible) in [
+            ("y ~ matern(x1, x2)", false, true),
+            ("y ~ matern(x1, x2)", true, false),
+            ("y ~ matern(x1, x2, scale_dims=true)", false, false),
+        ] {
+            let request = standard_request(formula, &data, &gaussian(scale_dimensions));
+            assert_eq!(
+                residual_cascade_structural_signature(&request).is_some(),
+                eligible,
+                "`{formula}` with scale_dimensions={scale_dimensions}"
             );
         }
-        let per_term = standard_request(
-            "y ~ duchon(x1, x2, scale_dims=true)",
-            &data,
-            &gaussian(false),
-        );
-        assert!(
-            residual_cascade_structural_signature(&per_term).is_none(),
-            "duchon(scale_dims=true) must not take the unit-metric cascade"
-        );
     }
 
     /// A wrapped axis has no representation in the cascade's open Euclidean
@@ -5294,23 +5261,15 @@ mod residual_cascade_geometry_tests {
     #[test]
     fn periodic_radial_smooth_is_not_a_cascade_candidate() {
         let data = scattered_2d(600);
-        for formula in ["y ~ duchon(x1, x2)", "y ~ matern(x1, x2)"] {
-            let mut request = standard_request(formula, &data, &gaussian(false));
-            assert!(residual_cascade_structural_signature(&request).is_some());
-            match &mut request.spec.smooth_terms[0].basis {
-                gam_terms::smooth::SmoothBasisSpec::Duchon { spec, .. } => {
-                    spec.periodic = Some(vec![Some(1.0), None]);
-                }
-                gam_terms::smooth::SmoothBasisSpec::Matern { spec, .. } => {
-                    spec.periodic = Some(vec![Some(1.0), None]);
-                }
-                _ => panic!("`{formula}` must materialize a radial basis"),
-            }
-            assert!(
-                residual_cascade_structural_signature(&request).is_none(),
-                "`{formula}` with a periodic axis must not take the open-domain cascade"
-            );
-        }
+        let mut request = standard_request("y ~ matern(x1, x2)", &data, &gaussian(false));
+        assert!(residual_cascade_structural_signature(&request).is_some());
+        let gam_terms::smooth::SmoothBasisSpec::Matern { spec, .. } =
+            &mut request.spec.smooth_terms[0].basis
+        else {
+            panic!("matern(x1, x2) must materialize a Matérn basis");
+        };
+        spec.periodic = Some(vec![Some(1.0), None]);
+        assert!(residual_cascade_structural_signature(&request).is_none());
     }
 }
 
