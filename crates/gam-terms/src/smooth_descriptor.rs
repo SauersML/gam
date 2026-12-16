@@ -183,10 +183,10 @@ pub fn check_columns(smooths: &[SmoothOverride], terms: &[&[ParsedTerm]]) -> Res
 
 fn smoothed_columns<'a>(terms: &'a [ParsedTerm], out: &mut Vec<&'a [String]>) {
     for term in terms {
-        match term {
-            ParsedTerm::Smooth { vars, .. } => out.push(vars),
-            ParsedTerm::SlopeSurface { terms, .. } => smoothed_columns(terms, out),
-            _ => {}
+        if let ParsedTerm::Smooth { vars, .. } = term {
+            out.push(vars);
+        } else if let ParsedTerm::SlopeSurface { terms, .. } = term {
+            smoothed_columns(terms, out);
         }
     }
 }
