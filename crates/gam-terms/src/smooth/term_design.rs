@@ -4,9 +4,10 @@ use super::*;
 
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
-    BSplineBoundaryConditions, ConstantCurvatureIdentifiability, MaternIdentifiability,
-    MeasureJetIdentifiability, OneDimensionalBoundary, SphericalSplineIdentifiability,
-    orthogonality_transform_for_design,
+    BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
+    MaternIdentifiability, MeasureJetIdentifiability, OneDimensionalBoundary,
+    SphericalSplineIdentifiability, design_constraint_cross, orthogonality_transform_for_design,
+    positive_spectral_frame_from_gram,
 };
 use gam_linalg::matrix::{CoefficientTransformOperator, RandomEffectOperator};
 use ndarray::ArrayView1;
@@ -1091,18 +1092,16 @@ fn new_collection_frame(
     if block.ncols() == 0 {
         return Ok(None);
     }
-    let contained =
-        crate::basis::contained_constraint_directions(&local.design, block.view(), None)?;
-    let delete = contained.ncols() == block.ncols();
+    let projector = FixedRowSpaceProjector::from_constraint_block(block.view())?;
+    let delete = projector.is_spanned_by(&local.design)?;
     // Such a smooth may keep no coefficient at all, because other terms carry the whole block:
     // the factor and the slopes of its levels do for a `by=` level, other smooths for the
     // directions deleted in their favour.
     let block_is_owned = by_level || (delete && !owner_terms.is_empty());
     let frame = if delete {
-        orthogonality_transform_for_design(&local.design, block.view(), None)
+        orthogonality_transform_for_design(&local.design, block.view())
     } else {
-        crate::basis::parametric_residualization_for_design(&local.design, block.view(), None)
-            .map(|residualization| residualization.coefficient_transform)
+        positive_spectral_frame_from_gram(&projector.complement_gram(&local.design)?)
     };
     let frame = match frame {
         Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
@@ -1112,7 +1111,7 @@ fn new_collection_frame(
     };
     let coefficient_transform = penalty_balanced_collection_chart(
         &local.design,
-        block.view(),
+        &projector,
         block_is_owned,
         frame,
         &local.active_penalties,
@@ -1172,7 +1171,7 @@ fn new_collection_frame(
 /// owned block keeps no coefficient.
 fn penalty_balanced_collection_chart(
     design_local: &DesignMatrix,
-    block: ArrayView2<'_, f64>,
+    projector: &FixedRowSpaceProjector,
     block_is_owned: bool,
     frame: Array2<f64>,
     active_penalties: &[ActivePenalty],
@@ -1221,28 +1220,11 @@ fn penalty_balanced_collection_chart(
         }
     }
     let realized = apply_smooth_transform_to_design(design_local.clone(), &frame, termname)?;
-    let projector = crate::basis::FixedRowSpaceProjector::from_constraint_block(block)?;
-    let row_space_correction = projector.row_space_correction(&realized, termname)?;
-    let realized =
-        subtract_row_space_correction(realized, block, row_space_correction.view(), termname)?;
-    let mut gram = Array2::<f64>::zeros((frame.ncols(), frame.ncols()));
-    let mut local_energy = 0.0;
-    for start in (0..realized.nrows()).step_by(crate::basis::DESIGN_CROSS_CHUNK_SIZE) {
-        let end = (start + crate::basis::DESIGN_CROSS_CHUNK_SIZE).min(realized.nrows());
-        let rows = |design: &DesignMatrix| {
-            design
-                .try_row_chunk(start..end)
-                .map_err(|e| BasisError::InvalidInput(e.to_string()))
-        };
-        let chunk = rows(&realized)?;
-        gram += &fast_atb(&chunk, &chunk);
-        local_energy += rows(design_local)?.iter().map(|v| v * v).sum::<f64>();
-    }
-    let gram = symmetrized(gram);
+    let gram = projector.complement_gram(&realized)?;
     let design_scale = top_eigenvalue(&gram)?;
     // Each entry of `P_C X F` accumulates over `p` columns and `n` rows of `X`.
     let rounding = gam_linalg::roundoff::accumulation_growth(2 * (p + realized.nrows()));
-    if block_is_owned && design_scale <= rounding * rounding * local_energy {
+    if block_is_owned && design_scale.sqrt() <= rounding * design_frobenius_norm(design_local)? {
         return Ok(Array2::zeros((p, 0)));
     }
     let metric = &gram + &(penalty_sum * design_scale);
@@ -1289,8 +1271,8 @@ fn place_in_collection(
             design = apply_smooth_transform_to_design(design, transform, name)?;
             let block = constraint_block.view();
             if chart.correction_is_stale {
-                chart.correction = crate::basis::FixedRowSpaceProjector::from_constraint_block(block)?
-                    .row_space_correction(&design, name)?;
+                chart.correction = FixedRowSpaceProjector::from_constraint_block(block)?
+                    .row_space_correction(&design)?;
             }
             design = subtract_row_space_correction(design, block, chart.correction.view(), name)?;
             if chart.correction_is_stale {
@@ -1894,30 +1876,6 @@ pub fn apply_smooth_transform_to_design(
         ))
     })?;
     Ok(DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))))
-}
-
-fn design_constraint_cross(
-    design: &DesignMatrix,
-    constraint_matrix: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let n = design.nrows();
-    if constraint_matrix.nrows() != n {
-        return Err(BasisError::ConstraintMatrixRowMismatch {
-            basisrows: n,
-            constraintrows: constraint_matrix.nrows(),
-        });
-    }
-    let mut cross = Array2::<f64>::zeros((design.ncols(), constraint_matrix.ncols()));
-    const CHUNK: usize = 1024;
-    for start in (0..n).step_by(CHUNK) {
-        let end = (start + CHUNK).min(n);
-        let design_chunk = design
-            .try_row_chunk(start..end)
-            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-        let constraint_chunk = constraint_matrix.slice(s![start..end, ..]).to_owned();
-        cross += &gam_linalg::faer_ndarray::fast_atb(&design_chunk, &constraint_chunk);
-    }
-    Ok(cross)
 }
 
 fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {

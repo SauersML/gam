@@ -3737,7 +3737,7 @@ pub(crate) fn spatial_identifiability_transform_from_design_matrix(
         SpatialIdentifiability::None => Ok(None),
         SpatialIdentifiability::OrthogonalToParametric => {
             let c = spatial_parametric_constraint_block(data);
-            let z = orthogonality_transform_for_design(design, c.view(), None)?;
+            let z = orthogonality_transform_for_design(design, c.view())?;
             Ok(Some(z))
         }
         SpatialIdentifiability::FrozenTransform { .. } => {

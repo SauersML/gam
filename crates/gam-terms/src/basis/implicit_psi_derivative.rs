@@ -137,45 +137,78 @@ impl FixedRowSpaceProjector {
         Ok(())
     }
 
-    /// The row-space correction of a possibly-lazy value design, in the
-    /// ORIGINAL constraint block's coordinates.
+    /// Whether the columns of `design` span the whole constraint block.
     ///
-    /// For `D = X T0`, this returns the `R` with `C R = Q_C Q_C^T D`, so that
+    /// Only then may a smooth delete directions of its coefficients in favour of the block: it
+    /// loses functions the block keeps. A smooth that merely correlates with the block would
+    /// lose functions no other term has (#2747).
     ///
-    /// `D - C R = P_C D`.
+    /// The largest `sin θ` between the two spans decides, the top singular value of
+    /// `Q − X(XᵀX)⁻XᵀQ`. The residual is formed row by row, because `1 − cos²θ` cannot resolve a
+    /// small angle. A contained constant comes out near `κ·ε` and a merely correlated one between
+    /// 0.1 and 1, far on either side of `√ε`.
+    pub fn is_spanned_by(&self, design: &DesignMatrix) -> Result<bool, BasisError> {
+        if self.rank() == 0 {
+            return Ok(true);
+        }
+        if design.ncols() < self.rank() {
+            return Ok(false);
+        }
+        let (cross, gram) = design_cross_and_gram(design, self.range_basis.view())?;
+        let (eigenvalues, eigenvectors) =
+            FaerEigh::eigh(&gram, Side::Lower).map_err(BasisError::LinalgError)?;
+        let top = eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+        let floor = top * design.ncols() as f64 * f64::EPSILON;
+        let mut coordinates = fast_atb(&eigenvectors, &cross);
+        for (mut row, &value) in coordinates.rows_mut().into_iter().zip(eigenvalues.iter()) {
+            row *= if value > floor { 1.0 / value } else { 0.0 };
+        }
+        let coefficients = fast_ab(&eigenvectors, &coordinates);
+        let mut residual = self.range_basis.clone();
+        for start in (0..design.nrows()).step_by(DESIGN_CROSS_CHUNK_SIZE) {
+            let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(design.nrows());
+            let chunk = design
+                .try_row_chunk(start..end)
+                .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
+            residual
+                .slice_mut(s![start..end, ..])
+                .scaled_add(-1.0, &fast_ab(&chunk, &coefficients));
+        }
+        let (_, sines, _) = gam_linalg::faer_ndarray::FaerSvd::svd(&residual, false, false)
+            .map_err(BasisError::LinalgError)?;
+        Ok(sines.iter().all(|&sine| sine <= f64::EPSILON.sqrt()))
+    }
+
+    /// `(P_C X)ᵀ(P_C X)`, from residuals formed row by row: where the block is contained,
+    /// `XᵀX − XᵀQQᵀX` is a difference of nearly equal numbers.
+    pub(crate) fn complement_gram(
+        &self,
+        design: &DesignMatrix,
+    ) -> Result<Array2<f64>, BasisError> {
+        let range_cross = design_constraint_cross(design, self.range_basis.view())?;
+        let mut gram = Array2::<f64>::zeros((design.ncols(), design.ncols()));
+        for start in (0..design.nrows()).step_by(DESIGN_CROSS_CHUNK_SIZE) {
+            let end = (start + DESIGN_CROSS_CHUNK_SIZE).min(design.nrows());
+            let chunk = design
+                .try_row_chunk(start..end)
+                .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
+            let range_rows = self.range_basis.slice(s![start..end, ..]);
+            gram += &fast_ata(&(&chunk - &range_rows.dot(&range_cross.t())));
+        }
+        Ok(gram)
+    }
+
+    /// The `R` with `C·R = Q_C Q_Cᵀ X`, in the columns of the constraint block as it was given,
+    /// so that `X − C·R = P_C X`.
     ///
-    /// The cross `Q_C^T D` is streamed in bounded row chunks, so an outer-psi
-    /// replay never materializes `n x p`. The caller forms `D - C R` through
-    /// the function predict-time replay forms it with, so the fit's design and
-    /// the saved model's rebuild are one computation (#3001).
+    /// The caller forms `X − C·R` with the function a prediction forms it with, so the design of
+    /// the fit and the saved model's rebuild are one computation (#3001).
     pub(crate) fn row_space_correction(
         &self,
         design: &DesignMatrix,
-        context: &str,
     ) -> Result<Array2<f64>, BasisError> {
-        if design.nrows() != self.nrows() {
-            crate::bail_dim_basis!(
-                "fixed row-space projector has {} rows but value design '{context}' has {}",
-                self.nrows(),
-                design.nrows()
-            );
-        }
-        let p = design.ncols();
-        let rank = self.rank();
-        if rank == 0 {
-            return Ok(Array2::zeros((self.constraint_coordinates.nrows(), p)));
-        }
-
-        let mut range_cross = Array2::<f64>::zeros((rank, p));
-        const CHUNK: usize = 1024;
-        for start in (0..design.nrows()).step_by(CHUNK) {
-            let end = (start + CHUNK).min(design.nrows());
-            let design_chunk = design
-                .try_row_chunk(start..end)
-                .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
-            range_cross += &fast_atb(&self.range_basis.slice(s![start..end, ..]), &design_chunk);
-        }
-        Ok(fast_ab(&self.constraint_coordinates, &range_cross))
+        let range_cross = design_constraint_cross(design, self.range_basis.view())?;
+        Ok(self.constraint_coordinates.dot(&range_cross.t()))
     }
 
     fn project_matrix_owned(&self, mut values: Array2<f64>) -> Array2<f64> {

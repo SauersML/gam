@@ -197,15 +197,13 @@ fn a_kernel_smooth_is_orthogonal_to_the_intercept_and_keeps_its_width_2747() {
 
     // The premise: this basis really does NOT contain the constant, so the test
     // is about the configuration it was written for and not a vacuous one.
-    let contained = gam_terms::basis::contained_constraint_directions(
-        &gam_linalg::matrix::DesignMatrix::from(block.clone()),
-        intercept.view(),
-        None,
-    )
-    .expect("containment test runs");
-    assert_eq!(
-        contained.ncols(),
-        0,
+    let contained =
+        gam_terms::basis::FixedRowSpaceProjector::from_constraint_block(intercept.view())
+            .expect("projector")
+            .is_spanned_by(&gam_linalg::matrix::DesignMatrix::from(block.clone()))
+            .expect("containment test runs");
+    assert!(
+        !contained,
         "premise: the realized kernel span must NOT contain the constant, or the \
          deletion would be free here and this test would be measuring nothing"
     );
@@ -442,15 +440,13 @@ fn an_unfrozen_matern_smooth_is_orthogonalized_at_no_cost_2747() {
     let block = block_of(&design, "matern");
     let intercept = Array2::<f64>::ones((data.nrows(), 1));
 
-    let contained = gam_terms::basis::contained_constraint_directions(
-        &gam_linalg::matrix::DesignMatrix::from(block.clone()),
-        intercept.view(),
-        None,
-    )
-    .expect("containment test runs");
-    assert_eq!(
-        contained.ncols(),
-        0,
+    let contained =
+        gam_terms::basis::FixedRowSpaceProjector::from_constraint_block(intercept.view())
+            .expect("projector")
+            .is_spanned_by(&gam_linalg::matrix::DesignMatrix::from(block.clone()))
+            .expect("containment test runs");
+    assert!(
+        !contained,
         "premise: the realized Matern span must NOT contain the constant"
     );
     let cross = relative_cross(&block, &intercept);
