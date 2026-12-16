@@ -20,6 +20,7 @@ use gam_solve::estimate::EstimationError;
 use gam_terms::inference::formula_dsl::formula_with_response;
 use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// The kind of a saved response-geometry model.
 pub const SAVED_RESPONSE_GEOMETRY_KIND: &str = "response-geometry";
@@ -136,70 +137,34 @@ fn gaussian_identity(fit_config: &FitConfig) -> FitConfig {
     config
 }
 
-/// The request-document fields a response-geometry fit cannot honour, with the name each
-/// carries at the front doors. The joint tangent REML materializes the formula and the
-/// weights alone, so any other model field would reach the template the predictions are
-/// designed from but not the fit its coefficients come from; it is refused instead of
-/// fitting a different model than the one requested.
-const UNSUPPORTED_REQUEST_FIELDS: &[(&str, &str)] = &[
-    ("link", "link"),
-    ("flexible_link", "flexible_link"),
-    ("offset", "offset"),
-    ("noise_offset", "noise_offset"),
-    ("noise_formula", "noise_formula"),
-    ("slope_formula", "slope_formula"),
-    ("z_column", "z_column"),
-    ("residual_columns", "residual_columns"),
-    ("survival_likelihood", "survival_likelihood"),
-    ("survival_time_anchor", "survival_time_anchor"),
-    ("baseline_target", "baseline_target"),
-    ("baseline_scale", "baseline_scale"),
-    ("baseline_shape", "baseline_shape"),
-    ("baseline_rate", "baseline_rate"),
-    ("baseline_makeham", "baseline_makeham"),
-    ("frailty_kind", "frailty_kind"),
-    ("frailty_sd", "frailty_sd"),
-    ("hazard_loading", "hazard_loading"),
-    ("transformation_normal", "transformation_normal"),
-    ("ctn_stage1", "transformation_normal_stage1"),
-    ("frozen_ctn", "transformation_normal_stage1"),
-    ("expectile_tau", "expectile_tau"),
-    ("scale_dimensions", "scale_dimensions"),
-    ("firth", "firth"),
-    ("latent_coordinates", "latents"),
-    ("analytic_penalties", "penalties"),
-    ("smooths", "smooths"),
-    ("precision_hyperpriors", "precision_hyperpriors"),
-];
-
-/// The front-door names of the unsupported fields `document` sets. A field is set when it
-/// holds anything but `null` or `false`; `family` is set when it names anything but
-/// `auto`, since the tangent coordinates are Gaussian identity by construction.
-fn unsupported_request_fields(document: &serde_json::Map<String, serde_json::Value>) -> Vec<&'static str> {
-    let is_set = |value: &serde_json::Value| {
-        !matches!(value, serde_json::Value::Null | serde_json::Value::Bool(false))
-    };
-    let mut names: Vec<&'static str> = Vec::new();
-    if document
-        .get("family")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|family| !family.eq_ignore_ascii_case("auto"))
-    {
-        names.push("family");
-    }
-    for &(key, name) in UNSUPPORTED_REQUEST_FIELDS {
-        if document.get(key).is_some_and(is_set) && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+/// What `document` asks for that a response-geometry fit has no use for, by the names of the front
+/// doors. The joint tangent REML reads the formula and the weights alone. Anything else would
+/// shape the template that predictions take their design from, but not the fit that their
+/// coefficients come from. `null`, `false` and the family `auto` ask for nothing.
+fn unsupported_request_fields(
+    document: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeSet<&str> {
+    use serde_json::Value;
+    document
+        .iter()
+        .filter(|(field, value)| match (field.as_str(), value) {
+            (_, Value::Null | Value::Bool(false)) => false,
+            ("family", Value::String(family)) => !family.eq_ignore_ascii_case("auto"),
+            (field, _) => !["weights", "gpu", "training_table_kind"].contains(&field),
+        })
+        .map(|(field, _)| match field.as_str() {
+            "analytic_penalties" => "penalties",
+            "ctn_stage1" | "frozen_ctn" => "transformation_normal_stage1",
+            "latent_coordinates" => "latents",
+            field => field,
+        })
+        .collect()
 }
 
 /// Fit a response-geometry GAM.
 ///
 /// `config` is the scalar fit request document. The tangent coordinates are Gaussian with an
-/// identity link, so it carries the weights and nothing that names another model
-/// (`UNSUPPORTED_REQUEST_FIELDS`).
+/// identity link, so it carries the weights and nothing that names another model.
 pub fn fit_response_geometry(
     dataset: &EncodedDataset,
     formula: &str,
@@ -212,7 +177,7 @@ pub fn fit_response_geometry(
     if !unsupported.is_empty() {
         return Err(ResponseGeometryError::Invalid(format!(
             "{} {} not supported with response_geometry",
-            unsupported.join(", "),
+            unsupported.iter().copied().collect::<Vec<_>>().join(", "),
             if unsupported.len() == 1 { "is" } else { "are" }
         )));
     }
@@ -646,6 +611,8 @@ mod tests {
                 "smooths",
             ),
             (r#"{"firth": true}"#, "firth"),
+            (r#"{"negative_binomial_theta": 2.0}"#, "negative_binomial_theta"),
+            (r#"{"time_basis": "ispline"}"#, "time_basis"),
         ] {
             assert_eq!(
                 fit(document).err().map(|error| error.to_string()),

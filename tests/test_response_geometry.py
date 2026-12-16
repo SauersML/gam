@@ -114,6 +114,7 @@ _DROPPED_BY_THE_JOINT_TANGENT_FIT = {
     ],
     "precision_hyperpriors": lambda n: {"g": (3.0, 0.5)},
     "scale_dimensions": lambda n: True,
+    "negative_binomial_theta": lambda n: 2.0,
 }
 
 
