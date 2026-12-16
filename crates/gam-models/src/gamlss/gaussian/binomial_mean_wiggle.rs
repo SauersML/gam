@@ -696,4 +696,142 @@ mod learned_link_tests {
             "the mean block is an ordinary basis and must stay reparameterisable",
         );
     }
+
+    /// The third derivative of [`mean_wiggle_loss`] along `z` by the strongest
+    /// hand factorization known: the entries it can move, by Taylor order.
+    #[inline(never)]
+    fn hand_third(row: &MeanWiggleRow, z: &[f64; 5]) -> [f64; 6] {
+        let ([a, b, c, _], [m1, m2, m3, _]) = (row.warp, row.loss);
+        let [xi, w0, w1, w2, _] = *z;
+        let (q_u, a_u, b_u) = (a * xi + w0, b * xi + w1, c * xi + w2);
+        let ww_bb = m3 * q_u;
+        let eta_w_b = ww_bb * a + m2 * a_u;
+        [
+            eta_w_b * a + m2 * (a * a_u + q_u * b) + m1 * b_u,
+            eta_w_b,
+            m2 * (a * xi + q_u),
+            m1 * xi,
+            ww_bb,
+            m2 * xi,
+        ]
+    }
+
+    /// The fourth derivative along `u` and `v` by the strongest hand
+    /// factorization known.
+    #[inline(never)]
+    fn hand_fourth(row: &MeanWiggleRow, u: &[f64; 5], v: &[f64; 5]) -> [f64; 9] {
+        let ([a, b, c, d], [m1, m2, m3, m4]) = (row.warp, row.loss);
+        let ([xi_u, u0, u1, u2, u3], [xi_v, v0, v1, v2, v3]) = (*u, *v);
+        let xi_uv = xi_u * xi_v;
+        let (q_u, a_u, b_u) = (a * xi_u + u0, b * xi_u + u1, c * xi_u + u2);
+        let (q_v, a_v, b_v) = (a * xi_v + v0, b * xi_v + v1, c * xi_v + v2);
+        let q_uv = b * xi_uv + u1 * xi_v + v1 * xi_u;
+        let a_uv = c * xi_uv + u2 * xi_v + v2 * xi_u;
+        let b_uv = d * xi_uv + u3 * xi_v + v3 * xi_u;
+        let ww_bb = m4 * q_u * q_v + m3 * q_uv;
+        let ww_db = m3 * (xi_u * q_v + xi_v * q_u);
+        let ww_ddb = m2 * xi_uv;
+        let eta_w_b = ww_bb * a + m3 * (a_u * q_v + a_v * q_u) + m2 * a_uv;
+        [
+            eta_w_b * a
+                + m3 * (a * (q_u * a_v + q_v * a_u) + q_u * q_v * b)
+                + m2 * (a * a_uv + 2.0 * a_u * a_v + q_uv * b + q_u * b_v + q_v * b_u)
+                + m1 * b_uv,
+            eta_w_b,
+            ww_db * a + m3 * q_u * q_v + m2 * (q_uv + a_u * xi_v + a_v * xi_u),
+            ww_ddb * a + m2 * (q_u * xi_v + q_v * xi_u),
+            m1 * xi_uv,
+            ww_bb,
+            ww_db,
+            ww_ddb,
+            2.0 * ww_ddb,
+        ]
+    }
+
+    #[inline(never)]
+    fn row_third(row: &MeanWiggleRow, z: &[f64; 5]) -> [f64; 6] {
+        let t = row.third(z);
+        [t[0][0], t[0][1], t[0][2], t[0][3], t[1][1], t[1][2]]
+    }
+
+    #[inline(never)]
+    fn row_fourth(row: &MeanWiggleRow, u: &[f64; 5], v: &[f64; 5]) -> [f64; 9] {
+        let t = row.fourth(u, v);
+        [
+            t[0][0], t[0][1], t[0][2], t[0][3], t[0][4], t[1][1], t[1][2], t[1][3], t[2][2],
+        ]
+    }
+
+    /// The row's third and fourth derivatives against the hand factorizations
+    /// they replaced, in value and in speed (#932). The entries that
+    /// `TAYLOR_ORDER` rules out are exactly zero.
+    #[test]
+    fn mean_wiggle_rows_match_and_are_not_slower_than_hand_932() {
+        let mut state = 0x9324_BA7C_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let mut draw = || {
+            let row = MeanWiggleRow {
+                warp: std::array::from_fn(|_| next()),
+                loss: std::array::from_fn(|_| next()),
+            };
+            let u: [f64; 5] = std::array::from_fn(|_| next());
+            let v: [f64; 5] = std::array::from_fn(|_| next());
+            (row, u, v)
+        };
+        let agree = |derived: &[f64], hand: &[f64]| {
+            for (channel, (derived, hand)) in derived.iter().zip(hand).enumerate() {
+                assert!(
+                    (derived - hand).abs() <= 1e-13,
+                    "channel {channel}: derived {derived:e}, hand {hand:e}"
+                );
+            }
+        };
+        let order = MeanWiggleRow::TAYLOR_ORDER;
+        for _ in 0..500 {
+            let (row, u, v) = draw();
+            agree(&row_third(&row, &u), &hand_third(&row, &u));
+            agree(&row_fourth(&row, &u, &v), &hand_fourth(&row, &u, &v));
+            let along = [row.gradient_hessian().1, row.third(&u), row.fourth(&u, &v)];
+            for (directions, matrix) in (0i32..).zip(along) {
+                for c in 0..5 {
+                    for d in 0..5 {
+                        assert_eq!(matrix[c][d], matrix[d][c]);
+                        assert!(order[c] + order[d] <= directions || matrix[c][d] == 0.0);
+                    }
+                }
+            }
+        }
+
+        if cfg!(debug_assertions) {
+            return;
+        }
+        use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
+        let (row, u, v) = draw();
+        let nudged = |nudge: f64| {
+            let mut row = row;
+            row.loss[0] += nudge;
+            row
+        };
+        let mut gate = SpeedGate::open("MEAN-WIGGLE-ROW-932");
+        let third = paired_interleaved(
+            15,
+            3_000,
+            0x9320_3C03,
+            batched(64, |nudge| row_third(&nudged(nudge), &u).iter().sum()),
+            batched(64, |nudge| hand_third(&nudged(nudge), &u).iter().sum()),
+        );
+        gate.not_slower("third", &third, "derived", "strongest_hand");
+        let fourth = paired_interleaved(
+            15,
+            1_500,
+            0x9320_3C04,
+            batched(64, |nudge| row_fourth(&nudged(nudge), &u, &v).iter().sum()),
+            batched(64, |nudge| hand_fourth(&nudged(nudge), &u, &v).iter().sum()),
+        );
+        gate.not_slower("fourth", &fourth, "derived", "strongest_hand");
+        gate.finish();
+    }
 }
