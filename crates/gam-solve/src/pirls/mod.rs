@@ -124,6 +124,5 @@ pub(crate) use start::{start_coefficients, start_working_weights, working_rows};
 
 pub use loop_driver::{
     PenaltyConfig, PirlsConfig, PirlsProblem, fit_model_for_fixed_rho,
-    nfree_skip_row_element_touches,
 };
 
