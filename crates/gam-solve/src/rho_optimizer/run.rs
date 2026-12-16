@@ -1,5 +1,6 @@
 use super::decrement_bands::{decrement_stationarity_bound, outer_decrement_verdict};
 use super::newton_polish::resolvable_decrease_evidence;
+use super::flat_tail::FlatTail;
 use super::*;
 use gam_problem::{DominanceRefusalKind, StationarityRung, StationarityStandard};
 
@@ -1672,6 +1673,9 @@ pub struct OuterResult {
     /// and the optimizer descends to the true interior optimum. Gated strictly on
     /// the opposite-sign clean-tail proof, so a GENUINE rail (descent toward the
     /// bound) never mints it and no real λ→∞ optimum is pulled off its rail.
+    ///
+    /// A certified point that sits on a falling tail publishes its lower state here too
+    /// (`refuse_a_falling_tail`), with the criterion's value as the proof.
     pub wrong_rail_reseed: Option<Array1<f64>>,
     /// Active-set reduction reseed minted by a refused certification whose
     /// INTERIOR is not stationary while a coordinate is railed at the ρ box with
@@ -3317,11 +3321,83 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     }
     let outcome = certify_outer_optimality_at_terminal_fidelity(
         obj, config, context, result, true, fidelity, None,
-    );
+    )
+    .and_then(|certificate| {
+        if matches!(fidelity, CertificationFidelity::Mint) {
+            refuse_a_falling_tail(obj, config, context, result)?;
+        }
+        Ok(certificate)
+    });
     if outcome.is_err() {
         result.termination.refuse_certificate();
     }
     outcome
+}
+
+/// Refuse a certified point the criterion falls from along coordinates it is level in
+/// ([`flat_tail`](super::flat_tail)), and publish the lower state as the reseed.
+fn refuse_a_falling_tail(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+) -> Result<(), EstimationError> {
+    match super::flat_tail::walk_inward(obj, config, context, result)? {
+        FlatTail::NotLevel => Ok(()),
+        FlatTail::Minimum => {
+            // The probes left the objective elsewhere, and a certificate is measured from
+            // the terminal state's own baseline.
+            if terminal_state_is_reset(obj, config) {
+                obj.reset();
+            }
+            own_certified_point_again(obj, config, context, result)
+        }
+        FlatTail::Falls { rho, value } => {
+            let reason = format!(
+                "the point sits on a level tail, and the criterion is {:.6e} lower further in, \
+                 at rho {:?}",
+                result.final_value - value,
+                rho.to_vec(),
+            );
+            result.wrong_rail_reseed = Some(rho);
+            Err(outer_nonconvergence_error(
+                context,
+                &reason,
+                result,
+                result.final_grad_norm,
+                StationarityStandard::NoComparison,
+            ))
+        }
+    }
+}
+
+/// Evaluate the certified point again after probes elsewhere, and record that evaluation as
+/// the terminal facts: the evaluator's terminal mode belongs to the last point it evaluated,
+/// and fit assembly compares it with the certified point bit by bit (#2155).
+fn own_certified_point_again(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    result: &mut OuterResult,
+) -> Result<(), EstimationError> {
+    let restored = obj
+        .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
+        .map_err(|err| {
+            EstimationError::RemlOptimizationFailed(format!(
+                "{context}: failed to evaluate the certified point again after probing \
+                 elsewhere: {err}"
+            ))
+        })?;
+    let bounds = outer_model_domain_bounds_template(config, result.rho.len());
+    let projected = project_gradient_vector(
+        &result.rho,
+        &restored.gradient,
+        Some(&rail_relaxed_bounds(&bounds)),
+    );
+    result.final_value = restored.cost;
+    result.final_grad_norm = Some(projected.dot(&projected).sqrt());
+    result.record_measurement_at_rho(restored.cost, restored.gradient);
+    Ok(())
 }
 
 pub(super) fn certify_outer_optimality_at_terminal_fidelity(
@@ -4203,28 +4279,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 // certificate and the owned mode are bitwise-identical by
                 // construction. The certified stationarity facts (interior
                 // norms, rails) remain the judged ones.
-                let restored = obj
-                    .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
-                    .map_err(|err| {
-                        EstimationError::RemlOptimizationFailed(format!(
-                            "{context}: failed to re-own the certified point after \
-                             asymptote-rail probing: {err}"
-                        ))
-                    })?;
-                result.final_value = restored.cost;
-                let restored_projected = project_gradient_vector(
-                    &result.rho,
-                    &restored.gradient,
-                    Some(&rail_projection_bounds),
-                );
-                result.final_grad_norm = Some(
-                    restored_projected
-                        .iter()
-                        .map(|v| v * v)
-                        .sum::<f64>()
-                        .sqrt(),
-                );
-                result.record_measurement_at_rho(restored.cost, restored.gradient);
+                own_certified_point_again(obj, config, context, result)?;
                 let certificate = OuterCriterionCertificate {
                     stationarity: OuterStationarityCertificate::AsymptoteRail {
                         interior_projected_grad_norm,
@@ -5050,27 +5105,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // themselves before their early returns, and the judged stationarity facts
     // above remain the measured pre-probe ones.
     if probes_ran {
-        let restored = obj
-            .eval_with_order(&result.rho, OuterEvalOrder::ValueAndGradient)
-            .map_err(|err| {
-                EstimationError::RemlOptimizationFailed(format!(
-                    "{context}: failed to re-own the certified point after                      rail/tail probing: {err}"
-                ))
-            })?;
-        result.final_value = restored.cost;
-        let restored_projected = project_gradient_vector(
-            &result.rho,
-            &restored.gradient,
-            Some(&rail_projection_bounds),
-        );
-        result.final_grad_norm = Some(
-            restored_projected
-                .iter()
-                .map(|v| v * v)
-                .sum::<f64>()
-                .sqrt(),
-        );
-        result.record_measurement_at_rho(restored.cost, restored.gradient);
+        own_certified_point_again(obj, config, context, result)?;
     }
     // #2235/#2241 — record WHICH certificate concluded this run. A
     // Fellner–Schall model-state fixed point was pre-stamped by the runner and
@@ -6382,7 +6417,7 @@ pub(crate) fn run_outer(
                             "off the negative-curvature saddle ridge"
                         }
                         CertifyReseedKind::WrongRail => {
-                            "at the wrong-rail coordinate's clean-band interior scale"
+                            "inward of the coordinates that had run out to the wrong end"
                         }
                         CertifyReseedKind::ActiveSet => {
                             "with the poisoned rail frozen so the interior polishes in the reduced box"
