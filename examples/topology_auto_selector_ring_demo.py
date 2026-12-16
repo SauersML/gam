@@ -29,7 +29,6 @@ def main() -> None:
         ["euclidean", "circle"],
         latents={"theta": latent},
         family="gaussian",
-        score="tk",
     )
 
     print("winner:", race.winner.name)

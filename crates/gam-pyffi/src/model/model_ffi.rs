@@ -683,76 +683,55 @@ const PREFERRED_PREDICTION_COLUMNS: &[&str] = &[
 /// `candidates_json` is a list of pairs of a name and a `TopologyCandidate`, or `null` for
 /// the named topologies that take the term's columns.
 ///
-/// Returns `{"ranked", "failures", "warnings"}`: each ranked candidate with its scores and
-/// its saved `model`, best first, and each failed one with the typed exception of its fit.
+/// Returns the name, score and model of each ranked candidate, best first, and the name, stage,
+/// message and typed exception of each failed one.
 #[pyfunction]
 fn select_topology_table(
     py: Python<'_>,
     rows: PyRef<'_, PyEncodedTable>,
     formula: String,
     candidates_json: &str,
-    score_kind: &str,
     config_json: String,
-) -> PyResult<Py<PyDict>> {
-    use gam_predict::topology_selection::{TopologySelectionRequest, select_topology};
+) -> PyResult<(
+    Vec<(String, f64, PyFittedModel)>,
+    Vec<(String, &'static str, String, Option<PyObject>)>,
+)> {
     let dataset = &rows.dataset;
     let candidates = serde_json::from_str(candidates_json)
         .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
-    let score_kind =
-        gam::solver::TopologySelectionScoreKind::from_name(score_kind).map_err(py_value_error)?;
-    let (result, models, errors) = detach_py_result(py, "select_topology_table", move || {
-        let selection = select_topology(
+    let (ranked, failures) = detach_py_result(py, "select_topology_table", move || {
+        let selection = gam_predict::topology_selection::select_topology(
             dataset,
-            TopologySelectionRequest {
-                formula: &formula,
-                candidates,
-                score_kind,
-                config_json: Some(&config_json),
-            },
+            &formula,
+            candidates,
+            Some(&config_json),
         )?;
-        let models = selection
-            .fits
+        let ranked = selection
+            .ranked
             .into_iter()
-            .map(|(name, model)| model.to_saved_bytes().map(|bytes| (name, bytes)))
-            .collect::<Result<BTreeMap<_, _>, _>>()
-            .map_err(|err| err.to_string())?;
-        Ok((selection.result, models, selection.fit_errors))
+            .map(|row| match row.model.to_saved_bytes() {
+                Ok(saved) => Ok((row.name, row.score, saved)),
+                Err(error) => Err(error.to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((ranked, selection.failures))
     })?;
-    let mut errors: BTreeMap<_, _> = errors.into_iter().collect();
-    let ranked = PyList::empty(py);
-    for row in result.ranked {
-        let entry = PyDict::new(py);
-        let model = models
-            .get(&row.name)
-            .map(|saved| PyFittedModel::open(PyBytes::new(py, saved)))
-            .transpose()?;
-        entry.set_item("model", model)?;
-        entry.set_item("name", row.name)?;
-        entry.set_item("score", row.score)?;
-        entry.set_item("raw_reml", row.raw_reml)?;
-        entry.set_item("effective_dim", row.effective_dim)?;
-        entry.set_item("basis_size", row.basis_size)?;
-        entry.set_item("n_obs", row.n_obs)?;
-        ranked.append(entry)?;
-    }
-    let failures = PyList::empty(py);
-    for failure in result.failed {
-        let entry = PyDict::new(py);
-        let error = errors
-            .remove(&failure.name)
-            .map(|error| workflow_error_to_pyerr(error).into_value(py));
-        entry.set_item("error", error)?;
-        entry.set_item("name", failure.name)?;
-        entry.set_item("stage", failure.stage.as_str())?;
-        entry.set_item("message", failure.message)?;
-        entry.set_item("evidence_at_failure", failure.evidence_at_failure)?;
-        failures.append(entry)?;
-    }
-    let out = PyDict::new(py);
-    out.set_item("ranked", ranked)?;
-    out.set_item("failures", failures)?;
-    out.set_item("warnings", result.warnings)?;
-    Ok(out.unbind())
+    let ranked = ranked
+        .into_iter()
+        .map(|(name, score, saved)| {
+            Ok((name, score, PyFittedModel::open(PyBytes::new(py, &saved))?))
+        })
+        .collect::<PyResult<_>>()?;
+    let failures = failures
+        .into_iter()
+        .map(|failure| {
+            let error = failure
+                .error
+                .map(|error| workflow_error_to_pyerr(error).into_value(py).into_any());
+            (failure.name, failure.stage.as_str(), failure.message, error)
+        })
+        .collect();
+    Ok((ranked, failures))
 }
 
 /// The stacking weight of each candidate and the mixture's held-out mean log score, from

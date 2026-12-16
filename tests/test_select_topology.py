@@ -28,7 +28,7 @@ def test_a_response_name_races_every_column_the_fit_does_not_use() -> None:
     assert race.ranked[0].score <= race.ranked[1].score
     for candidate in race.ranked:
         assert "w" not in candidate.model.formula
-        assert candidate.n_obs == len(data)
+        assert candidate.score == candidate.model.summary().reml_score
         assert np.isfinite(candidate.model.predict(data)).all()
 
 
@@ -89,11 +89,6 @@ def test_a_race_needs_a_term_to_fill() -> None:
         select_topology(_ring(), "y ~ s(theta)", ["circle", "euclidean"])
     with pytest.raises(ValueError, match="bs=auto is the term that select_topology fills"):
         gamfit.fit(_ring(), "y ~ s(theta, bs=auto)")
-
-
-def test_only_comparable_scores_are_offered() -> None:
-    with pytest.raises(ValueError, match="score must be 'reml' or 'tk'"):
-        select_topology(_ring(), "y", score="bic")
 
 
 def test_a_stack_favours_the_model_that_predicts_the_held_out_rows() -> None:

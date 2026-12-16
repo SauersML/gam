@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from ._binding import rust_module
 from .errors import DataError, FormulaError
@@ -42,7 +42,6 @@ class TopologyCandidateFailure:
     name: str
     stage: str
     message: str
-    evidence_at_failure: float | None
     error: BaseException | None
 
 
@@ -59,28 +58,24 @@ class TopologySelectionError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class RankedTopology:
-    """One candidate's converged fit and its evidence in nats; the lowest score wins."""
+    """One candidate's fitted model and its score; the lowest score wins.
+
+    ``score`` is the ``reml_score`` of ``model.summary()``: the REML or LAML cost in
+    nats with the term for the unpenalized directions, which makes it comparable
+    between models with different ones.
+    """
 
     name: str
     score: float
-    raw_reml: float
-    effective_dim: float
-    basis_size: int
-    n_obs: int
     model: Model
 
 
 @dataclass(frozen=True, slots=True)
 class TopologySelection:
-    """What :func:`select_topology` found.
-
-    ``ranked`` is best first. ``warnings`` says when the REML and Tierney-Kadane
-    scores would order the candidates differently.
-    """
+    """What :func:`select_topology` found; ``ranked`` is best first."""
 
     ranked: tuple[RankedTopology, ...]
     failures: tuple[TopologyCandidateFailure, ...]
-    warnings: tuple[str, ...]
 
     @property
     def winner(self) -> RankedTopology:
@@ -91,8 +86,6 @@ def select_topology(
     data: Any,
     formula: str,
     candidates: Sequence[str] | Mapping[str, str | Smooth] | None = None,
-    *,
-    score: Literal["reml", "tk"] = "reml",
     **fit_options: Any,
 ) -> TopologySelection:
     """Fit every candidate topology and rank their evidence.
@@ -114,9 +107,6 @@ def select_topology(
         those or to smooths from :mod:`gamfit.smooth`. The default is every
         named topology that takes the term's number of columns. A cylinder
         closes the only column with a period, or else the first.
-    score:
-        ``"tk"`` adds the Tierney-Kadane null-space normalizer to the raw REML
-        score, which matters when the candidates' null spaces differ in size.
     **fit_options:
         Options of :func:`gamfit.fit`, the same for every candidate.
 
@@ -136,20 +126,16 @@ def select_topology(
             named = [(name, name) for name in candidates]
         if not all(isinstance(name, str) for name, _ in named):
             raise TypeError('a smooth in candidates needs a name: {"mine": smooth}')
-    outcome = rust_module().select_topology_table(
-        rows,
-        formula,
-        json.dumps(None if candidates is None else named),
-        score,
-        json.dumps(request),
+    ranked, failed = rust_module().select_topology_table(
+        rows, formula, json.dumps(None if candidates is None else named), json.dumps(request)
     )
-    failures = tuple(TopologyCandidateFailure(**failure) for failure in outcome["failures"])
-    if not outcome["ranked"]:
+    failures = tuple(TopologyCandidateFailure(*failure) for failure in failed)
+    if not ranked:
         raise TopologySelectionError(failures)
-    ranked = []
-    for row in outcome["ranked"]:
-        ranked.append(RankedTopology(**row | {"model": Model(row["model"])}))
-    return TopologySelection(tuple(ranked), failures, tuple(outcome["warnings"]))
+    return TopologySelection(
+        tuple(RankedTopology(name, score, Model(native)) for name, score, native in ranked),
+        failures,
+    )
 
 
 #: The coverage of the observation band that gives each prediction's standard

@@ -60,13 +60,11 @@ pub use topology_selector::{
     MixtureRungFit, MixtureRungResult, PredictiveCandidateKind, PredictiveRaceCandidate,
     PredictiveRaceVerdict, RingOfClustersRungFit, RingOfClustersRungResult, STACKING_CV_FOLDS,
     STACKING_CV_SEED, TopologyAutoFitEvidence, TopologyAutoRankedFit, TopologyAutoSelector,
-    TopologyAutoSelectorResult, TopologyCandidateEvidence, TopologyCandidateFailure,
-    TopologyCandidateFailureStage, TopologyCandidateOutcome, TopologyCandidateRanked,
-    TopologyCandidateSelectionResult, TopologyRaceParallelCandidate, TopologySelectionScoreKind,
+    TopologyAutoSelectorResult, TopologyCandidateFailureStage, TopologyRaceParallelCandidate,
     adjudicate_predictive_race,
     deterministic_cv_folds_seeded, fit_free_cluster_rung,
     fit_ring_of_clusters_rung, run_topology_race_parallel,
-    select_topology_candidate_lifecycle, select_topology_with_fit, tk_normalized_score,
+    select_topology_with_fit, tk_normalized_score,
 };
 
 /// Log-barrier settings for monotonicity-constrained coefficients.
