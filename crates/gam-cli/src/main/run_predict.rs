@@ -2562,6 +2562,13 @@ fn run_predict_saved_survival_marginal_slope(
         mean.len(),
         covariance_provenance_note(Some(covariance_mode), uncertainty_source)
     );
+    let provenance = model
+        .fit_result
+        .as_ref()
+        .and_then(gam_predict::PointCovarianceProvenance::of_fit);
+    if let Some(line) = point_covariance_provenance_line(provenance.as_ref()) {
+        cli_out!("{line}");
+    }
     Ok(())
 }
 
