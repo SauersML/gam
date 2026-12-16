@@ -8476,7 +8476,7 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
         let response = array![[1.0], [2.0], [4.0]];
         let blind = array![[1.0, 1.0], [1.0, 1.0]];
         assert!(matches!(
-            prepare_gaussian_reml(design.view(), response.view(), blind.view(), None, None, None),
+            prepare_gaussian_reml(design.view(), response.view(), blind.view(), None, None),
             Err(EstimationError::ModelIsUnidentified { .. })
         ));
     }

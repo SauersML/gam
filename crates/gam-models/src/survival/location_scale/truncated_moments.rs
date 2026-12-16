@@ -2070,7 +2070,8 @@ mod tests {
             }
         }
         let reference_first = reference_first / reference_mass;
-        let reference_second = reference_second / reference_mass;
+        let reference_variance =
+            reference_second / reference_mass - reference_first * reference_first;
 
         let (gaussian_mean, gaussian_variance) =
             exact_survival_response_moments(&input, &gaussian_fit, &sigma_pi)
@@ -2086,19 +2087,17 @@ mod tests {
                 "{label} response variances must be non-negative: {variance:?}"
             );
         }
-        let gaussian_second = &gaussian_variance + &(&gaussian_mean * &gaussian_mean);
-        let truncated_second = &truncated_variance + &(&truncated_mean * &truncated_mean);
 
         let gaussian_error = (gaussian_mean[0] - reference_first).abs();
         let truncated_error = (truncated_mean[0] - reference_first).abs();
-        let gaussian_error_second = (gaussian_second[0] - reference_second).abs();
-        let truncated_error_second = (truncated_second[0] - reference_second).abs();
+        let gaussian_error_variance = (gaussian_variance[0] - reference_variance).abs();
+        let truncated_error_variance = (truncated_variance[0] - reference_variance).abs();
         eprintln!(
-            "[2679] reference E[S]={reference_first:.12e} E[S^2]={reference_second:.12e}; \
+            "[2679] reference E[S]={reference_first:.12e} Var[S]={reference_variance:.12e}; \
              moment-matched normal {:.12e}/{:.12e} (err {gaussian_error:.3e}/\
-             {gaussian_error_second:.3e}); truncated law {:.12e}/{:.12e} (err \
-             {truncated_error:.3e}/{truncated_error_second:.3e})",
-            gaussian_mean[0], gaussian_second[0], truncated_mean[0], truncated_second[0]
+             {gaussian_error_variance:.3e}); truncated law {:.12e}/{:.12e} (err \
+             {truncated_error:.3e}/{truncated_error_variance:.3e})",
+            gaussian_mean[0], gaussian_variance[0], truncated_mean[0], truncated_variance[0]
         );
 
         // Non-vacuity: the two arms must be free to disagree, and the arm under
@@ -2121,10 +2120,10 @@ mod tests {
              reference {reference_first:.12e}"
         );
         assert!(
-            truncated_error_second < 0.25 * gaussian_error_second,
-            "the same must hold for the second moment, which is what \
-             `response_standard_error` reports: {truncated_error_second:.3e} vs \
-             {gaussian_error_second:.3e} against reference {reference_second:.12e}"
+            truncated_error_variance < 0.25 * gaussian_error_variance,
+            "the same must hold for the variance, whose root `response_standard_error` \
+             reports: {truncated_error_variance:.3e} vs {gaussian_error_variance:.3e} \
+             against reference {reference_variance:.12e}"
         );
 
         // The tail rows certified rather than refused: the `expect` above is where
