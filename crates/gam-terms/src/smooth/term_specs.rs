@@ -1615,7 +1615,7 @@ impl TermCollectionSpec {
     pub fn validate_frozen(&self, label: &str) -> Result<(), String> {
         for linear in &self.linear_terms {
             if let (Some(min), Some(max)) = (linear.coefficient_min, linear.coefficient_max)
-                && (!min.is_finite() || !max.is_finite() || min > max)
+                && (!min.is_finite() || !max.is_finite() || min >= max)
             {
                 return Err(SmoothError::invalid_config(format!(
                     "{label} linear term '{}' has invalid coefficient constraint [{min}, {max}]",

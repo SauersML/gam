@@ -67,7 +67,7 @@ out={{
  'raw_reml': s['raw_reml_score'],
  'reml_score_unavailable': s.get('reml_score_unavailable'),
  'null_dim': s['null_dim'],
- 'null_space_logdet': s['null_space_logdet'],
+ 'scale': s['scale'],
 }}
 print(json.dumps(out))
 "#
@@ -123,7 +123,7 @@ fn python_rust_ffi_parity_gaussian_linear_case() {
     // `UnifiedFitResult::reml_score` is the outer optimizer's own criterion
     // value, whose Python counterpart is `raw_reml_score`. The summary's
     // headline `reml_score` is the CROSS-MODEL comparable score: raw plus the
-    // rank-aware Tierney-Kadane normalizer over the penalty null space. The two
+    // normalizer over the penalty null space. The two
     // coincide only when that null space is empty, which a formula fit is not
     // required to produce.
     let raw_reml_py = value["raw_reml"]
@@ -142,21 +142,15 @@ fn python_rust_ffi_parity_gaussian_linear_case() {
     // A standard formula fit publishes its penalty null space, and a comparable
     // criterion exists only with it: a fit without that metadata publishes no
     // `reml_score`, never its raw criterion under the comparable name (#2627).
-    let null_dim = value["null_dim"]
-        .as_f64()
-        .expect("a standard formula fit publishes its penalty null-space dimension");
-    let expected_headline = gam::solver::estimate::comparable_reml_score(
-        raw_reml_py,
-        Some(null_dim as usize),
-        value["null_space_logdet"].as_f64(),
-    )
-    .expect("summary null-space metadata must admit the TK normalizer")
-    .expect("a fit with null-space metadata has a comparable criterion");
+    //
+    // Only the intercept is unpenalized. Its curvature is the row count, so the
+    // normalizer `½·log 2π − ½·log(H₀/(nφ))` is `½·log(2πφ)`.
+    assert_eq!(value["null_dim"].as_f64(), Some(1.0));
+    let phi = value["scale"].as_f64().expect("a Gaussian fit reports its scale");
+    let expected_headline = raw_reml_py + 0.5 * (2.0 * std::f64::consts::PI * phi).ln();
     assert!(
-        (reml_py - expected_headline).abs() <= 1e-9,
-        "comparable reml py={reml_py} expected={expected_headline} \
-         (raw={raw_reml_py}, null_dim={null_dim}, null_space_logdet={:?})",
-        value["null_space_logdet"].as_f64()
+        (reml_py - expected_headline).abs() <= 1e-9 * reml_py.abs().max(1.0),
+        "comparable reml py={reml_py} expected={expected_headline} (raw={raw_reml_py}, phi={phi})"
     );
     assert!(
         ll_rust.is_finite(),

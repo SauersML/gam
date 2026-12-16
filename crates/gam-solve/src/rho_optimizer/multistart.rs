@@ -1227,7 +1227,7 @@ fn displaces(incumbent: f64, value: f64) -> bool {
 
 /// Whether an outer search ended at a certified optimum: converged, with a terminal
 /// certificate that certifies.
-fn certified_optimum(result: &OuterResult) -> bool {
+pub(crate) fn certified_optimum(result: &OuterResult) -> bool {
     result.converged()
         && result
             .criterion_certificate

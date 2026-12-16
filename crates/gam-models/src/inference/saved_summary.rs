@@ -858,6 +858,11 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     // family resolves one or the summary refuses.
     let scale = fit.scalar_dispersion_phi()?;
     let information_criteria = summary_information_criteria(&fit)?;
+    let mut notes = summary_notes(model);
+    let constrained = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
+    if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
+        notes.push(HELD_BY_A_CONSTRAINT.to_string());
+    }
     Ok(SummaryPayload {
         formula: model.payload().formula.clone(),
         family_name: model.display_family_name(),
@@ -880,12 +885,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         response_fingerprint: fit.training_response_fingerprint(),
         reml_score,
         raw_reml_score,
-        reml_score_unavailable: match (raw_reml_score, reml_score) {
-            (None, _) => Some(gam_solve::estimate::NO_CRITERION_AT_EXACT_FIT),
-            (Some(_), None) => Some(gam_solve::estimate::NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE),
-            (Some(_), Some(_)) => None,
-        },
-        null_space_logdet: fit.artifacts.null_space_logdet,
+        reml_score_unavailable: fit.no_comparable_criterion(),
         null_dim: fit.artifacts.null_space_dim.map(|dim| dim as f64),
         edf_total: fit.edf_total(),
         information_criteria,
@@ -902,7 +902,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
         covariance: covariance.map(|(_, matrix)| matrix.to_owned()),
         coefficient_se_source: display_uncertainty.map(|view| view.definition.as_str().to_string()),
         convergence: summary_convergence(&fit),
-        notes: summary_notes(model),
+        notes,
     })
 }
 
@@ -1030,6 +1030,7 @@ fn comparison_candidate(
         aic_conditional,
         edf_corrected,
         edf_conditional,
+        coefficients: summary.coefficients.len(),
         reml_score: summary.reml_score,
     })
 }
@@ -1239,13 +1240,15 @@ pub struct SummaryPayload {
     /// Cross-model comparable criterion: `raw_reml_score` plus the rank-aware
     /// Tierney-Kadane normalizer over the penalty null space.
     ///
-    /// `null` in two cases, each named by `reml_score_unavailable`, and no
+    /// `null` in three cases, each named by `reml_score_unavailable`, and no
     /// surface substitutes a number for it:
     /// - the fit has **no** criterion at all (`raw_reml_score` is `null` too),
     ///   which is a different statement from "not recorded": an
     ///   exactly-interpolating Gaussian fit has `φ̂ = 0`, so its restricted
     ///   likelihood is unbounded and every score derived from it is undefined
     ///   (#2595);
+    /// - the fit obeys inequality constraints, and its criterion leaves out what
+    ///   they rule out;
     /// - the fit has a raw criterion but no penalty null-space metadata, so the
     ///   normalizer cannot be formed and no score comparable across fits exists
     ///   (#2627).
@@ -1256,7 +1259,6 @@ pub struct SummaryPayload {
     /// Why `reml_score` is `null`. Present iff `reml_score` is `null`, so a
     /// reader never sees an absence without its reason.
     pub reml_score_unavailable: Option<&'static str>,
-    pub null_space_logdet: Option<f64>,
     pub null_dim: Option<f64>,
     pub edf_total: Option<f64>,
     /// Conditional and smoothing-corrected AIC, flattened into the summary.
@@ -1313,11 +1315,16 @@ pub struct SummaryPayload {
     pub convergence: SummaryConvergence,
     /// The notes the fit recorded, advisories (`inference_notes`: the model
     /// differs from the literal request) first, then informational notes
-    /// (`informational_notes`: defaults chosen on the user's behalf), then
-    /// what is known about the intervals of a flexible link. Empty when there
-    /// is nothing to say.
+    /// (`informational_notes`: defaults chosen on the user's behalf), and last
+    /// what is known about its intervals: under a flexible link, and where a
+    /// constraint holds the fit. Empty when there is nothing to say.
     pub notes: Vec<String>,
 }
+
+/// Simulated 95 % intervals beside a bound that holds the curve covered as little as 53 %
+/// (docs/formulas.md, shape-constrained smooths).
+const HELD_BY_A_CONSTRAINT: &str = "A constraint holds this fit back from what the data alone \
+     would give. Where it does, the intervals can be far too narrow.";
 
 /// The measured coverage of a flexible link's intervals, from the table under
 /// `flexible(base)` in `docs/families-and-links.md`.

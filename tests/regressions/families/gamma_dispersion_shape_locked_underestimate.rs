@@ -5,7 +5,7 @@
 //! conditional noise alone and is invariant to how spread out `μ(x)` is. The
 //! engine previously estimated the Gamma shape **once** from an early, far-from-
 //! converged warm-start linear predictor and then froze it for the remainder of
-//! the inner P-IRLS solve (`gamma_shape_locked = true`). The final dedicated fit
+//! the inner P-IRLS solve (`scale_held = true`). The final dedicated fit
 //! at the converged smoothing parameter cold-starts from `β = 0`, so the shape
 //! was read off a linear predictor that had not yet captured the mean structure;
 //! the leftover spread of `μ` inflated the deviance term `mean[y/μ − ln(y/μ) − 1]`

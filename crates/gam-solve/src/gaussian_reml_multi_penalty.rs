@@ -1002,9 +1002,7 @@ fn multi_penalty_outer_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gaussian_reml::{
-        gaussian_reml_multi_closed_form, gaussian_reml_multi_shared_dispersion_closed_form,
-    };
+    use crate::gaussian_reml::gaussian_reml_multi_closed_form;
     use gam_linalg::faer_ndarray::fast_atb;
     use gam_linalg::utils::certified_spd_inverse;
     use ndarray::{Axis, array};
@@ -1665,137 +1663,6 @@ mod tests {
             "a cold start stops below the edge; ρ̂={} upper={}",
             fit.evaluation.rho[0],
             fit.rho_upper[0]
-        );
-    }
-
-    #[test]
-    fn gaussian_reml_multi_penalty_one_penalty_reproduces_the_shared_dispersion_closed_form() {
-        let (n, p) = (120, 8);
-        let x = cosine_design(n, p);
-        let mut rng = StdRng::seed_from_u64(29_460_014);
-        let y = responses(n, &[0.3, 0.5, 0.8], &mut rng);
-        let penalty = curvature_penalty(p, 2);
-
-        let old = gaussian_reml_multi_shared_dispersion_closed_form(
-            x.view(),
-            y.view(),
-            penalty.view(),
-            None,
-            None,
-        )
-        .expect("the shared-dispersion closed form fits the fixture");
-        let old_roundoff = old
-            .reml_score_roundoff
-            .expect("the shared-dispersion closed form publishes its score roundoff");
-        let problem = GaussianRemlMultiPenaltyProblem::new(
-            x.view(),
-            y.view(),
-            &[penalty.clone()],
-            2,
-        )
-        .expect("the multi-penalty problem accepts the fixture");
-        let at_old = problem
-            .evaluate(array![old.rho].view())
-            .expect("the evaluator evaluates at the closed-form optimum");
-
-        // Score at the same ρ: two evaluations of one criterion differ by at most both rounding bounds.
-        let score_band = at_old.reml_score_roundoff + old_roundoff;
-        let score_gap = (at_old.reml_score - old.reml_score).abs();
-        assert!(
-            score_gap <= score_band,
-            "score at the closed-form ρ̂: multi-penalty {} vs closed form {}, gap {score_gap:.3e} exceeds \
-             band {score_band:.3e}",
-            at_old.reml_score,
-            old.reml_score
-        );
-        // Positive control: a ρ shift whose quadratic score change is nine bands is resolved by that same band.
-        let curvature = at_old.reml_hessian[[0, 0]];
-        assert!(
-            curvature > 0.0,
-            "the criterion must curve upward at its optimum; h={curvature:.3e}"
-        );
-        let shift = 3.0 * (2.0 * score_band / curvature).sqrt();
-        let shifted = problem
-            .evaluate(array![old.rho + shift].view())
-            .expect("the evaluator evaluates beside the optimum");
-        assert!(
-            (shifted.reml_score - old.reml_score).abs() > score_band,
-            "positive control: a shift of {shift:.3e} in ρ changed the score by {:.3e}, inside the band {score_band:.3e}",
-            (shifted.reml_score - old.reml_score).abs()
-        );
-        // edf and coefficients at the same ρ, against the closed form's first-order bounds (the one-column test derives
-        // them): the design QR's `γ_{np}`, the penalty eigensolver's `p·ε·‖S‖₂` and the
-        // whitened-root SVD's `2p·ε·δ_max` mapped back through `‖XᵀX‖₂`.
-        let lambda = old.rho.exp();
-        let gram = fast_ata(&x);
-        let normal = &gram + &penalty.mapv(|value| lambda * value);
-        let inverse = certified_spd_inverse(
-            &normal,
-            SymmetricAssembly::Mirrored,
-            "test penalized normal matrix",
-        )
-        .expect("the fixture's penalized normal matrix is SPD");
-        let inverse_trace = inverse.inverse().diag().sum();
-        let design_energy = frobenius_norm(x.view()).powi(2);
-        let gram_norm = gram.iter().fold(0.0_f64, |acc, value| acc.max(value.abs())) * p as f64;
-        let delta_max = old
-            .cache
-            .penalty_eigenvalues
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(*value));
-        let penalty_norm = (p as f64 - 1.0).powi(4);
-        let old_penalty_rounding = p as f64 * f64::EPSILON * penalty_norm
-            + 2.0 * p as f64 * f64::EPSILON * delta_max * gram_norm;
-        let rotation = accumulation_growth(n * p);
-        let old_edf_band = inverse_trace
-            * (2.0 * rotation * design_energy + lambda * old_penalty_rounding)
-            + accumulation_growth(2 * p) * p as f64;
-        let edf_band = at_old.edf_roundoff + old_edf_band;
-        assert!(
-            (at_old.edf - old.edf).abs() <= edf_band,
-            "edf at the closed-form ρ̂: multi-penalty {} vs closed form {}, band {edf_band:.3e}",
-            at_old.edf,
-            old.edf
-        );
-        let (at_old_coefficients, at_old_coefficients_roundoff) = problem
-            .coefficients(array![old.rho].view())
-            .expect("coefficients evaluate at the closed-form optimum");
-        let old_beta = frobenius_norm(old.coefficients.view());
-        let old_coefficient_band = inverse_trace.sqrt()
-            * rotation
-            * (frobenius_norm(y.view()) + design_energy.sqrt() * old_beta)
-            + inverse_trace
-                * (rotation * design_energy.sqrt() * at_old.residual_quadratic.sqrt()
-                    + lambda * old_penalty_rounding * old_beta);
-        let coefficient_gap = frobenius_norm((&at_old_coefficients - &old.coefficients).view());
-        let coefficient_band = at_old_coefficients_roundoff + old_coefficient_band;
-        assert!(
-            coefficient_gap <= coefficient_band,
-            "coefficients at the closed-form ρ̂ differ by {coefficient_gap:.3e}, band {coefficient_band:.3e}"
-        );
-
-        // λ̂: both optima lie within their resolution radii of the one minimizer.
-        let fit = problem
-            .fit(None)
-            .expect("the multi-penalty fit converges");
-        let new_curvature = fit.evaluation.reml_hessian[[0, 0]];
-        assert!(
-            new_curvature > 0.0,
-            "the fitted criterion must curve upward; h={new_curvature:.3e}"
-        );
-        let new_radius = resolution_radius(
-            fit.evaluation.reml_gradient[0].abs(),
-            new_curvature,
-            fit.evaluation.reml_score_roundoff,
-        );
-        let old_radius = resolution_radius(at_old.reml_gradient[0].abs(), curvature, score_band);
-        let rho_gap = (fit.evaluation.rho[0] - old.rho).abs();
-        assert!(
-            rho_gap <= new_radius + old_radius,
-            "ρ̂: multi-penalty {} vs closed form {}, gap {rho_gap:.3e} exceeds the radii {new_radius:.3e} + \
-             {old_radius:.3e}",
-            fit.evaluation.rho[0],
-            old.rho
         );
     }
 

@@ -8,11 +8,9 @@
 //! killed a fit whose own inner solves had all converged:
 //!
 //! * `[concave]` — the fit produced a model that could not be READ BACK.
-//!   `ConstrainedPosteriorCorrection::normal_upper_limits` carries
-//!   `f64::INFINITY` for every half-line coordinate (the common case for a
-//!   one-sided shape constraint); `serde_json` writes `+inf` as `null` and
-//!   `Vec<f64>` then refuses its own output with `invalid type: null, expected
-//!   f64`, at load, far from the fit that produced it.
+//!   Its posterior correction carried `f64::INFINITY` for every coordinate
+//!   without an upper limit; `serde_json` writes `+inf` as `null` and `Vec<f64>`
+//!   then refuses its own output, at load, far from the fit that produced it.
 //!
 //! * `[convex]` — the SIGMA-POINT CUBATURE leg of the smoothing correction,
 //!   an off-trajectory refinement of the reported UNCERTAINTY, failed to

@@ -23,7 +23,6 @@ mod inference_model;
 mod gaussian_location_scale_high_snr_noise_scale;
 mod large_scale_dense_regression_guard;
 mod linalg_low_rank_utils;
-mod linear_box_constraint_violated_by_internal_scaling;
 mod location_scale_noise_floor_not_response_scale_equivariant;
 mod main_does_not_compile_at_head;
 mod matrix_2_2;

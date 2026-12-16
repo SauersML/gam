@@ -4,84 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BasisError, CustomFamilyError, FailureCategory, MonotoneRootError};
 
-/// The component of the negative-binomial theta root displacement a joint
-/// round could not derive (#4560).
-///
-/// The joint `(θ, ρ, β)` certificate judges the theta residual against the
-/// score's own rounding band plus the displacement the rho and beta
-/// certificates still leave the theta root in. That displacement is assembled
-/// from pieces, and a piece that cannot be formed is NOT worth zero: pricing it
-/// at zero makes the bound tighter than the certificates justify, so the round
-/// refuses a point it has no evidence against, and the refusal says nothing
-/// about why. Each variant names one such piece, and the refusal carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NegbinRootDisplacementGap {
-    /// `∂score/∂η` could not be formed at the accepted mode, so the root's
-    /// sensitivity to a move of that mode has no chain to travel.
-    ScoreEtaGradient,
-    /// The mode does not move by the law the implicit-function theorem assumes
-    /// here (a Firth-adjusted or inequality-constrained mode), or its penalized
-    /// Hessian did not factor as positive definite without a perturbation.
-    RootSensitivity,
-    /// The inner solve recorded no KKT tolerance, so the band it left the mode
-    /// in is unknown.
-    InnerKktTolerance,
-    /// The rho-block curvature could not be materialized densely, so the judged
-    /// subspace it is compressed onto cannot be formed.
-    RhoCurvature,
-    /// The judged rho curvature is not positive definite, so the displacement a
-    /// rho move of certificate size induces has no finite bound.
-    RhoGain,
-    /// The log-theta curvature is not finite and positive, so the score's own
-    /// accumulation band carries into no Newton displacement.
-    ScoreRoundingBand,
-    /// The pieces were each derived but their sum is not a finite, non-negative
-    /// displacement.
-    NonFiniteDisplacement,
-}
-
-impl std::fmt::Display for NegbinRootDisplacementGap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ScoreEtaGradient => {
-                "the score's eta-gradient could not be formed at the accepted mode"
-            }
-            Self::RootSensitivity => {
-                "the mode does not move by the law this root sensitivity assumes, or its \
-                 penalized Hessian did not factor as positive definite"
-            }
-            Self::InnerKktTolerance => "the inner solve recorded no KKT tolerance",
-            Self::RhoCurvature => "the rho-block curvature could not be materialized densely",
-            Self::RhoGain => "the judged rho curvature is not positive definite",
-            Self::ScoreRoundingBand => "the log-theta curvature is not finite and positive",
-            Self::NonFiniteDisplacement => {
-                "the assembled displacement is not a finite, non-negative number"
-            }
-        })
-    }
-}
-
-/// The theta root displacement a joint round measured, or the component that
-/// stopped it being measured ([`NegbinRootDisplacementGap`]).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub enum NegbinThetaRootDisplacement {
-    /// How far the theta root may sit from where the mode puts it, given the
-    /// bands the rho and beta certificates leave that mode in.
-    Derived(f64),
-    /// No displacement was derived, because this component was missing. The
-    /// round cannot judge its theta residual at all.
-    Missing(NegbinRootDisplacementGap),
-}
-
-impl std::fmt::Display for NegbinThetaRootDisplacement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Derived(value) => write!(f, "{value:.3e}"),
-            Self::Missing(gap) => write!(f, "none, because {gap}"),
-        }
-    }
-}
-
 /// Which rung of the stationarity ladder produced the bound a refusal was
 /// measured against (#2458).
 ///
@@ -587,58 +509,21 @@ pub enum EstimationError {
     },
 
     #[error(
-        "Negative-binomial (theta, rho) optimization did not certify a joint optimum within \
-         {rounds} round(s): projected rho-gradient {rho_projected_grad_norm:.3e} against \
-         {rho_stationarity_bound:.3e}, theta-score Newton residual {theta_score_residual:.3e} \
-         against the score's own rounding band {theta_score_rounding_band:.3e} plus a root \
-         displacement of {theta_root_displacement}. A fit is only minted when both analytic \
-         partials are stationary at one identical point; resume from theta={theta_checkpoint:.6e} \
-         and rho={rho_checkpoint:?}."
+        "the estimated scale of the {family} family did not settle: after {passes} pass(es) at the \
+         selected smoothing it moved from {from:.6e} to {to:.6e}, and {reason}. A fit is reported \
+         only where the scale is the estimate at the fitted mean and the mean is stationary at that \
+         scale. A Beta precision or Gamma shape that keeps growing means that the response has no \
+         dispersion around the fitted mean."
     )]
-    NegativeBinomialAlternationDidNotConverge {
-        /// Joint block-coordinate rounds executed before exhaustion.
-        rounds: usize,
-        /// Conditional theta coordinate at the best measured checkpoint.
-        theta_checkpoint: f64,
-        /// KKT-projected rho-gradient norm at that checkpoint.
-        rho_projected_grad_norm: f64,
-        /// Bound the rho residual had to clear.
-        rho_stationarity_bound: f64,
-        /// Curvature-normalized log-theta score residual at that checkpoint.
-        theta_score_residual: f64,
-        /// Half of the resolution the certificate may demand: the score's own
-        /// accumulation band carried into the log-theta Newton displacement.
-        theta_score_rounding_band: f64,
-        /// The other half: how far the theta root may still sit from where the
-        /// mode puts it, or the component of that displacement the round could
-        /// not derive. A missing component is named rather than priced at zero,
-        /// which would demand a resolution the certificates do not justify
-        /// (#4560).
-        theta_root_displacement: NegbinThetaRootDisplacement,
-        /// Best measured log-smoothing checkpoint for warm-started resume.
-        rho_checkpoint: Vec<f64>,
-    },
-
-    #[error(
-        "Beta precision refinement did not converge: after {passes} alternation pass(es) at the \
-         selected smoothing the moment estimate moved from phi={prior_phi:.6e} to \
-         phi={refreshed_phi:.6e} and the mean re-solve at the refreshed precision ended \
-         '{inner_status}' (deviance {deviance:.6e}). The (beta, phi) alternation is only minted at \
-         a fixed point where both the mean and the precision are stationary; a precision that \
-         keeps growing means the response carries no dispersion around the fitted mean at this \
-         smoothing, so no finite beta precision exists to certify."
-    )]
-    BetaPrecisionRefinementDidNotConverge {
-        /// Alternation passes executed, counting the one whose re-solve failed.
+    ScaleDidNotSettle {
+        family: &'static str,
+        /// Times the scale was estimated at a solved mean.
         passes: usize,
-        /// Precision the failed re-solve was warm-started from.
-        prior_phi: f64,
-        /// Precision the failed re-solve was asked to fit at.
-        refreshed_phi: f64,
-        /// Deviance of the last certified mean, at `prior_phi`.
-        deviance: f64,
-        /// Terminal status (or error) of the re-solve at `refreshed_phi`.
-        inner_status: String,
+        /// Scale of the last solved mean.
+        from: f64,
+        /// Scale that failed.
+        to: f64,
+        reason: String,
     },
 
     #[error(
@@ -1033,13 +918,16 @@ pub enum EstimationError {
     InnerSolveUnresolvedAtRho { context: &'static str },
 
     /// The model is not identified by its design and its penalty together, at
-    /// any smoothing strength: the weighted design has no rank, or the penalty
+    /// any smoothing strength: the weighted design has no rank, the penalty
     /// leaves a direction of the design's null space unpenalized, so
-    /// `XᵀWX + λS` is singular for EVERY `λ`. Moving ρ cannot change that, so
+    /// `XᵀWX + λS` is singular for EVERY `λ`, or the unpenalized directions
+    /// use up the rows. Moving ρ cannot change that, so
     /// it is fatal, and it is the one class for which "reduce the number of
     /// knots or increase regularization" is the right advice (#3310, #4468).
     #[error(
-        "The model is not identified by its design and penalty together ({context}): the penalized Hessian is singular at every smoothing strength, so no smoothing parameter can be scored. Reduce the number of basis functions, or penalize the direction the design does not identify."
+        "The model is not identified by its design and penalty together ({context}), so no \
+         smoothing parameter can be scored. Reduce the number of basis functions, or penalize \
+         the direction the design does not identify."
     )]
     ModelIsUnidentified { context: &'static str },
 
@@ -1365,8 +1253,7 @@ impl EstimationError {
             | Self::PenaltySpectrumIndefinite { .. }
             | Self::ParameterConstraintViolation { .. }
             | Self::BlockRemlDidNotConverge { .. }
-            | Self::NegativeBinomialAlternationDidNotConverge { .. }
-            | Self::BetaPrecisionRefinementDidNotConverge { .. }
+            | Self::ScaleDidNotSettle { .. }
             | Self::PrefitPerfectSeparationDetected { .. }
             | Self::PrefitLinearSeparationDetected { .. }
             | Self::PrefitLatentScoreSeparationDetected { .. }
@@ -1526,8 +1413,7 @@ impl EstimationError {
             Self::PirlsDidNotConverge { .. }
             | Self::FixedLambdaNewtonDidNotConverge { .. }
             | Self::BlockRemlDidNotConverge { .. }
-            | Self::NegativeBinomialAlternationDidNotConverge { .. }
-            | Self::BetaPrecisionRefinementDidNotConverge { .. }
+            | Self::ScaleDidNotSettle { .. }
             | Self::IdentifiedRankNotLocallyConstant { .. }
             | Self::RemlOptimizationFailed(_)
             | Self::TrialPointRefused { .. }
@@ -1622,11 +1508,8 @@ impl EstimationError {
             Self::BlockRemlDidNotConverge { .. } => {
                 "EstimationError::BlockRemlDidNotConverge"
             }
-            Self::NegativeBinomialAlternationDidNotConverge { .. } => {
-                "EstimationError::NegativeBinomialAlternationDidNotConverge"
-            }
-            Self::BetaPrecisionRefinementDidNotConverge { .. } => {
-                "EstimationError::BetaPrecisionRefinementDidNotConverge"
+            Self::ScaleDidNotSettle { .. } => {
+                "EstimationError::ScaleDidNotSettle"
             }
             Self::PerfectSeparationDetected { .. } => "EstimationError::PerfectSeparationDetected",
             Self::PrefitPerfectSeparationDetected { .. } => {

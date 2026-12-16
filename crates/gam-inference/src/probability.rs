@@ -76,7 +76,7 @@ pub use gam_math::probability::normal_logsf;
 /// existing callers.
 pub use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 
-/// Standard normal quantile Φ⁻¹(p) using Acklam's rational approximation.
+/// Standard normal quantile Φ⁻¹(p).
 /// Implementation lives in `gam-math`; re-exported to keep
 /// `crate::probability::standard_normal_quantile` resolving for all existing callers.
 pub use gam_math::probability::standard_normal_quantile;

@@ -1909,44 +1909,6 @@ impl<'a> RemlState<'a> {
     //  Unified REML evaluation with link-parameter ext_coords
     // ═══════════════════════════════════════════════════════════════════════════
 
-    /// Evaluate the unified REML/LAML objective with SAS or mixture link
-    /// parameters injected as ext_coords into the `InnerSolution`.
-    ///
-    /// This replaces the manual gradient computation in the outer optimizer's
-    /// eval_fn closure. The link parameter derivatives (du/dθ, dW/dθ, dℓ/dθ)
-    /// are wrapped as `HyperCoord` objects and passed through the same unified
-    /// evaluator that handles ρ coordinates, giving a single Newton/BFGS step
-    /// over `[ρ, θ_link]` jointly.
-    ///
-    /// # Parameters
-    ///
-    /// - `rho`: log-smoothing parameters (penalty coordinates only, length k)
-    /// - `mode`: evaluation mode (cost-only, cost+gradient, cost+gradient+Hessian)
-    ///
-    /// # Returns
-    ///
-    /// `RemlLamlResult` whose gradient (when requested) has length `k + aux_dim`,
-    /// with the link parameters appended after the ρ coordinates, in the
-    /// coordinates the outer optimizer searches.
-    /// Build link ext_coords from the current runtime link state.
-    pub(crate) fn build_link_ext_coords(
-        &self,
-        bundle: &EvalShared,
-    ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        if let Some(sas_state) = &self.runtime_sas_link_state {
-            let is_beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
-            self.build_sas_link_ext_coords(bundle, sas_state, is_beta_logistic)
-        } else if let Some(mix_state) = &self.runtime_mixture_link_state {
-            self.build_mixture_link_ext_coords(bundle, mix_state)
-        } else {
-            // Student-t (ln σ, ln ν); empty for every other family.
-            self.build_student_t_ext_coords(bundle)
-        }
-    }
-
     /// Check that Firth/Jeffreys is not active (incompatible with link ext_coords).
     pub(crate) fn reject_firth_link_ext(&self) -> Result<(), EstimationError> {
         if reml_robust_jeffreys_link(&self.config).is_some() {
