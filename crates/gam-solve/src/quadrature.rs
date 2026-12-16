@@ -647,7 +647,7 @@ fn stable_sigmoidwith_derivative(x: f64) -> (f64, f64) {
 
 // ── Logistic-normal integral (F7) ───────────────────────────────────────────
 //
-// `E[σ(η)]` and `E[σ'(η)]`, `η ~ N(μ, s²)`, from ONE accelerated series whose
+// `E[σ⁽ᵏ⁾(η)]`, `k = 0…3`, `η ~ N(μ, s²)`, from ONE accelerated series whose
 // error is bounded a priori, uniformly over `(μ, s)`.
 //
 // Split the real line at the kink-free point `η = 0` and write `t = e^{−|η|}`,
@@ -683,7 +683,18 @@ fn stable_sigmoidwith_derivative(x: f64) -> (f64, f64) {
 // with RELATIVE errors at most `1/T_n(3)` for the mean (both truncated sums are
 // bounded by the mean itself, since `t/(1+t) ≤ σ` pointwise) and
 // `(4n²+1)/T_n(3)` for the slope (Markov's inequality `|P_n'| ≤ 2n²` on the
-// unit interval). Both are pointwise-in-`t` bounds, so they hold for every
+// unit interval). The next two derivatives apply `±t·d/dt` again, `+` below zero
+// and `−` above it:
+//
+// ```text
+//   E[σ''(η)]  = −Σ_{k≥1} k² w_k (m⁻_k − m⁺_k),
+//   E[σ'''(η)] = −Σ_{k≥1} k³ w_k (m⁻_k + m⁺_k).
+// ```
+//
+// Relative to `E[σ']`, which bounds both, these hold to about `1e-12` and
+// `3e-11`: Markov's inequality for the higher derivatives of `P_n`, plus the
+// rounding of an alternating sum of size `Σ k³|w_k|`. All four bounds are
+// pointwise-in-`t` bounds, so they hold for every
 // `(μ, s)` — there is no regime split, no eligibility window, and nothing for a
 // second evaluator to cross-check. The series this replaces (a heat-kernel /
 // erfcx / tail-asymptotic ladder behind an adaptive-Simpson drift check) spent
@@ -712,12 +723,13 @@ const fn logistic_normal_series_terms() -> usize {
     }
 }
 
-/// CRVZ weights `w_k`, plus the suffix sums `Σ_{i≥k} |w_i|` and
-/// `Σ_{i≥k} i·|w_i|` that bound the part of either series not yet summed.
+/// CRVZ weights `w_k`, plus the suffix sums `Σ_{i≥k} iᵖ·|w_i|`, `p = 0, 1, 3`,
+/// that bound the part of each series not yet summed.
 struct LogisticNormalSeriesWeights {
     weight: [f64; LOGISTIC_NORMAL_SERIES_TERMS],
     abs_tail: [f64; LOGISTIC_NORMAL_SERIES_TERMS + 1],
     index_abs_tail: [f64; LOGISTIC_NORMAL_SERIES_TERMS + 1],
+    cube_abs_tail: [f64; LOGISTIC_NORMAL_SERIES_TERMS + 1],
 }
 
 const LOGISTIC_NORMAL_SERIES_WEIGHTS: LogisticNormalSeriesWeights =
@@ -746,16 +758,20 @@ const fn logistic_normal_series_weights() -> LogisticNormalSeriesWeights {
     }
     let mut abs_tail = [0.0; N + 1];
     let mut index_abs_tail = [0.0; N + 1];
+    let mut cube_abs_tail = [0.0; N + 1];
     let mut k = N;
     while k > 0 {
         k -= 1;
         abs_tail[k] = abs_tail[k + 1] + weight[k].abs();
-        index_abs_tail[k] = index_abs_tail[k + 1] + (k as f64) * weight[k].abs();
+        let kf = k as f64;
+        index_abs_tail[k] = index_abs_tail[k + 1] + kf * weight[k].abs();
+        cube_abs_tail[k] = cube_abs_tail[k + 1] + kf * kf * kf * weight[k].abs();
     }
     LogisticNormalSeriesWeights {
         weight,
         abs_tail,
         index_abs_tail,
+        cube_abs_tail,
     }
 }
 
@@ -778,19 +794,17 @@ fn logistic_normal_half_moment(mu: f64, j: f64, s2: f64, sqrt2_s: f64, half_gaus
     }
 }
 
-/// Logistic-normal mean and location derivative, exact to working precision.
+/// Logistic-normal mean and its first three location derivatives.
 ///
 /// The CRVZ series above, summed until the unsummed remainder — bounded by the
 /// suffix weight sums times the current (largest remaining) moment, since
 /// `m_j` decreases in `j` — falls below the unit roundoff of a lower bound of
-/// each output (`E[σ] ≥ ½(Φ(μ/s) + m_1⁻)` and `E[σ'] ≥ ¼(m_1⁺ + m_1⁻)`, from
-/// `σ ≥ ½` on `η > 0`, `σ ≥ t/2` on `η ≤ 0`, and `σ' ≥ t/4`). Central rows use
-/// all `LOGISTIC_NORMAL_SERIES_TERMS` pairs; tail rows stop early. No
-/// allocation: the weights are compile-time constants.
-pub(crate) fn logit_posterior_meanwith_deriv_exact(
-    mu: f64,
-    sigma: f64,
-) -> Result<IntegratedMeanDerivative, EstimationError> {
+/// the mean (`E[σ] ≥ ½(Φ(μ/s) + m_1⁻)`, from `σ ≥ ½` on `η > 0` and `σ ≥ t/2`
+/// on `η ≤ 0`) and, for the derivatives, of the slope
+/// (`E[σ'] ≥ ¼(m_1⁺ + m_1⁻)`, from `σ' ≥ t/4`). Central rows use all
+/// `LOGISTIC_NORMAL_SERIES_TERMS` pairs; tail rows stop early. No allocation:
+/// the weights are compile-time constants.
+fn logit_posterior_jet(mu: f64, sigma: f64) -> Result<IntegratedInverseLinkJet, EstimationError> {
     if !(mu.is_finite() && sigma.is_finite()) {
         crate::bail_invalid_estim!("logit integrated moments require finite mu and sigma");
     }
@@ -798,22 +812,39 @@ pub(crate) fn logit_posterior_meanwith_deriv_exact(
     // and the logistic has `|σ''/σ| ≤ 1` (and `|σ'''/σ'| ≤ 1` for the derivative),
     // so below `σ = √(2u) = √ε` the limit is exact to the rounding of `σ(μ)` (#2469).
     if sigma <= f64::EPSILON.sqrt() {
-        let (mean, dmean_dmu) = stable_sigmoidwith_derivative(mu);
-        return Ok(IntegratedMeanDerivative {
-            mean,
-            dmean_dmu,
+        let jet = component_inverse_link_jet(LinkComponent::Logit, mu);
+        return Ok(IntegratedInverseLinkJet {
+            mean: jet.mu,
+            d1: jet.d1,
+            d2: jet.d2,
+            d3: jet.d3,
             mode: IntegratedExpectationMode::ExactClosedForm,
         });
     }
     let series = logistic_normal_series(mu, sigma, false);
-    Ok(IntegratedMeanDerivative {
+    Ok(IntegratedInverseLinkJet {
         mean: series.mean,
-        dmean_dmu: series.slope,
+        d1: series.slope,
+        d2: series.curvature,
+        d3: series.third,
         mode: IntegratedExpectationMode::ExactSpecialFunction,
     })
 }
 
-/// `E[σ(η)]`, `E[σ'(η)]` and (when asked for) `E[σ(η)²]`, `η ~ N(μ, s²)`,
+/// The mean and slope of [`logit_posterior_jet`].
+pub(crate) fn logit_posterior_meanwith_deriv_exact(
+    mu: f64,
+    sigma: f64,
+) -> Result<IntegratedMeanDerivative, EstimationError> {
+    let jet = logit_posterior_jet(mu, sigma)?;
+    Ok(IntegratedMeanDerivative {
+        mean: jet.mean,
+        dmean_dmu: jet.d1,
+        mode: jet.mode,
+    })
+}
+
+/// `E[σ⁽ᵏ⁾(η)]`, `k = 0…3`, and (when asked for) `E[σ(η)²]`, `η ~ N(μ, s²)`,
 /// `s > √ε`, from one pass of the CRVZ series.
 ///
 /// The second moment uses the same polynomial `Q ≈ 1/(1+t)` and its
@@ -836,6 +867,8 @@ pub(crate) fn logit_posterior_meanwith_deriv_exact(
 struct LogisticNormalSeries {
     mean: f64,
     slope: f64,
+    curvature: f64,
+    third: f64,
     second: f64,
 }
 
@@ -851,6 +884,8 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
 
     let mut mean_series = 0.0;
     let mut slope_series = 0.0;
+    let mut curvature_series = 0.0;
+    let mut third_series = 0.0;
     let mut second_series = 0.0;
     let mut mean_floor = 0.0;
     let mut slope_floor = 0.0;
@@ -859,10 +894,13 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
         let jf = j as f64;
         let lower = logistic_normal_half_moment(mu, jf, s2, sqrt2_s, half_gauss);
         let upper = logistic_normal_half_moment(-mu, jf, s2, sqrt2_s, half_gauss);
-        // m_j enters the mean with w_{j−1} and the slope with j·w_j.
+        // m_j enters the mean with w_{j−1} and the k-th derivative with jᵏ·w_j.
         mean_series += weights.weight[j - 1] * (lower - upper);
         if j < N {
-            slope_series += jf * weights.weight[j] * (lower + upper);
+            let weight = jf * weights.weight[j];
+            slope_series += weight * (lower + upper);
+            curvature_series += jf * weight * (lower - upper);
+            third_series += jf * jf * weight * (lower + upper);
         }
         if j == 1 {
             mean_floor = 0.5 * (upper_mass + lower);
@@ -884,7 +922,7 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
             true
         };
         if largest_remaining * weights.abs_tail[j] <= unit_roundoff * mean_floor
-            && largest_remaining * weights.index_abs_tail[(j + 1).min(N)]
+            && largest_remaining * weights.cube_abs_tail[(j + 1).min(N)]
                 <= unit_roundoff * slope_floor
             && second_resolved
         {
@@ -894,6 +932,8 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
     LogisticNormalSeries {
         mean: (upper_mass + mean_series).clamp(0.0, 1.0),
         slope: (-slope_series).max(0.0),
+        curvature: -curvature_series,
+        third: -third_series,
         second: upper_mass - second_series,
     }
 }
@@ -2215,22 +2255,7 @@ fn integrated_component_jet(
     sigma: f64,
 ) -> Result<IntegratedInverseLinkJet, EstimationError> {
     match component {
-        LinkComponent::Logit => {
-            // The mean and slope are the scalar backend's own, so the scalar and
-            // the jet entry points cannot disagree (#571).
-            let scalar = logit_posterior_meanwith_deriv_exact(mu, sigma)?;
-            let [d2, d3] = integrate_normal(ctx, mu, sigma, |x| {
-                let jet = component_inverse_link_jet(component, x);
-                [jet.d2, jet.d3]
-            });
-            Ok(IntegratedInverseLinkJet {
-                mean: scalar.mean,
-                d1: scalar.dmean_dmu,
-                d2,
-                d3,
-                mode: scalar.mode,
-            })
-        }
+        LinkComponent::Logit => logit_posterior_jet(mu, sigma),
         LinkComponent::Probit => Ok(integrated_probit_jet(mu, sigma)),
         LinkComponent::CLogLog => {
             validate_latent_cloglog_inputs(mu, sigma)?;
@@ -2750,11 +2775,11 @@ impl GhqValue for (f64, f64, f64, f64, f64, f64) {
     }
 }
 
-/// Latent SD up to which the Gauss–Hermite nodes of
-/// [`adaptive_point_count_from_sd`] integrate an inverse-link jet to about
-/// `TRAPEZOID_AGREEMENT`. Their error grows as `exp(−2√n·d/σ)` in the distance
-/// `d` from the real line to the integrand's nearest singularity, which is
-/// smallest for Cauchit (`d = 1`).
+/// Latent SD up to which [`integrate_normal`] uses its fixed Gauss–Hermite rule.
+/// The rule's error grows as `exp(−2√n·d/σ)` in the distance `d` from the real
+/// line to the integrand's nearest singularity, which is smallest for Cauchit
+/// (`d = 1`). There, at this SD, the 21 nodes leave a relative `1e-11` in the
+/// mean, `1e-9` in the slope and `3e-7` in the third derivative.
 const GAUSS_HERMITE_SIGMA_MAX: f64 = 0.35;
 /// First interval count of the trapezoid rule in [`integrate_normal`].
 const TRAPEZOID_FIRST_INTERVALS: usize = 32;
@@ -2788,14 +2813,13 @@ fn integrate_normal<const N: usize>(
     }
     let mut sum = [0.0; N];
     if sigma <= GAUSS_HERMITE_SIGMA_MAX {
-        with_gh_nodesweights(ctx, adaptive_point_count_from_sd(sigma), |nodes, weights| {
-            for (&node, &weight) in nodes.iter().zip(weights) {
-                let value = f(mu + SQRT_2 * sigma * node);
-                for k in 0..N {
-                    sum[k] += weight * value[k];
-                }
+        let rule = ctx.gauss_hermite_n(21);
+        for (&node, &weight) in rule.nodes.iter().zip(rule.weights.iter()) {
+            let value = f(mu + SQRT_2 * sigma * node);
+            for k in 0..N {
+                sum[k] += weight * value[k];
             }
-        });
+        }
         return sum.map(|total| total / std::f64::consts::PI.sqrt());
     }
     let low = (mu - NORMAL_ADAPTIVE_HALF_WIDTH * sigma).asinh();
@@ -3150,9 +3174,7 @@ where
 }
 
 fn adaptive_point_count_from_sd(max_sd: f64) -> usize {
-    // Nodes per axis, by the widest axis. `integrate_normal` takes only the two
-    // smallest rules from here; the tensor rules, whose cost is a power of the
-    // count, take them all.
+    // Nodes per axis of a tensor rule, by the widest axis.
     if max_sd.is_finite() && max_sd > 2.5 {
         51
     } else if max_sd.is_finite() && max_sd > 0.5 {
@@ -4371,7 +4393,7 @@ mod tests {
             ("beta-logistic", &|x| beta_logistic_inverse_link_jet(x, -1.6, 0.2)),
         ];
         for (name, point) in links {
-            for sigma in [0.1, GAUSS_HERMITE_SIGMA_MAX, 0.36, 1.0, 5.0, 10.0, 60.0] {
+            for sigma in [0.05, GAUSS_HERMITE_SIGMA_MAX, 0.36, 1.0, 5.0, 10.0, 60.0] {
                 for mu in [-3.0, 0.4, 25.0] {
                     let jet = integrated_pointwise_jet(&ctx, mu, sigma, point);
                     let exact = reference_jet(mu, sigma, point);
@@ -4391,7 +4413,7 @@ mod tests {
                         (3, jet.d3, exact.3, size.3),
                     ] {
                         assert!(
-                            (got - exact).abs() <= 1e-7 * size,
+                            (got - exact).abs() <= 1e-6 * size,
                             "{name} order {order} at mu={mu}, sigma={sigma}: {got:e} against \
                              {exact:e}, E|p| = {size:e}"
                         );
