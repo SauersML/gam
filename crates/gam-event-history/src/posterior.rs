@@ -194,7 +194,6 @@ impl EventHistoryPredictor {
             if moved && mesh.max(rule) <= 1.0 {
                 pairs = self.table_pairs(&window, gh, Points::Drawn, 0..first)?;
                 average = Average::of(&pairs, &[], &fitted);
-                moved = false;
                 (mesh, rule) = excesses(&average);
             }
             log::debug!(
