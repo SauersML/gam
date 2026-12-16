@@ -101,18 +101,6 @@ Group effects are always shrunk toward their average, by an amount REML
 estimates. With plenty of rows per level the shrinkage is negligible. Use
 `factor(year)` to treat a numeric column as levels.
 
-With `group(site)` or `s(x, site, bs="re")`, a row from a new group gets the average
-prediction over groups, and its standard error and interval include the estimated
-variance between groups. `mean_plugin` is the value for an average group; under a
-curved link the two differ. The variance is still missing, and the intervals for a new
-group are too narrow, in:
-
-- location-scale, survival, marginal-slope, transformation-normal and multinomial
-  models;
-- fits with a shape constraint or a flexible link;
-- `s(x, site, bs="re")` with a `by=`;
-- draws from `sample` and `sample_replicates`.
-
 In `y ~ x + s(x, site, bs="re")` and `y ~ s(x) + fs(x, site)`, the standard error of the
 common part is for the population the groups come from, so it includes how much they
 differ. For the groups in the data alone, use `sz(site, x)`.
