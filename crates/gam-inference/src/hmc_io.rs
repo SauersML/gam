@@ -37,6 +37,7 @@ use gam_problem::types::{
 };
 use gam_solve::estimate::reml::{FirthDenseOperator, JeffreysHalfLogDet};
 use gam_solve::estimate::{UnifiedFitResult, validate_explicit_dense_hessian_for_whitening};
+use crate::truncated_gaussian::{GaussianReference, LogDensity, sample_reflective_hmc};
 use gam_solve::model_types::InferenceCovarianceMode;
 use general_mcmc::generic_hmc::HamiltonianTarget;
 pub use general_mcmc::generic_nuts::NUTSMassMatrixConfig;
@@ -863,7 +864,12 @@ impl NutsPosterior {
 
         let mut firth_logdet = 0.0;
         if self.firth_enabled {
-            match firth_jeffreys_logp_and_grad(&self.data.likelihood.spec, &self.data, &eta) {
+            match firth_jeffreys_logp_and_grad(
+                &self.data.likelihood.spec,
+                &self.data.x,
+                self.data.weights.view(),
+                &eta,
+            ) {
                 Ok((value, grad_beta_firth)) => {
                     firth_logdet = value;
                     grad_ll_beta += &grad_beta_firth;
@@ -1011,47 +1017,29 @@ fn validate_binary_responses(
 /// and gradient for probit / cloglog / adaptive (SAS, mixture) links.
 fn firth_jeffreys_logp_and_grad(
     likelihood: &LikelihoodSpec,
-    data: &SharedData,
+    x: &Array2<f64>,
+    weights: ArrayView1<'_, f64>,
     eta: &Array1<f64>,
 ) -> Result<(f64, Array1<f64>), HmcError> {
-    if eta.len() != data.n_samples {
-        return Err(HmcError::DimensionMismatch {
-            reason: format!(
-                "Firth Jeffreys term eta length {} != number of samples {}",
-                eta.len(),
-                data.n_samples
-            ),
-        });
-    }
-    if data.dim == 0 || data.n_samples == 0 {
-        return Ok((0.0, Array1::zeros(data.dim)));
-    }
-    validate_firth_likelihood_support(likelihood, true)?;
-    if data.weights.iter().all(|w| *w == 0.0) {
-        return Ok((0.0, Array1::zeros(data.dim)));
-    }
-
-    let jeffreys_link =
+    let link =
         likelihood_spec_jeffreys_link(likelihood).ok_or_else(|| HmcError::FirthUnsupported {
             reason: format!(
                 "Firth Jeffreys term has no Fisher-weight jet for {}",
                 likelihood.pretty_name()
             ),
         })?;
-    let op = if data.weights.iter().all(|&w| w == 1.0) {
-        FirthDenseOperator::build_for_link(&jeffreys_link, data.x.as_ref(), eta)
-    } else {
-        FirthDenseOperator::build_with_observation_weights_for_link(
-            &jeffreys_link,
-            data.x.as_ref(),
-            eta,
-            data.weights.view(),
-        )
+    if x.is_empty() || weights.iter().all(|w| *w == 0.0) {
+        return Ok((0.0, Array1::zeros(x.ncols())));
     }
+    if weights.iter().all(|&w| w == 1.0) {
+        FirthDenseOperator::build_for_link(&link, x, eta)
+    } else {
+        FirthDenseOperator::build_with_observation_weights_for_link(&link, x, eta, weights)
+    }
+    .map(|op| op.jeffreys_logdet_and_beta_gradient())
     .map_err(|e| HmcError::SamplingFailed {
         reason: format!("Firth Jeffreys operator failed: {e}"),
-    })?;
-    Ok(op.jeffreys_logdet_and_beta_gradient())
+    })
 }
 
 // ============================================================================
@@ -1195,8 +1183,7 @@ mod tests {
     }
 
     use super::{
-        FamilyNutsInputs, GlmFlatInputs, NUTS_CHAINS, NutsConfig, NutsPosterior, NutsResult,
-        SharedData, exact_glm_logp_and_grad_into, firth_jeffreys_logp_and_grad,
+        GlmFlatInputs, NUTS_CHAINS, NutsConfig, NutsPosterior, NutsResult, SharedData, exact_glm_logp_and_grad_into, firth_jeffreys_logp_and_grad,
         laplace_directional_cubic_diagnostic_on_eigenpairs, laplace_skewness_threshold,
         laplace_trustworthiness_from_skewness, run_logit_polya_gamma_gibbs,
         run_nuts_sampling_flattened_family,
@@ -1976,24 +1963,16 @@ mod tests {
             [1.0, 0.8, 1.0],
             [1.0, -1.2, 1.0],
         ];
-        let y = array![1.0, 0.0, 1.0, 0.0];
         let weights = array![1.0, 2.0, 0.5, 1.5];
         let eta = array![0.2, -0.1, 0.4, -0.3];
 
-        let data = SharedData {
-            x: Arc::new(x.clone()),
-            y: Arc::new(y),
-            weights: Arc::new(weights.clone()),
-            mode: Arc::new(Array1::zeros(x.ncols())),
-            offset: None,
-            likelihood: nuts_test_likelihood(NutsFamily::BinomialLogit, 1.0),
-            n_samples: x.nrows(),
-            dim: x.ncols(),
-        };
-
-        let (value, grad) =
-            firth_jeffreys_logp_and_grad(&NutsFamily::BinomialLogit.likelihood_spec(), &data, &eta)
-                .expect("firth");
+        let (value, grad) = firth_jeffreys_logp_and_grad(
+            &NutsFamily::BinomialLogit.likelihood_spec(),
+            &x,
+            weights.view(),
+            &eta,
+        )
+        .expect("firth");
 
         assert!(value.is_finite());
         assert_eq!(grad.len(), x.ncols());
@@ -2005,7 +1984,8 @@ mod tests {
         // make these equal (finding 19, #2245).
         let (value_probit, grad_probit) = firth_jeffreys_logp_and_grad(
             &NutsFamily::BinomialProbit.likelihood_spec(),
-            &data,
+            &x,
+            weights.view(),
             &eta,
         )
         .expect("probit firth");
@@ -2178,7 +2158,7 @@ mod tests {
                 response: ResponseFamily::Binomial,
                 link: InverseLink::Standard(StandardLink::Logit),
             },
-            FamilyNutsInputs::Glm(GlmFlatInputs {
+            GlmFlatInputs {
                 x: x.view(),
                 y: y.view(),
                 weights: w.view(),
@@ -2189,7 +2169,7 @@ mod tests {
                 dispersion: gam_solve::estimate::Dispersion::UNIT,
                 firth_bias_reduction: false,
                 offset: None,
-            }),
+            },
             &cfg,
         )
         .expect("dispatch should use PG Gibbs and not require Hessian factorization");
@@ -2229,7 +2209,7 @@ mod tests {
                 response: ResponseFamily::Gaussian,
                 link: InverseLink::Standard(StandardLink::Identity),
             },
-            FamilyNutsInputs::Glm(GlmFlatInputs {
+            GlmFlatInputs {
                 x: x.view(),
                 y: y.view(),
                 weights: w.view(),
@@ -2241,7 +2221,7 @@ mod tests {
                     .expect("finite positive dispersion"),
                 firth_bias_reduction: false,
                 offset: Some(offset.view()),
-            }),
+            },
             &cfg,
         )
         .expect("Gaussian identity draws from its conjugate posterior");
@@ -2329,7 +2309,7 @@ mod tests {
                 response: ResponseFamily::Binomial,
                 link: InverseLink::Standard(StandardLink::Probit),
             },
-            FamilyNutsInputs::Glm(GlmFlatInputs {
+            GlmFlatInputs {
                 x: x.view(),
                 y: y.view(),
                 weights: w.view(),
@@ -2340,7 +2320,7 @@ mod tests {
                 dispersion: gam_solve::estimate::Dispersion::UNIT,
                 firth_bias_reduction: false,
                 offset: None,
-            }),
+            },
             &cfg,
         ) {
             Ok(_) => panic!("non-SPD Hessian should fail after probit routes to the NUTS path"),
@@ -2371,7 +2351,7 @@ mod tests {
                 response: ResponseFamily::Poisson,
                 link: InverseLink::Standard(StandardLink::Log),
             },
-            FamilyNutsInputs::Glm(GlmFlatInputs {
+            GlmFlatInputs {
                 x: x.view(),
                 y: y.view(),
                 weights: w.view(),
@@ -2382,7 +2362,7 @@ mod tests {
                 dispersion: gam_solve::estimate::Dispersion::UNIT,
                 firth_bias_reduction: true,
                 offset: None,
-            }),
+            },
             &cfg,
         ) {
             Ok(_) => panic!("Poisson Firth should be rejected explicitly"),
@@ -5149,6 +5129,106 @@ pub(crate) fn run_nuts_sampling(
     log::debug!("NUTS sampling complete: {}", run_stats);
 
     Ok(result)
+}
+
+/// Draws from the exact posterior of a GLM by Hamiltonian Monte Carlo split
+/// around its Laplace approximation `N(mode, cov_scale·H⁻¹)`
+/// ([`crate::truncated_gaussian`]).
+///
+/// The target is `ℓ(β) − βᵀSβ/(2·cov_scale)`, plus the Jeffreys term
+/// `½ log|I(β)|` for a Firth fit. `cov_scale` is the scale the fit's covariance
+/// `Vb = cov_scale·H⁻¹` carries: the dispersion for a profiled Gaussian and one
+/// for every family whose working weights already hold it (#679, #680).
+pub fn run_glm_hmc(
+    glm: &GlmFlatInputs<'_>,
+    likelihood: GlmLikelihoodSpec,
+    config: &NutsConfig,
+) -> Result<NutsResult, String> {
+    validate_nuts_config(config).map_err(String::from)?;
+    validate_hmc_arrays(
+        glm.x,
+        glm.y,
+        glm.weights,
+        glm.penalty_matrix,
+        glm.mode,
+        glm.hessian,
+        "GLM posterior",
+    )
+    .map_err(String::from)?;
+    let (likelihood, cov_scale) =
+        resolve_hmc_likelihood(likelihood, glm.dispersion).map_err(String::from)?;
+    validate_firth_likelihood_support(&likelihood.spec, glm.firth_bias_reduction)
+        .map_err(String::from)?;
+    if likelihood.spec.is_binomial() {
+        validate_binary_responses("binomial posterior", &glm.y, &glm.weights)
+            .map_err(String::from)?;
+    }
+    if matches!(
+        likelihood.spec.response,
+        ResponseFamily::NegativeBinomial { .. }
+    ) {
+        validate_count_responses("negative-binomial posterior", &glm.y, &glm.weights)
+            .map_err(String::from)?;
+    }
+    let (n, p) = glm.x.dim();
+    if let Some(offset) = glm.offset
+        && !(offset.len() == n && offset.iter().all(|value| value.is_finite()))
+    {
+        return Err(HmcError::InvalidConfig {
+            reason: format!("GLM posterior: the offset must hold {n} finite values"),
+        }
+        .into());
+    }
+    let jeffreys_design = glm.firth_bias_reduction.then(|| glm.x.to_owned());
+    let evaluator = || -> LogDensity<'_> {
+        let mut eta = Array1::<f64>::zeros(n);
+        let mut score = Array1::<f64>::zeros(n);
+        let mut penalty_gradient = Array1::<f64>::zeros(p);
+        let (likelihood, jeffreys_design) = (&likelihood, jeffreys_design.as_ref());
+        Box::new(move |beta, gradient| {
+            fast_av_into(&glm.x, beta, &mut eta);
+            if let Some(offset) = glm.offset {
+                eta += &offset;
+            }
+            let mut value = gam_solve::pirls::eta_log_likelihood_value_and_score_into(
+                glm.y,
+                &eta,
+                likelihood,
+                &likelihood.spec.link,
+                glm.weights,
+                &mut score,
+            )
+            .ok()?;
+            gradient.assign(&fast_atv(&glm.x, &score));
+            if let Some(x) = jeffreys_design {
+                let (half_log_det, jeffreys_gradient) =
+                    firth_jeffreys_logp_and_grad(&likelihood.spec, x, glm.weights, &eta).ok()?;
+                value += half_log_det;
+                *gradient += &jeffreys_gradient;
+            }
+            fast_av_into(&glm.penalty_matrix, beta, &mut penalty_gradient);
+            gradient.scaled_add(-cov_scale.recip(), &penalty_gradient);
+            Some(value - 0.5 * beta.dot(&penalty_gradient) / cov_scale)
+        })
+    };
+    let mode = glm.mode.to_owned();
+    let draws = sample_reflective_hmc(
+        &GaussianReference {
+            center: &mode,
+            penalized_hessian: &glm.hessian.to_owned(),
+            sqrt_scale: cov_scale.sqrt(),
+        },
+        &mode,
+        None,
+        Some(&evaluator),
+        config.n_samples,
+        chain_stream_seed(config.seed, 0, 0x0F65_83B2_BC71_4D9E),
+    )?;
+    let sampler = PosteriorSampler::ReflectiveHmc {
+        accepted: draws.accepted,
+        proposals: NUTS_CHAINS * config.n_samples,
+    };
+    Ok(draws.into_result(sampler))
 }
 
 /// Exact posterior draws for the Gaussian-identity target.

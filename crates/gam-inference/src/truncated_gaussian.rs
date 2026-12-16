@@ -668,7 +668,7 @@ fn advance(z: &mut Array1<f64>, v: &mut Array1<f64>, t: f64) {
 /// Box–Muller standard-normal draw, matching the engine's other sampler RNG
 /// paths (`sample.rs`, the bounded latent sampler).
 #[inline]
-fn standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
+pub(crate) fn standard_normal<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
     // `random::<f64>()` lies in [0, 1); its complement lies in (0, 1], so `ln u1` is finite.
     let u1 = 1.0 - rng.random::<f64>();
     let u2 = rng.random::<f64>();

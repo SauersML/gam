@@ -20,6 +20,8 @@ pub use gam_problem::dispersion_cov;
 pub mod difference_smooth;
 pub mod effects;
 pub mod fisher_rao;
+#[cfg(test)]
+mod glm_posterior_tests;
 pub use gam_terms::inference::higher_order;
 pub mod hmc_io;
 pub mod interval_reference;
