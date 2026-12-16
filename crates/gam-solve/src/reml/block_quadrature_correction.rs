@@ -417,13 +417,13 @@ impl<'a> RemlState<'a> {
             return Ok((zero(), 0.0));
         }
 
-        // Resolve the injected gam-inference corrector. When the inference tier
-        // is not linked / registered, decline the correction (zero contribution) —
-        // the same safe no-op as every other decline branch here.
-        let Some(corrector) = gam_problem::laplace_sampler_contract::laplace_marginal_corrector()
-        else {
-            return Ok((zero(), 0.0));
-        };
+        // Only the corrector can say that this fit needs no correction, so a fit without one is
+        // refused, not scored as if it needed none.
+        let corrector = gam_problem::laplace_sampler_contract::laplace_marginal_corrector().ok_or(
+            EstimationError::HookUnregistered {
+                computation: "the block correction of the smoothing criterion",
+            },
+        )?;
 
         // The eigensystem every step below reads: the block's directions `v_r`,
         // their curvatures `λ_r`, and the resolvent the mode and gap terms are

@@ -22,7 +22,7 @@ use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, set_laplace_marginal_corrector,
 };
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
-use gam_solve::estimate::{ExternalOptimOptions, evaluate_externalgradient};
+use gam_solve::estimate::{EstimationError, ExternalOptimOptions, evaluate_externalgradient};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2};
 
@@ -130,7 +130,7 @@ fn binomial_fixture(n: usize) -> (Array1<f64>, Array2<f64>, Vec<BlockwisePenalty
     (y, x, penalties)
 }
 
-fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
+fn outer_gradient(firth_bias_reduction: Option<bool>) -> Result<Array1<f64>, EstimationError> {
     let (y, x, penalties) = binomial_fixture(120);
     let n = y.len();
     let opts = ExternalOptimOptions {
@@ -156,8 +156,7 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
     let rho = Array1::from(vec![0.0_f64, 0.5]);
     let weights = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
-    let before = DIAGNOSTIC_CALLS.load(Ordering::SeqCst);
-    let gradient = evaluate_externalgradient(
+    evaluate_externalgradient(
         y.view(),
         weights.view(),
         x,
@@ -166,7 +165,12 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
         &opts,
         &rho,
     )
-    .expect("the binomial-logit outer gradient evaluates");
+}
+
+fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
+    let before = DIAGNOSTIC_CALLS.load(Ordering::SeqCst);
+    let gradient =
+        outer_gradient(firth_bias_reduction).expect("the binomial-logit outer gradient evaluates");
     assert!(
         gradient.iter().all(|value| value.is_finite()),
         "outer gradient must be finite (firth={firth_bias_reduction:?}): {gradient}"
@@ -176,6 +180,14 @@ fn diagnostic_calls_for(firth_bias_reduction: Option<bool>) -> usize {
 
 #[test]
 fn block_quadrature_is_declined_under_firth_and_consulted_without_it_784() {
+    // Without a corrector nothing can say whether this fit needs the correction. It used to be
+    // scored as if it did not.
+    let refusal = outer_gradient(None).expect_err("a fit without a corrector is refused");
+    assert!(
+        refusal.to_string().contains("no implementation registered"),
+        "{refusal}"
+    );
+    outer_gradient(Some(true)).expect("a Firth fit needs no corrector");
     drop(set_laplace_marginal_corrector(Box::new(DiagnosticCounter)));
     let plain = diagnostic_calls_for(None);
     assert!(

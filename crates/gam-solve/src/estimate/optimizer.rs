@@ -4172,7 +4172,7 @@ where
                         &rho_continuation,
                         &certified_railed_rho,
                     )
-                });
+                })?;
         }
 
         // Standard errors: prefer the diagonal of the full inverse when

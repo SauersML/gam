@@ -16,14 +16,7 @@ const RAYON_WORKER_STACK_SIZE: usize = gam_runtime::parallel::WORKER_STACK_SIZE;
 pub(crate) fn init_parallelism() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        drop(
-            gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-                gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-            )),
-        );
-        drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-            Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-        ));
+        gam_inference::register_fit_hooks();
         drop(
             rayon::ThreadPoolBuilder::new()
                 .stack_size(RAYON_WORKER_STACK_SIZE)

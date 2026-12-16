@@ -272,10 +272,13 @@ impl<'a> RemlState<'a> {
         final_rho: &Array1<f64>,
         continuation: &crate::estimate::rho_domain::CriterionContinuation,
         railed_rho: &[usize],
-    ) -> (
-        gam_problem::rho_posterior::RhoPosteriorOutcome,
-        Option<gam_problem::rho_posterior::RhoPosteriorEscalation>,
-    ) {
+    ) -> Result<
+        (
+            gam_problem::rho_posterior::RhoPosteriorOutcome,
+            Option<gam_problem::rho_posterior::RhoPosteriorEscalation>,
+        ),
+        EstimationError,
+    > {
         // DATA types contract-downed to gam-problem (#1521); the adequacy /
         // escalation COMPUTATION (`rho_posterior_adequacy`,
         // `escalate_rho_posterior`) lives UP in the monolith
@@ -289,25 +292,24 @@ impl<'a> RemlState<'a> {
             RhoPosteriorNotComputed, RhoPosteriorOutcome, RhoProposalAdequacy,
         };
         if final_rho.is_empty() {
-            return (RhoPosteriorOutcome::NotApplicable, None);
+            return Ok((RhoPosteriorOutcome::NotApplicable, None));
         }
-        let Some(escalator) = gam_problem::rho_posterior::rho_posterior_escalator() else {
-            return (
-                RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::EscalatorUnregistered),
-                None,
-            );
-        };
+        let escalator = gam_problem::rho_posterior::rho_posterior_escalator().ok_or(
+            EstimationError::HookUnregistered {
+                computation: "the check of the smoothing parameters' posterior",
+            },
+        )?;
         let outer_hessian = match self.compute_lamlhessian_consistent(final_rho) {
             Ok(outer_hessian) => outer_hessian,
             Err(error) => {
-                return (
+                return Ok((
                     RhoPosteriorOutcome::NotComputed(
                         RhoPosteriorNotComputed::OuterHessianUnavailable {
                             reason: error.to_string(),
                         },
                     ),
                     None,
-                );
+                ));
             }
         };
         let cost = |rho: &Array1<f64>| {
@@ -424,7 +426,7 @@ impl<'a> RemlState<'a> {
             }
             _ => None,
         };
-        (outcome, escalation)
+        Ok((outcome, escalation))
     }
 
     /// The smoothing-parameter correction of the coefficient covariance,

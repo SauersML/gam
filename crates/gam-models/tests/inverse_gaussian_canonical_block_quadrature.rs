@@ -16,8 +16,8 @@
 //! smooth and the rule converges geometrically. The fixture is the sweep's seed-0 cell,
 //! exported from `bench/pygam_compare/worker.py::make_data`.
 //!
-//! The binary installs the production Laplace corrector, as `src/lib.rs` does for the wheel; the
-//! shared suite installs none, and without one the block correction never runs.
+//! The binary registers the program's Laplace corrector, as `src/lib.rs` does for the wheel;
+//! without one this fit is refused.
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
@@ -26,14 +26,7 @@ use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 const P1_N100: &str = include_str!("fixtures/inverse_gaussian_canonical_p1_n100.csv");
 
 fn install_production_correctors() {
-    drop(
-        gam_problem::laplace_sampler_contract::set_laplace_marginal_corrector(Box::new(
-            gam_inference::hmc_io::HmcIoLaplaceMarginalCorrector,
-        )),
-    );
-    drop(gam_problem::rho_posterior::set_rho_posterior_escalator(
-        Box::new(gam_inference::rho_posterior::HmcIoRhoPosteriorEscalator),
-    ));
+    gam_inference::register_fit_hooks();
 }
 
 fn dataset(csv_text: &str) -> EncodedDataset {
