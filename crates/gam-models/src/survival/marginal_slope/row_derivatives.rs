@@ -515,8 +515,9 @@ pub(super) fn anchored_row_derivative<const N: usize>(
     } else if N < coefficients.len() {
         anchored_rate(coefficients, inputs)
     } else {
-        let sixth = anchor_taylor_through_sixth(coefficients[0][0], q1, slope, context.grid)?;
-        anchored_rate(&sixth, inputs)
+        let sixth =
+            AnchorTable::<ANCHOR_SIXTH_SLOTS>::at(table.root(), q1, slope, context.grid)?;
+        anchored_rate(sixth.coefficients(), inputs)
     };
     let exit = Endpoint { index: anchored_index(coefficients, inputs), rate };
     Ok(time_constant_derivative(primaries, inputs, neg_etas, &entry, &exit))

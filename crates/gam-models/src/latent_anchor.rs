@@ -32,22 +32,22 @@
 //!
 //! and the second and third orders likewise.
 //!
-//! This module owns two things and nothing else: the root itself
-//! ([`solve_anchor`], and [`solve_anchor_in_slot`] through a row's root
-//! slot), and its Taylor table through order five ([`AnchorTaylor`], and
-//! [`anchor_taylor_in_slot`] through the same slot), whose orders through
-//! three are the implicit derivatives the direct order-two lowering reads
-//! ([`AnchorDerivatives`]) and whose lift onto any [`JetField`] serves the
-//! higher-order carriers (gam#2928). The Gaussian closed form is the special
-//! case of both: on a Gaussian
-//! quadrature grid the root is `q·√(1 + b²)` to quadrature tolerance, which is
-//! what `anchor_tests::gaussian_grid_reproduces_the_closed_form` pins.
+//! This module owns two things and nothing else: the root itself with its rate
+//! `α_q` ([`solve_anchor_root`], and [`solve_anchor_in_slot`] through a row's
+//! root slot), and its Taylor table ([`AnchorTable`]): through order three for
+//! the direct order-two lowering ([`AnchorDerivatives`]), and through order five
+//! ([`AnchorTaylor`]) for the higher-order derivatives and the lift onto any
+//! [`JetField`] (gam#2928). The Gaussian closed form is the special case of
+//! both: on a Gaussian quadrature grid the root is `q·√(1 + b²)` to quadrature
+//! tolerance, which is what
+//! `anchor_tests::gaussian_grid_reproduces_the_closed_form` pins.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use gam_linalg::utils::splitmix64_hash;
 use gam_math::nested_dual::JetField;
 use gam_math::probability::{
-    normal_cdf, normal_cdf_and_pdf, normal_logcdf, normal_pdf,
+    normal_cdf, normal_cdf_and_pdf, normal_logcdf, normal_logcdf_derivatives,
+    normal_logcdf_derivatives_through_sixth, normal_pdf,
     signed_probit_logcdf_and_mills_ratio,
 };
 use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
@@ -136,44 +136,55 @@ pub(crate) fn gaussian_anchor(q: f64, observed_slope: f64) -> f64 {
 /// Entries in a global law's cross-row root table: a power of two.
 const SHARED_ROOT_SLOTS: usize = 256;
 
+/// A solved anchor: `α(q, b)` and its rate `α_q`.
+///
+/// With `T` the smaller marginal tail the equation is `T(α) = Φ(∓q)`, so the
+/// rate is the ratio of hazards `(φ(q)/Φ(∓q)) / |(log T)′|`, read off the slope
+/// the solve ends with. A tail and its density move together with `α`, so the
+/// ratio keeps in a tail the digits that `φ(q)/Σ_k w_k φ(η_k)` loses to the
+/// root's own error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AnchorRoot {
+    pub(crate) alpha: f64,
+    pub(crate) a_q: f64,
+}
+
 /// The Taylor coefficients a [`RootSlot`] carries beside `α`: `c[i][j]` for
-/// `1 ≤ i + j ≤ 5` ([`AnchorTaylor::stored_entries`]).
+/// `1 ≤ i + j ≤ 5` ([`stored_entries`]).
 const TABLE_COEFFICIENTS: usize = 20;
 
-/// One stored anchor: the exact inputs of the equation it solved, its root,
-/// and — once a consumer that reads them has differentiated that root — its
-/// Taylor table, published under a sequence lock so a reader sees one
-/// completed write or nothing.
+/// `(i, j)` of each coefficient a [`RootSlot`] stores beside the root, by total
+/// degree: `c[d][0], c[d−1][1], …, c[0][d]` for `1 ≤ d < slots`. The table of a
+/// lower order is a prefix of a higher one's.
+fn stored_entries(slots: usize) -> impl Iterator<Item = (usize, usize)> {
+    (1..slots).flat_map(|degree| (0..=degree).rev().map(move |i| (i, degree - i)))
+}
+
+/// One stored anchor: the exact inputs of the equation it solved, its root, and
+/// its Taylor table through the order a consumer has asked for, published under
+/// a sequence lock so a reader sees one completed write or nothing.
 #[derive(Debug)]
 struct RootSlot {
     sequence: AtomicU64,
     q: AtomicU64,
     slope: AtomicU64,
     root: AtomicU64,
-    /// The table's coefficients at `root` in [`AnchorTaylor::stored_entries`]
-    /// order, `NaN` while no consumer has differentiated it.
+    /// The table at `root` in [`stored_entries`] order. The first cell is `α_q`,
+    /// which every root comes with; the first cell past the orders asked for is
+    /// `NaN`.
     table: [AtomicU64; TABLE_COEFFICIENTS],
 }
 
-/// A completed read of a [`RootSlot`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct StoredAnchor {
-    q: u64,
-    slope: u64,
-    root: f64,
-    taylor: Option<AnchorTaylor>,
-}
-
 /// The inputs and root of one completed write of a [`RootSlot`], without its
-/// table: what deciding a hit and seeding a solve read (gam#2928).
+/// table: what deciding a hit reads (gam#2928).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct StoredRoot {
     /// The sequence the write left, so a later table read can tell whether it
     /// still reads the same write.
     sequence: u64,
-    q: u64,
-    slope: u64,
-    root: f64,
+    /// The bits of `(q, b)`.
+    inputs: (u64, u64),
+    root: AnchorRoot,
 }
 
 impl RootSlot {
@@ -189,59 +200,41 @@ impl RootSlot {
     }
 
     /// The stored inputs and root from one completed write, or `None` while a
-    /// writer holds the slot or finished a write during the read. Most slot
-    /// calls only compare inputs or read the root, so the table is not loaded
-    /// here (gam#2928).
+    /// writer holds the slot or finished a write during the read.
     fn read_root(&self) -> Option<StoredRoot> {
-        let before = self.sequence.load(Ordering::Acquire);
-        if before & 1 == 1 {
+        let sequence = self.sequence.load(Ordering::Acquire);
+        if sequence & 1 == 1 {
             return None;
         }
-        let q = self.q.load(Ordering::Acquire);
-        let slope = self.slope.load(Ordering::Acquire);
-        let root = f64::from_bits(self.root.load(Ordering::Acquire));
-        (self.sequence.load(Ordering::Acquire) == before).then_some(StoredRoot {
-            sequence: before,
-            q,
-            slope,
-            root,
-        })
+        let inputs = (self.q.load(Ordering::Acquire), self.slope.load(Ordering::Acquire));
+        let root = AnchorRoot {
+            alpha: f64::from_bits(self.root.load(Ordering::Acquire)),
+            a_q: f64::from_bits(self.table[0].load(Ordering::Acquire)),
+        };
+        (self.sequence.load(Ordering::Acquire) == sequence)
+            .then_some(StoredRoot { sequence, inputs, root })
     }
 
     /// The table the write `stored` read published, or `None` while that write
-    /// published none or another write has begun since.
-    fn read_table(&self, stored: &StoredRoot) -> Option<AnchorTaylor> {
-        let mut coefficients = [[0.0; TAYLOR_SLOTS]; TAYLOR_SLOTS];
-        coefficients[0][0] = stored.root;
-        for (cell, (i, j)) in self.table.iter().zip(AnchorTaylor::stored_entries()) {
-            coefficients[i][j] = f64::from_bits(cell.load(Ordering::Acquire));
+    /// published a lower order or another write has begun since.
+    fn read_table<const SLOTS: usize>(&self, stored: &StoredRoot) -> Option<AnchorTable<SLOTS>> {
+        let mut table = AnchorTable::constant(stored.root.alpha);
+        for (cell, (i, j)) in self.table.iter().zip(stored_entries(SLOTS)) {
+            table.coefficients[i][j] = f64::from_bits(cell.load(Ordering::Acquire));
         }
-        if self.sequence.load(Ordering::Acquire) != stored.sequence {
-            return None;
-        }
-        coefficients
-            .iter()
-            .flatten()
-            .all(|value| value.is_finite())
-            .then_some(AnchorTaylor { coefficients })
+        (self.sequence.load(Ordering::Acquire) == stored.sequence && table.is_finite())
+            .then_some(table)
     }
 
-    /// The stored anchor from one completed write, with its table where the
-    /// same write published one, or `None` while a writer holds the slot.
-    fn read(&self) -> Option<StoredAnchor> {
-        let stored = self.read_root()?;
-        Some(StoredAnchor {
-            q: stored.q,
-            slope: stored.slope,
-            root: stored.root,
-            taylor: self.read_table(&stored),
-        })
-    }
-
-    /// Publish a solved anchor, with its table where the writer has one. A
-    /// writer that finds the slot held skips it: the slot is a cache, and the
-    /// other writer's anchor serves as well.
-    fn write(&self, anchor: &StoredAnchor) {
+    /// Publish a solved anchor with its table. A writer that finds the slot held
+    /// skips it: the slot is a cache, and the other writer's anchor serves as
+    /// well.
+    fn write<const SLOTS: usize>(
+        &self,
+        inputs: (u64, u64),
+        root: AnchorRoot,
+        table: &AnchorTable<SLOTS>,
+    ) {
         let before = self.sequence.load(Ordering::Acquire);
         if before & 1 == 1
             || self
@@ -251,21 +244,14 @@ impl RootSlot {
         {
             return;
         }
-        self.q.store(anchor.q, Ordering::Release);
-        self.slope.store(anchor.slope, Ordering::Release);
-        self.root.store(anchor.root.to_bits(), Ordering::Release);
-        match &anchor.taylor {
-            Some(taylor) => {
-                for (cell, (i, j)) in self.table.iter().zip(AnchorTaylor::stored_entries()) {
-                    cell.store(taylor.coefficients[i][j].to_bits(), Ordering::Release);
-                }
-            }
-            None => {
-                let nan = f64::NAN.to_bits();
-                for cell in &self.table {
-                    cell.store(nan, Ordering::Release);
-                }
-            }
+        self.q.store(inputs.0, Ordering::Release);
+        self.slope.store(inputs.1, Ordering::Release);
+        self.root.store(root.alpha.to_bits(), Ordering::Release);
+        let entries = std::iter::once(root.a_q)
+            .chain(stored_entries(SLOTS).skip(1).map(|(i, j)| table.coefficients[i][j]))
+            .chain(std::iter::once(f64::NAN));
+        for (cell, value) in self.table.iter().zip(entries) {
+            cell.store(value.to_bits(), Ordering::Release);
         }
         self.sequence.store(before + 2, Ordering::Release);
     }
@@ -406,21 +392,17 @@ impl AnchorRootCache {
     }
 }
 
-/// [`solve_anchor`] through the law's root slots (gam#2928).
+/// [`solve_anchor_root`] through the law's root slots (gam#2928).
 ///
 /// Every consumer of a row at one coefficient iterate — the value, the direct
-/// order-two lowering, and each directional jet the outer derivatives seed —
-/// asks for the root of bitwise the same equation, so the row's slot answers
-/// without evaluating the residual. On a global law, rows asking the same
-/// equation — every row entering at the time origin shares its entry index —
-/// find one row's root in the cross-row table. An equation no slot holds is
-/// solved from the closed form, which depends only on `(q, b)` (gam#2983). A
-/// solve accepts any `α` whose residual meets [`anchor_residual_resolution`],
-/// so where it stops depends on where it started: seeded from a slot that
-/// other rows and threads publish into, the root depended on the order they
-/// ran in, and 12-thread fits of one input diverged run to run (truth2370,
-/// 57% of warm-seeded roots off the closed-form root by up to 6e5 ulps).
-/// Seeded from the closed form, the root is a function of its equation alone,
+/// order-two lowering, and each derivative of a higher order — asks for the root
+/// of bitwise the same equation, so the row's slot answers without evaluating
+/// the residual. On a global law, rows asking the same equation — every row
+/// entering at the time origin shares its entry index — find one row's root in
+/// the cross-row table. An equation no slot holds is solved from the closed
+/// form, which depends only on `(q, b)` (gam#2983): seeded from a slot that
+/// other rows and threads publish into, the root would depend on the order they
+/// ran in. Seeded from the closed form, it is a function of its equation alone,
 /// whatever the slots hold and however many threads fill them.
 pub(crate) fn solve_anchor_in_slot(
     q: f64,
@@ -428,19 +410,17 @@ pub(crate) fn solve_anchor_in_slot(
     context: AnchorRowContext<'_>,
     row: usize,
     slot: usize,
-) -> Result<f64, String> {
-    anchor_in_slot(q, observed_slope, context, row, slot, false).map(|anchor| anchor.root)
+) -> Result<AnchorRoot, String> {
+    anchor_in_slot::<1>(q, observed_slope, context, row, slot).map(|(root, _)| root)
 }
 
 /// [`AnchorTaylor`] through the law's root slots (gam#2928).
 ///
-/// A slot whose stored inputs are bitwise `(q, b)` and that holds a table
-/// answers with it: it is what [`AnchorTaylor::at`] returned at the stored
-/// root, so every consumer of the row at one iterate — the direct order-two
-/// lowering, the value path and each directional jet — reads the same bits it
-/// would compute. Otherwise the root comes through the path of
-/// [`solve_anchor_in_slot`], is differentiated once, and is published with its
-/// table.
+/// A slot whose stored inputs are bitwise `(q, b)` and that holds a table of the
+/// order asked for answers with it: it is what [`AnchorTable::at`] returned at
+/// the stored root, so every consumer of the row at one iterate reads the bits it
+/// would compute. Otherwise the root is differentiated once and published with
+/// its table.
 pub(crate) fn anchor_taylor_in_slot(
     q: f64,
     observed_slope: f64,
@@ -448,15 +428,11 @@ pub(crate) fn anchor_taylor_in_slot(
     row: usize,
     slot: usize,
 ) -> Result<AnchorTaylor, String> {
-    let anchor = anchor_in_slot(q, observed_slope, context, row, slot, true)?;
-    match anchor.taylor {
-        Some(taylor) => Ok(taylor),
-        None => AnchorTaylor::at(anchor.root, q, observed_slope, context.grid),
-    }
+    anchor_in_slot(q, observed_slope, context, row, slot).map(|(_, table)| table)
 }
 
-/// [`AnchorDerivatives`] through the law's root slots: the orders through
-/// three of [`anchor_taylor_in_slot`]'s table.
+/// [`AnchorDerivatives`] through the law's root slots, from the table of their
+/// own order: a Newton cycle reads no higher one.
 pub(crate) fn anchor_derivatives_in_slot(
     q: f64,
     observed_slope: f64,
@@ -464,110 +440,73 @@ pub(crate) fn anchor_derivatives_in_slot(
     row: usize,
     slot: usize,
 ) -> Result<AnchorDerivatives, String> {
-    anchor_taylor_in_slot(q, observed_slope, context, row, slot).map(|taylor| taylor.derivatives())
+    anchor_in_slot::<DERIVATIVE_SLOTS>(q, observed_slope, context, row, slot)
+        .map(|(_, table)| table.derivatives())
 }
 
-/// The slot path both entries share: the anchor for `(q, b)`, carrying
-/// derivatives whenever `differentiate` asks for them.
+/// The slot path the entries share: the anchor for `(q, b)` with its table
+/// through order `SLOTS − 1`; one slot is the root alone.
 ///
-/// The row's own slot is asked first, by its inputs and root alone: its table
-/// is loaded only where a consumer differentiates, and the cross-row table is
-/// hashed only where the row's slot does not answer (gam#2928).
-fn anchor_in_slot(
+/// The row's own slot is asked first, by its inputs and root alone, and the
+/// cross-row table is hashed only where the row's slot does not answer
+/// (gam#2928).
+fn anchor_in_slot<const SLOTS: usize>(
     q: f64,
     observed_slope: f64,
     context: AnchorRowContext<'_>,
     row: usize,
     slot: usize,
-    differentiate: bool,
-) -> Result<StoredAnchor, String> {
-    let inputs = (q.to_bits(), observed_slope.to_bits());
-    let differentiated = |root: f64| -> Result<Option<AnchorTaylor>, String> {
-        if differentiate {
-            AnchorTaylor::at(root, q, observed_slope, context.grid).map(Some)
-        } else {
-            Ok(None)
-        }
-    };
+) -> Result<(AnchorRoot, AnchorTable<SLOTS>), String> {
     let Some(cache) = context.roots else {
-        let root = solve_anchor(q, observed_slope, context.grid)?;
-        return Ok(StoredAnchor {
-            q: inputs.0,
-            slope: inputs.1,
-            root,
-            taylor: differentiated(root)?,
-        });
+        let root = solve_anchor_root(q, observed_slope, context.grid)?;
+        return Ok((root, AnchorTable::at(root, q, observed_slope, context.grid)?));
     };
+    let inputs = (q.to_bits(), observed_slope.to_bits());
     let own = cache.slot(row, slot);
-    let own_root = own
-        .and_then(RootSlot::read_root)
-        .filter(|stored| stored.root.is_finite());
-    let publish = |anchor: &StoredAnchor| {
-        if let Some(own) = own {
-            own.write(anchor);
-        }
-        if let Some(shared) = cache.shared_slot(slot, inputs.0, inputs.1) {
-            shared.write(anchor);
-        }
+    let shared = || cache.shared_slot(slot, inputs.0, inputs.1);
+    let held = |entry: &RootSlot| {
+        entry
+            .read_root()
+            .filter(|stored| stored.inputs == inputs && stored.root.alpha.is_finite())
+            .map(|stored| (stored.root, entry.read_table(&stored)))
     };
     let counters = &cache.counters;
-    let cold = || -> Result<f64, String> {
-        let (root, evaluations) =
-            solve_anchor_counted(q, observed_slope, context.grid, gaussian_anchor(q, observed_slope))?;
-        counters.cold_solves.fetch_add(1, Ordering::Relaxed);
-        counters
-            .cold_evaluations
-            .fetch_add(evaluations as u64, Ordering::Relaxed);
-        Ok(root)
-    };
-    if let (Some(own), Some(stored)) = (own, own_root)
-        && (stored.q, stored.slope) == inputs
-    {
-        counters.hits.fetch_add(1, Ordering::Relaxed);
-        let taylor = if differentiate { own.read_table(&stored) } else { None };
-        if taylor.is_some() || !differentiate {
-            return Ok(StoredAnchor {
-                q: inputs.0,
-                slope: inputs.1,
-                root: stored.root,
-                taylor,
-            });
-        }
-        let anchor = StoredAnchor {
-            q: inputs.0,
-            slope: inputs.1,
-            root: stored.root,
-            taylor: differentiated(stored.root)?,
-        };
-        publish(&anchor);
-        return Ok(anchor);
-    }
-    let shared_match = cache
-        .shared_slot(slot, inputs.0, inputs.1)
-        .and_then(RootSlot::read)
-        .filter(|stored| stored.root.is_finite() && (stored.q, stored.slope) == inputs);
-    let root = match shared_match {
-        Some(stored) if stored.taylor.is_some() || !differentiate => {
+    let root = match own.and_then(held) {
+        Some((root, table)) => {
             counters.hits.fetch_add(1, Ordering::Relaxed);
-            if let Some(own) = own {
-                own.write(&stored);
+            if let Some(table) = table {
+                return Ok((root, table));
             }
-            return Ok(stored);
+            root
         }
-        Some(stored) => {
-            counters.hits.fetch_add(1, Ordering::Relaxed);
-            stored.root
-        }
-        None => cold()?,
+        None => match shared().and_then(held) {
+            Some((root, table)) => {
+                counters.hits.fetch_add(1, Ordering::Relaxed);
+                if let Some(table) = table {
+                    if let Some(own) = own {
+                        own.write(inputs, root, &table);
+                    }
+                    return Ok((root, table));
+                }
+                root
+            }
+            None => {
+                let seed = gaussian_anchor(q, observed_slope);
+                let (root, evaluations) =
+                    solve_anchor_with(q, observed_slope, context.grid, seed, anchor_log_residual)?;
+                counters.cold_solves.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .cold_evaluations
+                    .fetch_add(evaluations as u64, Ordering::Relaxed);
+                root
+            }
+        },
     };
-    let anchor = StoredAnchor {
-        q: inputs.0,
-        slope: inputs.1,
-        root,
-        taylor: differentiated(root)?,
-    };
-    publish(&anchor);
-    Ok(anchor)
+    let table = AnchorTable::at(root, q, observed_slope, context.grid)?;
+    for target in own.into_iter().chain(shared()) {
+        target.write(inputs, root, &table);
+    }
+    Ok((root, table))
 }
 
 /// Solve the anchoring equation for `α` at the marginal index `q` and the
@@ -580,17 +519,20 @@ fn anchor_in_slot(
 /// monotone in `α`, the log-sum-exp keeps the sum finite where every node has
 /// underflowed, and the solve searches from the Gaussian closed-form seed.
 ///
-/// The solve is a safeguarded Halley iteration on a sign bracket (gam#2928):
-/// Halley's step where it agrees with Newton's, a doubling search until both
-/// sides of the root are seen, bisection whenever a step leaves the bracket or
-/// fails to halve. It returns only an `α` whose residual meets
-/// [`anchor_residual_resolution`] — the tolerance, or where coarser the
-/// residual one float step of `α` resolves or the residual's own rounding —
-/// and refuses otherwise. It does
-/// not stop on bracket width, so no returned root carries a residual above
-/// that criterion.
+/// [`solve_log_tail_root`] holds the root to [`anchor_residual_resolution`] or
+/// refuses.
 pub(crate) fn solve_anchor(q: f64, observed_slope: f64, grid: AnchorGrid<'_>) -> Result<f64, String> {
-    solve_anchor_from(q, observed_slope, grid, gaussian_anchor(q, observed_slope))
+    solve_anchor_root(q, observed_slope, grid).map(|root| root.alpha)
+}
+
+/// [`solve_anchor`] with the rate `α_q` the solve ends with.
+pub(crate) fn solve_anchor_root(
+    q: f64,
+    observed_slope: f64,
+    grid: AnchorGrid<'_>,
+) -> Result<AnchorRoot, String> {
+    let seed = gaussian_anchor(q, observed_slope);
+    solve_anchor_with(q, observed_slope, grid, seed, anchor_log_residual).map(|(root, _)| root)
 }
 
 /// [`solve_anchor`] from an explicit seed.
@@ -600,32 +542,23 @@ pub(crate) fn solve_anchor_from(
     grid: AnchorGrid<'_>,
     seed: f64,
 ) -> Result<f64, String> {
-    solve_anchor_counted(q, observed_slope, grid, seed).map(|(root, _)| root)
-}
-
-/// [`solve_anchor_from`], with the residual evaluations the solve spent.
-fn solve_anchor_counted(
-    q: f64,
-    observed_slope: f64,
-    grid: AnchorGrid<'_>,
-    seed: f64,
-) -> Result<(f64, usize), String> {
-    solve_anchor_with(q, observed_slope, grid, seed, anchor_log_residual)
+    solve_anchor_with(q, observed_slope, grid, seed, anchor_log_residual).map(|(root, _)| root.alpha)
 }
 
 /// The residual a solve reads: `(F, F′, F″)` at `(α, b, grid, survival side,
 /// log target)`.
 type AnchorResidual = fn(f64, f64, AnchorGrid<'_>, bool, f64) -> Result<(f64, f64, f64), String>;
 
-/// [`solve_anchor_from`] on an explicit residual form, so the log-space form
-/// can be solved on exactly the production path as an oracle.
+/// [`solve_anchor_root`] from an explicit seed on an explicit residual form, so
+/// the log-space form can be solved on exactly the production path as an oracle,
+/// with the residual evaluations the solve spent.
 fn solve_anchor_with(
     q: f64,
     observed_slope: f64,
     grid: AnchorGrid<'_>,
     seed: f64,
     residual: AnchorResidual,
-) -> Result<(f64, usize), String> {
+) -> Result<(AnchorRoot, usize), String> {
     if !(q.is_finite() && observed_slope.is_finite() && seed.is_finite()) {
         return Err(format!(
             "survival marginal-slope anchor requires finite q, slope and seed, got q={q}, b={observed_slope}, seed={seed}"
@@ -634,12 +567,16 @@ fn solve_anchor_with(
     let survival_side = q >= 0.0;
     let log_target = smaller_tail_log_target(q);
     let rounding = anchor_residual_rounding(log_target, grid.len());
-    solve_log_tail_root(
+    // The last evaluation: the root is at most one step from it, a step short
+    // enough for the slope to follow to rounding.
+    let (mut last, mut slope, mut curvature) = (seed, 0.0, 0.0);
+    let (alpha, evaluations) = solve_log_tail_root(
         seed,
         survival_side,
         |alpha| {
             let (value, first, second) =
                 residual(alpha, observed_slope, grid, survival_side, log_target)?;
+            (last, slope, curvature) = (alpha, first, second);
             Ok(LogTailResidual {
                 value,
                 first,
@@ -649,7 +586,14 @@ fn solve_anchor_with(
         },
         "survival marginal-slope anchor",
         || format!("q={q}, b={observed_slope}"),
-    )
+    )?;
+    let a_q = smaller_tail_hazard(q, log_target) / (slope + curvature * (alpha - last)).abs();
+    if !a_q.is_finite() {
+        return Err(format!(
+            "survival marginal-slope anchor has no finite rate at α={alpha}, q={q}, b={observed_slope}: α_q={a_q}"
+        ));
+    }
+    Ok((AnchorRoot { alpha, a_q }, evaluations))
 }
 
 /// One evaluation of a log-tail calibration residual: `(F, F′, F″)` at `α` and
@@ -1101,8 +1045,9 @@ pub(crate) fn smaller_tail_log_target(q: f64) -> f64 {
 /// step where it agrees with Newton's, a doubling search until both sides of
 /// the root are seen, bisection whenever a step leaves the bracket or fails to
 /// halve. It returns only an `α` whose residual meets
-/// [`anchor_residual_resolution`], finished by one Newton step from there, and
-/// refuses otherwise; it never stops on a bracket width. So the returned root
+/// [`anchor_residual_resolution`], or that Halley's step reaches from a residual
+/// whose square is rounding, and refuses otherwise; it never stops on a bracket
+/// width. So the returned root
 /// is a function of the equation alone, to rounding, whatever the seed.
 /// Returns the root and the residual evaluations spent.
 pub(crate) fn solve_log_tail_root(
@@ -1129,28 +1074,35 @@ pub(crate) fn solve_log_tail_root(
             second,
             rounding,
         } = residual(alpha)?;
+        // Halley's step is Newton's divided by `1 − L/2`, `L = F·F″/F′²`, and
+        // models the residual where `|L| ≤ 1`.
+        let in_model = (value * second).abs() <= first * first;
+        let halley = -2.0 * value * first / (2.0 * first * first - value * second);
         // A residual that is not finite (an underflowed tail's `−∞`) carries a
         // sign for the bracket and nothing to accept.
-        if value.is_finite() && value.abs() <= anchor_residual_resolution(alpha, first, rounding) {
-            // The accepted `α` still carries a residual up to the tolerance,
-            // and where it stops depends on the seed, so it moves irregularly
-            // with the coefficients: summed over 3e5 rows it floored the inner
-            // solver's KKT residual at ~3e-11 against its 1e-11 target, and
-            // the joint Newton spun its whole cycle budget (gam#2928). Newton's
-            // step from the accepted point costs no evaluation and removes it
-            // to second order; it is taken only where Newton's model holds
-            // (`|F·F″| ≤ F′²`, the rule the step below uses) and inside the
-            // bracket, else the accepted point stands.
-            let polished = alpha - value / first;
-            let in_model = (value * second).abs() <= first * first;
-            return Ok((
-                if in_model && polished.is_finite() && polished > below && polished < above {
-                    polished
-                } else {
-                    alpha
-                },
-                evaluation + 1,
-            ));
+        if value.is_finite() {
+            // An accepted `α` still carries a residual up to the tolerance, and
+            // where it stops depends on the seed, so it moves irregularly with the
+            // coefficients: summed over 3e5 rows it floored the inner solver's KKT
+            // residual at ~3e-11 against its 1e-11 target, and the joint Newton
+            // spun its whole cycle budget (gam#2928). The step from the accepted
+            // point costs no evaluation and removes it.
+            let stepped = alpha + halley;
+            let stepped =
+                (in_model && stepped > below && stepped < above).then_some(stepped);
+            if value.abs() <= anchor_residual_resolution(alpha, first, rounding) {
+                return Ok((stepped.unwrap_or(alpha), evaluation + 1));
+            }
+            // Newton's step leaves the residual `½F²·F″/F′²`, and Halley's less:
+            // once `F² ≤ ε` and `|F″| ≤ F′²`, evaluating the point it reaches
+            // could only confirm it.
+            if let Some(root) = stepped
+                && second != 0.0
+                && second.abs() <= first * first
+                && value * value <= f64::EPSILON
+            {
+                return Ok((root, evaluation + 1));
+            }
         }
         let root_is_above = if increasing { value < 0.0 } else { value > 0.0 };
         if root_is_above {
@@ -1159,22 +1111,14 @@ pub(crate) fn solve_log_tail_root(
             above = alpha;
         }
         let toward = if root_is_above { 1.0 } else { -1.0 };
-        // Halley's step is Newton's divided by `1 − L/2`, `L = F·F″/F′²`, and
-        // is taken only where that correction is a model of the residual,
-        // `|L| ≤ 1`; else Newton's. A step that does not point at the root is
-        // replaced by the capped search step. On a plateau — the marginal tail
-        // near one, `F′` vanishing while `F` does not — `L` is huge and
-        // Halley's step collapses to `2F′/F″`, a fraction of a unit per
-        // evaluation however far away the root is: a trial at `b = 8.7`
-        // seeded 55 away crawled 206 evaluations to it (gam#2928). Newton's
-        // step there is the doubling search, or bisection once bracketed.
-        let newton = -value / first;
-        let halley = -2.0 * value * first / (2.0 * first * first - value * second);
-        let mut step = if halley.is_finite() && (value * second).abs() <= first * first {
-            halley
-        } else {
-            newton
-        };
+        // Outside Halley's model the step is Newton's. A step that does not
+        // point at the root is replaced by the capped search step. On a plateau —
+        // the marginal tail near one, `F′` vanishing while `F` does not — `L` is
+        // huge and Halley's step collapses to `2F′/F″`, a fraction of a unit per
+        // evaluation however far away the root is: a trial at `b = 8.7` seeded 55
+        // away crawled 206 evaluations to it (gam#2928). Newton's step there is
+        // the doubling search, or bisection once bracketed.
+        let mut step = if in_model && halley.is_finite() { halley } else { -value / first };
         if !(step.is_finite() && step * toward > 0.0) {
             step = toward * step_cap;
         }
@@ -1251,6 +1195,20 @@ pub(crate) fn anchor_residual_rounding(log_target: f64, nodes: usize) -> f64 {
 /// no longer negligible in, and the log-space form takes over.
 const LINEAR_RESIDUAL_FLOOR: f64 = 1e-250;
 
+/// `log` of [`LINEAR_RESIDUAL_FLOOR`]: a target below it has its root there too.
+const LOG_LINEAR_RESIDUAL_FLOOR: f64 = -250.0 * std::f64::consts::LN_10;
+
+/// `φ(q)/Φ(∓q)`, the hazard of the smaller marginal tail, formed by the
+/// operations [`anchor_log_residual`] forms `|(log T)′|` with, so a law that is
+/// one point has `α_q = 1` exactly.
+fn smaller_tail_hazard(q: f64, log_target: f64) -> f64 {
+    if log_target < LOG_LINEAR_RESIDUAL_FLOOR {
+        return signed_probit_logcdf_and_mills_ratio(-q.abs()).1;
+    }
+    let (cdf, pdf) = normal_cdf_and_pdf(-q.abs());
+    pdf / cdf
+}
+
 /// `(F, F′, F″)` of the log-space anchoring residual at `α` (gam#2928).
 ///
 /// The residual is always `log T(α) − log Φ(∓q)` with `T` the marginal on the
@@ -1264,7 +1222,8 @@ const LINEAR_RESIDUAL_FLOOR: f64 = 1e-250;
 /// relative accuracy, at one exponential per node for both `Φ` and `φ` where
 /// the log-space form pays a scaled complementary error function, its
 /// logarithm and a log-sum-exp exponential.
-/// The two forms agree to rounding, and deep tails keep the log-space form.
+/// The two forms agree to rounding, and a target below the floor goes straight
+/// to the log-space form.
 fn anchor_log_residual(
     alpha: f64,
     observed_slope: f64,
@@ -1272,6 +1231,11 @@ fn anchor_log_residual(
     survival_side: bool,
     log_target: f64,
 ) -> Result<(f64, f64, f64), String> {
+    let in_log_space =
+        || anchor_log_residual_in_log_space(alpha, observed_slope, grid, survival_side, log_target);
+    if log_target < LOG_LINEAR_RESIDUAL_FLOOR {
+        return in_log_space();
+    }
     // T = Σ_k w_k Φ(∓η_k), and the density sums Σ w φ(η), Σ w η φ(η).
     let mut tail = 0.0;
     let mut density = 0.0;
@@ -1286,13 +1250,7 @@ fn anchor_log_residual(
         density_eta += weighted_pdf * eta;
     }
     if !(tail.is_finite() && tail >= LINEAR_RESIDUAL_FLOOR) {
-        return anchor_log_residual_in_log_space(
-            alpha,
-            observed_slope,
-            grid,
-            survival_side,
-            log_target,
-        );
+        return in_log_space();
     }
     let value = tail.ln() - log_target;
     let ratio_sum = density / tail;
@@ -1305,13 +1263,7 @@ fn anchor_log_residual(
         (ratio_sum, -ratio_eta_sum - ratio_sum * ratio_sum)
     };
     if !(value.is_finite() && first.is_finite() && first != 0.0 && second.is_finite()) {
-        return anchor_log_residual_in_log_space(
-            alpha,
-            observed_slope,
-            grid,
-            survival_side,
-            log_target,
-        );
+        return in_log_space();
     }
     Ok((value, first, second))
 }
@@ -1397,7 +1349,7 @@ fn anchor_log_residual_in_log_space(
 }
 
 /// The anchor and its derivatives in `(q, b)` through order three: the orders
-/// of its Taylor table ([`AnchorTaylor::derivatives`]) the direct order-two
+/// of its Taylor table ([`AnchorTable::derivatives`]) the direct order-two
 /// lowering of the anchored frame reads. Third order is the highest it reads:
 /// the exit-time rate feature is `α̇₁ = α_q(q₁, b)·q̇₁`, whose curvature in the
 /// primaries is a third derivative of `α`. Everything above that comes through
@@ -1516,7 +1468,7 @@ impl AnchorDensity {
 ///
 /// Both sides of the marginal give these same two expressions. They are the
 /// order-one entries of the anchor's Taylor table
-/// ([`AnchorTaylor::derivatives`]) without the higher orders: a prediction node
+/// ([`AnchorTable::derivatives`]) without the higher orders: a prediction node
 /// reads `α` and these two partials alone.
 pub(crate) fn anchor_first_derivatives(
     alpha: f64,
@@ -1535,13 +1487,17 @@ pub(crate) fn anchor_first_derivatives(
     Ok((a_q, a_b))
 }
 
-/// The order of the anchor's Taylor table. The order-≤4 carriers read `α`
-/// through order four and the exit rate `α̇₁ = α_q·q̇₁` through order four,
+/// The order of the table a root slot keeps in full. The order-≤4 carriers read
+/// `α` through order four and the exit rate `α̇₁ = α_q·q̇₁` through order four,
 /// which is `α` through order five.
 const ANCHOR_TAYLOR_ORDER: usize = 5;
 
-/// Coefficient slots per axis of the table: degrees `0..=ANCHOR_TAYLOR_ORDER`.
+/// Coefficient slots per axis of that table: degrees `0..=ANCHOR_TAYLOR_ORDER`.
 const TAYLOR_SLOTS: usize = ANCHOR_TAYLOR_ORDER + 1;
+
+/// Slots per axis of the table through order three, which holds
+/// [`AnchorDerivatives`].
+const DERIVATIVE_SLOTS: usize = 4;
 
 /// Slots per axis of the order-six table the exact fifth likelihood derivative
 /// reads (gam#2945): the event row's `log α̇₁ = log(α_q·q̇₁)` through order five
@@ -1553,53 +1509,34 @@ pub(crate) const ANCHOR_SIXTH_SLOTS: usize = 7;
 /// derivative stack a carrier composes.
 const FACTORIAL: [f64; ANCHOR_SIXTH_SLOTS] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0];
 
-/// Slices of `δα^r` the order-five solve reads: degree `e` for `2 ≤ r ≤ e ≤ 5`.
-const POWER_SLICES: usize = 10;
-
-/// Slices of `δα^r` the order-six solve reads: degree `e` for `2 ≤ r ≤ e ≤ 6`.
-const SIXTH_POWER_SLICES: usize = 15;
-
-/// Where the degree-`e` part of `δα^r` sits among a solve's power slices
-/// (`2 ≤ r ≤ e`): degrees in order, powers ascending within each.
-#[inline]
-fn power_slice(r: usize, degree: usize) -> usize {
-    (degree - 1) * (degree - 2) / 2 + (r - 2)
-}
-
-/// `[G, G′, …, G⁽⁶⁾](x)` for `G(x) = log F(x) = log Φ(−x)`: `G^{(n)}(x) =
-/// (−1)^n·(log Φ)^{(n)}(−x)`, from the tail-exact log-CDF derivatives (the left
-/// tail's continued fraction, the right tail's log-magnitude recurrence), so a
-/// node or target deep in either tail keeps every digit (gam#3639).
-#[inline]
-fn log_survival_derivatives(x: f64) -> [f64; ANCHOR_SIXTH_SLOTS] {
-    let log_cdf = gam_math::probability::normal_logcdf_derivatives_through_sixth(-x);
-    std::array::from_fn(|n| if n % 2 == 0 { log_cdf[n] } else { -log_cdf[n] })
-}
-
-/// The log-mass derivatives of the side the anchoring equation is solved on,
-/// the side [`solve_anchor`] reads: `log Φ(−x)` for `q ≥ 0`, and for `q < 0`
-/// the complement `log Φ(x)`. The weights sum to one, so `Σ_k w_k Φ(−η_k) =
-/// Φ(−q)` and `Σ_k w_k Φ(η_k) = Φ(q)` are the same equation. Only the smaller
-/// side has digits in a tail: at `q = −39`, `log Φ(39) = −1e-333` is `0` in
-/// binary64 and every partial of the survival side underflows with it
-/// (gam#3639).
-#[inline]
-fn anchor_side_log_derivatives(x: f64, complement: bool) -> [f64; ANCHOR_SIXTH_SLOTS] {
-    if complement {
-        gam_math::probability::normal_logcdf_derivatives_through_sixth(x)
+/// The log-mass of the side the anchoring equation is solved on and its
+/// derivatives below order `SLOTS`: `log Φ(−x)` for `q ≥ 0`, and for `q < 0` the
+/// `complement`, `log Φ(x)`. The weights sum to one, so `Σ_k w_k Φ(−η_k) = Φ(−q)`
+/// and `Σ_k w_k Φ(η_k) = Φ(q)` are the same equation, and only the smaller side
+/// has digits in a tail. The derivatives are the tail-exact ones of `log Φ`, so a
+/// node deep in either tail keeps every digit (gam#3639).
+fn smaller_side_log_derivatives<const SLOTS: usize>(x: f64, complement: bool) -> [f64; SLOTS] {
+    let odd = if complement { 1.0 } else { -1.0 };
+    let signed = |stack: &[f64]| -> [f64; SLOTS] {
+        std::array::from_fn(|n| if n % 2 == 0 { stack[n] } else { odd * stack[n] })
+    };
+    if SLOTS <= 5 {
+        signed(&normal_logcdf_derivatives(odd * x))
     } else {
-        log_survival_derivatives(x)
+        signed(&normal_logcdf_derivatives_through_sixth(odd * x))
     }
 }
 
 /// The anchor's Taylor table at a solved root (gam#2928): `c[i][j] =
-/// ∂_q^i ∂_b^j α / (i!·j!)` through total order five. Its orders through three
-/// are the implicit derivatives the direct order-two lowering reads
-/// ([`AnchorTaylor::derivatives`]); [`anchor_taylor_coefficients`] derives it.
+/// ∂_q^i ∂_b^j α / (i!·j!)` for `i + j < SLOTS`, zero above. A lower order's
+/// table is the leading part of a higher one's, bit for bit.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct AnchorTaylor {
-    coefficients: [[f64; TAYLOR_SLOTS]; TAYLOR_SLOTS],
+pub(crate) struct AnchorTable<const SLOTS: usize> {
+    coefficients: [[f64; SLOTS]; SLOTS],
 }
+
+/// The table through order five a root slot keeps.
+pub(crate) type AnchorTaylor = AnchorTable<TAYLOR_SLOTS>;
 
 /// `out += scale·left·right` for homogeneous parts of a polynomial in
 /// `(δq, δb)`: entry `i` of a degree-`d` part multiplies `δq^i·δb^(d−i)`.
@@ -1617,34 +1554,12 @@ fn add_graded_product<const SLOTS: usize>(
     }
 }
 
-/// Bits of the anchor's own scale, `1 + |α|`, that every coefficient of a
-/// published table keeps. A row derivative is a Faà di Bruno sum of the
-/// coefficients with `O(1)` weights, and the certificates that read it judge
-/// that sum against its own rounding, so the requirement is absolute on the
-/// anchor's scale.
+/// Bits every coefficient of a table keeps of the table's scale: `1 + |α|`, or
+/// its largest coefficient where a steep slope makes one larger. A row derivative
+/// is a Faà di Bruno sum of the coefficients with `O(1)` weights, and the
+/// certificates that read it judge that sum against its own rounding, so the
+/// requirement is absolute on that scale.
 const ANCHOR_TABLE_BITS: i32 = 36;
-
-/// The anchor's Taylor table in `(q, b)` through total order `SLOTS − 1`: the
-/// density expansion where it keeps [`ANCHOR_TABLE_BITS`], the log-space solve
-/// where it does not. The choice is made once, for the order-five table a root
-/// slot publishes, so a table of a higher order extends that one bit for bit
-/// (gam#2945).
-fn anchor_taylor_coefficients<const SLOTS: usize, const SLICES: usize>(
-    alpha: f64,
-    q: f64,
-    observed_slope: f64,
-    grid: AnchorGrid<'_>,
-) -> Result<[[f64; SLOTS]; SLOTS], String> {
-    if let Some(expansion) = DensityExpansion::at(alpha, q, observed_slope, grid)
-        && expansion.keeps_table_bits()
-    {
-        let coefficients = expansion.coefficients::<SLOTS>();
-        if coefficients.iter().flatten().all(|c| c.is_finite()) {
-            return Ok(coefficients);
-        }
-    }
-    anchor_taylor_coefficients_log::<SLOTS, SLICES>(alpha, q, observed_slope, grid)
-}
 
 /// Central moments of orders `0..DENSITY_MOMENTS` serve every table order:
 /// `∂_s K` through degree five reads `v·(v²)⁵`.
@@ -1681,118 +1596,85 @@ const DENSITY_MOMENTS: usize = 2 * (ANCHOR_SIXTH_SLOTS - 1);
 /// every order; the implicit derivatives of the undifferentiated equation need
 /// a Hermite or `log Φ` stack at every node instead.
 ///
-/// With `T` the smaller tail `Σ_k w_k Φ(∓η_k)`, the equation is `T = Φ(∓q)`, so
-/// the rate is the ratio of hazards `α_q = (φ(q)/Φ(∓q))·(T/D)`. A tail and its
-/// density move together with `α`, so in a tail that ratio keeps the digits
-/// which `φ(q)/D` loses to the root's own error.
+/// `φ(q)/D` is the root's own rate ([`AnchorRoot`]), which makes the system's
+/// solution the anchor of `T = c·Φ(∓q)` whose root `α` is: an error of the root
+/// is the table's conditioning, and only rounding is amplified.
 struct DensityExpansion {
-    alpha: f64,
+    root: AnchorRoot,
     q: f64,
     observed_slope: f64,
     mean_node: f64,
     /// `η̄ = α + b·ū`.
     mean_index: f64,
-    /// `α_q`.
-    rate: f64,
-    /// `(log T)′ = ∓D/T`.
-    log_tail_slope: f64,
-    /// The log-residual the root is held to ([`anchor_residual_resolution`]).
-    residual: f64,
-    /// `Σ_k ω_k v_k^n`.
+    /// `Σ_k ω_k v_k^n`, zero past the orders `SLOTS` reads.
     moments: [f64; DENSITY_MOMENTS],
 }
 
 impl DensityExpansion {
-    /// `None` where the smaller tail is below [`LINEAR_RESIDUAL_FLOOR`].
-    fn at(alpha: f64, q: f64, observed_slope: f64, grid: AnchorGrid<'_>) -> Option<Self> {
+    fn at<const SLOTS: usize>(
+        root: AnchorRoot,
+        q: f64,
+        observed_slope: f64,
+        grid: AnchorGrid<'_>,
+    ) -> Result<Self, String> {
         const LANES: usize = 4;
-        let side = if q >= 0.0 { -1.0 } else { 1.0 };
-        let mut weights: SmallVec<[f64; 128]> = SmallVec::with_capacity(grid.len());
-        let (mut tail, mut density, mut density_node) = (0.0, 0.0, 0.0);
-        for (&node, &weight) in grid.nodes.iter().zip(grid.weights) {
-            let (cdf, pdf) = normal_cdf_and_pdf(side * (alpha + observed_slope * node));
-            let weighted = weight * pdf;
-            tail += weight * cdf;
-            density += weighted;
-            density_node += weighted * node;
-            weights.push(weighted);
-        }
-        if !(tail.is_finite() && tail >= LINEAR_RESIDUAL_FLOOR) {
-            return None;
-        }
-        let mean_node = density_node / density;
+        let density = AnchorDensity::at(root.alpha, observed_slope, grid)?;
+        let mean_node = density.mean_node(grid);
         let mut lanes = [[0.0_f64; LANES]; DENSITY_MOMENTS];
-        for (nodes, weights) in grid.nodes.chunks(LANES).zip(weights.chunks(LANES)) {
+        for (nodes, weights) in grid.nodes.chunks(LANES).zip(density.weights().chunks(LANES)) {
             let mut offset = [0.0_f64; LANES];
             let mut term = [0.0_f64; LANES];
             for (lane, (&node, &weight)) in nodes.iter().zip(weights).enumerate() {
                 offset[lane] = node - mean_node;
                 term[lane] = weight;
             }
-            for moment in &mut lanes {
+            for moment in &mut lanes[..2 * (SLOTS - 1)] {
                 for lane in 0..LANES {
                     moment[lane] += term[lane];
                     term[lane] *= offset[lane];
                 }
             }
         }
-        let mut moments = lanes.map(|lane| lane.iter().sum::<f64>() / density);
+        let mut moments = lanes.map(|lane| lane.iter().sum::<f64>());
         // Exact by the definitions of `ω` and `ū`.
         moments[0] = 1.0;
         moments[1] = 0.0;
-        let (target, target_density) = normal_cdf_and_pdf(side * q);
-        let log_tail_slope = side * density / tail;
-        let rounding = anchor_residual_rounding(target.ln(), grid.len());
-        Some(Self {
-            alpha,
+        Ok(Self {
+            root,
             q,
             observed_slope,
             mean_node,
-            mean_index: alpha + observed_slope * mean_node,
-            rate: (target_density / target) * (tail / density),
-            log_tail_slope,
-            residual: anchor_residual_resolution(alpha, log_tail_slope, rounding),
+            mean_index: root.alpha + observed_slope * mean_node,
             moments,
         })
     }
 
-    /// Whether the order-five coefficients keep [`ANCHOR_TABLE_BITS`].
+    /// The rounding the coefficients through `order` carry.
     ///
-    /// The system is unstable in a tail: `∂y_q/∂y = α_q·η̄`, so an error in the
-    /// rate grows by `α_q·|η̄|/d` at degree `d`. The rate inherits the root's
-    /// error `residual/|(log T)′|` times `(log T/D)′ = (log T)′ + η̄`, the gap
-    /// between the tail's hazard and its mean index, plus one for the indices
-    /// the exponents read. The other error is the rounding of the cumulants,
-    /// whose factors `(η̄·v)^n/n!` cancel to the coefficient they form. The two
-    /// are estimates, held to half the requirement.
-    fn keeps_table_bits(&self) -> bool {
-        const TOP: i32 = ANCHOR_TAYLOR_ORDER as i32;
-        let growth = self.rate * self.mean_index.abs();
+    /// The system is unstable: `∂y_q/∂y = α_q·η̄` and the exponent's `q·δq`
+    /// cancels against `η̄·y`, so a relative rounding grows by `|q|` or
+    /// `α_q·|η̄|` per degree, over the degree. The cumulants add the rounding of
+    /// their factors `(η̄·v)^n/n!`, which cancel to the coefficient they form.
+    fn rounding(&self, order: usize) -> f64 {
         let spread = self.moments[2].sqrt();
-        let root = self.residual / self.log_tail_slope.abs()
-            * (1.0 + (self.log_tail_slope + self.mean_index).abs())
-            * self.rate
-            * growth.powi(TOP - 1)
-            / FACTORIAL[ANCHOR_TAYLOR_ORDER];
-        let rounding = DENSITY_MOMENTS as f64
+        let index = self.mean_index.abs();
+        let growth = 1.0 + index * spread + self.q.abs().max(self.root.a_q * index);
+        (2 * order) as f64
             * f64::EPSILON
-            * (1.0 + self.mean_index.abs() * spread + growth).powi(TOP - 1)
+            * growth.powi(order as i32 - 1)
             * (1.0 + spread)
-            / FACTORIAL[ANCHOR_TAYLOR_ORDER - 1];
-        2.0 * (root + rounding) <= 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + self.alpha.abs())
+            * self.root.a_q.max(1.0)
+            / FACTORIAL[order - 1]
     }
 
     fn coefficients<const SLOTS: usize>(&self) -> [[f64; SLOTS]; SLOTS] {
-        const { assert!(SLOTS >= 2 && SLOTS <= ANCHOR_SIXTH_SLOTS) };
         let Self {
-            alpha,
+            root,
             q,
             observed_slope,
             mean_node,
             mean_index,
-            rate: density_ratio,
             moments,
-            ..
         } = *self;
         let top = SLOTS - 1;
         // `E_ω[exp(−s·v − t·v²)]` and its logarithm: `[r][j]` multiplies `s^r·t^j`.
@@ -1848,7 +1730,7 @@ impl DensityExpansion {
         let mut exponent = [[0.0_f64; SLOTS]; SLOTS];
         let mut rate = [[0.0_f64; SLOTS]; SLOTS];
         powers[0][0][0] = 1.0;
-        rate[0][0] = density_ratio;
+        rate[0][0] = root.a_q;
         for degree in 0..top {
             if degree >= 1 {
                 for i in 0..=degree {
@@ -1924,15 +1806,15 @@ impl DensityExpansion {
                 coefficients[i][degree - i] = shift[degree][i];
             }
         }
-        coefficients[0][0] = alpha;
+        coefficients[0][0] = root.alpha;
         coefficients[0][1] -= mean_node;
         coefficients
     }
 }
 
 /// The anchor's Taylor table by implicit differentiation of the logarithm of the
-/// anchoring equation, for an index too deep in a tail for the density expansion
-/// ([`DensityExpansion::keeps_table_bits`]).
+/// anchoring equation, for the orders rounding takes from the density expansion
+/// deep in a tail ([`DensityExpansion::rounding`]).
 ///
 /// `Ψ(α, b) = log Σ_k w_k F(α + b u_k) = log F(q)`, `F(x) = Φ(−x)`, solved degree by
 /// degree. With `A_d` the degree-`d` part of `δα` and `T_n` the Taylor coefficients of
@@ -1942,15 +1824,14 @@ impl DensityExpansion {
 ///     Ψ_{10}·A_d = T_d·δq^d − Σ_{(r,s) ∉ {(0,0),(1,0)}} Ψ_{rs}·[δα^r]_{d−s}·δb^s / (r!·s!),
 /// ```
 ///
-/// whose right side reads only `A_1, …, A_{d−1}`. It costs a `log Φ` stack through order
-/// six at every node, which is why the density expansion serves every other index.
-fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
+/// whose right side reads only `A_1, …, A_{d−1}`. It costs a `log Φ` stack and a
+/// polynomial's powers at every node.
+fn log_space_coefficients<const SLOTS: usize>(
     alpha: f64,
     q: f64,
     observed_slope: f64,
     grid: AnchorGrid<'_>,
 ) -> Result<[[f64; SLOTS]; SLOTS], String> {
-    const { assert!(SLICES == (SLOTS - 1) * (SLOTS - 2) / 2) };
     // The equation is solved in logarithms, `Ψ(α, b) = log Σ_k w_k F(α + b u_k) =
     // log F(q)`, and each node's exponent is centred on its mean under the
     // law's own tail probabilities before it is exponentiated (gam#3639).
@@ -1975,44 +1856,38 @@ fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
     // `∂_α^r ∂_b^s Ψ` and `target[n]` holds `G^{(n)}(q)`, the inputs the
     // degree-by-degree solve below reads for any equation `Ψ(α, b) = T(q)`.
     let degree_limit = SLOTS - 1;
-    let mut stacks: SmallVec<[[f64; ANCHOR_SIXTH_SLOTS]; 128]> =
-        SmallVec::with_capacity(grid.len());
-    let mut log_mass: SmallVec<[f64; 128]> = SmallVec::with_capacity(grid.len());
-    let mut heaviest = f64::NEG_INFINITY;
     let complement = q < 0.0;
-    for (k, &u) in grid.nodes.iter().enumerate() {
-        let eta = alpha + observed_slope * u;
-        let stack = anchor_side_log_derivatives(eta, complement);
-        let mass = grid.log_weights[k] + stack[0];
-        heaviest = heaviest.max(mass);
-        stacks.push(stack);
-        log_mass.push(mass);
+    let eta = |u: f64| alpha + observed_slope * u;
+    let mut heaviest = f64::NEG_INFINITY;
+    let mut probabilities: SmallVec<[f64; 128]> = SmallVec::with_capacity(grid.len());
+    for (&u, &log_weight) in grid.nodes.iter().zip(grid.log_weights) {
+        let log_mass = log_weight + normal_logcdf(if complement { eta(u) } else { -eta(u) });
+        heaviest = heaviest.max(log_mass);
+        probabilities.push(log_mass);
     }
     if !heaviest.is_finite() {
         return Err(format!(
             "survival marginal-slope anchor has no node of finite tail mass at α={alpha}, b={observed_slope}"
         ));
     }
-    let mut probabilities: SmallVec<[f64; 128]> =
-        log_mass.iter().map(|mass| (mass - heaviest).exp()).collect();
-    let total: f64 = probabilities.iter().sum();
-    for probability in probabilities.iter_mut() {
-        *probability /= total;
+    for probability in &mut probabilities {
+        *probability = (*probability - heaviest).exp();
     }
-    // `Y_k`'s coefficient of `δα^i δb^j` is `G^{(i+j)}(η_k)·u_k^j / (i!·j!)`.
-    let exponent = |stack: &[f64; ANCHOR_SIXTH_SLOTS], u: f64| -> [[f64; SLOTS]; SLOTS] {
-        let mut poly = [[0.0_f64; SLOTS]; SLOTS];
-        let mut u_power = 1.0;
-        for j in 0..SLOTS {
-            for i in 0..SLOTS - j {
-                if i + j >= 1 {
-                    poly[i][j] = stack[i + j] * u_power / (FACTORIAL[i] * FACTORIAL[j]);
-                }
-            }
-            u_power *= u;
+    let total: f64 = probabilities.iter().sum();
+    // `Y_k`'s coefficient of `δα^i δb^j` is `G^{(i+j)}(η_k)·u_k^j / (i!·j!)`. A
+    // node whose mass is below `ε²` of the heaviest one's moves no coefficient.
+    let mut nodes: SmallVec<[(f64, [[f64; SLOTS]; SLOTS]); 64]> = SmallVec::new();
+    for (&u, &probability) in grid.nodes.iter().zip(&probabilities) {
+        if probability < f64::EPSILON * f64::EPSILON {
+            continue;
         }
-        poly
-    };
+        let stack = smaller_side_log_derivatives::<SLOTS>(eta(u), complement);
+        let mut poly = [[0.0_f64; SLOTS]; SLOTS];
+        for (i, j) in stored_entries(SLOTS) {
+            poly[i][j] = stack[i + j] * u.powi(j as i32) / (FACTORIAL[i] * FACTORIAL[j]);
+        }
+        nodes.push((probability / total, poly));
+    }
     let multiply = |left: &[[f64; SLOTS]; SLOTS], right: &[[f64; SLOTS]; SLOTS]| {
         let mut product = [[0.0_f64; SLOTS]; SLOTS];
         for i1 in 0..SLOTS {
@@ -2030,31 +1905,23 @@ fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
         product
     };
     let mut mean = [[0.0_f64; SLOTS]; SLOTS];
-    for ((stack, &u), &probability) in stacks.iter().zip(grid.nodes).zip(&probabilities) {
-        let poly = exponent(stack, u);
-        for i in 0..SLOTS {
-            for j in 0..SLOTS - i {
-                mean[i][j] += probability * poly[i][j];
-            }
+    for (probability, poly) in &nodes {
+        for (i, j) in stored_entries(SLOTS) {
+            mean[i][j] += probability * poly[i][j];
         }
     }
     // `E_p[exp(Z) − 1] = Σ_{m ≥ 2} E_p[Z^m] / m!`: `E_p[Z] = 0`.
     let mut excess = [[0.0_f64; SLOTS]; SLOTS];
-    for ((stack, &u), &probability) in stacks.iter().zip(grid.nodes).zip(&probabilities) {
-        let mut centred = exponent(stack, u);
-        for i in 0..SLOTS {
-            for j in 0..SLOTS - i {
-                centred[i][j] -= mean[i][j];
-            }
+    for &(probability, mut centred) in &nodes {
+        for (i, j) in stored_entries(SLOTS) {
+            centred[i][j] -= mean[i][j];
         }
         let mut power = centred;
         for order in 2..=degree_limit {
             power = multiply(&power, &centred);
             let weight = probability / FACTORIAL[order];
-            for i in 0..SLOTS {
-                for j in 0..SLOTS - i {
-                    excess[i][j] += weight * power[i][j];
-                }
+            for (i, j) in stored_entries(SLOTS) {
+                excess[i][j] += weight * power[i][j];
             }
         }
     }
@@ -2067,19 +1934,13 @@ fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
             power = multiply(&power, &excess);
         }
         let sign = if order % 2 == 1 { 1.0 } else { -1.0 };
-        for i in 0..SLOTS {
-            for j in 0..SLOTS - i {
-                log_poly[i][j] += sign * power[i][j] / order as f64;
-            }
+        for (i, j) in stored_entries(SLOTS) {
+            log_poly[i][j] += sign * power[i][j] / order as f64;
         }
     }
     let mut moments = [[0.0_f64; SLOTS]; SLOTS];
-    for r in 0..SLOTS {
-        for s in 0..SLOTS - r {
-            if r + s >= 1 {
-                moments[r + s][s] = log_poly[r][s] * FACTORIAL[r] * FACTORIAL[s];
-            }
-        }
+    for (r, s) in stored_entries(SLOTS) {
+        moments[r + s][s] = log_poly[r][s] * FACTORIAL[r] * FACTORIAL[s];
     }
     // The survival side decreases in `α`, the complement side increases.
     let h_alpha = moments[1][0];
@@ -2089,33 +1950,28 @@ fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
             "survival marginal-slope anchor has no finite gradient: Ψ_α={h_alpha:e} at α={alpha}, q={q}, b={observed_slope}"
         ));
     }
-    let target_stack = anchor_side_log_derivatives(q, complement);
-    let target: [f64; SLOTS] = std::array::from_fn(|n| if n == 0 { 0.0 } else { target_stack[n] });
-    // parts[d][i]: the coefficient of δq^i·δb^(d−i) in δα. powers holds the
-    // degree-e part of δα^r for 2 ≤ r ≤ e only — the slices the solve reads —
-    // at `power_slice(r, e)`, so an order-five table zeroes 480 bytes of
-    // scratch instead of the whole 6·6·6 cube (gam#2928).
-    let mut parts = [[0.0_f64; SLOTS]; SLOTS];
-    let mut powers = [[0.0_f64; SLOTS]; SLICES];
+    let target = smaller_side_log_derivatives::<SLOTS>(q, complement);
+    // powers[r][d][i]: the coefficient of δq^i·δb^(d−i) in the degree-d part of
+    // δα^r.
+    let mut powers = [[[0.0_f64; SLOTS]; SLOTS]; SLOTS];
     for degree in 1..SLOTS {
-        // [δα^r]_degree = Σ_j A_j·[δα^(r−1)]_(degree−j) reads parts below
-        // `degree` only.
+        // [δα^r]_degree reads the parts of δα below `degree` only.
         for r in 2..=degree {
             let mut power = [0.0_f64; SLOTS];
             for j in 1..=degree + 1 - r {
                 let lower = degree - j;
-                let right = if r == 2 { &parts[lower] } else { &powers[power_slice(r - 1, lower)] };
-                for i1 in 0..=j {
-                    for i2 in 0..=lower {
-                        power[i1 + i2] += parts[j][i1] * right[i2];
-                    }
-                }
+                add_graded_product(
+                    &mut power,
+                    1.0,
+                    (&powers[1][j], j),
+                    (&powers[r - 1][lower], lower),
+                );
             }
-            powers[power_slice(r, degree)] = power;
+            powers[r][degree] = power;
         }
         // Everything of degree `degree` in the expanded equation except
-        // `H_10·A_degree`: the slope moment `H_{0,degree}·δb^degree / degree!`,
-        // the target's `δq^degree` term, and `H_rs·[δα^r]_(degree−s)·δb^s`.
+        // `Ψ_10·A_degree`: the slope moment `Ψ_{0,degree}·δb^degree / degree!`,
+        // the target's `δq^degree` term, and `Ψ_rs·[δα^r]_(degree−s)·δb^s`.
         let mut rest = [0.0_f64; SLOTS];
         rest[0] = moments[degree][degree] / FACTORIAL[degree];
         rest[degree] -= target[degree] / FACTORIAL[degree];
@@ -2126,69 +1982,100 @@ fn anchor_taylor_coefficients_log<const SLOTS: usize, const SLICES: usize>(
                     continue;
                 }
                 let scale = moments[r + s][s] / (FACTORIAL[r] * FACTORIAL[s]);
-                let source = if r == 1 { &parts[lower] } else { &powers[power_slice(r, lower)] };
                 for i in 0..=lower {
-                    rest[i] += scale * source[i];
+                    rest[i] += scale * powers[r][lower][i];
                 }
             }
         }
         for i in 0..=degree {
-            parts[degree][i] = -rest[i] / h_alpha;
+            powers[1][degree][i] = -rest[i] / h_alpha;
         }
     }
     let mut coefficients = [[0.0_f64; SLOTS]; SLOTS];
-    for (degree, part) in parts.iter().enumerate().skip(1) {
-        for i in 0..=degree {
-            coefficients[i][degree - i] = part[i];
-        }
-    }
     coefficients[0][0] = alpha;
-    if !coefficients.iter().flatten().all(|c| c.is_finite()) {
-        return Err(format!(
-            "survival marginal-slope anchor Taylor table is non-finite at α={alpha}, q={q}, b={observed_slope}"
-        ));
+    for (i, j) in stored_entries(SLOTS) {
+        coefficients[i][j] = powers[1][i + j][i];
     }
     Ok(coefficients)
 }
 
-/// The anchor's Taylor table through total order six at an already solved
-/// anchor, `c[i][j] = ∂_q^i ∂_b^j α / (i!·j!)` for `i + j ≤ 6` (gam#2945).
-///
-/// The exact fifth likelihood derivative of an event row reads
-/// `log α_q(q₁, b)` through order five, which is `α` through order six. Only
-/// that kernel reads the sixth order, so the table is solved on demand at the
-/// root its slot returns and never published: orders through five are the
-/// slot's order-five table bit for bit ([`anchor_taylor_coefficients`]).
-pub(crate) fn anchor_taylor_through_sixth(
-    alpha: f64,
-    q: f64,
-    observed_slope: f64,
-    grid: AnchorGrid<'_>,
-) -> Result<[[f64; ANCHOR_SIXTH_SLOTS]; ANCHOR_SIXTH_SLOTS], String> {
-    anchor_taylor_coefficients::<ANCHOR_SIXTH_SLOTS, SIXTH_POWER_SLICES>(
-        alpha,
-        q,
-        observed_slope,
-        grid,
-    )
-}
+impl<const SLOTS: usize> AnchorTable<SLOTS> {
+    /// The table of order zero, `α` alone.
+    fn constant(alpha: f64) -> Self {
+        let mut coefficients = [[0.0; SLOTS]; SLOTS];
+        coefficients[0][0] = alpha;
+        Self { coefficients }
+    }
 
-impl AnchorTaylor {
-    /// The table at an already solved anchor.
+    fn is_finite(&self) -> bool {
+        self.coefficients.iter().flatten().all(|value| value.is_finite())
+    }
+
+    /// The table at an already solved anchor: the density expansion, with the
+    /// orders it does not resolve from the log-space solve, which gives every
+    /// order where the tail is below [`LINEAR_RESIDUAL_FLOOR`]. Orders through
+    /// three, and those above, are each decided once, whatever order is asked
+    /// for, so a table extends every lower one bit for bit (gam#2945).
     pub(crate) fn at(
-        alpha: f64,
+        root: AnchorRoot,
         q: f64,
         observed_slope: f64,
         grid: AnchorGrid<'_>,
     ) -> Result<Self, String> {
-        anchor_taylor_coefficients::<TAYLOR_SLOTS, POWER_SLICES>(alpha, q, observed_slope, grid)
-            .map(|coefficients| Self { coefficients })
+        const { assert!(SLOTS >= 1 && SLOTS <= ANCHOR_SIXTH_SLOTS) };
+        let mut table = Self::constant(root.alpha);
+        if SLOTS == 1 {
+            return Ok(table);
+        }
+        let mut resolved = 0;
+        if smaller_tail_log_target(q) >= LOG_LINEAR_RESIDUAL_FLOOR {
+            let expansion = DensityExpansion::at::<SLOTS>(root, q, observed_slope, grid)?;
+            table.coefficients = expansion.coefficients();
+            let keeps_bits = |order: usize| {
+                let scale = stored_entries(order + 1)
+                    .map(|(i, j)| table.coefficients[i][j].abs())
+                    .fold(1.0 + root.alpha.abs(), f64::max);
+                expansion.rounding(order) <= 2.0_f64.powi(-ANCHOR_TABLE_BITS) * scale
+            };
+            // Order one is the rate and the mean node, which nothing amplifies.
+            resolved = if !keeps_bits(DERIVATIVE_SLOTS - 1) {
+                1
+            } else if SLOTS > DERIVATIVE_SLOTS && !keeps_bits(ANCHOR_TAYLOR_ORDER) {
+                DERIVATIVE_SLOTS - 1
+            } else {
+                SLOTS - 1
+            };
+        }
+        if resolved < SLOTS - 1 {
+            let logged = log_space_coefficients::<SLOTS>(root.alpha, q, observed_slope, grid)?;
+            for (i, j) in stored_entries(SLOTS).filter(|(i, j)| i + j > resolved) {
+                table.coefficients[i][j] = logged[i][j];
+            }
+            table.coefficients[1][0] = root.a_q;
+        }
+        if !table.is_finite() {
+            return Err(format!(
+                "survival marginal-slope anchor Taylor table is non-finite at α={}, q={q}, b={observed_slope}",
+                root.alpha
+            ));
+        }
+        Ok(table)
     }
 
-    /// `c[i][j] = ∂_q^i ∂_b^j α / (i!·j!)` for `i + j ≤ 5`, zero above.
+    /// Solve the anchor at `(q, b)` and differentiate it.
+    pub(crate) fn solve(q: f64, observed_slope: f64, grid: AnchorGrid<'_>) -> Result<Self, String> {
+        Self::at(solve_anchor_root(q, observed_slope, grid)?, q, observed_slope, grid)
+    }
+
+    /// `c[i][j] = ∂_q^i ∂_b^j α / (i!·j!)` for `i + j < SLOTS`, zero above.
     #[inline]
-    pub(crate) fn coefficients(&self) -> &[[f64; TAYLOR_SLOTS]; TAYLOR_SLOTS] {
+    pub(crate) fn coefficients(&self) -> &[[f64; SLOTS]; SLOTS] {
         &self.coefficients
+    }
+
+    /// The root the table was formed at.
+    pub(crate) fn root(&self) -> AnchorRoot {
+        AnchorRoot { alpha: self.coefficients[0][0], a_q: self.coefficients[1][0] }
     }
 
     /// The anchor and its implicit derivatives through order three, from the
@@ -2208,7 +2095,9 @@ impl AnchorTaylor {
             a_bbb: 6.0 * c[0][3],
         }
     }
+}
 
+impl AnchorTaylor {
     /// `∂_q^i ∂_b^j α = i!·j!·c[i][j]` for any `i + j ≤ 5`. The table is
     /// solved in density-normalized units, so every partial it holds stays
     /// finite where each node's density underflows; a consumer that reads the
@@ -2220,12 +2109,6 @@ impl AnchorTaylor {
             "anchor Taylor table holds partials through total order {ANCHOR_TAYLOR_ORDER}, asked for ({i}, {j})"
         );
         FACTORIAL[i] * FACTORIAL[j] * self.coefficients[i][j]
-    }
-
-    /// `(i, j)` of each coefficient a [`RootSlot`] stores beside the root, by
-    /// total degree: `c[d][0], c[d−1][1], …, c[0][d]` for `d = 1..=5`.
-    fn stored_entries() -> impl Iterator<Item = (usize, usize)> {
-        (1..TAYLOR_SLOTS).flat_map(|degree| (0..=degree).rev().map(move |i| (i, degree - i)))
     }
 
     /// `α` over any carrier: the table composed with `(q − q*, b − b*)`.
@@ -2273,9 +2156,9 @@ mod anchor_tests {
     use gam_math::jet_tower::Tower4;
     use gam_math::probability::{normal_cdf, normal_pdf};
 
-    /// The table against 70-digit coefficients of a three-node law, degree by
-    /// degree from `α` (`c[0][d], …, c[d][0]`), on the density expansion in the
-    /// bulk and on the log-space solve the far tails fall back to (gam#3639).
+    /// The table and the log-space solve against 70-digit coefficients of a
+    /// three-node law, degree by degree from `α` (`c[0][d], …, c[d][0]`), in the
+    /// bulk and far in both tails (gam#3639).
     #[test]
     fn taylor_table_matches_high_precision_coefficients() {
         let grid = owned(vec![-1.0, 0.25, 2.0], vec![0.5, 0.3, 0.2]);
@@ -2338,17 +2221,20 @@ mod anchor_tests {
             ]),
         ];
         for (q, observed_slope, expected) in references {
-            let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
-            let expansion = DensityExpansion::at(alpha, q, observed_slope, grid.view());
-            assert_eq!(expansion.is_some_and(|e| e.keeps_table_bits()), q.abs() < 30.0, "q={q}: route");
-            let table = AnchorTaylor::at(alpha, q, observed_slope, grid.view()).unwrap();
+            let table = AnchorTaylor::solve(q, observed_slope, grid.view()).unwrap();
+            let alpha = table.root().alpha;
+            let logged = log_space_coefficients::<TAYLOR_SLOTS>(alpha, q, observed_slope, grid.view()).unwrap();
             let entries = (0..TAYLOR_SLOTS).flat_map(|d| (0..=d).map(move |i| (i, d - i)));
             for ((i, j), want) in entries.zip(expected) {
-                let got = table.coefficients[i][j];
-                assert!(
-                    (got - want).abs() <= 1e-11,
-                    "q={q} b={observed_slope} ({i}, {j}): {got:e}, expected {want:e}"
-                );
+                for (route, got, bound) in [
+                    ("table", table.coefficients[i][j], 2.0_f64.powi(-ANCHOR_TABLE_BITS) * (1.0 + alpha.abs())),
+                    ("log", logged[i][j], 1e-11),
+                ] {
+                    assert!(
+                        (got - want).abs() <= bound.min(1e-10),
+                        "{route} q={q} b={observed_slope} ({i}, {j}): {got:e}, expected {want:e}"
+                    );
+                }
             }
         }
     }
@@ -2361,10 +2247,8 @@ mod anchor_tests {
         let grid = skewed_grid();
         for q in [-9.0_f64, -3.5, -1.0, -0.2, 0.0, 0.3, 1.7, 4.0, 8.5] {
             for observed_slope in [0.0_f64, 0.05, 0.4, 1.3, 2.8] {
-                let alpha = solve_anchor(q, observed_slope, grid.view()).unwrap();
-                let table = AnchorTaylor::at(alpha, q, observed_slope, grid.view())
-                    .unwrap()
-                    .derivatives();
+                let table = AnchorTaylor::solve(q, observed_slope, grid.view()).unwrap().derivatives();
+                let alpha = table.alpha;
                 let (a_q, a_b) = anchor_first_derivatives(alpha, q, observed_slope, grid.view()).unwrap();
                 let tol = |reference: f64| 1e-10 * reference.abs().max(1e-3);
                 assert!(
@@ -2868,6 +2752,13 @@ mod anchor_tests {
         AnchorGridOwned::new(nodes, weights)
     }
 
+    /// An anchor given by its index, with the rate its residual's slope sets.
+    fn root_at(alpha: f64, q: f64, b: f64, grid: AnchorGrid<'_>) -> AnchorRoot {
+        let log_target = smaller_tail_log_target(q);
+        let (_, slope, _) = anchor_log_residual(alpha, b, grid, q >= 0.0, log_target).expect("residual");
+        AnchorRoot { alpha, a_q: smaller_tail_hazard(q, log_target) / slope.abs() }
+    }
+
     /// Solve the anchor and differentiate it.
     fn solve_derivatives(q: f64, b: f64, grid: AnchorGrid<'_>) -> Result<AnchorDerivatives, String> {
         AnchorDerivatives::at(solve_anchor(q, b, grid)?, q, b, grid)
@@ -3084,7 +2975,7 @@ mod anchor_tests {
         for &q in &[-2.1, -0.6, 0.3, 1.6, 3.4] {
             for &b in &[-1.2, -0.2, 0.0, 0.7, 1.9] {
                 let d = solve_derivatives(q, b, grid.view()).expect("derivatives");
-                let taylor = AnchorTaylor::at(d.alpha, q, b, grid.view()).expect("table");
+                let taylor = AnchorTaylor::solve(q, b, grid.view()).expect("table");
                 let c = &taylor.coefficients;
                 let close = |left: f64, right: f64, tol: f64, what: &str| {
                     assert!(
@@ -3151,30 +3042,30 @@ mod anchor_tests {
         let slot = 1;
         let (q, b) = (0.7_f64, 1.1_f64);
 
-        let cold = solve_anchor_in_slot(q, b, context, 2, slot).expect("cold solve");
-        assert_eq!(cold.to_bits(), solve_anchor(q, b, grid.view()).expect("closed form").to_bits());
+        let solve = |q: f64, b: f64| solve_anchor_root(q, b, grid.view()).expect("closed form");
+        let through_slot = |q: f64, b: f64, row: usize| {
+            solve_anchor_in_slot(q, b, context, row, slot).expect("slot solve")
+        };
+        let cold = through_slot(q, b, 2);
+        assert_eq!(cold, solve(q, b));
         // Stored under exactly these inputs the slot IS the answer: a sentinel
         // comes back, which no solve could produce.
         let own = cache.slot(2, slot).expect("row 2 slot");
-        let sentinel = |q: f64, b: f64, root: f64| StoredAnchor {
-            q: q.to_bits(),
-            slope: b.to_bits(),
-            root,
-            taylor: None,
+        let sentinel = AnchorRoot { alpha: 123.0, a_q: 1.0 };
+        let store = |slot: &RootSlot, q: f64, b: f64, root: AnchorRoot| {
+            slot.write((q.to_bits(), b.to_bits()), root, &AnchorTable::<1>::constant(root.alpha));
         };
-        own.write(&sentinel(q, b, 123.0));
-        assert_eq!(solve_anchor_in_slot(q, b, context, 2, slot).expect("reuse"), 123.0);
+        store(own, q, b, sentinel);
+        assert_eq!(through_slot(q, b, 2), sentinel);
         for (nudged_q, nudged_b) in [
             (f64::from_bits(q.to_bits() + 1), b),
             (q, f64::from_bits(b.to_bits() + 1)),
         ] {
-            own.write(&sentinel(q, b, 123.0));
-            let nudged = solve_anchor_in_slot(nudged_q, nudged_b, context, 2, slot).expect("nudged");
-            let fresh = solve_anchor(nudged_q, nudged_b, grid.view()).expect("fresh nudged");
+            store(own, q, b, sentinel);
             assert_eq!(
-                nudged.to_bits(),
-                fresh.to_bits(),
-                "a one-bit-different equation must be solved: {nudged} vs {fresh}"
+                through_slot(nudged_q, nudged_b, 2),
+                solve(nudged_q, nudged_b),
+                "a one-bit-different equation must be solved"
             );
         }
 
@@ -3184,38 +3075,24 @@ mod anchor_tests {
         // slot seeded would be one of the many floats its residual accepts, set
         // by where the seed sat; warm-seeded, 57% of truth2370's anchor roots
         // were off the closed-form root (gam#2983).
-        let mut previous = (q, b, cold);
+        let own = cache.slot(1, slot).expect("row 1 slot");
+        let (mut previous_q, mut previous_b) = (q, b);
         for step in 1..=64 {
             let (next_q, next_b) = (q + 3e-4 * f64::from(step), b - 4e-4 * f64::from(step));
-            let table = AnchorTaylor::at(previous.2, previous.0, previous.1, grid.view()).expect("table");
-            cache.slot(1, slot).expect("row 1 slot").write(&StoredAnchor {
-                q: previous.0.to_bits(),
-                slope: previous.1.to_bits(),
-                root: previous.2,
-                taylor: Some(table),
-            });
-            let through_slot = solve_anchor_in_slot(next_q, next_b, context, 1, slot).expect("slot solve");
-            let fresh = solve_anchor(next_q, next_b, grid.view()).expect("fresh solve");
+            let table = AnchorTaylor::solve(previous_q, previous_b, grid.view()).expect("table");
+            own.write((previous_q.to_bits(), previous_b.to_bits()), table.root(), &table);
+            let fresh = solve(next_q, next_b);
+            assert_eq!(through_slot(next_q, next_b, 1), fresh, "step {step}: the slot solve is not the closed-form root");
             assert_eq!(
-                through_slot.to_bits(),
-                fresh.to_bits(),
-                "step {step}: the slot solve {through_slot:+.17e} is not the closed-form root {fresh:+.17e}"
-            );
-            assert_eq!(
-                cache
-                    .slot(1, slot)
-                    .and_then(RootSlot::read)
-                    .map(|stored| (stored.q, stored.slope, stored.root.to_bits())),
-                Some((next_q.to_bits(), next_b.to_bits(), fresh.to_bits())),
+                own.read_root().map(|stored| (stored.inputs, stored.root)),
+                Some(((next_q.to_bits(), next_b.to_bits()), fresh)),
                 "step {step}: the solve is published under its own inputs"
             );
-            previous = (next_q, next_b, through_slot);
+            (previous_q, previous_b) = (next_q, next_b);
         }
 
-        cache.slot(3, slot).expect("row 3 slot").write(&sentinel(5.0, 0.2, 1e6));
-        let poisoned = solve_anchor_in_slot(-0.4, 0.9, context, 3, slot).expect("poisoned slot");
-        let reference = solve_anchor(-0.4, 0.9, grid.view()).expect("reference");
-        assert_eq!(poisoned.to_bits(), reference.to_bits(), "poisoned {poisoned} vs reference {reference}");
+        store(cache.slot(3, slot).expect("row 3 slot"), 5.0, 0.2, AnchorRoot { alpha: 1e6, a_q: 1.0 });
+        assert_eq!(through_slot(-0.4, 0.9, 3), solve(-0.4, 0.9), "a poisoned slot seeds nothing");
     }
 
     /// A point-mass law at `u₀ = 0` anchors at `α = q` for every slope, so
@@ -3244,7 +3121,7 @@ mod anchor_tests {
                     [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                     "q={q} b={b}: point-mass derivatives"
                 );
-                let taylor = AnchorTaylor::at(q, q, b, origin.view())
+                let taylor = AnchorTaylor::at(root_at(q, q, b, origin.view()), q, b, origin.view())
                     .unwrap_or_else(|e| panic!("q={q} b={b}: Taylor table refused: {e}"));
                 for i in 0..TAYLOR_SLOTS {
                     for j in 0..TAYLOR_SLOTS - i {
@@ -3400,7 +3277,7 @@ mod anchor_tests {
                     "{label} q={q} b={b}: α_b {:+.17e} vs difference {fd_b:+.17e} (bound {bound_b:.3e})",
                     d.a_b
                 );
-                let taylor = AnchorTaylor::at(d.alpha, q, b, grid.view())
+                let taylor = AnchorTaylor::solve(q, b, grid.view())
                     .unwrap_or_else(|e| panic!("{label} q={q} b={b}: Taylor table refused: {e}"));
                 assert!(
                     taylor.coefficients.iter().flatten().all(|c| c.is_finite()),
@@ -3411,12 +3288,12 @@ mod anchor_tests {
     }
 
     /// A slot keeps derivatives for exactly the equation its root solved
-    /// (gam#2928): a root-only consumer stores none, the first differentiating
-    /// consumer adds `AnchorTaylor::at` of that root and the order-two lowering
-    /// reads its derivatives from it, a sentinel table stored under `(q, b)`
-    /// answers for `(q, b)` alone, and a one-bit change in either input is
-    /// solved and differentiated afresh. A table stored under other inputs,
-    /// sound or poisoned, seeds nothing: the slot's root is bitwise the
+    /// (gam#2928): a root-only consumer stores none, a Newton cycle adds the
+    /// table through order three and a higher derivative the one through order
+    /// five, whose leading orders are the same bits. A sentinel table stored
+    /// under `(q, b)` answers for `(q, b)` alone, and a one-bit change in either
+    /// input is solved and differentiated afresh. A table stored under other
+    /// inputs, sound or poisoned, seeds nothing: the slot's root is bitwise the
     /// closed-form-seeded root (gam#2983).
     #[test]
     fn anchor_slot_keeps_the_table_of_exactly_its_own_equation() {
@@ -3428,50 +3305,41 @@ mod anchor_tests {
         };
         let slot = 1;
         let (q, b) = (0.9_f64, 1.3_f64);
+        let own = cache.slot(0, slot).expect("row 0 slot");
+        let stored = |slot: &RootSlot| {
+            let root = slot.read_root().expect("stored root");
+            (slot.read_table::<DERIVATIVE_SLOTS>(&root), slot.read_table::<TAYLOR_SLOTS>(&root))
+        };
 
         let root = solve_anchor_in_slot(q, b, context, 0, slot).expect("root");
-        let stored = cache.slot(0, slot).and_then(RootSlot::read).expect("stored root");
-        assert!(stored.taylor.is_none(), "a root-only consumer stores no table");
+        assert_eq!(stored(own), (None, None), "a root-only consumer stores no table");
+        let derivatives = anchor_derivatives_in_slot(q, b, context, 0, slot).expect("derivatives");
+        let third = AnchorTable::<DERIVATIVE_SLOTS>::at(root, q, b, grid.view()).expect("order three");
+        assert_eq!(derivatives, third.derivatives());
+        assert_eq!(stored(own), (Some(third), None), "a Newton cycle stores order three");
         let taylor = anchor_taylor_in_slot(q, b, context, 0, slot).expect("table");
         assert_eq!(taylor, AnchorTaylor::at(root, q, b, grid.view()).expect("reference"));
-        assert_eq!(
-            anchor_derivatives_in_slot(q, b, context, 0, slot).expect("derivatives"),
-            taylor.derivatives(),
-            "the order-two lowering reads the published table"
-        );
-        assert_eq!(
-            cache.slot(0, slot).and_then(RootSlot::read).and_then(|stored| stored.taylor),
-            Some(taylor),
-            "the differentiated root is published with its table"
-        );
+        assert_eq!(stored(own), (Some(third), Some(taylor)), "order five extends the published order three");
 
         let mut sentinel = taylor;
         sentinel.coefficients[2][0] = 42.0;
-        let own = cache.slot(0, slot).expect("row 0 slot");
-        let store = |taylor: AnchorTaylor| StoredAnchor {
-            q: q.to_bits(),
-            slope: b.to_bits(),
-            root,
-            taylor: Some(taylor),
+        let store = |slot: &RootSlot, table: &AnchorTaylor| {
+            slot.write((q.to_bits(), b.to_bits()), root, table);
         };
-        own.write(&store(sentinel));
+        store(own, &sentinel);
         assert_eq!(anchor_taylor_in_slot(q, b, context, 0, slot).expect("hit"), sentinel);
         for (nudged_q, nudged_b) in [
             (f64::from_bits(q.to_bits() + 1), b),
             (q, f64::from_bits(b.to_bits() + 1)),
         ] {
-            own.write(&store(sentinel));
-            let fresh = anchor_taylor_in_slot(nudged_q, nudged_b, context, 0, slot).expect("nudged");
-            assert_ne!(fresh, sentinel, "a one-bit-different equation is not a hit");
+            store(own, &sentinel);
             assert_eq!(
-                fresh,
-                AnchorTaylor::at(fresh.derivatives().alpha, nudged_q, nudged_b, grid.view())
-                    .expect("nudged reference")
+                anchor_taylor_in_slot(nudged_q, nudged_b, context, 0, slot).expect("nudged"),
+                AnchorTaylor::solve(nudged_q, nudged_b, grid.view()).expect("nudged reference"),
+                "a one-bit-different equation is not a hit"
             );
         }
 
-        // A table stored under other inputs, sound or poisoned, seeds nothing
-        // (gam#2983): the slot's root is bitwise the closed-form-seeded root.
         // The nearby equations are where a sound table's series would land a
         // seed inside the residual resolution, so a solve started there could
         // stop on other bits. The far one is where the series outruns itself.
@@ -3482,16 +3350,13 @@ mod anchor_tests {
             .map(|step| (q + 3e-4 * f64::from(step), b - 4e-4 * f64::from(step)))
             .chain(std::iter::once((1.05_f64, 1.21_f64)));
         for (other_q, other_b) in others {
-            let cold = solve_anchor(other_q, other_b, grid.view()).expect("cold");
-            for (row, table) in [(1, taylor), (2, poisoned)] {
-                cache.slot(row, slot).expect("slot").write(&store(table));
-                let through_slot =
-                    solve_anchor_in_slot(other_q, other_b, context, row, slot).expect("slot solve");
+            let cold = solve_anchor_root(other_q, other_b, grid.view()).expect("cold");
+            for (row, table) in [(1, &taylor), (2, &poisoned)] {
+                store(cache.slot(row, slot).expect("slot"), table);
                 assert_eq!(
-                    through_slot.to_bits(),
-                    cold.to_bits(),
-                    "({other_q}, {other_b}) row {row}: the slot solve {through_slot:+.17e} is not the \
-                     closed-form root {cold:+.17e}"
+                    solve_anchor_in_slot(other_q, other_b, context, row, slot).expect("slot solve"),
+                    cold,
+                    "({other_q}, {other_b}) row {row}: the slot solve is not the closed-form root"
                 );
             }
         }
@@ -3513,55 +3378,43 @@ mod anchor_tests {
         let (q, b) = (-1.3_f64, 0.8_f64);
 
         let first = solve_anchor_in_slot(q, b, context, 0, slot).expect("row 0");
+        let inputs = (q.to_bits(), b.to_bits());
+        let shared = || cache.shared_slot(slot, inputs.0, inputs.1).expect("global law table");
+        let store = |alpha: f64| {
+            let sentinel = AnchorRoot { alpha, a_q: 1.0 };
+            shared().write(inputs, sentinel, &AnchorTable::<1>::constant(alpha));
+            sentinel
+        };
         // A sentinel stored for (q, b) reaches row 1 asking the same equation
         // without a solve, and is published into row 1's own slot.
-        cache
-            .shared_slot(slot, q.to_bits(), b.to_bits())
-            .expect("global law table")
-            .write(&StoredAnchor {
-                q: q.to_bits(),
-                slope: b.to_bits(),
-                root: 77.0,
-                taylor: None,
-            });
-        assert_eq!(solve_anchor_in_slot(q, b, context, 1, slot).expect("row 1"), 77.0);
+        let sentinel = store(77.0);
+        assert_eq!(solve_anchor_in_slot(q, b, context, 1, slot).expect("row 1"), sentinel);
         assert_eq!(
             cache
                 .slot(1, slot)
-                .and_then(RootSlot::read)
-                .map(|stored| (stored.q, stored.slope, stored.root)),
-            Some((q.to_bits(), b.to_bits(), 77.0))
+                .and_then(RootSlot::read_root)
+                .map(|stored| (stored.inputs, stored.root)),
+            Some((inputs, sentinel))
         );
 
         // A different equation hashed onto the same entry is solved on its own.
         let (other_q, other_b) = (0.4_f64, -0.5_f64);
         let colliding = solve_anchor_in_slot(other_q, other_b, context, 2, slot).expect("row 2");
-        let reference = solve_anchor(other_q, other_b, grid.view()).expect("reference");
-        assert_eq!(colliding.to_bits(), reference.to_bits(), "a colliding entry is never a hit");
-        assert!((first - reference).abs() > 1e-3, "the two equations have different roots");
+        let reference = solve_anchor_root(other_q, other_b, grid.view()).expect("reference");
+        assert_eq!(colliding, reference, "a colliding entry is never a hit");
+        assert!((first.alpha - reference.alpha).abs() > 1e-3, "the two equations have different roots");
 
         // Each slot kind keeps its own entries (gam#2928): a sentinel this kind
         // holds for (q, b) is no hit for the other kind asking the same
         // equation onto the same hash, and the other kind's publish does not
         // evict it.
         let other_kind = 1;
-        cache
-            .shared_slot(slot, q.to_bits(), b.to_bits())
-            .expect("this kind's table")
-            .write(&StoredAnchor {
-                q: q.to_bits(),
-                slope: b.to_bits(),
-                root: 55.0,
-                taylor: None,
-            });
+        let sentinel = store(55.0);
         let other = solve_anchor_in_slot(q, b, context, 3, other_kind).expect("other kind");
-        assert_eq!(other.to_bits(), first.to_bits(), "the other kind solves afresh");
+        assert_eq!(other, first, "the other kind solves afresh");
         assert_eq!(
-            cache
-                .shared_slot(slot, q.to_bits(), b.to_bits())
-                .and_then(RootSlot::read)
-                .map(|stored| stored.root),
-            Some(55.0),
+            shared().read_root().map(|stored| stored.root),
+            Some(sentinel),
             "the other kind's publish left this kind's entry alone"
         );
 
@@ -3680,9 +3533,9 @@ mod anchor_tests {
                 let noise = (grid.view().len() as f64 + 4.0) * f64::EPSILON * (1.0 + log_target.abs());
                 for &b in &[-4.0, -1.6, -0.5, 0.0, 0.5, 1.6, 4.0] {
                     let seed = gaussian_anchor(q, b);
-                    let (linear, _) = solve_anchor_with(q, b, grid.view(), seed, anchor_log_residual)
+                    let (AnchorRoot { alpha: linear, .. }, _) = solve_anchor_with(q, b, grid.view(), seed, anchor_log_residual)
                         .unwrap_or_else(|e| panic!("{label} q={q} b={b}: linear solve: {e}"));
-                    let (logged, _) =
+                    let (AnchorRoot { alpha: logged, .. }, _) =
                         solve_anchor_with(q, b, grid.view(), seed, anchor_log_residual_in_log_space)
                             .unwrap_or_else(|e| panic!("{label} q={q} b={b}: log solve: {e}"));
                     let reference = |alpha: f64| {
@@ -3807,10 +3660,10 @@ mod anchor_tests {
         let grid = skewed_grid();
         for &q in &[-2.1, -0.6, 0.3, 1.6, 3.4] {
             for &b in &[-1.2, -0.2, 0.0, 0.7, 1.9] {
-                let alpha = solve_anchor(q, b, grid.view()).expect("anchor");
-                let published = AnchorTaylor::at(alpha, q, b, grid.view()).expect("order-five table");
-                let sixth =
-                    anchor_taylor_through_sixth(alpha, q, b, grid.view()).expect("order-six table");
+                let published = AnchorTaylor::solve(q, b, grid.view()).expect("order-five table");
+                let sixth = *AnchorTable::<ANCHOR_SIXTH_SLOTS>::at(published.root(), q, b, grid.view())
+                    .expect("order-six table")
+                    .coefficients();
                 for i in 0..TAYLOR_SLOTS {
                     for j in 0..TAYLOR_SLOTS - i {
                         assert_eq!(

@@ -616,14 +616,14 @@ impl AnchoredStaticSlopeGeometry {
             .expect("the anchored slope frame is only constructed with a declared latent law")
     }
 
-    /// Solve one location channel's anchor through the row's slot.
+    /// Solve one location channel's anchor, with its rate, through the row's slot.
     #[inline]
     fn anchor(
         q: f64,
         observed_slope: f64,
         inputs: &RigidRowInputs,
         slot: SurvivalInterceptSlotKind,
-    ) -> Result<f64, String> {
+    ) -> Result<AnchorRoot, String> {
         solve_anchor_in_slot(
             q,
             observed_slope,
@@ -688,17 +688,15 @@ impl AnchoredStaticSlopeGeometry {
         let qd1 = &primaries[PRIMARY_QD1];
         let b = observed.value();
         if std::mem::size_of::<T>() == std::mem::size_of::<f64>() {
-            let alpha0 = Self::anchor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?;
-            let alpha1 = Self::anchor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
             // A carrier the size of one `f64` has no derivative channel: the
-            // roots and `α_q(q₁, b)` are the whole answer, read from the exit
-            // slot's derivatives (the same bits `φ(q₁)/Σ_k w_k φ(η_k)` gives).
-            let rate_factor =
-                Self::derivatives(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?.a_q;
+            // roots and `α_q(q₁, b)`, which the solve returns, are the whole
+            // answer.
+            let entry = Self::anchor(q0.value(), b, inputs, SurvivalInterceptSlotKind::Entry)?;
+            let exit = Self::anchor(q1.value(), b, inputs, SurvivalInterceptSlotKind::Exit)?;
             return Ok([
-                q0.constant_like(alpha0),
-                q1.constant_like(alpha1),
-                qd1.scale(rate_factor),
+                q0.constant_like(entry.alpha),
+                q1.constant_like(exit.alpha),
+                qd1.scale(exit.a_q),
             ]);
         }
         let delta_b = observed.compose_unary([0.0, 1.0, 0.0, 0.0, 0.0]);
@@ -1634,16 +1632,21 @@ mod anchored_frame_tests {
                                 "{context}: gradient axis {axis}: analytic {:+.12e} vs central difference {finite:+.12e}",
                                 gradient[axis]
                             );
-                            let (_, gradient_up, hessian_up) =
+                            let order2_at = |point: &[f64; STATIC_SLOPE_PRIMARIES]| {
                                 rigid_row_order2::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-                                    &up, &row,
+                                    point, &row,
                                 )
-                                .expect("up");
-                            let (_, gradient_down, hessian_down) =
-                                rigid_row_order2::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-                                    &down, &row,
-                                )
-                                .expect("down");
+                                .expect("order two")
+                            };
+                            let (_, gradient_up, _) = order2_at(&up);
+                            let (_, gradient_down, _) = order2_at(&down);
+                            // A Hessian carries `ε·q²` of rounding here, which the
+                            // narrow stencil would divide by its width.
+                            up[axis] = primaries[axis] + 8.0 * step;
+                            down[axis] = primaries[axis] - 8.0 * step;
+                            let wide = up[axis] - down[axis];
+                            let (_, _, hessian_up) = order2_at(&up);
+                            let (_, _, hessian_down) = order2_at(&down);
                             for other in 0..STATIC_SLOPE_PRIMARIES {
                                 let finite = (gradient_up[other] - gradient_down[other]) / width;
                                 assert!(
@@ -1653,7 +1656,7 @@ mod anchored_frame_tests {
                                 );
                                 for last in 0..STATIC_SLOPE_PRIMARIES {
                                     let finite =
-                                        (hessian_up[other][last] - hessian_down[other][last]) / width;
+                                        (hessian_up[other][last] - hessian_down[other][last]) / wide;
                                     assert!(
                                         close(finite, third[axis][other][last], 5e-6),
                                         "{context}: third [{axis}][{other}][{last}]: analytic {:+.12e} vs central difference {finite:+.12e}",

@@ -2578,8 +2578,9 @@ fn anchored_third_information_gate_rejects_the_closed_form_and_a_dropped_sixth_o
         let slot = survival_anchor_slot(SurvivalInterceptSlotKind::Exit);
         let table = anchor_taylor_in_slot(q1, slope, context, inputs.row, slot).expect("anchor");
         let alpha = table.coefficients();
-        let sixth = anchor_taylor_through_sixth(alpha[0][0], q1, slope, context.grid)
+        let sixth = AnchorTable::<ANCHOR_SIXTH_SLOTS>::at(table.root(), q1, slope, context.grid)
             .expect("anchor through order six");
+        let sixth = sixth.coefficients();
         let factorial = |n: usize| (1..=n).product::<usize>() as f64;
         for (m, value) in fifth.exit.iter_mut().take(6).enumerate() {
             let k = 5 - m;
