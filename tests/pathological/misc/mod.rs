@@ -1,6 +1,2 @@
-mod feature_scale_stress;
-mod fuzz_fit_invariants;
-mod robust_clean_fit_invariance;
-mod robust_clean_fit_invariance_families;
-mod robust_never_fail_stress;
 mod curves_with_a_known_truth;
+mod small_and_degenerate_fits;

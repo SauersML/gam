@@ -101,6 +101,7 @@ fn circle_smooths_wrap_at_their_period() {
         // The observed range is the period of a smooth that names none.
         ("cyclic(t)", 2.0, 3.0, 1.0),
         ("duchon(t, periodic=true, k=8)", 2.0, 3.0, 1.0),
+        ("duchon(t, cyclic=true, k=18)", 0.0, TAU, 1.0),
     ];
     for (term, origin, period, share) in cases {
         let mut rng = TestRng::new(11);

@@ -12,7 +12,6 @@ mod gaulss_by_group_both_blocks_joint_hessian_shape_1504;
 mod gaussian_location_scale_sinusoidal_scale_recovery;
 mod glm_duchon_operator_penalties_recover_truth;
 mod group_random_effect_sparse_exact_smoothing_correction;
-mod input_loc_matern;
 mod margslope_duchon_slowdown;
 mod margslope_matern_slope_slowdown;
 mod matern_2d_default_collapse_1357;

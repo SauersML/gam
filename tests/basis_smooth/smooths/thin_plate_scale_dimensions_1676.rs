@@ -19,7 +19,7 @@
 //!   * a 1-D `tp` term is untouched (anisotropy is meaningless on one axis);
 //!   * WITHOUT `scale_dimensions` a `tp` term stays canonical thin-plate.
 
-use super::duchon_collocation_conditioning::synthetic_data;
+use super::duchon_penalties::synthetic_data;
 use gam::basis::{
     CenterStrategy, DuchonNullspaceOrder, PenaltySource, SpatialIdentifiability, ThinPlateBasisSpec,
     build_duchon_basis,

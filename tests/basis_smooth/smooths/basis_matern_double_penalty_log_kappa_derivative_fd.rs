@@ -1,5 +1,5 @@
-//! Finite-difference check of the Matérn penalty derivatives in `ψ = log κ`
-//! (#1122), on both penalty paths and for every block they emit.
+//! Finite-difference check of the Matérn design and penalty derivatives in
+//! `ψ = log κ` (#1122), on both penalty paths and for every block they emit.
 //!
 //! The κ search stalled at its iteration cap with a large gradient left over,
 //! because a penalty derivative disagreed with the penalty:
@@ -10,10 +10,15 @@
 //!   chain rule.
 
 use gam::terms::basis::{
-    CenterStrategy, MaternBasisSpec, MaternLengthScale, MaternNu, build_matern_basis,
-    build_matern_basis_log_kappa_derivatives,
+    BasisMetadata, CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternLengthScale,
+    MaternNu, build_matern_basis, build_matern_basis_log_kappa_derivatives,
 };
+use gam::test_support::rng::TestRng;
 use ndarray::Array2;
+
+fn largest(m: &Array2<f64>) -> f64 {
+    m.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()))
+}
 
 /// The points `(i, j) / (side - 1)` of a square grid.
 fn grid(side: usize) -> Vec<[f64; 2]> {
@@ -61,7 +66,6 @@ fn check(data: &Array2<f64>, centers: &Array2<f64>, double_penalty: bool, rho: f
         );
         for (block, exact) in analytic.iter().enumerate() {
             let numeric = (&plus[block] - &minus[block]) / (2.0 * h);
-            let largest = |m: &Array2<f64>| m.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             let error = largest(&(exact - &numeric));
             let bound = 1e-4 * largest(exact).max(largest(&numeric)).max(1.0);
             assert!(
@@ -83,4 +87,78 @@ fn matern_penalty_log_kappa_first_derivative_matches_finite_difference() {
     let points = [[0.0, 0.0], [0.2, 0.4], [0.7, 0.1], [1.0, 0.8], [1.3, 1.1], [0.5, 0.9]];
     let points = Array2::from(points.to_vec());
     check(&points, &points, false, 0.3, 1e-5);
+}
+
+/// A fit chooses the centers and takes out the constant at its first κ, and holds both
+/// while κ moves on. A loose fit of the two once moved the derivative of the design.
+#[test]
+fn matern_design_derivative_holds_away_from_the_first_length_scale() {
+    let mut rng = TestRng::new(1122);
+    let data = Array2::from_shape_simple_fn((150, 2), || rng.unit());
+    for nu in [MaternNu::ThreeHalves, MaternNu::FiveHalves] {
+        for (first, rho) in [(0.0, 0.0), (0.0, 0.6), (0.0, -0.6), (-0.4, 0.8)] {
+            let cold = MaternBasisSpec {
+                center_strategy: CenterStrategy::Auto(Box::new(CenterStrategy::FarthestPoint {
+                    num_centers: 40,
+                })),
+                periodic: None,
+                length_scale: MaternLengthScale::fixed(f64::exp(-first)),
+                nu,
+                include_intercept: false,
+                double_penalty: false,
+                identifiability: MaternIdentifiability::CenterSumToZero,
+                aniso_log_scales: None,
+            };
+            let built = build_matern_basis(data.view(), &cold).expect("the first basis");
+            let BasisMetadata::Matern {
+                centers,
+                identifiability_transform: Some(transform),
+                ..
+            } = built.metadata
+            else {
+                panic!("the metadata are {:?}", built.metadata);
+            };
+            let at = |rho: f64| MaternBasisSpec {
+                center_strategy: CenterStrategy::UserProvided(centers.clone()),
+                length_scale: MaternLengthScale::fixed((-rho).exp()),
+                identifiability: MaternIdentifiability::FrozenTransform {
+                    transform: transform.clone(),
+                },
+                ..cold.clone()
+            };
+            let design = |rho: f64| {
+                build_matern_basis(data.view(), &at(rho)).expect("a basis").design.to_dense()
+            };
+            let exact = build_matern_basis_log_kappa_derivatives(data.view(), &at(rho))
+                .expect("the derivatives")
+                .first
+                .design_derivative;
+            let numeric = (design(rho + 1e-6) - design(rho - 1e-6)) / 2e-6;
+            assert!(largest(&exact) > 1e-3, "{nu:?}: the derivative is zero");
+            let error = largest(&(exact - numeric));
+            assert!(error < 1e-5, "{nu:?}, from {first} to {rho}: off by {error:.3e}");
+        }
+    }
+}
+
+#[test]
+fn matern_derivatives_are_finite_at_extreme_length_scales() {
+    let points = Array2::from(vec![[0.0, 0.0], [0.5, 0.2], [1.0, 0.9], [1.5, 1.2]]);
+    for rho in [-20.0_f64, 20.0] {
+        let spec = MaternBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(points.clone()),
+            periodic: None,
+            length_scale: MaternLengthScale::fixed((-rho).exp()),
+            nu: MaternNu::SevenHalves,
+            include_intercept: false,
+            double_penalty: false,
+            identifiability: Default::default(),
+            aniso_log_scales: None,
+        };
+        let built = build_matern_basis_log_kappa_derivatives(points.view(), &spec)
+            .expect("the derivatives");
+        for matrix in [built.first.design_derivative, built.second.designsecond_derivative] {
+            assert!(matrix.iter().all(|v| v.is_finite()), "log κ = {rho}: {matrix}");
+        }
+    }
 }

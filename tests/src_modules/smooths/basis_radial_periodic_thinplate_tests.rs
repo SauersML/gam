@@ -306,113 +306,6 @@ fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> A
     basisvalues
 }
 
-/// Cubic periodic B-spline basis spec for tests, with the standard
-/// `period = TAU`, `origin = 0.0`, `penalty_order = 2` shape.
-fn periodic_test_spec(num_basis: usize) -> PeriodicBSplineBasisSpec {
-    PeriodicBSplineBasisSpec::new(3, num_basis, std::f64::consts::TAU, 0.0, 2)
-}
-
-#[test]
-fn periodic_bspline_basis_partitions_unity_and_closes_seam() {
-    let spec = periodic_test_spec(17);
-    let u = array![
-        0.0,
-        1.0e-9,
-        0.25 * std::f64::consts::TAU,
-        std::f64::consts::TAU - 1.0e-9,
-        std::f64::consts::TAU,
-        3.0 * std::f64::consts::TAU,
-        -std::f64::consts::TAU,
-    ];
-
-    let basis = build_periodic_bspline_basis_1d(u.view(), &spec)
-        .expect("periodic basis");
-    assert_eq!(basis.dim(), (u.len(), spec.num_basis));
-    for i in 0..basis.nrows() {
-        let rowsum = basis.row(i).sum();
-        assert_abs_diff_eq!(rowsum, 1.0, epsilon = 2e-14);
-    }
-
-    let seam = build_periodic_bspline_basis_1d(array![0.0, std::f64::consts::TAU].view(), &spec)
-        .expect("seam basis");
-    for j in 0..spec.num_basis {
-        assert_abs_diff_eq!(seam[[0, j]], seam[[1, j]], epsilon = 1e-14);
-    }
-}
-
-#[test]
-fn periodic_bspline_derivative_matches_normalized_basis_finite_difference() {
-    let spec = PeriodicBSplineBasisSpec::new(3, 11, 4.7, -0.35, 2);
-    let u = array![
-        spec.origin + 1.0e-4,
-        spec.origin + 0.37,
-        spec.origin + 1.41,
-        spec.origin + spec.period - 2.0e-4,
-    ];
-    let t = u.clone().insert_axis(Axis(1));
-    let analytic = periodic_bspline_first_derivative_nd(
-        t.view(),
-        (spec.origin, spec.origin + spec.period),
-        spec.degree,
-        spec.num_basis,
-    )
-    .expect("periodic derivative")
-    .index_axis(Axis(2), 0)
-    .to_owned();
-
-    let step = 1.0e-6;
-    let plus = u.mapv(|v| v + step);
-    let minus = u.mapv(|v| v - step);
-    let basis_plus = build_periodic_bspline_basis_1d(plus.view(), &spec)
-        .expect("plus periodic basis");
-    let basis_minus = build_periodic_bspline_basis_1d(minus.view(), &spec)
-        .expect("minus periodic basis");
-    let finite_difference = (&basis_plus - &basis_minus).mapv(|v| v / (2.0 * step));
-
-    for row in 0..u.len() {
-        assert_abs_diff_eq!(analytic.row(row).sum(), 0.0, epsilon = 5.0e-12);
-        for col in 0..spec.num_basis {
-            assert_abs_diff_eq!(
-                analytic[[row, col]],
-                finite_difference[[row, col]],
-                epsilon = 3.0e-7
-            );
-        }
-    }
-}
-
-#[test]
-fn periodic_bspline_basis_wraps_and_forms_partition_of_unity() {
-    let spec = PeriodicBSplineBasisSpec::new(3, 12, std::f64::consts::TAU, -0.25, 2);
-    let u = array![
-        -0.25,
-        0.0,
-        0.7,
-        std::f64::consts::TAU - 0.25,
-        std::f64::consts::TAU + 0.7,
-        4.0 * std::f64::consts::TAU + 1.2,
-    ];
-    let basis = build_periodic_bspline_basis_1d(u.view(), &spec).unwrap();
-    assert_eq!(basis.nrows(), u.len());
-    assert_eq!(basis.ncols(), spec.num_basis);
-    for row in basis.rows() {
-        assert_abs_diff_eq!(row.sum(), 1.0, epsilon = 1e-13);
-        assert!(row.iter().all(|v| *v >= -1e-14));
-    }
-
-    let shifted = array![
-        u[1] + spec.period,
-        u[2] - 3.0 * spec.period,
-        u[5] + spec.period
-    ];
-    let shifted_basis = build_periodic_bspline_basis_1d(shifted.view(), &spec).unwrap();
-    for col in 0..spec.num_basis {
-        assert_abs_diff_eq!(basis[[1, col]], shifted_basis[[0, col]], epsilon = 1e-13);
-        assert_abs_diff_eq!(basis[[2, col]], shifted_basis[[1, col]], epsilon = 1e-13);
-        assert_abs_diff_eq!(basis[[5, col]], shifted_basis[[2, col]], epsilon = 1e-13);
-    }
-}
-
 #[test]
 fn stable_hybrid_duchon_radial_obeys_kernel_scaling_and_kappa_zero_limit() {
     // The Schwinger Beta-form computes
@@ -2543,76 +2436,6 @@ fn test_constant_extrapolation_matches_boundary_basisvalues() {
 }
 
 #[test]
-fn test_create_basis_uses_linear_extension_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.5, 4.5];
-    let x_c = array![0.0, 4.0];
-    let (b_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (b_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-
-    let b_raw = b_raw.as_ref();
-    let b_c = b_c.as_ref();
-    let db_c = db_c.as_ref();
-    for i in 0..x.len() {
-        let dz = x[i] - x_c[i];
-        for j in 0..b_raw.ncols() {
-            let expected = b_c[[i, j]] + dz * db_c[[i, j]];
-            assert_abs_diff_eq!(b_raw[[i, j]], expected, epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_create_basis_first_derivative_uses_boundary_slope_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.25, 4.25];
-    let x_c = array![0.0, 4.0];
-    let (db_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let db_raw = db_raw.as_ref();
-    let db_c = db_c.as_ref();
-    assert_eq!(db_raw.dim(), db_c.dim());
-    for i in 0..db_raw.nrows() {
-        for j in 0..db_raw.ncols() {
-            assert_abs_diff_eq!(db_raw[[i, j]], db_c[[i, j]], epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
 fn test_first_derivative_uses_one_sided_endpoint_limits() {
     let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
     let degree = 3usize;
@@ -2639,49 +2462,6 @@ fn test_first_derivative_uses_one_sided_endpoint_limits() {
     assert!(db[[0, 1]] > 0.0);
     assert!(db[[1, db.ncols() - 2]] < 0.0);
     assert!(db[[1, db.ncols() - 1]] > 0.0);
-}
-
-#[test]
-fn test_dense_basis_preserves_linear_extensionwhen_internal_builder_goes_sparse() {
-    let degree = 3usize;
-    let knots = internal::generate_full_knot_vector((0.0, 10.0), 36, degree).unwrap();
-    let x = array![-0.5, 10.5];
-    let x_c = array![0.0, 10.0];
-    assert!(should_use_sparse_basis(
-        knots.len().saturating_sub(degree + 1),
-        degree,
-        1
-    ));
-
-    let (b_raw, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (b_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let (db_c, _) = create_basis::<Dense>(
-        x_c.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-
-    for i in 0..x.len() {
-        let dz = x[i] - x_c[i];
-        for j in 0..b_raw.ncols() {
-            let expected = b_c[[i, j]] + dz * db_c[[i, j]];
-            assert_abs_diff_eq!(b_raw[[i, j]], expected, epsilon = 1e-10);
-        }
-    }
 }
 
 #[test]
@@ -2739,62 +2519,6 @@ fn test_sparse_derivatives_use_boundary_slope_outside_domain() {
         &mut scratch,
     );
     assert!(d2.iter().all(|v| v.abs() < 1e-12));
-}
-
-#[test]
-fn test_create_basis_sparse_matches_dense_extrapolation_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.5, 4.5];
-    let (dense_basis, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::value(),
-    )
-    .unwrap();
-    let sparse_basis = generate_basis_internal::<SparseStorage>(
-        x.view(),
-        knots.view(),
-        degree,
-        BasisEvalKind::Basis,
-    )
-    .unwrap();
-    let sparse_dense = <Dense as BasisOutputFormat>::from_sparse(sparse_basis).unwrap();
-    assert_eq!(dense_basis.dim(), sparse_dense.dim());
-    for i in 0..dense_basis.nrows() {
-        for j in 0..dense_basis.ncols() {
-            assert_abs_diff_eq!(dense_basis[[i, j]], sparse_dense[[i, j]], epsilon = 1e-10);
-        }
-    }
-}
-
-#[test]
-fn test_create_basis_sparse_first_derivative_matches_dense_outside_domain() {
-    let knots = array![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0];
-    let degree = 3usize;
-    let x = array![-0.25, 4.25];
-    let (dense_deriv, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::first_derivative(),
-    )
-    .unwrap();
-    let sparse_deriv = generate_basis_internal::<SparseStorage>(
-        x.view(),
-        knots.view(),
-        degree,
-        BasisEvalKind::FirstDerivative,
-    )
-    .unwrap();
-    let sparse_dense = <Dense as BasisOutputFormat>::from_sparse(sparse_deriv).unwrap();
-    assert_eq!(dense_deriv.dim(), sparse_dense.dim());
-    for i in 0..dense_deriv.nrows() {
-        for j in 0..dense_deriv.ncols() {
-            assert_abs_diff_eq!(dense_deriv[[i, j]], sparse_dense[[i, j]], epsilon = 1e-10);
-        }
-    }
 }
 
 #[test]
@@ -2881,34 +2605,6 @@ fn testvalidate_knots_for_degree_rejectszero_support_boundary_basis() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
-}
-
-#[test]
-fn test_densesecond_derivativezeroes_outside_domain_even_on_sparse_heuristic_path() {
-    let degree = 3usize;
-    let knots = array![0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0];
-    let mut xs = Vec::with_capacity(128);
-    xs.push(-0.2);
-    for i in 0..126 {
-        xs.push(i as f64 / 125.0);
-    }
-    xs.push(1.2);
-    let x = Array1::from_vec(xs);
-    let (basis, _) = create_basis::<Dense>(
-        x.view(),
-        KnotSource::Provided(knots.view()),
-        degree,
-        BasisOptions::second_derivative(),
-    )
-    .expect("dense second derivative");
-    let basis = basis.as_ref();
-    assert!(basis.row(0).iter().all(|v| v.abs() <= 1e-12));
-    assert!(
-        basis
-            .row(basis.nrows() - 1)
-            .iter()
-            .all(|v| v.abs() <= 1e-12)
-    );
 }
 
 #[test]

@@ -69,12 +69,13 @@ const CURVES: [Curve; 9] = [
         bounds: [0.05, 0.15],
         terms: &[],
     },
+    // Ten functions without a penalty would have an error of 0.011.
     Curve {
         name: "a constant",
         truth: |_| 0.7,
         n: 200,
         sd: 0.05,
-        bounds: [0.02, 0.05],
+        bounds: [0.008, 0.02],
         terms: &[],
     },
     Curve {

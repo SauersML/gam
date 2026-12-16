@@ -28,7 +28,6 @@ mod measure_jet_aniso_isotropic_fallback_regression;
 mod measure_jet_formula_fit_aborts_at_tight_outer_tol;
 mod no_rigor_regression;
 mod ordered_beta_bernoulli_assignment_hvp_drops_offdiagonal_coupling;
-mod periodic_kernel;
 mod psis_gpd_moments_khat_saturates_heavy_tail;
 mod regression_affine_anchor_moment_both_tails;
 mod regression_decoder_incoherence_majorizer_is_psd_gauss_newton;

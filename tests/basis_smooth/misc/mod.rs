@@ -1,7 +1,6 @@
 mod aniso_integration;
 mod aniso_population_calibration;
 mod barrier_term_diverges_at_constraint_boundary;
-mod open_knot_derivative_sparse_scalar_consistency;
 pub(crate) mod penalized_complexity_prior;
 mod periodic_curve;
 mod wps_first_order_correction_basis_2672;

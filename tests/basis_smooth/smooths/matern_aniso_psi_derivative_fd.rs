@@ -125,28 +125,37 @@ fn aniso_design_raw_psi_second_diagonal_matches_single_axis_fd() {
 }
 
 #[test]
-fn aniso_penalty_raw_psi_second_derivative_matches_single_axis_fd() {
+fn aniso_penalty_raw_psi_derivatives_match_single_axis_fd() {
     let fixture = Fixture::new(true);
-    let analytic = fixture.analytic().penalties_second_diag;
-    assert_eq!(analytic.len(), 3);
+    let AnisoBasisPsiDerivatives { penalties_first, penalties_second_diag, .. } =
+        fixture.analytic();
     let penalties = |axis: usize, step: f64| -> Vec<Array2<f64>> {
         fixture.moved(axis, step).active_penalties.into_iter().map(|p| p.matrix).collect()
     };
     let center = penalties(0, 0.0);
     assert!(!center.is_empty());
-    let h = 1e-4;
-    for (axis, blocks) in analytic.iter().enumerate() {
-        assert_eq!(blocks.len(), center.len(), "one derivative per penalty block");
+    let (coarse, h) = (1e-4, 1e-6);
+    assert_eq!((penalties_first.len(), penalties_second_diag.len()), (3, 3));
+    for (axis, (first, second)) in penalties_first.iter().zip(&penalties_second_diag).enumerate() {
+        assert_eq!((first.len(), second.len()), (center.len(), center.len()));
         let (plus, minus) = (penalties(axis, h), penalties(axis, -h));
-        for (block, exact) in blocks.iter().enumerate() {
-            let numeric = (&plus[block] - &(&center[block] * 2.0) + &minus[block]) / (h * h);
-            assert_eq!(numeric.dim(), exact.dim());
+        let (far_plus, far_minus) = (penalties(axis, coarse), penalties(axis, -coarse));
+        for block in 0..center.len() {
+            let slope = (&plus[block] - &minus[block]) / (2.0 * h);
+            let bend = (&far_plus[block] - &(&center[block] * 2.0) + &far_minus[block])
+                / (coarse * coarse);
             // A second difference at this step resolves about 1e-3 of the scale.
-            let error = largest(&(numeric - exact));
-            assert!(
-                error < 2e-3 * largest(exact).max(1.0),
-                "axis {axis} block {block}: the penalty derivative is off by {error:.3e} (#1376)"
-            );
+            for (order, numeric, exact, share) in
+                [(1, slope, &first[block], 1e-5), (2, bend, &second[block], 2e-3)]
+            {
+                assert_eq!(numeric.dim(), exact.dim());
+                let error = largest(&(numeric - exact));
+                assert!(
+                    error < share * largest(exact).max(1.0),
+                    "axis {axis} block {block}, order {order}: the penalty derivative is off by \
+                     {error:.3e} (#1376)"
+                );
+            }
         }
     }
 }

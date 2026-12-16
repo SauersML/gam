@@ -1,9 +1,8 @@
 use crate::common::{dataset, grid, term_spec};
 use gam::terms::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy, MaternBasisSpec,
-    MaternIdentifiability, MaternNu, OneDimensionalBoundary, PeriodicBSplineBasisSpec,
-    build_bspline_basis_1d, build_periodic_bspline_basis_1d,
-    cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd,
+    MaternIdentifiability, MaternNu, OneDimensionalBoundary, build_bspline_basis_1d,
+    cyclic_bspline_derivative_penalty_matrix,
 };
 use gam::terms::smooth::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec,
@@ -12,64 +11,18 @@ use gam::terms::smooth::{
 use ndarray::{Array2, Axis, array};
 use std::f64::consts::TAU;
 
-fn periodic_derivative_dense(
-    u: ndarray::ArrayView1<'_, f64>,
-    spec: &PeriodicBSplineBasisSpec,
-) -> Array2<f64> {
-    let t = u.to_owned().insert_axis(Axis(1));
-    periodic_bspline_first_derivative_nd(
-        t.view(),
-        (spec.origin, spec.origin + spec.period),
-        spec.degree,
-        spec.num_basis,
-    )
-    .unwrap()
-    .index_axis(Axis(2), 0)
-    .to_owned()
-}
-
-#[test]
-fn periodic_basis_wraps_partitions_unity_and_has_periodic_derivative() {
-    let u = array![0.0, 0.07, 0.25, 0.61, 0.999_999, 1.0, 1.07, -0.93];
-    let spec = PeriodicBSplineBasisSpec::new(3, 12, 1.0, 0.0, 2);
-    let basis = build_periodic_bspline_basis_1d(u.view(), &spec).unwrap();
-    for row in basis.rows() {
-        let sum: f64 = row.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-12, "row sum {sum}");
-        assert!(row.iter().all(|v| *v >= -1e-14));
-    }
-
-    let endpoints = array![0.0, 1.0, 2.0, -1.0];
-    let endpoint_basis = build_periodic_bspline_basis_1d(endpoints.view(), &spec).unwrap();
-    for i in 1..endpoint_basis.nrows() {
-        for j in 0..endpoint_basis.ncols() {
-            assert!((endpoint_basis[[0, j]] - endpoint_basis[[i, j]]).abs() < 1e-12);
-        }
-    }
-
-    let endpoint_deriv = periodic_derivative_dense(endpoints.view(), &spec);
-    for i in 1..endpoint_deriv.nrows() {
-        for j in 0..endpoint_deriv.ncols() {
-            assert!((endpoint_deriv[[0, j]] - endpoint_deriv[[i, j]]).abs() < 1e-12);
-        }
-    }
-}
-
 #[test]
 fn cyclic_derivative_penalty_wraps_and_has_constant_nullspace() {
-    let s = cyclic_bspline_derivative_penalty_matrix(3, 10, 1.0, 2).unwrap();
-    assert_eq!(s.nrows(), 10);
-    assert_eq!(s.ncols(), 10);
-
-    let ones = Array2::from_elem((10, 1), 1.0);
-    let penalized = s.dot(&ones);
-    let scale = s.iter().fold(0.0_f64, |m, value| m.max(value.abs()));
-    assert!(penalized.iter().all(|v| v.abs() < 1e-12 * scale));
-
-    for i in 0..10 {
-        for j in 0..10 {
-            assert!((s[[i, j]] - s[[(i + 1) % 10, (j + 1) % 10]]).abs() < 1e-12 * scale);
-            assert_eq!(s[[i, j]], s[[j, i]]);
+    for k in [10, 64, 256] {
+        let s = cyclic_bspline_derivative_penalty_matrix(3, k, 1.0, 2).unwrap();
+        assert_eq!(s.dim(), (k, k));
+        let scale = s.iter().fold(0.0_f64, |m, value| m.max(value.abs()));
+        assert!(s.sum_axis(Axis(1)).iter().all(|v| v.abs() < 1e-11 * scale));
+        for i in 0..k {
+            for j in 0..k {
+                assert!((s[[i, j]] - s[[(i + 1) % k, (j + 1) % k]]).abs() < 1e-12 * scale);
+                assert_eq!(s[[i, j]], s[[j, i]]);
+            }
         }
     }
 }

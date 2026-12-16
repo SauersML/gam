@@ -5,7 +5,7 @@ use gam::basis::{
 };
 use gam::terms::basis::BasisMetadata;
 use gam::terms::smooth::SmoothBasisSpec;
-use ndarray::{Array2, array, s};
+use ndarray::{Array2, Axis, array, concatenate, s};
 
 /// Latitudes and longitudes in degrees.
 fn points() -> Array2<f64> {
@@ -99,31 +99,38 @@ fn sphere_formulas_build_sphere_terms_with_the_right_centers() {
     assert!(default[0] == 30 && default[1] < 30, "{default:?}");
 }
 
-/// Degree L gives L (L + 2) functions, and the penalty of each depends on its degree
-/// alone, more steeply for a higher order.
+/// Degree L gives L (L + 2) functions, and the penalty of one of degree l is the eigenvalue
+/// l (l + 1) of the Laplace operator to the power of the order. Unlike other penalties it is
+/// not scaled to norm 1.
 #[test]
-fn harmonic_penalty_is_diagonal_and_steepens_with_the_order() {
-    let ratio = |order: usize| {
+fn harmonic_penalty_holds_the_powers_of_the_laplace_eigenvalues() {
+    for order in [1, 2, 4] {
         let basis =
             build_spherical_spline_basis(points().view(), &harmonic(order, 3)).expect("harmonics");
         assert_eq!((basis.design.ncols(), basis.active_penalties.len()), (15, 1));
         let penalty = penalty(&basis, PenaltySource::Primary);
         let off = penalty.indexed_iter().filter(|((i, j), _)| i != j);
         assert!(off.into_iter().all(|(_, v)| v.abs() < 1e-12), "not diagonal: {penalty}");
-        penalty[[3, 3]] / penalty[[0, 0]]
-    };
-    let ratios = [1, 2, 4].map(ratio);
-    assert!(ratios[2] > 10.0 * ratios[0], "{ratios:?}");
-    let error = build_spherical_spline_basis(points().view(), &harmonic(0, 2)).expect_err("order 0");
+        for (place, degree) in [(0, 1), (3, 2), (8, 3)] {
+            let expected = f64::from(degree * (degree + 1)).powi(order as i32);
+            let gap = (penalty[[place, place]] / expected - 1.0).abs();
+            assert!(gap < 1e-9, "order {order}, degree {degree}: {}", penalty[[place, place]]);
+        }
+    }
+    let error = build_spherical_spline_basis(points().view(), &harmonic(0, 2));
+    let error = error.expect_err("order 0");
     assert!(error.to_string().contains("penalty_order"), "{error}");
 }
 
-/// A turn about the axis mixes the harmonics of each degree and keeps the row Gram matrix.
+/// A turn about the axis mixes the harmonics of each degree and keeps the row Gram matrix,
+/// also at the poles.
 #[test]
 fn spherical_harmonic_basis_rotation_invariant_gram_under_longitude_shift() {
     let gram = |shift: f64| {
-        let mut data = points();
-        data.column_mut(1).mapv_inplace(|lon| (lon + shift + 180.0).rem_euclid(360.0) - 180.0);
+        let poles = array![[-90.0, 10.0], [89.999, -180.0], [90.0, 170.0]];
+        let mut data = concatenate![Axis(0), points(), poles];
+        let turned = |lon: f64| (lon + shift + 180.0).rem_euclid(360.0) - 180.0;
+        data.column_mut(1).mapv_inplace(turned);
         let design = build_spherical_spline_basis(data.view(), &harmonic(2, 3))
             .expect("harmonics")
             .design

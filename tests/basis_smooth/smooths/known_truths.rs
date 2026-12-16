@@ -92,6 +92,27 @@ fn smooths_of_two_covariates_recover_the_truth() {
     assert_recovery(&["x", "z"], &cube(400, 2), &lattice(12), 0.4, &cases);
 }
 
+/// The covariates are the cosine and the sine of an angle. A narrow rise in one place asks
+/// for many centers, which once let the fit swing between the rows elsewhere.
+#[test]
+fn radial_smooths_on_a_circle_recover_the_truth() {
+    let truth: Truth = |x| {
+        let away = (x[1].atan2(x[0]) - TAU / 3.0) / 0.16;
+        0.5 * (1.0 + 0.55 * (-0.5 * away * away).exp()) * x[1]
+    };
+    let cases: [(&str, Truth); 4] = [
+        ("y ~ thinplate(x, z)", truth),
+        ("y ~ matern(x, z)", truth),
+        ("y ~ duchon(x, z)", truth),
+        ("y ~ duchon(x, z, centers=80)", truth),
+    ];
+    let circle = |turns: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        turns.iter().map(|turn| vec![(TAU * turn[0]).cos(), (TAU * turn[0]).sin()]).collect()
+    };
+    let probes: Vec<Vec<f64>> = grid(120).iter().map(|&u| vec![u]).collect();
+    assert_recovery(&["x", "z"], &circle(&cube(260, 1)), &circle(&probes), 0.07, &cases);
+}
+
 #[test]
 fn tensor_products_of_three_covariates_recover_the_truth() {
     let truth: Truth =

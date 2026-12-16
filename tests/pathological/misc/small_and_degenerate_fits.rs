@@ -1,0 +1,165 @@
+//! Fits of a few rows, and of data that break one assumption each. A refusal is a good
+//! answer to most of them; a panic or a number that is not finite never is.
+
+use crate::common::{config, dataset, eta_at};
+use gam::test_support::rng::TestRng;
+use gam::{FitResult, StandardFitResult, WorkflowError, fit_from_formula};
+use std::f64::consts::TAU;
+
+const MODELS: [(&str, &str); 12] = [
+    ("s(x)", "gaussian"),
+    ("matern(x)", "gaussian"),
+    ("duchon(x)", "gaussian"),
+    ("s(x)", "poisson"),
+    ("s(x)", "binomial"),
+    ("s(x)", "gamma"),
+    ("x", "gaussian"),
+    ("x + z", "gaussian"),
+    ("x + s(z)", "gaussian"),
+    ("x + s(z)", "poisson"),
+    ("s(x) + s(z)", "gaussian"),
+    ("te(x, z)", "gaussian"),
+];
+
+const SIZES: [usize; 4] = [8, 12, 20, 40];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Defect {
+    None,
+    ConstantColumn,
+    EqualColumns,
+    HalfTied,
+}
+
+/// The covariates `x` and `z` and the response `y`.
+fn sample(family: &str, defect: Defect, two: bool, n: usize, seed: u64) -> [Vec<f64>; 3] {
+    let mut rng = TestRng::new(seed);
+    let [mut x, mut z] = [0, 1].map(|_| (0..n).map(|_| rng.unit()).collect::<Vec<f64>>());
+    match defect {
+        Defect::None => {}
+        Defect::ConstantColumn => (if two { &mut z } else { &mut x }).fill(0.5),
+        Defect::EqualColumns => z.clone_from(&x),
+        Defect::HalfTied => x[..n / 2].fill(0.3),
+    }
+    let mut draw = |x: &f64| {
+        let mean = 0.6 * (TAU * x).sin() + 0.4 * x;
+        match family {
+            "poisson" => (mean.exp() + rng.unit()).floor(),
+            "binomial" => f64::from(rng.unit() < 1.0 / (1.0 + (-mean).exp())),
+            "gamma" => (mean + 0.1 * rng.normal()).exp(),
+            _ => mean + 0.1 * rng.normal(),
+        }
+    };
+    let y = x.iter().map(&mut draw).collect();
+    [x, z, y]
+}
+
+fn fit(terms: &str, family: &str, [x, z, y]: &[Vec<f64>; 3]) -> Result<FitResult, WorkflowError> {
+    let data = dataset(&[("x", x), ("z", z), ("y", y)]);
+    fit_from_formula(&format!("y ~ {terms}"), &data, &config(family))
+}
+
+/// What is wrong with the fit, if anything is.
+fn fault(fit: &StandardFitResult, [x, z, _]: &[Vec<f64>; 3]) -> Option<String> {
+    let result = &fit.fit;
+    let finite = |values: &[f64]| values.iter().all(|value| value.is_finite());
+    let beta = result.beta.to_vec();
+    if !finite(&beta) || !finite(&eta_at(fit, 3, &[(0, x), (1, z)])) {
+        return Some(format!("the coefficients or the fitted values: {beta:?}"));
+    }
+    // A fit through every point has no residual scale and no value of the criterion.
+    let exact = result.dispersion().is_some_and(|dispersion| dispersion.is_zero_estimate());
+    let criterion = result.reml_score();
+    if !criterion.map_or(exact, f64::is_finite) || !result.log_likelihood.is_finite() {
+        return Some(format!("the criterion {criterion:?} or {}", result.log_likelihood));
+    }
+    let edf = result.edf_total().unwrap_or(0.0);
+    if !(-1e-6..beta.len() as f64 + 1e-3).contains(&edf) {
+        return Some(format!("{edf} degrees of freedom for {} coefficients", beta.len()));
+    }
+    let errors = result.beta_standard_errors().map_or(vec![], |errors| errors.to_vec());
+    let bad = errors.iter().any(|error| !(error.is_finite() && *error >= 0.0));
+    bad.then(|| format!("the standard errors {errors:?}"))
+}
+
+fn same(one: &StandardFitResult, other: &FitResult) -> bool {
+    let FitResult::Standard(other) = other else {
+        return false;
+    };
+    let (one, other) = (&one.fit.beta, &other.fit.beta);
+    one.len() == other.len() && one.iter().zip(other).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// Forty rows without a defect must be fitted. Each model must be fitted at least once, and
+/// a second fit of the same rows must be the first one.
+#[test]
+fn small_fits_are_finite_and_repeatable() {
+    let mut faults = Vec::new();
+    for (terms, family) in MODELS {
+        let two = terms.contains('z');
+        let mut fitted = 0;
+        for defect in
+            [Defect::None, Defect::ConstantColumn, Defect::EqualColumns, Defect::HalfTied]
+        {
+            if defect == Defect::EqualColumns && !two {
+                continue;
+            }
+            for (n, seed) in SIZES.into_iter().flat_map(|n| [(n, 1), (n, 7)]) {
+                let what = format!("{family} y ~ {terms}, {n} rows, {defect:?}, seed {seed}");
+                eprintln!("{what}");
+                let columns = sample(family, defect, two, n, seed);
+                match fit(terms, family, &columns) {
+                    Ok(FitResult::Standard(one)) => {
+                        fitted += 1;
+                        faults.extend(fault(&one, &columns).map(|why| format!("{what}: {why}")));
+                        let again = fit(terms, family, &columns);
+                        if !again.is_ok_and(|again| same(&one, &again)) {
+                            faults.push(format!("{what}: the second fit is another one"));
+                        }
+                    }
+                    Err(error) if n == 40 && defect == Defect::None => {
+                        faults.push(format!("{what}: refused, {error}"));
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+        if fitted == 0 {
+            faults.push(format!("{family} y ~ {terms}: never fitted"));
+        }
+    }
+    assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+#[test]
+fn hard_binomial_fits_are_finite_or_refused() {
+    let logistic = |eta: f64| 1.0 / (1.0 + (-eta).exp());
+    let cases: [(&str, &str, &dyn Fn(f64) -> f64); 5] = [
+        ("perfect separation", "x", &|x| if x > 0.5 { 1.0 } else { 0.0 }),
+        ("two equal covariates", "x + z", &|x| logistic(x - 0.5)),
+        ("almost no events for small x", "s(x, bs='tps', k=8)", &|x| {
+            if x > 0.85 { 0.6 } else { 0.002 }
+        }),
+        ("a constant covariate", "x + one", &|x| logistic(0.8 * x - 0.4)),
+        ("four waves in six functions", "s(x, bs='tps', k=6)", &|x| {
+            logistic(3.0 * (4.0 * TAU * x).sin())
+        }),
+    ];
+    let mut fitted = Vec::new();
+    for (name, terms, probability) in cases {
+        let mut rng = TestRng::new(5);
+        let x: Vec<f64> = (0..400).map(|i| (f64::from(i) + 0.5) / 400.0).collect();
+        let y: Vec<f64> = x.iter().map(|&x| f64::from(rng.unit() < probability(x))).collect();
+        let data = dataset(&[("x", &x), ("z", &x), ("one", &[1.0; 400]), ("y", &y)]);
+        match fit_from_formula(&format!("y ~ {terms}"), &data, &config("binomial")) {
+            Ok(FitResult::Standard(fit)) => {
+                assert!(fit.fit.beta.iter().all(|v| v.is_finite()), "{name}: {}", fit.fit.beta);
+                fitted.push(name);
+            }
+            Ok(_) => panic!("{name}: another kind of fit"),
+            Err(error) => eprintln!("{name}: {error}"),
+        }
+    }
+    eprintln!("fitted: {fitted:?}");
+    assert!(!fitted.is_empty(), "nothing was fitted");
+}
