@@ -3536,7 +3536,6 @@ dependencies = [
  "ad_trait",
  "approx",
  "autodiff",
- "clap",
  "criterion",
  "csv",
  "cudarc",
@@ -3572,7 +3571,6 @@ dependencies = [
  "serde_json",
  "statrs 0.19.0",
  "tempfile",
- "wide 1.5.0",
 ]
 
 [[package]]

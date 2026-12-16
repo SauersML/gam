@@ -14,7 +14,6 @@ license = "AGPL-3.0-or-later"
 # (`include_str!`), so the package must carry it or the library does not build.
 include = [
     "/src/**/*.rs",
-    "/src/**/*.pest",
     "/bench/cargo_benches/**/*.rs",
     "/build.rs",
     "/Cargo.toml",
@@ -24,19 +23,10 @@ include = [
     "/docs/rust-library-surface.md",
 ]
 
-[package.metadata.cargo-machete]
-ignored = ["grep", "walkdir"]
-
 [lib]
 path = "src/lib.rs"
 
 [workspace]
-# A `gam-core` leaf-crate split was attempted under #1521 but reverted: with the
-# entire high-churn engine still living in `gam`, a `gam-core` leaf produced no
-# rebuild cut (a families/solver/terms edit still recompiles all of `gam`) while
-# adding a `publish = false` path-dependency under a publishable crate. The
-# measured first cut is the opposite direction — peel upper leaves (predict, CLI)
-# off a temporarily-monolithic engine. See the #1521 thread for the plan.
 # Every directory under crates/ is a member. The glob (not a list) is what
 # keeps the PyPI sdist's workspace equal to this one: maturin keeps a glob
 # member that matches a path dependency of the extension and drops every listed
@@ -73,28 +63,8 @@ cudarc = { version = "0.19.8", default-features = false, features = ["std", "dri
 warnings = "deny"
 
 [dependencies]
-clap = { version = "4.6.1", features = ["derive"] }
-rayon = "1.12.0"
-rand = "0.10.1"
-ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
-serde = { version = "1.0.228", features = ["derive"] }
-log = "0.4.33"
-csv = "1.4.0"
-faer = "0.24.4"
-# `float_roundtrip` makes the JSON parser bit-exact for f64: serialization
-# (ryu) is already shortest-round-trippable, but the DEFAULT parser can be off
-# by 1 ULP on some values, so a saved model could predict infinitesimally
-# differently than the in-memory fit. Required for bit-for-bit model
-# persistence (e.g. the #1034 spline-scan smoother state).
-serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
-rand_distr = "0.6.0"
-statrs = "0.19.0"
-libm = "0.2.16"
-# Foundation crates extracted under #1521. They publish to crates.io as part of
-# the gam family so the published `gam` crate's path dependencies resolve to real
-# registry versions. The exact `=` pin keeps the family lock-stepped: a given
-# `gam` release only ever builds against the foundation crates it was compiled
-# against (their cross-crate surface is internal and unstable).
+# The exact `=` pin keeps the family in step: a `gam` release only builds against
+# the crates it was compiled with, whose interfaces to each other are unstable.
 gam-data = { path = "crates/gam-data", version = "=0.3.157" }
 gam-math = { path = "crates/gam-math", version = "=0.3.157" }
 gam-problem = { path = "crates/gam-problem", version = "=0.3.157" }
@@ -110,20 +80,8 @@ gam-event-history = { path = "crates/gam-event-history", version = "=0.3.157" }
 gam-inference = { path = "crates/gam-inference", version = "=0.3.157" }
 gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
 gam-sae = { path = "crates/gam-sae", version = "=0.3.157" }
-# Shared test-support helpers (FD harness, fixtures, reference-tool + CLI
-# harnesses) carved into their own crate under #1521 so the workspace's other
-# crates can reach them cross-crate from their `#[cfg(test)]` modules. The root
-# `gam` crate re-exports it as `gam::test_support` (and re-exports its
-# `#[macro_export]` macros) so the integration tests under `tests/` keep their
-# `gam::test_support::*` / `gam::gam_binary!` paths unchanged.
+# `gam::test_support`: the helpers the integration tests share.
 gam-test-support = { path = "crates/gam-test-support", version = "=0.3.157" }
-wide = "1.5"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-cudarc.workspace = true
-
-[dependencies.general-mcmc]
-workspace = true
 
 [dev-dependencies]
 gam-workspace-hack = { path = "crates/gam-workspace-hack" }
@@ -135,6 +93,21 @@ tempfile = "3.27.0"
 approx = "0.5.1"
 libc = "0.2"
 opt.workspace = true
+rayon = "1.12.0"
+rand = "0.10.1"
+ndarray = { version = "0.17.2", features = ["serde", "rayon"] }
+serde = { version = "1.0.228", features = ["derive"] }
+log = "0.4.33"
+csv = "1.4.0"
+faer = "0.24.4"
+serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
+rand_distr = "0.6.0"
+statrs = "0.19.0"
+libm = "0.2.16"
+general-mcmc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cudarc.workspace = true
 
 [[bench]]
 name = "sparse_dict_router_topk"
