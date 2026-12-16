@@ -32,6 +32,7 @@
   - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
     `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
     use it, since it needs the derivatives of a decoder that a fit does not have.
+  - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
   - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
     `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
     held in memory, and are gone.

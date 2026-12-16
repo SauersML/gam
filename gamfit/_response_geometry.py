@@ -41,25 +41,12 @@ class ResponseGeometryModel:
         """The point whose tangent space the model is fitted in."""
         return np.asarray(self.summary()["base_point"])
 
-    def predict(
-        self,
-        data: Any,
-        *,
-        return_type: str | None = None,
-        include_tangent: bool = False,
-    ) -> Any:
-        """The predicted response at the rows of ``data``, one column per response column.
-
-        ``include_tangent`` adds the prediction in the tangent space at ``base_point`` as
-        ``tangent_0``, ``tangent_1``, ...
-        """
+    def predict(self, data: Any, *, return_type: str | None = None) -> Any:
+        """The predicted response at the rows of ``data``, one column per response column."""
         rows, input_kind = normalize_table(data)
-        response, tangent = self._native.predict(rows)
-        out: dict[str, list[float]] = dict(zip(self.response_columns, response.T.tolist()))
-        if include_tangent:
-            out |= {f"tangent_{index}": column for index, column in enumerate(tangent.T.tolist())}
+        response = self._native.predict(rows)
         return restore_output_table(
-            out,
+            dict(zip(self.response_columns, response.T.tolist())),
             requested=return_type,
             input_kind=input_kind,
             training_kind=self._native.training_table_kind,

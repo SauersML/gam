@@ -340,8 +340,8 @@ impl ResponseGeometryModel {
         &self.template
     }
 
-    /// `(response, tangent)` at the rows of `dataset`, which is in the template's schema.
-    pub fn predict(&self, dataset: EncodedDataset) -> Result<(Array2<f64>, Array2<f64>), String> {
+    /// The response at the rows of `dataset`, which is in the template's schema.
+    pub fn predict(&self, dataset: EncodedDataset) -> Result<Array2<f64>, String> {
         let design = crate::partial_effect::standard_mean_design(&self.template, dataset)?;
         if design.ncols() != self.coefficients.nrows() {
             return Err(format!(
@@ -352,7 +352,7 @@ impl ResponseGeometryModel {
         }
         let tangent = design.dot(&self.coefficients);
         let geometry = ResponseGeometry::parse(&self.response_geometry, self.response_columns.len())?;
-        Ok((geometry.exp_map(tangent.view(), self.base_point.view())?, tangent))
+        geometry.exp_map(tangent.view(), self.base_point.view())
     }
 
     /// Everything the model reports: the fields of the fit without its coefficients.
@@ -463,8 +463,8 @@ mod tests {
         let dataset = directions(80, 0.02);
         let model = fit_response_geometry(&dataset, "y0 ~ s(x)", &request("sphere", &SPHERE), "{}")
             .expect("fit");
-        let (response, tangent) = model.predict(dataset.clone()).expect("predict");
-        assert_eq!(tangent.dim(), (80, 3));
+        let response = model.predict(dataset.clone()).expect("predict");
+        assert_eq!(response.dim(), (80, 3));
         for (row, predicted) in response.outer_iter().enumerate() {
             assert!((predicted.dot(&predicted).sqrt() - 1.0).abs() <= 1.0e-12);
             for (column, value) in predicted.iter().enumerate() {
@@ -473,7 +473,7 @@ mod tests {
         }
         let bytes = model.to_saved_bytes().expect("save");
         let loaded = ResponseGeometryModel::from_saved_bytes(&bytes).expect("load");
-        assert_eq!(loaded.predict(dataset).expect("predict after load").0, response);
+        assert_eq!(loaded.predict(dataset).expect("predict after load"), response);
         assert_eq!(loaded.summary(), model.summary());
     }
 
@@ -547,7 +547,7 @@ mod tests {
             let dataset = table(&names, columns);
             let model = fit_response_geometry(&dataset, "a ~ s(x)", &request("spd", &SPD), "{}")
                 .expect("fit");
-            let response = model.predict(dataset).expect("predict").0;
+            let response = model.predict(dataset).expect("predict");
             (model, response)
         };
         let (model, response) = fit(&columns);
@@ -571,7 +571,7 @@ mod tests {
         let mean = ResponseGeometry::parse("spd", 4)
             .and_then(|spd| spd.base_point(columns.slice(ndarray::s![.., 1..]), None))
             .expect("mean");
-        for predicted in model.predict(dataset).expect("predict").0.outer_iter() {
+        for predicted in model.predict(dataset).expect("predict").outer_iter() {
             let gap = (&predicted - &mean).fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
             assert!(gap < 1.0e-8, "the prediction is {gap:.1e} from the mean");
         }
@@ -612,8 +612,8 @@ mod tests {
         assert_eq!(zeroed.base_point, without.base_point);
         assert_eq!(zeroed.sigma2, without.sigma2);
         assert_eq!(
-            zeroed.predict(deleted.clone()).expect("predict").0,
-            without.predict(deleted).expect("predict").0
+            zeroed.predict(deleted.clone()).expect("predict"),
+            without.predict(deleted).expect("predict")
         );
     }
 

@@ -61,21 +61,21 @@ impl PyResponseGeometryModel {
         json_value_to_py(py, &self.model.summary())
     }
 
-    /// `(response, tangent)` at the rows of a table.
+    /// The response at the rows of a table.
     fn predict<'py>(
         &self,
         py: Python<'py>,
         rows: PyRef<'py, PyEncodedTable>,
-    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let model = Arc::clone(&self.model);
         let dataset = rows.for_model(py, model.template())?;
-        let (response, tangent) = detach_typed_py_result(
+        let response = detach_typed_py_result(
             py,
             "response-geometry prediction",
             move || model.predict(dataset),
             DataError::new_err,
         )?;
-        Ok((response.into_pyarray(py), tangent.into_pyarray(py)))
+        Ok(response.into_pyarray(py))
     }
 }
 
