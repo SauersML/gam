@@ -3,7 +3,7 @@
 //! The responses are taken to the tangent space at a base point, in an orthonormal basis of
 //! it, and their coordinates are fitted together as one Gaussian GAM with one smoothing
 //! parameter per penalty for all of them
-//! ([`gam_models::response_geometry::fit_shared_tangent_reml`]). Predictions go back through
+//! ([`gam_models::response_geometry::fit_tangent_coordinates`]). Predictions go back through
 //! the exponential map. The fit does not depend on the basis, so it does not depend on the
 //! axes of the response either.
 
@@ -15,9 +15,7 @@ use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_mo
 use gam_models::fit_orchestration::{FitConfig, WorkflowError, drop_zero_weight_rows};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
-use gam_models::response_geometry::{
-    SharedTangentPenalty, SharedTangentRemlRequest, fit_shared_tangent_reml,
-};
+use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
 use gam_terms::inference::formula_dsl::parse_formula;
 use ndarray::{Array1, Array2, ArrayD, Axis};
@@ -302,18 +300,18 @@ pub fn fit_response_geometry(
                 .to_string(),
         ));
     }
-    let penalties = design
+    let penalties: Vec<(usize, Array2<f64>)> = design
         .penalties
         .iter()
-        .map(|penalty| SharedTangentPenalty::new(penalty.col_range.start, penalty.local.clone()))
+        .map(|penalty| (penalty.col_range.start, penalty.local.clone()))
         .collect();
-    let fit = fit_shared_tangent_reml(SharedTangentRemlRequest::new(
-        design.design,
-        coordinates,
-        weights,
-        precision,
-        penalties,
-    ))
+    let fit = fit_tangent_coordinates(
+        &design.design,
+        coordinates.view(),
+        weights.view(),
+        precision.as_ref().map(|precision| precision.view()),
+        &penalties,
+    )
     .map_err(ResponseGeometryError::Engine)?;
     Ok(ResponseGeometryModel {
         formula: formula.to_string(),

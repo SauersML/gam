@@ -80,6 +80,10 @@ predictor that moves the responses would count as noise too, so estimate the cur
 replicates, or from a group in which the predictors do not change, and give it to the fit:
 `response_geometry=f"constant_curvature(curvature={estimate.curvature})"`.
 
+The chart of a fit is centered at the mean of all its responses. A group far from that mean
+looks stretched there, and the estimate from it is another number than the curvature that the
+fit needs, so take a group near the mean.
+
 The curvature is positive for a sphere, zero for flat space and negative for hyperbolic space.
 Its unit is one over the squared unit of the columns; `estimate.curvature * estimate.spread**2`
 says without a unit how curved the space is at the scale of the data. A few responses may not

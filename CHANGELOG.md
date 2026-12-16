@@ -79,8 +79,10 @@
   - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
     counted the columns of the response instead of the directions it can move in, so `sigma2` was
     too small by a third for directions in space; covariance matrices were compared entry by entry,
-    so a change of units changed the model; and predictions of a `poincare` response stopped at a
-    distance of 12.2 from the base point without a word.
+    so a change of units changed the model; predictions of a `poincare` response stopped at a
+    distance of 12.2 from the base point without a word; and responses without noise could end in
+    "Cholesky factorization failed". `reml_score` counts the weights and `fisher_rao_w` as the
+    likelihood does.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
     the Python class; the settings of a smooth with a factor `by=` reached only its first level;
     `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was
