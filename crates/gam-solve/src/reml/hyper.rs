@@ -1342,9 +1342,7 @@ impl<'a> RemlState<'a> {
         } else if matches!(
             bundle.pirls_result.coordinate_frame,
             crate::pirls::PirlsCoordinateFrame::TransformedQs
-        ) && self
-            .active_constraint_free_basis(bundle.pirls_result.as_ref())
-            .is_none()
+        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
         {
             backend_label = "original_basis";
             let ext_coords = self.build_tau_hyper_coords_original_basis(rho, bundle, hyper_dirs)?;

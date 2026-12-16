@@ -2621,6 +2621,161 @@ fn spatial_aniso_joint_exact_hessian_materializes_small_case() {
     );
 }
 
+/// A bound far from the estimate changes nothing, so the criterion and its
+/// `[ρ, ψ]` derivatives are those of the model without it, at every order. A
+/// bounded fit is assembled in the transformed frame, where its ψ coordinates
+/// have to be built as well.
+#[test]
+fn a_slack_coefficient_bound_leaves_the_joint_spatial_derivatives_unchanged() {
+    use gam_model_api::OuterEvalOrder;
+    let n = 60usize;
+    let data = Array2::from_shape_fn((n, 3), |(i, axis)| match axis {
+        0 => i as f64 / (n as f64 - 1.0),
+        1 => (0.618_033_988_749_894_9 * i as f64).fract(),
+        _ => (0.41 * i as f64).sin(),
+    });
+    let eta = Array1::from_shape_fn(n, |i| {
+        0.4 + (2.0 * std::f64::consts::PI * data[[i, 0]]).sin()
+            + 0.5 * data[[i, 2]]
+            + 0.3 * (3.7 * i as f64).sin()
+    });
+    let weights = Array1::ones(n);
+    let offset = Array1::zeros(n);
+    let evaluate = |family: &LikelihoodSpec,
+                    y: &Array1<f64>,
+                    coefficient_min: Option<f64>,
+                    order: OuterEvalOrder| {
+        let spec = TermCollectionSpec {
+            linear_terms: vec![LinearTermSpec {
+                name: "x3".to_string(),
+                feature_col: 2,
+                feature_cols: vec![2],
+                categorical_levels: vec![],
+                double_penalty: false,
+                coefficient_geometry: LinearCoefficientGeometry::Unconstrained,
+                coefficient_min,
+                coefficient_max: None,
+                frozen_function_mass: None,
+            }],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0, 1],
+                    spec: MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
+                        length_scale: gam_terms::basis::MaternLengthScale::auto_resolved(0.6),
+                        nu: MaternNu::FiveHalves,
+                        include_intercept: false,
+                        double_penalty: true,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: None,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+                joint_null_rotation: None,
+            }],
+            level: Default::default(),
+        };
+        let options = FitOptions {
+            compute_inference: false,
+            max_iter: 200,
+            tol: 1e-12,
+            ..FitOptions::default()
+        };
+        let design = build_term_collection_design(data.view(), &spec).expect("design");
+        assert_eq!(design.linear_constraints.is_some(), coefficient_min.is_some());
+        let frozen = freeze_term_collection_from_design(&spec, &design).expect("frozen spec");
+        let spatial_terms = spatial_length_scale_term_indices(&frozen);
+        let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
+        let log_kappa = SpatialLogKappaCoords::from_length_scales_aniso(&frozen, &spatial_terms);
+        let rho_dim = design.penalties.len();
+        let theta: Array1<f64> = (0..rho_dim)
+            .map(|j| 0.3 - 0.4 * j as f64)
+            .chain(log_kappa.as_array().iter().copied())
+            .collect();
+        let mut evaluator = gam_solve::estimate::ExternalJointHyperEvaluator::new(
+            y.view(),
+            weights.view(),
+            &design.design,
+            offset.view(),
+            &design.penalties,
+            &external_opts_for_design(family, &design, &options),
+            "slack bound",
+        )
+        .expect("evaluator");
+        let mut cache = SingleBlockExactJointDesignCache::new(
+            data.view(),
+            frozen,
+            design.clone(),
+            spatial_terms,
+            rho_dim,
+            dims_per_term,
+        )
+        .expect("design cache");
+        cache.ensure_theta(&theta).expect("theta applied");
+        let hyper_dirs = try_build_spatial_log_kappa_hyper_dirs(
+            data.view(),
+            cache.spec(),
+            cache.design(),
+            &cache.spatial_terms,
+        )
+        .expect("hyper directions")
+        .expect("one searched range");
+        let (cost, gradient, hessian) = evaluate_joint_reml_outer_eval_at_theta(
+            &mut evaluator,
+            cache.design(),
+            &theta,
+            rho_dim,
+            hyper_dirs,
+            None,
+            order,
+            None,
+        )
+        .expect("outer evaluation");
+        let hessian = hessian.materialize_dense().expect("dense Hessian");
+        (cost, gradient, hessian)
+    };
+    let cases = [
+        (LikelihoodSpec::gaussian_identity(), eta.clone()),
+        (LikelihoodSpec::poisson_log(), eta.mapv(|value| value.exp().round())),
+    ];
+    for (family, y) in &cases {
+        let free = evaluate(family, y, None, OuterEvalOrder::ValueGradientHessian);
+        let free_hessian = free.2.expect("the free model has an outer Hessian");
+        for order in [OuterEvalOrder::ValueAndGradient, OuterEvalOrder::ValueGradientHessian] {
+            let bounded = evaluate(family, y, Some(-50.0), order);
+            // Both are the same formulas in two orthogonal frames at an inner
+            // tolerance of 1e-12, so they differ by rounding only.
+            let mut gaps = vec![
+                ("value", (bounded.0 - free.0).abs(), free.0.abs()),
+                (
+                    "gradient",
+                    max_abs_diff_vector(&bounded.1, &free.1),
+                    free.1.iter().fold(0.0, |m: f64, v| m.max(v.abs())),
+                ),
+            ];
+            if let Some(hessian) = &bounded.2 {
+                gaps.push((
+                    "Hessian",
+                    max_abs_diff_matrix(hessian, &free_hessian),
+                    free_hessian.iter().fold(0.0, |m: f64, v| m.max(v.abs())),
+                ));
+            }
+            for (name, gap, scale) in gaps {
+                assert!(
+                    gap <= 1e-7 * (1.0 + scale),
+                    "{family:?} {order:?}: the slack bound moved the {name} by {gap:e} \
+                     (scale {scale:e})"
+                );
+            }
+        }
+    }
+}
+
 // The eight iso-κ outer-gradient FD tests that used to live here, and the
 // `iso_kappa_fd_variant_driver` behind them, were a VERBATIM fork of the
 // copy in `iso_kappa_reml_gradient_fd_tests` (the module the #1521 carve
