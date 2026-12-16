@@ -76,8 +76,6 @@ OUTSIDE_THE_REQUEST = (
     "fisher_rao_w",
     "response_geometry",
     "response_columns",
-    "response_coordinates",
-    "response_reference",
 )
 
 

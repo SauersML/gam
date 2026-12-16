@@ -1,25 +1,11 @@
-//! User-selectable response geometries beyond Sphere and Simplex.
+//! Responses on a manifold: what a `response_geometry` label names ([`ResponseGeometry`]),
+//! the base point its tangent chart sits at, the maps between the two, and an orthonormal
+//! basis of the tangent space there ([`TangentFrame`]).
 //!
-//! The fit DSL exposes `response_geometry="..."`: one scalar Gaussian GAM is
-//! fitted per tangent coordinate at a fixed base point (the intrinsic Fréchet
-//! mean when none is supplied), and predictions are mapped back to the manifold
-//! by the exponential map. Sphere and Simplex have bespoke batched wrappers in
-//! their own modules; this module supplies the same `(values 2-D, base 1-D) →
-//! tangent 2-D` / `(tangent 2-D, base 1-D) → values 2-D` contract for the
-//! curved matrix manifolds whose per-point math is already wired in
-//! this crate but which were never reachable as a *fittable* response
-//! geometry: the SPD cone `Sym⁺(n)`, the Grassmannian `Gr(k, n)`, the Stiefel
-//! manifold `St(k, n)`, and the Poincaré ball `B^d_κ`.
-//!
-//! Every primitive here delegates to the canonical landed math
-//! ([`RiemannianManifold::exp_map`]/[`log_map`](RiemannianManifold::log_map) and
-//! the Poincaré [`exp_map`](crate::manifolds::poincare::exp_map)/[`log_map`](crate::manifolds::poincare::log_map));
-//! the only new code is the batched row loop, the base-point dimension wiring,
-//! and a generic Riemannian Karcher (Fréchet) mean shared by all four. There is
-//! no separate per-manifold mean: the SPD safeguarded Karcher iteration is
-//! generalised once, over the metric applied by
-//! [`RiemannianManifold::metric_product`], so adding a curved response geometry
-//! is a single resolver arm.
+//! The sphere and the simplex have their own maps and means in their own modules. The other
+//! geometries ([`ResponseManifold`]) share one Riemannian Fréchet mean, a safeguarded
+//! Karcher iteration, and take their maps from [`RiemannianManifold`] and
+//! [`poincare`](crate::manifolds::poincare).
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use opt::{BacktrackConfig, backtracking_line_search, constants};
@@ -27,28 +13,9 @@ use std::{cell::Cell, convert::Infallible, fmt};
 
 use crate::manifold::RiemannianManifold;
 use crate::manifolds::constant_curvature::{ConstantCurvature, cs_stacks3, distance_kappa_jet};
-use crate::{GeometryError, GeometryResult, GrassmannManifold, SpdManifold, StiefelManifold};
-
-/// Split a parenthesised `key=value, key=value` parameter list into trimmed,
-/// lower-cased `(key, value)` pairs. An empty list is valid (`spd()`).
-fn parse_kv(inner: &str) -> Result<Vec<(String, String)>, String> {
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for piece in trimmed.split(',') {
-        let piece = piece.trim();
-        if piece.is_empty() {
-            continue;
-        }
-        let (k, v) = piece
-            .split_once('=')
-            .ok_or_else(|| format!("response_geometry parameter {piece:?} must be key=value"))?;
-        out.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-    }
-    Ok(out)
-}
+use crate::{
+    GeometryError, GeometryResult, GrassmannManifold, SpdManifold, SphereManifold, StiefelManifold,
+};
 
 /// A fittable curved response geometry. Each variant carries the shape the user
 /// requested; the embedding/ambient flat dimension is fixed by that shape and
@@ -75,239 +42,6 @@ pub enum ResponseManifold {
 }
 
 impl ResponseManifold {
-    /// Resolve a lower-cased geometry label and its shape parameters into a
-    /// response manifold. Shape parameters are passed positionally exactly as
-    /// the FFI marshals them; absent/zero values are rejected here so the error
-    /// surfaces at selection time rather than mid-fit.
-    ///
-    /// - `"spd"` needs `n` (matrix side).
-    /// - `"grassmann"` / `"stiefel"` need `k` and `n` with `1 ≤ k ≤ n`.
-    /// - `"poincare"` needs `dim` and a strictly negative `curvature`.
-    pub fn resolve(
-        kind: &str,
-        n: Option<usize>,
-        k: Option<usize>,
-        dim: Option<usize>,
-        curvature: Option<f64>,
-    ) -> Result<Self, String> {
-        match kind {
-            "spd" => {
-                let n = n.ok_or_else(|| "response_geometry='spd' requires n".to_string())?;
-                if n == 0 {
-                    return Err("response_geometry='spd' requires n >= 1".to_string());
-                }
-                Ok(Self::Spd { n })
-            }
-            "grassmann" => {
-                let k = k.ok_or_else(|| "response_geometry='grassmann' requires k".to_string())?;
-                let n = n.ok_or_else(|| "response_geometry='grassmann' requires n".to_string())?;
-                if k == 0 || n == 0 || k > n {
-                    return Err("response_geometry='grassmann' requires 1 <= k <= n".to_string());
-                }
-                Ok(Self::Grassmann { k, n })
-            }
-            "stiefel" => {
-                let k = k.ok_or_else(|| "response_geometry='stiefel' requires k".to_string())?;
-                let n = n.ok_or_else(|| "response_geometry='stiefel' requires n".to_string())?;
-                if k == 0 || n == 0 || k > n {
-                    return Err("response_geometry='stiefel' requires 1 <= k <= n".to_string());
-                }
-                Ok(Self::Stiefel { k, n })
-            }
-            "poincare" => {
-                let dim =
-                    dim.ok_or_else(|| "response_geometry='poincare' requires dim".to_string())?;
-                if dim == 0 {
-                    return Err("response_geometry='poincare' requires dim >= 1".to_string());
-                }
-                let curvature = curvature
-                    .ok_or_else(|| "response_geometry='poincare' requires curvature".to_string())?;
-                if !(curvature.is_finite() && curvature < 0.0) {
-                    return Err(
-                        "response_geometry='poincare' requires finite curvature < 0".to_string()
-                    );
-                }
-                Ok(Self::Poincare { dim, curvature })
-            }
-            "constant_curvature" => {
-                let dim = dim.ok_or_else(|| {
-                    "response_geometry='constant_curvature' requires dim".to_string()
-                })?;
-                if dim == 0 {
-                    return Err(
-                        "response_geometry='constant_curvature' requires dim >= 1".to_string()
-                    );
-                }
-                // curvature defaults to 0 (flat) when not supplied — the user can
-                // supply any finite value; the κ-estimand outer loop will optimize it.
-                let kappa = curvature.unwrap_or(0.0);
-                if !kappa.is_finite() {
-                    return Err(
-                        "response_geometry='constant_curvature' requires finite curvature"
-                            .to_string(),
-                    );
-                }
-                Ok(Self::ConstantCurvature { dim, kappa })
-            }
-            other => Err(format!(
-                "response_geometry must be one of 'spd', 'grassmann', 'stiefel', 'poincare', \
-                 'constant_curvature', 'spherical', or 'simplex'; got {other:?}"
-            )),
-        }
-    }
-
-    /// Parse a user-facing `response_geometry` label, magic-by-default: the head
-    /// is the geometry name, an optional parenthesised `key=value` list carries
-    /// shape parameters, and anything not given is inferred from the ambient
-    /// column count `cols` of the response matrix.
-    ///
-    /// Recognised forms (case-insensitive, whitespace tolerant):
-    /// - `"spd"` — `n = √cols` (must be a perfect square).
-    /// - `"grassmann(k=2)"` or `"grassmann(k=2,n=5)"` — `n` defaults to
-    ///   `cols / k`; `k` is required (it cannot be inferred from `n·k`).
-    /// - `"stiefel(k=2)"` / `"stiefel(k=2,n=5)"` — same inference as Grassmann.
-    /// - `"poincare"` or `"poincare(curvature=-0.5)"` — `dim = cols`; curvature
-    ///   defaults to `-1.0`.
-    ///
-    /// This is the single mapping from the formula-DSL string to a constructed
-    /// response manifold; the FFI passes the raw label straight through.
-    pub fn parse(label: &str, cols: usize) -> Result<Self, String> {
-        let lowered = label.trim().to_ascii_lowercase();
-        let (head, params) = match lowered.split_once('(') {
-            Some((h, rest)) => {
-                let rest = rest.trim_end();
-                let inner = rest
-                    .strip_suffix(')')
-                    .ok_or_else(|| format!("response_geometry {label:?}: missing closing ')'"))?;
-                (h.trim().to_string(), parse_kv(inner)?)
-            }
-            None => (lowered.clone(), Vec::new()),
-        };
-        let get_usize = |key: &str| -> Result<Option<usize>, String> {
-            for (k, v) in &params {
-                if k == key {
-                    let parsed: usize = v.parse().map_err(|_| {
-                        format!("response_geometry {label:?}: {key} must be a non-negative integer")
-                    })?;
-                    return Ok(Some(parsed));
-                }
-            }
-            Ok(None)
-        };
-        let get_f64 = |key: &str| -> Result<Option<f64>, String> {
-            for (k, v) in &params {
-                if k == key {
-                    let parsed: f64 = v.parse().map_err(|_| {
-                        format!("response_geometry {label:?}: {key} must be a real number")
-                    })?;
-                    return Ok(Some(parsed));
-                }
-            }
-            Ok(None)
-        };
-        // Every parameter must be one the geometry reads, and appear once: a
-        // misspelt or foreign key (`poincare(kappa=-0.5)`) would otherwise be
-        // dropped and the default fitted in its place.
-        let accepted: Option<&[&str]> = match head.as_str() {
-            "spd" => Some(&["n"][..]),
-            "grassmann" | "stiefel" => Some(&["k", "n"][..]),
-            "poincare" => Some(&["dim", "curvature"][..]),
-            "constant_curvature" => Some(&["dim", "kappa", "curvature"][..]),
-            _ => None,
-        };
-        if let Some(accepted) = accepted {
-            for (i, (key, _)) in params.iter().enumerate() {
-                if !accepted.contains(&key.as_str()) {
-                    return Err(format!(
-                        "response_geometry {label:?}: '{head}' takes no parameter {key:?}; it takes {}",
-                        accepted.join(", ")
-                    ));
-                }
-                if params[..i].iter().any(|(earlier, _)| earlier == key) {
-                    return Err(format!(
-                        "response_geometry {label:?}: {key} is given more than once"
-                    ));
-                }
-            }
-        }
-
-        match head.as_str() {
-            "spd" => {
-                let n = match get_usize("n")? {
-                    Some(n) => n,
-                    None => {
-                        let r = (cols as f64).sqrt().round() as usize;
-                        if r * r != cols {
-                            return Err(format!(
-                                "response_geometry='spd': {cols} response columns is not a perfect \
-                                 square; pass spd(n=...) explicitly"
-                            ));
-                        }
-                        r
-                    }
-                };
-                Self::resolve("spd", Some(n), None, None, None)
-            }
-            "grassmann" | "stiefel" => {
-                let k = get_usize("k")?.ok_or_else(|| {
-                    format!("response_geometry='{head}' requires k, e.g. {head}(k=2)")
-                })?;
-                let n = match get_usize("n")? {
-                    Some(n) => n,
-                    None => {
-                        if k == 0 || cols % k != 0 {
-                            return Err(format!(
-                                "response_geometry='{head}': {cols} response columns is not \
-                                 divisible by k={k}; pass {head}(k=..,n=..) explicitly"
-                            ));
-                        }
-                        cols / k
-                    }
-                };
-                Self::resolve(&head, Some(n), Some(k), None, None)
-            }
-            "poincare" => {
-                let dim = get_usize("dim")?.unwrap_or(cols);
-                let curvature = get_f64("curvature")?.unwrap_or(-1.0);
-                Self::resolve("poincare", None, None, Some(dim), Some(curvature))
-            }
-            "constant_curvature" => {
-                let dim = get_usize("dim")?.unwrap_or(cols);
-                // κ defaults to 0 (flat initial point for the REML optimizer).
-                let kappa = match (get_f64("kappa")?, get_f64("curvature")?) {
-                    (Some(_), Some(_)) => {
-                        return Err(format!(
-                            "response_geometry {label:?}: kappa and curvature name the same \
-                             parameter; give one"
-                        ));
-                    }
-                    (kappa, curvature) => kappa.or(curvature).unwrap_or(0.0),
-                };
-                Self::resolve("constant_curvature", None, None, Some(dim), Some(kappa))
-            }
-            other => Err(format!(
-                "response_geometry must be one of 'spd', 'grassmann(k=..)', 'stiefel(k=..)', \
-                 'poincare', 'constant_curvature', 'spherical', or 'simplex'; got {other:?}"
-            )),
-        }
-    }
-
-    /// Canonical, fully-specified label echoed back to the caller (mirrors the
-    /// way the sphere/simplex dispatch reports its resolved coordinate label).
-    pub fn canonical_label(&self) -> String {
-        match self {
-            Self::Spd { n } => format!("spd(n={n})"),
-            Self::Grassmann { k, n } => format!("grassmann(k={k},n={n})"),
-            Self::Stiefel { k, n } => format!("stiefel(k={k},n={n})"),
-            Self::Poincare { dim, curvature } => {
-                format!("poincare(dim={dim},curvature={curvature})")
-            }
-            Self::ConstantCurvature { dim, kappa } => {
-                format!("constant_curvature(dim={dim},kappa={kappa})")
-            }
-        }
-    }
-
     /// Ambient (flattened) coordinate count: the column width of the `values`
     /// matrix and the `base` vector.
     pub fn ambient_dim(&self) -> usize {
@@ -344,21 +78,14 @@ impl ResponseManifold {
         }
     }
 
-    /// Build the underlying [`RiemannianManifold`] for the matrix geometries.
-    /// `None` for Poincaré, whose primitives are free functions parameterised
-    /// by curvature rather than a trait object.
-    fn riemannian(&self) -> Option<Box<dyn RiemannianManifold>> {
-        match self {
-            Self::Spd { n } => Some(Box::new(SpdManifold::new(*n))),
-            Self::Grassmann { k, n } => GrassmannManifold::new(*k, *n)
-                .ok()
-                .map(|m| Box::new(m) as _),
-            Self::Stiefel { k, n } => StiefelManifold::new(*k, *n).ok().map(|m| Box::new(m) as _),
-            Self::ConstantCurvature { dim, kappa } => {
-                Some(Box::new(ConstantCurvature::new(*dim, *kappa)))
-            }
-            Self::Poincare { .. } => None,
-        }
+    fn riemannian(&self) -> GeometryResult<Box<dyn RiemannianManifold>> {
+        Ok(match *self {
+            Self::Spd { n } => Box::new(SpdManifold::new(n)),
+            Self::Grassmann { k, n } => Box::new(GrassmannManifold::new(k, n)?),
+            Self::Stiefel { k, n } => Box::new(StiefelManifold::new(k, n)?),
+            Self::Poincare { dim, curvature } => Box::new(ConstantCurvature::new(dim, curvature)),
+            Self::ConstantCurvature { dim, kappa } => Box::new(ConstantCurvature::new(dim, kappa)),
+        })
     }
 
     /// Per-point logarithm `log_base(value)` in flat ambient coordinates.
@@ -385,8 +112,7 @@ impl ResponseManifold {
                 chart.log_map(origin.view(), centred.view())
             }
             Self::Spd { .. } | Self::Grassmann { .. } | Self::Stiefel { .. } => self
-                .riemannian()
-                .expect("riemannian response manifold")
+                .riemannian()?
                 .log_map(base, value),
         }
     }
@@ -410,8 +136,7 @@ impl ResponseManifold {
                 Ok(centred + &base)
             }
             Self::Spd { .. } | Self::Grassmann { .. } | Self::Stiefel { .. } => self
-                .riemannian()
-                .expect("riemannian response manifold")
+                .riemannian()?
                 .exp_map(base, tangent),
         }
     }
@@ -435,8 +160,7 @@ impl ResponseManifold {
             | Self::Grassmann { .. }
             | Self::Stiefel { .. } => {
                 let gv = self
-                    .riemannian()
-                    .expect("riemannian response manifold")
+                    .riemannian()?
                     .metric_product(base, v)?;
                 Ok(v.dot(&gv).max(0.0))
             }
@@ -740,225 +464,297 @@ struct KarcherState {
     band: f64,
 }
 
-/// Batched response-geometry logarithm: map every manifold-valued response row
-/// to its tangent coordinate at `base`. `values` is `(n_rows, ambient)`, `base`
-/// is `(ambient,)`, and the returned tangent is `(n_rows, ambient)` (the same
-/// flat ambient layout — the tangent of a matrix manifold is itself a flattened
-/// matrix). The scalar Gaussian GAMs the caller fits operate column-wise on
-/// this matrix exactly as they do for the sphere.
-pub(crate) fn response_log_map(
-    manifold: ResponseManifold,
-    values: ArrayView2<'_, f64>,
-    base: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    let ambient = manifold.ambient_dim();
-    let (n_rows, cols) = values.dim();
-    if base.len() != ambient {
-        return Err(format!(
-            "response geometry base point has length {}; expected {ambient}",
-            base.len()
-        ));
-    }
-    if cols != ambient {
-        return Err(format!(
-            "response geometry values have {cols} columns; expected {ambient}"
-        ));
-    }
-    let mut out = Array2::<f64>::zeros((n_rows, ambient));
-    for row in 0..n_rows {
-        let tangent = manifold
-            .log_point(base, values.row(row))
-            .map_err(|e| format!("response geometry log map (row {row}): {e}"))?;
-        out.row_mut(row).assign(&tangent);
-    }
-    Ok(out)
+/// What a `response_geometry` label names. A response is one row of `columns` numbers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResponseGeometry {
+    /// Unit vectors.
+    Sphere { columns: usize },
+    /// Compositions of positive parts in Aitchison geometry, with their centred log-ratios
+    /// as tangent coordinates.
+    Simplex { columns: usize },
+    Curved(ResponseManifold),
 }
 
-/// Batched response-geometry exponential: map predicted tangent coordinates
-/// back to manifold-valued responses at `base`. Inverse of [`response_log_map`]
-/// with the same shapes.
-pub(crate) fn response_exp_map(
-    manifold: ResponseManifold,
-    tangent: ArrayView2<'_, f64>,
-    base: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    let ambient = manifold.ambient_dim();
-    let (n_rows, cols) = tangent.dim();
-    if base.len() != ambient {
-        return Err(format!(
-            "response geometry base point has length {}; expected {ambient}",
-            base.len()
-        ));
-    }
-    if cols != ambient {
-        return Err(format!(
-            "response geometry tangent has {cols} columns; expected {ambient}"
-        ));
-    }
-    if !tangent.iter().all(|v| v.is_finite()) {
-        return Err("response geometry tangent must contain only finite values".to_string());
-    }
-    let mut out = Array2::<f64>::zeros((n_rows, ambient));
-    for row in 0..n_rows {
-        let value = manifold
-            .exp_point(base, tangent.row(row))
-            .map_err(|e| format!("response geometry exp map (row {row}): {e}"))?;
-        out.row_mut(row).assign(&value);
-    }
-    Ok(out)
-}
-
-/// String-driven response-geometry log map: parse the user `label` (with shape
-/// inference from the response column count), pick the base point (intrinsic
-/// Fréchet mean when `base` is `None`), map every row to its tangent, and report
-/// the canonical resolved label. This is the curved-manifold analogue of the
-/// sphere/simplex dispatch and the single entry the FFI calls for these
-/// geometries.
-///
-/// `weights` are the per-observation prior weights used ONLY to pick the intrinsic
-/// base point (they are ignored when an explicit `base` is supplied). When the
-/// caller supplies observation weights they must reach the linearization point so
-/// the tangent chart is expanded around the *weighted* Fréchet mean — where the
-/// weighted mass lives — matching the weighted tangent regression run there
-/// (#2125). `None` recovers the uniform intrinsic mean.
-pub fn dispatch_log_map(
-    values: ArrayView2<'_, f64>,
-    label: &str,
-    base: Option<ArrayView1<'_, f64>>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<(Array2<f64>, Array1<f64>, String), String> {
-    let manifold = ResponseManifold::parse(label, values.ncols())?;
-    let base_point = match base {
-        Some(b) => b.to_owned(),
-        // #2351: the constant-curvature chart identifies its origin with the
-        // FLAT centroid — the same κ-independent base the curvature criterion
-        // profiled — so the default base here must be that centroid, not the
-        // Karcher mean (which re-entangles the base with the chart scale and
-        // diverges from the point the fit's κ̂ was estimated around).
-        None => match manifold {
-            ResponseManifold::ConstantCurvature { dim, .. } => {
-                let (n_rows, _) = values.dim();
-                if n_rows == 0 {
-                    return Err(
-                        "constant-curvature log map requires at least one response row".into(),
-                    );
-                }
-                let mut centroid = Array1::<f64>::zeros(dim);
-                match weights {
-                    Some(w) => {
-                        let normalized = crate::normalize_weights(n_rows, Some(w))
-                            .map_err(|_| "constant-curvature log map has invalid weights")?;
-                        for (row, &wi) in values.outer_iter().zip(normalized.iter()) {
-                            centroid.scaled_add(wi, &row);
-                        }
-                    }
-                    None => {
-                        for row in values.outer_iter() {
-                            centroid += &row;
-                        }
-                        centroid.mapv_inplace(|v| v / n_rows as f64);
-                    }
-                }
-                centroid
+impl ResponseGeometry {
+    /// The geometry `label` names for a response of `columns` columns: a name, and its
+    /// parameter in parentheses when it has one. Case and spaces do not matter.
+    ///
+    /// `grassmann(k=2)` and `stiefel(k=2)` need theirs. `poincare` has curvature −1 unless it
+    /// says otherwise. `constant_curvature(curvature=0.5)` holds the curvature that
+    /// [`fit_response_curvature`] estimates.
+    pub fn parse(label: &str, columns: usize) -> Result<Self, String> {
+        let label = label.trim().to_ascii_lowercase();
+        let refuse = |reason: String| format!("response_geometry {label:?}: {reason}");
+        let (name, given) = match label.split_once('(') {
+            None => (label.as_str(), None),
+            Some((name, rest)) => {
+                let given = rest
+                    .strip_suffix(')')
+                    .and_then(|inside| inside.split_once('='))
+                    .ok_or_else(|| refuse("a parameter is written (name=value)".to_string()))?;
+                (name.trim_end(), Some((given.0.trim(), given.1.trim())))
             }
-            _ => response_frechet_mean(manifold, values, weights).map_err(|err| err.to_string())?,
-        },
-    };
-    let tangent = response_log_map(manifold, values, base_point.view())?;
-    Ok((tangent, base_point, manifold.canonical_label()))
-}
-
-/// A spherical base point projected onto the unit sphere; a zero-norm point has no
-/// direction and is refused.
-pub fn normalize_sphere_base(base: ArrayView1<'_, f64>) -> Result<Array1<f64>, String> {
-    let norm = base.iter().fold(0.0_f64, |acc, value| acc.hypot(*value));
-    if !norm.is_finite() || norm <= 0.0 {
-        return Err("spherical base point must have non-zero norm".to_string());
-    }
-    Ok(base.mapv(|v| v / norm))
-}
-
-/// The simplex tangent chart a request names: an explicit `coordinates` wins
-/// (lower-cased), otherwise `alr` for an `alr` geometry and `clr` for every other.
-pub fn simplex_coordinate_label(kind: &str, coordinates: Option<&str>) -> String {
-    match coordinates {
-        Some(c) => c.to_ascii_lowercase(),
-        None if kind == "alr" => "alr".to_string(),
-        None => "clr".to_string(),
-    }
-}
-
-/// The response-geometry log map every front door calls: route the geometry label to
-/// the sphere, the simplex or the curved-manifold maps, pick the base point (the
-/// intrinsic Fréchet mean when `base` is `None`, weighted by `weights` so the chart sits
-/// where the weighted mass lives, #2125), and return `(tangent, base, resolved label)`.
-pub fn log_map(
-    values: ArrayView2<'_, f64>,
-    geometry: &str,
-    base: Option<ArrayView1<'_, f64>>,
-    coordinates: Option<&str>,
-    reference: isize,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<(Array2<f64>, Array1<f64>, String), String> {
-    let kind = geometry.to_ascii_lowercase();
-    match kind.as_str() {
-        "spherical" | "sphere" => {
-            let base_point = match base {
-                None => Array1::from(crate::sphere::sphere_frechet_mean(values, weights)?),
-                Some(b) => normalize_sphere_base(b)?,
-            };
-            let tangent = crate::sphere::response_sphere_log_map(values, base_point.view())?;
-            Ok((tangent, base_point, "spherical".to_string()))
+        };
+        let parameter = match name {
+            "sphere" | "simplex" | "spd" => None,
+            "grassmann" | "stiefel" => Some("k"),
+            "poincare" | "constant_curvature" => Some("curvature"),
+            _ => {
+                return Err(refuse(
+                    "expected 'sphere', 'simplex', 'spd', 'grassmann(k=..)', 'stiefel(k=..)', \
+                     'poincare', 'poincare(curvature=..)' or 'constant_curvature(curvature=..)'"
+                        .to_string(),
+                ));
+            }
+        };
+        if let Some((key, _)) = given
+            && parameter != Some(key)
+        {
+            return Err(refuse(match parameter {
+                Some(parameter) => format!("{name} takes {parameter}, not {key:?}"),
+                None => format!("{name} takes no parameter"),
+            }));
         }
-        "simplex" | "clr" | "alr" => {
-            let label = simplex_coordinate_label(&kind, coordinates);
-            let coord = crate::simplex::parse_simplex_coord(&label)?;
-            let base_point = match base {
-                None => Array1::from(crate::simplex::simplex_frechet_mean(values, weights)?),
-                Some(b) => {
-                    let row = Array2::from_shape_fn((1, b.len()), |(_, j)| b[j]);
-                    crate::simplex::closure(row.view())?.row(0).to_owned()
+        if columns == 0 {
+            return Err(refuse("the response has no columns".to_string()));
+        }
+        let value = given.map(|(_, value)| value);
+        let curvature = |text: &str| {
+            text.parse::<f64>()
+                .ok()
+                .filter(|curvature| curvature.is_finite())
+                .ok_or_else(|| refuse(format!("{text:?} is not a curvature")))
+        };
+        Ok(match name {
+            "sphere" => Self::Sphere { columns },
+            "simplex" => Self::Simplex { columns },
+            "spd" => {
+                let n = columns.isqrt();
+                if n * n != columns {
+                    return Err(refuse(format!(
+                        "{columns} response columns are not the entries of a square matrix"
+                    )));
                 }
+                Self::Curved(ResponseManifold::Spd { n })
+            }
+            "grassmann" | "stiefel" => {
+                let k = value
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .filter(|&k| k > 0)
+                    .ok_or_else(|| refuse("k is the number of columns of a frame".to_string()))?;
+                let n = columns / k;
+                if columns % k != 0 || k > n {
+                    return Err(refuse(format!(
+                        "{columns} response columns are not the entries of a matrix with {k} \
+                         columns and at least as many rows"
+                    )));
+                }
+                Self::Curved(match name {
+                    "grassmann" => ResponseManifold::Grassmann { k, n },
+                    _ => ResponseManifold::Stiefel { k, n },
+                })
+            }
+            "poincare" => {
+                let curvature = value.map(curvature).transpose()?.unwrap_or(-1.0);
+                if curvature >= 0.0 {
+                    return Err(refuse("the curvature of hyperbolic space is negative".to_string()));
+                }
+                Self::Curved(ResponseManifold::Poincare {
+                    dim: columns,
+                    curvature,
+                })
+            }
+            _ => {
+                let text = value.ok_or_else(|| {
+                    refuse("only a fit can do without the curvature, which it estimates".to_string())
+                })?;
+                Self::Curved(ResponseManifold::ConstantCurvature {
+                    dim: columns,
+                    kappa: curvature(text)?,
+                })
+            }
+        })
+    }
+
+    pub fn columns(&self) -> usize {
+        match self {
+            Self::Sphere { columns } | Self::Simplex { columns } => *columns,
+            Self::Curved(manifold) => manifold.ambient_dim(),
+        }
+    }
+
+    /// Where the tangent chart of the rows of `values` sits: their intrinsic mean, weighted
+    /// so that it lies where the weighted mass does (#2125).
+    ///
+    /// A constant-curvature chart sits at the flat centroid instead, whatever its curvature:
+    /// the curvature is estimated around that point, and a mean that moved with the
+    /// curvature would tie the two together (#2351).
+    pub fn base_point(
+        &self,
+        values: ArrayView2<'_, f64>,
+        weights: Option<ArrayView1<'_, f64>>,
+    ) -> Result<Array1<f64>, String> {
+        self.require_columns("response", values.ncols())?;
+        match self {
+            Self::Sphere { .. } => crate::sphere::sphere_frechet_mean(values, weights).map(Array1::from),
+            Self::Simplex { .. } => {
+                crate::simplex::simplex_frechet_mean(values, weights).map(Array1::from)
+            }
+            Self::Curved(ResponseManifold::ConstantCurvature { .. }) => {
+                Ok(values.t().dot(&crate::normalize_weights(values.nrows(), weights)?))
+            }
+            Self::Curved(manifold) => {
+                response_frechet_mean(*manifold, values, weights).map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    /// The tangent at `base` that points to each row of `values`, in the columns of the
+    /// response.
+    pub fn log_map(
+        &self,
+        values: ArrayView2<'_, f64>,
+        base: ArrayView1<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        match self {
+            Self::Sphere { .. } => crate::sphere::response_sphere_log_map(values, base),
+            Self::Simplex { .. } => crate::simplex::simplex_log_map(values, base),
+            Self::Curved(manifold) => {
+                self.each_row(values, base, |value| manifold.log_point(base, value))
+            }
+        }
+    }
+
+    /// The response each row of `tangents` leads to from `base`, the inverse of
+    /// [`Self::log_map`].
+    pub fn exp_map(
+        &self,
+        tangents: ArrayView2<'_, f64>,
+        base: ArrayView1<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        match self {
+            Self::Sphere { .. } => crate::sphere::response_sphere_exp_map(tangents, base),
+            Self::Simplex { .. } => crate::simplex::simplex_exp_map(tangents, base),
+            Self::Curved(manifold) => {
+                self.each_row(tangents, base, |tangent| manifold.exp_point(base, tangent))
+            }
+        }
+    }
+
+    /// An orthonormal basis of the tangent space at `base`.
+    pub fn tangent_frame(&self, base: ArrayView1<'_, f64>) -> Result<TangentFrame, String> {
+        self.require_columns("base point", base.len())?;
+        let columns = self.columns();
+        let frame = || -> GeometryResult<TangentFrame> {
+            let (manifold, point): (Box<dyn RiemannianManifold>, _) = match self {
+                Self::Sphere { .. } => {
+                    (Box::new(SphereManifold::new(columns.saturating_sub(1))), base.to_owned())
+                }
+                // Centred log-ratios sum to zero, like the tangents of a sphere at its
+                // diagonal.
+                Self::Simplex { .. } => (
+                    Box::new(SphereManifold::new(columns.saturating_sub(1))),
+                    Array1::from_elem(columns, (columns as f64).sqrt().recip()),
+                ),
+                // The chart of the family has its origin at the base point (#2351).
+                Self::Curved(manifold @ ResponseManifold::ConstantCurvature { .. }) => {
+                    (manifold.riemannian()?, Array1::zeros(columns))
+                }
+                Self::Curved(manifold) => (manifold.riemannian()?, base.to_owned()),
             };
-            let tangent =
-                crate::simplex::simplex_log_map(values, base_point.view(), coord, reference)?;
-            Ok((tangent, base_point, label))
+            let basis = manifold.tangent_basis(point.view())?;
+            let mut dual = Array2::zeros(basis.raw_dim());
+            for (tangent, mut covector) in basis.columns().into_iter().zip(dual.columns_mut()) {
+                covector.assign(&manifold.metric_product(point.view(), tangent)?);
+            }
+            Ok(TangentFrame { basis, dual })
+        };
+        frame().map_err(|error| error.to_string())
+    }
+
+    fn require_columns(&self, what: &str, columns: usize) -> Result<(), String> {
+        if columns == self.columns() {
+            Ok(())
+        } else {
+            Err(format!(
+                "a {what} with {columns} columns does not fit {self} with {}",
+                self.columns()
+            ))
         }
-        // Curved matrix / hyperbolic response geometries (#1061); `reference` does not
-        // apply.
-        _ => dispatch_log_map(values, &kind, base, weights),
+    }
+
+    fn each_row(
+        &self,
+        rows: ArrayView2<'_, f64>,
+        base: ArrayView1<'_, f64>,
+        map: impl Fn(ArrayView1<'_, f64>) -> GeometryResult<Array1<f64>>,
+    ) -> Result<Array2<f64>, String> {
+        self.require_columns("row", rows.ncols())?;
+        self.require_columns("base point", base.len())?;
+        let mut out = Array2::zeros(rows.raw_dim());
+        for (index, (row, mut image)) in rows.outer_iter().zip(out.outer_iter_mut()).enumerate() {
+            if row.iter().any(|value| !value.is_finite()) {
+                return Err(format!("row {index} is not finite"));
+            }
+            image.assign(&map(row).map_err(|error| format!("row {index}: {error}"))?);
+        }
+        Ok(out)
     }
 }
 
-/// The inverse of [`log_map`] at an explicit base point and resolved chart.
-pub fn exp_map(
-    tangent: ArrayView2<'_, f64>,
-    geometry: &str,
-    base: ArrayView1<'_, f64>,
-    coordinates: Option<&str>,
-    reference: isize,
-) -> Result<Array2<f64>, String> {
-    let kind = geometry.to_ascii_lowercase();
-    match kind.as_str() {
-        "spherical" | "sphere" => crate::sphere::response_sphere_exp_map(tangent, base),
-        "simplex" | "clr" | "alr" => {
-            let label = simplex_coordinate_label(&kind, coordinates);
-            let coord = crate::simplex::parse_simplex_coord(&label)?;
-            crate::simplex::simplex_exp_map(tangent, base, coord, reference)
+/// The label [`ResponseGeometry::parse`] reads back.
+impl fmt::Display for ResponseGeometry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sphere { .. } => f.write_str("sphere"),
+            Self::Simplex { .. } => f.write_str("simplex"),
+            Self::Curved(ResponseManifold::Spd { .. }) => f.write_str("spd"),
+            Self::Curved(ResponseManifold::Grassmann { k, .. }) => write!(f, "grassmann(k={k})"),
+            Self::Curved(ResponseManifold::Stiefel { k, .. }) => write!(f, "stiefel(k={k})"),
+            Self::Curved(ResponseManifold::Poincare { curvature, .. }) => {
+                write!(f, "poincare(curvature={curvature})")
+            }
+            Self::Curved(ResponseManifold::ConstantCurvature { kappa, .. }) => {
+                write!(f, "constant_curvature(curvature={kappa})")
+            }
         }
-        _ => dispatch_exp_map(tangent, &kind, base),
     }
 }
 
-/// String-driven response-geometry exponential map: inverse of
-/// [`dispatch_log_map`] given an explicit base point.
-pub fn dispatch_exp_map(
-    tangent: ArrayView2<'_, f64>,
-    label: &str,
-    base: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    let manifold = ResponseManifold::parse(label, tangent.ncols())?;
-    response_exp_map(manifold, tangent, base)
+/// A basis of the tangent space at a base point, orthonormal in the metric there.
+///
+/// A tangent is written in the columns of the response, and there are more of those than the
+/// space has dimensions: one more on a sphere or a simplex, `n(n − 1)/2` more for symmetric
+/// matrices. Noise that is alike in every direction lives in the space itself, so a model of
+/// it works on the coordinates in this basis. Their squared length is the squared geodesic
+/// distance from the base point.
+#[derive(Debug, Clone)]
+pub struct TangentFrame {
+    /// `columns × dimension`.
+    basis: Array2<f64>,
+    /// The metric at the base point times `basis`.
+    dual: Array2<f64>,
+}
+
+impl TangentFrame {
+    pub fn dimension(&self) -> usize {
+        self.basis.ncols()
+    }
+
+    /// The coordinates of the tangents in the rows of `tangents`.
+    pub fn coordinates(&self, tangents: ArrayView2<'_, f64>) -> Array2<f64> {
+        tangents.dot(&self.dual)
+    }
+
+    /// The tangents with these coordinates, one per row.
+    pub fn tangents(&self, coordinates: ArrayView2<'_, f64>) -> Array2<f64> {
+        coordinates.dot(&self.basis.t())
+    }
+
+    /// The matrix, on coordinates, of the quadratic form that `form` is on tangents.
+    pub fn quadratic_form(&self, form: ArrayView2<'_, f64>) -> Array2<f64> {
+        self.basis.t().dot(&form).dot(&self.basis)
+    }
 }
 
 /// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ) = −½ grad V` at `p` over the
@@ -1547,33 +1343,21 @@ pub struct ResponseCurvatureFit {
 /// the sphere `S^d(1/√κ_max)`. The DIMENSIONLESS product `κ_max·ρ_max²
 /// → π²` is fixed and data-scale-free — it is the natural "the cloud is
 /// maximally curved relative to its spread" sentinel the rail check compares κ̂ to.
-fn response_kappa_bounds(values: ArrayView2<'_, f64>) -> (f64, f64, f64) {
-    let (n_rows, dim) = values.dim();
+fn response_kappa_bounds(
+    values: ArrayView2<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+) -> (f64, f64, f64) {
     // BOTH rails derive from the centroid-relative spread ‖y_i − μ‖² — the only
     // translation-invariant "how spread is this cloud" quantity. The chart
     // origin is IDENTIFIED with the cloud's flat centroid (the criterion
     // evaluates on the mean-centred coordinates z_i = y_i − μ, #2351), so the
     // hyperbolic chart-domain constraint 1 + κ‖z‖² > 0 is governed by the same
-    // spread as the spherical conjugate-radius cap. The previous ambient-origin
-    // radius made κ_min collapse to ≈ −1 for any unit-normalised cloud
-    // regardless of its shape — a pure-translation-sensitive verdict.
-    let mut centroid = Array1::<f64>::zeros(dim.max(1));
-    if n_rows > 0 && dim > 0 {
-        for row in values.outer_iter() {
-            centroid += &row;
-        }
-        centroid.mapv_inplace(|v| v / n_rows as f64);
-    }
-    let mut s2_max = 0.0_f64;
-    if dim > 0 {
-        for row in values.outer_iter() {
-            let diff = &row - &centroid;
-            let r2 = diff.dot(&diff);
-            if r2 > s2_max {
-                s2_max = r2;
-            }
-        }
-    }
+    // spread as the spherical conjugate-radius cap.
+    let centroid = flat_centroid(values, weights);
+    let s2_max = values.outer_iter().fold(0.0_f64, |largest, row| {
+        let centred = &row - &centroid;
+        largest.max(centred.dot(&centred))
+    });
     assert!(
         s2_max > 0.0,
         "response κ bounds require a non-degenerate cloud: max ‖y−μ‖²={s2_max}"
@@ -1589,13 +1373,37 @@ fn response_kappa_bounds(values: ArrayView2<'_, f64>) -> (f64, f64, f64) {
     (kappa_min, kappa_max, rho_max)
 }
 
+/// The weighted mean of the rows of `values`, for weights of mean one.
+fn flat_centroid(values: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64>) -> Array1<f64> {
+    values.t().dot(&weights) / values.nrows() as f64
+}
+
+/// The prior weights of the rows, scaled to mean one. Without weights, ones.
+fn unit_mean_weights(
+    values: ArrayView2<'_, f64>,
+    weights: Option<ArrayView1<'_, f64>>,
+) -> Result<Array1<f64>, ResponseGeometryError> {
+    let (rows, columns) = values.dim();
+    if rows == 0 || columns == 0 {
+        return Err(ResponseGeometryError::InvalidInput(
+            "a constant-curvature response needs rows and columns".into(),
+        ));
+    }
+    match weights {
+        None => Ok(Array1::ones(rows)),
+        Some(_) => crate::normalize_weights(rows, weights)
+            .map(|shares| shares * rows as f64)
+            .map_err(ResponseGeometryError::InvalidInput),
+    }
+}
+
 /// Profiled curvature criterion `V_p(κ)` for the constant-curvature response
 /// geometry: the σ-profiled HONEST change-of-variables negative log-likelihood of
 /// the observed chart coordinates `y_i` at curvature `κ`, expressed w.r.t. ambient
-/// Lebesgue measure `dy`. Lower is better (κ̂ = argmin). Returns `(V_p, base)`;
-/// the base point is the κ-INDEPENDENT flat centroid (the tangent expansion point
-/// that the scalar GAMs are fitted around), held fixed across κ so the estimate is
-/// not re-entangled with the chart scale.
+/// Lebesgue measure `dy`. Lower is better (κ̂ = argmin). The base point is the
+/// κ-INDEPENDENT flat centroid (the tangent expansion point that the scalar GAMs
+/// are fitted around), held fixed across κ so the estimate is not re-entangled
+/// with the chart scale.
 ///
 /// The model is the wrapped normal `y_i = exp_{μ,κ}(v_i)` with isotropic geodesic
 /// scale σ; `s_i = d_κ(μ, y_i)` is the geodesic radius and `J_κ(s)` the exp-map
@@ -1608,7 +1416,9 @@ fn response_kappa_bounds(values: ArrayView2<'_, f64>) -> (f64, f64, f64) {
 /// ```
 ///
 /// `ln J_κ` and `λ` do not depend on σ, so σ profiles in closed form
-/// `σ̂² = D/(nd)`, `D = Σ s_i²`. The `−d·Σ ln λ_{y_i}` term — evaluated at the DATA
+/// `σ̂² = D/(nd)`, `D = Σ s_i²`. A prior weight `w_i` divides the variance of its row, so
+/// with weights `D = Σ w_i s_i²` and the centroid is the weighted one; the volume terms
+/// don't depend on σ and stay. The `−d·Σ ln λ_{y_i}` term — evaluated at the DATA
 /// points, not the mean — is the κ-restoring force that breaks the scale
 /// degeneracy of the dispersion / `dvol_κ`-density alone (see the module notes).
 /// Additive constants independent of κ are kept implicit; they cancel in every
@@ -1617,12 +1427,11 @@ fn response_kappa_bounds(values: ArrayView2<'_, f64>) -> (f64, f64, f64) {
 /// budget (the outer κ̂ search owns those).
 pub fn response_curvature_criterion(
     values: ArrayView2<'_, f64>,
-    dim: usize,
+    weights: Option<ArrayView1<'_, f64>>,
     kappa: f64,
-) -> Result<(f64, Array1<f64>), String> {
-    response_curvature_criterion_jet(values, dim, kappa)
-        .map(|jet| (jet.value, jet.base))
-        .map_err(|error| error.to_string())
+) -> Result<f64, ResponseGeometryError> {
+    let weights = unit_mean_weights(values, weights)?;
+    response_curvature_criterion_jet(values, weights.view(), kappa).map(|jet| jet.value)
 }
 
 #[derive(Clone, Debug)]
@@ -1640,9 +1449,11 @@ struct CurvatureCriterionJet {
 /// Hand-derived value, score, and Hessian of the profiled criterion. Every
 /// derivative is assembled from the closed-form distance κ-jet and analytic
 /// chain rules; no production finite difference or autodiff is involved.
+///
+/// `weights` have mean one.
 fn response_curvature_criterion_jet(
     values: ArrayView2<'_, f64>,
-    dim: usize,
+    weights: ArrayView1<'_, f64>,
     kappa: f64,
 ) -> Result<CurvatureCriterionJet, ResponseGeometryError> {
     if !kappa.is_finite() {
@@ -1650,20 +1461,11 @@ fn response_curvature_criterion_jet(
             "response curvature criterion: kappa must be finite".into(),
         ));
     }
-    let (n_rows, cols) = values.dim();
-    if n_rows == 0 || cols != dim || dim == 0 {
-        return Err(ResponseGeometryError::InvalidInput(format!(
-            "response curvature criterion: values must be N×{dim} with N >= 1"
-        )));
-    }
+    let (n_rows, dim) = values.dim();
     // κ-independent base point: the flat (ambient) centroid. Holding μ fixed across
     // κ is the de-entangling move — re-solving the Fréchet mean per κ couples the
     // base to the chart scale and biases κ̂ (#1104 root cause).
-    let mut base = Array1::<f64>::zeros(dim);
-    for row in values.outer_iter() {
-        base += &row;
-    }
-    base.mapv_inplace(|v| v / n_rows as f64);
+    let base = flat_centroid(values, weights);
 
     let chart = ConstantCurvature::new(dim, kappa);
     let d = dim as f64;
@@ -1694,12 +1496,12 @@ fn response_curvature_criterion_jet(
     // The centred distance collapses the Möbius denominator to 1, so the
     // hyperbolic side has no off-origin antipodal singularity.
     let origin = Array1::<f64>::zeros(dim);
-    for row in values.outer_iter() {
+    for (row, &weight) in values.outer_iter().zip(&weights) {
         let centred = &row - &base;
         let (r, r_d1, r_d2) = distance_kappa_jet(&chart, origin.view(), centred.view())?;
-        dispersion += r * r;
-        dispersion_d1 += 2.0 * r * r_d1;
-        dispersion_d2 += 2.0 * (r_d1 * r_d1 + r * r_d2);
+        dispersion += weight * r * r;
+        dispersion_d1 += 2.0 * weight * r * r_d1;
+        dispersion_d2 += 2.0 * weight * (r_d1 * r_d1 + r * r_d2);
         // The centred coordinate `z = y − μ` rounds by `γ(‖y‖ + ‖μ‖)` absolute,
         // and each score term carries at most the fourth power of `‖z‖`
         // (`r·∂r/∂κ ∝ ‖z‖⁴`), so it moves by at most `4(‖y‖ + ‖μ‖)/‖z‖` of itself
@@ -1710,8 +1512,8 @@ fn response_curvature_criterion_jet(
         } else {
             1.0
         };
-        dispersion_mass += r * r * lift;
-        dispersion_d1_mass += (2.0 * r * r_d1).abs() * lift;
+        dispersion_mass += weight * r * r * lift;
+        dispersion_d1_mass += (2.0 * weight * r * r_d1).abs() * lift;
 
         if dim > 1 {
             // J_κ(r)=S(u)^(d−1), u=κr². Chain-rule jets of u.
@@ -1770,11 +1572,12 @@ fn response_curvature_criterion_jet(
         ));
     }
     // First-order rounding band of the score, `γ_N` times the magnitudes above.
-    // The centroid is an `n`-term mean and the centred coordinate one more
-    // subtraction; the distance κ-jet takes a `dim`-term norm and at most ten
-    // more operations per term; the score sums `n` terms. So `N = 2n + dim + 12`.
+    // The centroid is an `n`-term weighted mean and the centred coordinate one
+    // more subtraction; the distance κ-jet takes a `dim`-term norm and at most
+    // ten more operations per term, and its weight one; the score sums `n` terms.
+    // So `N = 2n + dim + 14`.
     // The quotient `D′/D` rounds by `(Σ|2rr′| + |D′|·Σr²/D)/D` relative to those.
-    let score_band = gam_linalg::roundoff::accumulation_growth(2 * n_rows + dim + 12)
+    let score_band = gam_linalg::roundoff::accumulation_growth(2 * n_rows + dim + 14)
         * (0.5 * nobs * (dispersion_d1_mass + dispersion_d1.abs() * dispersion_mass / dispersion)
             / dispersion
             + ln_jac_d1_mass
@@ -1881,20 +1684,12 @@ fn curvature_score_root(
 ///   huge scale-dependent `ci_hi` while claiming a point estimate + CI.
 pub fn fit_response_curvature(
     values: ArrayView2<'_, f64>,
-    dim: usize,
+    weights: Option<ArrayView1<'_, f64>>,
     level: f64,
 ) -> Result<ResponseCurvatureFit, ResponseGeometryError> {
-    if dim == 0 {
-        return Err(ResponseGeometryError::InvalidInput(
-            "constant-curvature response geometry requires dim >= 1".into(),
-        ));
-    }
-    let (n_rows, cols) = values.dim();
-    if n_rows == 0 || cols != dim {
-        return Err(ResponseGeometryError::InvalidInput(format!(
-            "constant-curvature response geometry: values must be N×{dim} with N >= 1"
-        )));
-    }
+    let dim = values.ncols();
+    let weights = unit_mean_weights(values, weights)?;
+    let jet_at = |kappa: f64| response_curvature_criterion_jet(values, weights.view(), kappa);
     if !(level > 0.0 && level < 1.0) {
         return Err(ResponseGeometryError::InvalidInput(
             "response curvature CI level must lie in (0, 1)".into(),
@@ -1903,8 +1698,8 @@ pub fn fit_response_curvature(
 
     // Establish identifiability at the flat member before constructing bounds;
     // a zero-dispersion point cloud carries no curvature scale.
-    let flat_jet = response_curvature_criterion_jet(values, dim, 0.0)?;
-    let (kappa_min, kappa_max, rho_max) = response_kappa_bounds(values);
+    let flat_jet = jet_at(0.0)?;
+    let (kappa_min, kappa_max, rho_max) = response_kappa_bounds(values, weights.view());
     let span = kappa_max - kappa_min;
     if !(span.is_finite() && span > 0.0) {
         return Err(ResponseGeometryError::NumericalGeometry(
@@ -1916,14 +1711,14 @@ pub fn fit_response_curvature(
     // and the CI walk. Every evaluation uses the same κ-independent flat-centroid
     // base, so the criterion is a clean 1-D function of κ.
     let mut v_p = |kappa: f64| -> Result<f64, String> {
-        response_curvature_criterion(values, dim, kappa).map(|(v, _)| v)
+        jet_at(kappa).map(|jet| jet.value).map_err(|error| error.to_string())
     };
 
     // ── κ̂: analytic score root / constrained box-KKT solve. ─────────────
     // At a bound only the outward score component is a KKT violation, so a
     // bound whose score points outward is the constrained minimum itself.
-    let lower = response_curvature_criterion_jet(values, dim, kappa_min)?;
-    let upper = response_curvature_criterion_jet(values, dim, kappa_max)?;
+    let lower = jet_at(kappa_min)?;
+    let upper = jet_at(kappa_max)?;
     // Both rail flags come from this one rule, the exact active-bound KKT
     // condition, and from nothing else (#3629). A score root strictly inside
     // the chart is a stationary point of `V_p`, i.e. a resolved maximum-
@@ -1944,11 +1739,7 @@ pub fn fit_response_curvature(
         // spherical chart-resolution limit.
         (upper, true, false)
     } else {
-        let root = curvature_score_root(
-            |kappa| response_curvature_criterion_jet(values, dim, kappa),
-            flat_jet,
-            (kappa_min, kappa_max),
-        )?;
+        let root = curvature_score_root(&jet_at, flat_jet, (kappa_min, kappa_max))?;
         (root, false, false)
     };
     let kappa_hat = jet.kappa;
@@ -2018,8 +1809,9 @@ mod tests {
             "{manifold:?} Fréchet mean is not stationary: residual {residual:.3e} > 3 x its \
              rounding band {band:.3e}"
         );
-        let tangent = response_log_map(manifold, values.view(), base.view()).expect("log map");
-        let back = response_exp_map(manifold, tangent.view(), base.view()).expect("exp map");
+        let geometry = ResponseGeometry::Curved(manifold);
+        let tangent = geometry.log_map(values.view(), base.view()).expect("log map");
+        let back = geometry.exp_map(tangent.view(), base.view()).expect("exp map");
         for row in 0..values.nrows() {
             for col in 0..values.ncols() {
                 // Bound source: the ulp scale of the maps under test, NOT the
@@ -2650,144 +2442,180 @@ mod tests {
     }
 
     #[test]
-    fn resolver_rejects_bad_shapes() {
-        assert!(ResponseManifold::resolve("grassmann", Some(2), Some(3), None, None).is_err());
-        assert!(ResponseManifold::resolve("spd", None, None, None, None).is_err());
-        assert!(ResponseManifold::resolve("poincare", None, None, Some(2), Some(1.0)).is_err());
-        assert!(ResponseManifold::resolve("nonsense", None, None, None, None).is_err());
-        assert_eq!(
-            ResponseManifold::resolve("spd", Some(3), None, None, None).unwrap(),
-            ResponseManifold::Spd { n: 3 }
-        );
-    }
-
-    #[test]
-    fn parse_infers_shapes_from_columns() {
-        // SPD: n from the perfect-square column count.
-        assert_eq!(
-            ResponseManifold::parse("spd", 9).unwrap(),
-            ResponseManifold::Spd { n: 3 }
-        );
-        assert!(ResponseManifold::parse("spd", 8).is_err());
-        // Grassmann/Stiefel: n inferred as cols / k.
-        assert_eq!(
-            ResponseManifold::parse("grassmann(k=2)", 10).unwrap(),
-            ResponseManifold::Grassmann { k: 2, n: 5 }
-        );
-        assert_eq!(
-            ResponseManifold::parse("Stiefel( k = 2 , n = 4 )", 8).unwrap(),
-            ResponseManifold::Stiefel { k: 2, n: 4 }
-        );
-        assert!(ResponseManifold::parse("grassmann", 10).is_err());
-        assert!(ResponseManifold::parse("grassmann(k=3)", 10).is_err());
-        // Poincaré: dim = cols, default curvature -1.
-        assert_eq!(
-            ResponseManifold::parse("poincare", 3).unwrap(),
-            ResponseManifold::Poincare {
-                dim: 3,
-                curvature: -1.0
-            }
-        );
-        assert_eq!(
-            ResponseManifold::parse("poincare(curvature=-0.5)", 3).unwrap(),
-            ResponseManifold::Poincare {
-                dim: 3,
-                curvature: -0.5
-            }
-        );
-        assert!(ResponseManifold::parse("hyperbolic", 3).is_err());
-    }
-
-    /// A parameter the geometry does not read, a repeated one, or a curvature
-    /// that does not parse is refused rather than dropped for the default.
-    #[test]
-    fn parse_refuses_foreign_repeated_and_unparsable_parameters() {
-        for label in [
-            "poincare(kappa=-0.5)",
-            "spd(m=3)",
-            "grassmann(k=1,m=3)",
-            "stiefel(k=1,k=2)",
-            "constant_curvature(curvature=flat)",
-            "constant_curvature(kappa=0.5,curvature=0.5)",
+    fn a_label_names_its_geometry_for_the_columns_of_the_response() {
+        let curved = ResponseGeometry::Curved;
+        for (label, columns, geometry, canonical) in [
+            ("sphere", 3, ResponseGeometry::Sphere { columns: 3 }, "sphere"),
+            (" Simplex ", 4, ResponseGeometry::Simplex { columns: 4 }, "simplex"),
+            ("spd", 9, curved(ResponseManifold::Spd { n: 3 }), "spd"),
+            (
+                "grassmann(k=2)",
+                10,
+                curved(ResponseManifold::Grassmann { k: 2, n: 5 }),
+                "grassmann(k=2)",
+            ),
+            (
+                "Stiefel ( k = 2 )",
+                8,
+                curved(ResponseManifold::Stiefel { k: 2, n: 4 }),
+                "stiefel(k=2)",
+            ),
+            (
+                "poincare",
+                3,
+                curved(ResponseManifold::Poincare {
+                    dim: 3,
+                    curvature: -1.0,
+                }),
+                "poincare(curvature=-1)",
+            ),
+            (
+                "constant_curvature(curvature=1e-7)",
+                2,
+                curved(ResponseManifold::ConstantCurvature {
+                    dim: 2,
+                    kappa: 1.0e-7,
+                }),
+                "constant_curvature(curvature=0.0000001)",
+            ),
         ] {
-            assert!(
-                ResponseManifold::parse(label, 3).is_err(),
-                "{label} must be refused"
-            );
+            assert_eq!(ResponseGeometry::parse(label, columns), Ok(geometry));
+            assert_eq!(geometry.to_string(), canonical);
+            assert_eq!(ResponseGeometry::parse(canonical, columns), Ok(geometry));
+            assert_eq!(geometry.columns(), columns);
         }
-        assert_eq!(
-            ResponseManifold::parse("constant_curvature(curvature=0.5)", 3).unwrap(),
-            ResponseManifold::ConstantCurvature {
-                dim: 3,
-                kappa: 0.5
-            }
-        );
-        assert_eq!(
-            ResponseManifold::parse("constant_curvature(dim=3,kappa=-0.25)", 3).unwrap(),
-            ResponseManifold::ConstantCurvature {
-                dim: 3,
-                kappa: -0.25
-            }
-        );
     }
 
+    /// Nothing in a label is dropped in favour of a default.
     #[test]
-    fn dispatch_round_trips_through_user_label() {
-        // Drive the full string-selected user path for each geometry: parse the
-        // label, build the intrinsic base, log to the tangent, exp back.
-        let cases: Vec<(&str, Array2<f64>)> = vec![
+    fn a_label_that_names_no_geometry_of_these_columns_is_refused() {
+        for (label, columns) in [
+            ("hyperbolic", 3),
+            ("sphere(k=1)", 3),
+            ("sphere", 0),
+            ("spd", 8),
+            ("spd(n=3)", 9),
+            ("grassmann", 10),
+            ("grassmann(k=3)", 10),
+            ("grassmann(k=3)", 6),
+            ("stiefel(k=0)", 3),
+            ("stiefel(k=1,k=2)", 2),
+            ("stiefel(k=1", 3),
+            ("poincare(kappa=-0.5)", 3),
+            ("poincare(curvature=0.5)", 3),
+            ("constant_curvature", 3),
+            ("constant_curvature(curvature=flat)", 3),
+            ("constant_curvature(curvature=inf)", 3),
+        ] {
+            let refused = ResponseGeometry::parse(label, columns);
+            assert!(refused.is_err(), "{label} with {columns} columns gave {refused:?}");
+        }
+    }
+
+    /// Every geometry, with a few responses near each other.
+    fn responses() -> Vec<(ResponseGeometry, Array2<f64>)> {
+        let unit = |rows: Array2<f64>| {
+            let norms = rows.map_axis(ndarray::Axis(1), |row| row.dot(&row).sqrt());
+            rows / norms.insert_axis(ndarray::Axis(1))
+        };
+        let around = unit(array![
+            [1.0, 0.1, -0.2],
+            [1.0, 0.3, 0.1],
+            [1.0, -0.2, 0.05],
+            [1.0, 0.05, 0.3],
+        ]);
+        [
+            ("sphere", around.clone()),
+            ("simplex", array![[0.2, 0.5, 0.3], [0.1, 0.6, 0.3], [2.0, 5.0, 4.0]]),
             (
                 "spd",
-                array![
-                    [2.0, 0.0, 0.0, 1.0],
-                    [1.0, 0.3, 0.3, 2.0],
-                    [3.0, -0.5, -0.5, 1.5],
-                ],
+                array![[2.0, 0.0, 0.0, 1.0], [1.0, 0.3, 0.3, 2.0], [3.0, -0.5, -0.5, 1.5]],
             ),
+            ("grassmann(k=1)", around.clone()),
+            ("stiefel(k=1)", around),
             (
-                "grassmann(k=1)",
+                "stiefel(k=2)",
+                // The first two columns of small rotations of the axes, row by row.
                 array![
-                    [1.0, 0.0, 0.0],
-                    [0.2_f64.cos(), 0.2_f64.sin(), 0.0],
-                    [0.35_f64.cos(), 0.35_f64.sin(), 0.0],
-                ],
-            ),
-            (
-                "stiefel(k=1)",
-                array![
-                    [1.0, 0.0, 0.0],
-                    [0.2_f64.cos(), 0.2_f64.sin(), 0.0],
-                    [0.3_f64.cos(), 0.0, 0.3_f64.sin()],
+                    [0.1_f64.cos(), -0.1_f64.sin(), 0.1_f64.sin(), 0.1_f64.cos(), 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.2_f64.cos(), 0.0, 0.2_f64.sin()],
+                    [0.15_f64.cos(), 0.0, 0.0, 1.0, 0.15_f64.sin(), 0.0],
                 ],
             ),
             ("poincare", array![[0.1, 0.2], [-0.3, 0.1], [0.2, -0.25]]),
-        ];
-        for (label, values) in cases {
-            let (tangent, base, canonical) =
-                dispatch_log_map(values.view(), label, None, None).expect("dispatch log");
-            assert!(canonical.starts_with(label.split('(').next().unwrap()));
-            let back = dispatch_exp_map(tangent.view(), label, base.view()).expect("dispatch exp");
-            for row in 0..values.nrows() {
-                for col in 0..values.ncols() {
-                    // Same involution, same manifolds, same bound source as the
-                    // `round_trip` helper above: exp∘log at a FIXED base is
-                    // exact in reals, so the achievable residual is the ulp
-                    // scale of the maps -- a few eps ~ 1e-15 for the closed-form
-                    // ones, and 1e-13 for the one iterative logarithm (Stiefel
-                    // k >= 2, whose own inner gate is TOL = 1.0e-13). 1e-11 is
-                    // 100x that gate.
-                    //
-                    // This site was left at 1e-6 when the helper was tightened,
-                    // and named as outstanding in that commit rather than
-                    // silently skipped. Nothing about the dispatch wrapper makes
-                    // it looser than the direct call it forwards to.
-                    assert!(
-                        (back[[row, col]] - values[[row, col]]).abs() < 1e-11,
-                        "{label} exp∘log mismatch at ({row},{col}): {} vs {}",
-                        back[[row, col]],
-                        values[[row, col]]
-                    );
+            (
+                "constant_curvature(curvature=0.7)",
+                array![[0.1, 0.2], [-0.3, 0.1], [0.2, -0.25]],
+            ),
+        ]
+        .into_iter()
+        .map(|(label, values)| {
+            (ResponseGeometry::parse(label, values.ncols()).expect(label), values)
+        })
+        .collect()
+    }
+
+    /// exp after log at one base point is the identity, so what is left is the rounding of
+    /// the maps: a few ε for the closed forms, and 1e-13 for the iterative canonical Stiefel
+    /// logarithm of `k ≥ 2` (its inner gate).
+    #[test]
+    fn a_response_returns_from_its_tangent_and_its_coordinates() {
+        for (geometry, values) in responses() {
+            let base = geometry.base_point(values.view(), None).expect("base point");
+            let tangents = geometry.log_map(values.view(), base.view()).expect("log");
+            let frame = geometry.tangent_frame(base.view()).expect("frame");
+            let coordinates = frame.coordinates(tangents.view());
+            let back = geometry
+                .exp_map(frame.tangents(coordinates.view()).view(), base.view())
+                .expect("exp");
+            let closed = match geometry {
+                // Only the ratios of the parts count.
+                ResponseGeometry::Simplex { .. } => {
+                    crate::simplex::closure(values.view()).expect("closure")
                 }
+                _ => values,
+            };
+            let worst = (&back - &closed).fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
+            assert!(worst < 1.0e-11, "{geometry} comes back {worst:.1e} away");
+        }
+    }
+
+    /// The coordinates have one entry per dimension, and their length is the distance.
+    #[test]
+    fn the_coordinates_measure_the_distance_from_the_base_point() {
+        let dimensions = [2, 2, 3, 2, 2, 3, 2, 2];
+        for ((geometry, values), dimension) in responses().into_iter().zip(dimensions) {
+            let base = geometry.base_point(values.view(), None).expect("base point");
+            let tangents = geometry.log_map(values.view(), base.view()).expect("log");
+            let frame = geometry.tangent_frame(base.view()).expect("frame");
+            assert_eq!(frame.dimension(), dimension, "{geometry}");
+            let coordinates = frame.coordinates(tangents.view());
+            for (row, coordinate) in coordinates.outer_iter().enumerate() {
+                let distance = match geometry {
+                    ResponseGeometry::Sphere { .. } => base.dot(&values.row(row)).acos(),
+                    ResponseGeometry::Simplex { .. } => {
+                        let tangent = tangents.row(row);
+                        tangent.dot(&tangent).sqrt()
+                    }
+                    // In the chart of the family the base point is the origin.
+                    ResponseGeometry::Curved(manifold @ ResponseManifold::ConstantCurvature { .. }) => {
+                        let centred = &values.row(row) - &base;
+                        let origin = Array1::zeros(centred.len());
+                        let manifold = manifold.riemannian().expect("manifold");
+                        manifold.distance(origin.view(), centred.view()).expect("distance")
+                    }
+                    ResponseGeometry::Curved(manifold) => manifold
+                        .riemannian()
+                        .expect("manifold")
+                        .distance(base.view(), values.row(row))
+                        .expect("distance"),
+                };
+                let length = coordinate.dot(&coordinate).sqrt();
+                // acos loses half its digits near the base point.
+                assert!(
+                    (length - distance).abs() < 1.0e-7,
+                    "{geometry} row {row}: length {length}, distance {distance}"
+                );
             }
         }
     }
@@ -2807,77 +2635,26 @@ mod tests {
         );
     }
 
-    /// #2125: a weighted response-geometry fit must linearize around the
-    /// *weighted* Fréchet mean. `dispatch_log_map` picks the tangent base point;
-    /// before the fix it hard-passed `None` for the weights, so the chart origin
-    /// was the unweighted intrinsic mean even when the tangent regression was
-    /// weighted — a biased linearization. Here Stiefel(k=1,n=3) is the sphere S²:
-    /// two separated clusters, both inside the certified convexity ball, have
-    /// weights concentrated on the first cluster and must move the base toward it.
+    /// A weight counts rows, so the base point follows the weighted mass (#2125).
     #[test]
-    fn dispatch_log_map_uses_weighted_frechet_mean() {
-        let a = 0.05_f64;
-        let separation = 0.6_f64;
-        // Two clusters on the great circle z = 0: cluster A about [1,0,0]
-        // (rows 0,1) and cluster B `separation` radians away (rows 2,3).
-        // Every row is an exact unit vector (cos²+sin²=1).
-        let values = array![
-            [a.cos(), a.sin(), 0.0],
-            [(-a).cos(), (-a).sin(), 0.0],
-            [(separation - a).cos(), (separation - a).sin(), 0.0],
-            [(separation + a).cos(), (separation + a).sin(), 0.0],
-        ];
-        // Heavily weight cluster A: the weighted mean must sit near [1,0,0],
-        // whereas the unweighted mean sits near the 45° bisector.
-        let weights = array![50.0_f64, 50.0, 1.0, 1.0];
-        let manifold = ResponseManifold::Stiefel { k: 1, n: 3 };
-
-        let geodesic = |u: ArrayView1<'_, f64>, v: ArrayView1<'_, f64>| -> f64 {
-            u.dot(&v).clamp(-1.0, 1.0).acos()
-        };
-
-        let unweighted_ref =
-            response_frechet_mean(manifold, values.view(), None).expect("unweighted");
-        let weighted_ref = response_frechet_mean(manifold, values.view(), Some(weights.view()))
-            .expect("weighted");
-        // Sanity: the two intrinsic means genuinely differ, so this design can
-        // distinguish a weighted from an unweighted base point.
-        assert!(
-            geodesic(unweighted_ref.view(), weighted_ref.view()) > 0.2,
-            "test design degenerate: weighted and unweighted means nearly coincide"
-        );
-
-        let (_t_uw, base_uw, _c) =
-            dispatch_log_map(values.view(), "stiefel(k=1)", None, None).expect("unweighted chart");
-        let (_t_w, base_w, _c) =
-            dispatch_log_map(values.view(), "stiefel(k=1)", None, Some(weights.view()))
-                .expect("weighted chart");
-
-        // (a) Supplying weights must change the base point (before the fix the
-        // weighted chart origin was byte-identical to the unweighted one).
-        let moved = base_w
-            .iter()
-            .zip(base_uw.iter())
-            .any(|(w, u)| (w - u).abs() > 1e-9);
-        assert!(
-            moved,
-            "weighted base point is identical to the unweighted one: weights ignored"
-        );
-
-        // (b) The weighted base point must be closer to the WEIGHTED Fréchet
-        // mean than to the unweighted one.
-        let d_to_weighted = geodesic(base_w.view(), weighted_ref.view());
-        let d_to_unweighted = geodesic(base_w.view(), unweighted_ref.view());
-        assert!(
-            d_to_weighted < d_to_unweighted,
-            "weighted base point is nearer the unweighted mean ({d_to_unweighted}) \
-             than the weighted mean ({d_to_weighted})"
-        );
-        // And it should essentially coincide with the weighted mean.
-        assert!(
-            d_to_weighted < 1e-6,
-            "weighted base point is {d_to_weighted} from the weighted Fréchet mean"
-        );
+    fn a_weighted_base_point_is_that_of_repeated_rows() {
+        for (geometry, values) in responses() {
+            let rows = values.nrows();
+            let mut weights = Array1::ones(rows);
+            weights[0] = 3.0;
+            let repeated: Vec<usize> = [0, 0].into_iter().chain(0..rows).collect();
+            let repeated = values.select(ndarray::Axis(0), &repeated);
+            let base = |values: ArrayView2<'_, f64>, weights: Option<ArrayView1<'_, f64>>| {
+                geometry.base_point(values, weights).expect("base point")
+            };
+            let weighted = base(values.view(), Some(weights.view()));
+            let gap = |other: Array1<f64>| {
+                (&weighted - &other).fold(0.0_f64, |worst, gap| worst.max(gap.abs()))
+            };
+            let from_repeated = gap(base(repeated.view(), None));
+            assert!(from_repeated < 1.0e-9, "{geometry} is {from_repeated:.1e} away");
+            assert!(gap(base(values.view(), None)) > 1.0e-3, "{geometry} ignores the weights");
+        }
     }
 
     /// Deterministic xorshift64* + Box–Muller standard normals — a dependency-free
@@ -2946,6 +2723,58 @@ mod tests {
         values
     }
 
+    fn unit_weights(values: &Array2<f64>) -> Array1<f64> {
+        Array1::ones(values.nrows())
+    }
+
+    /// A prior weight divides the variance of its row, so only the ratios of the weights
+    /// count, and the criterion is the likelihood with those variances.
+    #[test]
+    fn the_curvature_estimate_weighs_its_rows() {
+        let values = synth_cloud(2, 0.8, 200, 0.2, 0x5EED);
+        let fit = |weights: Option<Array1<f64>>| {
+            fit_response_curvature(values.view(), weights.as_ref().map(Array1::view), 0.95)
+                .expect("curvature fit")
+        };
+        let plain = fit(None);
+        let equal = fit(Some(Array1::from_elem(200, 7.0)));
+        assert!((plain.kappa_hat - equal.kappa_hat).abs() <= 1.0e-9 * plain.kappa_hat.abs());
+        assert!((plain.v_p_hat - equal.v_p_hat).abs() <= 1.0e-9 * plain.v_p_hat.abs());
+
+        // The weighted likelihood by its definition, at the reported dispersion.
+        let weights: Array1<f64> = (0..200).map(|row| 0.5 + (row % 4) as f64).collect();
+        let weights = &weights / weights.mean().expect("a mean");
+        let base = values.t().dot(&weights) / 200.0;
+        let direct = |kappa: f64| {
+            let chart = ConstantCurvature::new(2, kappa);
+            let origin = Array1::zeros(2);
+            let rows: Vec<(f64, f64, f64)> = values
+                .outer_iter()
+                .zip(&weights)
+                .map(|(row, &weight)| {
+                    let centred = &row - &base;
+                    let radius = chart.distance(origin.view(), centred.view()).expect("distance");
+                    (radius, weight, centred.dot(&centred))
+                })
+                .collect();
+            let variance = rows.iter().map(|(r, w, _)| w * r * r).sum::<f64>() / 400.0;
+            rows.iter()
+                .map(|&(r, w, q)| {
+                    let turned = kappa.sqrt() * r;
+                    0.5 * w * r * r / variance + variance.ln() + (turned.sin() / turned).ln()
+                        - 2.0 * (2.0 / (1.0 + kappa * q)).ln()
+                })
+                .sum::<f64>()
+        };
+        let criterion = |kappa: f64| {
+            response_curvature_criterion(values.view(), Some(weights.view()), kappa)
+                .expect("criterion")
+        };
+        let gap = (direct(1.1) - direct(0.3)) - (criterion(1.1) - criterion(0.3));
+        assert!(gap.abs() < 1.0e-9, "the criterion is {gap:.1e} off the likelihood");
+        assert!((fit(Some(weights)).kappa_hat - plain.kappa_hat).abs() > 1.0e-3);
+    }
+
     #[test]
     fn response_curvature_criterion_jet_matches_finite_difference_oracle() {
         // Test-only central differences verify the hand-derived score and
@@ -2960,11 +2789,11 @@ mod tests {
         ];
         let h = 1.0e-5;
         for kappa in [-0.8, 0.0, 0.9] {
-            let jet = response_curvature_criterion_jet(values.view(), 2, kappa)
+            let jet = response_curvature_criterion_jet(values.view(), unit_weights(&values).view(), kappa)
                 .expect("analytic curvature jet");
-            let plus = response_curvature_criterion_jet(values.view(), 2, kappa + h)
+            let plus = response_curvature_criterion_jet(values.view(), unit_weights(&values).view(), kappa + h)
                 .expect("positive finite-difference probe");
-            let minus = response_curvature_criterion_jet(values.view(), 2, kappa - h)
+            let minus = response_curvature_criterion_jet(values.view(), unit_weights(&values).view(), kappa - h)
                 .expect("negative finite-difference probe");
             let score_fd = (plus.value - minus.value) / (2.0 * h);
             let curvature_fd = (plus.score - minus.score) / (2.0 * h);
@@ -2991,10 +2820,10 @@ mod tests {
     #[test]
     fn curvature_score_root_below_its_rounding_floor_refuses_by_bracket_collapse() {
         let values = synth_cloud(3, 0.8, 80, 0.15, 0xC0A7_2247);
-        let (kappa_min, kappa_max, _) = response_kappa_bounds(values.view());
-        let start = response_curvature_criterion_jet(values.view(), 3, 0.0).expect("flat jet");
+        let (kappa_min, kappa_max, _) = response_kappa_bounds(values.view(), unit_weights(&values).view());
+        let start = response_curvature_criterion_jet(values.view(), unit_weights(&values).view(), 0.0).expect("flat jet");
         let root = curvature_score_root(
-            |kappa| response_curvature_criterion_jet(values.view(), 3, kappa),
+            |kappa| response_curvature_criterion_jet(values.view(), unit_weights(&values).view(), kappa),
             start.clone(),
             (kappa_min, kappa_max),
         )
@@ -3002,7 +2831,7 @@ mod tests {
         assert!(root.score.abs() <= root.score_band && root.curvature > 0.0);
 
         let zero_band = |kappa: f64| {
-            response_curvature_criterion_jet(values.view(), 3, kappa).map(|jet| {
+            response_curvature_criterion_jet(values.view(), unit_weights(&values).view(), kappa).map(|jet| {
                 CurvatureCriterionJet {
                     score_band: 0.0,
                     ..jet
@@ -3050,8 +2879,8 @@ mod tests {
         let mut k_hats = Vec::new();
         for (idx, &k_star) in k_stars.iter().enumerate() {
             let values = synth_cloud(dim, k_star, n, sigma, 0xC0FFEE ^ (idx as u64 + 1));
-            let (kmin, kmax, _rho) = response_kappa_bounds(values.view());
-            let fit = fit_response_curvature(values.view(), dim, 0.95)
+            let (kmin, kmax, _rho) = response_kappa_bounds(values.view(), unit_weights(&values).view());
+            let fit = fit_response_curvature(values.view(), None, 0.95)
                 .expect("response curvature fit");
             k_hats.push(fit.kappa_hat);
 
@@ -3101,7 +2930,7 @@ mod tests {
             // identical points so the only change is the global scale.
             let alpha = 1.5_f64;
             let scaled = values.mapv(|v| alpha * v);
-            let fit_scaled = fit_response_curvature(scaled.view(), dim, 0.95)
+            let fit_scaled = fit_response_curvature(scaled.view(), None, 0.95)
                 .expect("scaled response curvature fit");
             let expected = fit.kappa_hat / (alpha * alpha);
             // Tolerance scales with magnitude; the transform is exact in the
@@ -3127,10 +2956,10 @@ mod tests {
         // ambient-origin κ_min/conformal-term bug.
         let values = synth_cloud(dim, 0.6, n, sigma, 0xC0FFEE ^ 4);
         let fit =
-            fit_response_curvature(values.view(), dim, 0.95).expect("untranslated fit");
+            fit_response_curvature(values.view(), None, 0.95).expect("untranslated fit");
         let shifted = &values + 10.0;
         let fit_shifted =
-            fit_response_curvature(shifted.view(), dim, 0.95).expect("translated fit");
+            fit_response_curvature(shifted.view(), None, 0.95).expect("translated fit");
         assert!(
             (fit.kappa_hat - fit_shifted.kappa_hat).abs() <= 1.0e-9 * (1.0 + fit.kappa_hat.abs()),
             "κ̂ moved under pure translation: {} vs {}",
@@ -3161,8 +2990,8 @@ mod tests {
         let n = 400usize;
         for &k_star in &[-1.0_f64, 0.0, 0.8] {
             let values = synth_cloud(1, k_star, n, sigma, 0xD1 ^ (k_star.to_bits()));
-            let (kmin, kmax, _rho) = response_kappa_bounds(values.view());
-            let fit = fit_response_curvature(values.view(), 1, 0.95)
+            let (kmin, kmax, _rho) = response_kappa_bounds(values.view(), unit_weights(&values).view());
+            let fit = fit_response_curvature(values.view(), None, 0.95)
                 .expect("d=1 curvature fit");
             let span = kmax - kmin;
             assert!(
@@ -3205,20 +3034,20 @@ mod tests {
         // Exactly on / past the hyperbolic edge: 1 + κ‖y−μ‖² = 0 (or < 0).
         let kappa_edge = -1.0 / s2_max;
         assert!(
-            response_curvature_criterion(values.view(), 2, kappa_edge).is_err(),
+            response_curvature_criterion(values.view(), None, kappa_edge).is_err(),
             "criterion must reject the hyperbolic chart edge κ=−1/R²"
         );
         assert!(
-            response_curvature_criterion(values.view(), 2, 1.5 * kappa_edge).is_err(),
+            response_curvature_criterion(values.view(), None, 1.5 * kappa_edge).is_err(),
             "criterion must reject past the hyperbolic chart edge"
         );
         // Interior κ just inside the edge succeeds and is finite.
-        let (v, _) = response_curvature_criterion(values.view(), 2, 0.9 * kappa_edge)
+        let v = response_curvature_criterion(values.view(), None, 0.9 * kappa_edge)
             .expect("interior κ valid");
         assert!(v.is_finite());
         // Non-finite κ is rejected up front.
-        assert!(response_curvature_criterion(values.view(), 2, f64::NAN).is_err());
-        assert!(response_curvature_criterion(values.view(), 2, f64::INFINITY).is_err());
+        assert!(response_curvature_criterion(values.view(), None, f64::NAN).is_err());
+        assert!(response_curvature_criterion(values.view(), None, f64::INFINITY).is_err());
     }
 
     // ── Projection residual (distance to candidate manifold) ───────────────

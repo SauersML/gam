@@ -35,10 +35,21 @@
   - **Errors.** A check in the Python layer raises the same classes as the engine: `DataError` for
     the contents of a table, `FormulaError` for an argument, `SchemaMismatchError` for a table
     that does not fit the model. All are still `ValueError`.
+  - **Responses on a manifold.** The names are `sphere`, `simplex`, `spd`, `grassmann(k=)`,
+    `stiefel(k=)`, `poincare` and `constant_curvature`; `spherical`, `clr` and `alr` are gone, and
+    so are `response_coordinates=` and `response_reference=`, which let the answer depend on an
+    arbitrary choice of reference part. `fisher_rao_w=` takes matrices; a number per row is
+    `weights=`. The summary has `penalties` and `sigma2` in place of `shared_fit`, and
+    `gamfit.response_geometry` keeps `clr` and the two means.
   - `gamfit.kernels`, the Sinkhorn barycenter, is gone: nothing in gam uses one.
   - `fit_array` can fit a multinomial response.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and
     `survival_interval_at`, and no `failure_at`: that is `1 - survival_at(...)`.
+  - Fixed in fits with a response on a manifold: the residual variance and the degrees of freedom
+    counted the columns of the response instead of the directions it can move in, so `sigma2` was
+    too small by a third for directions in space; covariance matrices were compared entry by entry,
+    so a change of units changed the model; a curvature given in
+    `constant_curvature(...)` was replaced by an estimate; and the estimate ignored `weights`.
   - Fixed on the way: `Matern(centers=...)` in a fit pinned `nu` and `length_scale` at defaults of
     the Python class; the settings of a smooth with a factor `by=` reached only its first level;
     `te(z, x)` got the settings of its margins in the order of the table; `smooths=` was

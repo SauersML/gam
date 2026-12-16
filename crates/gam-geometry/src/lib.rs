@@ -27,8 +27,8 @@ pub use manifolds::{
 };
 pub use optimizer::{RiemannianObjective, RiemannianTrustRegion, TrustRegionTermination};
 pub use response_geometry::{
-    ResponseCurvatureFit, ResponseGeometryError, ResponseManifold, fit_response_curvature,
-    response_curvature_criterion,
+    ResponseCurvatureFit, ResponseGeometry, ResponseGeometryError, ResponseManifold, TangentFrame,
+    fit_response_curvature, response_curvature_criterion,
 };
 
 use ndarray::{Array1, ArrayView1};

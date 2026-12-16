@@ -195,7 +195,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(saved_model_kind, module)?)?;
     module.add_function(wrap_pyfunction!(write_saved_model_file, module)?)?;
     module.add_function(wrap_pyfunction!(is_multinomial_family_name, module)?)?;
-    module.add("RESPONSE_GEOMETRY_SCHEMA", RESPONSE_GEOMETRY_SCHEMA)?;
     module.add_function(wrap_pyfunction!(saved_model_class_traits, module)?)?;
     module.add_function(wrap_pyfunction!(extend_model_with_group, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula_json, module)?)?;
@@ -222,10 +221,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(stack_topologies_gaussian, module)?)?;
     module.add_function(wrap_pyfunction!(stacked_predictive_mean, module)?)?;
     module.add_function(wrap_pyfunction!(compare_models, module)?)?;
-    module.add_function(wrap_pyfunction!(fit_response_geometry_table, module)?)?;
-    module.add_function(wrap_pyfunction!(response_geometry_predict_table, module)?)?;
-    module.add_function(wrap_pyfunction!(response_geometry_summary, module)?)?;
-    module.add_function(wrap_pyfunction!(response_geometry_model_fields, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_weighted_ridge_batch, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit, module)?)?;

@@ -313,8 +313,6 @@ def fit(
     family: str = ...,
     response_geometry: str,
     response_columns: Sequence[str],
-    response_coordinates: str | None = ...,
-    response_reference: int | None = ...,
     fisher_rao_w: Any | None = ...,
     **options: Unpack[ScalarFitOptions],
 ) -> ResponseGeometryModel: ...
@@ -354,8 +352,6 @@ def fit(
     precision_hyperpriors: Any | None = None,
     response_geometry: str | None = None,
     response_columns: Sequence[str] | None = None,
-    response_coordinates: str | None = None,
-    response_reference: int | None = None,
     fisher_rao_w: Any | None = None,
     latents: Mapping[str, Any] | None = None,
     penalties: Sequence[Any] | None = None,
@@ -477,29 +473,19 @@ def fit(
         ``"gaussian-shift"`` or ``"hazard-multiplier"``. Corresponds to
         ``--frailty-kind``.
     response_geometry:
-        Optional manifold-valued response geometry. Use ``"spherical"`` for
-        unit-sphere responses, or ``"simplex"`` / ``"clr"`` / ``"alr"`` for
-        strictly positive compositional responses. Curved matrix/ball manifolds
-        are also fittable: ``"spd"`` (symmetric positive-definite cone),
-        ``"grassmann(k=..)"``, ``"stiefel(k=..)"``, ``"poincare"`` (fixed
-        curvature ``< 0``), and ``"constant_curvature"`` — the unified M_κ family
-        whose curvature κ̂ is ESTIMATED from the responses (not user-supplied) by
-        the REML/evidence outer loop, reporting κ̂ with a profile-likelihood CI,
-        the geometry verdict (spherical/flat/hyperbolic), and the Wilks flatness
-        test of κ = 0. The base point is the intrinsic Fréchet mean of the
-        training responses, not an extrinsic arithmetic mean.
+        The manifold a response with several columns lies on: ``"sphere"`` for unit vectors,
+        ``"simplex"`` for compositions, ``"spd"`` for covariance matrices,
+        ``"grassmann(k=2)"`` for subspaces and ``"stiefel(k=2)"`` for orthonormal frames of
+        ``k`` columns, ``"poincare"`` for the hyperbolic ball of curvature -1 or of the one
+        in ``"poincare(curvature=-0.5)"``, and ``"constant_curvature"`` for a chart whose
+        curvature is estimated. The model is a Gaussian one in the tangent space at the mean
+        of the responses. See ``docs/response-geometry.md``.
     response_columns:
-        Sequence of response component columns used when ``response_geometry``
-        is set. One scalar Gaussian GAM is fitted for each tangent coordinate.
-    response_coordinates:
-        Coordinate chart for simplex responses: ``"clr"`` (default) or
-        ``"alr"``. Spherical responses always use ambient tangent coordinates.
-    response_reference:
-        Reference component for ``"alr"`` coordinates (default: last column).
+        The columns of that response. Matrices are given row by row. The left side of the
+        formula is then only a label.
     fisher_rao_w:
-        The precision of the tangent coordinates of a ``response_geometry`` fit:
-        one weight per row, one ``(p, p)`` matrix for all rows, or ``(n, p, p)``
-        with one matrix per row. For a scalar response, use ``weights``.
+        The precision of that response's residuals: one ``(p, p)`` matrix for ``p`` response
+        columns, or ``(n, p, p)`` with one matrix per row.
     frailty_sd:
         Fixed frailty standard deviation. Omit to let latent hazard-multiplier
         models learn it. Corresponds to ``--frailty-sd``.
@@ -602,8 +588,6 @@ def fit(
     """
     geometry_options = {
         "response_columns": response_columns,
-        "response_coordinates": response_coordinates,
-        "response_reference": response_reference,
         "fisher_rao_w": fisher_rao_w,
     }
     if response_geometry is None:
@@ -663,8 +647,6 @@ def fit(
                 json.dumps(payload),
                 response_geometry,
                 list(response_columns),
-                response_coordinates,
-                response_reference,
                 fisher_rao_w,
             )
         )
@@ -763,8 +745,8 @@ def loads(model_bytes: bytes) -> LoadedModel:
     ...     model = gamfit.loads(fh.read())
     """
     kind = rust_module().saved_model_kind(model_bytes)
-    if kind == "response_geometry":
-        return ResponseGeometryModel(model_bytes)
+    if kind == "response-geometry":
+        return ResponseGeometryModel(rust_module()._ResponseGeometryModel(model_bytes))
     if kind == "multinomial":
         from ._model import MultinomialModel  # local import avoids cycle
 

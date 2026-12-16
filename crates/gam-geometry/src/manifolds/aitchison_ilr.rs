@@ -44,10 +44,7 @@ use super::simplex;
 /// reference part), or isometric log-ratio (`Ilr`, `(d-1)`-dim, the Helmert
 /// contrast chart that is Euclidean-isometric to Aitchison geometry).
 ///
-/// This mirrors [`simplex::SimplexCoord`] but adds `Ilr` and maps the bare
-/// label `"simplex"` to `Ilr` — the torch surface's default and reference-free
-/// isometric chart (the NumPy `_response_geometry` surface maps `"simplex"` to
-/// `Clr`; that historical convention is preserved on its own FFI).
+/// The bare label `"simplex"` is `Ilr`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LogRatioCoord {
     Clr,

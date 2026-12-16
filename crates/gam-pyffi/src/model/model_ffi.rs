@@ -827,9 +827,6 @@ fn student_t_parameters_from_model(model: PyRef<'_, PyFittedModel>) -> Option<(f
     }
 }
 
-/// Schema tag of the response-geometry saved-model container (#2114).
-pub(crate) const RESPONSE_GEOMETRY_SCHEMA: &str = gam_predict::response_geometry::RESPONSE_GEOMETRY_SCHEMA;
-
 /// Whether `family` names the multinomial-logit family, by the one engine
 /// predicate `fit_table` and the CLI route on. Python front ends that must
 /// choose before fitting (the sklearn classifier's binary/multi-class split)
@@ -841,36 +838,27 @@ fn is_multinomial_family_name(family: &str) -> bool {
 
 /// The kind of a saved gamfit model, read from its header. A document in the
 /// shared saved-model envelope (gam#3350) is named by its `kind` (`"gam"`,
-/// `"joint"`, ...), read without decoding the model it holds. The containers
-/// that predate the envelope are named by their own tags: the
-/// response-geometry container is `"response_geometry"`; the multinomial
-/// container is `"multinomial"`. Every other document, including bytes that
-/// are not JSON, is `"gam"`, whose loader refuses it by name.
+/// `"joint"`, ...), read without decoding the model it holds. The multinomial
+/// container predates the envelope and is named by its `model_class`. Every
+/// other document, including bytes that are not JSON, is `"gam"`, whose loader
+/// refuses it by name.
 #[pyfunction]
 fn saved_model_kind(model_bytes: Vec<u8>) -> String {
+    use gam::families::multinomial::MULTINOMIAL_MODEL_CLASS;
     if let Ok(header) = gam_model_api::saved_model::saved_model_header(&model_bytes)
         && let Some(kind) = header.kind
     {
         return kind;
     }
     #[derive(Deserialize)]
-    struct ContainerTags {
-        #[serde(default)]
-        schema: Option<String>,
-        #[serde(default)]
-        model_class: Option<String>,
+    struct Container {
+        model_class: String,
     }
-    let gam_kind = gam::inference::model::SAVED_MODEL_KIND.to_string();
-    let Ok(tags) = serde_json::from_slice::<ContainerTags>(&model_bytes) else {
-        return gam_kind;
-    };
-    if tags.schema.as_deref() == Some(RESPONSE_GEOMETRY_SCHEMA) {
-        return "response_geometry".to_string();
+    match serde_json::from_slice::<Container>(&model_bytes) {
+        Ok(container) if container.model_class == MULTINOMIAL_MODEL_CLASS => "multinomial",
+        _ => gam::inference::model::SAVED_MODEL_KIND,
     }
-    if tags.model_class.as_deref() == Some(gam::families::multinomial::MULTINOMIAL_MODEL_CLASS) {
-        return "multinomial".to_string();
-    }
-    gam_kind
+    .to_string()
 }
 
 /// Write a saved gamfit model's bytes to `path` through the one saved-model
@@ -1546,131 +1534,6 @@ fn compare_models(
             .map_err(|err| format!("failed to serialize model comparison: {err}"))
     })?;
     json_value_to_py(py, &comparison)
-}
-
-/// The typed Python exception for a response-geometry failure: an unusable request is a
-/// `ValueError`, the template fit keeps its workflow class, and the joint REML keeps its
-/// engine class with its resume evidence.
-fn response_geometry_error_to_pyerr(
-    py: Python<'_>,
-    error: gam_predict::response_geometry::ResponseGeometryError,
-) -> PyErr {
-    match error {
-        gam_predict::response_geometry::ResponseGeometryError::Invalid(message) => {
-            py_value_error(message)
-        }
-        gam_predict::response_geometry::ResponseGeometryError::Fit(workflow) => {
-            workflow_error_to_pyerr(py, workflow)
-        }
-        gam_predict::response_geometry::ResponseGeometryError::Engine(engine) => {
-            estimation_error_to_pyerr(engine)
-        }
-    }
-}
-
-/// Fit a response-geometry GAM (`gam_predict::response_geometry`) and return its saved
-/// container.
-#[pyfunction(signature = (
-    headers,
-    rows,
-    formula,
-    config_json,
-    geometry,
-    response_columns,
-    coordinates = None,
-    reference = None,
-    fisher_rao_w = None
-))]
-fn fit_response_geometry_table<'py>(
-    py: Python<'py>,
-    headers: Vec<String>,
-    rows: PyRef<'py, PyEncodedTable>,
-    formula: String,
-    config_json: String,
-    geometry: String,
-    response_columns: Vec<String>,
-    coordinates: Option<String>,
-    reference: Option<isize>,
-    fisher_rao_w: Option<Numbers>,
-) -> PyResult<Py<PyBytes>> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let dataset = rows.dataset.clone();
-    let request = gam_predict::response_geometry::ResponseGeometryRequest {
-        geometry,
-        response_columns,
-        coordinates,
-        reference: reference.unwrap_or(-1),
-        fisher_rao_w: fisher_rao_w.map(Numbers::array),
-    };
-    let bytes = detach_typed_py_result(
-        py,
-        "fit_response_geometry_table",
-        move || {
-            let model = gam_predict::response_geometry::fit_response_geometry(
-                &dataset,
-                &formula,
-                &request,
-                Some(&config_json),
-            )?;
-            model
-                .to_saved_bytes()
-                .map_err(gam_predict::response_geometry::ResponseGeometryError::Invalid)
-        },
-        response_geometry_error_to_pyerr,
-    )?;
-    Ok(PyBytes::new(py, &bytes).unbind())
-}
-
-fn load_response_geometry_model(
-    model_bytes: &[u8],
-) -> PyResult<gam_predict::response_geometry::ResponseGeometryModel> {
-    gam_predict::response_geometry::ResponseGeometryModel::from_saved_bytes(model_bytes)
-        .map_err(py_value_error)
-}
-
-/// `(response, tangent)` of a saved response-geometry model at the rows of a table,
-/// projected onto its template's schema first.
-#[pyfunction]
-fn response_geometry_predict_table<'py>(
-    py: Python<'py>,
-    model_bytes: Vec<u8>,
-    headers: Vec<String>,
-    rows: PyRef<'py, PyEncodedTable>,
-) -> PyResult<(Py<PyArray2<f64>>, Py<PyArray2<f64>>)> {
-    rows.require_headers(&headers).map_err(py_value_error)?;
-    let model = load_response_geometry_model(&model_bytes)?;
-    let source = rows.dataset.clone();
-    let (response, tangent) = detach_predict_result(py, "response_geometry_predict_table", move || {
-        let dataset = dataset_with_model_schema_from_encoded(model.template(), &source)?;
-        Ok(model.predict(dataset)?)
-    })?;
-    Ok((response.into_pyarray(py).unbind(), tangent.into_pyarray(py).unbind()))
-}
-
-/// The summary of a saved response-geometry model.
-#[pyfunction]
-fn response_geometry_summary(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyObject> {
-    let model = load_response_geometry_model(&model_bytes)?;
-    let summary = model.summary().map_err(py_value_error)?;
-    json_value_to_py(py, &summary)
-}
-
-/// The fields a saved response-geometry model exposes: geometry, response columns, chart,
-/// base point, tangent dimension, training table kind and curvature estimand.
-#[pyfunction]
-fn response_geometry_model_fields(py: Python<'_>, model_bytes: Vec<u8>) -> PyResult<PyObject> {
-    let model = load_response_geometry_model(&model_bytes)?;
-    let fields = serde_json::json!({
-        "response_geometry": model.response_geometry,
-        "response_columns": model.response_columns,
-        "base_point": model.base_point.to_vec(),
-        "coordinates": model.coordinates,
-        "reference": model.reference,
-        "training_table_kind": model.training_table_kind,
-        "tangent_dimension": model.tangent_dimension(),
-        "curvature": model.curvature,
-    });
-    json_value_to_py(py, &fields)
 }
 
 #[cfg(test)]

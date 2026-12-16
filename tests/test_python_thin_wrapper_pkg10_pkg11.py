@@ -5,9 +5,9 @@ now decided by one Rust function shared with the CLI and the formula front
 door:
 
 * The multinomial alias set lived in a Python ``set`` literal next to a second
-  copy in Rust, and the Python branch dropped ``fisher_rao_w`` silently. The
-  single Rust predicate now routes every spelling and refuses what the
-  multinomial driver cannot honour.
+  copy in Rust. The single Rust predicate now routes every spelling and refuses
+  what the multinomial driver cannot honour. ``fisher_rao_w``, which the Python
+  branch dropped silently, is refused without a ``response_geometry``.
 * Python computed the classification panel's null prevalence and clipped
   ``predict_proba``; the Rust panel owns the null model and the posterior mean
   is returned as fitted.
@@ -71,10 +71,12 @@ def test_every_multinomial_spelling_reaches_the_vector_driver(family: str) -> No
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-9)
 
 
-def test_multinomial_refuses_fisher_rao_weights_instead_of_dropping_them() -> None:
+@pytest.mark.parametrize("family", ["softmax", "gaussian"])
+def test_fisher_rao_w_needs_a_response_geometry(family: str) -> None:
     data = _three_class_table()
-    with pytest.raises(Exception, match="fisher_rao_w"):
-        gamfit.fit(data, "y ~ x", family="softmax", fisher_rao_w=np.ones(len(data["x"])))
+    formula = "y ~ x" if family == "softmax" else "x ~ 1"
+    with pytest.raises(gamfit.errors.FormulaError, match="fisher_rao_w needs response_geometry"):
+        gamfit.fit(data, formula, family=family, fisher_rao_w=np.eye(2))
 
 
 def test_multinomial_refuses_warm_start_from() -> None:

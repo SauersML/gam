@@ -2,69 +2,51 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 from ._binding import rust_module
 from ._tables import normalize_table, restore_output_table
 
+if TYPE_CHECKING:
+    from ._rust import _ResponseGeometryModel
+
 
 @dataclass(frozen=True, slots=True)
 class ResponseGeometryModel:
-    """A fitted response-geometry GAM.
+    """A GAM whose response lies on a manifold, from ``fit(..., response_geometry=...)``.
 
-    The tangent coordinates are fitted jointly as one vector-valued Gaussian GAM
-    through the general multi-penalty REML solver, with **one smoothing
-    parameter per smooth shared across every coordinate** (the penalty is
-    ``Sᵇ ⊗ I_D`` with a single λ_b) and a single pooled isotropic residual
-    variance, which makes the fit frame-equivariant. An optional Fisher-Rao
-    precision metric couples the coordinate residuals on top of the shared
-    smoothing. Fitting, prediction, the summary and persistence are the Rust
-    ``gam_predict::response_geometry`` owner; this object holds its saved bytes.
+    The responses are taken to the tangent space at a base point and fitted there together,
+    with one smoothing parameter per penalty for all directions. So the fit does not depend on
+    the axes the response is written in. Predictions go back to the manifold.
     """
 
-    _model_bytes: bytes
-
-    def _fields(self) -> dict[str, Any]:
-        return dict(rust_module().response_geometry_model_fields(self._model_bytes))
+    _native: _ResponseGeometryModel
 
     @property
     def response_geometry(self) -> str:
-        return str(self._fields()["response_geometry"])
+        """The geometry with its parameter, such as ``"stiefel(k=2)"``."""
+        return str(self.summary()["response_geometry"])
 
     @property
     def response_columns(self) -> tuple[str, ...]:
-        return tuple(self._fields()["response_columns"])
+        return tuple(self.summary()["response_columns"])
 
     @property
-    def base_point(self) -> Any:
-        return np.asarray(self._fields()["base_point"], dtype=float)
-
-    @property
-    def coordinates(self) -> str:
-        return str(self._fields()["coordinates"])
-
-    @property
-    def reference(self) -> int:
-        return int(self._fields()["reference"])
-
-    @property
-    def training_table_kind(self) -> str:
-        return str(self._fields()["training_table_kind"])
-
-    @property
-    def tangent_dimension(self) -> int:
-        return int(self._fields()["tangent_dimension"])
+    def base_point(self) -> NDArray[np.float64]:
+        """The point whose tangent space the model is fitted in."""
+        return np.asarray(self.summary()["base_point"])
 
     @property
     def curvature(self) -> dict[str, Any] | None:
-        """κ̂ with its profile CI, verdict and flatness test; ``None`` off a
-        constant-curvature geometry."""
-        curvature = self._fields()["curvature"]
-        return None if curvature is None else dict(curvature)
+        """The estimated curvature with its interval, verdict and test of flatness, for
+        ``response_geometry="constant_curvature"``; otherwise ``None``."""
+        curvature: dict[str, Any] | None = self.summary()["curvature"]
+        return curvature
 
     def predict(
         self,
@@ -73,39 +55,37 @@ class ResponseGeometryModel:
         return_type: str | None = None,
         include_tangent: bool = False,
     ) -> Any:
+        """The predicted response at the rows of ``data``, one column per response column.
+
+        ``include_tangent`` adds the prediction in the tangent space at ``base_point`` as
+        ``tangent_0``, ``tangent_1``, ...
+        """
         headers, rows, input_kind = normalize_table(data)
-        response, tangent = rust_module().response_geometry_predict_table(
-            self._model_bytes, headers, rows
-        )
-        out: dict[str, list[Any]] = {
-            name: response[:, idx].tolist()
-            for idx, name in enumerate(self.response_columns)
-        }
+        response, tangent = self._native.predict(headers, rows)
+        out: dict[str, list[float]] = dict(zip(self.response_columns, response.T.tolist()))
         if include_tangent:
-            for idx in range(tangent.shape[1]):
-                out[f"tangent_{idx}"] = tangent[:, idx].tolist()
+            out |= {f"tangent_{index}": column for index, column in enumerate(tangent.T.tolist())}
         return restore_output_table(
             out,
             requested=return_type,
             input_kind=input_kind,
-            training_kind=self.training_table_kind,
+            training_kind=self._native.training_table_kind,
         )
 
     def summary(self) -> dict[str, Any]:
-        return dict(rust_module().response_geometry_summary(self._model_bytes))
+        """The fit in plain values.
 
-    def to_dict(self) -> dict[str, Any]:
-        """The saved container as a JSON-compatible mapping."""
-        return dict(json.loads(self._model_bytes))
+        ``sigma2`` is the variance of the residuals per direction of the tangent space, in
+        squared distance on the manifold. ``penalties`` lists each penalty's ``term``,
+        ``lambda`` and ``edf``, its effective degrees of freedom over all directions.
+        """
+        return dict(self._native.summary())
 
     def dumps(self) -> bytes:
-        """Return the serialized response-geometry model."""
-        return bytes(self._model_bytes)
+        """The saved model as bytes, for :func:`gamfit.loads`."""
+        return self._native.saved()
 
-    def save(self, path: Any) -> None:
-        """Serialise the fitted response-geometry model to ``path``.
-
-        Mirrors :meth:`Model.save`, atomic and durable alike; the resulting
-        file round-trips through :func:`gamfit.load`.
-        """
-        rust_module().write_saved_model_file(path, self._model_bytes)
+    def save(self, path: str | Path) -> None:
+        """Write the model to ``path``, for :func:`gamfit.load`. A save that fails leaves the
+        file as it was."""
+        rust_module().write_saved_model_file(path, self.dumps())

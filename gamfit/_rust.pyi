@@ -46,7 +46,6 @@ __all__ = [
     "PirlsConvergenceError",
     "PredictInputError",
     "PredictionError",
-    "RESPONSE_GEOMETRY_SCHEMA",
     "RemlConvergenceError",
     "SchemaMismatchError",
     "_BatchedGaussianRemlState",
@@ -60,11 +59,11 @@ __all__ = [
     "_GaussianRemlState",
     "_JointEventModel",
     "_Manifold",
+    "_ResponseGeometryModel",
     "__doc__",
     "__version__",
     "affine_design_array",
     "affine_design_table",
-    "alr",
     "analytic_penalty_hvp",
     "analytic_penalty_value_grad",
     "auc_from_predictions",
@@ -73,7 +72,6 @@ __all__ = [
     "build_info",
     "check_payload_from_model",
     "classification_metrics",
-    "closure",
     "clr",
     "coefficient_state_json",
     "compare_models",
@@ -143,9 +141,6 @@ __all__ = [
     "report_html",
     "residuals_table",
     "response_column_name",
-    "response_geometry_model_fields",
-    "response_geometry_predict_table",
-    "response_geometry_summary",
     "sample_table",
     "saved_model_class_traits",
     "saved_model_kind",
@@ -176,7 +171,6 @@ __all__ = [
     "write_survival_csv",
 ]
 
-RESPONSE_GEOMETRY_SCHEMA: str
 __version__: str
 
 class GamfitError(Exception): ...
@@ -387,11 +381,19 @@ class _Manifold:
     def log(self, starts: NDArray[np.float64], ends: NDArray[np.float64]) -> NDArray[np.float64]: ...
     def metric(self, points: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
+@final
+class _ResponseGeometryModel:
+    def __new__(cls, saved: Sequence[int]) -> _ResponseGeometryModel: ...
+    def __reduce__(self) -> tuple[type, tuple[bytes]]: ...
+    def predict(self, headers: Sequence[str], rows: _EncodedTable) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+    def saved(self) -> bytes: ...
+    def summary(self) -> Any: ...
+    @property
+    def training_table_kind(self) -> str: ...
+
 def affine_design_array(model: _FittedModel, x: ArrayLike) -> dict[Any, Any]: ...
 
 def affine_design_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> dict[Any, Any]: ...
-
-def alr(values: ArrayLike, reference: int) -> Any: ...
 
 def analytic_penalty_hvp(latents_json: str, penalties_json: str, target: NDArray[np.float64], v: NDArray[np.float64]) -> NDArray[np.float64]: ...
 
@@ -408,8 +410,6 @@ def build_info() -> dict[Any, Any]: ...
 def check_payload_from_model(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable) -> Any: ...
 
 def classification_metrics(observed: Sequence[float], predicted_mean: Sequence[float], null_mean: float | None = ...) -> dict[Any, Any]: ...
-
-def closure(values: ArrayLike) -> Any: ...
 
 def clr(values: ArrayLike) -> Any: ...
 
@@ -455,7 +455,7 @@ def fit_event_history(declared_marks: Sequence[tuple[str, str]] | None, covariat
 
 def fit_joint_event_model(declared_marks: Sequence[tuple[str, str]] | None, subject_ids: Sequence[str], entry: Sequence[float], exit: Sequence[float], event_subject: Sequence[str], event_time: Sequence[float], event_marks: Sequence[str]) -> _JointEventModel: ...
 
-def fit_response_geometry_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str, geometry: str, response_columns: Sequence[str], coordinates: str | None = ..., reference: int | None = ..., fisher_rao_w: ArrayLike | None = ...) -> bytes: ...
+def fit_response_geometry_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str, geometry: str, response_columns: Sequence[str], fisher_rao_w: ArrayLike | None = ...) -> _ResponseGeometryModel: ...
 
 def fit_table(headers: Sequence[str], rows: _EncodedTable, formula: str, config_json: str, warm_start_model: Sequence[int] | None = ...) -> bytes: ...
 
@@ -548,12 +548,6 @@ def report_html(model: _FittedModel) -> str: ...
 def residuals_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, kind: str) -> NDArray[np.float64]: ...
 
 def response_column_name(formula: str) -> str | None: ...
-
-def response_geometry_model_fields(model_bytes: Sequence[int]) -> Any: ...
-
-def response_geometry_predict_table(model_bytes: Sequence[int], headers: Sequence[str], rows: _EncodedTable) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-
-def response_geometry_summary(model_bytes: Sequence[int]) -> Any: ...
 
 def sample_table(model: _FittedModel, headers: Sequence[str], rows: _EncodedTable, samples: int | None, seed: int | None) -> dict[Any, Any]: ...
 

@@ -68,8 +68,7 @@ The formula front doors are `fit`, `fit_array` and `validate_formula`. The compl
 `baseline_makeham`, `z_column`, `link`, `slope_formula`, `frailty_kind`,
 `frailty_sd`, `hazard_loading`, `scale_dimensions`, `firth`, `noise_formula`,
 `noise_offset`, `flexible_link`, `warm_start_from`, `precision_hyperpriors`,
-`response_geometry`, `response_columns`, `response_coordinates`,
-`response_reference`, `fisher_rao_w`, `latents`, `penalties`, `smooths`, and
+`response_geometry`, `response_columns`, `fisher_rao_w`, `latents`, `penalties`, `smooths`, and
 `config`.
 
 The fitted `Model` public workflow methods/properties are `predict`,

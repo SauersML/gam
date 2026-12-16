@@ -16,6 +16,7 @@ gam-geometry = { path = "../gam-geometry", version = "=0.3.157" }
 gam-inference = { path = "../gam-inference", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
+gam-model-api = { path = "../gam-model-api", version = "=0.3.157" }
 gam-model-kernels = { path = "../gam-model-kernels", version = "=0.3.157" }
 gam-models = { path = "../gam-models", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }

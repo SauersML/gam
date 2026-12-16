@@ -415,7 +415,7 @@ functions.
 
 Manifold-valued responses. `ResponseGeometryModel` fits GAMs for
 responses that live on a manifold, mapped to a tangent space at the
-Fréchet mean: the sphere, the simplex (`clr` / `alr`), the cone of SPD
+Fréchet mean: the sphere, the simplex, the cone of SPD
 matrices, the Grassmann and Stiefel manifolds, and the hyperbolic
 (Poincaré) ball. A constant-curvature family estimates the curvature from
 the responses:

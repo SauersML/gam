@@ -1,4 +1,4 @@
-use ndarray::{Array2, ArrayView1, ArrayView2};
+use ndarray::{Array2, ArrayView1, ArrayView2, Axis};
 
 use crate::normalize_weights;
 
@@ -82,26 +82,6 @@ pub fn simplex_frechet_mean(
         *value /= total;
     }
     Ok(out)
-}
-
-/// Coordinate system for simplex (Aitchison) log/exp maps: centered log-ratio
-/// (`Clr`, `d`-dim, sum-zero) or additive log-ratio (`Alr`, `(d-1)`-dim relative
-/// to a reference part).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SimplexCoord {
-    Clr,
-    Alr,
-}
-
-/// Parse a simplex coordinate label. `"simplex"`/`"clr"` → CLR, `"alr"` → ALR.
-pub fn parse_simplex_coord(coordinates: &str) -> Result<SimplexCoord, String> {
-    match coordinates.to_ascii_lowercase().as_str() {
-        "simplex" | "clr" => Ok(SimplexCoord::Clr),
-        "alr" => Ok(SimplexCoord::Alr),
-        other => Err(format!(
-            "simplex coordinates must be 'clr' or 'alr'; got {other:?}"
-        )),
-    }
 }
 
 /// Wrap a (possibly negative) reference index into `0..d`.
@@ -200,142 +180,48 @@ pub fn inverse_alr(coords: ArrayView2<'_, f64>, reference: isize) -> Result<Arra
     Ok(out)
 }
 
-/// Riemannian log map at an intrinsic simplex base point, expressed in the
-/// chosen coordinate system: the difference of the values' and base's CLR/ALR
-/// coordinates.
+/// The logarithm at `base` in Aitchison geometry, as centred log-ratios.
 pub fn simplex_log_map(
     values: ArrayView2<'_, f64>,
     base: ArrayView1<'_, f64>,
-    coord: SimplexCoord,
-    reference: isize,
 ) -> Result<Array2<f64>, String> {
-    let base2 = Array2::from_shape_fn((1, base.len()), |(_, j)| base[j]);
-    validate_simplex_array(values)?;
-    validate_simplex_array(base2.view())?;
     if values.ncols() != base.len() {
         return Err("simplex values and base point have different dimensions".to_string());
     }
-    match coord {
-        SimplexCoord::Clr => {
-            let values_clr = clr(values)?;
-            let base_clr = clr(base2.view())?;
-            let (n, d) = values_clr.dim();
-            let mut out = Array2::<f64>::zeros((n, d));
-            for row in 0..n {
-                for col in 0..d {
-                    out[[row, col]] = values_clr[[row, col]] - base_clr[[0, col]];
-                }
-            }
-            Ok(out)
-        }
-        SimplexCoord::Alr => {
-            let values_alr = alr(values, reference)?;
-            let base_alr = alr(base2.view(), reference)?;
-            let (n, dm1) = values_alr.dim();
-            let mut out = Array2::<f64>::zeros((n, dm1));
-            for row in 0..n {
-                for col in 0..dm1 {
-                    out[[row, col]] = values_alr[[row, col]] - base_alr[[0, col]];
-                }
-            }
-            Ok(out)
-        }
-    }
+    Ok(clr(values)? - &clr(base.insert_axis(Axis(0)))?)
 }
 
-/// Riemannian exp map from tangent coordinates back to the simplex at `base`,
-/// inverting [`simplex_log_map`] for the matching coordinate system.
+/// The composition each row of centred log-ratios `tangent` leads to from `base`, the
+/// inverse of [`simplex_log_map`].
 pub fn simplex_exp_map(
     tangent: ArrayView2<'_, f64>,
     base: ArrayView1<'_, f64>,
-    coord: SimplexCoord,
-    reference: isize,
 ) -> Result<Array2<f64>, String> {
-    let base2 = Array2::from_shape_fn((1, base.len()), |(_, j)| base[j]);
-    validate_simplex_array(base2.view())?;
-    require_positive(base2.view(), "simplex exp map")?;
-    let d = base.len();
+    let base_row = base.insert_axis(Axis(0));
+    validate_simplex_array(base_row)?;
+    require_positive(base_row, "simplex exp map")?;
+    if tangent.ncols() != base.len() {
+        return Err("CLR tangent dimension must equal simplex dimension".to_string());
+    }
     if let Some(((row, col), value)) = tangent.indexed_iter().find(|(_, v)| !v.is_finite()) {
         return Err(format!(
             "simplex exp map tangent must contain only finite values; got {value} at ({row}, {col})"
         ));
     }
-    match coord {
-        SimplexCoord::Clr => {
-            if tangent.ncols() != d {
-                return Err("CLR tangent dimension must equal simplex dimension".to_string());
-            }
-            let n = tangent.nrows();
-            let mut out = Array2::<f64>::zeros((n, d));
-            for row in 0..n {
-                let mut max_v = f64::NEG_INFINITY;
-                for col in 0..d {
-                    let lg = base[col].ln() + tangent[[row, col]];
-                    out[[row, col]] = lg;
-                    if lg > max_v {
-                        max_v = lg;
-                    }
-                }
-                let mut total = 0.0_f64;
-                for col in 0..d {
-                    let e = (out[[row, col]] - max_v).exp();
-                    out[[row, col]] = e;
-                    total += e;
-                }
-                for col in 0..d {
-                    out[[row, col]] /= total;
-                }
-            }
-            Ok(out)
-        }
-        SimplexCoord::Alr => {
-            if tangent.ncols() + 1 != d {
-                return Err("ALR tangent dimension must be simplex dimension minus one".to_string());
-            }
-            let base_alr = alr(base2.view(), reference)?;
-            let n = tangent.nrows();
-            let dm1 = d - 1;
-            let mut shifted = Array2::<f64>::zeros((n, dm1));
-            for row in 0..n {
-                for col in 0..dm1 {
-                    shifted[[row, col]] = base_alr[[0, col]] + tangent[[row, col]];
-                }
-            }
-            inverse_alr(shifted.view(), reference)
-        }
+    let mut out = &tangent + &base_row.mapv(f64::ln);
+    for mut row in out.rows_mut() {
+        let largest = row.fold(f64::NEG_INFINITY, |largest, &value| largest.max(value));
+        row.mapv_inplace(|value| (value - largest).exp());
+        let total = row.sum();
+        row /= total;
     }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::{Array1, array};
-
-    // ── parse_simplex_coord ───────────────────────────────────────────────────
-
-    #[test]
-    fn parse_simplex_coord_simplex_and_clr_map_to_clr() {
-        assert_eq!(parse_simplex_coord("simplex").unwrap(), SimplexCoord::Clr);
-        assert_eq!(parse_simplex_coord("clr").unwrap(), SimplexCoord::Clr);
-    }
-
-    #[test]
-    fn parse_simplex_coord_alr_maps_to_alr() {
-        assert_eq!(parse_simplex_coord("alr").unwrap(), SimplexCoord::Alr);
-    }
-
-    #[test]
-    fn parse_simplex_coord_case_insensitive() {
-        assert_eq!(parse_simplex_coord("CLR").unwrap(), SimplexCoord::Clr);
-        assert_eq!(parse_simplex_coord("ALR").unwrap(), SimplexCoord::Alr);
-        assert_eq!(parse_simplex_coord("Simplex").unwrap(), SimplexCoord::Clr);
-    }
-
-    #[test]
-    fn parse_simplex_coord_unknown_is_error() {
-        assert!(parse_simplex_coord("pca").is_err());
-        assert!(parse_simplex_coord("").is_err());
-    }
 
     // ── validate_simplex_array ────────────────────────────────────────────────
 
@@ -434,12 +320,10 @@ mod tests {
     fn simplex_log_exp_uses_logarithmic_base_without_closure_underflow() {
         let base = array![1.0e-300_f64, 1.0e300];
         let point = array![[0.5_f64, 0.5]];
-        for coord in [SimplexCoord::Clr, SimplexCoord::Alr] {
-            let tangent = simplex_log_map(point.view(), base.view(), coord, 1).unwrap();
-            let recovered = simplex_exp_map(tangent.view(), base.view(), coord, 1).unwrap();
-            assert!((recovered[[0, 0]] - 0.5).abs() < 1.0e-13);
-            assert!((recovered[[0, 1]] - 0.5).abs() < 1.0e-13);
-        }
+        let tangent = simplex_log_map(point.view(), base.view()).unwrap();
+        let recovered = simplex_exp_map(tangent.view(), base.view()).unwrap();
+        assert!((recovered[[0, 0]] - 0.5).abs() < 1.0e-13);
+        assert!((recovered[[0, 1]] - 0.5).abs() < 1.0e-13);
     }
 
     #[test]
@@ -525,7 +409,7 @@ mod tests {
     fn clr_exp_map_interior_base_lands_in_open_simplex() {
         let base: Array1<f64> = array![0.2, 0.5, 0.3];
         let tangent = array![[0.4_f64, -0.1, -0.3]];
-        let out = simplex_exp_map(tangent.view(), base.view(), SimplexCoord::Clr, 0)
+        let out = simplex_exp_map(tangent.view(), base.view())
             .expect("interior base with finite tangent must succeed");
         let sum: f64 = out.row(0).sum();
         assert!((sum - 1.0).abs() < 1e-12, "components must sum to one");
@@ -540,7 +424,7 @@ mod tests {
     fn clr_exp_map_boundary_base_errors() {
         let base: Array1<f64> = array![1.0, 0.0, 0.0];
         let tangent = array![[0.1_f64, -0.05, -0.05]];
-        let err = simplex_exp_map(tangent.view(), base.view(), SimplexCoord::Clr, 0)
+        let err = simplex_exp_map(tangent.view(), base.view())
             .expect_err("boundary base must be rejected, not yield NaN");
         assert!(
             err.contains("strictly positive"),
@@ -549,23 +433,17 @@ mod tests {
     }
 
     /// CLR exp map handed a non-finite tangent at a valid interior base must
-    /// error rather than silently produce NaN components. The ALR branch already
-    /// rejects such input; this enforces the same for CLR.
+    /// error rather than silently produce NaN components.
     #[test]
     fn clr_exp_map_nonfinite_tangent_errors() {
         let base: Array1<f64> = array![0.25, 0.45, 0.30];
         let tangent = array![[f64::INFINITY, 0.0_f64, 0.0]];
-        let err = simplex_exp_map(tangent.view(), base.view(), SimplexCoord::Clr, 0)
+        let err = simplex_exp_map(tangent.view(), base.view())
             .expect_err("non-finite CLR tangent must be rejected, not yield NaN");
         assert!(
             err.contains("finite"),
             "error must explain the finiteness requirement; got {err}"
         );
-
-        // The ALR analogue must keep erroring as well.
-        let alr_tangent = array![[f64::INFINITY, 0.0_f64]];
-        simplex_exp_map(alr_tangent.view(), base.view(), SimplexCoord::Alr, 0)
-            .expect_err("non-finite ALR tangent must be rejected");
     }
 
     /// CLR log map followed by exp map at the same interior base recovers the
@@ -574,9 +452,9 @@ mod tests {
     fn clr_log_exp_round_trip_recovers_interior_point() {
         let base: Array1<f64> = array![0.25, 0.45, 0.30];
         let point = array![[0.1_f64, 0.6, 0.3]];
-        let tangent = simplex_log_map(point.view(), base.view(), SimplexCoord::Clr, 0)
+        let tangent = simplex_log_map(point.view(), base.view())
             .expect("log map at interior base must succeed");
-        let recovered = simplex_exp_map(tangent.view(), base.view(), SimplexCoord::Clr, 0)
+        let recovered = simplex_exp_map(tangent.view(), base.view())
             .expect("exp map at interior base must succeed");
         for col in 0..3 {
             assert!(

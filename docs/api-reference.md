@@ -608,16 +608,6 @@ the extra when matplotlib is missing.
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.response_geometry.alr
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.response_geometry.closure
-    options:
-      show_root_heading: true
-      heading_level: 3
-
 ::: gamfit.response_geometry.simplex_frechet_mean
     options:
       show_root_heading: true

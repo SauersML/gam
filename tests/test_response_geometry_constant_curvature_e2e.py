@@ -43,7 +43,25 @@ pd = pytest.importorskip("pandas")
 pytest.importorskip("gamfit._rust")
 
 import gamfit
-from gamfit._response_geometry import geometry_exp_map
+
+
+def _exp(kappa: float, base: Any, tangents: Any) -> Any:
+    """The exponential map of the stereographic chart, by its textbook formula: the Moebius
+    sum of ``base`` and the image of the tangent at the origin."""
+    norms = np.linalg.norm(tangents, axis=1, keepdims=True)
+    half = norms / (1.0 + kappa * base @ base)
+    root = math.sqrt(abs(kappa))
+    if kappa > 0.0:
+        half = np.tan(root * half) / root
+    elif kappa < 0.0:
+        half = np.tanh(root * half) / root
+    step = half * tangents / norms
+    inner = step @ base[:, None]
+    squares = (step * step).sum(axis=1, keepdims=True)
+    numerator = (1.0 - 2.0 * kappa * inner - kappa * squares) * base + (
+        1.0 + kappa * base @ base
+    ) * step
+    return numerator / (1.0 - 2.0 * kappa * inner + kappa**2 * (base @ base) * squares)
 
 
 def _constant_curvature_dataset(
@@ -54,8 +72,6 @@ def _constant_curvature_dataset(
     A scalar predictor ``x ∈ [-1, 1]`` drives a smooth tangent field ``t(x)`` at a
     fixed base point; the response is ``exp_base(t(x)) + tiny noise``. The tangents
     are kept small so √|κ⋆|·‖t‖ stays well inside the chart for every κ⋆ tested.
-    The exp map is the Rust-owned `ConstantCurvature` exponential, so the truth
-    lives on exactly the geometry the fitter will try to recover.
     """
     rng = np.random.default_rng(seed)
     x = np.sort(rng.uniform(-1.0, 1.0, n))
@@ -71,9 +87,7 @@ def _constant_curvature_dataset(
         tangent[:, 2] = amp * np.tanh(2.0 * x)
     for j in range(3, dim):
         tangent[:, j] = amp * np.cos((j + 1) * x)
-    geometry = f"constant_curvature(dim={dim},kappa={kappa_star!r})"
-    y = geometry_exp_map(tangent, geometry=geometry, base=base)
-    y = np.asarray(y, dtype=float)
+    y = _exp(kappa_star, base, tangent)
     y = y + 0.01 * rng.standard_normal(y.shape)
     cols = {f"y{j}": y[:, j] for j in range(dim)}
     cols["x"] = x
