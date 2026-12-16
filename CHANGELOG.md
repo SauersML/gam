@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **One routine now evaluates every spline of one covariate, which corrects three results.** A cyclic
+  smooth fitted on data too large to hold its design in memory predicted a shifted curve. A knot
+  repeated at the right end of the data gave zeros there. A latent tensor smooth was flat outside
+  its range while its slope was not. A covariate with a single value is now refused.
+
 - **A measure-jet smooth starts from the right range** (gam#4586). The range screen's derivative was
   wrong wherever its basis drops or damps a direction: -335 where the slope is 1.75. The screen also
   threw away the lowest range it had visited when no search could certify it. On five test curves
