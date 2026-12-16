@@ -95,11 +95,11 @@ fn cyclic_penalty_ignores_constants_at_every_size() {
     }
 }
 
-/// Cubic basis with eight inner knots, evaluated at both ends of [0, 1].
+/// Cubic basis with eight inner knots on [0, 1], and its values at both ends.
 fn at_ends(
     left: BSplineEndpointBoundaryCondition,
     right: BSplineEndpointBoundaryCondition,
-) -> BasisBuildResult {
+) -> (BasisBuildResult, Array2<f64>) {
     let spec = BSplineBasisSpec {
         degree: 3,
         penalty_order: 2,
@@ -112,7 +112,11 @@ fn at_ends(
         boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions { left, right },
     };
-    build_bspline_basis_1d(array![0.0, 1.0].view(), &spec).expect("the basis builds")
+    // The basis never has more functions than distinct points.
+    let x = Array1::linspace(0.0, 1.0, 31);
+    let built = build_bspline_basis_1d(x.view(), &spec).expect("the basis builds");
+    let ends = built.design.to_dense().select(Axis(0), &[0, 30]);
+    (built, ends)
 }
 
 /// A clamped end has slope zero; an anchored one also has value zero.
@@ -124,11 +128,10 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
         Clamped => 1,
         Anchored { .. } => 2,
     };
-    let free = at_ends(Free, Free).design.ncols();
+    let free = at_ends(Free, Free).1.ncols();
     for left in conditions {
         for right in conditions {
-            let built = at_ends(left, right);
-            let design = built.design.to_dense();
+            let (built, design) = at_ends(left, right);
             let removed = constraints(left) + constraints(right);
             assert_eq!(design.ncols() + removed, free, "{left:?}, {right:?}");
             let BasisMetadata::BSpline1D {
@@ -159,10 +162,9 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
 
 #[test]
 fn a_nonzero_anchor_becomes_an_offset() {
-    let built = at_ends(Anchored { value: 1.5 }, Free);
+    let (built, design) = at_ends(Anchored { value: 1.5 }, Free);
     let offset = built.affine_offset.expect("an offset");
     assert!((offset[0] - 1.5).abs() < 1e-10, "{}", offset[0]);
-    let design = built.design.to_dense();
     assert!(design.row(0).iter().all(|value| value.abs() < 1e-10));
 }
 

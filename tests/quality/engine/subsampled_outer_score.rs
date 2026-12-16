@@ -1,5 +1,6 @@
-//! Selecting the smoothness on half of the rows, each weighted by the inverse of
-//! its chance to be drawn, gives nearly the fit that all rows give.
+//! A location-scale fit scores the coefficients on every row, also when a row
+//! subsample is installed for the outer derivatives. A line search on the sampled
+//! rows against an objective on all of them rejects every step, and the fit fails.
 
 use csv::StringRecord;
 use gam::{
@@ -43,7 +44,7 @@ fn fit(
 }
 
 #[test]
-fn half_of_the_rows_select_nearly_the_same_fit() {
+fn a_subsample_for_outer_derivatives_leaves_the_coefficients_alone() {
     const N: usize = 2000;
     init_parallelism();
     let mut rng = StdRng::seed_from_u64(0x54A_E2E0_2026_5EED);
@@ -65,13 +66,18 @@ fn half_of_the_rows_select_nearly_the_same_fit() {
     let subsample = OuterScoreSubsample::from_uniform_inclusion_mask(half, N, 1);
     let (half_criterion, half_edf, half_beta) = fit(&data, Some(subsample));
     println!("criterion {criterion} and {half_criterion}, edf {edf:?} and {half_edf:?}");
-    assert!((criterion - half_criterion).abs() < 0.01 * criterion.abs().max(1.0));
+    let same = |all: f64, half: f64| (all - half).abs() <= 1e-9 * all.abs().max(1.0);
+    assert!(same(criterion, half_criterion));
     assert_eq!(edf.len(), half_edf.len());
-    for (all, half) in edf.iter().zip(&half_edf) {
-        assert!((all - half).abs() < 0.5, "edf {all} and {half}");
-    }
-    let norm = |v: &Array1<f64>| v.dot(v).sqrt();
-    let change = norm(&(&beta - &half_beta)) / (1.0 + norm(&beta));
-    assert!(change > 0.0, "the subsample had no effect");
-    assert!(change < 0.05, "the coefficients change by {change:.3}");
+    assert!(
+        edf.iter()
+            .zip(&half_edf)
+            .all(|(all, half)| same(*all, *half))
+    );
+    assert!(
+        beta
+            .iter()
+            .zip(&half_beta)
+            .all(|(all, half)| same(*all, *half))
+    );
 }
