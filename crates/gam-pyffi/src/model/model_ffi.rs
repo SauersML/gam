@@ -13,7 +13,7 @@ use sklearn_metadata::sklearn_fit_metadata;
 
 use gam::families::inference::saved_summary::{
     compare_saved_models, prediction_model_class_label, saved_model_report_input,
-    saved_model_summary, saved_models_evidence_ratio, scan_introspection, scan_smooth_label,
+    saved_model_summary, saved_models_evidence_ratio,
 };
 use gam::families::inference::summary_text::render_summary_text;
 

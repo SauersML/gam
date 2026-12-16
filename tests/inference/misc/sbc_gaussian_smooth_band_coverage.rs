@@ -6,11 +6,8 @@
 //! the surface at the centre of the open UQ cluster #1870/#1871, where a
 //! penalized-smooth confidence band under-covers the true function.
 //!
-//! Model: `y ~ s(x1) + s(x2)` with family = gaussian (identity link). Two
-//! separate 1-D smooths force the dense standard fit path (the exact O(n)
-//! spline scan fires only for a *single* 1-D Gaussian smooth, so an additive
-//! two-smooth model is always a `FitResult::Standard`), whose Bayesian
-//! covariance is the object under audit. On the identity link the mean-scale
+//! Model: `y ~ s(x1) + s(x2)` with family = gaussian (identity link). The
+//! Bayesian covariance of the standard fit is the object under audit. On the identity link the mean-scale
 //! band equals the η-scale band, so `mean_lower/mean_upper` is precisely the
 //! Wood/Nychka `se.fit` confidence band.
 //!

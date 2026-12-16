@@ -177,6 +177,6 @@ pub use gam_models::fit_orchestration::{
     FitRequest, FitResult, MaterializedModel, ResidualCascadeSignature, StandardFitRequest,
     StandardFitResult, SurvivalLocationScaleFitResult, SurvivalTransformationFitResult,
     fit_from_formula, fit_from_formula_with_notes, fit_model, fit_residual_cascade_from_formula,
-    fit_spline_scan_from_formula, materialize, residual_cascade_fast_path,
+    materialize, residual_cascade_fast_path,
     residual_cascade_structural_signature, resolve_family,
 };

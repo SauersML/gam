@@ -1,6 +1,5 @@
 //! Multiresolution residual cascade for scattered 2-3D smooths at huge n
-//! (compute-first primitive #3, #1032; siblings: the 1-D scan in
-//! [`crate::spline_scan`], the 2-D grid in
+//! (compute-first primitive #3, #1032; sibling: the 2-D grid in
 //! [`gam_terms::grid_spline_2d`]).
 //!
 //! Model. In metric-scaled coordinates `z = diag(metric)·x` the smooth is
