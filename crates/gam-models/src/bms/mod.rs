@@ -4366,6 +4366,8 @@ mod flex_measure_932_tests;
 #[cfg(test)]
 mod third_trace_2998_tests;
 #[cfg(test)]
+mod thread_count_sums_tests;
+#[cfg(test)]
 mod factored_link_block_3290_tests;
 // gam#2768 unit gates on the shared latent-measure decision and the conditional
 // location-scale calibration it escalates to. Bare `#[cfg(test)] mod` with the

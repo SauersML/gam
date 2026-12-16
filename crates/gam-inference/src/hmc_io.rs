@@ -3780,6 +3780,38 @@ mod tests {
     }
 
     #[test]
+    fn composite_axis_integrates_a_cell_below_one_ulp_of_one_784() {
+        // The adaptive pass may bisect to an end at v = 1.6e-27, where 1 − v rounds to
+        // one. The latched partition then holds that end, and must integrate on it.
+        let target = AnharmonicBlock {
+            lambdas: array![2.0],
+            a: 0.05,
+        };
+        let adapted = super::composite_axis_marginal_correction(&target, 1e-10)
+            .expect("a quartic axis resolves");
+        let mut breakpoints = adapted.breakpoints.clone();
+        breakpoints.insert(
+            0,
+            super::AxisBreakpoint {
+                v: 1.6e-27,
+                one_minus_v: 1.0,
+            },
+        );
+        let split = super::composite_axis_marginal_correction_on_partition(&target, &breakpoints)
+            .expect("the split tail integrates");
+        let (s, a) = (&split.marginal, &adapted.marginal);
+        assert_eq!(s.node_count, a.node_count + 15);
+        assert!(
+            (s.value - a.value).abs() <= s.quadrature_error + a.quadrature_error,
+            "split {} (error {:e}) against {} (error {:e})",
+            s.value,
+            s.quadrature_error,
+            a.value,
+            a.quadrature_error
+        );
+    }
+
+    #[test]
     fn composite_axis_latched_partition_is_differentiable_in_the_wall_784() {
         // The landing review of #3195: a partition re-adapted at every evaluation makes
         // the criterion a different rule at every ρ, so it is not differentiable at the
@@ -8081,28 +8113,16 @@ fn composite_axis_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>(
         v: 1.0,
         one_minus_v: 0.0,
     };
-    let ends: Vec<AxisBreakpoint> = match partition {
-        CompositePartition::Adapt { .. } => vec![whole_lower, whole_upper],
-        CompositePartition::Fixed { breakpoints } => {
-            let ends: Vec<AxisBreakpoint> = std::iter::once(whole_lower)
-                .chain(breakpoints.iter().copied())
-                .chain(std::iter::once(whole_upper))
-                .collect();
-            // Each end must be interior and strictly increasing in both coordinates,
-            // so every cell has positive width in the one it is formed in.
-            if let Some(pair) = ends
-                .windows(2)
-                .find(|pair| !(pair[0].v < pair[1].v && pair[0].one_minus_v > pair[1].one_minus_v))
-            {
-                return Err(early(Integration(format!(
-                    "composite partition breakpoints are not strictly increasing: \
-                     v = {:e} (1 − v = {:e}) then v = {:e} (1 − v = {:e})",
-                    pair[0].v, pair[0].one_minus_v, pair[1].v, pair[1].one_minus_v
-                ))));
-            }
-            ends
-        }
+    let interior: &[AxisBreakpoint] = match partition {
+        CompositePartition::Adapt { .. } => &[],
+        CompositePartition::Fixed { breakpoints } => breakpoints,
     };
+    // `CompositeCell::new` refuses ends that do not increase in the coordinate it forms
+    // the cell in. The other coordinate may repeat: below one ulp of one, `1 − v` is one.
+    let ends: Vec<AxisBreakpoint> = std::iter::once(whole_lower)
+        .chain(interior.iter().copied())
+        .chain(std::iter::once(whole_upper))
+        .collect();
     let mut cells = ends
         .windows(2)
         .map(|pair| CompositeCell::new(pair[0], pair[1], &rule))

@@ -758,28 +758,38 @@ fn ipcw_brier_reweights_by_inverse_censoring_probability() {
 #[test]
 fn ipcw_brier_weights_an_event_tied_with_a_censoring_by_the_left_limit() {
     // Discretised follow-up: a death and a censoring tie at t = 2, and again
-    // at t = 5. The censoring KM steps at each tie (G(2) = 4/5, G(5) = 8/15),
-    // but a death at T was observed because C ≥ T, whose probability is the
-    // left limit G(T−) (G(2−) = 1, G(5−) = 4/5). Weighting by the
-    // right-continuous G(T) would count each tied death 1/(1 − c/n) times.
+    // at t = 5. The tied death leaves the censoring risk set first, so the
+    // censoring KM steps by 1/4 at 2 and by 1/2 at 5 (G(2) = 3/4, G(5) = 3/8).
+    // A death at T was observed because C ≥ T, whose probability is the left
+    // limit G(T−) (G(2−) = 1, G(5−) = 3/4).
     let s_pred = [0.4, 0.6, 0.7, 0.8, 0.9];
     let time = [2.0, 2.0, 5.0, 5.0, 7.0];
     let event = [1.0, 0.0, 1.0, 0.0, 1.0];
     let g = KaplanMeier::fit_censoring(&time, &event);
     assert_eq!(g.before(2.0), 1.0);
-    assert!((g.at(2.0) - 0.8).abs() <= 1e-15);
-    assert!((g.before(5.0) - 0.8).abs() <= 1e-15);
-    assert!((g.at(5.0) - 8.0 / 15.0).abs() <= 1e-15);
+    assert!((g.at(2.0) - 0.75).abs() <= 1e-15);
+    assert!((g.before(5.0) - 0.75).abs() <= 1e-15);
+    assert!((g.at(5.0) - 0.375).abs() <= 1e-15);
     // tau = 3: subj1 dead, weight 1/G(2−) = 1, contrib 0.4²; subj2 censored
-    // at 2 contributes 0; subj3..5 alive, weight 1/G(3) = 5/4.
+    // at 2 contributes 0; subj3..5 alive, weight 1/G(3) = 4/3.
     let bs = ipcw_brier_score(&s_pred, &time, &event, 3.0, &g).unwrap();
-    let expected = (0.16 + 1.25 * (0.09 + 0.04 + 0.01)) / 5.0;
+    let expected = (0.16 + (0.09 + 0.04 + 0.01) / 0.75) / 5.0;
     assert!((bs - expected).abs() <= 1e-12, "bs={bs} expected={expected}");
-    // tau = 5: subj3 dead at the tie, weight 1/G(5−) = 5/4; subj5 alive,
-    // weight 1/G(5) = 15/8; the two censored subjects contribute 0.
+    // tau = 5: subj3 dead at the tie, weight 1/G(5−) = 4/3; subj5 alive,
+    // weight 1/G(5) = 8/3; the two censored subjects contribute 0.
     let bs = ipcw_brier_score(&s_pred, &time, &event, 5.0, &g).unwrap();
-    let expected = (0.16 + 1.25 * 0.49 + 1.875 * 0.01) / 5.0;
+    let expected = (0.16 + 0.49 / 0.75 + 0.01 / 0.375) / 5.0;
     assert!((bs - expected).abs() <= 1e-12, "bs={bs} expected={expected}");
+    // Every residual is one when the prediction is wrong with certainty, so the
+    // score is the mean weight: one, at every horizon with a subject left. The
+    // two product-limit estimates multiply to the fraction still followed.
+    let deaths = KaplanMeier::fit(&time, &event);
+    for (tau, followed) in [(1.0, 1.0), (3.0, 0.6), (5.0, 0.2)] {
+        let wrong = time.map(|t| if t > tau { 0.0 } else { 1.0 });
+        let bs = ipcw_brier_score(&wrong, &time, &event, tau, &g).unwrap();
+        assert!((bs - 1.0).abs() <= 1e-12, "mean weight {bs} at tau = {tau}");
+        assert!((deaths.at(tau) * g.at(tau) - followed).abs() <= 1e-12, "tau = {tau}");
+    }
 }
 
 #[test]

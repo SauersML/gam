@@ -382,11 +382,7 @@ fn binomial_trials_from_prior_weights(
 impl NoiseModel {
     /// Single canonical mapping from a fitted `LikelihoodSpec` (response
     /// distribution + dispersion `gaussian_scale`) to the observation
-    /// `NoiseModel` used for generative sampling. Both simulation
-    /// (`FamilyStrategy::simulate_noise`) and generative inference
-    /// (`generativespec_from_predict`) route through this one helper so the
-    /// set of supported likelihoods and the interpretation of dispersion
-    /// parameters can never diverge between the two paths.
+    /// `NoiseModel` used for generative sampling.
     ///
     /// `nobs` is the number of observations the resulting per-observation
     /// Gaussian `sigma` vector should span; it is ignored for families whose
@@ -1104,7 +1100,6 @@ pub trait CustomFamilyGenerative: CustomFamily {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family_runtime::{FamilyStrategy, strategy_for_spec};
 
     #[test]
     fn seekable_seeded_ranges_concatenate_bit_exactly() {
@@ -1367,19 +1362,11 @@ mod tests {
         assert!(refused.to_string().contains("row 1"), "{refused}");
     }
 
-    /// RoystonParmar is not exposed through the generic generative path, and
-    /// both the canonical mapping and the simulation adapter must reject it
-    /// identically so the two paths stay in lockstep.
+    /// RoystonParmar is not exposed through the generic generative path.
     #[test]
-    fn royston_parmar_rejected_on_both_paths() {
+    fn royston_parmar_has_no_noise_model() {
         let spec = LikelihoodSpec::royston_parmar();
-        let mean = Array1::from_elem(3, 0.0_f64);
         assert!(NoiseModel::from_likelihood(&spec, 3, None).is_err());
-        assert!(
-            strategy_for_spec(&spec)
-                .simulate_noise(&mean, None)
-                .is_err()
-        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::linear_block::{LinearBlock, second_design, second_predictor};
 use crate::observation::MeanMoments;
 use crate::predictor::{EtaPosterior, Predictor, QUADRATURE, ScoreDerivative, bivariate_expectations};
-use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy, strategy_for_spec};
+use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::{EstimationError, InverseLink, LikelihoodSpec, ResponseFamily};
 use gam_solve::quadrature::GhqValue;

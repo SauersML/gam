@@ -5,7 +5,7 @@ use crate::linear_block::LinearBlock;
 use crate::observation::MeanMoments;
 use crate::predictor::{EtaPosterior, Predictor, law_moments};
 use gam_models::family_runtime::{
-    FamilyStrategy, ResolvedFamilyStrategy, strategy_for_spec, strategy_from_fit,
+    ResolvedFamilyStrategy, strategy_for_spec, strategy_from_fit,
 };
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::{BlockRole, EstimationError, InverseLink, LikelihoodSpec};

@@ -10,7 +10,7 @@ use crate::standard::StandardPredictor;
 use crate::{InferenceCovarianceMode, IntervalReference, PredictInput, PredictResult};
 use gam_linalg::matrix::DesignMatrix;
 use gam_math::probability::normal_cdf;
-use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy};
+use gam_models::family_runtime::ResolvedFamilyStrategy;
 use gam_problem::gauge::Gauge;
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use gam_runtime::resource::prediction_chunk_rows;
@@ -877,6 +877,50 @@ mod tests {
             (band.eta_upper[1], quantile(1.0 - 0.5 * tail)),
         ] {
             assert!((found - expected).abs() < 1e-6, "{found}, not {expected}");
+        }
+    }
+
+    /// A bound out of reach is no information. Such a fit took the normal quantile where the free
+    /// one takes Student's: 12 % too narrow on the ten residual degrees of freedom here.
+    #[test]
+    fn a_bound_out_of_reach_keeps_the_interval_of_the_free_fit() {
+        use crate::{PredictOptions, predict_table};
+        use gam_models::fit_orchestration::FitConfig;
+        use gam_models::inference::model::FittedModel;
+        use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+        let noise = [0.3, -0.2, 0.1, 0.4, -0.5, 0.2, -0.1, -0.3, 0.5, 0.0, -0.4, 0.1];
+        let records = (0..12)
+            .map(|row| {
+                let x = row as f64 / 11.0;
+                vec![(x + noise[row]).to_string(), x.to_string()].into()
+            })
+            .collect();
+        let columns = ["y", "x"].map(String::from).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(columns, records)
+            .expect("encode twelve rows");
+        let config = FitConfig { family: Some("gaussian".to_string()), ..FitConfig::default() };
+        let options = PredictOptions {
+            level: Some(0.95),
+            covariance_mode: Some(InferenceCovarianceMode::Conditional),
+            ..PredictOptions::default()
+        };
+        let [free, bounded] = ["", "min=-100, max=100, "].map(|bounds| {
+            let formula = format!("y ~ linear(x, {bounds}double_penalty=false)");
+            let payload = fit_formula_to_payload(formula, &data, &config).expect("a fit");
+            let model = FittedModel::from_payload(payload);
+            let fit = model.payload().fit_result.as_ref().expect("the saved fit");
+            assert_eq!(
+                fit.geometry.as_ref().is_some_and(|geometry| geometry.constrained_posterior.is_some()),
+                !bounds.is_empty(),
+            );
+            predict_table(&model, &data, &options).expect("an interval at the fitted rows")
+        });
+        for edge in ["posterior_mean_lower", "posterior_mean_upper"] {
+            let [free, bounded] =
+                [&free, &bounded].map(|table| table.column(edge).expect("a published edge"));
+            for (free, bounded) in free.iter().zip(bounded) {
+                assert!((free - bounded).abs() < 1e-8, "free {free}, bounded {bounded}");
+            }
         }
     }
 

@@ -23,7 +23,7 @@
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use faer::Side;
 use gam_linalg::faer_ndarray::{
-    CrossprodAccum, CrossprodStructure, FaerEigh, matmul_parallelism, stream_weighted_crossprod_into,
+    FaerEigh, matmul_parallelism, stream_weighted_crossprod_into,
 };
 use gam_linalg::matrix::DesignMatrix;
 use gam_terms::construction::CanonicalPenalty;
@@ -749,8 +749,7 @@ fn range_grams(
                 &chunk.slice(s![0..rows, range.clone()]),
                 &row_weights,
                 gram,
-                CrossprodStructure::SymmetricLower,
-                CrossprodAccum::Add,
+                faer::Accum::Add,
                 matmul_parallelism(range.len(), range.len(), rows),
             );
         }

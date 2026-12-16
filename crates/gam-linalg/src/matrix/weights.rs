@@ -8,12 +8,8 @@
 //! inside every kernel that consumes the weights.
 //!
 //! Conventions:
-//! * `PsdWeightsView<'_>` is owned/lifetime-bound to a 1D float view whose
-//!   constructor has already discharged the `w_i ≥ 0` obligation. PSD-Gram
-//!   kernels (`weighted_crossprod_dense_view`, `dense_diag_gram_view`,
-//!   `sparse_csr_weighted_xtwx_*`) accept only this view, so the `assert!`
-//!   that previously fired inside the kernels migrates entirely to
-//!   `PsdWeightsView::try_new`.
+//! * `PsdWeightsView<'_>` holds weights its constructor found finite and `≥ 0`,
+//!   for callers whose result must be positive semidefinite.
 //! * `FiniteSignedWeightsView<'_>` is the universal weighted-operator view:
 //!   negative entries are retained, while one deterministic scan rejects the
 //!   first nonfinite row before a Gram/Hessian kernel can mutate output.
@@ -123,11 +119,7 @@ impl<'a> SignedWeightsView<'a> {
 pub struct PsdWeightsView<'a>(ArrayView1<'a, f64>);
 
 impl<'a> PsdWeightsView<'a> {
-    /// Construct a PSD weight view, discharging the `w_i ≥ 0` precondition
-    /// once at the call site. The previous runtime `assert!` inside
-    /// `weighted_crossprod_dense_view` / `dense_diag_gram_view` migrates entirely to this
-    /// constructor — kernels that accept `PsdWeightsView` no longer need to
-    /// recheck.
+    /// Refuses the first non-finite or negative weight.
     #[inline]
     pub fn try_new(view: ArrayView1<'a, f64>) -> Result<Self, String> {
         for (row, &weight) in view.iter().enumerate() {

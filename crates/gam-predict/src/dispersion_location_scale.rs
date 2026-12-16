@@ -12,7 +12,7 @@ use crate::PredictInput;
 use crate::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::linear_block::{LinearBlock, second_design, second_predictor};
 use crate::predictor::{FittedScale, Predictor, ScaleMoments, bivariate_expectations};
-use gam_models::family_runtime::{FamilyStrategy, ResolvedFamilyStrategy, strategy_for_spec};
+use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2};
 use std::ops::Range;

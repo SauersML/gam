@@ -50,32 +50,33 @@ impl SurvivalSurfaceKind {
     pub const fn policy(self) -> SurvivalSurfacePolicy {
         match self {
             Self::Survival => SurvivalSurfacePolicy {
-                left_value: Some(1.0),
+                origin: SurvivalSurfaceOrigin::Exact(1.0),
                 right_value: None,
                 positive_infinity_value: Some(0.0),
                 lower_bound: Some(0.0),
                 upper_bound: Some(1.0),
             },
             Self::CumulativeHazard => SurvivalSurfacePolicy {
-                left_value: Some(0.0),
+                origin: SurvivalSurfaceOrigin::Exact(0.0),
                 right_value: None,
                 positive_infinity_value: Some(f64::INFINITY),
                 lower_bound: Some(0.0),
                 upper_bound: None,
             },
             Self::Hazard => SurvivalSurfacePolicy {
-                // Saved survival surfaces are flat outside their identified
-                // knot support.  The derivative of that continuation is zero,
-                // so an explicitly stored hazard and one derived from the
-                // cumulative-hazard knots must share the same boundary law.
-                left_value: Some(0.0),
+                // Saved survival surfaces are flat after their last knot.  The
+                // derivative of that continuation is zero, so an explicitly
+                // stored hazard and one derived from the cumulative-hazard
+                // knots must share the same boundary law.
+                origin: SurvivalSurfaceOrigin::Unknown,
                 right_value: Some(0.0),
                 positive_infinity_value: Some(0.0),
                 lower_bound: Some(0.0),
                 upper_bound: None,
             },
             Self::StandardError => SurvivalSurfacePolicy {
-                left_value: None,
+                // `S(0) = 1` carries no uncertainty.
+                origin: SurvivalSurfaceOrigin::Exact(0.0),
                 right_value: None,
                 positive_infinity_value: None,
                 lower_bound: Some(0.0),
@@ -85,15 +86,29 @@ impl SurvivalSurfaceKind {
     }
 }
 
+/// What a surface kind is at the time origin, where every subject is at risk.
+///
+/// It decides the interval `(0, t₁)` before the first saved knot, which exists
+/// whenever a prediction grid does not start at zero, and every time `t ≤ 0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SurvivalSurfaceOrigin {
+    /// The value at `t ≤ 0` is known exactly, so it is a knot of the curve: the
+    /// interval before the first saved knot is interpolated from it.
+    Exact(f64),
+    /// The value at the origin is not known. The first saved knot continues
+    /// down to it, and the value is zero for `t ≤ 0`.
+    Unknown,
+}
+
 /// Boundary and codomain law attached to a [`SurvivalSurfaceKind`].
 ///
-/// A missing left/right value means flat endpoint continuation.  Positive
+/// A missing right value means flat endpoint continuation.  Positive
 /// infinity is separate from finite right extrapolation: saved surfaces carry
 /// no identified finite-time tail beyond their final knot, while survival and
 /// cumulative hazard still have the mathematical limits 0 and +∞ at `t=+∞`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurvivalSurfacePolicy {
-    pub left_value: Option<f64>,
+    pub origin: SurvivalSurfaceOrigin,
     pub right_value: Option<f64>,
     pub positive_infinity_value: Option<f64>,
     pub lower_bound: Option<f64>,
@@ -187,9 +202,15 @@ impl<'a> SurvivalSurface<'a> {
                 .positive_infinity_value
                 .unwrap_or(self.values[[row, last_column]])
         } else if query < self.grid[first_column] {
-            policy
-                .left_value
-                .unwrap_or(self.values[[row, first_column]])
+            let first_value = self.values[[row, first_column]];
+            match policy.origin {
+                SurvivalSurfaceOrigin::Exact(origin) if query > 0.0 => {
+                    origin + query * (first_value - origin) / self.grid[first_column]
+                }
+                SurvivalSurfaceOrigin::Exact(origin) => origin,
+                SurvivalSurfaceOrigin::Unknown if query > 0.0 => first_value,
+                SurvivalSurfaceOrigin::Unknown => 0.0,
+            }
         } else if query == self.grid[first_column] {
             self.values[[row, first_column]]
         } else if query > self.grid[last_column] {
@@ -372,6 +393,35 @@ mod tests {
             SurvivalSurface::new(SurvivalSurfaceKind::Hazard, grid.view(), values.view()).unwrap();
         assert_eq!(surface.value_at(0, 0.5).unwrap(), 0.5);
         assert_eq!(surface.value_at(0, 1.5).unwrap(), 1.5);
+    }
+
+    /// A grid that starts after zero leaves `(0, t₁)` without a saved knot. The
+    /// curve there runs from the origin, where `S = 1`, `H = 0` and the standard
+    /// error is zero: it does not stay at the origin's value and jump at `t₁`.
+    #[test]
+    fn a_grid_that_starts_after_zero_is_interpolated_from_the_origin() {
+        let grid = array![4.0, 8.0];
+        let at = |kind, values: [f64; 2], query: f64| {
+            let values = array![values];
+            SurvivalSurface::new(kind, grid.view(), values.view())
+                .unwrap()
+                .value_at(0, query)
+                .unwrap()
+        };
+        assert_eq!(at(SurvivalSurfaceKind::Survival, [0.5, 0.25], 2.0), 0.75);
+        assert_eq!(at(SurvivalSurfaceKind::CumulativeHazard, [2.0, 3.0], 1.0), 0.5);
+        assert_eq!(at(SurvivalSurfaceKind::StandardError, [0.25, 0.5], 2.0), 0.125);
+        assert_eq!(at(SurvivalSurfaceKind::Hazard, [0.5, 0.25], 2.0), 0.5);
+        for (kind, origin) in [
+            (SurvivalSurfaceKind::Survival, 1.0),
+            (SurvivalSurfaceKind::CumulativeHazard, 0.0),
+            (SurvivalSurfaceKind::StandardError, 0.0),
+            (SurvivalSurfaceKind::Hazard, 0.0),
+        ] {
+            for query in [-1.0, 0.0] {
+                assert_eq!(at(kind, [0.5, 0.75], query), origin, "{kind:?} at {query}");
+            }
+        }
     }
 
     #[test]

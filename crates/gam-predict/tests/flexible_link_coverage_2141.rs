@@ -2,11 +2,12 @@
 //! describe: how far the fit lands from the truth when the data are drawn again. Every sample is
 //! refitted from scratch, so nothing here repeats the calculation under test.
 
-use gam_data::encode_recordswith_inferred_schema;
+use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_math::probability::normal_cdf;
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
+use gam_models::inference::saved_summary::saved_model_summary;
 use gam_predict::{InferenceCovarianceMode, PredictOptions, predict_table};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -23,6 +24,47 @@ fn true_eta(x: [f64; 2]) -> f64 {
     index + 0.8 * (1.5 * index).tanh()
 }
 
+fn sample(seed: u64) -> EncodedDataset {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let records = (0..ROWS)
+        .map(|_| {
+            let x = [0, 1].map(|_| -1.5 + 3.0 * rng.random::<f64>());
+            let y = usize::from(rng.random::<f64>() < normal_cdf(true_eta(x)));
+            vec![y.to_string(), x[0].to_string(), x[1].to_string()].into()
+        })
+        .collect();
+    let headers = ["y", "x1", "x2"].map(String::from).to_vec();
+    encode_recordswith_inferred_schema(headers, records).expect("encode sample")
+}
+
+/// The saved model of a fit, or why the fit was refused.
+fn saved_fit(link: &str, dataset: &EncodedDataset) -> Result<FittedModel, String> {
+    let formula = format!("y ~ x1 + x2 + link(type={link})");
+    let config = FitConfig {
+        family: Some("binomial".to_string()),
+        ..FitConfig::default()
+    };
+    fit_formula_to_payload(formula, dataset, &config)
+        .map(FittedModel::from_payload)
+        .map_err(|error| error.to_string())
+}
+
+/// The summary warns about the tails as long as their intervals cover too little.
+#[test]
+fn only_a_flexible_link_summary_warns_about_its_tails() {
+    for (link, warnings) in [("flexible(probit)", 1), ("probit", 0)] {
+        let model = (0..5)
+            .find_map(|seed| saved_fit(link, &sample(seed)).ok())
+            .expect("one of five samples fits");
+        let notes = saved_model_summary(&model).expect("summary").notes;
+        let found = notes
+            .iter()
+            .filter(|note| note.contains("in the tails"))
+            .count();
+        assert_eq!(found, warnings, "{link}: {notes:?}");
+    }
+}
+
 #[test]
 fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     let axis = [-1.2, -0.72, -0.24, 0.24, 0.72, 1.2];
@@ -33,12 +75,6 @@ fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     let points =
         encode_recordswith_inferred_schema(["x1", "x2"].map(String::from).to_vec(), records)
             .expect("encode the points");
-    let headers = ["y", "x1", "x2"].map(String::from).to_vec();
-    let formula = "y ~ x1 + x2 + link(type=flexible(probit))";
-    let config = FitConfig {
-        family: Some("binomial".to_string()),
-        ..FitConfig::default()
-    };
     let options = PredictOptions {
         level: Some(0.95),
         covariance_mode: Some(InferenceCovarianceMode::Conditional),
@@ -47,25 +83,14 @@ fn flexible_link_intervals_cover_the_truth_under_repeated_sampling_2141() {
     let (mut variance, mut squared_error, mut covered, mut fitted) = (0.0, 0.0, 0usize, 0usize);
     let mut refused = Vec::new();
     for seed in 0..SAMPLES as u64 {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let records = (0..ROWS)
-            .map(|_| {
-                let x = [0, 1].map(|_| -1.5 + 3.0 * rng.random::<f64>());
-                let y = usize::from(rng.random::<f64>() < normal_cdf(true_eta(x)));
-                vec![y.to_string(), x[0].to_string(), x[1].to_string()].into()
-            })
-            .collect();
-        let dataset =
-            encode_recordswith_inferred_schema(headers.clone(), records).expect("encode sample");
-        let payload = match fit_formula_to_payload(formula.to_string(), &dataset, &config) {
-            Ok(payload) => payload,
+        let model = match saved_fit("flexible(probit)", &sample(seed)) {
+            Ok(model) => model,
             Err(error) => {
                 refused.push(format!("sample {seed}: {error}"));
                 continue;
             }
         };
         fitted += 1;
-        let model = FittedModel::from_payload(payload);
         let prediction = predict_table(&model, &points, &options).expect("a prediction");
         let column = |name: &str| prediction.column(name).expect("a published column");
         let eta = column("linear_predictor_plugin");

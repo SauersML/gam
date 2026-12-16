@@ -212,16 +212,35 @@ fn closed_form_log_jets_agree_with_the_generic_construction_3317() {
     assert!(failures.is_empty(), "#3317:\n  {}", failures.join("\n  "));
 }
 
+/// `[W, W′, W″, W‴]` of the Bernoulli observed information from the generic
+/// variance and link program, which divides by `μ(1−μ)`.
+pub(super) fn bernoulli_ratio_tower(link: &InverseLink, eta: f64, y: f64, scale: f64) -> [f64; 4] {
+    use crate::mixture_link as links;
+    let jet = links::inverse_link_jet_for_inverse_link(link, eta).expect("inverse-link jet");
+    let h4 = links::inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("h4");
+    let h5 = links::inverse_link_pdffourth_derivative_for_inverse_link(link, eta).expect("h5");
+    let tower = gam_math::edm_row::EdmRow {
+        variance: gam_math::edm_row::EdmVariance::Bernoulli,
+        y,
+        scale,
+        eta,
+        link: [jet.mu, jet.d1, jet.d2, jet.d3, h4, h5],
+        one_minus_mu: links::inverse_link_complement_for_inverse_link(link, eta, jet.mu),
+    }
+    .observed_tower()
+    .expect("ratio tower");
+    [tower.w, tower.c, tower.d, tower.e]
+}
+
 #[test]
 fn observed_information_matches_the_ratio_tower_3317() {
     use gam_problem::{LinkComponent, MixtureLinkState, SasLinkState};
     use ndarray::array;
 
-    // Away from underflow the ratio tower it replaced for Binomial rows
-    // (`observed_weight_dispatch` for `W, W', W''`, `e_obs_from_jets` for
-    // `W'''`) is a correct evaluation of the same derivatives, so the two must
-    // agree to the tower's error model on every link, including the flexible
-    // ones that go through the generic construction.
+    // Away from underflow the ratio tower is a correct evaluation of the same
+    // derivatives, so the two must agree to the tower's error model on every
+    // link, including the flexible ones that go through the generic
+    // construction.
     let sas = SasLinkState {
         epsilon: -0.3,
         log_delta: 0.25,
@@ -254,38 +273,8 @@ fn observed_information_matches_the_ratio_tower_3317() {
     let mut failures = Vec::new();
     for link in &links {
         for eta in [-2.5, -0.7, 0.3, 1.8] {
-            let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(link, eta)
-                .expect("the inverse-link jet is defined");
-            let h4 = crate::mixture_link::inverse_link_pdfthird_derivative_for_inverse_link(
-                link, eta,
-            )
-            .expect("h4 is defined");
-            let h5 = crate::mixture_link::inverse_link_pdffourth_derivative_for_inverse_link(
-                link, eta,
-            )
-            .expect("h5 is defined");
-            let one_minus_mu =
-                crate::mixture_link::inverse_link_complement_for_inverse_link(link, eta, jet.mu);
             for y in [0.0, 0.35, 1.0] {
-                let vj =
-                    variance_jet_for_weight_family(WeightFamily::Binomial, jet.mu, one_minus_mu);
-                let (w, c, d) = observed_weight_dispatch(
-                    WeightFamily::Binomial,
-                    WeightLink::Other,
-                    y,
-                    jet.mu,
-                    one_minus_mu,
-                    phi,
-                    prior_weight,
-                    jet,
-                    h4,
-                );
-                let resid =
-                    bernoulli_pair_residual(WeightFamily::Binomial, y, jet.mu, one_minus_mu);
-                let e = e_obs_from_jets(
-                    resid, jet.d1, jet.d2, jet.d3, h4, h5, vj, phi, prior_weight,
-                );
-                let tower = [w, c, d, e];
+                let tower = bernoulli_ratio_tower(link, eta, y, prior_weight / phi);
                 let got = bernoulli_observed_information_jet(link, eta, y, phi, prior_weight)
                     .expect("the observed information is defined");
                 // The tower's terms are the same `~ρ^m` density ratios per

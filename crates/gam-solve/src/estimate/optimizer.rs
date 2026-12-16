@@ -458,7 +458,9 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    let likelihood = &accepted.likelihood;
+    // The shape of a learned link is fitted too, and the likelihood is read at it.
+    let mut likelihood = accepted.likelihood.clone();
+    likelihood.spec.link = cfg.link_kind.clone();
     // At `σ̂² = 0` there is no normalized density, and the profiled criterion's
     // `½ν·log(D_p/ν)` diverges: the fit declines both, and so does everything
     // that ranks fits by them (#2595).
@@ -502,8 +504,8 @@ pub(crate) fn optimize_external_design_with_specs(
         lambdas,
         // The accepted fit's own family, which carries the fitted `θ`, `φ` or
         // `(σ, ν)` where its kernel reads them (#802, #1608).
-        likelihood_family: likelihood.spec.clone(),
         likelihood_scale: likelihood.scale,
+        likelihood_family: likelihood.spec,
         log_likelihood_normalization,
         log_likelihood,
         standard_deviation,
