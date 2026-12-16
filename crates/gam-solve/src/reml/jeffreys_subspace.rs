@@ -46,6 +46,7 @@
 //! [`joint_jeffreys_term`] (self-limiting, returns the exact zero contribution on
 //! a well-conditioned fit) is the only "apply where needed" mechanism.
 
+use super::reml_outer_engine::DenseCholeskyOperator;
 use faer::Side;
 mod mixed;
 mod scalar_third;
@@ -1198,21 +1199,16 @@ pub fn under_identified_subspace_in_metric(
     }
     let mut metric = g.to_owned();
     symmetrize_contiguous(&mut metric);
-    let chol = metric.cholesky(Side::Lower).map_err(|e| {
+    let metric = DenseCholeskyOperator::from_positive_definite(&metric).map_err(|e| {
         format!(
-            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a              gauge metric that is singular does not define which directions are unit-scale"
+            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a \
+             gauge metric that is singular does not define which directions are unit-scale"
         )
     })?;
-    let lower = chol.lower_triangular();
-    // `W = L⁻¹ A L⁻ᵀ`, formed by two triangular solves rather than by inverting.
     let mut symmetric = a.to_owned();
     symmetrize_contiguous(&mut symmetric);
-    let half = solve_lower_triangular(&lower, &symmetric)?;
-    // `.as_standard_layout()` before `.to_owned()`: a transposed view's
-    // `to_owned` keeps the view's order, and `symmetrize_contiguous` below
-    // requires a standard-layout buffer.
-    let half_transposed = half.t().as_standard_layout().to_owned();
-    let mut whitened = solve_lower_triangular(&lower, &half_transposed)?;
+    // `W = L⁻¹ A L⁻ᵀ` for the metric `L Lᵀ`.
+    let mut whitened = metric.projected_dense(&symmetric);
     symmetrize_contiguous(&mut whitened);
     let (eigenvalues, eigenvectors) = whitened.eigh(Side::Lower).map_err(|e| {
         format!("under_identified_subspace_in_metric: whitened eigendecomposition failed: {e}")
@@ -1222,8 +1218,7 @@ pub fn under_identified_subspace_in_metric(
         return Ok(selected);
     }
     // Back to the model's own coordinates: `v = L⁻ᵀ w`.
-    let unwhitened = solve_upper_triangular_transpose(&lower, &selected)?;
-    orthonormalize_columns(&unwhitened)
+    orthonormalize_columns(&metric.inverse_root.dot(&selected))
 }
 
 /// Columns of `eigenvectors` whose eigenvalue is below one observation-equivalent.
@@ -1248,61 +1243,6 @@ fn select_under_identified_columns(
         }
     }
     columns
-}
-
-/// `L⁻¹ B` for a lower-triangular `L`, by forward substitution.
-fn solve_lower_triangular(lower: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, String> {
-    let n = lower.nrows();
-    if b.nrows() != n {
-        return Err(format!(
-            "triangular solve: right-hand side has {} rows, expected {n}",
-            b.nrows()
-        ));
-    }
-    let mut x = b.to_owned();
-    for column in 0..x.ncols() {
-        for row in 0..n {
-            let mut value = x[[row, column]];
-            for k in 0..row {
-                value -= lower[[row, k]] * x[[k, column]];
-            }
-            let pivot = lower[[row, row]];
-            if pivot == 0.0 {
-                return Err("triangular solve: zero pivot in the metric's Cholesky".to_string());
-            }
-            x[[row, column]] = value / pivot;
-        }
-    }
-    Ok(x)
-}
-
-/// `L⁻ᵀ B` for a lower-triangular `L`, by back substitution.
-fn solve_upper_triangular_transpose(
-    lower: &Array2<f64>,
-    b: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let n = lower.nrows();
-    if b.nrows() != n {
-        return Err(format!(
-            "triangular solve: right-hand side has {} rows, expected {n}",
-            b.nrows()
-        ));
-    }
-    let mut x = b.to_owned();
-    for column in 0..x.ncols() {
-        for row in (0..n).rev() {
-            let mut value = x[[row, column]];
-            for k in (row + 1)..n {
-                value -= lower[[k, row]] * x[[k, column]];
-            }
-            let pivot = lower[[row, row]];
-            if pivot == 0.0 {
-                return Err("triangular solve: zero pivot in the metric's Cholesky".to_string());
-            }
-            x[[row, column]] = value / pivot;
-        }
-    }
-    Ok(x)
 }
 
 /// Modified Gram-Schmidt, twice, so the returned columns are orthonormal to

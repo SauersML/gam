@@ -833,8 +833,9 @@ impl DenseCholeskyOperator {
         lower_inverse.t().as_standard_layout().into_owned()
     }
 
+    /// `Fᵀ A F = L⁻¹ A L⁻ᵀ`.
     #[inline]
-    fn projected_dense(&self, matrix: &Array2<f64>) -> Array2<f64> {
+    pub(crate) fn projected_dense(&self, matrix: &Array2<f64>) -> Array2<f64> {
         let matrix_factor = gam_linalg::faer_ndarray::fast_ab(matrix, &self.inverse_root);
         gam_linalg::faer_ndarray::fast_atb(&self.inverse_root, &matrix_factor)
     }
