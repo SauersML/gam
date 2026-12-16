@@ -499,13 +499,23 @@ mod tests {
             .expect("a width past one row chunk");
         let rows = covariate_rows(n, p_cov, 0.4);
         let weights = Array1::from_shape_fn(n, |i| (0.8 * i as f64).cos());
-        let gram = windows.gram(
-            ResponseChannel::Value,
-            CovariateTerm::Square {
-                weights: &weights,
-                rows: &rows,
-            },
-        );
+        let gram_on = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool")
+                .install(|| {
+                    windows.gram(
+                        ResponseChannel::Value,
+                        CovariateTerm::Square {
+                            weights: &weights,
+                            rows: &rows,
+                        },
+                    )
+                })
+        };
+        let gram = gram_on(1);
+        assert_eq!(gram, gram_on(4), "a fit must not depend on the thread count");
         let lifted = dense_rowwise_kronecker(value.view(), rows.view());
         let directions = covariate_rows(lifted.ncols(), 2, 2.3);
         let mut rates = lifted.dot(&directions);
