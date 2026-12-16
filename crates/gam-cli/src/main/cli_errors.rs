@@ -135,8 +135,8 @@ impl From<gam::estimate::EstimationError> for CliError {
     }
 }
 
-impl From<gam_model_api::saved_model::SavedModelError> for CliError {
-    fn from(err: gam_model_api::saved_model::SavedModelError) -> Self {
+impl From<gam_problem::saved_model::SavedModelError> for CliError {
+    fn from(err: gam_problem::saved_model::SavedModelError) -> Self {
         // `SavedModelError` declares no advice, so, as on the Python side, the
         // refusal carries its category and message only.
         Self::typed(err.to_string(), None, err.error_category())

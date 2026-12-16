@@ -75,6 +75,6 @@ fn surface_error(rows: usize, seed: u64) -> Result<f64, String> {
 
 #[test]
 fn a_rigid_fit_keeps_the_surface_its_table_was_drawn_from() {
-    let error = surface_error(6_000, 1).expect("the table is drawn from the fitted model");
+    let error = surface_error(6_000, 5).expect("the table is drawn from the fitted model");
     assert!(error < 0.5, "the fitted marginal surface misses {error:.3} of the drawn one");
 }

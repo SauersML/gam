@@ -1080,7 +1080,7 @@ impl OuterProblem {
             if attempt.winner.is_some() {
                 return Ok(attempt);
             }
-            warm_start.record(gam_model_api::WarmStartOutcome::NotUsed(
+            warm_start.record(gam_problem::custom_family::WarmStartOutcome::NotUsed(
                 super::RESUME_DECLINED,
             ));
         }
@@ -1097,7 +1097,7 @@ impl OuterProblem {
             additional_levels,
         )?;
         if let Some(warm_start) = joined {
-            warm_start.record(gam_model_api::WarmStartOutcome::JoinedMultistart);
+            warm_start.record(gam_problem::custom_family::WarmStartOutcome::JoinedMultistart);
         }
         // One problem per seed, started there, without the cache session, which belongs
         // to one search. The joined point's inner mode seeds only its own run.

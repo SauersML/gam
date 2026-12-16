@@ -1779,6 +1779,123 @@ fn bernoulli_isotropic_matern_psi_psi_joint_hessian_matches_fd_of_first() {
     );
 }
 
+/// The outer gradient in `log λ` is the derivative of the criterion's own value, from light to
+/// heavy smoothing, for a rigid fit with a global-empirical score law. A search asks for the
+/// gradient with or without the Hessian, so both are checked, with and without the Jeffreys
+/// term.
+#[test]
+fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
+    use gam_custom_family::evaluate_custom_family_joint_hyper;
+    use gam_problem::EvalMode;
+    use gam_terms::basis::{CenterStrategy, MaternBasisSpec, MaternLengthScale, MaternNu};
+    use gam_terms::smooth::{
+        ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, build_term_collection_design,
+    };
+
+    let n = 240usize;
+    let data = Array2::from_shape_fn((n, 2), |(i, j)| match j {
+        0 => 2.0 * i as f64 / (n as f64 - 1.0) - 1.0,
+        _ => (0.41 * i as f64).sin(),
+    });
+    let z = Array1::from_shape_fn(n, |i| ((i * 7) % 9) as f64 / 4.0 - 1.0);
+    let y = Array1::from_shape_fn(n, |i| {
+        let index = -0.3 + 0.8 * data[[i, 0]] + (0.6 + 0.5 * data[[i, 1]]) * z[i];
+        let draw = ((i * 2654435761) % 1000) as f64 / 1000.0;
+        if draw < 1.0 / (1.0 + (-index).exp()) { 1.0 } else { 0.0 }
+    });
+    let surface = TermCollectionSpec {
+        level: Default::default(),
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: vec![SmoothTermSpec {
+            frozen_parametric_residualization: None,
+            name: "surface".to_string(),
+            basis: SmoothBasisSpec::Matern {
+                feature_cols: vec![0, 1],
+                spec: MaternBasisSpec {
+                    periodic: None,
+                    center_strategy: CenterStrategy::EqualMass { num_centers: 7 },
+                    length_scale: MaternLengthScale::auto_resolved(1.1),
+                    nu: MaternNu::ThreeHalves,
+                    include_intercept: false,
+                    double_penalty: true,
+                    identifiability: Default::default(),
+                    aniso_log_scales: None,
+                },
+                input_scale: None,
+            },
+            shape: ShapeConstraint::None.into(),
+            joint_null_rotation: None,
+        }],
+    };
+    let design = build_term_collection_design(data.view(), &surface).expect("surface design");
+    let penalties = design.penalties_as_penalty_matrix();
+    // The same surface in the marginal and in the slope formula.
+    let mut spec = dummy_blockspec(design.design.ncols(), n);
+    spec.design = design.design.clone();
+    spec.initial_log_lambdas = Array1::zeros(penalties.len());
+    spec.nullspace_dims = design.nullspace_dims.clone();
+    spec.penalties = penalties;
+    let coordinates = 2 * spec.penalties.len();
+    let specs = vec![spec.clone(), spec];
+    let family_with = |jeffreys_armed: bool| BernoulliMarginalSlopeFamily {
+        jeffreys_armed,
+        y: Arc::new(y.clone()),
+        weights: Arc::new(Array1::ones(n)),
+        z: Arc::new(z.clone()),
+        marginal_design: design.design.clone(),
+        slope_design: design.design.clone(),
+        latent_measure: empirical_rigid_fd_fixture().0.latent_measure,
+        ..default_test_family()
+    };
+    let layout = bms_test_design_hyper_layout(vec![Vec::new(), Vec::new()], Array1::zeros(0));
+    // The value's difference is its derivative only as far as the inner solution is exact.
+    let options = BlockwiseFitOptions {
+        inner_tol: 1e-12,
+        outer_tol: 1e-10,
+        ..BlockwiseFitOptions::default()
+    };
+    let evaluate = |family: &BernoulliMarginalSlopeFamily, rho: &Array1<f64>, mode: EvalMode| {
+        let result =
+            evaluate_custom_family_joint_hyper(family, &specs, &options, rho, &layout, None, mode)
+                .expect("outer evaluation");
+        assert!(result.inner_converged, "the inner solution at {rho}");
+        (result.objective, result.gradient)
+    };
+
+    let step = 0.02;
+    let mut points: Vec<Array1<f64>> =
+        [-2.0, 3.0, 8.0, 12.0].map(|level| Array1::from_elem(coordinates, level)).to_vec();
+    points.push(Array1::from_shape_fn(coordinates, |k| if k % 2 == 0 { -1.0 } else { 12.0 }));
+    let mut misses = Vec::new();
+    for (jeffreys, rho) in [true, false].iter().flat_map(|j| points.iter().map(move |rho| (j, rho))) {
+        let family = family_with(*jeffreys);
+        let gradients = [EvalMode::ValueAndGradient, EvalMode::ValueGradientHessian]
+            .map(|mode| evaluate(&family, rho, mode).1);
+        for k in 0..coordinates {
+            let value = |steps: f64| {
+                let mut moved = rho.clone();
+                moved[k] += steps * step;
+                evaluate(&family, &moved, EvalMode::ValueOnly).0
+            };
+            // Central differences of fourth order.
+            let difference =
+                (8.0 * (value(1.0) - value(-1.0)) - (value(2.0) - value(-2.0))) / (12.0 * step);
+            for (gradient, mode) in gradients.iter().zip(["gradient", "gradient and Hessian"]) {
+                let miss = (gradient[k] - difference).abs();
+                if !(miss <= 1e-6 * (1.0 + difference.abs())) {
+                    misses.push(format!(
+                        "{mode}, Jeffreys {jeffreys}, coordinate {k} at {rho}: {:.9e} against \
+                         {difference:.9e}",
+                        gradient[k]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
 /// #740 (option B): the INDEPENDENT ground-truth gate — the analytic outer
 /// Hessian over θ=(ρ,ψ) must equal a CENTERED FINITE DIFFERENCE of the outer
 /// gradient, across pure-ψ AND mixed-ρψ directions, on a real BMS spatial

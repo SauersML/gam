@@ -21,7 +21,7 @@ use crate::transformation_normal::{
 };
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::utils::inf_norm;
-use gam_model_kernels::scale_design::{
+use crate::scale_design::{
     build_scale_deviation_operator, scale_transform_from_payload,
 };
 use gam_problem::BlockRole;

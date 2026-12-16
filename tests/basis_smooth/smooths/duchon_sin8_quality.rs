@@ -2,9 +2,8 @@
 //! Duchon comparator (mgcv `bs="ds"`, `m=c(2,0)`, REML) on byte-identical data.
 //!
 //! sin(2π·8·x) at σ=0.10 is eight cycles of signal. Whether a Duchon smoother can
-//! recover it is set by how many knots span those cycles, and the measured mgcv
-//! reference (`experiments/duchon_mgcv_reference/mgcv_reference_msi_run.json`)
-//! makes the three regimes explicit:
+//! recover it is set by how many knots span those cycles. mgcv 1.8.41 shows three
+//! regimes:
 //!
 //! * `centers=50` (~6 knots/period): the mature smoother ESCAPES the shelf —
 //!   sum_edf≈47, truth RMSE≈0.049, max error≈0.19. This is a genuine-recovery
