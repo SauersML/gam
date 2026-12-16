@@ -7,7 +7,9 @@
 
 - **A default `te(x, z)` gets a finer margin only when its residuals ask for one.** Each margin used to
   be refitted at twice its intervals even where the first fit left nothing over. Now that happens
-  only where the residuals follow the columns this would add.
+  only where the residuals follow the columns this would add. A fit can therefore end with a
+  smaller basis, and its fitted values can differ slightly: by up to 0.003 at noise 0.1 in three
+  simulated data sets of 3,000 rows, with no larger error against the truth.
 
 - **A default smooth keeps growing when a smoothing parameter ends at its limit** (gam#3993). Such
   a fit recorded no error for its criterion, so it was never compared with a larger basis and
@@ -65,6 +67,9 @@
 - **Every fit gets the `gpu` setting it asks for.** The first fit of a process used to fix the setting
   for all later ones: after an ordinary fit, `gpu="required"` or `gpu="off"` was ignored without a
   word. Fits that run at the same time in one process still share the setting of the latest.
+
+- **Two parts of the Rust crates that no fit called are gone**: the mixed-precision device solve
+  `gam_gpu::solver::cholesky_solve_only_gpu`, and `gam_linalg::gaussian_weighted_ridge_backward`.
 
 - **`gpu="required"` without a CUDA device is refused at once, with one message.** The refusal used
   to depend on which solver a fit reached, and an exact spline fit ran on the CPU.
