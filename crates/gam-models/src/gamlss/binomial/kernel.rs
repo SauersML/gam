@@ -680,10 +680,9 @@ pub(crate) fn binomial_location_scale_core(
 // declared that way. The whole row is then a polynomial in `(1/σ, q0, m_k)` at
 // the origin, which `row_atom!`'s at-zero lowerings collect with exact
 // coefficients and share across channels. The constants are declared in the
-// Horner order the lowering nests them in (#932): with `1/σ` and `q0` first,
-// BINOMIAL-LS-HAND-932 measured 1.025 (order2), 0.967 (third) and 1.066
-// (fourth) against the retired hand schedule, where the `row_program!` form of
-// the same row measured 0.663, 0.547 and 0.781 (lane jobs 1268450, 1256028).
+// Horner order the lowering nests them in: with `1/σ` and `q0` first the row
+// keeps up with the retired hand schedule, which the release gate
+// BINOMIAL-LS-HAND-932 checks.
 row_atom! {
     pub(crate) fn binomial_ls_row [order2_at_zero, third_at_zero, fourth_at_zero](
         delta_eta_t,
