@@ -499,10 +499,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         .map(|e| format!(" last objective error: {e}"))
         .unwrap_or_default();
 
-    // SPEC 20: only the optimizer-owned certified carrier is fit authority.
-    // Raw `OuterResult` status/certificate fields are intentionally
-    // insufficient here; `run_certified` is the sole constructor that seals
-    // the terminal analytic evidence after final-state installation.
     let certified_outer = match outer_result {
         Ok(outer) => outer,
         Err(e) => {
@@ -539,61 +535,22 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             });
         }
     };
-    // Consume the exact derivative-bearing evaluator state installed by the
-    // runner's final full-fidelity synchronization. Objective, gradient,
-    // smoothing coordinate, and coefficient mode form one sealed identity.
-    // Warm starts are deliberately excluded: they are seeds, not evidence
-    // about which nonconvex coefficient basin produced the certificate.
+    // The fit is built from the mode the certified evaluation priced, never from a start.
     let terminal = outer_state.terminal_mode.take().ok_or_else(|| {
         CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal mode ownership",
-            reason: "outer optimization certified without retaining a derivative-bearing terminal coefficient mode; no fit was assembled"
-                .to_string(),
+            context: "fit_custom_family terminal mode",
+            reason: "the outer search certified a point and kept no mode of it".to_string(),
         }
     })?;
-    let rho_star = certified_outer.rho().clone();
-    let mode = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let CustomFamilyOwnedMode {
         objective: penalized_objective,
-        rho: mode_rho,
-        hyper_values: mode_hyper_values,
+        rho: rho_star,
         inner,
-        psi_scores: _,
-    } = mode;
-    if !mode_hyper_values.is_empty() {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal mode ownership",
-            reason: "rho-only outer optimization retained unexpected non-rho coordinates"
-                .to_string(),
-        });
-    }
-    if !inner.converged {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal mode ownership",
-            reason:
-                "the certified terminal coefficient mode was not converged; no fit was assembled"
-                    .to_string(),
-        });
-    }
+        ..
+    } = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
     let per_block = split_labeled_log_lambdas(&rho_star, &label_layout)?;
-    let mut final_options = options.clone();
-    // Reconstruct only the deterministic penalty geometry needed by covariance
-    // and EDF assembly. The coefficient mode itself already came from this
-    // exact rho-specific bundle and is never solved or evaluated again.
-    if !label_layout.joint_specs.is_empty() {
-        let total_compiled: usize = specs.iter().map(|s| s.design.ncols()).sum();
-        let joint_log_lambdas = label_layout.joint_log_lambdas(&rho_star);
-        let bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
-            std::sync::Arc::clone(&label_layout.joint_specs),
-            std::sync::Arc::clone(&label_layout.joint_roots),
-            joint_log_lambdas,
-            total_compiled,
-        )
-        .map_err(CustomFamilyError::from)?;
-        final_options.joint_penalties = Some(std::sync::Arc::new(bundle));
-    }
-
-    let final_warm_start = constrained_warm_start_from_inner(&mode_rho, &inner);
+    let final_options = labeled_options_for_rho(options, specs, &label_layout, &rho_star)?;
+    let final_warm_start = constrained_warm_start_from_inner(&rho_star, &inner);
     store_persistent_custom_family_warm_start(
         persistent_warm_start_cache.as_ref(),
         specs,
@@ -652,80 +609,35 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     Ok(fit)
 }
 
-/// Pull the family's raw-coordinate joint penalty specs back through the
-/// identifiability gauge into the reduced coordinate space the inner solve and
-/// outer evaluator run in (`S_red = T_fullᵀ S_raw T_full`), recomputing the
-/// declared nullity on the pulled-back operator when the gauge is nontrivial.
+/// The family's joint penalties in the reduced coordinates, `Tᵀ S T` (gam#1587, #2349).
 ///
-/// The trait contract fixes the coordinates: joint penalties arrive in RAW
-/// (pre-canonicalisation) stacked coordinates, so the pullback decision must
-/// key on whether the gauge is the identity — NOT on a dimension comparison.
-/// When no columns are dropped the raw and reduced totals coincide even though
-/// `T_full` can still be a nontrivial rotation, and skipping `TᵀST` there
-/// would smooth the wrong quadratic form (a coordinate swap with S = diag(1,2)
-/// must become diag(2,1)).
-///
-/// Shared by the outer-optimizing entry AND the fixed-log-lambda entry
-/// (#2349: the fixed path previously never consulted the joint specs, so a
-/// joint-penalty family — the multinomial per-class centered carrier, whose
-/// per-block penalties are EMPTY — fit completely unpenalized at fixed λ).
-fn pulled_back_joint_penalty_specs<F: CustomFamily + Clone + Send + Sync + 'static>(
+/// A rotation keeps the width, so the gauge itself decides and not a comparison of widths. A
+/// dropped or rotated column can change the nullity, so that is measured on the result.
+fn pulled_back_joint_penalty_specs<F: CustomFamily + ?Sized>(
     family: &F,
     canonical: &gam_identifiability::canonical::CanonicalSpecs,
     reduced_total: usize,
 ) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
     let t_full = &canonical.gauge.t_full;
-    let gauge_is_identity = canonical.gauge.is_identity();
-    raw_joint_penalties(family)?
-        .into_iter()
-        .map(|spec| {
-            let (pulled, nullspace_dim) = if gauge_is_identity {
-                (spec.matrix, spec.nullspace_dim)
-            } else {
-                let pulled = t_full.t().dot(&spec.matrix).dot(t_full);
-                // The gauge changes rank/nullity nontrivially — a dropped
-                // or rotated column can absorb penalized directions or
-                // fold null directions away (reducing diag(1,0) to its
-                // first coordinate has nullity 0, not 1) — so the declared
-                // raw nullity is recomputed on the pulled-back operator
-                // instead of being capped at the reduced total.
-                let (evals, _) =
-                    pulled
-                        .eigh(Side::Lower)
-                        .map_err(|e| CustomFamilyError::Optimization {
-                            context: "fit_custom_family joint penalty pullback rank",
-                            reason: format!(
-                                "eigendecomposition of pulled-back joint penalty '{}' failed: {e}",
-                                spec.label.as_deref().unwrap_or("<unlabeled>"),
-                            ),
-                        })?;
-                let evals_slice =
-                    evals
-                        .as_slice()
-                        .ok_or_else(|| CustomFamilyError::Optimization {
-                            context: "fit_custom_family joint penalty pullback rank",
-                            reason: "non-contiguous eigenvalue buffer".to_string(),
-                        })?;
-                let thresh = positive_eigenvalue_threshold(evals_slice);
-                let rank = evals.iter().filter(|&&ev| ev > thresh).count();
-                (pulled, reduced_total - rank)
-            };
-            let out = gam_problem::JointPenaltySpec {
-                label: spec.label,
-                matrix: pulled,
-                initial_log_lambda: spec.initial_log_lambda,
-                nullspace_dim,
-                // The grouping is a property of the term, not of the basis, so
-                // it survives the pullback unchanged (#2579).
-                group: spec.group,
-            };
-            out.validate()
-                .map_err(|e| CustomFamilyError::ConstraintViolation {
-                    reason: format!("joint penalty validation failed: {e}"),
-                })?;
-            Ok(out)
-        })
-        .collect::<Result<Vec<_>, CustomFamilyError>>()
+    let mut specs = raw_joint_penalties(family)?;
+    for spec in &mut specs {
+        if !canonical.gauge.is_identity() {
+            spec.matrix = t_full.t().dot(&spec.matrix).dot(t_full);
+            let (eigenvalues, _) = spec
+                .matrix
+                .eigh(Side::Lower)
+                .map_err(|error| format!("joint penalty in reduced coordinates: {error}"))?;
+            let threshold = positive_eigenvalue_threshold(
+                eigenvalues.as_slice().expect("eigh returns contiguous eigenvalues"),
+            );
+            let rank = eigenvalues.iter().filter(|value| **value > threshold).count();
+            spec.nullspace_dim = reduced_total - rank;
+        }
+        spec.validate().map_err(|error| CustomFamilyError::ConstraintViolation {
+            reason: format!("joint penalty validation failed: {error}"),
+        })?;
+    }
+    Ok(specs)
 }
 
 /// The criterion the outer search minimizes, at the mode a solve at given penalty strengths
@@ -786,28 +698,19 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     let penalty_counts = validate_blockspecs(specs)?;
     let rho = flatten_log_lambdas(specs);
     let per_block = split_log_lambdas(&rho, &penalty_counts)?;
-    // #2349: carry the family's joint penalty specs exactly like the outer
-    // entry does — the fixed path previously never consulted them, so a
-    // joint-penalty family fit completely UNPENALIZED at user-fixed λ. Each
-    // joint spec's user-fixed λ is its `initial_log_lambda` (per-spec settable
-    // through the family's seed API — the same vector a refusal checkpoint
-    // resume carries).
+    // A joint penalty's given strength is its `initial_log_lambda`.
     let reduced_total: usize = specs.iter().map(|s| s.design.ncols()).sum();
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
+    let joint_log_lambdas = (!joint_specs.is_empty())
+        .then(|| joint_specs.iter().map(|spec| spec.initial_log_lambda).collect::<Array1<f64>>());
     let mut fixed_options = options.clone();
-    let joint_log_lambdas: Option<Array1<f64>> = if joint_specs.is_empty() {
-        None
-    } else {
-        let lambdas: Vec<f64> = joint_specs.iter().map(|s| s.initial_log_lambda).collect();
-        let bundle = gam_problem::JointPenaltyBundle::new(
-            std::sync::Arc::new(joint_specs),
-            lambdas.clone(),
+    if let Some(log_lambdas) = &joint_log_lambdas {
+        fixed_options.joint_penalties = Some(Arc::new(gam_problem::JointPenaltyBundle::new(
+            Arc::new(joint_specs),
+            log_lambdas.to_vec(),
             reduced_total,
-        )
-        .map_err(CustomFamilyError::from)?;
-        fixed_options.joint_penalties = Some(std::sync::Arc::new(bundle));
-        Some(Array1::from(lambdas))
-    };
+        )?));
+    }
     let options = &fixed_options;
     let reduced_warm_start = fixed_lambda_warm_start_for_reduced_specs(warm_start, &canonical);
     let OuterObjectiveEvalResult {
@@ -957,45 +860,6 @@ fn fit_from_owned_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     )
 }
 
-fn owned_mode_from_selection(
-    selection: CustomFamilyJointHyperModeSelection,
-) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
-    let CustomFamilyJointHyperModeSelection {
-        result, mode, ..
-    } = selection;
-    if !result.inner_converged || !mode.inner.converged {
-        return Err(CustomFamilyError::Optimization {
-            context: "owned coefficient-mode selection",
-            reason: "the selected coefficient branch was not converged".to_string(),
-        });
-    }
-    if result.objective.to_bits() != mode.objective.to_bits() {
-        return Err(CustomFamilyError::Optimization {
-            context: "owned coefficient-mode selection objective identity",
-            reason: format!(
-                "selected profile objective changed between the result and its mode: result={:.17e}, mode={:.17e}",
-                result.objective, mode.objective,
-            ),
-        });
-    }
-    let carried = &result.warm_start.inner;
-    let rho_matches = same_bits(&carried.rho, &mode.rho);
-    let beta_matches = carried.block_beta.len() == mode.inner.block_states.len()
-        && carried
-            .block_beta
-            .iter()
-            .zip(&mode.inner.block_states)
-            .all(|(beta, state)| same_bits(beta, &state.beta));
-    if !rho_matches || !beta_matches {
-        return Err(CustomFamilyError::Optimization {
-            context: "owned coefficient-mode selection state identity",
-            reason: "the selected public result and owned inner mode have different rho or coefficient bits"
-                .to_string(),
-        });
-    }
-    Ok(mode)
-}
-
 /// Assemble a caller-fixed coefficient mode. No outer coordinate was
 /// optimized, so the resulting fit deliberately carries no outer certificate.
 pub fn fit_custom_family_user_fixed_log_lambdas_from_mode_selection<
@@ -1006,7 +870,7 @@ pub fn fit_custom_family_user_fixed_log_lambdas_from_mode_selection<
     options: &BlockwiseFitOptions,
     selection: CustomFamilyJointHyperModeSelection,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    fit_from_owned_mode(family, specs, options, owned_mode_from_selection(selection)?, None)
+    fit_from_owned_mode(family, specs, options, selection.mode, None)
 }
 
 /// Assemble the coefficient mode that belongs bit-for-bit to a certified
@@ -1021,7 +885,6 @@ pub fn fit_custom_family_fixed_log_lambdas_from_mode_selection<
     selected_theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<gam_solve::model_types::UnifiedFitResult, CustomFamilyError> {
-    let mode = owned_mode_from_selection(selection)?;
     // The certificate's verdict decides, not the raw definiteness flag: a negative direction
     // along which the criterion was probed and does not descend is a minimum as far as the
     // objective can tell (#2612, gam#2765). A saddle and unevaluated curvature are refused.
@@ -1039,7 +902,7 @@ pub fn fit_custom_family_fixed_log_lambdas_from_mode_selection<
             ),
         });
     }
-    fit_from_owned_mode(family, specs, options, mode, Some((selected_theta, outer)))
+    fit_from_owned_mode(family, specs, options, selection.mode, Some((selected_theta, outer)))
 }
 
 /// Assemble the exact coefficient mode installed by the outer optimizer's

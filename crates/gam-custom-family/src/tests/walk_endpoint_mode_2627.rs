@@ -272,14 +272,19 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     assert_eq!(served.cost.to_bits(), fresh.cost.to_bits());
     assert_eq!(bits(&served.gradient), bits(&fresh.gradient));
 
-    // The mode is served at no other θ, and not once the seed has moved.
+    // The mode is served to its own seed and, once its step is accepted, to itself. It is
+    // served at no other θ and to no other seed.
     let seed = |state: &CustomOuterState, theta: &Array1<f64>| {
         crate::outer_search::SeedIdentity::of(state.seed_for(theta))
     };
     let other_theta = array![2.0];
     assert!(state.published_at(&trial_theta, &seed(&state, &trial_theta)).is_some());
     assert!(state.published_at(&other_theta, &seed(&state, &other_theta)).is_none());
+    assert!(state.published_at(&trial_theta, &None).is_none());
+    let before = seed(&state, &trial_theta);
     accepted_steps.fetch_add(1, Ordering::Relaxed);
     state.adopt_accepted_steps();
-    assert!(state.published_at(&trial_theta, &seed(&state, &trial_theta)).is_none());
+    let after = seed(&state, &trial_theta);
+    assert!(before != after, "the accepted step moves the seed");
+    assert!(state.published_at(&trial_theta, &after).is_some());
 }

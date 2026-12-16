@@ -6770,11 +6770,7 @@ pub(crate) fn terminal_mode_binding_rejects_gradient_substitution() {
     let objective = owned.result.objective;
     let certified_outer = certified_test_outer(theta.clone(), objective);
     let substituted = CustomFamilyTerminalMode {
-        theta,
-        objective,
-        // The certified fixture owns an exact zero terminal gradient. Keeping
-        // theta/objective/mode identical while substituting only this vector
-        // must still fail closed.
+        // The certified gradient is exactly zero, and everything else is the certified mode's.
         gradient: array![1.0],
         mode: owned.mode,
     };
@@ -6842,24 +6838,6 @@ pub(crate) fn labeled_terminal_mode_keeps_one_outer_rho_for_two_physical_penalti
         persistent.rho, theta,
         "persistent custom-family warm starts are keyed by outer/labeled rho, not physical slots",
     );
-
-    let objective = eval.objective;
-    let gradient = eval.gradient.clone();
-    let mode = CustomFamilyOwnedMode {
-        objective,
-        rho: theta.clone(),
-        hyper_values: Array1::zeros(0),
-        inner: eval.inner,
-        psi_scores: None,
-    };
-    let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &gradient, mode);
-    let terminal = state
-        .terminal_mode
-        .take()
-        .expect("the non-Clone mode must move exactly once into terminal ownership");
-    assert_eq!(terminal.mode.rho, theta);
-    assert_eq!(terminal.theta.len(), 1);
 }
 
 /// #2668 row 30: only an accepted outer iterate seeds the search. A trial the
@@ -7252,8 +7230,6 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
 
     let objective = profiled.objective;
     let terminal = CustomFamilyTerminalMode {
-        theta: rho.clone(),
-        objective,
         gradient: profiled.gradient,
         mode: CustomFamilyOwnedMode {
             objective,
@@ -7299,39 +7275,31 @@ pub(crate) fn failed_terminal_probe_clears_stale_owned_mode() {
         stacked_design: None,
         stacked_offset: None,
     }];
-    let theta = array![0.0];
-    let hyper_layout = test_design_hyper_layout(vec![vec![]]);
-    let evaluated = evaluate_custom_family_joint_hyper_owned(
-        &OneBlockIdentityFamily,
-        &specs,
-        &BlockwiseFitOptions {
-            use_remlobjective: false,
-            compute_covariance: false,
-            ..BlockwiseFitOptions::default()
-        },
-        &theta,
-        &hyper_layout,
-        None,
-        EvalMode::ValueOnly,
-    )
-    .expect("stale terminal mode fixture");
-    let objective = evaluated.result.objective;
-    let mode = CustomFamilyOwnedMode {
-        objective,
-        rho: theta.clone(),
-        hyper_values: Array1::zeros(0),
-        inner: evaluated.mode.inner,
-        psi_scores: None,
+    let options = BlockwiseFitOptions {
+        use_remlobjective: false,
+        compute_covariance: false,
+        ..BlockwiseFitOptions::default()
     };
+    let penalty_counts = validate_blockspecs(&specs).expect("one penalty");
+    let layout = penalty_label_layout_with_joint(&specs, penalty_counts, Vec::new())
+        .expect("one outer coordinate");
+    let criterion = crate::outer_search::OuterCriterion {
+        specs: &specs,
+        options: &options,
+        layout: &layout,
+        rho_prior: &gam_problem::RhoPrior::Flat,
+        canonical_start: None,
+        store: None,
+        hessian_declared: false,
+    };
+    let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
     let mut state = CustomOuterState::new(None);
-    state.install_terminal_mode(&theta, objective, &array![0.0], mode);
+    criterion
+        .evaluate(&OneBlockIdentityFamily, &mut state, &array![0.0], order)
+        .expect("the criterion is priced at the start");
     assert!(state.terminal_mode.is_some());
-
-    // This is the transaction boundary used immediately before every
-    // derivative-bearing outer probe. A subsequent Err/infeasible return does
-    // not reinstall anything, so the previous successful basin cannot leak
-    // into certified assembly.
-    state.begin_terminal_evaluation();
+    let failed = criterion.evaluate(&OneBlockIdentityFamily, &mut state, &array![f64::NAN], order);
+    assert!(failed.is_err() || failed.is_ok_and(|eval| !eval.cost.is_finite()));
     assert!(
         state.terminal_mode.is_none(),
         "a failed derivative probe must leave no stale terminal mode",

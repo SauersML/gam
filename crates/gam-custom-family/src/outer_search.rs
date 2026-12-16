@@ -3,61 +3,37 @@
 
 use super::*;
 
-/// Bind one evaluator-owned coefficient mode to the optimizer-owned terminal
-/// certificate and consume the carrier on success.
+/// The mode the certified optimum belongs to.
 ///
-/// Every comparison is bitwise. Numerically close state is not interchangeable
-/// provenance for a nonconvex profiled objective, and there is deliberately no
-/// warm-start/re-evaluation fallback when any part of the identity differs.
+/// Its point, value and gradient must be the certified ones bit for bit. A nonconvex problem
+/// can hold another mode with nearly the same numbers.
 pub(crate) fn bind_certified_custom_family_terminal_mode(
     terminal: CustomFamilyTerminalMode,
-    certified_outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
+    certified: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
-    let certified_gradient = certified_outer.final_gradient().ok_or_else(|| {
-        CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal gradient ownership",
-            reason: "certified outer result retained no exact analytic terminal gradient; no fit was assembled"
-                .to_string(),
-        }
-    })?;
-    if !same_bits(&terminal.theta, certified_outer.rho()) {
-        return Err(CustomFamilyError::InvalidInput {
-            context: "fit_custom_family terminal theta identity",
-            reason: format!(
-                "terminal coefficient mode does not bitwise match the certified outer \
-                 hyperparameter vector: terminal.theta={:?} vs certified.rho={:?}",
-                terminal.theta.as_slice().unwrap_or(&[]),
-                certified_outer.rho().as_slice().unwrap_or(&[]),
-            ),
-        });
+    let CustomFamilyTerminalMode { gradient, mode } = terminal;
+    let refused = |reason: String| CustomFamilyError::Optimization {
+        context: "fit_custom_family terminal mode",
+        reason,
+    };
+    if !same_bits(&mode.rho, certified.rho()) {
+        return Err(refused(format!(
+            "its smoothing parameters {} do not bitwise match the certified ones {}",
+            mode.rho,
+            certified.rho()
+        )));
     }
-    if terminal.objective.to_bits() != certified_outer.final_value().to_bits() {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal objective identity",
-            reason: format!(
-                "terminal coefficient-mode objective does not bitwise match the certified outer objective: terminal={:.17e}, certified={:.17e}",
-                terminal.objective,
-                certified_outer.final_value(),
-            ),
-        });
+    if mode.objective.to_bits() != certified.final_value().to_bits() {
+        return Err(refused(format!(
+            "its objective {:.17e} does not bitwise match the certified one {:.17e}",
+            mode.objective,
+            certified.final_value()
+        )));
     }
-    if !same_bits(&terminal.gradient, certified_gradient) {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal gradient identity",
-            reason: "terminal coefficient-mode gradient does not bitwise match the optimizer-owned analytic certificate gradient"
-                .to_string(),
-        });
+    if !certified.final_gradient().is_some_and(|certified| same_bits(&gradient, certified)) {
+        return Err(refused("its gradient does not bitwise match the certified one".to_string()));
     }
-    if terminal.mode.objective.to_bits() != terminal.objective.to_bits()
-        || !same_bits(&terminal.mode.rho, &terminal.theta)
-    {
-        return Err(CustomFamilyError::Optimization {
-            context: "fit_custom_family terminal carrier identity",
-            reason: "terminal outer payload and its owned coefficient mode have different objective or hyperparameter bits"
-                .to_string(),
-        });
-    }
-    Ok(terminal.mode)
+    Ok(mode)
 }
 
 /// The coefficient mode the outer search starts from, and the rule that chose it (#2661).
@@ -189,7 +165,7 @@ impl OuterCriterion<'_> {
         outer.last_criterion_rank = None;
         outer.last_incumbent_mode_excess = None;
         if mode != EvalMode::ValueOnly {
-            outer.begin_terminal_evaluation();
+            outer.terminal_mode = None;
         }
         let seed = SeedIdentity::of(if force_cold {
             self.canonical_start
@@ -197,7 +173,7 @@ impl OuterCriterion<'_> {
             outer.seed_for(rho)
         });
         let priced = match outer.published_at(rho, &seed) {
-            Some(inner) => outerobjective_from_coefficient_mode_labeled(
+            Some((inner, incumbent_mode_excess)) => outerobjective_from_coefficient_mode_labeled(
                 family,
                 self.specs,
                 self.options,
@@ -206,7 +182,8 @@ impl OuterCriterion<'_> {
                 self.rho_prior,
                 inner.clone(),
                 mode,
-            ),
+            )
+            .map(|eval| OuterObjectiveEvalResult { incumbent_mode_excess, ..eval }),
             None => {
                 let starts: Vec<_> = if force_cold {
                     std::iter::once(self.canonical_start)
@@ -240,9 +217,12 @@ impl OuterCriterion<'_> {
             return Ok(OuterEval::infeasible(rho.len()));
         }
         publish_outer_selected_evaluation(&eval);
-        if force_cold || mode == EvalMode::ValueOnly {
-            outer.record_published(rho, seed, eval.inner.clone());
-        }
+        outer.published = Some(PublishedAt {
+            theta: theta_bits(rho),
+            seed,
+            inner: eval.inner.clone(),
+            incumbent_mode_excess: eval.incumbent_mode_excess,
+        });
         outer.last_criterion_rank = eval.criterion_rank;
         outer.last_incumbent_mode_excess = eval.incumbent_mode_excess;
         outer.last_error = None;
@@ -257,18 +237,16 @@ impl OuterCriterion<'_> {
         }
         store_persistent_custom_family_warm_start(self.store, self.specs, &eval.warm_start);
         outer.record_first_order_mode(eval.warm_start);
-        outer.install_terminal_mode(
-            rho,
-            eval.objective,
-            &eval.gradient,
-            CustomFamilyOwnedMode {
+        outer.terminal_mode = Some(CustomFamilyTerminalMode {
+            gradient: eval.gradient.clone(),
+            mode: CustomFamilyOwnedMode {
                 objective: eval.objective,
                 rho: rho.clone(),
                 hyper_values: Array1::zeros(0),
                 inner: eval.inner,
                 psi_scores: None,
             },
-        );
+        });
         Ok(OuterEval {
             cost: eval.objective,
             gradient: eval.gradient,
@@ -349,94 +327,50 @@ impl OuterCriterion<'_> {
     }
 }
 
+/// What the outer search remembers between evaluations.
+///
+/// The criterion must be a function of `θ`, so an evaluation starts from the mode of the last
+/// accepted iterate and never from a rejected trial's. Seeding from the last trial made two
+/// modes at one `θ` alternate under the line search without end (#2668).
 pub(crate) struct CustomOuterState {
-    /// Inner mode of the incumbent outer iterate, the seed of every search
-    /// evaluation. Only an accepted iterate replaces it (#2668). When every trial
-    /// wrote its own mode here, the next trial started from wherever the last one
-    /// converged. The objective then depended on search history, and two
-    /// converged inner modes at one ρ alternated under the line search without
-    /// end: on row 30 of #2668, probes 1e-4 apart priced 348.108 and 351.557.
+    /// The mode of the last accepted iterate, or the caller's seed before there is one.
     pub(crate) warm_cache: Option<ConstrainedWarmStart>,
     pub(crate) reset_warm_cache: Option<ConstrainedWarmStart>,
-    /// Exact derivative-bearing coefficient mode installed by the most recent
-    /// analytic outer evaluation.
-    ///
-    /// This is deliberately an ownership slot rather than a warm-start cache:
-    /// `CustomFamilyOwnedMode` is non-`Clone`, so fit assembly can consume the
-    /// one inner result that produced the certified objective and derivatives
-    /// without re-entering the (potentially nonconvex) coefficient solver.
+    /// The mode the fit is built from, once its evaluation is certified.
     pub(crate) terminal_mode: Option<CustomFamilyTerminalMode>,
-    /// Typed refusal from the last failed or infeasible objective evaluation.
-    ///
-    /// This is diagnostic evidence only; it never authorizes a fit. Keeping the
-    /// source whole lets terminal reporting render it once and lets tests or
-    /// downstream classifiers inspect exact inner convergence fields without
-    /// parsing text.
+    /// Why the last failed evaluation failed. A diagnostic only.
     pub(crate) last_error: Option<CustomFamilyError>,
-    /// The most recent uncertified inner solve any evaluation of this search
-    /// raised, recorded by [`Self::record_refusal`].
-    ///
-    /// Unlike [`Self::last_error`], no later evaluation, reset or reseed clears
-    /// it. When the search ends uncertified it becomes
-    /// `OuterSmoothingFailed::search_inner_refusal`, which the fit boundary names
-    /// even when finite trials ran after it (#2943).
+    /// The last coefficient solve of this search that did not converge. Nothing clears it: a
+    /// search that ends without a certificate names it even after later finite trials (#2943).
     pub(crate) last_inner_refusal: Option<CustomFamilyError>,
     pub(crate) outer_derivative_pilot: Option<OuterDerivativePilotSchedule>,
-    /// #2349 — one-shot "re-evaluate COLD" pulse shared with the outer
-    /// cost-stall guard (via `OuterProblem::with_stuck_stall_cold_reeval_signal`).
-    /// The guard raises it when it grants a STUCK-stall escape; the outer-eval
-    /// closures observe it, drop the warm cache for that evaluation, and latch
-    /// [`Self::force_cold_latched`] so the remainder of the outer run stays on
-    /// the trajectory-independent COLD surface.
+    /// Raised by the optimizer to leave a stall that the history of modes caused (#2349).
     pub(crate) force_cold_signal: Arc<AtomicBool>,
-    /// Latched once the cold-reeval pulse has fired: every subsequent outer
-    /// evaluation re-solves the inner problem cold, so the profiled objective
-    /// ARC sees is a consistent function of ρ (no warm-start hysteresis) and the
-    /// optimizer can descend past the near-separating stall. Survives
-    /// [`Self::reset`] on purpose — the terminal certificate must be measured on
-    /// the same cold surface the descent used (see `reset`).
+    /// Set by the first such signal. Every later evaluation then starts cold, the terminal one
+    /// included, so that the certificate reads the surface the search descended.
     pub(crate) force_cold_latched: bool,
-    /// Accepted outer steps, advanced by the optimizer's accept observer through
-    /// the channel `OuterProblem::with_stuck_stall_cold_reeval_signal` wires.
+    /// Accepted outer steps, counted by the optimizer.
     pub(crate) accepted_step_signal: Arc<AtomicUsize>,
-    /// How many of those steps [`Self::adopt_accepted_steps`] has folded in.
+    /// How many of them [`Self::adopt_accepted_steps`] has folded in.
     pub(crate) accepted_steps_adopted: usize,
-    /// Whether `warm_cache` already holds an evaluated incumbent's mode rather
-    /// than the caller's seed.
+    /// Whether `warm_cache` is an evaluated iterate's mode and not the caller's seed.
     pub(crate) incumbent_established: bool,
-    /// Mode of the latest converged first-order evaluation since the last
-    /// accepted step, held until the optimizer reports that step accepted.
+    /// The mode of the latest first-order evaluation, until its step is accepted.
     pub(crate) pending_first_order_mode: Option<ConstrainedWarmStart>,
-    /// Certified mode of the current walk's latest accepted iterate: the walk's
-    /// starting iterate, then each iterate the optimizer accepts (#2627).
+    /// The mode of the current walk's latest accepted iterate.
     pub(crate) walk_iterate: Option<ConstrainedWarmStart>,
-    /// Certified modes of the walks a reset has ended, keyed by the bits of the θ
-    /// each walk last accepted (#2627).
-    ///
-    /// An evaluation at a θ a walk accepted is solved from that iterate's own
-    /// certified mode, the rule `ExactCoefficientModeBranch` applies to the
-    /// exact-joint drivers (gam#2765). The terminal certification resets before
-    /// each of its installations at the winner's θ, and a reset leaves the
-    /// caller's seed. Without this, every one of those installations re-solved
-    /// from that seed the mode the walk had already certified at θ: six identical
-    /// cold 26-cycle solves, about 61 s, on the event-history prior-centred fit
-    /// (job 1212656). Solved from the certified mode, each is a same-ρ reuse, and
-    /// finalize and certify still start from one state (#2334). A filed mode is
-    /// a start, not a value: the inner solve reuses it only when its own same-ρ
-    /// check accepts it under the evaluation's current contract, and otherwise
-    /// seeds β from it. One mode per walk, not per iterate: inside a walk the
-    /// incumbent's own θ is served by `warm_cache`.
+    /// The modes that ended walks last accepted, by the bits of their `θ` (#2627). The terminal
+    /// evaluations come after a reset, and start from the winner's own mode here instead of
+    /// solving it again from the caller's seed.
     pub(crate) walk_endpoints: Vec<(Vec<u64>, ConstrainedWarmStart)>,
-    /// The mode the latest value probe or cold evaluation published (#979, #3322).
+    /// The mode of the latest successful evaluation (#979, #3322).
     pub(crate) published: Option<PublishedAt>,
-    /// Kept rank of the criterion the most recent successful evaluation priced (#2765),
-    /// published to the outer search through `OuterObjective::criterion_rank`.
+    /// The kept rank of the criterion the latest successful evaluation priced (#2765).
     pub(crate) last_criterion_rank: Option<usize>,
-    /// How far the incumbent's own mode sat above the mode the most recent successful
-    /// evaluation published (gam#3173), through `OuterObjective::incumbent_mode_excess`.
+    /// How far the incumbent's own mode sat above the published one there (gam#3173).
     pub(crate) last_incumbent_mode_excess: Option<f64>,
-    /// The fit's fixed starts (gam#3173): every evaluation also solves a mode from each, and
-    /// publishes the certified mode with the lowest penalized objective ([`evaluate_lowest_mode`]).
+    /// Starts every evaluation solves from as well, to publish the lowest certified mode
+    /// ([`evaluate_lowest_mode`], gam#3173).
     pub(crate) fixed_starts: Vec<Option<ConstrainedWarmStart>>,
 }
 
@@ -461,16 +395,17 @@ impl SeedIdentity {
     }
 }
 
-/// A published mode, the bits of the θ it was published at, and the seed it was solved from.
+/// The mode an evaluation published, the `θ` it belongs to and the seed it was solved from.
 ///
-/// An evaluation is one deterministic computation of θ and its seed. A line search asks for a
-/// value and then for the gradient at the same θ, and a certificate asks again at the last one.
-/// Such an evaluation prices this mode and solves nothing. At any other θ, and once the seed
-/// has moved, the mode is not used at all, so it carries no history (#2668).
+/// An evaluation is one deterministic computation of `θ` and its seed, and a solve that starts
+/// at a mode returns it. So a gradient asked for after its value, or a certificate after the
+/// last gradient, prices this mode and solves nothing. At another `θ`, or from another seed,
+/// the mode is not used at all.
 pub(crate) struct PublishedAt {
     theta: Vec<u64>,
     seed: Option<SeedIdentity>,
     inner: BlockwiseInnerResult,
+    incumbent_mode_excess: Option<f64>,
 }
 
 impl CustomOuterState {
@@ -551,32 +486,28 @@ impl CustomOuterState {
         screened_outer_warm_start(endpoint.or(self.warm_cache.as_ref()), theta)
     }
 
-    /// The recorded mode, where it was published at bitwise `theta` from a seed of this identity.
+    /// The latest published mode where an evaluation at `theta` from `seed` would publish it
+    /// again, with how far the incumbent's own mode sat above it.
     pub(crate) fn published_at(
         &self,
         theta: &Array1<f64>,
         seed: &Option<SeedIdentity>,
-    ) -> Option<&BlockwiseInnerResult> {
-        self.published
-            .as_ref()
-            .filter(|published| published.theta == theta_bits(theta) && published.seed == *seed)
-            .map(|published| &published.inner)
+    ) -> Option<(&BlockwiseInnerResult, Option<f64>)> {
+        let published = self.published.as_ref()?;
+        if published.theta != theta_bits(theta) {
+            return None;
+        }
+        if published.seed == *seed {
+            return Some((&published.inner, published.incumbent_mode_excess));
+        }
+        let itself = SeedIdentity {
+            theta: theta_bits(theta),
+            block_beta: published.inner.block_states.iter().map(|s| theta_bits(&s.beta)).collect(),
+        };
+        (seed.as_ref() == Some(&itself)).then_some((&published.inner, None))
     }
 
-    pub(crate) fn record_published(
-        &mut self,
-        theta: &Array1<f64>,
-        seed: Option<SeedIdentity>,
-        inner: BlockwiseInnerResult,
-    ) {
-        self.published = Some(PublishedAt { theta: theta_bits(theta), seed, inner });
-    }
-
-    /// Observe the shared cold-reeval pulse (consuming it) and the sticky
-    /// latch: returns `true` when this and every following outer evaluation
-    /// must re-solve the inner problem COLD (#2349). The pulse is raised by the
-    /// outer cost-stall guard on a STUCK-stall escape; once seen it latches for
-    /// the remainder of the run so ARC descends a consistent surface.
+    /// Whether this evaluation starts cold ([`Self::force_cold_latched`]).
     pub(crate) fn take_force_cold(&mut self) -> bool {
         if self.force_cold_signal.swap(false, Ordering::Relaxed) {
             self.force_cold_latched = true;
@@ -584,14 +515,8 @@ impl CustomOuterState {
         self.force_cold_latched
     }
 
-    /// Fold in every outer step the optimizer accepted since the previous
-    /// evaluation (#2668). Called at the head of each search evaluation and by
-    /// [`Self::reset`].
-    ///
-    /// The accept observer fires once the accepted iterate's first-order
-    /// evaluation has run, so the pending mode is that iterate's, and it becomes
-    /// the seed. A move the observer never reports leaves the older incumbent
-    /// seeding, which still does not depend on any rejected trial.
+    /// Fold in the steps accepted since the previous evaluation: the pending mode is the
+    /// accepted iterate's and becomes the seed.
     pub(crate) fn adopt_accepted_steps(&mut self) {
         let reported = self.accepted_step_signal.load(Ordering::Relaxed);
         if reported == self.accepted_steps_adopted {
@@ -608,12 +533,8 @@ impl CustomOuterState {
         self.warm_cache = Some(mode);
     }
 
-    /// Record the inner mode of a converged first-order evaluation (#2668).
-    ///
-    /// The first one after a reset is the search's starting iterate and seeds at
-    /// once. Every later one waits until [`Self::adopt_accepted_steps`] sees its
-    /// step accepted, and a trial the optimizer rejects is replaced by the next
-    /// trial's mode without ever seeding. Value probes record nothing.
+    /// Record the mode of a first-order evaluation. The first one after a reset is the walk's
+    /// starting iterate and seeds at once. A later one waits for its step to be accepted.
     pub(crate) fn record_first_order_mode(&mut self, mode: ConstrainedWarmStart) {
         if self.incumbent_established {
             self.pending_first_order_mode = Some(mode);
@@ -623,9 +544,6 @@ impl CustomOuterState {
         }
     }
 
-    /// Record the typed refusal of one objective evaluation. An uncertified
-    /// inner solve is also kept as the search's whole-search record, which
-    /// neither a later evaluation nor a reset clears (#2943).
     pub(crate) fn record_refusal(&mut self, refusal: CustomFamilyError) {
         if matches!(refusal, CustomFamilyError::InnerSolveNotConverged { .. }) {
             self.last_inner_refusal = Some(refusal.clone());
@@ -647,14 +565,10 @@ impl CustomOuterState {
             .as_ref()
             .is_some_and(OuterDerivativePilotSchedule::enter_exact_phase);
         if transitioned {
-            // The sampled pilot's final converged inner mode is the exact
-            // stage's warm baseline. `run_outer_uncertified` resets before its
-            // seed loop, so promote the live cache into the reset slot first.
+            // The pilot's modes belong to the sampled measure. Its last one is a start only.
             self.reset_warm_cache = self.warm_cache.clone();
             self.terminal_mode = None;
             self.last_error = None;
-            // The pilot's certified modes were solved on the sampled measure, so
-            // none of them is the exact stage's certified mode at its θ (#2627).
             self.walk_endpoints.clear();
             self.walk_iterate = None;
             self.published = None;
@@ -664,11 +578,8 @@ impl CustomOuterState {
     }
 
     pub(crate) fn reset(&mut self) {
-        // A reset ends the walk. Its last accepted iterate is usually still
-        // pending, because the optimizer reports the final step accepted and then
-        // stops, so no evaluation folds it in (#2627). Fold it in and file the
-        // walk's certified mode under its θ before the caller's seed replaces the
-        // incumbent.
+        // The optimizer stops after it reports the last step accepted, so that step is still
+        // pending here (#2627).
         self.adopt_accepted_steps();
         if let Some(mode) = self.walk_iterate.take() {
             let key = theta_bits(&mode.rho);
@@ -677,45 +588,9 @@ impl CustomOuterState {
         }
         self.warm_cache = self.reset_warm_cache.clone();
         self.terminal_mode = None;
-        // The reset seed is the caller's, not an evaluated incumbent, and steps
-        // accepted before the reset belong to the previous search (#2668).
         self.incumbent_established = false;
         self.pending_first_order_mode = None;
         self.accepted_steps_adopted = self.accepted_step_signal.load(Ordering::Relaxed);
-        // #2349: the cold-reeval latch deliberately SURVIVES reset. `reset` runs
-        // between screened seeds/retries AND immediately before terminal
-        // certification (run.rs finalize/certify); clearing it there would
-        // re-evaluate `result.rho` WARM — reintroducing the very warm-start
-        // hysteresis whose descent found that point on the COLD surface, and the
-        // certificate would disagree with the trajectory that produced it. Once
-        // any evaluation has revealed the near-separating stall, the whole fit
-        // (all remaining seeds and the terminal certificate) stays on the
-        // consistent cold surface.
-    }
-
-    /// Begin one derivative-bearing outer evaluation transaction.
-    ///
-    /// Clearing happens before any fallible work. Only
-    /// [`Self::install_terminal_mode`] commits a replacement, so every error or
-    /// infeasible return leaves the state empty rather than exposing an older
-    /// coefficient basin as terminal evidence.
-    pub(crate) fn begin_terminal_evaluation(&mut self) {
-        self.terminal_mode = None;
-    }
-
-    pub(crate) fn install_terminal_mode(
-        &mut self,
-        theta: &Array1<f64>,
-        objective: f64,
-        gradient: &Array1<f64>,
-        mode: CustomFamilyOwnedMode,
-    ) {
-        self.terminal_mode = Some(CustomFamilyTerminalMode {
-            theta: theta.clone(),
-            objective,
-            gradient: gradient.clone(),
-            mode,
-        });
     }
 
     pub(crate) fn seed_cached_beta(
@@ -741,11 +616,8 @@ impl CustomOuterState {
     }
 }
 
-/// The mode an evaluation priced, with the point, value and gradient bit for bit, so that the
-/// optimizer's certified result can be bound to it.
+/// The mode the latest evaluation with derivatives priced, beside the gradient it reported.
 pub(crate) struct CustomFamilyTerminalMode {
-    pub(crate) theta: Array1<f64>,
-    pub(crate) objective: f64,
     pub(crate) gradient: Array1<f64>,
     pub(crate) mode: CustomFamilyOwnedMode,
 }
