@@ -90,13 +90,13 @@ numerically (the script is named), **[C]** conjectured or supported by evidence 
    that path (cap 60, 1e-5, 1e-4, 1e-6, 1e-8, ×10, 1e8).
 8. **Ad hoc items in the multinomial path, each with a replacement in §6:**
    - ~~`multinomial.rs:116` (inner tol 1e-5 taken from a measured plateau)~~ removed (#4053);
-   - `:170` (exact outer Hessian gated at dimension ≤ 24);
+   - ~~`:170` (exact outer Hessian gated at dimension ≤ 24)~~ removed (#3201);
    - ~~`:183` (separation threshold |η| > 25)~~ removed (#4173), replaced by the pre-fit
      certificate `certify_multinomial_separation`;
    - ~~`:195` (outer tol 1e-7 as a floor)~~ removed (#4053);
    - `:129` (a penalty rescale that is harmless but unneeded);
-   - `:145` and `:3537-3542` (references to "±10 box" and `effective_df_floor_rho_upper_bounds`
-     boxes);
+   - ~~`:145` (reference to a "±10 box")~~ removed with the gate (#3201), and `:3537-3542`
+     (reference to `effective_df_floor_rho_upper_bounds` boxes);
    - the vgam test comment at `quality_vs_vgam_multinomial_softmax.rs:826-828` still describes a
      "single tied λ per term", which contradicts the equivariant per-class specs actually used.
 
@@ -594,10 +594,10 @@ formulas of §3.4 and Thm 3.6.
   Recommendation: (B) by default, since it penalizes all classes symmetrically, recovers the null,
   and has a smaller D. (A) is an opt-in "class-specific smoothness" mode. For K = 3, option (A) is
   a full chart of Sym⁺(2).
-- **Delete** `MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM = 24` (`multinomial.rs:170`) and
-  `multinomial_formula_use_outer_hessian`. The exact outer Hessian is always available analytically
-  (§3.4). Its cost is O(D²) trace products, each of which reuses H^{−1}Ṡ_j. Choosing it by a
-  calibrated dimension is a magic constant.
+- **Done (#3201):** `MULTINOMIAL_EXACT_OUTER_HESSIAN_MAX_DIM = 24` and
+  `multinomial_formula_use_outer_hessian` are deleted. The exact outer Hessian is always available
+  analytically (§3.4), and the formula fit declares it at every dimension. Its cost is O(D²) trace
+  products, each of which reuses H^{−1}Ṡ_j.
 - **Done in #4173.** Deleted `MULTINOMIAL_SEPARATION_ETA_THRESHOLD = 25` (`multinomial.rs:183`), and replaced it with
   the Prop 3.5 LP pre-check on N_λ, which with the default ridges means intercepts only (an empty or
   pure class). On ∂Λ (option A) or at λ → 0, report "no finite optimum", or require the Jeffreys
@@ -616,8 +616,9 @@ formulas of §3.4 and Thm 3.6.
   the criterion's own absolute units.
 - **Remove** `multinomial_formula_penalty_scale` (`multinomial.rs:129`). It is not wrong, since a
   constant rescale of S only shifts ρ̂. But it exists to keep ρ inside boxes that SPEC forbids, and
-  the "±10 box" / `effective_df_floor_rho_upper_bounds` comments (`multinomial.rs:145, 3537-3542`)
-  document box-dependence that should go with the boxes.
+  the ~~"±10 box" (`multinomial.rs:145`)~~ (removed with the gate, #3201) and
+  `effective_df_floor_rho_upper_bounds` (`multinomial.rs:3537-3542`) comments document
+  box-dependence that should go with the boxes.
 - **Certificate for a multinomial fit:**
   1. inner: ‖∇f‖ ≤ δ_g, and the Cholesky of H succeeds with λ_min(H) > δ_H = c_p ε ‖H‖_2,
      c_p = p(p+1) (Higham Thm 10.7), on the identified ALR span;

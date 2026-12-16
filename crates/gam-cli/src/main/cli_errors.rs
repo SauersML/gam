@@ -135,12 +135,6 @@ impl From<gam::estimate::EstimationError> for CliError {
     }
 }
 
-impl From<gam_sae::manifold::SaeFitError> for CliError {
-    fn from(err: gam_sae::manifold::SaeFitError) -> Self {
-        Self::typed(err.to_string(), err.advice(), err.error_category())
-    }
-}
-
 impl From<gam_model_api::saved_model::SavedModelError> for CliError {
     fn from(err: gam_model_api::saved_model::SavedModelError) -> Self {
         // `SavedModelError` declares no advice, so, as on the Python side, the

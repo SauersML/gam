@@ -1,6 +1,6 @@
 """Regression: differentiable ``duchon_basis`` input-location VJP (gam#2097).
 
-``gamfit.torch._basis.duchon_basis`` used to build its forward design with a
+``gamfit._torch_basis.duchon_basis`` used to build its forward design with a
 *different* Rust builder (``build_duchon_basis``) than the one that produced the
 analytic jets its backward contracts against
 (``build_duchon_basis_design_and_jets`` via ``duchon_basis_with_jets``). On the
@@ -22,7 +22,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from gamfit.torch._basis import duchon_basis  # noqa: E402
+from gamfit._torch_basis import duchon_basis  # noqa: E402
 
 
 def _central_fd_grad(points, centers, m, weights, eps=1e-6):
