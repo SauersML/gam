@@ -546,7 +546,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         input_fingerprint: None,
     };
     let mut fit = assemble_fit_at_mode(
-        label_layout.family_at(family, &rho_star)?.as_ref(),
+        &*label_layout.family_at(family, &rho_star)?,
         inner,
         FitAtMode {
             route: "fit_custom_family",

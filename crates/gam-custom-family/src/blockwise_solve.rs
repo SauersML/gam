@@ -168,7 +168,7 @@ pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     let per_block = split_log_lambdas(&physical_rho, &layout.penalty_counts)?;
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let inner = inner_blockwise_fit(
-        layout.family_at(family, rho)?.as_ref(),
+        &*layout.family_at(family, rho)?,
         specs,
         &per_block,
         labeled_options.as_ref(),
@@ -212,7 +212,7 @@ pub(crate) fn outerobjective_from_coefficient_mode_labeled<
     let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let base = evaluate_custom_family_hyper_from_coefficient_mode(
-        layout.family_at(family, rho)?.as_ref(),
+        &*layout.family_at(family, rho)?,
         specs,
         labeled_options.as_ref(),
         &layout.penalty_counts,

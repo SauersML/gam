@@ -3855,8 +3855,8 @@ impl OuterParameters<GaussianOfUnknownDispersion> for GaussianOfUnknownDispersio
     fn domain(&self) -> OuterParameterDomain {
         OuterParameterDomain {
             start: array![self.log_dispersion],
-            lower: array![-20.0],
-            upper: array![20.0],
+            lower: array![self.log_dispersion - 20.0],
+            upper: array![self.log_dispersion + 20.0],
             lower_is_limit: vec![false],
             log_curvature: -self.log_dispersion,
         }

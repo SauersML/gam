@@ -120,7 +120,7 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
             let (mut inner, _) =
                 correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
             certify_inner_mode(
-                layout.family_at(family, rho)?.as_ref(),
+                &*layout.family_at(family, rho)?,
                 specs,
                 &labeled_options,
                 &mut inner,
@@ -269,7 +269,8 @@ impl OuterCriterion<'_> {
             mode: CustomFamilyOwnedMode {
                 objective: eval.objective,
                 rho: rho.clone(),
-                hyper_values: eval.hyper_values,
+                // `rho` is the whole outer point here, the family's parameters included.
+                hyper_values: Array1::zeros(0),
                 inner: eval.inner,
                 psi_scores: eval.psi_scores,
             },
