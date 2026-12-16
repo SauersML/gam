@@ -10,7 +10,6 @@
   errors of the linear predictor came out far too large, which pulled the default
   prediction, the posterior mean, towards one half and widened its intervals. `mean_plugin` was
   not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
-
 - **Sparse autoencoders and the torch bridge moved to
   [gam-sae](https://github.com/SauersML/gam-sae).** `gamfit.sae`, `gamfit.torch`,
   `gamfit.identifiability`, the `gam crosscoder` command and the Rust path `gam::terms::sae`
@@ -591,6 +590,7 @@
   now anchors on that law instead of the closed form, and saves. Its label is
   `estimated-moving-law` with `uncertified` set, not `gaussian-uncertified`. A score whose
   law moves in SHAPE is unchanged.
+
 
 - **Every binomial `flexible(...)` link fit panicked with `capacity overflow`** (gam#4570). The mean-wiggle
   loop's Anderson mixer took `options.outer_max_iter` as its history depth and the accelerator preallocated that
@@ -4169,6 +4169,7 @@ each fix does not reach. The summary above is derived from these; this is the
 record. (Two headings, not one, because `.github/workflows/publish.yml`
 extracts the FIRST `## ` section as the GitHub release body, and the record
 below is four hundred kilobytes.)
+
 
 - **A converged, certified fit now says whether the basis it converged on can
   represent what it was asked to model (#2774).** The filed fixture is a
@@ -8063,6 +8064,7 @@ below is four hundred kilobytes.)
   data — a response transform — where a boundary knot's multiplicity is
   invisible because the evaluation point never moves across it.
 
+
 - **The multinomial's Firth/Jeffreys separation certificate is now taken on
   `ker(S_λ)` — the directions no smoothing parameter reaches — instead of the
   whole identifiable span (#2612).** `27301d428` fixed which *matrix* the arming
@@ -11531,6 +11533,8 @@ parity reference) actually uses.
   weight `w_s` rather than the observed-information weight `w_h`, with a
   defense-in-depth reject of non-positive `snr_proxy` in the SAE global-optimality
   verdict.
+
+
 
 Broad correctness, inference-accuracy, and performance release on top of
 0.3.142. The headline changes: grouped-**binomial proportion responses** are
