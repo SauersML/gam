@@ -1419,8 +1419,7 @@ fn a_basis_built_differently_from_its_formula_is_recorded_per_mark_4002() {
         .expect("a capped basis still builds");
     assert_eq!(notes.advisories.len(), 1, "{notes:?}");
     assert!(
-        notes.advisories[0].contains("cubic-regression")
-            && notes.advisories[0].contains("from k=10 to k=5"),
+        notes.advisories[0].contains("cubic regression spline reduced from k=10 to k=5"),
         "{notes:?}"
     );
 

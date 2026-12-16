@@ -4975,7 +4975,7 @@ mod joint_expectile_scale_posterior_tests {
 mod expectile_front_end_tests {
     use super::*;
 
-    const CR_CAP: &str = "cubic-regression ('cr'/'sz') basis reduced from k=8 to k=5";
+    const CR_CAP: &str = "cubic regression spline reduced from k=8 to k=5";
 
     /// `y = sin(3x) + (0.3 + 0.6x)·ε` on a covariate with 5 distinct values,
     /// from a fixed LCG with Box–Muller, so `s(x, bs='cr', k=8)` is capped.

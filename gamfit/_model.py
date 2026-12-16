@@ -1143,9 +1143,9 @@ class Model:
         """Notes recorded while this model was fit, advisories first.
 
         An *advisory* says the fitted model differs from what was literally
-        requested — e.g. ``"... basis reduced from k=10 to k=3 to match the
-        covariate's 3 distinct value(s)"`` when a cubic-regression marginal is
-        capped to the data support, or a basis-degradation note when a
+        requested — e.g. ``"... cubic regression spline reduced from k=10 to
+        k=3, the number of distinct values of the covariate"``, or a
+        basis-degradation note when a
         low-cardinality covariate cannot support the requested smooth.
         :func:`gamfit.fit` also emits each advisory as a
         :class:`gamfit.errors.GamInferenceWarning` at fit time.

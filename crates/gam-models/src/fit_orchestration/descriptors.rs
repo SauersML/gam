@@ -433,11 +433,11 @@ mod tests {
     fn a_penalty_names_its_block_unless_there_is_only_one() {
         assert_eq!(
             build(json!([{ "kind": "ard" }])).err().as_deref(),
-            Some("penalties[0].target must name one of [w, z]")
+            Some("penalties[0].target must name one of [one, w, z]")
         );
         assert_eq!(
             build(json!([{ "kind": "ard", "target": "missing" }])).err().as_deref(),
-            Some("penalties[0].target is \"missing\", but latents declares [w, z]")
+            Some("penalties[0].target is \"missing\", but latents declares [one, w, z]")
         );
         let ard = json!([{ "kind": "ard" }]);
         let build = |latents| build_analytic_penalty_registry_from_descriptors(latents, Some(&ard));
