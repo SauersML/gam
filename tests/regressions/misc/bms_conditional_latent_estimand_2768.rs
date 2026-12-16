@@ -136,7 +136,7 @@ struct Arm {
     calibrated: bool,
     /// `D̂` of the closed-form certificate, when the adequacy screen passed.
     /// The closed-form certificate's `(D̂, null tail)`, when one was taken.
-    certificate: Option<(f64, Option<f64>)>,
+    certificate: Option<(f64, f64)>,
 }
 
 fn slope_on(values: &[f64], x: &[f64]) -> f64 {
@@ -265,7 +265,7 @@ fn conditional_latent_gate_returns_the_marginal_index() {
     };
     assert_eq!(
         clean.law,
-        if clean_null_p_value.is_some_and(|p| p >= gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA) {
+        if clean_null_p_value >= gam::families::bms::CLOSED_FORM_CERTIFICATE_ALPHA {
             "estimated-gaussian-adequate"
         } else {
             "estimated-global-by-residual"

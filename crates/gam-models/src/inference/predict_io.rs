@@ -824,30 +824,6 @@ impl BernoulliMarginalSlopePredictor {
         empirical_intercept_and_partials(marginal.q, marginal.q1, slope, scale, nodes, weights)
     }
 
-    fn local_empirical_mixture_for_point(
-        point: &[f64],
-        centers: &[Vec<f64>],
-        top_k: usize,
-        bandwidth: f64,
-        mixture: crate::bms::LocalLawMixture,
-    ) -> Result<Vec<(usize, f64)>, EstimationError> {
-        // The fit computes every training row's mixture with the same function
-        // (gam#2926), so a row's fitted law and its predicted law are one object.
-        crate::bms::estimated_latent_law::local_empirical_mixture_for_point(
-            point, centers, top_k, bandwidth, mixture,
-        )
-        .map_err(EstimationError::InvalidInput)
-    }
-
-    fn combine_empirical_grids(
-        grids: &[EmpiricalZGrid],
-        mixture: &[(usize, f64)],
-    ) -> Result<EmpiricalZGrid, EstimationError> {
-        // The fit combines every training row's grids with the same function
-        // (gam#2926): sorted once, equal nodes coalesced, validated.
-        crate::bms::combine_empirical_grids(grids, mixture).map_err(EstimationError::InvalidInput)
-    }
-
     fn empirical_grid_for_prediction_row(
         &self,
         input: &PredictInput,
@@ -861,7 +837,7 @@ impl BernoulliMarginalSlopePredictor {
                 grids,
                 top_k,
                 bandwidth,
-                mixture,
+                floor,
                 ..
             } => {
                 let conditioning = self.local_conditioning_view(input).ok_or_else(|| {
@@ -884,11 +860,22 @@ impl BernoulliMarginalSlopePredictor {
                     )));
                 }
                 let point = conditioning.row(row).to_vec();
-                let mixture =
-                    Self::local_empirical_mixture_for_point(
-                        &point, centers, *top_k, *bandwidth, *mixture,
-                    )?;
-                Self::combine_empirical_grids(grids, &mixture).map(Some)
+                // The fit mixes and combines every training row's grids with the
+                // same two functions (gam#2926), so a row's fitted law and its
+                // predicted law are one object.
+                let mixture = crate::bms::estimated_latent_law::local_empirical_mixture_for_point(
+                    &point,
+                    centers,
+                    *top_k,
+                    crate::bms::estimated_latent_law::LocalLawResolution {
+                        bandwidth: *bandwidth,
+                        floor: *floor,
+                    },
+                )
+                .map_err(EstimationError::InvalidInput)?;
+                crate::bms::combine_empirical_grids(grids, &mixture)
+                    .map(Some)
+                    .map_err(EstimationError::InvalidInput)
             }
         }
     }
@@ -1964,9 +1951,9 @@ impl BernoulliMarginalSlopePredictor {
 
         // ── Flexible path: per-row intercept solve, chunked Jacobians ──
         // A row's solve is far dearer than its Jacobian, so the chunks are also small
-        // enough to keep every worker busy. No row reads another, so the chunk size
+        // enough to give every worker several. No row reads another, so the chunk size
         // changes no value.
-        let chunk_size = chunk_size.min(crate::bms::bms_row_chunk_size(n));
+        let chunk_size = chunk_size.min(n.div_ceil(4 * rayon::current_num_threads()).max(1));
         let num_chunks = n.div_ceil(chunk_size);
         let score_warp_obs_design = self
             .score_warp_runtime

@@ -5,10 +5,8 @@
 //! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
-use super::hessian_paths::*;
 use super::*;
-use crate::custom_family::{BlockwiseFitOptions, CustomFamilyBlockPsiDerivative};
-use crate::marginal_slope_shared::psi_derivative_location;
+use crate::custom_family::CustomFamilyBlockPsiDerivative;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
@@ -78,8 +76,6 @@ fn rigid_psi_axis_contractions_match_the_materialized_tensors_979() {
         score_warp: None,
         link_dev: None,
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -111,17 +107,11 @@ fn rigid_psi_axis_contractions_match_the_materialized_tensors_979() {
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("rigid exact eval cache");
-    let options = BlockwiseFitOptions::default();
     let psi_count = 3usize;
-    let axes: Vec<PsiAxisSpec> = (0..psi_count)
-        .map(|psi_index| {
-            let (block_idx, local_idx) = psi_derivative_location(&derivative_blocks, psi_index)
-                .expect("every fixture axis is a design derivative");
-            family
-                .resolve_psi_axis_spec(&derivative_blocks, block_idx, local_idx)
-                .expect("psi axis spec")
-        })
-        .collect();
+    let axes = family
+        .psi_axes(&derivative_blocks, psi_count)
+        .expect("psi axes")
+        .expect("every fixture axis moves a design");
     let kernels: Vec<Array2<f64>> = (0..p).map(|b| symmetric(p, 1.0 + b as f64)).collect();
     let mixed_weights: Vec<Array2<f64>> = (0..psi_count)
         .map(|i| symmetric(p, 11.0 + 3.0 * i as f64))
@@ -131,7 +121,6 @@ fn rigid_psi_axis_contractions_match_the_materialized_tensors_979() {
             &states,
             &axes,
             &cache,
-            &options,
             &kernels,
             &mixed_weights,
         )
@@ -143,7 +132,7 @@ fn rigid_psi_axis_contractions_match_the_materialized_tensors_979() {
     let max_abs = |values: &[f64]| values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     for (psi_index, (kernel_contractions, mixed_contractions)) in contracted.iter().enumerate() {
         let tensor = family
-            .rigid_psi_hessian_all_beta_axes(&states, &derivative_blocks, psi_index, &cache, &options)
+            .rigid_psi_hessian_all_beta_axes(&states, &derivative_blocks, psi_index, &cache)
             .expect("materialized psi tensor")
             .expect("the rigid sweep serves every design axis");
         let reference_kernel =

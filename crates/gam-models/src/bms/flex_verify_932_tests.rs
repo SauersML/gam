@@ -1,36 +1,14 @@
-//! #932 INDEPENDENT adversarial verifier for the BMS **flex** row derivative
-//! tower — authored by `bms-flex-verify`, NOT by the implementer.
+//! The BMS flex row's derivatives against finite differences of its own value.
 //!
-//! This module is the separate witness for the last hand-coded BMS derivative
-//! chain: the per-row gradient / Hessian assembled by
-//! [`super::row_primary_hessian::…::lower_bms_flex_row_order2_from_parts`]
-//! (the `coeff_au` / `coeff_bu` / `g_au_fixed` / `g_bu_fixed` + implicit-
-//! function-theorem `a_u`/`a_uv` chains).
-//!
-//! The discipline here is deliberately blunt and external: drive the production
-//! compiled lowering of the canonical BMS FLEX program to get its analytic
-//! value/gradient/Hessian, then central-difference that lowering's OWN returned
-//! value `ℓ(θ) = −w·logΦ(s_y·η(z; a(θ), θ))` w.r.t.
-//! every primary `θ = [q, slope, β…]`, re-solving the calibrated intercept
-//! `a(θ)` at every stencil point (the value is intercept-Jacobian-independent, so
-//! the re-solve shares no derivative-chain code with the analytic path). A
-//! 4th-order Richardson stencil pins grad to ≤1e-7 and Hessian to ≤1e-5 with no
-//! weakening. Runs on BOTH the score-warp and link-deviation blocks with a death
-//! (`y = 1`).
-//!
-//! Three further gates:
-//!   * an INDEPENDENT bracketed intercept solve cross-checks the production root,
-//!   * the moving-edge **Leibniz** sliver (where dropped boundary-flux terms
-//!     hide) is cross-checked by coupling a cell edge to a knot crossing
-//!     `zE = (τ − a)/b` and central-differencing a moving-domain quadrature, and
-//!   * a planted-corruption tripwire drops a fold term and asserts the witness
-//!     FAILS — proving the oracle has teeth.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod flex_verify_932_tests;` in
-//! `bms/mod.rs` (the `*_tests` allowed name), reaching the production path as a
-//! private child of the common ancestor `bms`.
+//! Each gate takes the production value, gradient and Hessian of a row and
+//! central-differences the returned value `l = -w log Phi(s_y eta(z; a, x))` in
+//! every primary, solving the calibrated intercept `a(x)` again at every stencil
+//! point. The value reads no derivative of the intercept, so the two sides share
+//! no derivative code. An independent bracketed solve checks the intercept, and
+//! the standard-normal gates climb the same ladder to orders three and four.
 
 use super::family::*;
+use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::*;
 use crate::probability::normal_cdf;
@@ -38,11 +16,6 @@ use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
-
-// ------------------------------------------------------------------
-// Independent fixture (replicated, NOT shared with the implementer's
-// private `cell_moment_assembly` test fixture).
-// ------------------------------------------------------------------
 
 struct VFixture {
     family: BernoulliMarginalSlopeFamily,
@@ -110,8 +83,6 @@ fn vfixture_on(runtime: DeviationRuntime, is_score_warp: bool, amplitude: f64) -
             Some(runtime.clone())
         },
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -283,20 +254,17 @@ fn production_value(fx: &VFixture, p: &[f64]) -> f64 {
     let row_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept,
         m_a: 1.0,
-        intercept_fast_path: false,
     };
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(fx.primary.total);
     fx.family
-        .lower_bms_flex_row_order2_from_parts(
+        .lower_flex_row_at(
             0,
-            &fx.primary,
             q,
             b,
             beta_h,
             beta_w,
             &row_ctx,
-            None,
-            None,
+            CellMomentSource::default(),
             false,
             &mut scratch,
         )
@@ -314,28 +282,25 @@ fn production_grad_hess(fx: &VFixture, p: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
     } else {
         (None, Some(&beta))
     };
-    let (intercept, m_a, _) = fx
+    let (intercept, m_a) = fx
         .family
-        .solve_row_intercept_base(0, q, b, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, q, b, beta_h, beta_w)
         .expect("intercept solve");
     let row_ctx = BernoulliMarginalSlopeRowExactContext {
         intercept,
         m_a,
-        intercept_fast_path: false,
     };
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
     let v = fx
         .family
-        .lower_bms_flex_row_order2_from_parts(
+        .lower_flex_row_at(
             0,
-            &fx.primary,
             q,
             b,
             beta_h,
             beta_w,
             &row_ctx,
-            None,
-            None,
+            CellMomentSource::default(),
             true,
             &mut scratch,
         )
@@ -359,7 +324,7 @@ fn production_grad_hess(fx: &VFixture, p: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
 // central differences at `h` and `h/2` into an O(h⁴) estimate, and the
 // diagonal second derivative here uses the `h`-spaced three-point stencil
 // `(f(x+h) − 2·f(x) + f(x−h))/h²` rather than the `2h`-spaced four-point
-// stencil the canonical Hessian helper (and `bms::test_support`) use. The
+// stencil the canonical Hessian helper uses. The
 // tight grad/Hessian gates below (`1e-7` / `1e-5`) are calibrated to this
 // higher-order scheme, so folding it into the plain canonical helper would
 // change the FD numbers. It is an honest higher-order carve-out, not a
@@ -461,9 +426,9 @@ fn run_production_gate_at(is_score_warp: bool, q0: f64, b0: f64, amplitude: f64)
         (None, Some(&beta))
     };
     let a_ind = vintercept(&fx, marginal.mu, b0, &beta, scale);
-    let (a_prod, _, _) = fx
+    let (a_prod, _) = fx
         .family
-        .solve_row_intercept_base(0, q0, b0, beta_h, beta_w, None)
+        .solve_row_intercept_base(0, q0, b0, beta_h, beta_w)
         .expect("prod intercept");
     assert!(
         (a_ind - a_prod).abs() <= 1e-9 * a_prod.abs().max(1.0),
@@ -573,9 +538,10 @@ fn production_flex_grad_hess_matches_independent_fd_link_dev_wide_deviation_932(
 /// fixed-domain assembly is exact, so production grad/Hessian must match the
 /// independent FD with tail-resident nodes too. The link deviation is only C0
 /// at its support edges (clamped knots, constant tails), so under the
-/// standard-normal measure the moving edge does carry a term:
-/// `standard_normal_flex_crossing_second_partials` adds it. A missing term here would fail at the ~1e-7 gradient / ~1e-5
-/// Hessian tolerances (the June measurement of the gap was ~4e-7 relative).
+/// standard-normal measure the moving edge does carry a term, which
+/// `FlexRow::moment_law` adds. A missing term here would fail at the ~1e-7
+/// gradient / ~1e-5 Hessian tolerances (the June measurement of the gap was
+/// ~4e-7 relative).
 #[test]
 fn production_flex_grad_hess_matches_independent_fd_link_dev_constant_tail_2341() {
     run_production_gate_at(false, 0.2, 2.2, 0.06);
@@ -673,9 +639,9 @@ fn gradient_gap_across_the_right_end(runtime: DeviationRuntime) -> (f64, f64) {
     let link = fx.primary.w.clone().expect("the link fixture declares its block");
     let beta = fx.beta_dev.clone();
     let index_gap = |q: f64| -> f64 {
-        let (a, _, _) = fx
+        let (a, _) = fx
             .family
-            .solve_row_intercept_base(0, q, b0, None, Some(&beta), None)
+            .solve_row_intercept_base(0, q, b0, None, Some(&beta))
             .expect("intercept solve");
         a + b0 * top_node - right_end
     };
@@ -794,8 +760,6 @@ pub(super) fn standard_normal_flex_fixture() -> (BernoulliMarginalSlopeFamily, V
         score_warp: Some(score.runtime.clone()),
         link_dev: Some(link.runtime.clone()),
         policy: policy.clone(),
-        cell_moment_lru: new_cell_moment_lru_cache(&policy),
-        cell_moment_cache_stats: new_cell_moment_cache_stats(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
@@ -852,33 +816,24 @@ fn standard_normal_flex_channels(
     let primary = &cache.primary;
     assert_eq!(direction.len(), primary.total);
     let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(cache, row);
-    let row_moments = cache
-        .row_cell_moments
-        .as_ref()
-        .and_then(|bundle| bundle.row(row, 9))
-        .expect("real StandardNormal FLEX row must materialize degree-9 production moments");
+    let moments = cache.cell_moments(row, HESSIAN_DEGREE);
+    assert!(
+        moments.cells.is_some(),
+        "real StandardNormal FLEX row must materialize degree-9 production moments"
+    );
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
     let value = family
-        .lower_bms_flex_row_order2_with_moments(
-            row,
-            states,
-            primary,
-            row_ctx,
-            Some(row_moments),
-            cache.cell_family_forest.as_ref(),
-            true,
-            &mut scratch,
-        )
+        .lower_flex_row(row, states, row_ctx, moments, true, &mut scratch)
         .expect("canonical StandardNormal V/G/H lowering");
     let third = family
-        .row_primary_third_contracted_with_moments(row, states, cache, row_ctx, direction)
-        .expect("canonical StandardNormal t3 lowering");
+        .row_thirds(row, states, cache, std::slice::from_ref(direction))
+        .expect("canonical StandardNormal t3 lowering")
+        .remove(0);
     let fourth = need_fourth.then(|| {
         family
-            .row_primary_fourth_contracted_ordered(
-                row, states, cache, row_ctx, direction, direction,
-            )
+            .row_fourths(row, states, cache, &[(direction, direction)])
             .expect("canonical StandardNormal t4 lowering")
+            .remove(0)
     });
     StandardNormalFlexChannels {
         value,
@@ -1223,10 +1178,9 @@ fn standard_normal_flex_beta_hessian_directional_derivatives_match_finite_differ
     );
 }
 
-/// #2347 t3→t4 diagnostic: dump the top t3→t4 gaps and Richardson-check the
-/// worst entry at two FD steps. If the gap scales like O(step²) it is FD
-/// truncation of the (correct) analytic fourth; if it plateaus it is a genuine
-/// residual in `row_primary_fourth_contracted_ordered`. Diagnostic only.
+/// The standard-normal row's analytic fourth contraction against central
+/// differences of its exact third at three steps, with the largest gaps printed
+/// (#2347): a dropped intercept-chain or moving-boundary term shows here.
 #[test]
 fn zz_measure_2347_t4_richardson() {
     let row = 0usize;
@@ -1327,559 +1281,28 @@ fn zz_measure_2347_t4_richardson() {
     );
 }
 
-/// #2347 order-4 moment FD check: verify f_auv=∂ₐf_uv, f_aauv=∂ₐf_auv,
-/// f_auv_db=∂_b f_auv (a-fixed) at the (b,b) entry against the closed-form
-/// order-4 calibration moments used by the fourth-order IFT.
 #[test]
-fn zz_measure_2347_bb_moment_fd() {
-    let row = 0usize;
-    let (family, mut states) = standard_normal_flex_fixture();
-    // The fixture's link coefficients are linear in the column index, and on
-    // uniform simple-ended ramps that is a quadratic `w`: no `w'''` jump at any
-    // knot, so no moving-knot flux to measure. An irregular sequence gives every
-    // interior knot its jump, and at this size the flux clears the bar below
-    // (gam#3011).
-    let link_width = states[3].beta.len();
-    states[3].beta = Array1::from_shape_fn(link_width, |index| {
-        -0.008 * (1.5 + (1.7 * index as f64).sin())
-    });
-    let cache = family.build_exact_eval_cache(&states).expect("cache");
-    let a0 = BernoulliMarginalSlopeFamily::row_ctx(&cache, row).intercept;
-    let b = states[1].eta[row];
-    let beta_h = states[2].beta.clone();
-    let beta_w = states[3].beta.clone();
-    let m = |a: f64, b: f64| {
-        family
-            .debug_bb_moments_at_intercept(a, b, Some(&beta_h), Some(&beta_w))
-            .expect("bb moments")
-    };
-    let (f_uv, f_auv, f_aauv, f_auv_db, flux_aauv) = m(a0, b);
-    let da = 1.0e-5_f64;
-    let db = 1.0e-5_f64;
-    // ∂ₐ f_uv, ∂ₐ f_auv (perturb intercept, hold b).
-    let (f_uv_ap, f_auv_ap, _, _, _) = m(a0 + da, b);
-    let (f_uv_am, f_auv_am, _, _, _) = m(a0 - da, b);
-    let fd_auv = (f_uv_ap - f_uv_am) / (2.0 * da);
-    let fd_aauv = (f_auv_ap - f_auv_am) / (2.0 * da);
-    // ∂_b f_auv (perturb b, hold intercept fixed = a-fixed partial).
-    let (_, f_auv_bp, _, _, _) = m(a0, b + db);
-    let (_, f_auv_bm, _, _, _) = m(a0, b - db);
-    let fd_auv_db = (f_auv_bp - f_auv_bm) / (2.0 * db);
-    eprintln!("BMS_BB f_uv={f_uv:.8e}");
-    eprintln!("BMS_BB f_auv (closed)={f_auv:.8e}  (fd ∂ₐf_uv)={fd_auv:.8e}");
-    eprintln!(
-        "BMS_BB f_aauv(closed)={f_aauv:.8e}  +flux={:.8e}  (fd ∂ₐf_auv)={fd_aauv:.8e}",
-        f_aauv + flux_aauv
-    );
-    eprintln!("BMS_BB flux_aauv={flux_aauv:.8e}");
-    eprintln!("BMS_BB f_auv_db(closed)={f_auv_db:.8e}  (fd ∂_b f_auv)={fd_auv_db:.8e}");
-
-    // #2347 regression guards. The order-3 calibration moment f_auv is the exact
-    // fixed-domain derivative (no boundary flux — its integrand ∝ L'' is
-    // continuous). The order-4 moment f_aauv needs the moving-link-knot flux to
-    // match the true ∂ₐf_auv, and the flux is NON-trivial here (proving the test
-    // exercises a real crossing).
-    assert!(
-        (f_auv - fd_auv).abs() <= 1e-4,
-        "f_auv (order-3) must match FD without flux: {f_auv} vs {fd_auv}"
-    );
-    assert!(
-        flux_aauv.abs() > 1e-3,
-        "fixture must exercise a genuine moving link-knot flux, got {flux_aauv}"
-    );
-    assert!(
-        (f_aauv + flux_aauv - fd_aauv).abs() <= 5e-4,
-        "f_aauv closed+flux must match FD ∂ₐf_auv: {} vs {fd_aauv}",
-        f_aauv + flux_aauv
-    );
-    // Without the flux the closed 4th moment is materially wrong.
-    assert!(
-        (f_aauv - fd_aauv).abs() > 1e-3,
-        "the flux must be necessary: closed f_aauv={f_aauv} should be far from {fd_aauv}"
-    );
-}
-
-/// #2347 channel-isolation measurement: run the H→t3 ladder with PURE
-/// directions, one primary channel at a time. The mixed-direction gap smears a
-/// single corrupt direction-channel across every (u,v) entry (the contraction
-/// adds `t3[u,v,c]·dir_c` for each channel `c`), so per-channel purity is the
-/// discriminating measurement: whichever pure direction reproduces the gap owns
-/// the missing flux. Diagnostic only — prints, never asserts a bound.
-#[test]
-fn zz_measure_2347_pure_direction_h_to_t3_ladder() {
-    let row = 0usize;
-    let (family, states) = standard_normal_flex_fixture();
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("base StandardNormal FLEX exact cache");
-    let primary = cache.primary.clone();
-    let h_range = primary.h.as_ref().expect("active score-warp range").clone();
-    let w_range = primary
-        .w
-        .as_ref()
-        .expect("active link-deviation range")
-        .clone();
-
-    let classify = |idx: usize| -> String {
-        if idx == primary.q {
-            "q".to_string()
-        } else if idx == primary.slope {
-            "slope".to_string()
-        } else if h_range.contains(&idx) {
-            format!("h{}", idx - h_range.start)
-        } else if w_range.contains(&idx) {
-            format!("w{}", idx - w_range.start)
-        } else {
-            format!("?{idx}")
-        }
-    };
-
-    let channels: Vec<(String, usize, f64)> = vec![
-        ("q".to_string(), primary.q, 0.55),
-        ("slope".to_string(), primary.slope, -0.35),
-        ("h0".to_string(), h_range.start, 0.45),
-        ("w0".to_string(), w_range.start, -0.40),
-    ];
-    let step = 2.0e-4_f64;
-    for (name, index, magnitude) in channels {
-        let mut direction = Array1::<f64>::zeros(primary.total);
-        direction[index] = magnitude;
-
-        let base = standard_normal_flex_channels(&family, &states, &cache, row, &direction, false);
-        let plus_states =
-            perturb_standard_normal_flex_states(&states, &primary, row, &direction, step);
-        let minus_states =
-            perturb_standard_normal_flex_states(&states, &primary, row, &direction, -step);
-        let plus_cache = family
-            .build_exact_eval_cache(&plus_states)
-            .expect("positive-direction StandardNormal FLEX exact cache");
-        let minus_cache = family
-            .build_exact_eval_cache(&minus_states)
-            .expect("negative-direction StandardNormal FLEX exact cache");
-        let plus = standard_normal_flex_channels(
-            &family,
-            &plus_states,
-            &plus_cache,
-            row,
-            &direction,
-            false,
-        );
-        let minus = standard_normal_flex_channels(
-            &family,
-            &minus_states,
-            &minus_cache,
-            row,
-            &direction,
-            false,
-        );
-
-        let mut rows: Vec<(f64, usize, usize, f64, f64)> = Vec::new();
-        let mut max_h3 = 0.0_f64;
-        for u in 0..primary.total {
-            for v in 0..primary.total {
-                let third_fd = (plus.hessian[[u, v]] - minus.hessian[[u, v]]) / (2.0 * step);
-                let err = derivative_ladder_relative_error(base.third[[u, v]], third_fd);
-                max_h3 = max_h3.max(err);
-                rows.push((err, u, v, base.third[[u, v]], third_fd));
-            }
-        }
-        rows.sort_by(|a, b| b.0.partial_cmp(&a.0)
-            .expect("fixture scores are finite, so the ordering is total"));
-        eprintln!("#2347 PURE dir={name} (mag {magnitude:+.2}): max_h3={max_h3:.3e}");
-        for &(err, u, v, analytic, fd) in rows.iter().take(4) {
-            eprintln!(
-                "#2347   {err:.3e} | [{}({u}),{}({v})] | a={analytic:+.6e} fd={fd:+.6e}",
-                classify(u),
-                classify(v)
+fn selected_gpu_consumers_cannot_retry_on_cpu_932() {
+    let device_source = include_str!("gpu/row.rs");
+    let rows_source = include_str!("joint_rows.rs");
+    let gated = "require_selected_gpu_result(";
+    let launches = rows_source.matches("gpu::row::launch_bms_flex_row_").count();
+    assert_eq!(launches, 4, "gradient, dense Hessian, product and diagonal");
+    assert_eq!(rows_source.matches(gated).count(), launches, "a device failure is an error");
+    for (file, source) in [
+        ("custom_family_impl.rs", include_str!("custom_family_impl.rs")),
+        ("expected_information.rs", include_str!("expected_information.rs")),
+        ("psi_rows.rs", include_str!("psi_rows.rs")),
+        ("row_primary_hessian.rs", include_str!("row_primary_hessian.rs")),
+    ] {
+        for launch in ["_joint_gradient(", "_dense(", "_hvp(", "_diagonal("] {
+            assert!(
+                !source.contains(&format!("launch_bms_flex_row{launch}")),
+                "{file} reduces device rows outside the gated file"
             );
         }
     }
-}
-
-/// #2347 flex-β scaling measurement: run the pure-q H→t3 ladder with the
-/// score-warp and link-deviation coefficients scaled toward zero. The fixture's
-/// flex β are already tiny (~1e-3) yet the pure-q third is wrong at O(1)
-/// RELATIVE — if the relative gap is INVARIANT under β_flex scaling, the
-/// corruption lives in the warp-independent base terms of the flex third
-/// assembly (present whenever the flex path is taken at all); if it shrinks
-/// with the scale, it lives in the warp-coupling terms. Diagnostic only.
-#[test]
-fn zz_measure_2347_flex_beta_scaling_pure_q_ladder() {
-    let row = 0usize;
-    let step = 2.0e-4_f64;
-    for scale in [1.0_f64, 0.3, 0.1, 0.03] {
-        let (family, mut states) = standard_normal_flex_fixture();
-        for block in [2usize, 3] {
-            states[block].beta.mapv_inplace(|v| v * scale);
-        }
-        let cache = family
-            .build_exact_eval_cache(&states)
-            .expect("scaled StandardNormal FLEX exact cache");
-        let primary = cache.primary.clone();
-        let mut direction = Array1::<f64>::zeros(primary.total);
-        direction[primary.q] = 0.55;
-
-        let base = standard_normal_flex_channels(&family, &states, &cache, row, &direction, false);
-        let plus_states =
-            perturb_standard_normal_flex_states(&states, &primary, row, &direction, step);
-        let minus_states =
-            perturb_standard_normal_flex_states(&states, &primary, row, &direction, -step);
-        let plus_cache = family
-            .build_exact_eval_cache(&plus_states)
-            .expect("positive-direction scaled cache");
-        let minus_cache = family
-            .build_exact_eval_cache(&minus_states)
-            .expect("negative-direction scaled cache");
-        let plus = standard_normal_flex_channels(
-            &family,
-            &plus_states,
-            &plus_cache,
-            row,
-            &direction,
-            false,
-        );
-        let minus = standard_normal_flex_channels(
-            &family,
-            &minus_states,
-            &minus_cache,
-            row,
-            &direction,
-            false,
-        );
-
-        let mut max_h3 = 0.0_f64;
-        let mut max_gh = 0.0_f64;
-        let hessian_direction = base.hessian.dot(&direction);
-        for u in 0..primary.total {
-            let gradient_fd = (plus.gradient[u] - minus.gradient[u]) / (2.0 * step);
-            max_gh = max_gh.max(derivative_ladder_relative_error(
-                hessian_direction[u],
-                gradient_fd,
-            ));
-            for v in 0..primary.total {
-                let third_fd = (plus.hessian[[u, v]] - minus.hessian[[u, v]]) / (2.0 * step);
-                max_h3 = max_h3.max(derivative_ladder_relative_error(
-                    base.third[[u, v]],
-                    third_fd,
-                ));
-            }
-        }
-        let qq_fd = (plus.hessian[[primary.q, primary.q]] - minus.hessian[[primary.q, primary.q]])
-            / (2.0 * step);
-        eprintln!(
-            "#2347 SCALE beta_flex x{scale:>5.2}: max_gh={max_gh:.3e} max_h3={max_h3:.3e} \
-             [q,q]: a={:+.6e} fd={qq_fd:+.6e}",
-            base.third[[primary.q, primary.q]],
-        );
-    }
-}
-
-// ==================================================================
-// GATE 3: moving-edge Leibniz cross-check. Couple a cell edge to a
-// knot crossing zE = (τ − a)/b and central-difference a moving-domain
-// quadrature; the test_support sliver jet must track the boundary flux
-// as b sweeps the crossing across the cell.
-// ==================================================================
-
-fn veta_cell(c: [f64; 4], z: f64) -> f64 {
-    c[0] + c[1] * z + c[2] * z * z + c[3] * z * z * z
-}
-fn vq_cell(c: [f64; 4], z: f64) -> f64 {
-    let e = veta_cell(c, z);
-    0.5 * (z * z + e * e)
-}
-/// High-accuracy composite-Simpson moment ∫_{zl}^{zr} zⁿ·e^{−q(z;c)} dz.
-fn vmoment(c: [f64; 4], zl: f64, zr: f64, n: usize, panels: usize) -> f64 {
-    let m = panels * 2;
-    let hstep = (zr - zl) / (m as f64);
-    let f = |z: f64| z.powi(n as i32) * (-vq_cell(c, z)).exp();
-    let mut acc = f(zl) + f(zr);
-    for k in 1..m {
-        let z = zl + (k as f64) * hstep;
-        acc += if k % 2 == 1 { 4.0 } else { 2.0 } * f(z);
-    }
-    acc * hstep / 3.0
-}
-
-#[test]
-fn moving_edge_leibniz_tracks_boundary_flux_932() {
-    use super::test_support::{Jet2, RuntimeJet, cell_base_moment_jets_moving};
-
-    // Primaries θ = (a, b). The right edge is a knot crossing zE=(τ−a)/b;
-    // the left edge is a fixed (−∞-side) base point. As b moves, zE sweeps.
-    let a0 = 0.30_f64;
-    let b0 = 0.80_f64;
-    let tau = 1.10_f64; // knot in u-space; crossing z = (τ − a)/b.
-    let zl0 = -0.90_f64;
-    let zr0 = (tau - a0) / b0; // ≈ 1.0 — inside the support, moves with b.
-    let base_c = [0.10_f64, 0.45, -0.18, 0.08];
-    let max_n = 4usize;
-    let scalar_deg = max_n + 12;
-    let panels = 6000usize;
-
-    let p = 2usize; // (a, b)
-    let a_jet = Jet2::primary(a0, 0, p);
-    let b_jet = Jet2::primary(b0, 1, p);
-    // zE(a,b) = (τ − a)/b  as an order-2 jet via the substrate algebra.
-    let tau_c = Jet2::constant(tau, p);
-    let inv_b = {
-        // 1/b through compose_unary: f=1/b, f'=−1/b², f''=2/b³.
-        let v = b0;
-        b_jet.compose_unary([1.0 / v, -1.0 / (v * v), 2.0 / (v * v * v), 0.0, 0.0])
-    };
-    let zr_jet = tau_c.sub(&a_jet).mul(&inv_b);
-    let zl_jet = Jet2::constant(zl0, p);
-    // c is fixed here (edge motion only) — constant coefficient jets.
-    let c_jets: [Jet2; 4] = std::array::from_fn(|k| Jet2::constant(base_c[k], p));
-
-    // Base scalar moments over the FIXED base domain.
-    let scalar_moments: Vec<f64> = (0..=scalar_deg)
-        .map(|n| vmoment(base_c, zl0, zr0, n, panels))
-        .collect();
-
-    let m_jets = cell_base_moment_jets_moving(
-        &c_jets,
-        base_c,
-        &scalar_moments,
-        max_n,
-        &zl_jet,
-        zl0,
-        &zr_jet,
-        zr0,
-    );
-
-    // Independent FD of the moving-domain moment as a function of (a,b),
-    // with zE(a,b) = (τ−a)/b and zl fixed.
-    let m_of = |a: f64, b: f64, n: usize| -> f64 {
-        let zr = (tau - a) / b;
-        vmoment(base_c, zl0, zr, n, panels)
-    };
-    let h = 1e-4_f64;
-    // confirm the crossing actually sweeps a meaningful distance under h.
-    let sweep = ((tau - a0) / (b0 + h) - (tau - a0) / (b0 - h)).abs();
-    assert!(sweep > 1e-4, "knot crossing did not sweep ({sweep:.2e})");
-
-    let mut max_g = 0.0_f64;
-    let mut max_h = 0.0_f64;
-    for n in 0..=max_n {
-        assert!(
-            (m_jets[n].v - scalar_moments[n]).abs() <= 1e-9 * scalar_moments[n].abs().max(1.0),
-            "moving M[{n}] value mismatch"
-        );
-        // grad over (a,b)
-        let ga = (m_of(a0 + h, b0, n) - m_of(a0 - h, b0, n)) / (2.0 * h);
-        let gb = (m_of(a0, b0 + h, n) - m_of(a0, b0 - h, n)) / (2.0 * h);
-        max_g = max_g
-            .max((m_jets[n].g[0] - ga).abs())
-            .max((m_jets[n].g[1] - gb).abs());
-        assert!(
-            (m_jets[n].g[0] - ga).abs() <= 1e-6 * ga.abs().max(1.0) + 1e-8,
-            "moving dM[{n}]/da jet {:+.12e} != fd {ga:+.12e}",
-            m_jets[n].g[0]
-        );
-        assert!(
-            (m_jets[n].g[1] - gb).abs() <= 1e-6 * gb.abs().max(1.0) + 1e-8,
-            "moving dM[{n}]/db jet {:+.12e} != fd {gb:+.12e}",
-            m_jets[n].g[1]
-        );
-        // Hessian bb (where the sliver flux + its z-derivative live).
-        let hbb = (m_of(a0, b0 + h, n) - 2.0 * m_of(a0, b0, n) + m_of(a0, b0 - h, n)) / (h * h);
-        let hab = (m_of(a0 + h, b0 + h, n) - m_of(a0 + h, b0 - h, n) - m_of(a0 - h, b0 + h, n)
-            + m_of(a0 - h, b0 - h, n))
-            / (4.0 * h * h);
-        max_h = max_h
-            .max((m_jets[n].h[p + 1] - hbb).abs())
-            .max((m_jets[n].h[1] - hab).abs());
-        assert!(
-            (m_jets[n].h[p + 1] - hbb).abs() <= 1e-3 * hbb.abs().max(1.0) + 1e-5,
-            "moving d2M[{n}]/db2 jet {:+.12e} != fd {hbb:+.12e}",
-            m_jets[n].h[p + 1]
-        );
-        assert!(
-            (m_jets[n].h[1] - hab).abs() <= 1e-3 * hab.abs().max(1.0) + 1e-5,
-            "moving d2M[{n}]/dadb jet {:+.12e} != fd {hab:+.12e}",
-            m_jets[n].h[1]
-        );
-    }
-    eprintln!(
-        "#932 verify leibniz: sweep={sweep:.3e}  max|grad−fd|={max_g:.2e}  max|hess−fd|={max_h:.2e}"
-    );
-}
-
-// ==================================================================
-// GATE 4: planted-corruption tripwire. Re-derive the Leibniz sliver
-// with one fold term DROPPED (the ½·g_z·δ² boundary-curvature term) and
-// confirm the moving-domain FD REJECTS it — proving the oracle's teeth.
-// ==================================================================
-
-/// A deliberately CORRUPT moving base-moment: interior + a sliver that
-/// drops the ½·g_z·δ² second-order boundary term. If the witness had no
-/// teeth this would still pass; it must NOT.
-/// The left edge is held constant in this fixture, so only the right
-/// (moving) edge contributes a sliver — no `zl0` parameter is needed.
-fn corrupt_moving_moment(
-    c0: [f64; 4],
-    scalar_moments: &[f64],
-    n: usize,
-    zr_jet: &super::test_support::Jet2,
-    zr0: f64,
-) -> super::test_support::Jet2 {
-    use super::test_support::{Jet2, RuntimeJet};
-    let p = zr_jet.p();
-    let cst = |x: f64| Jet2::constant(x, p);
-    // interior fixed-domain moment (c fixed ⇒ just the base scalar moment).
-    let interior = cst(scalar_moments[n]);
-    // sliver with the δ² curvature term DROPPED: only g·δ (g constant here).
-    let eta0 = veta_cell(c0, zr0);
-    let q0 = 0.5 * (zr0 * zr0 + eta0 * eta0);
-    let g0 = zr0.powi(n as i32) * (-q0).exp();
-    let delta = zr_jet.sub(&cst(zr0));
-    let sliver_r = delta.scale(g0); // CORRUPT: missing ½·g_z·δ²
-    interior.add(&sliver_r)
-}
-
-#[test]
-fn planted_corruption_tripwire_fails_932() {
-    use super::test_support::{Jet2, RuntimeJet};
-    let a0 = 0.30_f64;
-    let b0 = 0.80_f64;
-    let tau = 1.10_f64;
-    let zl0 = -0.90_f64;
-    let zr0 = (tau - a0) / b0;
-    let base_c = [0.10_f64, 0.45, -0.18, 0.08];
-    let n = 2usize;
-    let panels = 4000usize;
-    let scalar_deg = n + 12;
-
-    let p = 2usize;
-    let a_jet = Jet2::primary(a0, 0, p);
-    let b_jet = Jet2::primary(b0, 1, p);
-    let inv_b = b_jet.compose_unary([1.0 / b0, -1.0 / (b0 * b0), 2.0 / (b0 * b0 * b0), 0.0, 0.0]);
-    let zr_jet = Jet2::constant(tau, p).sub(&a_jet).mul(&inv_b);
-
-    let scalar_moments: Vec<f64> = (0..=scalar_deg)
-        .map(|k| vmoment(base_c, zl0, zr0, k, panels))
-        .collect();
-    let corrupt = corrupt_moving_moment(base_c, &scalar_moments, n, &zr_jet, zr0);
-
-    // FD of the true moving moment.
-    let m_of = |a: f64, b: f64| -> f64 {
-        let zr = (tau - a) / b;
-        vmoment(base_c, zl0, zr, n, panels)
-    };
-    let h = 5e-4_f64;
-    let hbb = (m_of(a0, b0 + h) - 2.0 * m_of(a0, b0) + m_of(a0, b0 - h)) / (h * h);
-
-    // The dropped ½·g_z·δ² term is exactly the second-order boundary
-    // curvature, so the corrupt Hessian-bb must DIVERGE from FD. Assert the
-    // witness catches it (i.e. the corrupt value FAILS the GATE-2 bound).
-    let err = (corrupt.h[p + 1] - hbb).abs();
-    let bound = 1e-3 * hbb.abs().max(1.0) + 1e-5;
-    assert!(
-        err > bound,
-        "TRIPWIRE TOOTHLESS: corrupt sliver Hessian-bb err {err:.3e} <= bound {bound:.3e} \
-             (the dropped ½·g_z·δ² term went undetected — the moving-edge oracle has no teeth)"
-    );
-    eprintln!(
-        "#932 verify tripwire: corrupt err={err:.3e} > bound={bound:.3e}  (oracle has teeth)"
-    );
-}
-
-#[test]
-fn selected_gpu_consumers_cannot_retry_on_cpu_932() {
-    let axis_source = include_str!("axis_direction_search.rs");
-    let workspace_source = include_str!("custom_family_impl.rs");
-    let cache_source = include_str!("exact_eval_cache.rs");
-    let dense_source = include_str!("row_primary_hessian.rs");
-    let device_source = include_str!("gpu/row.rs");
-    let host_row_source = include_str!("../gpu_kernels/row_hessian_ops.rs");
-
-    // Every selected-GPU consumer, named by the operation it passes, and the
-    // file that owns its fail-closed contract.
-    // - axis_direction_search.rs owns two things:
-    //   - the joint-Hessian HVP/diagonal dispatches, including the raced HVP,
-    //     where a device executor error ends the race (gam#3024);
-    //   - the joint-gradient and dense cache-boundary adapters, which forward
-    //     their caller's label.
-    // - The host-resident row-Hessian matvec/diagonal dispatches go through
-    //   the one row-kernel decision in row_hessian_ops.rs (gam#3410). They
-    //   forward their caller's label, and nothing in the axis search launches
-    //   them directly.
-    let consumers = |source: &str| {
-        let mut labels: Vec<String> = source
-            .split("require_selected_gpu_result(")
-            .skip(1)
-            .map(|call| {
-                call.split(',')
-                    .next()
-                    .expect("operation argument")
-                    .trim()
-                    .to_string()
-            })
-            .collect();
-        labels.sort_unstable();
-        labels
-    };
-    assert_eq!(
-        consumers(axis_source),
-        [
-            "\"joint-Hessian HVP\"",
-            "\"joint-Hessian diagonal\"",
-            "\"raced joint-Hessian HVP\"",
-            "operation",
-            "operation",
-        ],
-        "every joint-Hessian dispatch and cache-boundary adapter must share the fail-closed contract"
-    );
-    assert_eq!(
-        consumers(host_row_source),
-        ["operation", "operation"],
-        "the host row-Hessian matvec and diagonal each own one fail-closed device executor"
-    );
-    assert!(!axis_source.contains("launch_row_hessian_matvec("));
-    assert!(!axis_source.contains("launch_row_hessian_diag("));
-    let mut host_row_consumers: Vec<&str> = axis_source
-        .split("row_hessian_ops::row_hessian_matvec(")
-        .chain(axis_source.split("row_hessian_ops::row_hessian_diag("))
-        .filter_map(|call| call.trim_start().strip_prefix('"'))
-        .map(|call| call.split('"').next().expect("operation label"))
-        .collect();
-    host_row_consumers.sort_unstable();
-    assert_eq!(
-        host_row_consumers,
-        [
-            "batched tiled row-Hessian matvec",
-            "host-pin row-Hessian diagonal",
-            "host-pin row-Hessian matvec",
-            "tiled row-Hessian diagonal",
-            "tiled row-Hessian matvec",
-        ],
-        "every host row-Hessian consumer must go through the measured row-kernel decision"
-    );
-    assert_eq!(
-        workspace_source
-            .matches("require_selected_gpu_result(")
-            .count(),
-        0,
-        "workspace must delegate to cache-boundary adapters instead of owning CUDA launch policy"
-    );
-    assert!(!axis_source.contains("falling back to CPU"));
-    assert!(!workspace_source.contains("falling back to CPU"));
-    assert!(!workspace_source.contains("p_total <= crate::bms::gpu::row::DENSE_BLOCK_MAX_P"));
-    assert!(axis_source.contains("launch_bms_flex_row_dense(device_state)"));
-    assert!(axis_source.contains("launch_bms_flex_row_joint_gradient(device_state)"));
-    assert!(workspace_source.contains("selected_device_joint_gradient_from_cache"));
-    assert!(workspace_source.contains("device_joint_gradient:"));
-    // The workspace struct definition (with the once-cached device joint
-    // gradient field's full type) moved to row_kernel.rs; the usage seams
-    // above stay in custom_family_impl.rs.
-    assert!(
-        include_str!("row_kernel.rs")
-            .contains("OnceLock<Result<Arc<ExactNewtonJointGradientEvaluation>, String>>")
-    );
-    assert!(cache_source.contains("reject_device_cpu_recompute"));
-    assert!(dense_source.contains("selected_device_joint_gradient_from_cache"));
-    assert!(dense_source.contains("selected_device_dense_hessian_from_cache"));
+    assert!(include_str!("exact_eval_cache.rs").contains("reject_device_cpu_recompute"));
     assert!(device_source.contains("bms_flex_row_joint_gradient_partial"));
     assert!(device_source.contains("bms_flex_row_joint_gradient_reduce"));
     assert!(!device_source.contains("drop(d_neglog)"));

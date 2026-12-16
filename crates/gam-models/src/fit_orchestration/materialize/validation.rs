@@ -60,19 +60,6 @@ pub(crate) fn reject_survival_only_terms_for_nonsurvival(
 /// Reject an explicitly-requested survival-only `FitConfig` knob when the
 /// response is not `Surv(...)`.
 ///
-/// Two knobs qualify, and they qualify for the same reason: both are read
-/// exclusively inside `materialize_survival`, and both are `Option`-typed, so
-/// "the caller asked for this" is carried by the type instead of guessed from a
-/// value.
-///
-/// * `survival_likelihood` selects the likelihood mode.
-/// * `survival_time_anchor` names the baseline time-basis centering anchor
-///   (#2631). It reached this struct as part of collapsing the anchor rule to one
-///   place; the CLI had always refused `--survival-time-anchor` without a
-///   `Surv(...)` response, and the engine must refuse it identically or the two
-///   front ends disagree again — this time about which configurations are legal.
-///
-
 /// `survival_likelihood` selects the survival likelihood mode
 /// (`"transformation"`, `"location-scale"`, `"weibull"`, `"marginal-slope"`,
 /// `"latent"`, `"latent-binary"`, …) and is read *exclusively* inside
@@ -92,17 +79,6 @@ pub(crate) fn reject_survival_only_terms_for_nonsurvival(
 pub(crate) fn reject_survival_only_config_for_nonsurvival(
     config: &FitConfig,
 ) -> Result<(), WorkflowError> {
-    if let Some(anchor) = config.survival_time_anchor {
-        return Err(WorkflowError::InvalidConfig {
-            reason: format!(
-                "survival_time_anchor={anchor} is only supported in the main survival formula \
-                 (a formula with a Surv(...) response); it centers the baseline time basis, which \
-                 exists only on the survival fit path, so for a non-survival response it is \
-                 meaningless and would otherwise be silently ignored. Wrap the response in \
-                 Surv(...) or drop the survival_time_anchor configuration."
-            ),
-        });
-    }
     // The baseline, follow-up time basis and time-varying block settings are
     // read only by `materialize_survival`. On a non-survival response they would
     // be dropped and an ordinary GAM fitted. The CLI refused them, but a
@@ -222,34 +198,19 @@ pub(super) fn effective_link_choice_for_materialize(
                 .to_string(),
         });
     }
-    resolve_link_spellings(
-        parsed.linkspec.as_ref(),
-        config.link.as_deref(),
-        config.flexible_link,
-    )
+    resolve_link_spellings(parsed.linkspec.as_ref(), config.link.as_deref())
 }
 
-/// Resolve a fit's link from every spelling the request carries: the formula's
-/// `link(...)`, the `link` argument and the `flexible_link` flag (gamfit's
-/// `link=` and `flexible_link=`). All of them are read. `flexible_link` flexes
-/// whichever base link is named (plain `flexible(probit)` when none is), a
-/// `flexible(...)` in either place makes the choice flexible, and a `link`
-/// argument whose base link differs from the formula's is refused by name
-/// rather than dropped. This is the rule `resolve_marginal_slope_link` applies
-/// to the probit-only marginal-slope families.
+/// Resolve a fit's link from the formula's `link(...)` and the `link` argument. Both are read:
+/// a `flexible(...)` in either place makes the choice flexible, and a `link` argument whose
+/// base link differs from the formula's is refused by name rather than dropped. This is the
+/// rule `resolve_marginal_slope_link` applies to the probit-only marginal-slope families.
 pub(super) fn resolve_link_spellings(
     linkspec: Option<&gam_terms::inference::formula_dsl::LinkFormulaSpec>,
     link_argument: Option<&str>,
-    flexible_link: bool,
 ) -> Result<Option<LinkChoice>, WorkflowError> {
-    let formula_choice = match linkspec {
-        Some(linkspec) => parse_link_choice(Some(&linkspec.link), flexible_link)?,
-        None => None,
-    };
-    let argument_choice = match (link_argument, &formula_choice) {
-        (None, Some(_)) => None,
-        (link, _) => parse_link_choice(link, flexible_link)?,
-    };
+    let formula_choice = parse_link_choice(linkspec.map(|linkspec| linkspec.link.as_str()))?;
+    let argument_choice = parse_link_choice(link_argument)?;
     let (Some(formula), Some(argument), Some(linkspec), Some(link)) =
         (&formula_choice, &argument_choice, linkspec, link_argument)
     else {
@@ -280,11 +241,9 @@ pub(super) fn resolve_link_spellings(
 }
 
 /// Refuse every link spelling a request carries, for a model with no link to
-/// choose (gam#3298). A request names its link in three places: the formula's
-/// `link(...)`, the `link` argument and the `flexible_link` flag (gamfit's
-/// `link=` and `flexible_link=`). A model whose likelihood has no link, or
-/// fixes its own, fits bit-identically with or without any of them, so each is
-/// refused by name rather than accepted and never read.
+/// choose (gam#3298). A request names its link in the formula's `link(...)` or in the `link`
+/// argument. A model whose likelihood has no link, or fixes its own, fits bit-identically with
+/// or without either, so each is refused by name rather than accepted and never read.
 pub(crate) fn refuse_link_spellings(
     linkspec: Option<&gam_terms::inference::formula_dsl::LinkFormulaSpec>,
     config: &FitConfig,
@@ -294,8 +253,6 @@ pub(crate) fn refuse_link_spellings(
         format!("the formula's link(type={})", linkspec.link.trim())
     } else if let Some(link) = config.link.as_deref() {
         format!("link=\"{}\"", link.trim())
-    } else if config.flexible_link {
-        "flexible_link=True".to_string()
     } else {
         return Ok(());
     };
@@ -514,12 +471,5 @@ mod link_spelling_tests {
         };
         let reason = refusal(None, &argument_link).unwrap();
         assert!(reason.contains("link=\"logit\""), "{reason}");
-
-        let flexible = FitConfig {
-            flexible_link: true,
-            ..FitConfig::default()
-        };
-        let reason = refusal(None, &flexible).unwrap();
-        assert!(reason.contains("flexible_link=True"), "{reason}");
     }
 }

@@ -297,11 +297,7 @@ fn standard_conformal_penalty(
             .coefficient_lower_bounds
             .as_ref()
             .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-    if expectile
-        || fit_config.weight_column.is_some()
-        || fit_config.flexible_link
-        || constrained
-    {
+    if expectile || fit_config.weight_column.is_some() || constrained {
         return None;
     }
     let normal_matrix = fit.penalized_hessian()?;
@@ -436,9 +432,9 @@ pub(crate) fn standard_fit_comparable_reml_score(
         &topology.penalties,
         &result.fit,
     )?;
-    gam_solve::topology_selector::comparable_reml_score(
+    gam_solve::estimate::comparable_reml_score(
         raw_reml_score,
-        Some(null_space_dim as f64),
+        Some(null_space_dim),
         Some(null_space_logdet),
     )
 }
@@ -506,7 +502,12 @@ pub fn assemble_standard_payload(
         FittedEstimator::Expectile { tau } => format!("expectile({tau})"),
         _ => family.name().to_string(),
     };
-    let full_conformal = standard_conformal_penalty(fit_config, &family, &fit, &design);
+    // The conformal refits hold the link fixed, so a fit that estimated its link has no set.
+    let full_conformal = if wiggle_knots.is_none() {
+        standard_conformal_penalty(fit_config, &family, &fit, &design)
+    } else {
+        None
+    };
     let latent_cloglog_state = if family.is_latent_cloglog() {
         Some(saved_latent_cloglog_state_from_fit(&fit).ok_or_else(|| {
             "latent-cloglog-binomial fit did not produce a fitted latent-cloglog state".to_string()
@@ -556,19 +557,6 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub resolved_marginalspec: TermCollectionSpec,
     pub resolved_slopespec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
-    /// Number of *raw* marginal design columns `p_m` (= the term-collection
-    /// marginal design's `ncols()` BEFORE any #461 influence-absorber widening).
-    ///
-    /// When the Stage-1 influence absorber is active (A2), the fitted marginal
-    /// block carries the widened coefficient `[β_m; γ]` (length `p_m + p₁`) and
-    /// the joint covariance is dimensioned over the widened block. The absorbed
-    /// influence columns `Z̃_infl` are a TRAINING-only leakage absorber that does
-    /// not exist at predict rows, so the persisted model must drop `γ` and the
-    /// marginalized-out covariance sub-block to stay self-consistent against the
-    /// raw `p_m` marginal design at predict. The assembler uses this to truncate
-    /// the fit result once (shared CLI + FFI). With no absorber it equals the
-    /// fitted block width and the truncation is a no-op.
-    pub p_marginal: usize,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
     pub latent_z_normalization: SavedLatentZNormalization,
@@ -584,167 +572,6 @@ pub struct BernoulliMarginalSlopeInputs<'a> {
     pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
 }
 
-/// Drop the #461 training-only influence-absorber coefficients `γ` from a fitted
-/// Bernoulli marginal-slope result so the persisted model is self-consistent
-/// against the raw `p_m`-column marginal design at predict.
-///
-/// When the A2 influence absorber is active the marginal block (block 0) is the
-/// widened `[β_m; γ]` (length `p_m + p₁`, with `γ` the contiguous trailing `p₁`
-/// columns — see bms `widen_marginal_dense_with_influence`) and the joint
-/// conditional covariance is dimensioned over the widened joint coefficient
-/// vector. The absorbed columns `Z̃_infl` exist only at training rows; predict
-/// reconstructs the marginal index from the raw `p_m` design and the
-/// orthogonalized `β̂_m` is a property of the training fit. So this:
-///
-///  * slices `blocks[0].beta` and `block_states[0].beta` to their first `p_m`
-///    entries (the flat `beta` is recomputed from the blocks by
-///    `try_from_parts`),
-///  * **marginalizes** `γ` out of the joint Gaussian by dropping the `γ`
-///    rows/cols from the conditional covariance — taking the corresponding
-///    SUB-BLOCK of `Σ` is the exact marginal of a joint Gaussian (no
-///    re-inversion), so the kept `[β_m | β_slope | …]` covariance is the
-///    correct predictive uncertainty accounting for the fitted absorber,
-///  * drops the persisted joint penalized-Hessian geometry: it is a precision
-///    over the *widened* joint coefficient vector, so a sub-block would be the
-///    wrong marginalization, and the only predict path that consumes it is the
-///    covariance-fallback that re-inverts `H` — which post-truncation would have
-///    the wrong dimension anyway. With the dense (already-marginalized) `Σ`
-///    matching the predict dimension, that fallback is never taken, so dropping
-///    the geometry removes a stale, wrong-dimension path rather than a used one.
-///
-/// Block-level `edf` / `lambdas` are left untouched: they are fitted scalars
-/// that legitimately reflect the full model (the absorber consumed real dof at
-/// fit time) and are persisted as-is. With no absorber (`block0.len() == p_m`)
-/// this is a no-op clone.
-fn truncate_marginal_slope_influence_absorber(
-    fit_result: UnifiedFitResult,
-    p_marginal: usize,
-) -> Result<UnifiedFitResult, String> {
-    let Some(block0) = fit_result.blocks.first() else {
-        return Err("marginal-slope fit result has no coefficient blocks".to_string());
-    };
-    let widened_len = block0.beta.len();
-    if widened_len <= p_marginal {
-        // No influence absorber installed (or already raw width): nothing to drop.
-        return Ok(fit_result);
-    }
-    let p_influence = widened_len - p_marginal;
-
-    // The input fit's existence is its convergence proof (sealed
-    // `FitConvergenceEvidence`); carry the certified inner status into the
-    // narrowed reassembly, which revalidates the preserved artifacts.
-    let pirls_status = fit_result.convergence_evidence().inner_status();
-    let training_sample_size = fit_result.training_sample_size();
-    let training_response_fingerprint = fit_result.training_response_fingerprint();
-    // Read through the accessors before destructuring: the criterion pair is
-    // private so that no consumer can substitute a number for an absent one,
-    // and a narrowing reassembly must carry the absence forward unchanged.
-    let reml_score = fit_result.reml_score();
-    let penalized_objective = fit_result.penalized_objective();
-    let UnifiedFitResult {
-        mut blocks,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        stable_penalty_term,
-        used_device,
-        outer_iterations,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        geometry: _,
-        mut block_states,
-        beta: _,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-        outer_cost_evals,
-        inner_pirls_solves,
-        ..
-    } = fit_result;
-
-    // Slice block 0's coefficients (and matching block-state) to the raw p_m,
-    // dropping the trailing γ absorber columns.
-    blocks[0].beta = blocks[0].beta.slice(ndarray::s![..p_marginal]).to_owned();
-    if let Some(state0) = block_states.first_mut() {
-        state0.beta = state0.beta.slice(ndarray::s![..p_marginal]).to_owned();
-    }
-
-    // Marginalize γ out of the joint conditional covariance: keep every index
-    // except the contiguous γ block [p_marginal, p_marginal + p_influence).
-    let drop_gamma_block = |cov: Option<Array2<f64>>| -> Option<Array2<f64>> {
-        cov.map(|cov| {
-            let total = cov.nrows();
-            let kept: Vec<usize> = (0..p_marginal)
-                .chain((p_marginal + p_influence)..total)
-                .collect();
-            let mut out = Array2::<f64>::zeros((kept.len(), kept.len()));
-            for (ri, &r) in kept.iter().enumerate() {
-                for (ci, &c) in kept.iter().enumerate() {
-                    out[[ri, ci]] = cov[[r, c]];
-                }
-            }
-            out
-        })
-    };
-    let covariance_conditional = drop_gamma_block(covariance_conditional);
-    let covariance_corrected = drop_gamma_block(covariance_corrected);
-
-    UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-        blocks,
-        training_sample_size,
-        training_response_fingerprint,
-        log_lambdas,
-        lambdas,
-        likelihood_family,
-        likelihood_scale,
-        log_likelihood_normalization,
-        log_likelihood,
-        deviance,
-        reml_score,
-        stable_penalty_term,
-        penalized_objective,
-        // Preserve the GPU-execution flag across the absorber-column
-        // truncation: dropping the trailing γ columns does not change which
-        // device ran the solve.
-        used_device,
-        outer_iterations,
-        outer_converged: true,
-        outer_gradient_norm,
-        standard_deviation,
-        covariance_conditional,
-        covariance_corrected,
-        inference,
-        fitted_link,
-        // Drop the widened-joint penalized Hessian: see the doc comment.
-        geometry: None,
-        block_states,
-        pirls_status,
-        max_abs_eta,
-        constraint_kkt,
-        artifacts,
-        inner_cycles,
-    })
-    // The truncation does not change how much outer work the fit did, so
-    // carry the whole-fit counters over from the widened solve.
-    .map(|mut narrowed| {
-        narrowed.outer_cost_evals = outer_cost_evals;
-        narrowed.inner_pirls_solves = inner_pirls_solves;
-        narrowed
-    })
-    .map_err(|e| {
-        format!("marginal-slope influence-absorber truncation produced an invalid fit result: {e}")
-    })
-}
-
 /// Assemble the canonical residual-cascade payload (#1032).
 ///
 /// The CLI and FFI save paths both route through here so the cascade on-disk
@@ -757,7 +584,7 @@ pub fn assemble_residual_cascade_payload(
     data_schema: DataSchema,
     training_headers: Vec<String>,
     training_feature_ranges: Vec<(f64, f64)>,
-) -> Result<FittedModelPayload, String> {
+) -> FittedModelPayload {
     let mut payload = FittedModelPayload::new(
         formula,
         FittedFamily::Standard {
@@ -771,13 +598,11 @@ pub fn assemble_residual_cascade_payload(
     );
     payload.residual_cascade = Some(SavedResidualCascade {
         feature_columns,
-        state: fit.to_state().map_err(|e| {
-            format!("residual-cascade to_state failed during payload assembly: {e}")
-        })?,
+        state: fit.to_state(),
     });
     payload.data_schema = Some(data_schema);
     payload.set_training_feature_metadata(training_headers, training_feature_ranges);
-    Ok(payload)
+    payload
 }
 
 /// Assemble the canonical Bernoulli marginal-slope payload.
@@ -796,7 +621,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         resolved_marginalspec,
         resolved_slopespec,
         fit_result,
-        p_marginal,
         baseline_marginal,
         baseline_slope,
         latent_z_normalization,
@@ -809,11 +633,6 @@ pub fn assemble_bernoulli_marginal_slope_payload(
         frailty,
         residual_repair,
     } = inputs;
-
-    // #461 predict seam: drop the training-only influence-absorber γ (and
-    // marginalize it out of the covariance) so the persisted model matches the
-    // raw p_m marginal design at predict. No-op when the absorber is inactive.
-    let fit_result = truncate_marginal_slope_influence_absorber(fit_result, p_marginal)?;
 
     let marginal_likelihood_spec =
         inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?;
@@ -1666,13 +1485,7 @@ fn fit_expanded_formula_to_payload(
                         dataset.schema.clone(),
                         dataset.headers.clone(),
                         dataset.feature_ranges(),
-                    )
-                    .map_err(|reason| {
-                        WorkflowError::Fit(crate::fit_orchestration::FitFailure::raised(
-                            gam_problem::FailureCategory::Invariant,
-                            reason,
-                        ))
-                    })?;
+                    );
                     apply_request_metadata(&mut cascade_payload, fit_config, inference_notes);
                     return Ok(cascade_payload);
                 }
@@ -1979,7 +1792,6 @@ fn payload_for_bernoulli_marginal_slope(
             resolved_marginalspec: frozen_marginal,
             resolved_slopespec: frozen_slope,
             fit_result: ms_result.fit.clone(),
-            p_marginal: ms_result.marginal_design.design.ncols(),
             baseline_marginal: ms_result.baseline_marginal,
             baseline_slope: ms_result.baseline_slope,
             latent_z_normalization: SavedLatentZNormalization {
@@ -2092,14 +1904,11 @@ fn payload_for_survival_marginal_slope(
             fit_config.time_num_internal_knots,
         )?
     };
-    // Re-derivation, so it must ask the same question the fit asked — including
-    // the caller's explicit anchor, which this site used to ignore, persisting
-    // the median exit onto a model whose fit centered somewhere else (#2631).
+    // Re-derivation, so it must ask the same question the fit asked (#2631).
     let time_anchor = resolve_survival_time_anchor_for_mode(
         likelihood_mode,
         &age_entry,
         &age_exit,
-        fit_config.survival_time_anchor,
     )?;
     let time_build = build_survival_time_basis(
         &age_entry,

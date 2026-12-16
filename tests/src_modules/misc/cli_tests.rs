@@ -1,7 +1,7 @@
 use gam::smooth::BoundedCoefficientPriorSpec;
 use super::{
     BlockRole, CliError, CliFirthValidation,
-    FittedFamily, LikelihoodSpec, LinkChoice, LinkMode,
+    FittedFamily, LikelihoodSpec, LinkChoice,
     ResponseFamily, SavedModel, SurvivalBaselineTarget,
     build_survival_time_basis,
     compact_fit_result_for_batch,
@@ -1117,7 +1117,6 @@ fn location_scale_fit_args(
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -1205,7 +1204,6 @@ fn cli_fit_request_replaces_formula_and_scientific_flags() {
     for conflicting_args in [
         vec!["y ~ x"],
         vec!["--family", "auto"],
-        vec!["--transformation-normal"],
     ] {
         let mut argv = vec![
             "gam",
@@ -1507,7 +1505,6 @@ fn cli_scale_dimensions_fit_keeps_one_duchon_penalty_structure_for_every_family(
             frailty_kind: None,
             frailty_sd: None,
             hazard_loading: None,
-            transformation_normal: false,
             firth: false,
             family: family.to_string(),
             negative_binomial_theta: None,
@@ -1635,7 +1632,6 @@ fn cli_and_engine_agree_on_the_left_truncated_survival_anchor_2631() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -1721,7 +1717,6 @@ fn cli_weibull_route_anchors_left_truncated_data_at_the_median_exit_2631() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -1752,76 +1747,6 @@ fn cli_weibull_route_anchors_left_truncated_data_at_the_median_exit_2631() {
     assert!(
         (anchor - MEDIAN_EXIT).abs() <= 1e-12,
         "left-truncated data must anchor at the robust median exit ({MEDIAN_EXIT}), got {anchor}"
-    );
-    remove_temp_file(&model_path);
-}
-
-/// #2631: a `--request` document's `survival_time_anchor` must reach the fit on
-/// EVERY survival route, including the ones the CLI still materializes itself.
-///
-/// The anchor has no CLI flag: it reaches `gam fit` only inside a request
-/// document. A survival route that took its settings from `FitArgs` rather
-/// than the resolved `FitConfig` would drop a document-supplied anchor without
-/// a word.
-/// This exercises the location-scale route.
-#[test]
-fn cli_request_document_survival_time_anchor_reaches_the_fit_2631() {
-    const EXPLICIT_ANCHOR: f64 = 25.0;
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("request_anchor.csv");
-    let request_path = td.path().join("request_anchor.request.json");
-    let model_path = td.path().join("request_anchor.model.json");
-    fs::write(
-        &train_path,
-        "entry,exit,event,x\n\
-         10,15,1,-0.8\n\
-         20,35,0,0.4\n\
-         40,60,1,-0.2\n\
-         80,100,0,0.7\n\
-         120,150,1,0.1\n\
-         160,220,1,-0.5\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival csv", e));
-    fs::write(
-        &request_path,
-        format!(
-            r#"{{"schema":"gam.fit-request","schema_version":1,
-                 "formula":"Surv(entry, exit, event) ~ x",
-                 "config":{{"survival_likelihood":"location-scale",
-                            "survival_time_anchor":{EXPLICIT_ANCHOR}}}}}"#
-        ),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-
-    let mut args = location_scale_fit_args(
-        train_path.clone(),
-        model_path.clone(),
-        "unused ~ when --request is supplied",
-        "1",
-    );
-    // `--request` carries the formula and the whole model configuration; the CLI
-    // rejects the conflicting flags, so they must be cleared here too.
-    args.request = Some(request_path);
-    args.formula_positional = None;
-    args.predict_noise = None;
-    args.survival_likelihood = None;
-    args.family = "auto".to_string();
-    run_fit(args).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "fit from a --request document with an explicit anchor should succeed", e
-        )
-    });
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
-    let anchor = saved
-        .survival_time_anchor
-        .expect("a saved survival model must carry its time anchor");
-    assert!(
-        (anchor - EXPLICIT_ANCHOR).abs() <= 1e-12,
-        "a --request document's survival_time_anchor must reach the fit; \
-         requested {EXPLICIT_ANCHOR}, saved {anchor}"
     );
     remove_temp_file(&model_path);
 }
@@ -2230,7 +2155,6 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2460,7 +2384,6 @@ fn cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: true,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2578,7 +2501,6 @@ fn cli_bernoulli_marginal_slope_rejects_z_column_in_main_formula() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -2623,7 +2545,6 @@ fn cli_bernoulli_marginal_slope_rejects_z_column_in_slope_formula() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -3081,7 +3002,6 @@ fn cli_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -3220,7 +3140,6 @@ fn binomial_link_fit_args(data: PathBuf, out: PathBuf, formula: &str) -> FitArgs
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: false,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -3371,7 +3290,6 @@ fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         frailty_kind: None,
         frailty_sd: None,
         hazard_loading: None,
-        transformation_normal: false,
         firth: true,
         family: "auto".to_string(),
         negative_binomial_theta: None,
@@ -4696,7 +4614,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
     resolved_marginalspec: TermCollectionSpec,
     resolved_slopespec: TermCollectionSpec,
     fit_result: gam::estimate::UnifiedFitResult,
-    p_marginal: usize,
     baseline_marginal: f64,
     baseline_slope: f64,
     latent_z_normalization: SavedLatentZNormalization,
@@ -4717,7 +4634,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
             resolved_marginalspec,
             resolved_slopespec,
             fit_result,
-            p_marginal,
             baseline_marginal,
             baseline_slope,
             latent_z_normalization,
@@ -4759,9 +4675,6 @@ fn bernoulli_marginal_slope_saved_model_persists_exact_kernel_metadata_only() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.2, sd: 1.3 },
@@ -4842,9 +4755,6 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber ⇒ truncation
-        // is a no-op (p_marginal == block-0 width).
-        p_marginal: 1,
         baseline_marginal: -0.2,
         baseline_slope: 0.7,
         latent_z_normalization: SavedLatentZNormalization { mean: 1.1, sd: 2.2 },
@@ -4981,9 +4891,6 @@ fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
         empty_termspec(),
         empty_termspec(),
         fit_result,
-        // Block-0 ("Mean") has a single coefficient — no influence absorber
-        // is present in the fixture, so p_marginal == block-0 width = 1.
-        1,
         0.0,
         1.0,
         SavedLatentZNormalization { mean: 1.0, sd: 2.0 },
@@ -5079,9 +4986,6 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
@@ -7097,7 +7001,7 @@ fn evaluate_survival_baseline_handles_nearzero_gompertz_makeham_shape() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_beta_logistic() {
-    let err = parse_link_choice(Some("flexible(beta-logistic)"), false)
+    let err = parse_link_choice(Some("flexible(beta-logistic)"))
         .expect_err("flexible(beta-logistic) should be rejected");
     assert!(
         err.to_string()
@@ -7107,7 +7011,7 @@ fn parse_link_choice_rejects_flexible_beta_logistic() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_sas() {
-    let err = parse_link_choice(Some("flexible(sas)"), false)
+    let err = parse_link_choice(Some("flexible(sas)"))
         .expect_err("flexible(sas) should be rejected");
     assert!(
         err.to_string()
@@ -7117,7 +7021,7 @@ fn parse_link_choice_rejects_flexible_sas() {
 
 #[test]
 fn parse_link_choice_rejects_flexible_blended_link() {
-    let err = parse_link_choice(Some("flexible(blended(logit,probit))"), false)
+    let err = parse_link_choice(Some("flexible(blended(logit,probit))"))
         .expect_err("flexible(blended(...)) should be rejected");
     assert!(
         err.to_string()
@@ -7127,33 +7031,23 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 
 #[test]
 fn parse_link_choice_accepts_binomial_aliases() {
-    let probit = parse_link_choice(Some("binomial-probit"), false)
+    let probit = parse_link_choice(Some("binomial-probit"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-probit", e))
         .expect("link choice");
     assert!(matches!(probit.link, LinkFunction::Probit));
     assert!(probit.mixture_components.is_none());
 
-    let logit = parse_link_choice(Some("binomial-logit"), false)
+    let logit = parse_link_choice(Some("binomial-logit"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-logit", e))
         .expect("link choice");
     assert!(matches!(logit.link, LinkFunction::Logit));
     assert!(logit.mixture_components.is_none());
 
-    let cloglog = parse_link_choice(Some("binomial-cloglog"), false)
+    let cloglog = parse_link_choice(Some("binomial-cloglog"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-cloglog", e))
         .expect("link choice");
     assert!(matches!(cloglog.link, LinkFunction::CLogLog));
     assert!(cloglog.mixture_components.is_none());
-}
-
-#[test]
-fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
-    let choice = parse_link_choice(None, true)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse flexible shorthand", e))
-        .expect("link choice");
-    assert!(matches!(choice.mode, LinkMode::Flexible));
-    assert!(matches!(choice.link, LinkFunction::Probit));
-    assert!(choice.mixture_components.is_none());
 }
 
 fn parse_survival_inverse_link(
@@ -7284,7 +7178,7 @@ fn parse_survival_inverse_link_supports_loglog_and_cauchit() {
 
 #[test]
 fn flexible_link_injects_default_linkwiggle_config() {
-    let link_choice = parse_link_choice(Some("flexible(logit)"), false)
+    let link_choice = parse_link_choice(Some("flexible(logit)"))
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse flexible link choice", e));
     let cfg = effectivelinkwiggle_formulaspec(None, link_choice.as_ref())
         .unwrap_or_else(|| panic!("{} failed", "flexible link should inject wiggle config"));

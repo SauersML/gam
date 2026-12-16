@@ -57,3 +57,12 @@ def test_a_debiased_functional_includes_the_offset() -> None:
     assert average["theta_plugin"] == pytest.approx(float(np.mean(model.predict(data))), rel=1e-9)
     with pytest.raises(gamfit.errors.SchemaMismatchError, match="'o'"):
         model.debiased_functional(data, "point", x0={"x": 0.1})
+    with pytest.raises(gamfit.errors.FormulaError, match="x0 is missing"):
+        model.debiased_functional(data, "point", x1=row)
+
+
+def test_a_fit_without_coefficients_says_how_to_get_them() -> None:
+    data = _data()
+    model = gamfit.fit(data, "y ~ s(x, bs=ps, double_penalty=false)")
+    with pytest.raises(gamfit.errors.GamfitError, match="double_penalty=false"):
+        model.smooth_significance(data)
