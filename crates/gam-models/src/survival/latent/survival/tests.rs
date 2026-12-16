@@ -1903,8 +1903,7 @@
         // Interval-censored row jet `ℓ = log[S(L) − S(R)] − log S(entry)`. The
         // dynamic two-state numerator differentiates BOTH boundary masses
         // `M_L = exp(q_exit)` (left, `q_exit`) and `M_R = exp(q_right)` (right,
-        // `q_right`) independently — channels that the static
-        // `LatentSurvivalRowJet::interval_censored` (μ-only) never exercises. This
+        // `q_right`) independently. This
         // FD-verifies the gradient AND neg-Hessian of the interval contribution
         // w.r.t. ALL six primary coordinates (q_entry, q_exit/L, qdot_exit,
         // q_right/R, mu, log_sigma) on a WELL-POSED bracket where `S(L) − S(R)` is
@@ -3192,6 +3191,60 @@
         assert!(fourth.iter().all(|entry| entry.is_finite()));
     }
 
+    /// A narrow interval keeps `ℓ = const + log Δ` (#2277): the row takes the
+    /// difference of two log-survivals, so it loses `ε/Δ` of the width and nothing
+    /// more.
+    #[test]
+    fn a_narrow_interval_follows_the_log_of_its_width_2277() {
+        let quadctx = QuadratureContext::new();
+        // The width the row holds, not the nominal one: near a mass of one the
+        // doubles are 2.2e-16 apart.
+        let row_value_and_width = |gap: f64| {
+            let right = 1.0 + gap;
+            let row = LatentSurvivalRow::interval_censored(0.0, 1.0, right, 0.0, 0.0, 0.0);
+            let point = LatentSurvivalPrimaryPoint {
+                q_entry: f64::NEG_INFINITY,
+                q_exit: 0.0,
+                qdot_exit: 1.0,
+                q_right: right.ln(),
+                mu: 0.0,
+                sigma: 0.6,
+            };
+            let value = latent_survival_row_primary_value(&quadctx, &row, point, false)
+                .expect("narrow interval row");
+            (value, right - 1.0)
+        };
+        let (reference, reference_width) = row_value_and_width(1e-5);
+        for gap in [1e-6, 1e-8, 1e-10, 1e-12] {
+            let (value, width) = row_value_and_width(gap);
+            let residual = value - reference - (width / reference_width).ln();
+            let bound = 32.0 * f64::EPSILON / width + 1e-4;
+            assert!(
+                residual.abs() <= bound,
+                "width {width:e}: off the log-width law by {residual:e}, bound {bound:e}"
+            );
+        }
+    }
+
+    /// Entry at time zero (`q = −∞`) leaves the survival to exit untruncated.
+    #[test]
+    fn a_window_from_time_zero_is_the_survival_to_its_end() {
+        let quadctx = QuadratureContext::new();
+        let (q_exit, mu, sigma) = (0.4_f64, -0.2, 0.7);
+        let from_zero = latent_window_log_survival(
+            &quadctx,
+            (f64::NEG_INFINITY, q_exit),
+            (0.0, 0.3),
+            mu,
+            sigma,
+        )
+        .expect("window from time zero");
+        let kernel = log_kernel_bundle(&quadctx, q_exit.exp(), mu, sigma, 0)
+            .expect("kernel at exit")
+            .get(0);
+        assert!((from_zero - (kernel - 0.3)).abs() <= 4.0 * f64::EPSILON);
+    }
+
     #[test]
     fn latent_interval_log_difference_matches_closed_form_curvature_2565() {
         // With A = exp(a), B = 1/2, and a = 0,
@@ -4233,15 +4286,6 @@
     /// objective while the model and the likelihood accept it — the
     /// `rejects[model,likelihood,objective,feasibility] = [0,0,2,0]` signature at
     /// radius `1e-12` this issue is filed on.
-    ///
-    /// The two hooks reach the kernel by different routes, which is why this is
-    /// not automatic: `log_likelihood_only` sums
-    /// `LatentSurvivalRowJet::evaluate(..).log_lik`, assembled by
-    /// [`LogKernelSumJet`] over the RUNG basis (`kernel_ratio_jet` on
-    /// `log_values`), while the gradient hook sums
-    /// `latent_survival_row_primary_gradient_hessian`'s value channel, which
-    /// prefers the `∂_a^j K₀` basis (#2610). Those are an exact change of basis
-    /// in real arithmetic and two different quadratures in f64.
     ///
     /// The bar is `1e-13` relative, which is a statement about ONE function
     /// evaluated twice, not about two approximations of one integral: `b` is

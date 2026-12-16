@@ -235,23 +235,11 @@ impl CustomFamily for LatentSurvivalFamily {
     /// which is the `rejects[model,likelihood,objective,feasibility] = [0,0,2,0]`
     /// partition at trust radius `1e-12` this family was filed on.
     ///
-    /// This used to sum `LatentSurvivalRowJet::evaluate(..).log_lik`, assembled
-    /// by `LogKernelSumJet` over the RUNG basis, against a gradient hook summing
-    /// the row program's `∂_a^j K₀`-basis value channel. Those are an exact
-    /// integer change of basis in real arithmetic (`m^k K_k = (−1)^k (∂_a)_k K₀`)
-    /// and two different quadratures in f64, so `b ≠ 0` by construction on any
-    /// row whose term list reaches `k ≥ 1` — i.e. every exact-event row, which is
-    /// most of a survival dataset. `k = 0` lists agreed anyway, because the
-    /// tower's entry 0 is `log_values[0]` verbatim, which is why right-censored
-    /// rows were silent about it.
-    ///
-    /// It now evaluates the SAME row expression through
-    /// `latent_survival_row_primary_value` and sums it through the SAME
-    /// deterministic reduction, so the two scalars are bit-identical rather than
-    /// merely close, and `b ≡ 0`. It is not slower for it: the value backend
-    /// builds the one kernel bundle the gradient hook builds and then evaluates a
-    /// single term list instead of the `K + K(K+1)/2` normalised moments the
-    /// order-two lift needs.
+    /// So it evaluates the row expression of the gradient hook through
+    /// `latent_survival_row_primary_value` and sums it through the same
+    /// deterministic reduction: the two scalars are bit-identical and `b ≡ 0`.
+    /// The value backend builds the gradient hook's kernel bundle and evaluates one
+    /// term list instead of `K + K(K+1)/2` normalised moments.
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
         let weights = ValidatedLikelihoodWeights::new(&self.weights, "latent-survival")
             .map_err(String::from)?;
