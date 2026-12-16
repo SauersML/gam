@@ -6,7 +6,7 @@ use faer::{Accum, Mat, MatRef, Par, Side};
 use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd, householder_r};
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_math::sparse_grid::CompensatedSum;
-use ndarray::{ArcArray2, Array1, Array2, ArrayView2, ArrayViewMut2, s};
+use ndarray::{ArcArray2, Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -2239,6 +2239,44 @@ where
         );
     }
     Ok(rank)
+}
+
+/// The eigenpairs of one penalty component that its structural rank counts, in the component's
+/// own units. They come off the balanced matrix and the band [`balanced_penalty_structural_rank`]
+/// reads, so a root built from them has exactly the rank of this one component. The rank of
+/// several components on the same columns is counted on their sum, whose band can be narrower
+/// than theirs together: a direction each holds only just below its own band can count there.
+pub fn resolved_penalty_eigenpairs(
+    local: ArrayView2<'_, f64>,
+) -> Result<(Vec<f64>, Array2<f64>), EstimationError> {
+    let dim = local.nrows();
+    let norm = local.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    let block = balanced_penalty_block(&[(local, 0..dim)], 0..dim, vec![0]);
+    let (values, vectors) = balanced_block_eigh(&block)?;
+    let band =
+        gam_linalg::roundoff::resolved_eigenvalue_band(&values, block.balanced.assembly_band);
+    let kept: Vec<usize> = (0..dim).filter(|&index| values[index] > band).collect();
+    let evals = kept.iter().map(|&index| norm * values[index]).collect();
+    let evecs = Array2::from_shape_fn((dim, kept.len()), |(row, column)| match &vectors {
+        Some(vectors) => vectors[(row, kept[column])],
+        None => f64::from(u8::from(row == kept[column])),
+    });
+    Ok((evals, evecs))
+}
+
+/// Which entries of a diagonal penalty component [`resolved_penalty_eigenpairs`] keeps, read
+/// off the diagonal without forming the block.
+pub fn resolved_diagonal_entries(diagonal: ArrayView1<'_, f64>) -> Vec<bool> {
+    let scale = 1.0 / diagonal.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if !scale.is_finite() {
+        return vec![false; diagonal.len()];
+    }
+    let values: Vec<f64> = diagonal.iter().map(|&value| scale * value).collect();
+    let trace: f64 = diagonal.iter().map(|value| value.abs()).sum();
+    let assembly_band =
+        gam_linalg::roundoff::weighted_gram_assembly_band(diagonal.len(), 2, trace * scale);
+    let band = gam_linalg::roundoff::resolved_eigenvalue_band(&values, assembly_band);
+    values.iter().map(|&value| value > band).collect()
 }
 
 #[derive(Clone)]

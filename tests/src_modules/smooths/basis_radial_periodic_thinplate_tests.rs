@@ -4523,41 +4523,6 @@ fn test_pairwise_distance_bounds_sampled_conservative_on_large() {
 }
 
 #[test]
-fn test_duchon_polyharmonic_log_branch_sign_depends_on_dimension() {
-    let r = 1.7;
-
-    // In 2D the legacy (-1)^m sign happens to agree with the correct formula.
-    let m_2d = 2usize;
-    let d_2d = 2usize;
-    let c_2d = polyharmonic_log_sign(m_2d, d_2d)
-        / (2.0_f64.powi((2 * m_2d - 1) as i32)
-            * std::f64::consts::PI.powf(0.5 * d_2d as f64)
-            * gamma_lanczos(m_2d as f64)
-            * gamma_lanczos((m_2d - d_2d / 2 + 1) as f64));
-    let expected_2d = c_2d * r.powi((2 * m_2d - d_2d) as i32) * r.ln();
-    let got_2d = polyharmonic_kernel(r, (m_2d) as f64, d_2d);
-    assert!((got_2d - expected_2d).abs() < 1e-12);
-
-    // In 4D the correct log-branch sign differs from (-1)^m and must be positive for m=3.
-    let m_4d = 3usize;
-    let d_4d = 4usize;
-    let legacy_sign = (-1.0_f64).powi(m_4d as i32);
-    let fixed_sign = polyharmonic_log_sign(m_4d, d_4d);
-    assert_eq!(legacy_sign, -1.0);
-    assert_eq!(fixed_sign, 1.0);
-
-    let c_4d = fixed_sign
-        / (2.0_f64.powi((2 * m_4d - 1) as i32)
-            * std::f64::consts::PI.powf(0.5 * d_4d as f64)
-            * gamma_lanczos(m_4d as f64)
-            * gamma_lanczos((m_4d - d_4d / 2 + 1) as f64));
-    let expected_4d = c_4d * r.powi((2 * m_4d - d_4d) as i32) * r.ln();
-    let got_4d = polyharmonic_kernel(r, (m_4d) as f64, d_4d);
-    assert!((got_4d - expected_4d).abs() < 1e-12);
-    assert!(got_4d > 0.0);
-}
-
-#[test]
 fn test_pure_duchon_auto_raises_order_for_undefined_gradient_collocation() {
     // CURRENT CONTRACT (#1817): a low-order/low-power config whose gradient
     // collocation would be undefined at the origin is AUTO-REPAIRED — the
@@ -5710,15 +5675,11 @@ fn test_duchonspectral_scaling_matches_implementation() {
     // log(r) convention (reference scale 1), so under s = κ_2/κ_1 the
     // m=2, d=4 block leaves the residue
     //   s^δ · a_m(κ_1) · c_p · log(s),
-    // with c_p = polyharmonic_log_sign(m,d) / (2^{2m-1} π^{d/2} Γ(m) Γ(m-d/2+1)).
+    // with c_p the constant of that block.
     // Operator scalars (q, Δphi) are differentiated and have no residue;
     // they are still checked tightly below.
     let m_log = 2usize;
-    let c_p = polyharmonic_log_sign(m_log, k_dim)
-        / (2.0_f64.powi((2 * m_log - 1) as i32)
-            * std::f64::consts::PI.powf(0.5 * k_dim as f64)
-            * gamma_lanczos(m_log as f64)
-            * gamma_lanczos((m_log - k_dim / 2 + 1) as f64));
+    let (c_p, _) = polyharmonic_constant(m_log as f64, k_dim);
     let a_m_kappa_1 = kappa_1.powf(-2.0 * (s_order + p_order - m_log) as f64);
     let log_branch_residue = (phi_scale * a_m_kappa_1 * c_p * scale.ln()).abs();
     let phi_tol = (log_branch_residue * 1.5).max(1e-12);

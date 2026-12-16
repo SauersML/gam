@@ -1834,7 +1834,7 @@ pub(crate) fn reml_laml_evaluate(
                 let ell = 2.0 * dp_cgrad * fixed_beta_cost_rate / (residual_dof * profiled_scale);
                 gradient_rate = gradient_rate / profiled_scale - &profiled.gradient * ell;
                 precision_rate_on_mean =
-                    precision_rate_on_mean / profiled_scale - &profiled.precision_on_mean * ell;
+                    precision_rate_on_mean / profiled_scale - &profiled.precision_on_loads.column(0) * ell;
                 precision_rate_on_normals = precision_rate_on_normals / profiled_scale
                     - &profiled.precision_on_normals * ell;
                 // `½ℓ_k[p − tr(Λ̃⁻¹M)]`: the scale channel of `½ln|Λ̃|`, which the criterion's own
@@ -2381,14 +2381,22 @@ fn cone_laplace_outer_hessian(
 ) -> Result<Array2<f64>, RemlLamlError> {
     let k = curvature_lambdas.len();
     let total = mode_responses.len();
-    let mean_offset = term.laplace.mean_offset().clone();
+    let loads: Vec<Array1<f64>> =
+        term.laplace.pair_loads().columns().into_iter().map(|load| load.to_owned()).collect();
+    let on_loads = |apply: &dyn Fn(usize, &Array1<f64>) -> Array1<f64>| {
+        let mut applied = Array2::<f64>::zeros((loads[0].len(), loads.len()));
+        for (index, load) in loads.iter().enumerate() {
+            applied.column_mut(index).assign(&(apply(index, load) / scale));
+        }
+        applied
+    };
     // gam#3234 at second order. At profiled dispersion the term is priced on `M/φ̂` and `g/φ̂`, and
     // `φ̂` moves with every coordinate, so each coordinate's scale rate `ℓ_c = φ̂̇_c/φ̂`, its
-    // unscaled precision drift on the mean `Ṁ_c δ̄` and its unscaled KKT-gradient rate `ġ_c` are
+    // unscaled precision drift on the pair loads and its unscaled KKT-gradient rate `ġ_c` are
     // formed once here; the pair loop below differentiates the scaled objects through them.
     struct ProfiledCoordinate {
         ell: f64,
-        precision_rate_on_mean: Array1<f64>,
+        precision_rate_on_loads: Array2<f64>,
         gradient_rate: Array1<f64>,
         /// `tr(Λ̃⁻¹Ṁ_c(I − B))`, the scale channel's pairing with this coordinate's drift.
         deficit_trace: f64,
@@ -2430,7 +2438,7 @@ fn cone_laplace_outer_hessian(
                     ProfiledCoordinate {
                         ell: 2.0 * scale_inputs.dp_cgrad * fixed_beta_cost_rate(c)
                             / (scale_inputs.residual_dof * phi),
-                        precision_rate_on_mean: drifts[c].apply(&mean_offset) / scale,
+                        precision_rate_on_loads: on_loads(&|_, load| drifts[c].apply(load)),
                         gradient_rate,
                         deficit_trace: deficit_trace / phi,
                     }
@@ -2526,8 +2534,9 @@ fn cone_laplace_outer_hessian(
         }
     }
     // `D²_βM[β̂̇_i, β̂̇_j] + D_βM[β̈_ij]`, the family's β-side share of `M̈_ij`. The term reads it
-    // applied to `δ̄` alone, so it is fetched as that product for every pair, never as a drift or a
-    // trace, and a provider that can form the products without the pair drifts does (#4564).
+    // applied to its pair loads alone, `δ̄` and usually nothing else, so it is fetched as those
+    // products for every pair, never as a drift or a trace, and a provider that can form the
+    // products without the pair drifts does (#4564).
     let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = if effective_deriv.has_corrections()
     {
         states
@@ -2543,10 +2552,13 @@ fn cone_laplace_outer_hessian(
     } else {
         Vec::new()
     };
-    let corrections: Vec<Option<Array1<f64>>> = if effective_deriv.has_corrections() {
-        effective_deriv.hessian_second_derivative_corrections_applied(&triples, &mean_offset)?
+    let corrections: Vec<Vec<Option<Array1<f64>>>> = if effective_deriv.has_corrections() {
+        loads
+            .iter()
+            .map(|load| effective_deriv.hessian_second_derivative_corrections_applied(&triples, load))
+            .collect::<Result<_, _>>()?
     } else {
-        states.iter().map(|_| None).collect()
+        Vec::new()
     };
     // `D_β(∂M/∂ψ_e)[β̂̇_c]` depends on the ext coordinate and the moving one, not on the pair: each
     // is formed once.
@@ -2585,7 +2597,7 @@ fn cone_laplace_outer_hessian(
         .filter_map(|(&key, value)| value.as_ref().map(|drift| (key, drift)))
         .collect();
     let mut hessian = Array2::<f64>::zeros((total, total));
-    for (state, correction) in states.iter().zip(corrections.iter()) {
+    for (state_index, state) in states.iter().enumerate() {
         let (i, j) = (state.i, state.j);
         // The fixed-β part of M̈_ij applied to x, in the operator's scaled units.
         let fixed_beta_second_drift = |x: &Array1<f64>| -> Array1<f64> {
@@ -2609,15 +2621,17 @@ fn cone_laplace_outer_hessian(
         {
             moving_drifts.push(drift);
         }
-        // `M̈_ij δ̄`, every piece included, in the term's own unscaled units.
-        let mut precision_rate_on_mean = fixed_beta_second_drift(&mean_offset);
-        for drift in &moving_drifts {
-            precision_rate_on_mean += &drift.apply(&mean_offset);
-        }
-        if let Some(applied) = correction.as_ref() {
-            precision_rate_on_mean += applied;
-        }
-        precision_rate_on_mean /= scale;
+        // `M̈_ij` on the pair loads, every piece included, in the term's own unscaled units.
+        let mut precision_rate_on_loads = on_loads(&|index, load| {
+            let mut applied = fixed_beta_second_drift(load);
+            for drift in &moving_drifts {
+                applied += &drift.apply(load);
+            }
+            if let Some(correction) = corrections.get(index).and_then(|by_state| by_state[state_index].as_ref()) {
+                applied += correction;
+            }
+            applied
+        });
         let mut gradient_rate = match &term.gradient_motion {
             ConeGradientMotion::Stationary => Array1::zeros(state.rhs.len()),
             ConeGradientMotion::OnFace(stationarity) => {
@@ -2665,11 +2679,11 @@ fn cone_laplace_outer_hessian(
             );
             let ell_ij = 2.0 * data_fit / nu;
             let curvature_shift = ell_ij - ell_i * ell_j;
-            precision_rate_on_mean = (precision_rate_on_mean
-                - &coordinates[i].precision_rate_on_mean * ell_j
-                - &coordinates[j].precision_rate_on_mean * ell_i)
+            precision_rate_on_loads = (precision_rate_on_loads
+                - &coordinates[i].precision_rate_on_loads * ell_j
+                - &coordinates[j].precision_rate_on_loads * ell_i)
                 / phi
-                - &profiled_state.precision_on_mean * curvature_shift;
+                - &profiled_state.precision_on_loads * curvature_shift;
             gradient_rate = (gradient_rate
                 - &coordinates[i].gradient_rate * ell_j
                 - &coordinates[j].gradient_rate * ell_i)
@@ -2702,7 +2716,7 @@ fn cone_laplace_outer_hessian(
         let pair_motion = crate::constrained_posterior::ConeLaplacePairMotion {
             mode_response: state.second_response.clone(),
             gradient_rate,
-            precision_rate_on_mean,
+            precision_rate_on_loads,
             constraint_rate,
         };
         let value = term
