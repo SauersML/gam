@@ -40,8 +40,8 @@
 use gam::{
     FitRequest, FitResult, StandardFitRequest,
     basis::{
-        CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec,
-        OneDimensionalBoundary, SpatialIdentifiability,
+        CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
+        OperatorPenaltySpec, OneDimensionalBoundary, SpatialIdentifiability,
     },
     estimate::FitOptions,
     smooth::{
@@ -86,7 +86,7 @@ fn simulate_1d_gaussian(n: usize) -> (Array2<f64>, Array1<f64>) {
     (x, y)
 }
 
-fn spec_1d(length_scale: f64) -> TermCollectionSpec {
+pub(crate) fn spec_1d(length_scale: f64) -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![],
         random_effect_terms: vec![],

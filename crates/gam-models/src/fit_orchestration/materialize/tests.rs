@@ -3833,23 +3833,20 @@ fn nonsurvival_gaussian_dataset() -> Dataset {
 #[test]
 fn survival_likelihood_rejected_on_nonsurvival_response() {
     let data = nonsurvival_gaussian_dataset();
-    let mut config = FitConfig::default();
-    // Explicitly request a survival likelihood mode *without* a Surv(...) LHS.
-    config.survival_likelihood = Some("weibull".to_string());
-
-    let err = materialize("time ~ s(x)", &data, &config)
-        .err()
-        .expect("a non-default survival_likelihood on a non-survival response must error (#1767)");
-
-    let msg = err.to_string();
-    assert!(
-        msg.contains("survival_likelihood"),
-        "error must name the offending knob, got: {msg}"
-    );
-    assert!(
-        msg.contains("Surv(...)"),
-        "error must point the user at the Surv(...) wrapper, got: {msg}"
-    );
+    // The default one is refused too when it is named.
+    for likelihood in ["transformation", "weibull", "location-scale", "latent"] {
+        let config = FitConfig {
+            survival_likelihood: Some(likelihood.to_string()),
+            ..FitConfig::default()
+        };
+        let Err(error) = materialize("time ~ s(x)", &data, &config) else {
+            panic!("{likelihood} was accepted for a response without Surv(...) (#1767)");
+        };
+        let message = error.to_string();
+        for part in ["survival_likelihood", "Surv(...)"] {
+            assert!(message.contains(part), "{likelihood}: no `{part}` in {message}");
+        }
+    }
 }
 
 #[test]

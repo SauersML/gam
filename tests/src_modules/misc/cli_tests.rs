@@ -14,9 +14,8 @@ use super::{
     write_survival_binary_prediction_csv, write_survival_prediction_csv, ResponseBand,
 };
 use super::{
-    Cli, Command, FitArgs, GenerateArgs, InferenceCovarianceMode, PredictArgs, SampleArgs,
-    log_level_for_verbosity, run_fit, run_generate, run_partial_effect, run_predict, run_sample,
-    write_model_json,
+    Cli, Command, InferenceCovarianceMode, SampleArgs, log_level_for_verbosity,
+    run_fit, run_generate, run_partial_effect, run_predict, run_sample, write_model_json,
 };
 use crate::config_resolve::{
     SurvivalInverseLinkInput, parse_survival_inverse_link as parse_config_survival_inverse_link,
@@ -28,18 +27,6 @@ use gam::families::fit_orchestration::route_marginal_slope_deviation_blocks;
 use gam::smooth::collect_smooth_structure_warnings;
 use gam_data::DataSchema;
 
-/// Delete a test's temporary output file, reporting rather than swallowing a
-/// failure. Cleanup runs after the assertions, so a failure cannot invalidate
-/// the test that just passed — but a leaked temp file can collide with a later
-/// run's fixture, and an error nobody prints makes that impossible to diagnose.
-fn remove_temp_file(path: &std::path::Path) {
-    if let Err(err) = fs::remove_file(path) {
-        eprintln!(
-            "cli test cleanup: could not remove {}: {err}",
-            path.display()
-        );
-    }
-}
 use csv::StringRecord;
 use gam::MatrixMaterializationError;
 use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, BasisOptions, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec};
@@ -99,7 +86,6 @@ use std::fs;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 
 /// Saved-fit fixtures: rebuild a `UnifiedFitResult` from saved summary parts, the
@@ -659,7 +645,7 @@ fn bounded_cli_dataset() -> Dataset {
 
 fn bounded_cli_termspec() -> TermCollectionSpec {
     let parsed = parse_formula("y ~ bounded(x, min=-2, max=2) + link(type=logit)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let ds = bounded_cli_dataset();
     let col_map = HashMap::from([("x".to_string(), 0usize), ("y".to_string(), 1usize)]);
     let mut inference_notes = Vec::<String>::new();
@@ -669,7 +655,7 @@ fn bounded_cli_termspec() -> TermCollectionSpec {
         &col_map,
         &mut inference_notes,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "bounded term spec", e))
+    .expect("bounded term spec")
 }
 
 fn saved_fit_summary_fixture() -> SavedFitSummary {
@@ -1051,84 +1037,102 @@ mod saved_survival_marginal_slope_test_support {
     }
 }
 
-/// Read one prediction cell BY COLUMN NAME. The prediction surface publishes
-/// the plug-in and the posterior mean side by side under their own names
-/// (#2670: there is no `--mode` to select one), and the schema differs by
-/// model class -- `posterior_mean` in the estimand-explicit schema, `mean`
-/// beside `mean_plugin` in the latent-window one. A caller therefore has to
-/// SAY which estimand it is asserting; a fixed `"mean"` silently read whatever
-/// the writer happened to put there.
-fn csv_value_at(path: &std::path::Path, row_idx: usize, column: &str) -> f64 {
-    let mut rdr = csv::Reader::from_path(path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "open prediction csv", e));
-    let rows = rdr
-        .deserialize::<BTreeMap<String, String>>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse prediction csv", e));
-    let row = &rows[row_idx];
-    let cell = row.get(column).unwrap_or_else(|| {
-        let available: Vec<&str> = row.keys().map(String::as_str).collect();
-        panic!(
-            "prediction csv has no `{column}` column; it published {}",
-            available.join(",")
-        )
-    });
-    cell.parse::<f64>()
-        .unwrap_or_else(|e| panic!("`{column}` should parse: {e:?}"))
+fn csv_header(path: impl AsRef<std::path::Path>) -> String {
+    let text = fs::read_to_string(path).expect("read csv");
+    text.lines().next().unwrap_or("").to_string()
 }
 
-fn write_binomial_location_scale_train_csv(path: &std::path::Path) {
-    fs::write(
-            path,
-            "x1,x2,y\n-2.0,-1.2,0\n-1.7,0.4,0\n-1.5,-0.7,0\n-1.2,1.1,1\n-1.0,-0.3,0\n-0.8,0.9,0\n-0.5,-1.1,1\n-0.2,0.2,0\n0.0,-0.8,1\n0.3,1.0,0\n0.5,-0.4,1\n0.7,0.6,1\n0.9,-1.3,0\n1.1,0.3,1\n1.4,-0.2,1\n1.8,1.2,1\n",
-        )
-        .expect("write training csv");
+fn csv_column(path: impl AsRef<std::path::Path>, column: &str) -> Vec<f64> {
+    let mut reader = csv::Reader::from_path(path).expect("open csv");
+    let header = reader.headers().expect("csv header").clone();
+    let at = header
+        .iter()
+        .position(|name| name == column)
+        .unwrap_or_else(|| panic!("no `{column}` column in {header:?}"));
+    reader
+        .records()
+        .map(|row| {
+            let row = row.expect("csv row");
+            row[at].parse().unwrap_or_else(|e| panic!("`{column}` should parse: {e}"))
+        })
+        .collect()
 }
 
-fn write_bernoulli_marginal_slope_train_csv(path: &std::path::Path) {
-    fs::write(
-            path,
-            "x,z,y\n-1.4,-1.2816,0\n-1.1,-0.8416,0\n-0.9,-0.5244,0\n-0.6,-0.2533,0\n-0.3,0.0000,1\n0.0,0.2533,0\n0.2,0.5244,1\n0.5,0.8416,1\n0.8,1.2816,1\n1.0,-0.5244,0\n1.2,0.5244,1\n1.4,0.8416,1\n",
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write marginal-slope training csv", e));
+fn csv_value_at(path: impl AsRef<std::path::Path>, row: usize, column: &str) -> f64 {
+    csv_column(path, column)[row]
 }
 
-fn location_scale_fit_args(
-    data: PathBuf,
-    out: PathBuf,
-    formula: &str,
-    noise_formula: &str,
-) -> FitArgs {
-    FitArgs {
-        expectile_tau: None,
-        data,
-        request: None,
-        formula_positional: Some(formula.to_string()),
-        predict_noise: Some(noise_formula.to_string()),
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(out),
+/// Six delayed-entry rows. The earliest entry is 10 and the median exit is 80.
+const SURVIVAL_CSV: &str = "entry,exit,event,x\n10,15,1,-0.8\n20,35,0,0.4\n40,60,1,-0.2\n\
+                            80,100,0,0.7\n120,150,1,0.1\n160,220,1,-0.5\n";
+
+const MARGINAL_SLOPE_CSV: &str = "x,z,y\n-1.4,-1.2816,0\n-1.1,-0.8416,0\n-0.9,-0.5244,0\n\
+     -0.6,-0.2533,0\n-0.3,0.0000,1\n0.0,0.2533,0\n0.2,0.5244,1\n0.5,0.8416,1\n\
+     0.8,1.2816,1\n1.0,-0.5244,0\n1.2,0.5244,1\n1.4,0.8416,1\n";
+
+const CORRECTED: [&str; 2] = ["--covariance-mode", "corrected"];
+
+/// `gam ARGUMENTS...` through the real parser, so every default is the command's own.
+fn parse_cli(arguments: &[&str]) -> Result<Command, String> {
+    let cli = Cli::try_parse_from([&["gam"][..], arguments].concat());
+    cli.map(|cli| cli.command).map_err(|e| e.to_string())
+}
+
+fn run_cli(arguments: &[&str]) -> Result<(), String> {
+    let result = match parse_cli(arguments)? {
+        Command::Fit(args) => run_fit(args),
+        Command::Predict(args) => run_predict(args),
+        Command::PartialEffect(args) => run_partial_effect(args),
+        Command::Generate(args) => run_generate(args),
+        _ => panic!("this command is not used here"),
+    };
+    result.map_err(|error| error.to_string())
+}
+
+/// A directory with the training table `train.csv`, and what `gam` makes from it.
+struct Workspace(tempfile::TempDir);
+
+impl Workspace {
+    fn new(train: &str) -> Self {
+        let work = Self(tempdir().expect("tempdir"));
+        work.write("train.csv", train);
+        work
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.path().join(name).to_str().expect("UTF-8 path").to_string()
+    }
+
+    fn write(&self, name: &str, text: &str) -> String {
+        let path = self.path(name);
+        fs::write(&path, text).expect("write test file");
+        path
+    }
+
+    fn fit(&self, formula: &str, options: &[&str]) -> Result<SavedModel, String> {
+        self.fit_with(&[&[formula][..], options].concat())
+    }
+
+    /// Fit from a `--request` document, which carries the formula and every setting.
+    fn fit_request(&self, formula: &str, config: &str) -> Result<SavedModel, String> {
+        let document = format!(
+            r#"{{"schema":"gam.fit-request","schema_version":1,"formula":"{formula}","config":{config}}}"#
+        );
+        self.fit_with(&["--request", &self.write("request.json", &document)])
+    }
+
+    fn fit_with(&self, arguments: &[&str]) -> Result<SavedModel, String> {
+        let (train, model) = (self.path("train.csv"), self.path("model.json"));
+        run_cli(&[&["fit", train.as_str(), "--out", model.as_str()][..], arguments].concat())?;
+        SavedModel::load_from_path(std::path::Path::new(&model)).map_err(|e| e.to_string())
+    }
+
+    /// Predict the table `data` with the last model. Returns the path of the output.
+    fn predict(&self, data: &str, options: &[&str]) -> Result<String, String> {
+        let (model, data, out) = (self.path("model.json"), self.path(data), self.path("pred.csv"));
+        let fixed = ["predict", model.as_str(), data.as_str(), "--out", out.as_str()];
+        run_cli(&[&fixed[..], options].concat())?;
+        Ok(out)
     }
 }
 
@@ -1260,13 +1264,13 @@ fn cli_firth_validation_uses_shared_family_support_rule() {
 
 #[test]
 fn cli_sample_bounded_model_reaches_sampler_config_validation() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
+    let td = tempdir().expect("tempdir");
     let model_path = td.path().join("bounded.model.json");
     let data_path = td.path().join("bounded.csv");
     let out_path = td.path().join("draws.csv");
 
     fs::write(&data_path, "x,y\n0.0,0.0\n0.5,1.0\n1.0,1.0\n")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write data", e));
+        .expect("write data");
 
     let mut payload = test_payload(
         "y ~ bounded(x, min=-2, max=2)",
@@ -1320,7 +1324,7 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
     payload.resolved_termspec = Some(bounded_cli_termspec());
     payload.set_training_feature_metadata(vec!["x".to_string(), "y".to_string()], vec![]);
     write_model_json(&model_path, &SavedModel::from_payload(payload))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write model", e));
+        .expect("write model");
 
     let err = run_sample(SampleArgs {
         model: model_path,
@@ -1345,21 +1349,19 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
 #[test]
 fn required_columns_for_fit_includes_auxiliary_formula_columns() {
     let parsed = parse_formula("y ~ x + te(pc1, pc2)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse main formula", e));
-    let mut args = location_scale_fit_args(
-        PathBuf::from("train.csv"),
-        PathBuf::from("model.json"),
-        "y ~ x + te(pc1, pc2)",
-        "z + smooth(w)",
-    );
-    args.slope_formula = Some("slope_x + slope_z".to_string());
-    args.z_column = Some("z_anchor".to_string());
+        .expect("parse main formula");
+    let Ok(Command::Fit(args)) = parse_cli(&[
+        "fit", "train.csv", "y ~ x + te(pc1, pc2)", "--predict-noise", "z + smooth(w)",
+        "--slope-formula", "slope_x + slope_z", "--z-column", "z_anchor", "--out", "model.json",
+    ]) else {
+        panic!("the fit arguments should parse");
+    };
     let fit_config = super::resolve_fit_invocation(&args)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "resolve fit invocation", e))
+        .expect("resolve fit invocation")
         .fit_config;
 
     let required = fit_required_columns(&parsed, &fit_config)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "required columns", e))
+        .expect("required columns")
         .into_iter()
         .collect::<Vec<_>>();
 
@@ -1381,16 +1383,16 @@ fn required_columns_for_fit_includes_auxiliary_formula_columns() {
 
 #[test]
 fn load_dataset_projected_keeps_only_requested_columns() {
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
+    let dir = tempdir().expect("tempdir");
     let csv_path = dir.path().join("projected.csv");
     fs::write(
         &csv_path,
         "unused_a,x,unused_b,y\n1,10,100,0\n2,11,101,1\n3,12,102,0\n",
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
+    .expect("write csv");
 
     let ds = load_dataset_projected(&csv_path, &["x".to_string(), "y".to_string()])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load projected csv", e));
+        .expect("load projected csv");
 
     assert_eq!(ds.headers, vec!["x".to_string(), "y".to_string()]);
     assert_eq!(ds.values.nrows(), 3);
@@ -1436,18 +1438,13 @@ fn cli_firth_validation_rejects_survival_models() {
 #[test]
 fn cli_firth_preflight_accepts_redundant_survival_marginal_slope_flag() {
     let parsed = parse_formula("Surv(t0, t1, event) ~ x")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse survival formula", e));
-    let mut args = location_scale_fit_args(
-        PathBuf::from("train.csv"),
-        PathBuf::from("model.json"),
-        "Surv(t0, t1, event) ~ x",
-        "unused",
-    );
-    args.predict_noise = None;
-    args.slope_formula = Some("1".to_string());
-    args.z_column = Some("z".to_string());
-    args.survival_likelihood = Some("marginal-slope".to_string());
-    args.firth = true;
+        .expect("parse survival formula");
+    let Ok(Command::Fit(args)) = parse_cli(&[
+        "fit", "train.csv", "Surv(t0, t1, event) ~ x", "--slope-formula", "1", "--z-column", "z",
+        "--survival-likelihood", "marginal-slope", "--firth", "--out", "model.json",
+    ]) else {
+        panic!("the fit arguments should parse");
+    };
 
     let fit_config = super::resolve_fit_invocation(&args)
         .expect("fit config should resolve")
@@ -1468,8 +1465,6 @@ fn cli_scale_dimensions_fit_keeps_one_duchon_penalty_structure_for_every_family(
     // turned `scale_dimensions` into a no-op for a GLM. The penalty structure is
     // a property of the smooth, not of the likelihood: a Poisson fit must
     // persist the same mass + tension operator penalties a Gaussian fit does.
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("duchon_poisson.csv");
 
     // Deterministic 7x7 spatial grid with a smooth log-linear Poisson mean; every
     // count is a non-negative integer so the Poisson support check passes.
@@ -1483,50 +1478,12 @@ fn cli_scale_dimensions_fit_keeps_one_duchon_penalty_structure_for_every_family(
             csv.push_str(&format!("{y},{pc1:.6},{pc2:.6}\n"));
         }
     }
-    fs::write(&train_path, csv).unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
+    let work = Workspace::new(&csv);
 
     for family in ["gaussian", "poisson"] {
-        let model_path = td.path().join(format!("model_{family}.json"));
-        run_fit(FitArgs {
-            expectile_tau: None,
-            data: train_path.clone(),
-            request: None,
-            formula_positional: Some("y ~ s(pc1, pc2)".to_string()),
-            predict_noise: None,
-            slope_formula: None,
-            z_column: None,
-            residual_columns: Vec::new(),
-            weights_column: None,
-            offset_column: None,
-            noise_offset_column: None,
-            frailty_kind: None,
-            frailty_sd: None,
-            hazard_loading: None,
-            firth: false,
-            family: family.to_string(),
-            negative_binomial_theta: None,
-            survival_likelihood: None,
-            baseline_target: "linear".to_string(),
-            baseline_scale: None,
-            baseline_shape: None,
-            baseline_rate: None,
-            baseline_makeham: None,
-            time_basis: "ispline".to_string(),
-            threshold_time_k: None,
-            sigma_time_k: None,
-            slope_time_k: None,
-            scale_dimensions: true,
-            out: Some(model_path.clone()),
-        })
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "CLI scale_dimensions fit should succeed", e
-            )
-        });
-
-        let saved = SavedModel::load_from_path(&model_path)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
+        let saved = work
+            .fit("y ~ s(pc1, pc2)", &["--family", family, "--scale-dimensions"])
+            .unwrap_or_else(|e| panic!("{family} scale_dimensions fit failed: {e}"));
         let spec = saved
             .resolved_termspec
             .as_ref()
@@ -1570,90 +1527,34 @@ fn cli_scale_dimensions_fit_keeps_one_duchon_penalty_structure_for_every_family(
 fn cli_and_engine_agree_on_the_left_truncated_survival_anchor_2631() {
     const EARLIEST_ENTRY: f64 = 10.0;
     const MEDIAN_EXIT: f64 = 80.0;
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("left_truncated_anchor.csv");
-    let model_path = td.path().join("left_truncated_anchor.model.json");
-    fs::write(
-        &train_path,
-        "entry,exit,event,x\n\
-         10,15,1,-0.8\n\
-         20,35,0,0.4\n\
-         40,60,1,-0.2\n\
-         80,100,0,0.7\n\
-         120,150,1,0.1\n\
-         160,220,1,-0.5\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write left-truncated csv", e));
-
+    let work = Workspace::new(SURVIVAL_CSV);
     let formula = "Surv(entry, exit, event) ~ x";
 
     // ── Engine arm: the same request through `materialize`, which is what
     // `fit_from_formula` and the Python FFI use.
     let dataset = load_dataset_projected(
-        &train_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-        ],
+        std::path::Path::new(&work.path("train.csv")),
+        &["entry", "exit", "event", "x"].map(String::from),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "load left-truncated dataset", e));
+    .expect("load left-truncated dataset");
     let engine_config = gam::families::fit_orchestration::FitConfig {
         survival_likelihood: Some("location-scale".to_string()),
         ..gam::families::fit_orchestration::FitConfig::default()
     }
     .resolve()
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "resolve engine fit config", e));
+    .expect("resolve engine fit config");
     let materialized =
         gam::families::fit_orchestration::materialize(formula, &dataset, &engine_config)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "engine materialization", e));
+            .expect("engine materialization");
     let engine_anchor = materialized
         .survival_time_basis
         .expect("a survival materialization must carry its realised time basis")
         .anchor;
 
     // ── CLI arm: the same request through `run_fit`, which fits `Surv(...)` through that service.
-    run_fit(FitArgs {
-        expectile_tau: None,
-        data: train_path.clone(),
-        request: None,
-        formula_positional: Some(formula.to_string()),
-        predict_noise: None,
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        survival_likelihood: Some("location-scale".to_string()),
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(model_path.clone()),
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "left-truncated location-scale CLI fit should succeed", e
-        )
-    });
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load CLI-fitted model", e));
-    let cli_anchor = saved
+    let cli_anchor = work
+        .fit(formula, &["--survival-likelihood", "location-scale"])
+        .expect("left-truncated location-scale fit")
         .survival_time_anchor
         .expect("a saved survival model must carry its time anchor");
 
@@ -1672,80 +1573,19 @@ fn cli_and_engine_agree_on_the_left_truncated_survival_anchor_2631() {
         "the CLI must not fall back to the earliest entry ({EARLIEST_ENTRY}) — \
          that is the #2631 divergence"
     );
-    remove_temp_file(&model_path);
 }
 
-/// #2631, the left-truncated half of the default route: `Weibull` fits through the
-/// same library service as `Transformation`, and
-/// converges on a thin left-truncated fixture where the Royston-Parmar
-/// transformation fit does not.
-///
-/// The anchor is the robust median exit (80), not the earliest entry (10).
+/// #2631: `Weibull` fits through the same library service as `Transformation`, and
+/// converges on a thin left-truncated fixture where the Royston-Parmar fit does
+/// not. The anchor is the median exit, not the earliest entry.
 #[test]
 fn cli_weibull_route_anchors_left_truncated_data_at_the_median_exit_2631() {
-    const MEDIAN_EXIT: f64 = 80.0;
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("weibull_left_truncated.csv");
-    fs::write(
-        &train_path,
-        "entry,exit,event,x\n\
-         10,15,1,-0.8\n\
-         20,35,0,0.4\n\
-         40,60,1,-0.2\n\
-         80,100,0,0.7\n\
-         120,150,1,0.1\n\
-         160,220,1,-0.5\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write left-truncated csv", e));
-
-    let model_path = td.path().join("weibull_default.model.json");
-    run_fit(FitArgs {
-        expectile_tau: None,
-        data: train_path.clone(),
-        request: None,
-        formula_positional: Some("Surv(entry, exit, event) ~ x".to_string()),
-        predict_noise: None,
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        survival_likelihood: Some("weibull".to_string()),
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(model_path.clone()),
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "left-truncated Weibull CLI fit should succeed", e
-        )
-    });
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
-    let anchor = saved
+    let anchor = Workspace::new(SURVIVAL_CSV)
+        .fit("Surv(entry, exit, event) ~ x", &["--survival-likelihood", "weibull"])
+        .expect("left-truncated Weibull fit")
         .survival_time_anchor
         .expect("a saved survival model must carry its time anchor");
-    assert!(
-        (anchor - MEDIAN_EXIT).abs() <= 1e-12,
-        "left-truncated data must anchor at the robust median exit ({MEDIAN_EXIT}), got {anchor}"
-    );
-    remove_temp_file(&model_path);
+    assert!((anchor - 80.0).abs() <= 1e-12, "anchored at {anchor}");
 }
 
 /// gam#2926: a `--request` document's `latent_measure` must reach the Bernoulli
@@ -1757,8 +1597,6 @@ fn cli_request_document_latent_measure_reaches_the_marginal_slope_fit_2926() {
     fn unit(state: &mut u64) -> f64 {
         (gam::utils::splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
     }
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("request_latent_measure.csv");
     let rows = 240;
     let mut csv = String::from("y,z,x\n");
     let mut state = 0x2926_C11E_0000_0001_u64;
@@ -1771,40 +1609,18 @@ fn cli_request_document_latent_measure_reaches_the_marginal_slope_fit_2926() {
         let y = u8::from(unit(&mut state) < probability);
         csv.push_str(&format!("{y},{z},{x}\n"));
     }
-    fs::write(&train_path, csv)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write marginal-slope csv", e));
+    let work = Workspace::new(&csv);
 
     for (latent_measure, label) in [
         ("global-empirical", "requested-global-empirical"),
         ("conditional-location-scale", "conditional-location-scale"),
     ] {
-        let request_path = td.path().join(format!("request_{latent_measure}.request.json"));
-        let model_path = td.path().join(format!("request_{latent_measure}.model.json"));
-        fs::write(
-            &request_path,
-            format!(
-                r#"{{"schema":"gam.fit-request","schema_version":1,
-                     "formula":"y ~ x",
-                     "config":{{"family":"bernoulli-marginal-slope","z_column":"z",
-                                "slope_formula":"1","latent_measure":"{latent_measure}"}}}}"#
-            ),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-        let mut args = binomial_link_fit_args(
-            train_path.clone(),
-            model_path.clone(),
-            "unused ~ when --request is supplied",
+        let config = format!(
+            r#"{{"family":"bernoulli-marginal-slope","z_column":"z","slope_formula":"1","latent_measure":"{latent_measure}"}}"#
         );
-        args.request = Some(request_path);
-        args.formula_positional = None;
-        run_fit(args).unwrap_or_else(|e| {
-            panic!(
-                "fit from a --request document with latent_measure={latent_measure} should \
-                 succeed: {e:?}"
-            )
-        });
-        let saved = SavedModel::load_from_path(&model_path)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
+        let saved = work
+            .fit_request("y ~ x", &config)
+            .unwrap_or_else(|e| panic!("latent_measure={latent_measure}: {e}"));
         let consumed = saved
             .latent_law_consumed
             .as_ref()
@@ -1814,376 +1630,99 @@ fn cli_request_document_latent_measure_reaches_the_marginal_slope_fit_2926() {
             label,
             "a --request document's latent_measure={latent_measure} must reach the fit"
         );
-        remove_temp_file(&model_path);
     }
 }
 
-/// A `--request` document's frailty must reach the survival routes. `SurvivalArgs`
-/// used to copy the `--frailty-*` flags, which conflict with `--request`, so a
-/// document frailty arrived as `FrailtySpec::None`. The latent route refuses every
-/// frailty except HazardMultiplier before it fits anything, and its refusal names
-/// the kind it received, so the refusal shows which frailty arrived.
-/// The document names a Weibull baseline because the latent route refuses a
-/// linear one before it looks at the frailty.
+/// A request document's frailty must reach the survival routes, which once read the
+/// `--frailty-*` flags. The latent route refuses every frailty except
+/// HazardMultiplier before it fits, and its refusal names the kind it received. It
+/// refuses a linear baseline first, hence the Weibull one.
 #[test]
 fn cli_request_document_frailty_reaches_the_latent_survival_route() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("request_frailty.csv");
-    let request_path = td.path().join("request_frailty.request.json");
-    let model_path = td.path().join("request_frailty.model.json");
-    fs::write(
-        &train_path,
-        "entry,exit,event,x\n\
-         10,15,1,-0.8\n\
-         20,35,0,0.4\n\
-         40,60,1,-0.2\n\
-         80,100,0,0.7\n\
-         120,150,1,0.1\n\
-         160,220,1,-0.5\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival csv", e));
-
-    let refusal = |frailty_fields: &str| -> String {
-        fs::write(
-            &request_path,
-            format!(
-                r#"{{"schema":"gam.fit-request","schema_version":1,
-                     "formula":"Surv(entry, exit, event) ~ x",
-                     "config":{{"survival_likelihood":"latent","baseline_target":"weibull","baseline_scale":15.0,"baseline_shape":1.3{frailty_fields}}}}}"#
-            ),
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-        let mut args = location_scale_fit_args(
-            train_path.clone(),
-            model_path.clone(),
-            "unused ~ when --request is supplied",
-            "1",
+    let work = Workspace::new(SURVIVAL_CSV);
+    for (frailty, expected) in [
+        ("", "requires a HazardMultiplier frailty specification"),
+        (r#","frailty_kind":"gaussian-shift","frailty_sd":0.3"#, "not GaussianShift"),
+    ] {
+        let config = format!(
+            r#"{{"survival_likelihood":"latent","baseline_target":"weibull","baseline_scale":15.0,"baseline_shape":1.3{frailty}}}"#
         );
-        // `--request` carries the formula and the whole model configuration; the CLI
-        // rejects the conflicting flags, so they must be cleared here too.
-        args.request = Some(request_path.clone());
-        args.formula_positional = None;
-        args.predict_noise = None;
-        args.survival_likelihood = None;
-        args.family = "auto".to_string();
-        run_fit(args)
-            .expect_err("the latent survival route must refuse a frailty other than HazardMultiplier")
-            .to_string()
-    };
-
-    // Control: with no frailty in the document the route reports a missing specification.
-    let without = refusal("");
-    assert!(
-        without.contains("requires a HazardMultiplier frailty specification"),
-        "unexpected refusal without a document frailty: {without}"
-    );
-    // The document's GaussianShift frailty must be the one the route receives.
-    let with_shift = refusal(r#","frailty_kind":"gaussian-shift","frailty_sd":0.3"#);
-    assert!(
-        with_shift.contains("not GaussianShift"),
-        "a --request document's frailty must reach the latent survival route: {with_shift}"
-    );
+        let refusal = work
+            .fit_request("Surv(entry, exit, event) ~ x", &config)
+            .map(|_| ())
+            .expect_err("the latent route accepts only a HazardMultiplier frailty");
+        assert!(refusal.contains(expected), "{refusal}");
+    }
 }
 
-/// The fit routes must read the resolved configuration, not the flags. The
-/// bernoulli marginal-slope route used to read `--slope-formula` and `--z-column`
-/// from `FitArgs`. Those flags conflict with `--request`, so a request document
-/// for this route failed with "missing --slope-formula". The route refuses a main
-/// formula that uses its z column before it fits anything, and the refusal must
-/// be the same whichever entry point supplied the model.
+/// The routes must read the resolved configuration. Several once read the flags,
+/// which conflict with `--request`, so a request document lost those settings or got
+/// past the refusal that the same flags met. Each refusal comes before any fitting.
 #[test]
-fn cli_request_document_marginal_slope_settings_reach_the_route() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    let request_path = td.path().join("request.json");
-    let model_path = td.path().join("model.json");
-    write_bernoulli_marginal_slope_train_csv(&train_path);
-
-    let base = || {
-        let mut args = location_scale_fit_args(
-            train_path.clone(),
-            model_path.clone(),
+fn cli_flags_and_request_documents_meet_the_same_refusals() {
+    let gaussian = "x,y\n-1.0,0.2\n-0.5,0.4\n0.0,0.9\n0.5,1.1\n1.0,1.6\n1.5,2.0\n";
+    let classes = "x,class\n-1.0,a\n0.0,b\n1.0,c\n-0.5,a\n0.5,b\n1.5,c\n";
+    let slope_smooth = "1 + s(z, bs=duchon, centers=6)";
+    let cases: [(&str, &str, &[&str], &str, &[&str]); 5] = [
+        (
+            MARGINAL_SLOPE_CSV,
             "y ~ x + z",
-            "1",
-        );
-        args.predict_noise = None;
-        args.survival_likelihood = None;
-        args
-    };
-
-    // Control: the flags reach the route, which refuses the reused z column.
-    let mut flag_args = base();
-    flag_args.slope_formula = Some("1".to_string());
-    flag_args.z_column = Some("z".to_string());
-    let from_flags = run_fit(flag_args)
-        .expect_err("a main formula that uses the z column must be refused")
-        .to_string();
-    assert!(
-        from_flags.contains("reserves z column 'z'"),
-        "unexpected refusal from flags: {from_flags}"
-    );
-
-    fs::write(
-        &request_path,
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"y ~ x + z",
-            "config":{"slope_formula":"1","z_column":"z"}}"#,
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-    let mut request_args = base();
-    request_args.request = Some(request_path.clone());
-    request_args.formula_positional = None;
-    let from_request = run_fit(request_args)
-        .expect_err("a main formula that uses the z column must be refused")
-        .to_string();
-    assert!(
-        from_request.contains("reserves z column 'z'"),
-        "a --request document's slope formula and z column must reach the route: {from_request}"
-    );
-}
-
-/// `run_fit_multinomial` refused the settings a softmax fit cannot use by reading
-/// the flags, which conflict with `--request`. A request document's settings
-/// therefore got past those refusals. The refusal must be the same whichever entry
-/// point supplied the setting, and it comes before the data is read.
-#[test]
-fn cli_request_document_firth_is_refused_for_multinomial() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("multinomial.csv");
-    let request_path = td.path().join("multinomial.request.json");
-    let model_path = td.path().join("multinomial.model.json");
-    fs::write(
-        &train_path,
-        "x,class\n-1.0,a\n0.0,b\n1.0,c\n-0.5,a\n0.5,b\n1.5,c\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write multinomial csv", e));
-
-    let base = || {
-        let mut args = location_scale_fit_args(
-            train_path.clone(),
-            model_path.clone(),
+            &["--slope-formula", "1", "--z-column", "z"],
+            r#"{"slope_formula":"1","z_column":"z"}"#,
+            &["reserves z column 'z'", "main formula"],
+        ),
+        (
+            MARGINAL_SLOPE_CSV,
+            "y ~ x",
+            &["--slope-formula", slope_smooth, "--z-column", "z"],
+            r#"{"slope_formula":"1 + s(z, bs=duchon, centers=6)","z_column":"z"}"#,
+            &["reserves z column 'z'", "slope_formula"],
+        ),
+        (
+            classes,
             "class ~ x",
-            "1",
-        );
-        args.predict_noise = None;
-        args.survival_likelihood = None;
-        args
-    };
-
-    // Control: the flags reach the refusal.
-    let mut flag_args = base();
-    flag_args.family = "multinomial".to_string();
-    flag_args.firth = true;
-    let from_flags = run_fit(flag_args)
-        .expect_err("multinomial must refuse Firth")
-        .to_string();
-    assert!(
-        from_flags.contains("--firth is not accepted for --family multinomial"),
-        "unexpected refusal from flags: {from_flags}"
-    );
-
-    fs::write(
-        &request_path,
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"class ~ x",
-            "config":{"family":"multinomial","firth":true}}"#,
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-    let mut request_args = base();
-    request_args.request = Some(request_path.clone());
-    request_args.formula_positional = None;
-    let from_request = run_fit(request_args)
-        .expect_err("multinomial must refuse a request document's Firth setting")
-        .to_string();
-    assert!(
-        from_request.contains("--firth is not accepted for --family multinomial"),
-        "a --request document's firth must meet the multinomial refusal: {from_request}"
-    );
-}
-
-/// Survival-only settings on a response that is not `Surv(...)` must be refused
-/// whichever entry point supplied them. The flags met that refusal in
-/// `validate_fit_args_preflight`. A `--request` document returned before it, so a
-/// document's survival-only settings on an ordinary response were dropped silently.
-#[test]
-fn cli_request_document_survival_only_settings_need_a_surv_response() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("gaussian.csv");
-    let request_path = td.path().join("gaussian.request.json");
-    let model_path = td.path().join("gaussian.model.json");
-    fs::write(
-        &train_path,
-        "x,y\n-1.0,0.2\n-0.5,0.4\n0.0,0.9\n0.5,1.1\n1.0,1.6\n1.5,2.0\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write gaussian csv", e));
-
-    let base = || {
-        let mut args =
-            location_scale_fit_args(train_path.clone(), model_path.clone(), "y ~ x", "1");
-        args.predict_noise = None;
-        args.survival_likelihood = None;
-        args
-    };
-
-    // Control: the flag reaches the refusal.
-    let mut flag_args = base();
-    flag_args.baseline_target = "weibull".to_string();
-    let from_flags = run_fit(flag_args)
-        .expect_err("a survival baseline on an ordinary response must be refused")
-        .to_string();
-    assert!(
-        from_flags.contains("survival-only options require a Surv(entry, exit, event) response"),
-        "unexpected refusal from flags: {from_flags}"
-    );
-
-    fs::write(
-        &request_path,
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"y ~ x",
-            "config":{"baseline_target":"weibull"}}"#,
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-    let mut request_args = base();
-    request_args.request = Some(request_path.clone());
-    request_args.formula_positional = None;
-    let from_request = run_fit(request_args)
-        .expect_err("a request document's survival baseline on an ordinary response must be refused")
-        .to_string();
-    assert!(
-        from_request.contains("survival-only options require a Surv(entry, exit, event) response"),
-        "a --request document's survival-only settings must meet the refusal: {from_request}"
-    );
-}
-
-/// A family on a `Surv(...)` response must be refused whichever entry point
-/// supplied it: the survival fit path reads no family, so the setting would be
-/// dropped without a word. The flags met that refusal in
-/// `validate_fit_args_preflight`. A `--request` document returned before it.
-#[test]
-fn cli_request_document_family_on_a_surv_response_is_refused() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("surv_family.csv");
-    let request_path = td.path().join("surv_family.request.json");
-    let model_path = td.path().join("surv_family.model.json");
-    fs::write(
-        &train_path,
-        "entry,exit,event,x\n\
-         10,15,1,-0.8\n\
-         20,35,0,0.4\n\
-         40,60,1,-0.2\n\
-         80,100,0,0.7\n\
-         120,150,1,0.1\n\
-         160,220,1,-0.5\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival csv", e));
-
-    let base = || {
-        let mut args = location_scale_fit_args(
-            train_path.clone(),
-            model_path.clone(),
+            &["--family", "multinomial", "--firth"],
+            r#"{"family":"multinomial","firth":true}"#,
+            &["--firth is not accepted for --family multinomial"],
+        ),
+        (
+            gaussian,
+            "y ~ x",
+            &["--baseline-target", "weibull"],
+            r#"{"baseline_target":"weibull"}"#,
+            &["survival-only options require a Surv(entry, exit, event) response"],
+        ),
+        (
+            SURVIVAL_CSV,
             "Surv(entry, exit, event) ~ x",
-            "1",
-        );
-        args.predict_noise = None;
-        args.survival_likelihood = None;
-        args
-    };
-
-    // Control: the flag reaches the refusal.
-    let mut flag_args = base();
-    flag_args.family = "gaussian".to_string();
-    let from_flags = run_fit(flag_args)
-        .expect_err("a family on a Surv(...) response must be refused")
-        .to_string();
-    assert!(
-        from_flags.contains("is ignored by Surv(...) fitting"),
-        "unexpected refusal from flags: {from_flags}"
-    );
-
-    fs::write(
-        &request_path,
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"Surv(entry, exit, event) ~ x",
-            "config":{"family":"gaussian"}}"#,
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-    let mut request_args = base();
-    request_args.request = Some(request_path.clone());
-    request_args.formula_positional = None;
-    let from_request = run_fit(request_args)
-        .expect_err("a request document's family on a Surv(...) response must be refused")
-        .to_string();
-    assert!(
-        from_request.contains("is ignored by Surv(...) fitting"),
-        "a --request document's family must meet the Surv(...) refusal: {from_request}"
-    );
+            &["--family", "gaussian"],
+            r#"{"family":"gaussian"}"#,
+            &["is ignored by Surv(...) fitting"],
+        ),
+    ];
+    for (train, formula, flags, config, expected) in cases {
+        let work = Workspace::new(train);
+        for (source, result) in [
+            ("flags", work.fit(formula, flags)),
+            ("request", work.fit_request(formula, config)),
+        ] {
+            let refusal = result.map(|_| ()).expect_err("the settings must be refused");
+            for text in expected {
+                assert!(refusal.contains(text), "{formula} from {source}: {refusal}");
+            }
+        }
+    }
 }
 
 #[test]
 fn cli_surv_predict_noise_routes_to_survival_location_scale() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("survival_train.csv");
-    let model_path = td.path().join("survival.model.json");
-    let pred_path = td.path().join("survival.pred.csv");
-    fs::write(
-        &train_path,
-        "entry,exit,event\n\
-             10,15,1\n\
-             20,35,0\n\
-             40,60,1\n\
-             80,100,0\n\
-             120,150,1\n\
-             160,220,1\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival training csv", e));
-
-    run_fit(FitArgs {
-        expectile_tau: None,
-        data: train_path.clone(),
-        request: None,
-        formula_positional: Some("Surv(entry, exit, event) ~ 1".to_string()),
-        predict_noise: Some("1".to_string()),
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        // The noise formula IS the log-sigma predictor, so under the DEFAULT
-        // likelihood it selects the location-scale model, which is the routing
-        // this test is named for and whose Scale block it asserts below. Naming
-        // `transformation` explicitly asks for a likelihood that has no
-        // log-sigma predictor, and the materializer refuses that pair by name
-        // rather than dropping the noise formula or swapping the likelihood
-        // under the caller. The request, not the refusal, was stale.
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(model_path.clone()),
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "survival predict-noise fit should succeed", e
-        )
-    });
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted survival model", e));
+    // The noise formula is the log-sigma predictor, so under the default likelihood it
+    // selects the location-scale model. `transformation` has no such predictor and
+    // refuses a noise formula by name.
+    let work = Workspace::new(SURVIVAL_CSV);
+    let saved = work
+        .fit("Surv(entry, exit, event) ~ 1", &["--predict-noise", "1"])
+        .expect("survival predict-noise fit");
     assert_eq!(saved.formula, "Surv(entry, exit, event) ~ 1");
     assert_eq!(saved.formula_noise.as_deref(), Some("1"));
     assert_eq!(saved.survival_likelihood(), Some("location-scale"));
@@ -2191,11 +1730,11 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
     let fit_result = saved
         .fit_result
         .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "saved fit_result"));
+        .expect("saved fit_result");
     let covariance = fit_result
         .beta_covariance()
         .or(fit_result.beta_covariance_corrected())
-        .unwrap_or_else(|| panic!("{} failed", "saved survival fit covariance"));
+        .expect("saved survival fit covariance");
     // The fit's blocks are the only saved coefficient store (#4507).
     let block_width = |role: BlockRole| {
         fit_result
@@ -2210,45 +1749,12 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
     assert_eq!(covariance.nrows(), expected_p);
     assert_eq!(covariance.ncols(), expected_p);
 
-    run_predict(PredictArgs {
-        model: model_path,
-        new_data: train_path,
-        out: pred_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "saved survival posterior-mean predict should succeed", e
-        )
-    });
-
-    let pred_text = fs::read_to_string(&pred_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read survival prediction csv", e));
-    // Exact header pin (the writer's column order is deterministic): a
-    // substring check could pass with reordered/renamed/duplicated columns.
-    //
-    // Two columns changed with #2670. `survival_prob_plugin` is new: with no
-    // `--mode` to select an estimand, the plug-in is published BY NAME beside
-    // the posterior mean. And the `std_error`/band columns are gone from a
-    // request that did not ask for uncertainty: they used to ride along
-    // because `mode == PosteriorMean` (the default) was itself the switch that
-    // built the uncertainty object, so every default predict paid for a band
-    // it never requested. `--uncertainty` is now the only switch, as it
-    // already was for the estimand-explicit schema (#2136).
-    let header = pred_text.lines().next().unwrap_or("");
+    // The plug-in is published by name beside the posterior mean, and a band only on
+    // request (#2670).
+    let table = work.predict("train.csv", &CORRECTED).expect("survival predict");
     assert_eq!(
-        header, "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score",
-        "posterior-mean survival prediction header drifted"
+        csv_header(&table),
+        "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score"
     );
 }
 
@@ -2319,26 +1825,29 @@ fn saved_prediction_runtime_rejects_location_scale_survival_fit_missing_threshol
 
 #[test]
 fn cli_predict_noise_with_explicit_probit_keeps_binomial_probit_base_link() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    let model_path = td.path().join("model.json");
-    write_binomial_location_scale_train_csv(&train_path);
-
-    run_fit(location_scale_fit_args(
-        train_path,
-        model_path.clone(),
-        "y ~ x1 + link(type=probit)",
-        "x2",
-    ))
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "explicit probit location-scale fit should succeed", e
-        )
-    });
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
+    let train = "x1,x2,y
+-2.0,-1.2,0
+-1.7,0.4,0
+-1.5,-0.7,0
+-1.2,1.1,1
+-1.0,-0.3,0
+\
+                 -0.8,0.9,0
+-0.5,-1.1,1
+-0.2,0.2,0
+0.0,-0.8,1
+0.3,1.0,0
+0.5,-0.4,1
+\
+                 0.7,0.6,1
+0.9,-1.3,0
+1.1,0.3,1
+1.4,-0.2,1
+1.8,1.2,1
+";
+    let saved = Workspace::new(train)
+        .fit("y ~ x1 + link(type=probit)", &["--predict-noise", "x2"])
+        .expect("explicit probit location-scale fit");
     assert_eq!(
         saved.link.as_ref(),
         Some(&InverseLink::Standard(StandardLink::Probit))
@@ -2358,211 +1867,55 @@ fn cli_predict_noise_with_explicit_probit_keeps_binomial_probit_base_link() {
     }
 }
 
+/// The covariance a fit saves is what the default prediction integrates over and
+/// what a band needs, so both must work on the saved model. The band is there only on
+/// request (#2136).
 #[test]
-fn cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    let model_path = td.path().join("model.json");
-    let pred_path = td.path().join("pred.csv");
-    write_bernoulli_marginal_slope_train_csv(&train_path);
-
-    run_fit(FitArgs {
-        expectile_tau: None,
-        data: train_path.clone(),
-        request: None,
-        formula_positional: Some("y ~ x".to_string()),
-        predict_noise: None,
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: true,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        // #2301: `survival_likelihood` is `Option<String>` defaulting to `None`,
-        // and the single canonical default ("transformation") is resolved at the
-        // `Surv(...)` seam rather than stored. `None` means unset; ANY `Some(mode)`
-        // is an explicit request, and on a non-survival response the materializer
-        // that reads it is never reached, so the knob would be silently dropped and
-        // the requested model would degrade to an ordinary GAM (#1767). That is why
-        // `reject_survival_only_config_for_nonsurvival` refuses it.
-        //
-        // This fixture is a NON-survival fit, so `Some("transformation")` here was
-        // asking to be rejected. The guard is correct; the fixture predates it.
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(model_path.clone()),
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "bernoulli marginal-slope fit should succeed", e
-        )
-    });
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
-    let fit_result = saved
-        .fit_result
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "fit_result should be saved"));
-    assert!(saved.payload().latent_z_normalization.is_some());
-    assert!(
-        fit_result.beta_covariance().is_some() || fit_result.beta_covariance_corrected().is_some(),
-        "CLI marginal-slope fit should save covariance for default posterior-mean prediction",
-    );
-
-    run_predict(PredictArgs {
-        model: model_path,
-        new_data: train_path,
-        out: pred_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "default posterior-mean marginal-slope predict should succeed", e
-        )
-    });
-
-    let pred_text = fs::read_to_string(&pred_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
-    let header = pred_text.lines().next().unwrap_or("");
-    // The bernoulli marginal slope reports an EVENT probability -- its
-    // likelihood is `binomial_probit()` and `mean_from_eta` is
-    // `eta.mapv(normal_cdf)` -- so the CLI writes the survival-BINARY schema,
-    // which keeps `mean` and adds the derived probabilities beside it. The
-    // plain-survival header this used to expect belongs to a model whose mean
-    // already IS a survival probability, and it drops the `mean` column that
-    // `csv_value_at` reads back elsewhere in this file. `mean_plugin` leads the
-    // pair: the plug-in is published by name rather than selected by a mode
-    // (#2670).
-    //
-    // And `uncertainty: false` is point-only by contract:
-    // `resolve_prediction_request` routes through
-    // `PosteriorMeanOptions::point_only()` absent a confidence level, because
-    // "passing a confidence level is the switch that populates SE/bounds"
-    // (#2136). So the default predict carries no `std_error`/bands, and the
-    // banded schema is asserted separately below. The score derivatives follow
-    // the risk score: they are integrated over the same posterior nodes
-    // (00258e517c).
-    assert_eq!(
-        header,
-        "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score,\
-         mean_score_derivative,probit_score_derivative",
-        "posterior-mean marginal-slope prediction header drifted"
-    );
-}
-
-#[test]
-fn cli_bernoulli_marginal_slope_rejects_z_column_in_main_formula() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    write_bernoulli_marginal_slope_train_csv(&train_path);
-
-    let err = run_fit(FitArgs {
-        expectile_tau: None,
-        data: train_path,
-        request: None,
-        formula_positional: Some("y ~ x + z".to_string()),
-        predict_noise: None,
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(td.path().join("model.json")),
-    })
-    .expect_err("main formula should reject z-column reuse")
-    .to_string();
-
-    assert!(err.contains("reserves z column 'z'"), "{err}");
-    assert!(err.contains("main formula"), "{err}");
-}
-
-#[test]
-fn cli_bernoulli_marginal_slope_rejects_z_column_in_slope_formula() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    write_bernoulli_marginal_slope_train_csv(&train_path);
-
-    let err = run_fit(FitArgs {
-        expectile_tau: None,
-        data: train_path,
-        request: None,
-        formula_positional: Some("y ~ x".to_string()),
-        predict_noise: None,
-        slope_formula: Some("1 + s(z, bs=duchon, centers=6)".to_string()),
-        z_column: Some("z".to_string()),
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(td.path().join("model.json")),
-    })
-    .expect_err("slope formula should reject z-column reuse")
-    .to_string();
-
-    assert!(err.contains("reserves z column 'z'"), "{err}");
-    assert!(err.contains("slope_formula"), "{err}");
+fn cli_fit_saves_covariance_so_default_predict_succeeds() {
+    let binomial = "x1,x2,y\n-1.0,-0.5,0\n-0.8,0.2,0\n-0.3,-0.1,0\n0.1,0.0,0\n0.4,0.2,1\n\
+                    0.8,0.5,1\n1.1,0.9,1\n1.4,1.0,1\n";
+    let slope = ["--slope-formula", "1", "--z-column", "z", "--firth"];
+    let cases: [(&str, &str, &[&str]); 3] = [
+        (binomial, "y ~ x1 + x2", &[]),
+        (binomial, "y ~ x1 + x2 + link(type=logit)", &["--firth"]),
+        (MARGINAL_SLOPE_CSV, "y ~ x", &slope),
+    ];
+    for (train, formula, options) in cases {
+        let work = Workspace::new(train);
+        let saved = work
+            .fit(formula, options)
+            .unwrap_or_else(|e| panic!("`{formula}` {options:?} failed: {e}"));
+        let fit = saved.fit_result.as_ref().expect("fit_result should be saved");
+        assert!(
+            fit.beta_covariance().is_some() || fit.beta_covariance_corrected().is_some(),
+            "`{formula}` {options:?} saved no covariance"
+        );
+        let table = work.predict("train.csv", &CORRECTED).expect("default predict");
+        let header = csv_header(&table);
+        if train == MARGINAL_SLOPE_CSV {
+            // An event probability, with the plug-in published by name (#2670) and the
+            // score derivatives integrated over the same posterior nodes.
+            assert!(saved.payload().latent_z_normalization.is_some());
+            assert_eq!(
+                header,
+                "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score,\
+                 mean_score_derivative,probit_score_derivative"
+            );
+            continue;
+        }
+        assert!(header.contains("mean"), "no point column: {header}");
+        let banded = [&CORRECTED[..], &["--uncertainty"]].concat();
+        let table = work.predict("train.csv", &banded).expect("predict with a band");
+        let header = csv_header(&table);
+        for column in [
+            "posterior_mean",
+            "posterior_mean_standard_error",
+            "posterior_mean_lower",
+            "posterior_mean_upper",
+        ] {
+            assert!(header.contains(column), "no {column}: {header}");
+        }
+    }
 }
 
 #[test]
@@ -2660,12 +2013,7 @@ fn saved_bernoulli_marginal_slope_replays_main_and_slope_deviation_runtimes() {
     payload.link_deviation_runtime = Some(saved_runtime());
 
     let saved = SavedModel::from_payload(payload);
-    let runtime = saved.saved_prediction_runtime().unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "saved marginal-slope runtime should replay", e
-        )
-    });
+    let runtime = saved.saved_prediction_runtime().expect("saved marginal-slope runtime should replay");
     assert!(
         runtime.score_warp.is_some(),
         "slope-formula linkwiggle should persist score-warp runtime"
@@ -2677,14 +2025,17 @@ fn saved_bernoulli_marginal_slope_replays_main_and_slope_deviation_runtimes() {
     assert_eq!(
         saved
             .resolved_inverse_link()
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "resolved inverse link", e)),
+            .expect("resolved inverse link"),
         Some(InverseLink::Standard(StandardLink::Probit))
     );
 }
 
-#[test]
-fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
+/// The covariance the CLI recovers from a saved one-coefficient binomial fit that
+/// carries its penalized Hessian `[[2]]` and no covariance.
+fn covariance_of_hessian_only_model(
+    constrained_posterior: Option<gam::solver::constrained_posterior::ConstrainedPosteriorGeometry>,
+) -> f64 {
+    let td = tempdir().expect("tempdir");
     let model_path = td.path().join("model.json");
     let fit_result = gam::estimate::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
         blocks: vec![FittedBlock {
@@ -2720,7 +2071,7 @@ fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable()
         geometry: Some(FitGeometry {
             coefficient_gauge: Gauge::identity(&[1]),
             penalized_hessian: array![[2.0]].into(),
-            constrained_posterior: None,
+            constrained_posterior,
             working: None,
         }),
         block_states: Vec::new(),
@@ -2730,7 +2081,7 @@ fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable()
         artifacts: Default::default(),
         inner_cycles: 0,
     })
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "construct hessian-only fit result", e));
+    .expect("construct hessian-only fit result");
 
     let mut payload = FittedModelPayload::new(
         "y ~ x".to_string(),
@@ -2768,23 +2119,17 @@ fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable()
     payload.resolved_termspec = Some(empty_termspec());
 
     let model = SavedModel::from_payload(payload);
-    model.save_to_path(&model_path).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "hessian-only nonlinear model should save", e
-        )
-    });
-    let loaded = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "reload hessian-only model", e));
+    model.save_to_path(&model_path).expect("hessian-only nonlinear model should save");
+    let loaded = SavedModel::load_from_path(&model_path).expect("reload hessian-only model");
     let covariance = covariance_from_model(&loaded, InferenceCovarianceMode::Conditional)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "recover covariance from saved penalized Hessian", e
-            )
-        });
+        .expect("recover covariance from saved penalized Hessian");
     assert_eq!(covariance.dim(), (1, 1));
-    assert!((covariance[[0, 0]] - 0.5).abs() < 1e-12);
+    covariance[[0, 0]]
+}
+
+#[test]
+fn nonlinear_saved_model_with_hessian_only_remains_persistable_and_predictable() {
+    assert!((covariance_of_hessian_only_model(None) - 0.5).abs() < 1e-12);
 }
 
 /// #2385: the CLI's Hessian-only covariance fallback must report the covariance
@@ -2810,18 +2155,15 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
         ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
     };
 
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let model_path = td.path().join("model.json");
-
     // Σ = φ·H⁻¹ with φ = 1 (Binomial: the IRLS weight already carries the
     // dispersion), so the ambient posterior variance is exactly 1/2.
     let ambient = array![[0.5]];
     let center = array![0.25];
     let constraints = LinearInequalityConstraints::new(array![[1.0]], array![0.25])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "build the active constraint row", e));
+        .expect("build the active constraint row");
     let correction =
         constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "build the truncation correction", e))
+            .expect("build the truncation correction")
             .unwrap_or_else(|| {
                 panic!(
                     "a row whose wall sits exactly at the ambient centre must be retained; \
@@ -2840,564 +2182,48 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
         correction.removed_normal_variance
     );
 
-    let fit_result = gam::estimate::UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
-        blocks: vec![FittedBlock {
-            beta: array![0.25],
-            role: BlockRole::Mean,
-            edf: 0.0,
-            lambdas: Array1::zeros(0),
-        }],
-        training_sample_size: 12,
-        training_response_fingerprint: None,
-        log_lambdas: Array1::zeros(0),
-        lambdas: Array1::zeros(0),
-        likelihood_family: Some(LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::Logit),
-        )),
-        likelihood_scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-        log_likelihood_normalization: LogLikelihoodNormalization::UserProvided,
-        log_likelihood: -1.0,
-        deviance: 2.0,
-        reml_score: Some(0.0),
-        stable_penalty_term: 0.0,
-        penalized_objective: Some(1.0),
-        used_device: false,
-        outer_iterations: 0,
-        outer_converged: true,
-        outer_gradient_norm: None,
-        standard_deviation: 1.0,
-        covariance_conditional: None,
-        covariance_corrected: None,
-        inference: None,
-        fitted_link: FittedLinkState::Standard(None),
-        geometry: Some(FitGeometry {
-            coefficient_gauge: Gauge::identity(&[1]),
-            penalized_hessian: array![[2.0]].into(),
-            constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
-                constraints,
-                array![0.25],
-                center,
-                Some(correction),
-            )),
-            working: None,
-        }),
-        block_states: Vec::new(),
-        pirls_status: gam::pirls::PirlsStatus::Converged,
-        max_abs_eta: 0.0,
-        constraint_kkt: None,
-        artifacts: Default::default(),
-        inner_cycles: 0,
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "construct constrained hessian-only fit result", e
-        )
-    });
-
-    let mut payload = FittedModelPayload::new(
-        "y ~ x".to_string(),
-        FittedFamily::Standard {
-            likelihood: LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            link: Some(StandardLink::Logit),
-            latent_cloglog_state: None,
-            mixture_state: None,
-            sas_state: None,
-        },
-        "binomial-logit".to_string(),
-    );
-    payload.fit_result = Some(fit_result);
-    payload.data_schema = Some(DataSchema {
-        columns: vec![
-            SchemaColumn {
-                name: "x".to_string(),
-                kind: ColumnKindTag::Continuous,
-                levels: Vec::new(),
-            },
-            SchemaColumn {
-                name: "y".to_string(),
-                kind: ColumnKindTag::Binary,
-                levels: Vec::new(),
-            },
-        ],
-    });
-    payload.set_training_feature_metadata(
-        vec!["x".to_string(), "y".to_string()],
-        vec![(0.0, 1.0), (0.0, 1.0)],
-    );
-    payload.resolved_termspec = Some(empty_termspec());
-
-    let model = SavedModel::from_payload(payload);
-    model.save_to_path(&model_path).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "constrained hessian-only model should save", e
-        )
-    });
-    let loaded = SavedModel::load_from_path(&model_path).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "reload constrained hessian-only model", e
-        )
-    });
-    let covariance = covariance_from_model(&loaded, InferenceCovarianceMode::Conditional)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "recover truncated covariance from saved penalized Hessian", e
-            )
-        });
-    assert_eq!(covariance.dim(), (1, 1));
+    let variance = covariance_of_hessian_only_model(Some(
+        ConstrainedPosteriorGeometry::with_moments(
+            constraints,
+            array![0.25],
+            center,
+            Some(correction),
+        ),
+    ));
 
     // Closed form for the half-normal on [0.25, ∞) obtained from N(0.25, 1/2).
     let expected = 0.5 * (1.0 - 2.0 / std::f64::consts::PI);
-    let relative = (covariance[[0, 0]] - expected).abs() / expected;
+    let relative = (variance - expected).abs() / expected;
     assert!(
         relative < 2e-3,
         "truncated posterior variance on an active face should be {expected:.9e} \
          (the ambient 0.5 is 2.75x too wide and puts the interval's lower endpoint \
          through the constraint wall), got {:.9e} (relative {relative:.3e})",
-        covariance[[0, 0]]
+        variance
     );
     assert!(
-        covariance[[0, 0]] < 0.4,
+        variance < 0.4,
         "the reported covariance must be strictly narrower than the ambient 0.5; \
          got {:.9e}, which is the untruncated Gaussian",
-        covariance[[0, 0]]
+        variance
     );
 }
 
+/// #1571: a link with parameters optimizes them in one outer vector with the log
+/// smoothing parameters. A guard after convergence passed that whole vector on as
+/// smoothing parameters, and the fit aborted with "Lambda count mismatch". The guard is
+/// gone (#3536); the split of the vector still has to be right. The second formula has
+/// no smoothing parameter at all.
 #[test]
-fn cli_fit_saves_covariance_so_default_binomial_predict_succeeds() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    let model_path = td.path().join("model.json");
-    let pred_path = td.path().join("pred.csv");
-
-    fs::write(
-            &train_path,
-            "x1,x2,y\n-1.0,-0.5,0\n-0.8,0.2,0\n-0.3,-0.1,0\n0.1,0.0,0\n0.4,0.2,1\n0.8,0.5,1\n1.1,0.9,1\n1.4,1.0,1\n",
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write training csv", e));
-
-    let fit_args = FitArgs {
-        expectile_tau: None,
-        data: train_path.clone(),
-        request: None,
-        formula_positional: Some("y ~ x1 + x2".to_string()),
-        predict_noise: None,
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        // #2301: `survival_likelihood` is `Option<String>` defaulting to `None`,
-        // and the single canonical default ("transformation") is resolved at the
-        // `Surv(...)` seam rather than stored. `None` means unset; ANY `Some(mode)`
-        // is an explicit request, and on a non-survival response the materializer
-        // that reads it is never reached, so the knob would be silently dropped and
-        // the requested model would degrade to an ordinary GAM (#1767). That is why
-        // `reject_survival_only_config_for_nonsurvival` refuses it.
-        //
-        // This fixture is a NON-survival fit, so `Some("transformation")` here was
-        // asking to be rejected. The guard is correct; the fixture predates it.
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(model_path.clone()),
-    };
-    run_fit(fit_args).unwrap_or_else(|e| panic!("{} failed: {:?}", "fit should succeed", e));
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
-    let fit_result = saved
-        .fit_result
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "fit_result should be saved"));
-    assert!(
-        fit_result.beta_covariance().is_some() || fit_result.beta_covariance_corrected().is_some(),
-        "CLI fit should save covariance for default posterior-mean prediction",
+fn cli_binomial_links_with_parameters_fit_1571() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/bug_hunt_sas_link_cap_guard.csv"
     );
-
-    let predict_args = PredictArgs {
-        model: model_path.clone(),
-        new_data: train_path.clone(),
-        out: pred_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-    run_predict(predict_args).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "default posterior-mean predict should succeed", e
-        )
-    });
-
-    // The DEFAULT predict (`uncertainty: false`) is point-only, and that is the
-    // documented contract rather than an omission: `resolve_prediction_request`
-    // routes a curved link through `PosteriorMeanOptions::point_only()` and says
-    // so in as many words -- "passing a confidence level is the switch that
-    // populates SE/bounds" (#2136). The default therefore emits `eta,mean`, and
-    // demanding `std_error` from it (as this test used to) asserts against the
-    // design; it failed with `missing std_error column: eta,mean`.
-    let pred_text = fs::read_to_string(&pred_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
-    let header = pred_text.lines().next().unwrap_or("");
-    assert!(
-        header.contains("mean"),
-        "default posterior-mean prediction must emit the point column: {header}"
-    );
-
-    // What saving the covariance actually BUYS is the other half of this test's
-    // name: the bands become computable on request. Asking for them is what
-    // proves the persisted covariance is real and reachable -- a point-only
-    // predict would pass identically with no covariance saved at all, so the
-    // column check belongs behind `uncertainty: true`.
-    let band_path = pred_path.with_extension("band.csv");
-    let band_args = PredictArgs {
-        model: model_path,
-        new_data: train_path,
-        out: band_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: true,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-    run_predict(band_args).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "posterior-mean predict with uncertainty on a saved covariance", e
-        )
-    });
-    let band_text = fs::read_to_string(&band_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read band csv", e));
-    let band_header = band_text.lines().next().unwrap_or("");
-    for required in [
-        "posterior_mean",
-        "posterior_mean_standard_error",
-        "posterior_mean_lower",
-        "posterior_mean_upper",
-    ] {
-        assert!(
-            band_header.contains(required),
-            "posterior-mean prediction with uncertainty is missing {required}: {band_header}"
-        );
-    }
-}
-
-/// Build a standard (non-survival, non-location-scale) binomial `FitArgs` for the
-/// given formula, writing the model to `out`. Shared by the parameterized-link
-/// cap-guard regression tests below.
-fn binomial_link_fit_args(data: PathBuf, out: PathBuf, formula: &str) -> FitArgs {
-    FitArgs {
-        expectile_tau: None,
-        data,
-        request: None,
-        formula_positional: Some(formula.to_string()),
-        predict_noise: None,
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: false,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        // #2301: `survival_likelihood` is `Option<String>` defaulting to `None`,
-        // and the single canonical default ("transformation") is resolved at the
-        // `Surv(...)` seam rather than stored. `None` means unset; ANY `Some(mode)`
-        // is an explicit request, and on a non-survival response the materializer
-        // that reads it is never reached, so the knob would be silently dropped and
-        // the requested model would degrade to an ordinary GAM (#1767). That is why
-        // `reject_survival_only_config_for_nonsurvival` refuses it.
-        //
-        // This fixture is a NON-survival fit, so `Some("transformation")` here was
-        // asking to be rejected. The guard is correct; the fixture predates it.
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(out),
-    }
-}
-
-/// Regression for #1571: a binomial `s(x) + link(type=sas)` fit through the CLI
-/// fit path must not abort with "Lambda count mismatch".
-///
-/// The sinh-arcsinh link optimizes its two parameters (ε, log δ) jointly with the
-/// smoothing log-λ in one augmented outer vector θ = [ρ_smooth (k) | ε, log δ].
-/// On realistic data the outer-aware inner-PIRLS schedule lifts its iteration cap
-/// during the search, which fires the post-convergence cap guard
-/// (`run_outer_inner_cap_guard`). That guard used to forward the FULL augmented θ
-/// to `compute_cost`, which exponentiates the whole vector into the penalty λ
-/// vector — handing `k + 2` "lambdas" to the `k`-penalty reparameterizer and
-/// faulting. The fix routes θ through `apply_link_theta` first (installing the
-/// converged link state and slicing the smoothing-only ρ block), exactly as the
-/// outer evaluator and the accept-fit already do.
-///
-/// Data is the committed n≈2000 binomial fixture, large enough to drive the
-/// schedule into lifting the cap so the guard actually runs.
-#[test]
-fn cli_binomial_sas_link_fit_survives_outer_inner_cap_guard() {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/bug_hunt_sas_link_cap_guard.csv");
-    assert!(
-        fixture.exists(),
-        "missing committed fixture: {}",
-        fixture.display()
-    );
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let model_path = td.path().join("model.json");
-
-    let fit_args = binomial_link_fit_args(fixture, model_path.clone(), "y ~ s(x) + link(type=sas)");
-    let result = run_fit(fit_args);
-    if let Err(e) = &result {
-        let msg = format!("{e:?}");
-        assert!(
-            !msg.contains("Lambda count mismatch"),
-            "SAS cap-guard regression (#1571): augmented θ leaked into compute_cost: {msg}"
-        );
-        panic!("binomial s(x) + link(type=sas) fit should succeed, got: {msg}");
-    }
-
-    // The fit must have persisted a usable model.
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted SAS model", e));
-    assert!(
-        saved.fit_result.is_some(),
-        "SAS fit should persist a fit result"
-    );
-}
-
-/// Regression for #1571 from a different angle: a PARAMETRIC-ONLY binomial
-/// `x + link(type=beta-logistic)` fit (0 penalty blocks, 2 link parameters) must
-/// also survive the shared `MixtureSas` cap guard. Here the augmented θ is the
-/// pure link block [ε, log δ] with k = 0, so the pre-fix guard faulted with
-/// "expected 0 lambdas for 0 penalties, got 2" — the same leak, the opposite
-/// extreme (no smoothing block at all), through a different parameterized link.
-#[test]
-fn cli_binomial_beta_logistic_parametric_fit_survives_outer_inner_cap_guard() {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/bug_hunt_sas_link_cap_guard.csv");
-    assert!(
-        fixture.exists(),
-        "missing committed fixture: {}",
-        fixture.display()
-    );
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let model_path = td.path().join("model.json");
-
-    let fit_args = binomial_link_fit_args(
-        fixture,
-        model_path.clone(),
-        "y ~ x + link(type=beta-logistic)",
-    );
-    let result = run_fit(fit_args);
-    if let Err(e) = &result {
-        let msg = format!("{e:?}");
-        assert!(
-            !msg.contains("Lambda count mismatch"),
-            "beta-logistic cap-guard regression (#1571): augmented θ leaked into compute_cost: {msg}"
-        );
-        panic!("binomial x + link(type=beta-logistic) fit should succeed, got: {msg}");
-    }
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted beta-logistic model", e));
-    assert!(
-        saved.fit_result.is_some(),
-        "beta-logistic fit should persist a fit result"
-    );
-}
-
-#[test]
-fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    let model_path = td.path().join("model.json");
-    let pred_path = td.path().join("pred.csv");
-
-    fs::write(
-            &train_path,
-            "x1,x2,y\n-1.0,-0.5,0\n-0.8,0.2,0\n-0.3,-0.1,0\n0.1,0.0,0\n0.4,0.2,1\n0.8,0.5,1\n1.1,0.9,1\n1.4,1.0,1\n",
-        )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write training csv", e));
-
-    let fit_args = FitArgs {
-        expectile_tau: None,
-        data: train_path.clone(),
-        // Firth bias-reduction is only implemented for the binomial logit
-        // likelihood. The auto-detect default for binary responses is
-        // probit (96df9f5/b0590db), so the formula must request logit
-        // explicitly for this CLI Firth-fit smoke to exercise the actual
-        // Firth code path.
-        request: None,
-        formula_positional: Some("y ~ x1 + x2 + link(type=logit)".to_string()),
-        predict_noise: None,
-        slope_formula: None,
-        z_column: None,
-        residual_columns: Vec::new(),
-        weights_column: None,
-        offset_column: None,
-        noise_offset_column: None,
-        frailty_kind: None,
-        frailty_sd: None,
-        hazard_loading: None,
-        firth: true,
-        family: "auto".to_string(),
-        negative_binomial_theta: None,
-        // #2301, same as the three sibling fixtures: this is a NON-survival
-        // binomial Firth fit, so an explicit survival_likelihood is a knob the
-        // materializer that reads it never sees. It would be dropped silently and
-        // degrade the requested model to an ordinary GAM (#1767), which is why
-        // reject_survival_only_config_for_nonsurvival refuses it.
-        survival_likelihood: None,
-        baseline_target: "linear".to_string(),
-        baseline_scale: None,
-        baseline_shape: None,
-        baseline_rate: None,
-        baseline_makeham: None,
-        time_basis: "ispline".to_string(),
-        threshold_time_k: None,
-        sigma_time_k: None,
-        slope_time_k: None,
-        scale_dimensions: false,
-        out: Some(model_path.clone()),
-    };
-    run_fit(fit_args).unwrap_or_else(|e| panic!("{} failed: {:?}", "Firth fit should succeed", e));
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
-    let fit_result = saved
-        .fit_result
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "fit_result should be saved"));
-    assert!(
-        fit_result.beta_covariance().is_some() || fit_result.beta_covariance_corrected().is_some(),
-        "CLI Firth fit should save covariance for default posterior-mean prediction",
-    );
-
-    let predict_args = PredictArgs {
-        model: model_path.clone(),
-        new_data: train_path.clone(),
-        out: pred_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-    run_predict(predict_args).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "default posterior-mean predict should succeed after Firth fit", e
-        )
-    });
-
-    // The DEFAULT predict (`uncertainty: false`) is point-only, and that is the
-    // documented contract rather than an omission: `resolve_prediction_request`
-    // routes a curved link through `PosteriorMeanOptions::point_only()` and says
-    // so in as many words -- "passing a confidence level is the switch that
-    // populates SE/bounds" (#2136). The default therefore emits `eta,mean`, and
-    // demanding `std_error` from it (as this test used to) asserts against the
-    // design; it failed with `missing std_error column: eta,mean`.
-    let pred_text = fs::read_to_string(&pred_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
-    let header = pred_text.lines().next().unwrap_or("");
-    assert!(
-        header.contains("mean"),
-        "default posterior-mean prediction must emit the point column: {header}"
-    );
-
-    // What saving the covariance actually BUYS is the other half of this test's
-    // name: the bands become computable on request. Asking for them is what
-    // proves the persisted covariance is real and reachable -- a point-only
-    // predict would pass identically with no covariance saved at all, so the
-    // column check belongs behind `uncertainty: true`.
-    let band_path = pred_path.with_extension("band.csv");
-    let band_args = PredictArgs {
-        model: model_path,
-        new_data: train_path,
-        out: band_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: true,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-    run_predict(band_args).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "posterior-mean predict with uncertainty on a saved covariance", e
-        )
-    });
-    let band_text = fs::read_to_string(&band_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read band csv", e));
-    let band_header = band_text.lines().next().unwrap_or("");
-    for required in [
-        "posterior_mean",
-        "posterior_mean_standard_error",
-        "posterior_mean_lower",
-        "posterior_mean_upper",
-    ] {
-        assert!(
-            band_header.contains(required),
-            "posterior-mean prediction with uncertainty is missing {required}: {band_header}"
-        );
+    let work = Workspace::new(&fs::read_to_string(fixture).expect("read the committed fixture"));
+    for formula in ["y ~ s(x) + link(type=sas)", "y ~ x + link(type=beta-logistic)"] {
+        let saved = work.fit(formula, &[]).unwrap_or_else(|e| panic!("`{formula}` failed: {e}"));
+        assert!(saved.fit_result.is_some(), "`{formula}` saved no fit result");
     }
 }
 
@@ -3530,35 +2356,11 @@ fn intercept_only_binomial_location_scale_model(
 }
 
 fn posterior_mean_prediction_for_model(model: &SavedModel) -> f64 {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let model_path = td.path().join("model.json");
-    let data_path = td.path().join("new_data.csv");
-    let out_path = td.path().join("pred.csv");
-    write_model_json(&model_path, model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write saved model", e));
-    fs::write(&data_path, "unused\n0\n")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write prediction data", e));
-    let args = PredictArgs {
-        model: model_path,
-        new_data: data_path,
-        out: out_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    };
-    run_predict(args)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "predict binomial location-scale", e));
-    // The estimand-explicit schema publishes the plug-in pair and the
-    // posterior mean under their own names; this fixture is the MC comparison
-    // for the POSTERIOR mean, so it reads that column.
-    csv_value_at(&out_path, 0, "posterior_mean")
+    let work = Workspace::new("unused\n0\n");
+    write_model_json(std::path::Path::new(&work.path("model.json")), model)
+        .expect("write saved model");
+    let table = work.predict("train.csv", &CORRECTED).expect("predict binomial location-scale");
+    csv_value_at(&table, 0, "posterior_mean")
 }
 
 fn mc_nonwiggle_posterior_mean(
@@ -3614,7 +2416,7 @@ fn mcwiggle_posterior_mean(
         }
     }
     let wiggle_design = test_saved_linkwiggle_design(&q0_draws, model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "wiggle design", e))
+        .expect("wiggle design")
         .expect("wiggle model should produce basis");
     let mut acc = 0.0;
     for i in 0..draws {
@@ -3773,36 +2575,26 @@ fn compact_fit_result_for_batch_preserves_unified_geometry_invariant() {
         },
         inner_cycles: 3,
     })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "construct compactable unified fit result", e
-        )
-    });
+    .expect("construct compactable unified fit result");
 
     compact_fit_result_for_batch(&mut fit);
 
     let inf = fit
         .inference
         .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "inference kept"));
+        .expect("inference kept");
     let geom = fit
         .geometry
         .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "geometry kept"));
+        .expect("geometry kept");
     assert!(inf.reparam_qs.is_none());
     let working = geom
         .working
         .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "working geometry kept"));
+        .expect("working geometry kept");
     assert_eq!(working.weights.len(), 3);
     assert_eq!(working.response.len(), 3);
-    fit.validate_numeric_finiteness().unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "compacted fit result remains persistable", e
-        )
-    });
+    fit.validate_numeric_finiteness().expect("compacted fit result remains persistable");
 }
 
 #[test]
@@ -3853,9 +2645,9 @@ fn core_saved_fit_result_json_roundtripswith_finite_summary() {
         },
     ).expect("saved fit reconstruction");
     let payload = serde_json::to_string(&fit)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "serialize fit result", e));
+        .expect("serialize fit result");
     let parsed: gam::estimate::UnifiedFitResult = serde_json::from_str(&payload)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "deserialize fit result", e));
+        .expect("deserialize fit result");
     assert_eq!(parsed.outer_gradient_norm, Some(0.25));
     assert_eq!(parsed.deviance, 1.5);
     assert_eq!(parsed.reml_score(), Some(0.95));
@@ -3864,7 +2656,7 @@ fn core_saved_fit_result_json_roundtripswith_finite_summary() {
 #[test]
 fn parse_bounded_linear_term_defaults_to_shrinkage_prior() {
     let parsed = parse_formula("y ~ bounded(mu_hat, min=0, max=1) + z")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     assert_eq!(parsed.terms.len(), 2);
     match &parsed.terms[0] {
         ParsedTerm::BoundedLinear {
@@ -3889,7 +2681,7 @@ fn parse_bounded_linear_term_defaults_to_shrinkage_prior() {
 #[test]
 fn parse_bounded_linear_term_with_center_prior() {
     let parsed = parse_formula("y ~ bounded(mu_hat, min=0, max=1, prior=\"center\") + z")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     assert_eq!(parsed.terms.len(), 2);
     match &parsed.terms[0] {
         ParsedTerm::BoundedLinear {
@@ -3919,7 +2711,7 @@ fn parse_bounded_linear_uniform_prior_is_the_box_constrained_linear_term() {
     // coefficient, which is exactly the unpenalised box-constrained linear
     // term. There is no flat-chart variant and no log-Jacobian chart variant.
     let parsed = parse_formula("y ~ bounded(mu_hat, min=0, max=1, prior=\"uniform\") + z")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     assert_eq!(parsed.terms.len(), 2);
     match &parsed.terms[0] {
         ParsedTerm::Linear {
@@ -3954,7 +2746,7 @@ fn parse_bounded_linear_uniform_prior_is_the_box_constrained_linear_term() {
 #[test]
 fn parse_bounded_linear_target_strength_maps_to_beta_prior() {
     let parsed = parse_formula("y ~ bounded(mu_hat, min=-1, max=1, target=0.5, strength=4)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     match &parsed.terms[0] {
         ParsedTerm::BoundedLinear { prior, .. } => match prior {
             BoundedCoefficientPriorSpec::Beta { a, b } => {
@@ -4262,7 +3054,7 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
 #[test]
 fn parse_linear_termwith_box_constraints() {
     let parsed = parse_formula("y ~ linear(mu_hat, min=0, max=1) + nonpositive(z)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     assert_eq!(parsed.terms.len(), 2);
     match &parsed.terms[0] {
         ParsedTerm::Linear {
@@ -4300,7 +3092,7 @@ fn parse_linear_termwith_box_constraints() {
 #[test]
 fn build_termspec_gives_parametric_linear_terms_the_null_recovery_ridge_by_default() {
     let parsed = parse_formula("y ~ x + linear(z) + nonnegative(w)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let ds = Dataset {
         headers: vec!["x".to_string(), "z".to_string(), "w".to_string()],
         values: array![[1.0, 2.0, 3.0], [1.5, 2.5, 3.5], [2.0, 3.0, 4.0],],
@@ -4341,7 +3133,7 @@ fn build_termspec_gives_parametric_linear_terms_the_null_recovery_ridge_by_defau
         &col_map,
         &mut inference_notes,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "term spec", e));
+    .expect("term spec");
 
     assert_eq!(spec.linear_terms.len(), 3);
     // SPEC rules 12 and 14: a bare `x`, `linear(z)` and `nonnegative(w)` each own
@@ -4359,7 +3151,7 @@ fn build_termspec_gives_parametric_linear_terms_the_null_recovery_ridge_by_defau
 #[test]
 fn parametric_double_penalty_is_the_default_with_an_explicit_opt_out() {
     let parsed = parse_formula("y ~ linear(x, double_penalty=false) + z:w")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     assert_eq!(parsed.terms.len(), 2);
     match &parsed.terms[0] {
         ParsedTerm::Linear { double_penalty, .. } => assert!(!*double_penalty),
@@ -4375,8 +3167,8 @@ fn parametric_double_penalty_is_the_default_with_an_explicit_opt_out() {
 fn build_termspec_accepts_joint_thinplate_above_three_dimensions() {
     // TPS supports arbitrary dimensions via the general polyharmonic kernel
     // with auto-selected penalty order m = floor(d/2) + 1.
-    let parsed = parse_formula("y ~ thinplate(pc1, pc2, pc3, pc4, centers=6)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+    let parsed = parse_formula("y ~ tps(pc1, pc2, pc3, pc4, centers=6)")
+        .expect("formula");
     let n = 20;
     let mut rng = 42u64;
     let mut vals = Array2::<f64>::zeros((n, 4));
@@ -4437,17 +3229,17 @@ fn build_termspec_accepts_joint_thinplate_above_three_dimensions() {
         &col_map,
         &mut inference_notes,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "4-d TPS should be accepted", e));
+    .expect("4-d TPS should be accepted");
     assert_eq!(spec.smooth_terms.len(), 1, "should have one smooth term");
 }
 
 #[test]
 fn parse_linkwiggle_defaults_to_all_penalty_orders() {
     let parsed = parse_formula("y ~ x + linkwiggle(degree=4, internal_knots=9)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let lw = parsed
         .linkwiggle
-        .unwrap_or_else(|| panic!("{} failed", "expected linkwiggle config"));
+        .expect("expected linkwiggle config");
     assert_eq!(lw.degree, 4);
     assert_eq!(lw.num_internal_knots, 9);
     assert_eq!(lw.penalty_orders, vec![1, 2, 3]);
@@ -4469,7 +3261,7 @@ fn marginal_slope_linkwiggle_routes_into_anchored_deviation_config() {
     let parsed = parse_formula(
             "y ~ x + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1,3\", double_penalty=false)",
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let routed = route_marginal_slope_deviation_blocks(parsed.linkwiggle.as_ref(), None)
         .expect("cubic linkwiggle must route into the deviation config")
         .link_dev
@@ -4496,12 +3288,7 @@ fn marginal_slope_linkwiggle_rejects_non_cubic_degree_at_routing_boundary() {
         let parsed = parse_formula(&format!(
             "y ~ x + linkwiggle(degree={deg}, internal_knots=9)"
         ))
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "non-cubic linkwiggle must still parse at the shared layer", e
-            )
-        });
+        .expect("non-cubic linkwiggle must still parse at the shared layer");
         let err = route_marginal_slope_deviation_blocks(parsed.linkwiggle.as_ref(), None)
             .expect_err("non-cubic linkwiggle must be rejected when routed into the cubic block");
         assert!(
@@ -4524,24 +3311,24 @@ fn marginal_slope_deviation_routing_splits_main_and_slope_linkwiggles() {
     let parsed_main = parse_formula(
             "y ~ x + linkwiggle(degree=3, internal_knots=9, penalty_order=\"1,3\", double_penalty=false)",
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "main formula", e));
+        .expect("main formula");
     let (_, parsed_slope) = parse_matching_auxiliary_formula(
         "1 + linkwiggle(degree=3, internal_knots=7, penalty_order=\"2,3\")",
         "y",
         "--slope-formula",
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "slope formula", e));
+    .expect("slope formula");
     let routed = route_marginal_slope_deviation_blocks(
         parsed_main.linkwiggle.as_ref(),
         parsed_slope.linkwiggle.as_ref(),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "routing", e));
+    .expect("routing");
     let link_dev = routed
         .link_dev
-        .unwrap_or_else(|| panic!("{} failed", "main link-deviation config"));
+        .expect("main link-deviation config");
     let score_warp = routed
         .score_warp
-        .unwrap_or_else(|| panic!("{} failed", "slope score-warp config"));
+        .expect("slope score-warp config");
     assert_eq!(link_dev.degree, 3);
     assert_eq!(link_dev.num_internal_knots, 9);
     assert_eq!(link_dev.penalty_order, 3);
@@ -4559,7 +3346,7 @@ fn marginal_slope_routing_rejects_non_cubic_in_either_slot() {
     // #384: rejection must trigger from either the main (link-deviation)
     // or slope (score-warp) slot, since both feed the cubic runtime.
     let parsed_main = parse_formula("y ~ x + linkwiggle(degree=4, internal_knots=9)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "main formula parses", e));
+        .expect("main formula parses");
     let err = route_marginal_slope_deviation_blocks(parsed_main.linkwiggle.as_ref(), None)
         .expect_err("non-cubic main linkwiggle must be rejected at routing");
     assert!(err.contains("degree must be 3"), "got: {err}");
@@ -4569,7 +3356,7 @@ fn marginal_slope_routing_rejects_non_cubic_in_either_slot() {
         "y",
         "--slope-formula",
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "slope formula parses", e));
+    .expect("slope formula parses");
     let err =
         route_marginal_slope_deviation_blocks(None, parsed_slope.linkwiggle.as_ref())
             .expect_err("non-cubic slope linkwiggle must be rejected at routing");
@@ -4579,10 +3366,10 @@ fn marginal_slope_routing_rejects_non_cubic_in_either_slot() {
 #[test]
 fn parse_timewiggle_defaults_to_all_penalty_orders() {
     let parsed = parse_formula("Surv(entry, exit, event) ~ timewiggle(degree=4, internal_knots=9)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let tw = parsed
         .timewiggle
-        .unwrap_or_else(|| panic!("{} failed", "expected timewiggle config"));
+        .expect("expected timewiggle config");
     assert_eq!(tw.degree, 4);
     assert_eq!(tw.num_internal_knots, 9);
     assert_eq!(tw.penalty_orders, vec![1, 2, 3]);
@@ -4693,12 +3480,7 @@ fn bernoulli_marginal_slope_saved_model_persists_exact_kernel_metadata_only() {
         InverseLink::Standard(StandardLink::Probit),
         gam::families::survival::lognormal_kernel::FrailtySpec::None,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "build bernoulli marginal-slope saved model", e
-        )
-    });
+    .expect("build bernoulli marginal-slope saved model");
     assert_eq!(
         model.payload().latent_z_normalization,
         Some(SavedLatentZNormalization { mean: 0.2, sd: 1.3 })
@@ -4712,7 +3494,7 @@ fn bernoulli_marginal_slope_saved_model_persists_exact_kernel_metadata_only() {
     assert_eq!(
         model
             .resolved_inverse_link()
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "resolved inverse link", e)),
+            .expect("resolved inverse link"),
         Some(InverseLink::Standard(StandardLink::Probit))
     );
 }
@@ -4785,7 +3567,7 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
             noise_offset_column: None,
         },
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "CLI-shaped payload", e));
+    .expect("CLI-shaped payload");
 
     // FFI source metadata: headers only (no ranges), offset columns present.
     let ffi_payload = assemble_bernoulli_marginal_slope_payload(
@@ -4797,7 +3579,7 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
             noise_offset_column: Some("noff".to_string()),
         },
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "FFI-shaped payload", e));
+    .expect("FFI-shaped payload");
 
     // The two routes must save the same marginal-slope state.
     assert_eq!(cli_payload.slope_formula, ffi_payload.slope_formula);
@@ -4815,13 +3597,13 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
     // Full snapshot parity: serialize both, normalize away the
     // deliberately source-specific fields, and require byte equality.
     let mut cli_json = serde_json::to_value(&cli_payload)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "serialize CLI payload", e));
+        .expect("serialize CLI payload");
     let mut ffi_json = serde_json::to_value(&ffi_payload)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "serialize FFI payload", e));
+        .expect("serialize FFI payload");
     for json in [&mut cli_json, &mut ffi_json] {
         let obj = json
             .as_object_mut()
-            .unwrap_or_else(|| panic!("{} failed", "payload serializes to an object"));
+            .expect("payload serializes to an object");
         obj.remove("training_feature_ranges");
         obj.remove("offset_column");
         obj.remove("noise_offset_column");
@@ -4834,7 +3616,7 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
 
 #[test]
 fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
+    let td = tempdir().expect("tempdir");
     let model_path = td.path().join("model.json");
     let data_path = td.path().join("predict.csv");
     let out_path = td.path().join("pred.csv");
@@ -4909,38 +3691,22 @@ fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
         InverseLink::Standard(StandardLink::Probit),
         gam::families::survival::lognormal_kernel::FrailtySpec::None,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "build bernoulli marginal-slope saved model", e
-        )
-    });
+    .expect("build bernoulli marginal-slope saved model");
     write_model_json(&model_path, &model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write saved marginal-slope model", e));
+        .expect("write saved marginal-slope model");
     fs::write(&data_path, "z\n3.0\n")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write prediction data", e));
+        .expect("write prediction data");
 
-    run_predict(PredictArgs {
-        model: model_path,
-        new_data: data_path,
-        out: out_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::SmoothingCorrected),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "saved marginal-slope predict should succeed", e
-        )
-    });
+    run_cli(&[
+        "predict",
+        model_path.to_str().expect("UTF-8 path"),
+        data_path.to_str().expect("UTF-8 path"),
+        "--out",
+        out_path.to_str().expect("UTF-8 path"),
+        "--covariance-mode",
+        "corrected",
+    ])
+    .expect("saved marginal-slope predict should succeed");
 
     // What is under test is the SAVED normalization being replayed on the new
     // data (`z = 3.0`, sd 3 => the standardized 1.0), which is a statement
@@ -5004,12 +3770,7 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
         InverseLink::Standard(StandardLink::Probit),
         gam::families::survival::lognormal_kernel::FrailtySpec::None,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "build bernoulli marginal-slope saved model", e
-        )
-    })
+    .expect("build bernoulli marginal-slope saved model")
     .payload()
     .clone();
     bernoulli.latent_z_normalization = None;
@@ -5061,7 +3822,7 @@ fn parse_survival_formula_allows_timewiggle_and_linkwiggle_together() {
     let parsed = parse_formula(
             "Surv(entry, exit, event) ~ x + timewiggle(degree=3, internal_knots=5) + linkwiggle(degree=4, internal_knots=6)",
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula should parse", e));
+        .expect("formula should parse");
     // Pin the parsed fields per block: is_some()-only would let the two
     // wiggle configs cross-contaminate undetected.
     let timewiggle = parsed.timewiggle.expect("timewiggle parsed");
@@ -5077,10 +3838,10 @@ fn parse_link_formula_config_extracts_link_and_inits() {
     let parsed = parse_formula(
             "y ~ x + link(type=sas, sas_init=\"0.1,-0.2\", rho=\"0.3\", beta_logistic_init=\"0.0,0.0\")",
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let cfg = parsed
         .linkspec
-        .unwrap_or_else(|| panic!("{} failed", "expected link formula config"));
+        .expect("expected link formula config");
     assert_eq!(cfg.link, "sas");
     assert_eq!(cfg.sas_init.as_deref(), Some("0.1,-0.2"));
     assert_eq!(cfg.mixture_rho.as_deref(), Some("0.3"));
@@ -5090,10 +3851,10 @@ fn parse_link_formula_config_extracts_link_and_inits() {
 #[test]
 fn parse_survmodel_formula_config_extractsspec_and_distribution() {
     let parsed = parse_formula("__survival__ ~ x + survmodel(spec=crude, distribution=gaussian)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let cfg = parsed
         .survivalspec
-        .unwrap_or_else(|| panic!("{} failed", "expected survival formula config"));
+        .expect("expected survival formula config");
     assert_eq!(cfg.spec.as_deref(), Some("crude"));
     assert_eq!(cfg.survival_distribution.as_deref(), Some("gaussian"));
 }
@@ -5101,7 +3862,7 @@ fn parse_survmodel_formula_config_extractsspec_and_distribution() {
 #[test]
 fn parse_formula_retains_explicit_duchon_power_and_order_options() {
     let parsed = parse_formula("y ~ s(pc1, bs=duchon, centers=12, power=0, order=1)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     match &parsed.terms[0] {
         ParsedTerm::Smooth { options, .. } => {
             assert_eq!(options.get("power").map(String::as_str), Some("0"));
@@ -5114,12 +3875,7 @@ fn parse_formula_retains_explicit_duchon_power_and_order_options() {
 #[test]
 fn build_termspec_rejects_duchon_double_penalty_option() {
     let parsed = parse_formula("y ~ s(pc1, pc2, bs=duchon, centers=8, double_penalty=true)")
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "formula should parse before basis validation", e
-            )
-        });
+        .expect("formula should parse before basis validation");
     let ds = Dataset {
         headers: vec!["pc1".to_string(), "pc2".to_string()],
         values: array![[0.1, 0.2], [0.2, 0.3], [0.3, 0.4]],
@@ -5180,7 +3936,7 @@ fn build_termspec_honors_explicit_duchon_power_and_builds_well_posed() {
     let formula = "y ~ s(pc1, pc2, pc3, pc4, bs=duchon, centers=8, order=1, \
                        power=1, length_scale=1)";
     let parsed = parse_formula(formula)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula should parse", e));
+        .expect("formula should parse");
     let ds = Dataset {
         headers: vec![
             "pc1".to_string(),
@@ -5244,12 +4000,7 @@ fn build_termspec_honors_explicit_duchon_power_and_builds_well_posed() {
         &col_map,
         &mut inference_notes,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "explicit power=1 must be honored, not rejected", e
-        )
-    });
+    .expect("explicit power=1 must be honored, not rejected");
     assert_eq!(spec.smooth_terms.len(), 1);
     match &spec.smooth_terms[0].basis {
         gam::smooth::SmoothBasisSpec::Duchon { spec: duchon, .. } => {
@@ -5270,12 +4021,7 @@ fn build_termspec_honors_explicit_duchon_power_and_builds_well_posed() {
     // The end-to-end contract that mattered for PgsCalibration: explicit power=1
     // builds a well-posed design instead of the opaque "Duchon D2 collocation
     // requires …" reject (basis-time nullspace-order escalation, #1817).
-    let design = build_term_collection_design(ds.values.view(), &spec).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "explicit power=1 duchon must build a well-posed design, not reject", e
-        )
-    });
+    let design = build_term_collection_design(ds.values.view(), &spec).expect("explicit power=1 duchon must build a well-posed design, not reject");
     assert_eq!(design.smooth.terms.len(), 1, "one built smooth term");
     // Power is honored, never silently bumped to 2 (which would violate 2s < d).
     assert!(
@@ -5284,125 +4030,37 @@ fn build_termspec_honors_explicit_duchon_power_and_builds_well_posed() {
     );
 }
 
-#[test]
-fn survival_prediction_csv_includes_explicit_semantics_columns() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_pred_schema_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let surv = eta.mapv(|v| (-v.exp()).exp().clamp(0.0, 1.0));
-    write_survival_prediction_csv(&path, eta.view(), surv.view(), surv.view(), None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival prediction csv", e));
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score",
-        "survival output schema changed unexpectedly"
-    );
-
-    remove_temp_file(&path);
-}
-
-#[test]
-fn survival_binary_prediction_csv_includes_explicit_semantics_columns() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_binary_pred_schema_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let event = array![0.7, 0.2];
-    write_survival_binary_prediction_csv(&path, eta.view(), event.view(), event.view(), None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival binary prediction csv", e));
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score",
-        "survival binary output schema changed unexpectedly"
-    );
-
-    remove_temp_file(&path);
-}
-
+/// `std_error` is the posterior SD of the published `survival_prob`; the SD of `eta`
+/// has its own name. The latent window integrates over `(eta, q_entry, q_exit)` and
+/// has no single SD of `eta`, so its table carries the survival band alone.
 #[test]
 fn survival_prediction_csv_publishes_eta_and_survival_standard_errors_by_name() {
-    // `std_error` is the posterior SD of the published `survival_prob`, the
-    // response-scale quantity every prediction table's `std_error` carries;
-    // the link-scale SD of `eta` rides under its own `eta_std_error` name.
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_pred_band_{ts}.csv"));
-
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("prediction.csv");
     let eta: Array1<f64> = array![0.5, -0.25];
-    let surv = eta.mapv(|v| (-v.exp()).exp().clamp(0.0, 1.0));
-    let eta_se = array![0.25, 0.375];
-    let survival_se = array![0.0625, 0.125];
-    let lower = array![0.3, 0.4];
-    let upper = array![0.9, 0.8];
-    write_survival_prediction_csv(
-        &path,
-        eta.view(),
-        surv.view(),
-        surv.view(),
-        Some(eta_se.view()),
+    let surv = eta.mapv(|v| (-v.exp()).exp());
+    let (eta_se, survival_se) = (array![0.25, 0.375], array![0.0625, 0.125]);
+    let (lower, upper) = (array![0.3, 0.4], array![0.9, 0.8]);
+    let band = || {
         Some(ResponseBand {
             std_error: survival_se.view(),
             lower: lower.view(),
             upper: upper.view(),
-        }),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival prediction csv with band", e));
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header,
-        "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score,eta_std_error,std_error,mean_lower,mean_upper",
-    );
-    // Every value here is a dyadic rational, so the `{:.12}` cell is exact.
-    for row in 0..2 {
-        assert_eq!(csv_value_at(&path, row, "eta_std_error"), eta_se[row]);
-        assert_eq!(csv_value_at(&path, row, "std_error"), survival_se[row]);
+        })
+    };
+    for (eta_se, band, extra) in [
+        (None, None, ""),
+        (None, band(), ",std_error,mean_lower,mean_upper"),
+        (Some(eta_se.view()), band(), ",eta_std_error,std_error,mean_lower,mean_upper"),
+    ] {
+        write_survival_prediction_csv(&path, eta.view(), surv.view(), surv.view(), eta_se, band)
+            .expect("write survival predictions");
+        let columns = "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score";
+        assert_eq!(csv_header(&path), format!("{columns}{extra}"));
     }
-
-    // The latent window integrates over the local posterior of
-    // `(eta, q_entry, q_exit)` and has no single eta SD: its table carries the
-    // survival band alone.
-    write_survival_prediction_csv(
-        &path,
-        eta.view(),
-        surv.view(),
-        surv.view(),
-        None,
-        Some(ResponseBand {
-            std_error: survival_se.view(),
-            lower: lower.view(),
-            upper: upper.view(),
-        }),
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write latent-window survival csv", e));
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    assert_eq!(
-        text.lines().next().unwrap_or(""),
-        "eta,survival_prob_plugin,survival_prob,failure_prob,risk_score,std_error,mean_lower,mean_upper",
-    );
-
-    remove_temp_file(&path);
+    // Every value is a dyadic rational, so its printed cell is exact.
+    assert_eq!(csv_column(&path, "eta_std_error"), eta_se.to_vec());
+    assert_eq!(csv_column(&path, "std_error"), survival_se.to_vec());
 }
 
 #[test]
@@ -5433,87 +4091,55 @@ fn prediction_band_refuses_partial_parts_as_an_internal_error() {
         }
     }
     let whole = ResponseBand::from_parts(Some(se.view()), Some(lower.view()), Some(upper.view()))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "whole band", e));
+        .expect("whole band");
     assert!(whole.is_some());
     let absent = ResponseBand::from_parts(None, None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "absent band", e));
+        .expect("absent band");
     assert!(absent.is_none());
 }
 
+/// The binary writer carries the band on `mean`: its posterior SD beside the bounds.
 #[test]
 fn survival_binary_prediction_csv_publishes_the_event_probability_band() {
-    // The binary writer (latent-window event probability and Bernoulli
-    // marginal slope) carries the band on `mean`: its posterior SD under
-    // `std_error`, beside the bounds.
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_survival_binary_pred_band_{ts}.csv"));
-
-    let eta: Array1<f64> = array![0.5, -0.25];
-    let event = array![0.75, 0.25];
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("prediction.csv");
+    let (eta, event) = (array![0.5, -0.25], array![0.75, 0.25]);
     let event_se = array![0.0625, 0.03125];
-    let lower = array![0.5, 0.125];
-    let upper = array![0.875, 0.375];
-    write_survival_binary_prediction_csv(
-        &path,
-        eta.view(),
-        event.view(),
-        event.view(),
-        Some(ResponseBand {
-            std_error: event_se.view(),
-            lower: lower.view(),
-            upper: upper.view(),
-        }),
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write survival binary prediction csv with band", e
+    let (lower, upper) = (array![0.5, 0.125], array![0.875, 0.375]);
+    let band = ResponseBand {
+        std_error: event_se.view(),
+        lower: lower.view(),
+        upper: upper.view(),
+    };
+    for (band, extra) in [(None, ""), (Some(band), ",std_error,mean_lower,mean_upper")] {
+        write_survival_binary_prediction_csv(
+            &path, eta.view(), event.view(), event.view(), band, None,
         )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header,
-        "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score,std_error,mean_lower,mean_upper",
-    );
-    for row in 0..2 {
-        assert_eq!(csv_value_at(&path, row, "std_error"), event_se[row]);
+        .expect("write event probabilities");
+        let columns = "eta,mean_plugin,mean,event_prob,failure_prob,survival_prob,risk_score";
+        assert_eq!(csv_header(&path), format!("{columns}{extra}"));
     }
-
-    remove_temp_file(&path);
+    assert_eq!(csv_column(&path, "std_error"), event_se.to_vec());
 }
 
 #[test]
 fn prediction_csv_can_prepend_id_column() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_prediction_id_passthrough_{ts}.csv"));
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("prediction.csv");
 
     let eta = array![0.5, -0.25];
     let mean = array![0.62, 0.44];
     write_prediction_csv(&path, eta.view(), mean.view(), None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write prediction csv", e));
+        .expect("write prediction csv");
     prepend_id_column_to_prediction_csv(&path, "person_id", &["p1".to_string(), "p2".to_string()])
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "prepend id column", e));
+        .expect("prepend id column");
 
     let text = fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "read prediction csv", e));
+        .expect("read prediction csv");
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("person_id,eta,mean"));
     assert_eq!(lines.next(), Some("p1,0.5,0.62"));
     assert_eq!(lines.next(), Some("p2,-0.25,0.44"));
-
-    remove_temp_file(&path);
 }
 
 #[test]
@@ -5521,165 +4147,69 @@ fn prediction_id_column_echoes_the_written_ids() {
     // Every cell here parses as a number, so the numeric loader typed the
     // column Continuous and printed `00123` as `123`, the int64 key 2^53+1 as
     // 2^53, and refused `NA`. The IDs must come back exactly as written.
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_prediction_id_verbatim_{ts}.csv"));
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("prediction.csv");
     fs::write(&path, "id,x\n00123,0.5\n9007199254740993,1.5\nNA,2.0\n1.10,2.5\n")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write id csv", e));
+        .expect("write id csv");
 
     let ids = load_prediction_id_values(&path, "id", 4)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load id column", e));
+        .expect("load id column");
     assert_eq!(ids, vec!["00123", "9007199254740993", "NA", "1.10"]);
     let err = load_prediction_id_values(&path, "id", 3)
         .expect_err("an id column whose length differs from the predictions is refused");
     assert!(err.contains("row count 4"), "unexpected error: {err}");
-
-    remove_temp_file(&path);
 }
 
-#[test]
-fn location_scale_prediction_csv_uses_estimand_explicit_schema() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_gaussian_loc_scale_pred_schema_{ts}.csv"));
-
-    let eta = array![0.5, -0.25];
-    let mean = eta.clone();
-    let sigma = array![0.3, 0.7];
-    write_estimand_explicit_prediction_csv(
-        &path,
-        eta.view(),
-        mean.view(),
-        Some(mean.view()),
-        Some(sigma.view()),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write location-scale prediction csv", e
-        )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "linear_predictor_plugin,mean_plugin,posterior_mean,noise_scale",
-        "location-scale output must use the model-owned estimand-explicit schema"
-    );
-
-    remove_temp_file(&path);
-}
-
-#[test]
-fn location_scale_map_prediction_omits_the_posterior_estimand() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_gaussian_loc_scale_pred_bounds_{ts}.csv"));
-
-    let eta = array![1.0];
-    let mean = array![1.0];
-    let sigma = array![0.4];
-    write_estimand_explicit_prediction_csv(
-        &path,
-        eta.view(),
-        mean.view(),
-        None,
-        Some(sigma.view()),
-        &[],
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write location-scale MAP prediction csv", e
-        )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let header = text.lines().next().unwrap_or("");
-    assert_eq!(
-        header, "linear_predictor_plugin,mean_plugin,noise_scale",
-        "MAP output must not relabel the plug-in mean as a posterior estimand"
-    );
-
-    remove_temp_file(&path);
-}
-
+/// Every column names its estimand, and a table without a posterior mean does not
+/// relabel the plug-in as one.
 #[test]
 fn location_scale_prediction_csv_names_posterior_uncertainty_explicitly() {
-    let mut path = std::env::temp_dir();
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "clock", e))
-        .as_nanos();
-    path.push(format!("gam_gaussian_loc_scale_pred_se_{ts}.csv"));
-
-    let eta = array![1.0];
-    let mean = array![1.0];
-    let sigma = array![0.4];
-    let eta_std_error = array![0.25];
-    let std_error = array![0.3];
-    let mean_lower = array![0.2];
-    let mean_upper = array![1.8];
-    write_estimand_explicit_prediction_csv(
-        &path,
-        eta.view(),
-        mean.view(),
-        Some(mean.view()),
-        Some(sigma.view()),
-        &[],
-        Some(eta_std_error.view()),
-        Some(std_error.view()),
-        Some(mean_lower.view()),
-        Some(mean_upper.view()),
-        None,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "write location-scale prediction csv with posterior uncertainty", e
-        )
-    });
-
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} failed: {:?}", "read csv", e));
-    let mut lines = text.lines();
-    assert_eq!(
-        lines.next(),
-        Some(
-            "linear_predictor_plugin,mean_plugin,posterior_mean,noise_scale,linear_predictor_standard_error,posterior_mean_standard_error,posterior_mean_lower,posterior_mean_upper"
+    fn given(on: bool, values: &Array1<f64>) -> Option<ArrayView1<'_, f64>> {
+        on.then(|| values.view())
+    }
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("prediction.csv");
+    let (mean, sigma) = (array![1.0], array![0.4]);
+    let (eta_se, se, lower, upper) = (array![0.25], array![0.3], array![0.2], array![1.8]);
+    for (posterior, band, header, row) in [
+        (
+            false,
+            false,
+            "linear_predictor_plugin,mean_plugin,noise_scale",
+            "1.0,1.0,0.4",
         ),
-        "location-scale uncertainty output must name the posterior estimand"
-    );
-    assert_eq!(
-        lines.next(),
-        Some(
-            "1.0,1.0,1.0,0.4,0.25,0.3,0.2,1.8"
+        (
+            true,
+            false,
+            "linear_predictor_plugin,mean_plugin,posterior_mean,noise_scale",
+            "1.0,1.0,1.0,0.4",
+        ),
+        (
+            true,
+            true,
+            "linear_predictor_plugin,mean_plugin,posterior_mean,noise_scale,\
+             linear_predictor_standard_error,posterior_mean_standard_error,\
+             posterior_mean_lower,posterior_mean_upper",
+            "1.0,1.0,1.0,0.4,0.25,0.3,0.2,1.8",
+        ),
+    ] {
+        write_estimand_explicit_prediction_csv(
+            &path,
+            mean.view(),
+            mean.view(),
+            given(posterior, &mean),
+            Some(sigma.view()),
+            &[],
+            given(band, &eta_se),
+            given(band, &se),
+            given(band, &lower),
+            given(band, &upper),
+            None,
         )
-    );
-
-    remove_temp_file(&path);
+        .expect("write location-scale predictions");
+        let text = fs::read_to_string(&path).expect("read csv");
+        assert_eq!(text.lines().collect::<Vec<_>>(), [header, row]);
+    }
 }
 
 #[test]
@@ -5714,7 +4244,7 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
         &Array1::zeros(data.nrows()),
         false,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "generate gaussian location-scale", e));
+    .expect("generate gaussian location-scale");
     assert_eq!(spec.mean.to_vec(), vec![-3.0, -3.0]);
     match spec.noise {
         gam::generative::NoiseModel::Gaussian { sigma } => {
@@ -5724,46 +4254,29 @@ fn gaussian_location_scale_generate_restores_sigma_to_response_units() {
     }
 }
 
-/// `gam generate` on a weighted Gaussian fit draws row `i` with variance `σ²/wᵢ`, read from the saved
-/// weight column of the new data.
+/// `gam generate` on a weighted Gaussian fit draws a row with the variance over its weight, which
+/// it reads from the new data.
 #[test]
 fn generate_reads_the_weight_column_of_a_weighted_fit() {
-    let dir = tempdir().expect("tempdir");
-    let train = dir.path().join("train.csv");
-    let model = dir.path().join("model.json");
-    let out = dir.path().join("draws.csv");
-    let mut csv = String::from("x,y,w\n");
+    let mut table = String::from("x,y,w\n");
     for i in 0..60 {
         let x = i as f64 / 60.0;
         let wobble = [0.3, -0.5, 0.2, 0.4, -0.4][i % 5];
         let w = if i % 2 == 0 { 1.0 } else { 100.0 };
-        csv.push_str(&format!("{x},{},{w}\n", 1.0 + x + wobble / f64::sqrt(w)));
+        table.push_str(&format!("{x},{},{w}\n", 1.0 + x + wobble / f64::sqrt(w)));
     }
-    fs::write(&train, csv).expect("write the weighted training table");
-    let mut args = location_scale_fit_args(train.clone(), model.clone(), "y ~ x", "1");
-    args.predict_noise = None;
-    args.weights_column = Some("w".to_string());
-    run_fit(args).expect("weighted Gaussian fit");
-    let draws = 400;
-    run_generate(GenerateArgs {
-        model,
-        data: train,
-        n_draws: draws,
-        seed: Some(7),
-        out: Some(out.clone()),
-    })
-    .expect("a weighted model generates from a table with its weight column");
-    let mut values = vec![Vec::new(); 2];
-    for record in csv::Reader::from_path(&out).expect("read draws").records() {
-        let record = record.expect("draw record");
-        let row: usize = record[1].parse().expect("row");
-        if row < 2 {
-            values[row].push(record[2].parse::<f64>().expect("value"));
-        }
-    }
-    let [light, heavy] = [0, 1].map(|row: usize| {
-        let mean = values[row].iter().sum::<f64>() / draws as f64;
-        (values[row].iter().map(|v| (v - mean).powi(2)).sum::<f64>() / draws as f64).sqrt()
+    let work = Workspace::new(&table);
+    work.fit("y ~ x", &["--weights-column", "w"]).expect("weighted Gaussian fit");
+    let [train, model, out] = ["train.csv", "model.json", "draws.csv"].map(|name| work.path(name));
+    run_cli(&["generate", &model, &train, "--n-draws", "400", "--seed", "7", "--out", &out])
+        .expect("draws for a table with its weight column");
+    let (rows, values) = (csv_column(&out, "row"), csv_column(&out, "value"));
+    let [light, heavy] = [0.0, 1.0].map(|row| {
+        let drawn: Vec<f64> =
+            rows.iter().zip(&values).filter(|(r, _)| **r == row).map(|(_, value)| *value).collect();
+        assert_eq!(drawn.len(), 400);
+        let mean = drawn.iter().sum::<f64>() / 400.0;
+        (drawn.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / 400.0).sqrt()
     });
     // Each standard deviation has a relative standard error of `1/√(2·400)`.
     assert!(
@@ -5775,7 +4288,7 @@ fn generate_reads_the_weight_column_of_a_weighted_fit() {
 #[test]
 fn parse_survival_time_basis_accepts_ispline() {
     let cfg = parse_survival_time_basis_config("ispline", 2, 6)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse ispline time basis", e));
+        .expect("parse ispline time basis");
     assert!(matches!(cfg, SurvivalTimeBasisConfig::ISpline { .. }));
 }
 
@@ -5877,7 +4390,7 @@ fn saved_survival_flex_exit_helper_matches_rigid_when_deviations_absent() {
             saved_survival_marginal_slope_test_support::predict_saved_survival_marginal_slope_flex_exit(
             &q_exit, &slope, &z, None, None, None, None, None,
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex exit helper should reduce to rigid model", e));
+        .expect("flex exit helper should reduce to rigid model");
 
     for i in 0..q_exit.len() {
         let c = (1.0 + slope[i] * slope[i]).sqrt();
@@ -5963,7 +4476,7 @@ fn saved_survival_flex_exit_helper_with_zero_scorewarp_matches_rigid() {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "zero score-warp should still predict", e));
+        .expect("zero score-warp should still predict");
 
     for i in 0..q_exit.len() {
         let c = (1.0 + slope[i] * slope[i]).sqrt();
@@ -5992,7 +4505,7 @@ fn saved_survival_flex_exit_helper_matches_gaussian_frailty_rigid_formula() {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "rigid frailty path should predict", e));
+        .expect("rigid frailty path should predict");
 
     let scale = gam::families::marginal_slope_shared::probit_frailty_scale(gaussian_frailty_sd);
     for i in 0..q_exit.len() {
@@ -6181,12 +4694,7 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
         &noise_offset,
         None,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "operator-backed saved survival predictor should build without densifying", e
-        )
-    });
+    .expect("operator-backed saved survival predictor should build without densifying");
 
     assert!(
         pred_input.design.as_dense_ref().is_none(),
@@ -6196,7 +4704,7 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
         pred_input
             .design_noise
             .as_ref()
-            .unwrap_or_else(|| panic!("{} failed", "slope design"))
+            .expect("slope design")
             .as_dense_ref()
             .is_none(),
         "saved survival predictor should keep the slope design operator-backed"
@@ -6204,12 +4712,7 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
 
     let prediction = predictor
         .predict_plugin_response(&pred_input)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "operator-backed saved survival predictor should score", e
-            )
-        });
+        .expect("operator-backed saved survival predictor should score");
     let q_exit = time_exit_dense.dot(&array![0.6])
         + cov_dense.dot(&array![0.5, -0.25])
         + &eta_offset_exit
@@ -6226,7 +4729,7 @@ fn saved_survival_marginal_slope_predictor_keeps_operator_backed_designs_lazy() 
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "closed-form saved survival helper should evaluate", e));
+            .expect("closed-form saved survival helper should evaluate");
 
     for i in 0..expected_eta.len() {
         assert!(
@@ -6354,12 +4857,7 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
     payload.baseline_slope = Some(0.0);
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     let model = SavedModel::from_payload(payload);
-    model.validate_for_persistence().unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "saved survival marginal-slope payload should validate", e
-        )
-    });
+    model.validate_for_persistence().expect("saved survival marginal-slope payload should validate");
 
     let time_build = gam::families::survival::construction::SurvivalTimeBuildOutput {
         x_entry_time: DesignMatrix::from(array![[1.0]]),
@@ -6396,20 +4894,10 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
         &noise_offset,
         None,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "saved survival marginal-slope predictor should build", e
-        )
-    });
+    .expect("saved survival marginal-slope predictor should build");
     let prediction = predictor
         .predict_plugin_response(&pred_input)
-        .unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "saved survival marginal-slope predictor should score", e
-            )
-        });
+        .expect("saved survival marginal-slope predictor should score");
 
     let z_normalized = array![1.0];
     let (expected_eta, expected_mean) =
@@ -6423,7 +4911,7 @@ fn saved_survival_marginal_slope_prediction_replays_latent_z_normalization() {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "saved survival helper should evaluate", e));
+            .expect("saved survival helper should evaluate");
     assert!((prediction.eta[0] - expected_eta[0]).abs() <= 1e-12);
     assert!((prediction.mean[0] - expected_mean[0]).abs() <= 1e-12);
 }
@@ -6438,10 +4926,6 @@ fn cli_survival_marginal_slope_predict_publishes_library_posterior_mean_3316() {
         SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
         predict_survival_with_band,
     };
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("train.csv");
-    let model_path = td.path().join("model.json");
-    let pred_path = td.path().join("pred.csv");
     let n = 80usize;
     let mut csv = String::from("t0,t1,event,x,z\n");
     let mut state: u64 = 0x3316;
@@ -6454,70 +4938,28 @@ fn cli_survival_marginal_slope_predict_publishes_library_posterior_mean_3316() {
     for i in 0..n {
         let x = -1.0 + 2.0 * (i as f64 + 0.5) / n as f64;
         let z = gam::probability::standard_normal_quantile(uniform())
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "normal quantile", e));
+            .expect("normal quantile");
         // Probit survival S(t) = Phi(-(log t - 0.4 x - 0.5 z)): draw t from it.
         let e = gam::probability::standard_normal_quantile(uniform())
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "normal quantile", e));
+            .expect("normal quantile");
         let t = (0.4 * x + 0.5 * z + e).exp();
         let censor = (1.5 * uniform()).exp();
         let (time, event) = if t <= censor { (t, 1) } else { (censor, 0) };
         csv.push_str(&format!("0,{time},{event},{x},{z}\n"));
     }
-    fs::write(&train_path, csv)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write survival marginal-slope csv", e));
-
-    let mut args = location_scale_fit_args(
-        train_path.clone(),
-        model_path.clone(),
-        "Surv(t0, t1, event) ~ x",
-        "unused",
-    );
-    args.predict_noise = None;
-    args.slope_formula = Some("1".to_string());
-    args.z_column = Some("z".to_string());
-    args.survival_likelihood = Some("marginal-slope".to_string());
-    run_fit(args).unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "survival marginal-slope fit should succeed", e
-        )
-    });
-
-    run_predict(PredictArgs {
-        model: model_path.clone(),
-        new_data: train_path.clone(),
-        out: pred_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: true,
-        level: 0.9,
-        observation_interval: false,
-        covariance_mode: Some(InferenceCovarianceMode::Conditional),
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    })
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "survival marginal-slope predict should succeed", e
-        )
-    });
-
-    let model = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted model", e));
+    let work = Workspace::new(&csv);
+    let slope = ["--slope-formula", "1", "--z-column", "z"];
+    let likelihood = ["--survival-likelihood", "marginal-slope"];
+    let model = work
+        .fit("Surv(t0, t1, event) ~ x", &[&slope[..], &likelihood].concat())
+        .expect("survival marginal-slope fit");
+    let band = ["--uncertainty", "--level", "0.9", "--covariance-mode", "conditional"];
+    let pred_path = work.predict("train.csv", &band).expect("survival marginal-slope predict");
     let dataset = load_dataset_projected(
-        &train_path,
-        &[
-            "t0".to_string(),
-            "t1".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-            "z".to_string(),
-        ],
+        std::path::Path::new(&work.path("train.csv")),
+        &["t0", "t1", "event", "x", "z"].map(String::from),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "load survival dataset", e));
+    .expect("load survival dataset");
     let col_map = dataset.column_map();
     let zeros = Array1::<f64>::zeros(n);
     // The library prediction the CLI's `--uncertainty` publishes: the posterior
@@ -6537,7 +4979,7 @@ fn cli_survival_marginal_slope_predict_publishes_library_posterior_mean_3316() {
         SurvivalPredictionCovarianceMode::Conditional,
         0.9,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "library survival predict", e));
+    .expect("library survival predict");
     let plugin = library
         .survival_plugin
         .as_ref()
@@ -6615,7 +5057,7 @@ fn saved_baseline_timewiggle_components_return_none_without_metadata() {
     let got = gam::families::survival::predict::saved_baseline_timewiggle_components(
         &eta, &eta, &deriv, &model,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline-timewiggle metadata check", e));
+    .expect("baseline-timewiggle metadata check");
     assert!(got.is_none());
 }
 
@@ -6635,21 +5077,11 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
         time_cfg,
         Some(2),
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "build latent survival test time basis", e
-        )
-    });
+    .expect("build latent survival test time basis");
     let p_time = time_build.x_exit_time.ncols();
     let time_anchor =
         gam::families::survival::construction::survival_earliest_entry_time_anchor(&age_entry)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{} failed: {:?}",
-                    "resolve latent survival test time anchor", e
-                )
-            });
+            .expect("resolve latent survival test time anchor");
     let blocks = vec![
         gam::estimate::FittedBlock {
             beta: Array1::zeros(p_time),
@@ -6704,26 +5136,15 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
     let model = SavedModel::from_payload(payload);
 
     let col_map = HashMap::from([("entry".to_string(), 0usize), ("exit".to_string(), 1usize)]);
-    let out_dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
+    let out_dir = tempdir().expect("tempdir");
     let out_path = out_dir.path().join("latent_survival_pred.csv");
-    let args = PredictArgs {
-        model: PathBuf::from("unused.model.json"),
-        new_data: PathBuf::from("unused.csv"),
-        out: out_path.clone(),
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        observation_interval: false,
-        // The fit's published definition: these fixtures carry a conditional
-        // covariance only, and naming `SmoothingCorrected` is a requirement the
-        // fit refuses (#2779). The posterior-mean point needs a backend the
-        // model actually has.
-        covariance_mode: None,
-        conformal: false,
-        calibration: None,
-        training_data: None,
+    // No covariance mode: the fixture carries a conditional covariance only, and a named
+    // mode that the fit does not have is refused (#2779).
+    let Ok(Command::Predict(args)) = parse_cli(&[
+        "predict", "unused.model.json", "unused.csv", "--out",
+        out_path.to_str().expect("UTF-8 path"),
+    ]) else {
+        panic!("the predict arguments should parse");
     };
 
     super::run_predict_survival(
@@ -6735,15 +5156,10 @@ fn run_predict_survival_supports_saved_latent_survival_model() {
         &Array1::zeros(data.nrows()),
         &Array1::zeros(data.nrows()),
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "latent survival predict should succeed", e
-        )
-    });
+    .expect("latent survival predict should succeed");
 
     let csv = fs::read_to_string(&out_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "prediction csv", e));
+        .expect("prediction csv");
     let lines = csv.lines().collect::<Vec<_>>();
     assert_eq!(lines.len(), 3);
     assert_eq!(
@@ -6813,7 +5229,7 @@ fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() 
     };
     let (eta_entry, eta_exit, derivative_exit) =
         build_survival_baseline_offsets(&age_entry, &age_exit, &baseline_cfg)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline offsets", e));
+            .expect("baseline offsets");
     let wiggle_cfg = parse_linkwiggle_formulaspec(
         &BTreeMap::from([
             ("degree".to_string(), "3".to_string()),
@@ -6821,14 +5237,14 @@ fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() 
         ]),
         "timewiggle(degree=3, internal_knots=4)",
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline-timewiggle cfg", e));
+    .expect("baseline-timewiggle cfg");
     let built = build_survival_timewiggle_from_baseline(
         &eta_entry,
         &eta_exit,
         &derivative_exit,
         &wiggle_cfg,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "baseline-timewiggle build", e));
+    .expect("baseline-timewiggle build");
     let mut payload = test_payload(
         "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
         FittedFamily::Survival {
@@ -6872,13 +5288,13 @@ fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() 
 
     let saved_cfg = model
         .saved_baseline_time_wiggle()
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "saved baseline-timewiggle runtime", e))
+        .expect("saved baseline-timewiggle runtime")
         .expect("timewiggle metadata");
     let wiggle_knots = Array1::from_vec(
         model
             .baseline_timewiggle_knots
             .clone()
-            .unwrap_or_else(|| panic!("{} failed", "saved knots")),
+            .expect("saved knots"),
     );
     let mut seed = Array1::<f64>::zeros(2 * eta_entry.len());
     for i in 0..eta_entry.len() {
@@ -6898,12 +5314,7 @@ fn saved_baseline_timewiggle_reconstruction_keeps_requested_order_one_penalty() 
         &derivative_orders,
         saved_cfg.double_penalty,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "rebuild saved baseline-timewiggle block", e
-        )
-    });
+    .expect("rebuild saved baseline-timewiggle block");
     assert_eq!(wiggle_cfg.penalty_orders, vec![1, 2, 3]);
     assert_eq!(saved_cfg.penalty_orders, vec![1, 2, 3]);
     assert_eq!(primary_order, 1);
@@ -6928,7 +5339,7 @@ fn parse_survival_baseline_accepts_gompertz_makeham() {
         Some(0.015),
         Some(0.002),
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse gompertz-makeham baseline", e));
+    .expect("parse gompertz-makeham baseline");
     assert_eq!(cfg.target, SurvivalBaselineTarget::GompertzMakeham);
     assert_eq!(cfg.shape, Some(0.08));
     assert_eq!(cfg.rate, Some(0.015));
@@ -6939,12 +5350,7 @@ fn parse_survival_baseline_accepts_gompertz_makeham() {
 fn parse_survival_baseline_seeds_missing_gompertz_makeham_terms() {
     let cfg =
         parse_survival_baseline_config("gompertz-makeham", None, Some(0.08), Some(0.015), None)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{} failed: {:?}",
-                    "missing makeham should seed a default", e
-                )
-            });
+            .expect("missing makeham should seed a default");
     assert_eq!(cfg.target, SurvivalBaselineTarget::GompertzMakeham);
     assert_eq!(cfg.shape, Some(0.08));
     assert_eq!(cfg.rate, Some(0.015));
@@ -6962,12 +5368,12 @@ fn evaluate_survival_baseline_matches_gompertz_makeham_formula() {
     };
     let age = 11.5;
     let (eta, derivative) = evaluate_survival_baseline(age, &cfg)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluate gompertz-makeham baseline", e));
-    let shape = cfg.shape.unwrap_or_else(|| panic!("{} failed", "shape"));
-    let rate = cfg.rate.unwrap_or_else(|| panic!("{} failed", "rate"));
+        .expect("evaluate gompertz-makeham baseline");
+    let shape = cfg.shape.expect("shape");
+    let rate = cfg.rate.expect("rate");
     let makeham = cfg
         .makeham
-        .unwrap_or_else(|| panic!("{} failed", "makeham"));
+        .expect("makeham");
     let cumulative_hazard = makeham * age + (rate / shape) * ((shape * age).exp() - 1.0);
     let expected_eta = cumulative_hazard.ln();
     let expected_derivative = (makeham + rate * (shape * age).exp()) / cumulative_hazard;
@@ -6986,8 +5392,8 @@ fn evaluate_survival_baseline_handles_nearzero_gompertz_makeham_shape() {
     };
     let age = 11.5;
     let (eta, derivative) = evaluate_survival_baseline(age, &cfg)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "evaluate near-zero gompertz-makeham", e));
-    let cumulative_hazard = (cfg.rate.unwrap_or_else(|| panic!("{} failed", "rate"))
+        .expect("evaluate near-zero gompertz-makeham");
+    let cumulative_hazard = (cfg.rate.expect("rate")
         + cfg.makeham.expect("makeham"))
         * age;
     let expected_eta = cumulative_hazard.ln();
@@ -7028,23 +5434,33 @@ fn parse_link_choice_rejects_flexible_blended_link() {
 
 #[test]
 fn parse_link_choice_accepts_binomial_aliases() {
-    let probit = parse_link_choice(Some("binomial-probit"))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-probit", e))
+    let probit = parse_link_choice(Some("binomial-probit"), false)
+        .expect("parse binomial-probit")
         .expect("link choice");
     assert!(matches!(probit.link, LinkFunction::Probit));
     assert!(probit.mixture_components.is_none());
 
-    let logit = parse_link_choice(Some("binomial-logit"))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-logit", e))
+    let logit = parse_link_choice(Some("binomial-logit"), false)
+        .expect("parse binomial-logit")
         .expect("link choice");
     assert!(matches!(logit.link, LinkFunction::Logit));
     assert!(logit.mixture_components.is_none());
 
-    let cloglog = parse_link_choice(Some("binomial-cloglog"))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse binomial-cloglog", e))
+    let cloglog = parse_link_choice(Some("binomial-cloglog"), false)
+        .expect("parse binomial-cloglog")
         .expect("link choice");
     assert!(matches!(cloglog.link, LinkFunction::CLogLog));
     assert!(cloglog.mixture_components.is_none());
+}
+
+#[test]
+fn parse_link_choice_flexible_shorthand_defaults_to_probit() {
+    let choice = parse_link_choice(None, true)
+        .expect("parse flexible shorthand")
+        .expect("link choice");
+    assert!(matches!(choice.mode, LinkMode::Flexible));
+    assert!(matches!(choice.link, LinkFunction::Probit));
+    assert!(choice.mixture_components.is_none());
 }
 
 fn parse_survival_inverse_link(
@@ -7065,7 +5481,7 @@ fn parse_survival_inverse_link(
 #[test]
 fn parse_survival_inverse_link_accepts_sas_init() {
     let link = parse_survival_inverse_link("sas", None, Some("0.15,-0.70"), None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "sas survival link", e));
+        .expect("sas survival link");
     match link {
         InverseLink::Sas(state) => {
             assert!((state.epsilon - 0.15).abs() < 1e-12);
@@ -7115,7 +5531,7 @@ fn parse_survival_inverse_link_rejects_sas_init_for_logit() {
 #[test]
 fn parse_survival_inverse_link_accepts_beta_logistic_init() {
     let link = parse_survival_inverse_link("beta-logistic", None, None, Some("0.25,0.80"))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "beta-logistic survival link", e));
+        .expect("beta-logistic survival link");
     match link {
         InverseLink::BetaLogistic(state) => {
             assert!((state.epsilon - 0.25).abs() < 1e-12);
@@ -7175,10 +5591,10 @@ fn parse_survival_inverse_link_supports_loglog_and_cauchit() {
 
 #[test]
 fn flexible_link_injects_default_linkwiggle_config() {
-    let link_choice = parse_link_choice(Some("flexible(logit)"))
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse flexible link choice", e));
+    let link_choice = parse_link_choice(Some("flexible(logit)"), false)
+        .expect("parse flexible link choice");
     let cfg = effectivelinkwiggle_formulaspec(None, link_choice.as_ref())
-        .unwrap_or_else(|| panic!("{} failed", "flexible link should inject wiggle config"));
+        .expect("flexible link should inject wiggle config");
     let defaults = WigglePenaltyConfig::cubic_triple_operator_default();
     assert_eq!(cfg.degree, 3);
     assert_eq!(cfg.num_internal_knots, defaults.num_internal_knots);
@@ -7189,7 +5605,7 @@ fn flexible_link_injects_default_linkwiggle_config() {
 #[test]
 fn parse_survival_inverse_link_accepts_flexible_standard_links() {
     let link = parse_survival_inverse_link("flexible(logit)", None, None, None)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "flexible survival link", e));
+        .expect("flexible survival link");
     assert!(matches!(link, InverseLink::Standard(StandardLink::Logit)));
 }
 
@@ -7274,7 +5690,7 @@ fn structural_survival_fit_is_time_unit_invariant() {
             },
             None,
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "build structural survival time basis", e));
+        .expect("build structural survival time basis");
         let p_time = time_build.x_exit_time.ncols();
         let penalties = gam::families::survival::PenaltyBlocks::new(
             time_build
@@ -7314,10 +5730,10 @@ fn structural_survival_fit_is_time_unit_invariant() {
                 derivative_offset_exit: Some(derivative_offset_exit.view()),
             },
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "construct structural survival model", e));
+        .expect("construct structural survival model");
         model
             .set_structural_monotonicity(p_time)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "enable structural monotonicity", e));
+            .expect("enable structural monotonicity");
         let mut beta0 = Array1::<f64>::zeros(p_time);
         beta0.fill(0.1);
         let mut constrained_model = model;
@@ -7336,7 +5752,7 @@ fn structural_survival_fit_is_time_unit_invariant() {
             },
             None,
         )
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "fit structural survival model", e));
+        .expect("fit structural survival model");
         assert!(
             matches!(
                 summary.status,
@@ -7350,12 +5766,7 @@ fn structural_survival_fit_is_time_unit_invariant() {
         let beta = summary.beta.as_ref().to_owned();
         let eta = time_build.x_exit_time.dot(&beta);
         let surv = eta.mapv(|v| (-v.exp()).exp().clamp(0.0, 1.0));
-        let state = constrained_model.update_state(&beta).unwrap_or_else(|e| {
-            panic!(
-                "{} failed: {:?}",
-                "evaluate fitted structural survival state", e
-            )
-        });
+        let state = constrained_model.update_state(&beta).expect("evaluate fitted structural survival state");
         (eta, surv, state.deviance)
     };
 
@@ -7409,112 +5820,46 @@ fn structural_survival_fit_is_time_unit_invariant() {
     );
 }
 
-/// Fit `document`, a `gam.fit-request` JSON object, on `data` through `run_fit`
-/// as `gam fit --request` does, saving the model at `out`.
-fn run_fit_request_document(data: PathBuf, out: PathBuf, document: &str) -> Result<(), String> {
-    let request_path = out.with_extension("request.json");
-    fs::write(&request_path, document)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "write fit-request document", e));
-    let mut args = location_scale_fit_args(data, out, "unused ~ when --request is supplied", "1");
-    // `--request` carries the formula and the whole model configuration; the CLI
-    // rejects the conflicting flags, so they must be cleared here too.
-    args.request = Some(request_path);
-    args.formula_positional = None;
-    args.predict_noise = None;
-    args.survival_likelihood = None;
-    run_fit(args).map_err(|error| error.to_string())
-}
-
-/// Integration test: a small survival dataset (6 rows, intercept-only
-/// formula) fitted through `gam fit` must converge.
-/// This exercises the entire path a real user hits: CSV loading, I-spline
-/// time basis construction, REML smoothing parameter selection, and
-/// constrained PIRLS fitting.  The user never specifies a penalty — REML
-/// picks it automatically.
-///
-/// Exercises the PIRLS eta-guard and stall-detection on a small,
-/// underdetermined I-spline survival problem.
+/// A six-row, intercept-only survival table must converge through `gam fit`: the
+/// I-spline time basis, the smoothing search and the constrained solver on an
+/// underdetermined problem.
 #[test]
 fn survival_integration_small_dataset_converges() {
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("small_surv.csv");
-    let out_path = dir.path().join("model.json");
-    std::fs::write(
-        &csv_path,
-        "entry,exit,event\n\
-             10,15,1\n\
-             20,35,0\n\
-             40,60,1\n\
-             80,100,0\n\
-             120,150,1\n\
-             160,220,1\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    let result = run_fit_request_document(
-        csv_path,
-        out_path.clone(),
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"Surv(entry, exit, event) ~ 1",
-            "config":{"survival_likelihood":"transformation","time_degree":2,"time_num_internal_knots":4}}"#,
-    );
-    assert!(
-        result.is_ok(),
-        "survival integration fit failed on 6-row dataset: {}",
-        result.unwrap_err()
-    );
-    assert!(out_path.exists(), "model output file should be written");
+    Workspace::new(SURVIVAL_CSV)
+        .fit_request(
+            "Surv(entry, exit, event) ~ 1",
+            r#"{"survival_likelihood":"transformation","time_degree":2,"time_num_internal_knots":4}"#,
+        )
+        .expect("survival fit on six rows");
 }
 
 #[test]
 fn a_transformation_fit_request_with_timewiggle_is_refused() {
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("small_surv_timewiggle.csv");
-    let out_path = dir.path().join("timewiggle.model.json");
-    std::fs::write(
-        &csv_path,
-        "entry,exit,event\n10,15,1\n20,35,0\n40,60,1\n80,100,0\n120,150,1\n160,220,1\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    let err = run_fit_request_document(
-        csv_path,
-        out_path.clone(),
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
-            "config":{"survival_likelihood":"transformation","baseline_target":"gompertz-makeham"}}"#,
-    )
-    .expect_err("the transformation fit has no time wiggle");
+    let work = Workspace::new(SURVIVAL_CSV);
+    let err = work
+        .fit_request(
+            "Surv(entry, exit, event) ~ timewiggle(degree=3, internal_knots=4)",
+            r#"{"survival_likelihood":"transformation","baseline_target":"gompertz-makeham"}"#,
+        )
+        .map(|_| ())
+        .expect_err("the transformation fit has no time wiggle");
     assert!(
         err.contains("timewiggle(...) is not defined for survival_likelihood='transformation'"),
         "{err}"
     );
-    assert!(!out_path.exists(), "a refused fit must not leave a model behind");
+    assert!(!std::path::Path::new(&work.path("model.json")).exists(), "a refused fit left a model");
 }
 
 #[test]
 fn survival_location_scale_rejects_linkwiggle_for_mixture_inverse_link() {
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("small_surv_linkwiggle_reject.csv");
-    let out_path = dir.path().join("small_surv_linkwiggle_reject.model.json");
-    std::fs::write(
-        &csv_path,
-        "entry,exit,event\n\
-             10,15,1\n\
-             20,35,0\n\
-             40,60,1\n\
-             80,100,0\n\
-             120,150,1\n\
-             160,220,1\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    let err = run_fit_request_document(
-        csv_path,
-        out_path,
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"Surv(entry, exit, event) ~ 1 + linkwiggle(degree=2, internal_knots=2)",
-            "config":{"survival_likelihood":"location-scale","link":"loglog",
-                      "time_degree":2,"time_num_internal_knots":4}}"#,
-    )
-    .expect_err("mixture-backed survival linkwiggle should be rejected before fitting");
+    let err = Workspace::new(SURVIVAL_CSV)
+        .fit_request(
+            "Surv(entry, exit, event) ~ 1 + linkwiggle(degree=2, internal_knots=2)",
+            r#"{"survival_likelihood":"location-scale","link":"loglog",
+                "time_degree":2,"time_num_internal_knots":4}"#,
+        )
+        .map(|_| ())
+        .expect_err("mixture-backed survival linkwiggle should be rejected before fitting");
     assert!(
         err.contains("does not support latent-cloglog, SAS, BetaLogistic, or Mixture links"),
         "unexpected error: {err}",
@@ -7523,40 +5868,16 @@ fn survival_location_scale_rejects_linkwiggle_for_mixture_inverse_link() {
 
 #[test]
 fn survival_location_scale_saved_fit_preserves_linkwiggle_metadata() {
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("small_surv_linkwiggle.csv");
-    let out_path = dir.path().join("surv_linkwiggle.model.json");
-    std::fs::write(
-        &csv_path,
-        "entry,exit,event\n\
-             10,15,1\n\
-             20,35,0\n\
-             40,60,1\n\
-             80,100,0\n\
-             120,150,1\n\
-             160,220,1\n",
-    )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    run_fit_request_document(
-        csv_path,
-        out_path.clone(),
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"Surv(entry, exit, event) ~ 1 + linkwiggle(degree=2, internal_knots=2)",
-            "config":{"survival_likelihood":"location-scale","time_degree":2,"time_num_internal_knots":4}}"#,
-    )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "survival location-scale linkwiggle fit should succeed", e
+    let saved = Workspace::new(SURVIVAL_CSV)
+        .fit_request(
+            "Surv(entry, exit, event) ~ 1 + linkwiggle(degree=2, internal_knots=2)",
+            r#"{"survival_likelihood":"location-scale","time_degree":2,"time_num_internal_knots":4}"#,
         )
-    });
-
-    let saved = SavedModel::load_from_path(&out_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "load fitted survival model", e));
+        .expect("survival location-scale linkwiggle fit");
     let fit = saved
         .fit_result
         .as_ref()
-        .unwrap_or_else(|| panic!("{} failed", "saved survival fit_result should be present"));
+        .expect("saved survival fit_result should be present");
     assert!(saved.linkwiggle_knots.is_some());
     assert!(saved.linkwiggle_degree.is_some());
     assert!(fit.block_by_role(BlockRole::LinkWiggle).is_some());
@@ -7597,7 +5918,7 @@ fn survival_time_basis_inference_rejects_nonfinite_times_before_knot_retry() {
 fn survival_feasible_initial_beta_handles_sparse_overlapping_constraints() {
     let constraints = gam::pirls::LinearInequalityConstraints {
         a: Array2::from_shape_vec((3, 3), vec![1.0, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0, 1.0])
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "constraint rows", e)),
+            .expect("constraint rows"),
         b: Array1::from_vec(vec![0.25, 0.5, 0.75]),
     };
 
@@ -7615,7 +5936,7 @@ fn survival_feasible_initial_beta_handles_sparse_overlapping_constraints() {
 fn survival_feasible_initial_beta_respects_offset_shifted_constraints() {
     let constraints = gam::pirls::LinearInequalityConstraints {
         a: Array2::from_shape_vec((2, 2), vec![1.0, 0.0, 0.25, 1.0])
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "constraint rows", e)),
+            .expect("constraint rows"),
         b: Array1::from_vec(vec![-0.5, 0.4]),
     };
 
@@ -7683,7 +6004,7 @@ fn ispline_time_basis_reuses_saved_keep_cols_on_narrow_prediction_range() {
         },
         None,
     )
-    .unwrap_or_else(|e| panic!("{} failed: {:?}", "build training ispline basis", e));
+    .expect("build training ispline basis");
 
     let pred_entry = Array1::from_vec(vec![1.0, 1.1, 1.2]);
     let pred_exit = Array1::from_vec(vec![1.25, 1.3, 1.35]);
@@ -7696,7 +6017,7 @@ fn ispline_time_basis_reuses_saved_keep_cols_on_narrow_prediction_range() {
             keep_cols: trained
                 .keep_cols
                 .clone()
-                .unwrap_or_else(|| panic!("{} failed", "saved keep cols")),
+                .expect("saved keep cols"),
         },
         None,
     )
@@ -7717,7 +6038,7 @@ fn saved_linkwiggle_derivative_matches_exact_constrained_basis_chain_rule() {
     let knots = vec![-2.0, -2.0, -2.0, -2.0, -0.5, 0.5, 2.0, 2.0, 2.0, 2.0];
     let knot_arr = Array1::from_vec(knots.clone());
     let constrained_cols = monotone_wiggle_basis_with_derivative_order(q0.view(), &knot_arr, 3, 0)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "build monotone link-wiggle basis", e))
+        .expect("build monotone link-wiggle basis")
         .ncols();
     let beta_link_wiggle = (0..constrained_cols)
         .map(|j| match j % 5 {
@@ -7740,15 +6061,15 @@ fn saved_linkwiggle_derivative_matches_exact_constrained_basis_chain_rule() {
     );
 
     let exact = test_saved_linkwiggle_derivative_q0(&q0, &model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact derivative", e));
+        .expect("exact derivative");
     let constrained_deriv = test_saved_linkwiggle_design(&q0, &model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "design path should succeed", e))
+        .expect("design path should succeed")
         .expect("wiggle design")
         .ncols();
     assert_eq!(constrained_deriv, beta_link_wiggle.len());
 
     let d_basis = test_saved_linkwiggle_basis(&q0, &model, BasisOptions::first_derivative())
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "derivative basis", e))
+        .expect("derivative basis")
         .expect("wiggle derivative basis");
     let expected = d_basis.dot(&Array1::from_vec(beta_link_wiggle)) + 1.0;
     for i in 0..q0.len() {
@@ -7764,7 +6085,7 @@ fn saved_linkwiggle_derivative_matches_exact_constrained_basis_chain_rule() {
 #[test]
 fn parse_formula_allows_nested_expression_arguments_in_smooth_calls() {
     let parsed = parse_formula("y ~ s(log(x + 1), bs=duchon, centers=12, power=0, order=1)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula", e));
+        .expect("formula");
     let ParsedTerm::Smooth { vars, options, .. } = &parsed.terms[0] else {
         panic!("expected smooth term");
     };
@@ -7783,9 +6104,9 @@ fn required_columns_include_the_by_smooth_grouping_variable() {
     // (`s(x, by=g)`), numeric varying-coefficient, and tensor (`te(..., by=w)`)
     // forms — all share the ParsedTerm::Smooth representation.
     let factor = parse_formula("y ~ s(x, by=g)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse factor by-smooth", e));
+        .expect("parse factor by-smooth");
     let cols = formula_columns(&factor)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "required columns", e));
+        .expect("required columns");
     assert!(
         cols.contains(&"g".to_string()),
         "by= grouping column 'g' must be required, got {cols:?}"
@@ -7793,9 +6114,9 @@ fn required_columns_include_the_by_smooth_grouping_variable() {
     assert!(cols.contains(&"x".to_string()) && cols.contains(&"y".to_string()));
 
     let tensor = parse_formula("y ~ te(x, z, by=w)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse tensor by-smooth", e));
+        .expect("parse tensor by-smooth");
     let tcols = formula_columns(&tensor)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "required columns", e));
+        .expect("required columns");
     for needed in ["x", "y", "z", "w"] {
         assert!(
             tcols.contains(&needed.to_string()),
@@ -7813,7 +6134,7 @@ fn parse_formula_reports_unbalanced_parentheses() {
 #[test]
 fn auxiliary_formula_accepts_rhs_only_input() {
     let (normalized, parsed) = parse_matching_auxiliary_formula("s(x)", "y", "--predict-noise")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "auxiliary formula", e));
+        .expect("auxiliary formula");
     assert_eq!(normalized, "s(x)");
     assert_eq!(parsed.response, "y");
 }
@@ -7845,7 +6166,7 @@ fn auxiliary_formula_rejects_explicit_survival_response() {
 #[test]
 fn parse_surv_response_extracts_entry_exit_event_columns() {
     let surv = parse_surv_response("Surv(entry_time, exit_time, event)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse Surv lhs", e));
+        .expect("parse Surv lhs");
     assert_eq!(
         surv,
         Some((
@@ -7861,7 +6182,7 @@ fn parse_surv_response_accepts_two_arg_right_censored_shorthand() {
     // Surv(time, event): R survival / mgcv default, entry synthesized
     // as zero downstream. Confirmed by the None in slot 0.
     let surv = parse_surv_response("Surv(exit_time, event)")
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "parse 2-arg Surv lhs", e));
+        .expect("parse 2-arg Surv lhs");
     assert_eq!(
         surv,
         Some((None, "exit_time".to_string(), "event".to_string()))
@@ -7894,7 +6215,7 @@ fn data_schema_encodes_categorical_levels_deterministically() {
         StringRecord::from(vec!["Treatment"]),
     ];
     let ds = encode_recordswith_schema(headers, records, &schema, UnseenCategoryPolicy::Error)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "dataset", e));
+        .expect("dataset");
     assert_eq!(ds.values[[0, 0]], 0.0);
     assert_eq!(ds.values[[1, 0]], 1.0);
 }
@@ -7932,7 +6253,7 @@ fn saved_linkwiggle_design_returnsnonewhen_metadata_missing() {
     payload.link = Some(InverseLink::Standard(StandardLink::Probit));
     let model = SavedModel::from_payload(payload);
     let design = test_saved_linkwiggle_design(&q0, &model)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "wiggle design", e));
+        .expect("wiggle design");
     assert!(design.is_none());
 }
 
@@ -8003,12 +6324,7 @@ fn binomial_location_scale_wiggle_uses_unified_generate_path() {
         &Array1::zeros(data.nrows()),
         false,
     )
-    .unwrap_or_else(|e| {
-        panic!(
-            "{} failed: {:?}",
-            "generate binomial location-scale through unified predictor", e
-        )
-    });
+    .expect("generate binomial location-scale through unified predictor");
     assert!(spec.mean.iter().all(|value| value.is_finite()));
     assert!(matches!(spec.noise, gam::generative::NoiseModel::Bernoulli));
 }
@@ -8072,8 +6388,6 @@ fn probit_location_scalewiggle_posterior_mean_matches_mc_in_largevariance_regime
 /// degree, so one degree's failure or runtime cannot hide another's verdict.
 fn fit_survival_location_scale_live_warp_2695(degree: usize, internal_knots: usize) {
     gam_runtime::test_support::install_diagnostic_logger();
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("live_warp.csv");
     let mut rows = String::from("entry,exit,event,x\n");
     let n = 240usize;
     for i in 0..n {
@@ -8084,24 +6398,17 @@ fn fit_survival_location_scale_live_warp_2695(degree: usize, internal_knots: usi
         let event = usize::from(i % 5 != 0);
         rows.push_str(&format!("0,{t:.6},{event},{x:.6}\n"));
     }
-    std::fs::write(&csv_path, rows).unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    let out_path = dir.path().join(format!("live_warp_{degree}.model.json"));
     let rhs = if degree == 0 {
         "1 + x".to_string()
     } else {
         format!("1 + x + linkwiggle(degree={degree}, internal_knots={internal_knots})")
     };
-    run_fit_request_document(
-        csv_path,
-        out_path.clone(),
-        &format!(
-            r#"{{"schema":"gam.fit-request","schema_version":1,
-                 "formula":"Surv(entry, exit, event) ~ {rhs}",
-                 "config":{{"survival_likelihood":"location-scale","time_degree":3,"time_num_internal_knots":6}}}}"#
-        ),
-    )
-    .unwrap_or_else(|e| panic!("degree={degree} survival location-scale fit failed: {e}"));
-    let saved = SavedModel::load_from_path(&out_path).expect("load saved live-warp model");
+    let saved = Workspace::new(&rows)
+        .fit_request(
+            &format!("Surv(entry, exit, event) ~ {rhs}"),
+            r#"{"survival_likelihood":"location-scale","time_degree":3,"time_num_internal_knots":6}"#,
+        )
+        .unwrap_or_else(|e| panic!("degree={degree} survival location-scale fit failed: {e}"));
     let warp_width = saved
         .fit_result
         .as_ref()
@@ -8141,8 +6448,6 @@ fn survival_location_scale_live_warp_fits_linkwiggle_degree4_2695() {
 /// penalty, save beside the collapsed time axis, load, and predict a survival
 /// curve that falls with time.
 fn fit_save_predict_survival_location_scale_linkwiggle_3006(location: &str) {
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("lognormal_aft.csv");
     let mut rng = StdRng::seed_from_u64(3006);
     let mut rows = String::from("entry,exit,event,x\n");
     for _ in 0..400 {
@@ -8158,21 +6463,13 @@ fn fit_save_predict_survival_location_scale_linkwiggle_3006(location: &str) {
         };
         rows.push_str(&format!("0,{exit:.6},{event},{x:.6}\n"));
     }
-    std::fs::write(&csv_path, rows).unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    let model_path = dir.path().join("linkwiggle_3006.model.json");
-    run_fit_request_document(
-        csv_path,
-        model_path.clone(),
-        &format!(
-            r#"{{"schema":"gam.fit-request","schema_version":1,
-                 "formula":"Surv(entry, exit, event) ~ {location} + linkwiggle(internal_knots=4)",
-                 "config":{{"survival_likelihood":"location-scale"}}}}"#
-        ),
-    )
-    .unwrap_or_else(|e| panic!("`{location}` link-wiggle location-scale fit failed: {e}"));
-
-    let saved = SavedModel::load_from_path(&model_path)
-        .unwrap_or_else(|e| panic!("`{location}` saved link-wiggle model failed to load: {e:?}"));
+    let work = Workspace::new(&rows);
+    let saved = work
+        .fit_request(
+            &format!("Surv(entry, exit, event) ~ {location} + linkwiggle(internal_knots=4)"),
+            r#"{"survival_likelihood":"location-scale"}"#,
+        )
+        .unwrap_or_else(|e| panic!("`{location}` link-wiggle location-scale fit failed: {e}"));
     let structure = saved
         .survival_location_scale_structure
         .as_ref()
@@ -8189,41 +6486,16 @@ fn fit_save_predict_survival_location_scale_linkwiggle_3006(location: &str) {
         .map_or(0, |block| block.beta.len());
     assert!(wiggle_width > 0, "`{location}` fit saved no link-wiggle coefficients");
 
-    let grid_path = dir.path().join("grid.csv");
     let exits = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
     let mut grid = String::from("entry,exit,event,x\n");
     for exit in exits {
         grid.push_str(&format!("0,{exit},0,0.25\n"));
     }
-    std::fs::write(&grid_path, grid).unwrap_or_else(|e| panic!("{} failed: {:?}", "write grid", e));
-    let pred_path = dir.path().join("grid_pred.csv");
-    run_predict(PredictArgs {
-        model: model_path,
-        new_data: grid_path,
-        out: pred_path.clone(),
-        observation_interval: false,
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        covariance_mode: None,
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    })
-    .unwrap_or_else(|e| panic!("`{location}` saved link-wiggle model failed to predict: {e}"));
-    let mut rdr = csv::Reader::from_path(&pred_path)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "open prediction csv", e));
-    let survival = rdr
-        .deserialize::<BTreeMap<String, String>>()
-        .map(|row| {
-            let row = row.unwrap_or_else(|e| panic!("{} failed: {:?}", "parse prediction row", e));
-            row["survival_prob"]
-                .parse::<f64>()
-                .unwrap_or_else(|e| panic!("{} failed: {:?}", "survival_prob should parse", e))
-        })
-        .collect::<Vec<_>>();
+    work.write("grid.csv", &grid);
+    let table = work
+        .predict("grid.csv", &[])
+        .unwrap_or_else(|e| panic!("`{location}` saved link-wiggle model failed to predict: {e}"));
+    let survival = csv_column(&table, "survival_prob");
     assert_eq!(survival.len(), exits.len());
     for (k, pair) in survival.windows(2).enumerate() {
         assert!(
@@ -8253,7 +6525,7 @@ fn survival_location_scale_smooth_location_linkwiggle_saves_and_predicts_3006() 
 /// study (#3037/#3038): six ancestry PCs, sex, two study-design covariates and a
 /// standardized score `z`, with a Gompertz age hazard observed from a
 /// left-truncated entry age.
-fn write_delayed_entry_pc_survival_frame_3037(path: &std::path::Path, n: usize, seed: u64) {
+fn delayed_entry_pc_survival_frame_3037(n: usize, seed: u64) -> String {
     let mut rng = StdRng::seed_from_u64(seed);
     let uniform = |rng: &mut StdRng| normal_cdf(StandardNormal.sample(rng));
     let mut rows = String::from(
@@ -8289,7 +6561,7 @@ fn write_delayed_entry_pc_survival_frame_3037(path: &std::path::Path, n: usize, 
             pcs[0], pcs[1], pcs[2], pcs[3], pcs[4], pcs[5]
         ));
     }
-    std::fs::write(path, rows).unwrap_or_else(|e| panic!("{} failed: {:?}", "write frame", e));
+    rows
 }
 
 /// gam#3037 / gam#3038: a linear-PC log-scale location-scale fit on a
@@ -8297,21 +6569,13 @@ fn write_delayed_entry_pc_survival_frame_3037(path: &std::path::Path, n: usize, 
 /// rows whose entry sits at a band's lower edge (exit = entry + 3).
 fn fit_predict_linear_pc_log_scale_3037(n: usize) {
     gam_runtime::test_support::install_diagnostic_logger();
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("pc_frame.csv");
-    write_delayed_entry_pc_survival_frame_3037(&csv_path, n, 3037);
-    let model_path = dir.path().join("pc_frame.model.json");
-    run_fit_request_document(
-        csv_path,
-        model_path.clone(),
-        r#"{"schema":"gam.fit-request","schema_version":1,
-             "formula":"Surv(entry_age, exit_age, event) ~ sex + duchon(PC1, PC2, PC3, PC4, PC5, PC6, centers=24) + admin_years + lookback_years + z",
-             "config":{"survival_likelihood":"location-scale",
-                       "noise_formula":"PC1 + PC2 + PC3 + PC4 + PC5 + PC6"}}"#,
+    let work = Workspace::new(&delayed_entry_pc_survival_frame_3037(n, 3037));
+    work.fit_request(
+        "Surv(entry_age, exit_age, event) ~ sex + duchon(PC1, PC2, PC3, PC4, PC5, PC6, centers=24) + admin_years + lookback_years + z",
+        r#"{"survival_likelihood":"location-scale","noise_formula":"PC1 + PC2 + PC3 + PC4 + PC5 + PC6"}"#,
     )
     .unwrap_or_else(|e| panic!("linear-PC log-scale location-scale fit failed: {e}"));
 
-    let band_path = dir.path().join("bands.csv");
     let mut bands = String::from(
         "entry_age,exit_age,event,sex,PC1,PC2,PC3,PC4,PC5,PC6,admin_years,lookback_years,z\n",
     );
@@ -8325,24 +6589,11 @@ fn fit_predict_linear_pc_log_scale_3037(n: usize) {
             ));
         }
     }
-    std::fs::write(&band_path, bands).unwrap_or_else(|e| panic!("{} failed: {:?}", "write bands", e));
-    let pred_path = dir.path().join("bands_pred.csv");
-    run_predict(PredictArgs {
-        model: model_path,
-        new_data: band_path,
-        out: pred_path.clone(),
-        observation_interval: false,
-        offset_column: None,
-        noise_offset_column: None,
-        id_column: None,
-        uncertainty: false,
-        level: 0.95,
-        covariance_mode: None,
-        conformal: false,
-        calibration: None,
-        training_data: None,
-    })
-    .unwrap_or_else(|e| panic!("linear-PC log-scale model failed to predict band rows: {e}"));
+    work.write("bands.csv", &bands);
+    let table = work
+        .predict("bands.csv", &[])
+        .unwrap_or_else(|e| panic!("linear-PC log-scale model failed to predict band rows: {e}"));
+    assert_eq!(csv_column(&table, "survival_prob").len(), 18);
 }
 
 #[test]
@@ -8364,8 +6615,6 @@ fn survival_location_scale_linear_pc_log_scale_large_frame_predicts_bands_3038()
 #[test]
 fn survival_location_scale_sas_link_shape_is_selected_by_the_outer_2904() {
     gam_runtime::test_support::install_diagnostic_logger();
-    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let csv_path = dir.path().join("sas_shape.csv");
     let mut rows = String::from("entry,exit,event,x\n");
     let n = 240usize;
     let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
@@ -8377,7 +6626,6 @@ fn survival_location_scale_sas_link_shape_is_selected_by_the_outer_2904() {
         let event = usize::from(i % 5 != 0);
         rows.push_str(&format!("0,{t:.6},{event},{x:.6}\n"));
     }
-    std::fs::write(&csv_path, rows).unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
     let seed = match parse_config_survival_inverse_link(SurvivalInverseLinkInput {
         link: Some("sas"),
         mixture_rho: None,
@@ -8390,17 +6638,12 @@ fn survival_location_scale_sas_link_shape_is_selected_by_the_outer_2904() {
         InverseLink::Sas(state) => state,
         _ => panic!("survival --link sas did not parse to an SAS link"),
     };
-    let out_path = dir.path().join("sas_shape.model.json");
-    run_fit_request_document(
-        csv_path,
-        out_path.clone(),
-        r#"{"schema":"gam.fit-request","schema_version":1,
-            "formula":"Surv(entry, exit, event) ~ 1 + x",
-            "config":{"survival_likelihood":"location-scale","link":"sas",
-                      "time_degree":3,"time_num_internal_knots":6}}"#,
-    )
-    .unwrap_or_else(|e| panic!("SAS survival location-scale fit failed: {e}"));
-    let saved = SavedModel::load_from_path(&out_path).expect("load saved SAS survival model");
+    let saved = Workspace::new(&rows)
+        .fit_request(
+            "Surv(entry, exit, event) ~ 1 + x",
+            r#"{"survival_likelihood":"location-scale","link":"sas","time_degree":3,"time_num_internal_knots":6}"#,
+        )
+        .unwrap_or_else(|e| panic!("SAS survival location-scale fit failed: {e}"));
     // A survival fit persists its fitted link in the payload's `link`, the field
     // survival predict resolves; `resolved_inverse_link` answers `None` for every
     // survival family.
@@ -8429,18 +6672,6 @@ fn survival_location_scale_sas_link_shape_is_selected_by_the_outer_2904() {
 /// term's per-level effects on a labelled `--grid` given in any level order.
 #[test]
 fn cli_partial_effect_writes_bands_and_labelled_factor_levels() {
-    fn run(argv: &[&str]) -> Result<(), String> {
-        match Cli::try_parse_from(argv).map_err(|e| e.to_string())?.command {
-            Command::Fit(args) => run_fit(args).map_err(|error| error.to_string()),
-            Command::PartialEffect(args) => {
-                run_partial_effect(args).map_err(|error| error.to_string())
-            }
-            _ => panic!("expected a fit or partial-effect command"),
-        }
-    }
-    let td = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
-    let train_path = td.path().join("partial_effect.csv");
-    let model_path = td.path().join("partial_effect.model.json");
     let mut csv = String::from("y,x,g\n");
     let mut state = 0x6232_0000_0000_0001_u64;
     let levels = [("a", 0.0), ("b", 1.0), ("c", -0.5)];
@@ -8451,17 +6682,15 @@ fn cli_partial_effect_writes_bands_and_labelled_factor_levels() {
         let y = (std::f64::consts::TAU * x).sin() + shift + 0.4 * noise;
         csv.push_str(&format!("{y},{x},{label}\n"));
     }
-    fs::write(&train_path, csv).unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
-    let train = train_path.to_str().expect("utf-8 path");
-    let model = model_path.to_str().expect("utf-8 path");
-    run(&["gam", "fit", train, "y ~ s(x) + g", "--out", model])
-        .unwrap_or_else(|e| panic!("fit failed: {e}"));
+    let work = Workspace::new(&csv);
+    work.fit("y ~ s(x) + g", &[]).expect("fit");
+    let model = work.path("model.json");
+    let effect_of = |arguments: &[&str]| {
+        run_cli(&[&["partial-effect", model.as_str(), "--term"][..], arguments].concat())
+    };
 
-    let curve_path = td.path().join("s_x.json");
-    run(&[
-        "gam", "partial-effect", model, "--term", "s(x)", "--n-points", "40", "--out",
-        curve_path.to_str().expect("utf-8 path"),
-    ])
+    let curve_path = work.path("s_x.json");
+    effect_of(&["s(x)", "--n-points", "40", "--out", &curve_path])
     .unwrap_or_else(|e| panic!("partial-effect s(x) failed: {e}"));
     let curve: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(&curve_path).unwrap_or_else(|e| panic!("read json: {e}")),
@@ -8490,13 +6719,10 @@ fn cli_partial_effect_writes_bands_and_labelled_factor_levels() {
     let simultaneous = curve["simultaneous_critical"].as_f64().expect("number");
     assert!(simultaneous > pointwise, "{simultaneous} <= {pointwise}");
 
-    let grid_path = td.path().join("levels.csv");
-    fs::write(&grid_path, "g\nc\na\nb\n").unwrap_or_else(|e| panic!("write grid: {e}"));
-    let grid = grid_path.to_str().expect("utf-8 path");
-    let levels_path = td.path().join("g.csv");
-    run(&[
-        "gam", "partial-effect", model, "--term", "g", "--grid", grid, "--out",
-        levels_path.to_str().expect("utf-8 path"),
+    let grid = work.write("levels.csv", "g\nc\na\nb\n");
+    let levels_path = work.path("g.csv");
+    effect_of(&["g", "--grid", &grid, "--out",
+        &levels_path,
     ])
     .unwrap_or_else(|e| panic!("partial-effect g failed: {e}"));
     let table = fs::read_to_string(&levels_path).unwrap_or_else(|e| panic!("read csv: {e}"));
@@ -8516,31 +6742,22 @@ fn cli_partial_effect_writes_bands_and_labelled_factor_levels() {
     assert!(((b - a) - 1.0).abs() < 0.2, "b - a = {}", b - a);
     assert!(((c - a) + 0.5).abs() < 0.2, "c - a = {}", c - a);
 
-    fs::write(&grid_path, "g\nd\n").unwrap_or_else(|e| panic!("write grid: {e}"));
-    let unknown = run(&[
-        "gam", "partial-effect", model, "--term", "g", "--grid", grid,
-    ])
+    work.write("levels.csv", "g\nd\n");
+    let unknown = effect_of(&["g", "--grid", &grid])
     .expect_err("an unknown level must be refused");
     assert!(unknown.contains('d'), "{unknown}");
-    let wrong_axis = td.path().join("wrong_axis.csv");
-    fs::write(&wrong_axis, "x\n0.5\n").unwrap_or_else(|e| panic!("write grid: {e}"));
-    run(&[
-        "gam", "partial-effect", model, "--term", "g", "--grid",
-        wrong_axis.to_str().expect("utf-8 path"),
-    ])
+    let wrong_axis = work.write("wrong_axis.csv", "x\n0.5\n");
+    effect_of(&["g", "--grid", &wrong_axis])
     .expect_err("a grid must name exactly the term's axes");
-    let bad_out = td.path().join("s_x.txt");
-    let error = run(&[
-        "gam", "partial-effect", model, "--term", "s(x)", "--out",
-        bad_out.to_str().expect("utf-8 path"),
-    ])
+    let bad_out = work.path("s_x.txt");
+    let error = effect_of(&["s(x)", "--out", &bad_out])
     .expect_err("an --out that is neither .csv nor .json must be refused");
     assert!(error.contains(".csv or .json"), "{error}");
-    run(&["gam", "partial-effect", model, "--term", "s(nope)"])
+    effect_of(&["s(nope)"])
         .expect_err("an unknown term must be refused");
     assert!(
-        Cli::try_parse_from([
-            "gam", "partial-effect", model, "--term", "s(x)", "--n-points", "5", "--grid", grid,
+        parse_cli(&[
+            "partial-effect", &model, "--term", "s(x)", "--n-points", "5", "--grid", &grid,
         ])
         .is_err(),
         "--grid conflicts with --n-points"

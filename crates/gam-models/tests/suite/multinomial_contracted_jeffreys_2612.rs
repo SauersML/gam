@@ -1,152 +1,98 @@
+//! The derivatives of the multinomial information that are formed for all axes at once, against the
+//! derivative along one axis at a time (#2612).
+
 use gam_models::MultinomialFamily;
 use gam_models::custom_family::{CustomFamily, ParameterBlockState, PenaltyMatrix};
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
+/// Four classes, so three blocks, with three columns each.
+const COLUMNS: usize = 3;
+const AXES: usize = 3 * COLUMNS;
+
+fn fixture() -> (MultinomialFamily, Vec<ParameterBlockState>) {
+    let response =
+        Array2::from_shape_fn((7, 4), |(row, k)| f64::from(u8::from((2 * row + 1) % 4 == k)));
+    let design = Arc::new(Array2::from_shape_fn((7, COLUMNS), |(row, column)| {
+        let phase = (row + 2 * column + 1) as f64;
+        phase.sin() + 0.3 * (phase / 2.0).cos()
+    }));
+    let penalties = Arc::new(vec![PenaltyMatrix::Dense(Array2::eye(COLUMNS))]);
+    let states = (0..3).map(|class| {
+        let beta = Array1::from_shape_fn(COLUMNS, |column| {
+            0.13 * (class + 1) as f64 - 0.07 * (column + 1) as f64
+        });
+        ParameterBlockState { eta: design.dot(&beta), beta }
+    });
+    let states = states.collect();
+    let family = MultinomialFamily::new(response, Array1::ones(7), 4, design, penalties);
+    (family.expect("a family"), states)
+}
+
+fn axis(axis: usize) -> Array1<f64> {
+    Array1::from_shape_fn(AXES, |j| f64::from(u8::from(j == axis)))
+}
+
+fn assert_close(what: &str, found: f64, expected: f64) {
+    let limit = 2e-10 * (1.0 + expected.abs());
+    assert!((found - expected).abs() <= limit, "{what}: {found:.16e}, {expected:.16e}");
+}
+
 #[test]
 fn contracted_jeffreys_trace_hessian_matches_every_pairwise_axis() {
-    let n = 7;
-    let p = 2;
-    let k = 4;
-    let m = k - 1;
-    let dim = m * p;
-    let mut response = Array2::<f64>::zeros((n, k));
-    for row in 0..n {
-        response[[row, row % k]] = 1.0;
-    }
-    let design = Arc::new(Array2::<f64>::from_shape_fn((n, p), |(row, column)| {
-        ((row + column + 1) as f64).sin()
-    }));
-    let family = MultinomialFamily::new(
-        response,
-        Array1::<f64>::ones(n),
-        k,
-        Arc::clone(&design),
-        Arc::new(vec![PenaltyMatrix::Dense(Array2::<f64>::eye(p))]),
-    )
-    .expect("the multinomial fixture is valid");
-    let states: Vec<ParameterBlockState> = (0..m)
-        .map(|class| {
-            let beta = Array1::<f64>::from_shape_fn(p, |column| {
-                0.19 * (class + 1) as f64 - 0.11 * column as f64
-            });
-            let eta = design.dot(&beta);
-            ParameterBlockState { beta, eta }
-        })
-        .collect();
+    let (family, states) = fixture();
     let specs = family.build_block_specs();
-    let weight = Array2::<f64>::from_shape_fn((dim, dim), |(row, column)| {
-        ((row + column + 1) as f64).sin()
-    });
+    let weight = Array2::from_shape_fn((AXES, AXES), |(i, j)| ((i + j + 1) as f64).sin());
     let contracted = family
         .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states, &specs, &weight)
-        .expect("the fused contraction succeeds")
-        .expect("multinomial exposes the fused contraction");
-    for left in 0..dim {
-        let mut e_left = Array1::<f64>::zeros(dim);
-        e_left[left] = 1.0;
-        for right in 0..dim {
-            let mut e_right = Array1::<f64>::zeros(dim);
-            e_right[right] = 1.0;
-            let pairwise = family
-                .exact_newton_joint_hessiansecond_directional_derivative(&states, &e_left, &e_right)
-                .expect("the pairwise second derivative succeeds")
-                .expect("multinomial exposes exact second derivatives");
-            let expected = weight
-                .iter()
-                .zip(pairwise.iter())
-                .map(|(&trace, &second)| trace * second)
-                .sum::<f64>();
-            let actual = contracted[[left, right]];
-            assert!(
-                (actual - expected).abs() <= 2.0e-10 * (1.0 + expected.abs()),
-                "fused contraction[{left},{right}]={actual:.16e} != pairwise \
-                 trace={expected:.16e}"
-            );
-        }
+        .expect("no error")
+        .expect("a contraction");
+    for ((left, right), &found) in contracted.indexed_iter() {
+        let second = family
+            .exact_newton_joint_hessiansecond_directional_derivative(
+                &states,
+                &axis(left),
+                &axis(right),
+            )
+            .expect("no error")
+            .expect("a second derivative");
+        assert_close(&format!("axes {left}, {right}"), found, (&weight * &second).sum());
     }
+    assert_eq!(contracted.dim(), (AXES, AXES));
 }
 
 #[test]
 fn batched_jeffreys_axis_derivatives_match_the_defining_directional_hooks() {
-    let n = 7;
-    let p = 3;
-    let k = 4;
-    let m = k - 1;
-    let dim = m * p;
-    let mut response = Array2::<f64>::zeros((n, k));
-    for row in 0..n {
-        response[[row, (2 * row + 1) % k]] = 1.0;
-    }
-    let design = Arc::new(Array2::<f64>::from_shape_fn((n, p), |(row, column)| {
-        let phase = (row + 2 * column + 1) as f64;
-        phase.sin() + 0.3 * (phase / 2.0).cos()
-    }));
-    let family = MultinomialFamily::new(
-        response,
-        Array1::<f64>::ones(n),
-        k,
-        Arc::clone(&design),
-        Arc::new(vec![PenaltyMatrix::Dense(Array2::<f64>::eye(p))]),
-    )
-    .expect("the multinomial fixture is valid");
-    let states: Vec<ParameterBlockState> = (0..m)
-        .map(|class| {
-            let beta = Array1::<f64>::from_shape_fn(p, |column| {
-                0.13 * (class + 1) as f64 - 0.07 * (column + 1) as f64
-            });
-            let eta = design.dot(&beta);
-            ParameterBlockState { beta, eta }
-        })
-        .collect();
+    let (family, states) = fixture();
     let specs = family.build_block_specs();
-
-    let batched_first = family
+    let fixed = Array1::from_shape_fn(AXES, |j| 0.17 * (j + 1) as f64 - 0.31);
+    let first = family
         .joint_jeffreys_information_directional_derivative_all_axes_with_specs(&states, &specs)
-        .expect("the batched first derivative succeeds")
-        .expect("multinomial exposes batched first derivatives");
-    assert_eq!(batched_first.len(), dim);
-
-    let fixed_direction = Array1::<f64>::from_shape_fn(dim, |axis| 0.17 * (axis + 1) as f64 - 0.31);
-    let batched_second = family
-        .joint_jeffreys_information_second_directional_all_axes_with_specs(
-            &states,
-            &specs,
-            &fixed_direction,
-        )
-        .expect("the batched second derivative succeeds")
-        .expect("multinomial exposes batched second derivatives");
-    assert_eq!(batched_second.len(), dim);
-
-    for axis in 0..dim {
-        let mut unit_axis = Array1::<f64>::zeros(dim);
-        unit_axis[axis] = 1.0;
-        let expected_first = family
-            .joint_jeffreys_information_directional_derivative_with_specs(
-                &states, &specs, &unit_axis,
-            )
-            .expect("the defining first directional derivative succeeds")
-            .expect("multinomial exposes first directional derivatives");
-        let expected_second = family
+        .expect("no error")
+        .expect("first derivatives");
+    let second = family
+        .joint_jeffreys_information_second_directional_all_axes_with_specs(&states, &specs, &fixed)
+        .expect("no error")
+        .expect("second derivatives");
+    assert_eq!([first.len(), second.len()], [AXES; 2]);
+    for (j, (first, second)) in first.iter().zip(&second).enumerate() {
+        let one = family
+            .joint_jeffreys_information_directional_derivative_with_specs(&states, &specs, &axis(j))
+            .expect("no error")
+            .expect("a first derivative");
+        let two = family
             .joint_jeffreys_information_second_directional_derivative_with_specs(
                 &states,
                 &specs,
-                &fixed_direction,
-                &unit_axis,
+                &fixed,
+                &axis(j),
             )
-            .expect("the defining second directional derivative succeeds")
-            .expect("multinomial exposes second directional derivatives");
-
-        for (label, actual, expected) in [
-            ("first", &batched_first[axis], &expected_first),
-            ("second", &batched_second[axis], &expected_second),
-        ] {
-            for (entry, (&actual, &expected)) in actual.iter().zip(expected.iter()).enumerate() {
-                assert!(
-                    (actual - expected).abs() <= 2.0e-10 * (1.0 + expected.abs()),
-                    "batched {label} derivative axis {axis}, entry {entry}: \
-                     {actual:.16e} != defining hook {expected:.16e}"
-                );
+            .expect("no error")
+            .expect("a second derivative");
+        for (what, found, expected) in [("first", first, one), ("second", second, two)] {
+            assert_eq!(found.dim(), expected.dim());
+            for (found, expected) in found.iter().zip(&expected) {
+                assert_close(&format!("{what} derivative, axis {j}"), *found, *expected);
             }
         }
     }

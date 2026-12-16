@@ -94,8 +94,8 @@ pub(crate) use gam_terms::basis::monotone_warp_knots_from_seed;
 /// analytic-gradient optimizer. Its Newton right-hand side and convergence gate
 /// consume `∇Φ`, so the objective has to be `C¹` wherever an event row's moving
 /// index crosses a knot. Which basis order that pins is MEASURED, not derived:
-/// `knot_ladder_2695` drives the production `∇Φ` across such a crossing at
-/// every degree from 3 to 6 and reads the gap at two straddles 100× apart. The
+/// the production `∇Φ` was driven across such a crossing at
+/// every degree from 3 to 6 and the gap read at two straddles 100× apart. The
 /// gap shrinks 99.5× at degree 4 and ≈100× at 5 and 6 (a continuous gradient)
 /// and 1.02× at degree 3 (a step). So the order that must stay continuous is
 /// the third: degree 4 is the first `C¹` degree. The exact outer curvature

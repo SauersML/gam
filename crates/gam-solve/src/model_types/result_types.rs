@@ -2855,7 +2855,7 @@ pub struct FitArtifacts {
     /// dense covariance was not admitted, persisted whole-fit through
     /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
     /// persists through a compact constructor; if it does, the parameter must be
-    /// threaded and `tests/bms_covariance_declined_2718.rs` extended to cover
+    /// threaded and `a_saved_fit_says_why_it_has_no_covariance` extended to cover
     /// that route.** The round-trip test there pins the wire, not the routing,
     /// so it will not catch a new producer on its own.
     #[serde(default)]

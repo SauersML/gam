@@ -39,9 +39,6 @@ fn survival_fit_from_parts_rejects_mismatched_lambda_lengths() {
         weighted_gram: None,
     };
 
-    let result = survival_fit_from_parts(parts);
-    assert!(
-        result.is_err(),
-        "survival_fit_from_parts should reject inconsistent lambda lengths for parameter blocks instead of silently accepting them"
-    );
+    let error = survival_fit_from_parts(parts).expect_err("3 penalties for 2 coefficients");
+    assert!(error.contains("lambdas_threshold has 3 entries"), "{error}");
 }

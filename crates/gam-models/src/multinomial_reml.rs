@@ -7484,7 +7484,7 @@ mod tests {
     /// every choice of reference class — while the legacy reference-anchored
     /// (block-diagonal `Σ_a β_aᵀ S β_a`) penalty genuinely disagrees. This is the
     /// pure-algebra core of the fix; the end-to-end fit invariance is verified by
-    /// `tests/glm/families/multinomial_reference_class_invariant_1587`.
+    /// `tests/glm/families/multinomial.rs`.
     #[test]
     fn centered_penalty_is_reference_class_invariant_1587() {
         let p = 5usize;

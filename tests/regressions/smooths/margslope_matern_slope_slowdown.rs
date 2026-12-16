@@ -23,40 +23,28 @@
 use csv::StringRecord;
 use gam::terms::basis::{CenterStrategy, MaternLengthScale, MaternNu};
 use gam::terms::smooth::{SmoothBasisSpec, TermCollectionSpec};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use gam_math::probability::normal_cdf;
 use std::time::Instant;
 
 const N: usize = 2_500;
 
-use gam::utils::splitmix64;
-
-fn next_unit(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 / (1u64 << 53) as f64
-}
-
-fn next_gauss(state: &mut u64) -> f64 {
-    let u1 = next_unit(state).max(1e-12);
-    let u2 = next_unit(state);
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
+use gam::test_support::rng::TestRng;
 
 fn build_dataset() -> gam::inference::data::EncodedDataset {
     let headers = ["event", "z", "PC1", "PC2"]
         .iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
-    let mut state = 0x9797_2026_0713_0001_u64;
+    let mut rng = TestRng::new(0x9797_2026_0713_0001_u64);
 
     let mut pc1 = Vec::with_capacity(N);
     let mut pc2 = Vec::with_capacity(N);
     let mut z_raw = Vec::with_capacity(N);
     for _ in 0..N {
-        pc1.push(4.0 * next_unit(&mut state) - 2.0);
-        pc2.push(4.0 * next_unit(&mut state) - 2.0);
-        z_raw.push(next_gauss(&mut state));
+        pc1.push(4.0 * rng.unit() - 2.0);
+        pc2.push(4.0 * rng.unit() - 2.0);
+        z_raw.push(rng.normal());
     }
 
     let z_mean = z_raw.iter().sum::<f64>() / N as f64;
@@ -74,7 +62,7 @@ fn build_dataset() -> gam::inference::data::EncodedDataset {
         let slope = -0.55 + 0.16 * pc1[row] - 0.10 * pc2[row];
         let eta = marginal + slope.exp() * z;
         let probability = normal_cdf(eta).clamp(1e-9, 1.0 - 1e-9);
-        let event = u8::from(next_unit(&mut state) < probability);
+        let event = u8::from(rng.unit() < probability);
         rows.push(StringRecord::from(vec![
             event.to_string(),
             z.to_string(),
@@ -136,8 +124,6 @@ fn resolved_auto_matern_scale(
 }
 
 fn fit_issue_case(centers: usize) {
-    init_parallelism();
-
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
