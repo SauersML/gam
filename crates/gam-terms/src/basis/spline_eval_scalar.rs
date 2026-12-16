@@ -628,6 +628,116 @@ pub(crate) fn evaluate_bspline_derivative_scalar_into(
     Ok(())
 }
 
+/// Per-basis M-spline normalization scales `(degree + 1) / (t_{i+d+1} - t_i)`.
+///
+/// The M-spline is the B-spline rescaled so each basis integrates to one over
+/// its support; this factor is the shared normalization used by both the dense
+/// and sparse builders.
+fn mspline_scales(knot_vector: ArrayView1<f64>, degree: usize, num_basis: usize) -> Vec<f64> {
+    let order = (degree + 1) as f64;
+    (0..num_basis)
+        .map(|i| order / (knot_vector[i + degree + 1] - knot_vector[i]))
+        .collect()
+}
+
+pub(crate) fn create_mspline_dense(
+    data: ArrayView1<f64>,
+    knot_vector: ArrayView1<f64>,
+    degree: usize,
+) -> Result<Array2<f64>, BasisError> {
+    validate_knots_for_degree(knot_vector, degree)?;
+    validate_mspline_normalization_spans(knot_vector, degree)?;
+    let num_basis = knot_vector.len() - degree - 1;
+    let mut out = Array2::<f64>::zeros((data.len(), num_basis));
+    let mut scratch = internal::BsplineScratch::new(degree);
+    let support = degree + 1;
+    let mut local = vec![0.0; support];
+    let left = knot_vector[degree];
+    let right = knot_vector[num_basis];
+    let scales = mspline_scales(knot_vector, degree, num_basis);
+
+    for (row_i, &x) in data.iter().enumerate() {
+        if x < left || x > right {
+            continue;
+        }
+        let start = internal::evaluate_splines_sparse_into(
+            x,
+            degree,
+            knot_vector,
+            &mut local,
+            &mut scratch,
+        );
+        for (offset, &b) in local.iter().enumerate() {
+            let j = start + offset;
+            if j < num_basis {
+                out[[row_i, j]] = b * scales[j];
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn create_mspline_sparse(
+    data: ArrayView1<f64>,
+    knot_vector: ArrayView1<f64>,
+    degree: usize,
+) -> Result<SparseColMat<usize, f64>, BasisError> {
+    validate_knots_for_degree(knot_vector, degree)?;
+    validate_mspline_normalization_spans(knot_vector, degree)?;
+    let nrows = data.len();
+    let ncols = knot_vector.len() - degree - 1;
+    let mut scratch = internal::BsplineScratch::new(degree);
+    let support = degree + 1;
+    let mut local = vec![0.0; support];
+    let left = knot_vector[degree];
+    let right = knot_vector[ncols];
+    let scales = mspline_scales(knot_vector, degree, ncols);
+
+    let mut triplets: Vec<Triplet<usize, usize, f64>> =
+        Vec::with_capacity(nrows.saturating_mul(support));
+    for (row_i, &x) in data.iter().enumerate() {
+        if x < left || x > right {
+            continue;
+        }
+        let start = internal::evaluate_splines_sparse_into(
+            x,
+            degree,
+            knot_vector,
+            &mut local,
+            &mut scratch,
+        );
+        for (offset, &b) in local.iter().enumerate() {
+            let col = start + offset;
+            if col >= ncols {
+                continue;
+            }
+            let v = b * scales[col];
+            if v.abs() > 0.0 {
+                triplets.push(Triplet::new(row_i, col, v));
+            }
+        }
+    }
+
+    SparseColMat::try_new_from_triplets(nrows, ncols, &triplets)
+        .map_err(|e| BasisError::SparseCreation(format!("{e:?}")))
+}
+
+pub(crate) fn validate_mspline_normalization_spans(
+    knot_vector: ArrayView1<f64>,
+    degree: usize,
+) -> Result<(), BasisError> {
+    let num_basis = knot_vector.len().saturating_sub(degree + 1);
+    for i in 0..num_basis {
+        let span = knot_vector[i + degree + 1] - knot_vector[i];
+        if span <= 0.0 {
+            crate::bail_invalid_basis!(
+                "invalid M-spline normalization span at i={i}: t[i+degree+1]-t[i]={span:.3e} must be > 0"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn create_ispline_dense(
     data: ArrayView1<f64>,
     knot_vector: ArrayView1<f64>,

@@ -91,6 +91,8 @@ pub enum HmcError {
     /// Inverse-link state does not match the requested likelihood family in
     /// the joint (β, ρ) sampler.
     LinkMismatch { reason: String },
+    /// Likelihood family is not implemented in the current sampling path.
+    UnsupportedFamily { reason: String },
     /// Sampling produced no usable output (empty kept set, non-finite
     /// summary statistic, etc.).
     SamplingFailed { reason: String },
@@ -125,6 +127,7 @@ impl fmt::Display for HmcError {
             | HmcError::DimensionMismatch { reason }
             | HmcError::FirthUnsupported { reason }
             | HmcError::LinkMismatch { reason }
+            | HmcError::UnsupportedFamily { reason }
             | HmcError::SamplingFailed { reason } => f.write_str(reason),
         }
     }

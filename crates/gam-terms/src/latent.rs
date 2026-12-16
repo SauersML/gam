@@ -62,12 +62,13 @@
 //! a caller-supplied reference configuration via `½ μ ‖t − reference‖²` with a
 //! REML-selectable `μ`, fixing the gauge without an auxiliary signal `u`.
 
+use crate::basis::{BasisError, RadialScalarKind};
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place, cholesky_solve_matrix};
 use gam_problem::LatentRetractionRegistry;
 use gam_problem::riemannian_retraction::RetractionKind;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{AnalyticPenaltyRegistry, IsometryEvaluationOrder, PenaltyTier};
 use ndarray::s;
@@ -974,6 +975,43 @@ impl LatentIdMode {
     }
 }
 
+/// Carrier for the `∂Φ/∂t` chain-rule input, dispatched on basis kind by
+/// `LatentCoordValues::design_gradient_wrt_t_dispatch`.
+///
+/// * [`InputLocationDerivative::Radial`] is the *radial-kernel* path: the
+///   caller supplies the radial kernel family together with the center
+///   coordinates, and the chain rule
+///   `∂Φ/∂t = q(r) · (t − c)` is applied internally. This covers every
+///   isotropic radial basis — Duchon (any nullspace order), Matérn (every
+///   supported half-integer ν), and anything else whose pointwise
+///   gradient is radial. Helpers:
+///   [`crate::basis::duchon_radial_first_derivative_nd`],
+///   [`crate::basis::matern_radial_first_derivative_nd`].
+/// * [`InputLocationDerivative::Jet`] is the *pre-computed jet* path: the
+///   caller has already assembled a closed-form `(N, K, d)` tensor for a
+///   basis whose chain rule is not a simple radial scalar times a unit
+///   vector. Sphere kernels carry the tangent-direction times `K'(cos γ)`;
+///   periodic-cyclic B-splines carry the closed-form cardinal derivative;
+///   tensor-product B-splines carry the product-rule mix. Helpers:
+///   [`crate::basis::sphere_first_derivative_nd`],
+///   [`crate::basis::periodic_bspline_first_derivative_nd`],
+///   [`crate::basis::bspline_tensor_first_derivative`].
+///
+/// The dispatch is an enum rather than a trait because each path's
+/// arguments differ structurally (radial bases reuse scalar radial kernels shared with
+/// the kernel-shape chain machinery; jet bases ship the full tensor). All chain rules
+/// are analytic and closed-form; no autodiff, no finite differences.
+pub enum InputLocationDerivative<'a> {
+    /// Radial-kernel chain rule. The chain rule `(t − c)/r` is reconstructed
+    /// internally from the finite `q = φ'(r)/r` scalar and the center coordinates.
+    Radial {
+        centers: ArrayView2<'a, f64>,
+        radial_kind: &'a RadialScalarKind,
+    },
+    /// Pre-computed analytic `(n_obs, n_centers, latent_dim)` jet.
+    Jet(ArrayView3<'a, f64>),
+}
+
 /// Per-row latent coordinates `t ∈ ℝ^{N × d}` stored as a flat
 /// row-major `Array1<f64>` of length `n_obs * latent_dim`.
 ///
@@ -1252,6 +1290,97 @@ impl LatentCoordValues {
                 .project_point(self.values.slice(ndarray::s![start..end]));
             for a in 0..self.latent_dim {
                 self.values[start + a] = projected[a];
+            }
+        }
+    }
+
+    /// Compute `∂Φ/∂t` for a radial-kernel design Φ — the original
+    /// Duchon/Matérn path. See [`Self::design_gradient_wrt_t_dispatch`] for
+    /// the basis-agnostic dispatch entry point.
+    ///
+    /// `centers` is `(n_centers, d)`.
+    /// Returns a `(n_obs, n_centers, d)` jet whose `(n, k, a)` entry is
+    /// `∂Φ_{n,k} / ∂t_{n,a} = q(r_{n,k}) · (t_{n,a} − c_{k,a})`.
+    ///
+    /// At `r = 0` the unit vector `(t − c)/r` is undefined; the radial scalar
+    /// path therefore asks the kernel for the finite `q` limit and surfaces
+    /// `BasisError::DegenerateAtCollision` when that limit does not exist.
+    pub(crate) fn design_gradient_wrt_t(
+        &self,
+        centers: ArrayView2<'_, f64>,
+        radial_kind: &RadialScalarKind,
+    ) -> Result<Array3<f64>, BasisError> {
+        let n_obs = self.n_obs;
+        let d = self.latent_dim;
+        let n_centers = centers.nrows();
+        if centers.ncols() != d {
+            crate::bail_dim_basis!(
+                "LatentCoordValues::design_gradient_wrt_t center dimension mismatch: centers have {} cols but latent_dim is {}",
+                centers.ncols(),
+                d
+            );
+        }
+        let mut jet = Array3::<f64>::zeros((n_obs, n_centers, d));
+        for n in 0..n_obs {
+            let t_n = self.row(n);
+            for k in 0..n_centers {
+                let mut r2 = 0.0_f64;
+                for a in 0..d {
+                    let delta = t_n[a] - centers[[k, a]];
+                    r2 += delta * delta;
+                }
+                let r = r2.sqrt();
+                let (_, q, _) = radial_kind.eval_design_triplet(r)?;
+                if q == 0.0 {
+                    continue;
+                }
+                for a in 0..d {
+                    jet[[n, k, a]] = q * (t_n[a] - centers[[k, a]]);
+                }
+            }
+        }
+        Ok(jet)
+    }
+
+    /// Compute `∂Φ/∂t` for an arbitrary supported basis kind, by dispatching
+    /// to the right closed-form chain rule.
+    ///
+    /// All radial-kernel bases (Duchon, Matérn) reduce to the same
+    /// `q(r) · (t − c)` chain that `design_gradient_wrt_t` already implements.
+    /// Non-radial bases (sphere, periodic-cyclic B-spline, tensor
+    /// B-spline) carry their own analytic `(N, K, d)` jet — the caller
+    /// pre-builds that jet using the matching `*_first_derivative_nd` helper
+    /// in [`crate::basis`] and passes it in via
+    /// [`InputLocationDerivative::Jet`].
+    ///
+    /// This is the single entry point the outer optimizer should call; it
+    /// stays in lock-step with the kernel-parameter chain rule that
+    /// `SpatialLogKappaCoords` uses (re-pointed at the first kernel argument
+    /// rather than at kernel anisotropy).
+    pub(crate) fn design_gradient_wrt_t_dispatch(
+        &self,
+        input: InputLocationDerivative<'_>,
+    ) -> Result<Array3<f64>, BasisError> {
+        match input {
+            InputLocationDerivative::Radial {
+                centers,
+                radial_kind,
+            } => self.design_gradient_wrt_t(centers, radial_kind),
+            InputLocationDerivative::Jet(jet) => {
+                if jet.shape() != [self.n_obs, jet.shape()[1], self.latent_dim] {
+                    crate::bail_dim_basis!(
+                        "LatentCoordValues::design_gradient_wrt_t_dispatch jet shape {:?} does not match latent shape ({}, {}, {})",
+                        jet.shape(),
+                        self.n_obs,
+                        jet.shape()[1],
+                        self.latent_dim
+                    );
+                }
+                // The non-radial helpers already produce a (N, K, d) tensor
+                // in the layout downstream contraction consumes. Return a copy
+                // so the caller owns the data and is decoupled from the source
+                // array's lifetime.
+                Ok(jet.to_owned())
             }
         }
     }

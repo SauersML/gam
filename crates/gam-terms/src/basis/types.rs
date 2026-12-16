@@ -84,7 +84,9 @@ pub enum BasisFamily {
     /// Standard B-splines.
     #[default]
     BSpline,
-    /// I-splines: integrated M-splines `((k+1)/(t_{i+k+1}-t_i)) B_i`, by right-cumulative
+    /// M-splines: normalized B-splines, M_i = ((k+1)/(t_{i+k+1}-t_i)) B_i.
+    MSpline,
+    /// I-splines: integrated M-splines, implemented by right-cumulative
     /// sums of B-splines at degree k+1.
     ISpline,
 }

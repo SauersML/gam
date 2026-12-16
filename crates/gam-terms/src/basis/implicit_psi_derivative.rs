@@ -708,11 +708,14 @@ impl LatentCoordDesignDerivative {
                 centers.ncols()
             );
         }
-        let jet = sphere_first_derivative_nd(
+        let raw_jet = sphere_first_derivative_nd(
             latent.as_matrix().view(),
             centers.view(),
             penalty_order,
             true,
+        )?;
+        let jet = latent.design_gradient_wrt_t_dispatch(
+            crate::latent::InputLocationDerivative::Jet(raw_jet.view()),
         )?;
         Self::from_jet(latent, jet, ident_transform)
     }
@@ -724,11 +727,14 @@ impl LatentCoordDesignDerivative {
         num_basis: usize,
         ident_transform: Option<Array2<f64>>,
     ) -> Result<Self, BasisError> {
-        let jet = periodic_bspline_first_derivative_nd(
+        let raw_jet = periodic_bspline_first_derivative_nd(
             latent.as_matrix().view(),
             data_range,
             degree,
             num_basis,
+        )?;
+        let jet = latent.design_gradient_wrt_t_dispatch(
+            crate::latent::InputLocationDerivative::Jet(raw_jet.view()),
         )?;
         Self::from_jet(latent, jet, ident_transform)
     }
@@ -743,8 +749,11 @@ impl LatentCoordDesignDerivative {
             .iter()
             .map(|knots| knots.view())
             .collect::<Vec<_>>();
-        let jet =
+        let raw_jet =
             bspline_tensor_first_derivative(latent.as_matrix().view(), &knot_views, &degrees)?;
+        let jet = latent.design_gradient_wrt_t_dispatch(
+            crate::latent::InputLocationDerivative::Jet(raw_jet.view()),
+        )?;
         Self::from_jet(latent, jet, ident_transform)
     }
 
