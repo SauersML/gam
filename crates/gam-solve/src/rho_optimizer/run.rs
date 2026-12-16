@@ -4111,11 +4111,12 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     // coordinate band or refuses it on the same, rather than on a number the
     // criterion has contradicted.
     //
-    // A certified point takes the Newton steps it still has (`settle_the_mint`).
+    // A certified point takes the Newton steps it still has (`settle_the_mint`), except the
+    // parent's own, which a resumed fit keeps bit by bit (#3002).
     let certified = decrement_decided.as_ref().and_then(|(decision, _)| match &decision.verdict {
-        opt::DecrementVerdict::Certified(evidence) => {
-            (evidence.lambda_sq > evidence.band_f).then_some(evidence)
-        }
+        opt::DecrementVerdict::Certified(evidence) => (evidence.lambda_sq > evidence.band_f
+            && !config.initial_rho_is_prior_terminal_certificate)
+            .then_some(evidence),
         _ => None,
     });
     let mut probes_ran = false;
