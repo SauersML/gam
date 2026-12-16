@@ -1753,7 +1753,7 @@ pub(crate) fn compute_smoothing_correction(
     let sensitivity = match h_trans.cholesky(faer::Side::Lower) {
         Ok(factor) => {
             h_chol = factor;
-            crate::sensitivity::FitSensitivity::from_faer_cholesky(&h_chol, n_coeffs_trans)
+            crate::sensitivity::FitSensitivity::from_faer_cholesky(&h_chol)
         }
         Err(cholesky_error) => {
             match super::identified_hessian::IdentifiedHessianInverse::from_dense(

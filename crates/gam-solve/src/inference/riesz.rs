@@ -111,7 +111,7 @@ pub fn debias_with_dense_hessian(
             "Riesz representer requires SPD penalized Hessian: {err}"
         ))
     })?;
-    let sensitivity = FitSensitivity::from_faer_cholesky(&factor, p);
+    let sensitivity = FitSensitivity::from_faer_cholesky(&factor);
     debias_with_sensitivity(input, &sensitivity)
 }
 
