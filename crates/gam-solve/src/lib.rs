@@ -1,5 +1,4 @@
 pub mod active_set;
-pub mod arrow_schur;
 pub mod constrained_gaussian_reml;
 pub mod constrained_posterior;
 pub mod cone_reduction;

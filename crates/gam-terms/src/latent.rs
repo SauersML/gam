@@ -312,9 +312,7 @@ impl LatentManifold {
         matches!(self, Self::Euclidean)
     }
 
-    /// Whether the Euclidean→Riemannian geometry transform applied by
-    /// `crate::solver::arrow_schur::ArrowSchurSystem::apply_riemannian_latent_geometry`
-    /// is the **identity** on the per-row gradient, `H_tt`, and `H_tβ` blocks
+    /// Whether the Euclidean→Riemannian geometry transform is the **identity** on the per-row gradient, `H_tt`, and `H_tβ` blocks
     /// for *every* coordinate `t` on this chart.
     ///
     /// This is the exact condition under which a coupled Gauss-Newton block
@@ -1990,7 +1988,7 @@ mod tests {
     /// cross-block coupling decision on `is_euclidean()` instead of this
     /// predicate dropped the cross-block on the flat `Circle` chart, leaving a
     /// block-diagonal Hessian whose joint Newton step never reached KKT
-    /// stationarity — the arrow-Schur proximal ridge then saturated at 1e15
+    /// stationarity — the proximal ridge then saturated at 1e15
     /// (issue #795, regression of #681). We pin the predicate AND its grounding
     /// invariant: on `Circle` the geometry transform really is the identity, so
     /// coherence is preserved; on `Sphere` / `Interval` it is not.
