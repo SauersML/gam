@@ -265,7 +265,6 @@ where
         sas_link: effective_sas_link,
         optimize_sas: opts.optimize_sas,
         compute_inference: opts.compute_inference,
-        skip_rho_posterior_inference: opts.skip_rho_posterior_inference,
         max_iter: opts.max_iter,
         tol: opts.tol,
         nullspace_dims,

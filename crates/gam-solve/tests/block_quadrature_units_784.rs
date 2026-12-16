@@ -250,7 +250,6 @@ fn block_quadrature_remainder_has_no_quadratic_term_at_the_mode_784() {
         sas_link: None,
         optimize_sas: false,
         compute_inference: true,
-        skip_rho_posterior_inference: false,
         max_iter: 300,
         tol: 1.0e-12,
         nullspace_dims: vec![2, 2],
