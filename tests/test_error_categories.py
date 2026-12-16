@@ -155,19 +155,6 @@ def test_every_call_on_new_rows_reports_a_missing_column_as_a_schema_mismatch():
     assert raised == dict.fromkeys(calls, gamfit.errors.SchemaMismatchError)
 
 
-def test_an_unfinished_solve_is_a_convergence_error():
-    rng = np.random.RandomState(7)
-    n = 30
-    t = np.sort(rng.uniform(-1.0, 1.0, n))
-    y = np.c_[np.sin(2.0 * t), t**2, np.cos(1.5 * t)]
-    # Without iterations the solve ends at its start.
-    with pytest.raises(gamfit.errors.ConvergenceError) as caught:
-        gamfit.reml.gaussian_reml_optimize_latent(
-            y, np.linspace(-1.0, 1.0, 16)[:, None], t=t[:, None], max_iter=0
-        )
-    assert caught.value.category == "convergence"
-
-
 def test_an_unfitted_estimator_raises_not_fitted_error():
     pytest.importorskip("sklearn")
     from gamfit.sklearn import GAMRegressor

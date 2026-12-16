@@ -60,7 +60,6 @@ __all__ = [
     "gaussian_reml_fit_blocks",
     "gaussian_reml_fit_blocks_orthogonal",
     "gaussian_reml_fit_constrained",
-    "gaussian_reml_optimize_latent",
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
     "generative_replicates",
@@ -354,8 +353,6 @@ def gaussian_reml_fit_blocks(designs: Sequence[ArrayLike], penalties: Sequence[A
 def gaussian_reml_fit_blocks_orthogonal(designs: Sequence[ArrayLike], penalties: Sequence[ArrayLike], y: ArrayLike, weights: ArrayLike | None = ..., init_lambdas: ArrayLike | None = ...) -> dict[Any, Any]: ...
 
 def gaussian_reml_fit_constrained(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, a_inequality: ArrayLike, b_inequality: ArrayLike, weights: ArrayLike | None = ...) -> dict[Any, Any]: ...
-
-def gaussian_reml_optimize_latent(y: ArrayLike, centers: ArrayLike, t: ArrayLike | None = ..., m: int = ..., manifold: str = ..., weights: ArrayLike | None = ..., aux_u: ArrayLike | None = ..., aux_strength: float | None = ..., dim_selection_log_precision: ArrayLike | None = ..., max_iter: int = ..., grad_tol: float = ..., stationarity_reference: float | None = ...) -> dict[Any, Any]: ...
 
 def gaussian_weighted_ridge(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, weights: ArrayLike, ridge_lambda: float) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
 

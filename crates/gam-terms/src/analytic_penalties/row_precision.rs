@@ -11,7 +11,7 @@ use gam_problem::{LOG_STRENGTH_MAX, LOG_STRENGTH_MIN, checked_exp_log_strength};
 /// `ρ`-dependent Gaussian precision normalizer when `μ` is learnable. Callers
 /// pass one positive-definite precision matrix per row. This is not the iVAE
 /// conditional-mean gauge `½ μ ||t - h(u)||²`; use
-/// [`crate::latent::AuxPrior`] for the projection-residual gauge.
+/// [`IvaeRidgeMeanGauge`] for the projection-residual gauge.
 #[derive(Debug, Clone)]
 pub struct RowPrecisionPriorPenalty {
     pub lambda_per_row: Array3<f64>,

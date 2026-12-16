@@ -231,7 +231,6 @@ Everything else lives in a public submodule, imported on first access
       show_root_heading: true
       heading_level: 3
 
-::: gamfit.reml.gaussian_reml_optimize_latent
     options:
       show_root_heading: true
       heading_level: 3

@@ -47,7 +47,6 @@ pub mod fit_notes;
 pub mod grid_spline_2d;
 pub mod inference;
 mod isotropic_scale;
-pub mod latent;
 pub mod penalty_spec;
 mod removed_spellings;
 pub mod smooth;

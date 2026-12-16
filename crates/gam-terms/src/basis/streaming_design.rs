@@ -51,9 +51,6 @@ impl RadialScalarKind {
     /// ∂²Φ/∂t_a∂t_b  = q · δ_ab + t · (t − c)_a (t − c)_b
     /// ```
     ///
-    /// Re-pointing the existing ψ-derivative machinery at the first kernel
-    /// argument t (see `crate::basis::input_loc_derivatives`).
-    ///
     /// Returns `true` iff both `q = φ'(r)/r` and `t = (φ''(r) − q)/r²` have
     /// finite limits as `r → 0+` for this kernel. When this returns `false`
     /// the design-row gradient/Hessian at a center collision (`r = 0`) is not

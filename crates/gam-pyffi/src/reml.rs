@@ -5,8 +5,6 @@
 //! fit; its `backward` maps gradients of the outputs to gradients of the inputs.
 
 use crate::*;
-use gam::families::latent_outer::{LatentGaussianReml, LatentOptimizeError, LatentSpace};
-use gam::geometry::RiemannianTrustRegion;
 use gam::linalg::utils::{
     gaussian_weighted_ridge as weighted_ridge, gaussian_weighted_ridge_batch as weighted_ridge_batch,
 };
@@ -22,7 +20,6 @@ use gam::solver::gaussian_reml::{
 };
 use gam::solver::pirls::LinearInequalityConstraints;
 use gam::solver::segmented_gaussian_reml::{Gate, SegmentCotangents, SegmentedGaussianReml};
-use gam::terms::latent::{AuxPrior, ValidatedDimSelectionPrecisions};
 use numpy::ToPyArray;
 
 fn optional_vector(values: Option<Numbers>, name: &str) -> PyResult<Option<Array1<f64>>> {
@@ -622,105 +619,5 @@ pub(crate) fn gaussian_reml_fit_blocks_orthogonal<'py>(
     out.set_item("fitted", fit.fitted.into_pyarray(py))?;
     out.set_item("reml_score", fit.reml_score)?;
     out.set_item("edf", fit.edf.into_pyarray(py))?;
-    Ok(out)
-}
-
-/// See `gamfit.reml.gaussian_reml_optimize_latent`.
-#[pyfunction(signature = (
-    y,
-    centers,
-    t = None,
-    m = 2,
-    manifold = "euclidean",
-    weights = None,
-    aux_u = None,
-    aux_strength = None,
-    dim_selection_log_precision = None,
-    max_iter = 200,
-    grad_tol = 1.0e-8,
-    stationarity_reference = None,
-))]
-pub(crate) fn gaussian_reml_optimize_latent<'py>(
-    py: Python<'py>,
-    y: Numbers,
-    centers: Numbers,
-    t: Option<Numbers>,
-    m: usize,
-    manifold: &str,
-    weights: Option<Numbers>,
-    aux_u: Option<Numbers>,
-    aux_strength: Option<f64>,
-    dim_selection_log_precision: Option<Numbers>,
-    max_iter: usize,
-    grad_tol: f64,
-    stationarity_reference: Option<f64>,
-) -> PyResult<Bound<'py, PyDict>> {
-    if !(grad_tol.is_finite() && grad_tol > 0.0) {
-        return Err(py_value_error(format!(
-            "grad_tol must be finite and positive; got {grad_tol}"
-        )));
-    }
-    let (y, centers) = (y.matrix("y")?, centers.matrix("centers")?);
-    let dim = centers.ncols();
-    let space = LatentSpace::from_name(manifold, dim).map_err(estimation_error_to_pyerr)?;
-    let weights = optional_vector(weights, "weights")?;
-    let aux = optional_matrix(aux_u, "aux_u")?.map(|u| AuxPrior {
-        u,
-        strength: aux_strength,
-    });
-    let dim_selection = optional_vector(dim_selection_log_precision, "dim_selection_log_precision")?
-        .map(|log| ValidatedDimSelectionPrecisions::new(log.view(), dim))
-        .transpose()
-        .map_err(py_value_error)?;
-    let start = optional_matrix(t, "t")?;
-    let trust_region = RiemannianTrustRegion {
-        max_iter,
-        grad_tol,
-        ..RiemannianTrustRegion::default()
-    };
-    let outcome = py.detach_on_pool(move || {
-        let mut problem = LatentGaussianReml::new(y, centers, m, space)?;
-        problem.weights = weights;
-        problem.aux = aux;
-        problem.dim_selection = dim_selection;
-        problem.optimize(start, &trust_region, stationarity_reference)
-    });
-    let optimum = match outcome {
-        Ok(optimum) => optimum,
-        Err(LatentOptimizeError::Estimation(error)) => {
-            return Err(estimation_error_to_pyerr(error));
-        }
-        Err(LatentOptimizeError::NotStationary {
-            stationarity,
-            reml_score,
-            checkpoint,
-        }) => {
-            let error = ConvergenceError::new_err(format!(
-                "the latent is not stationary: its scaled gradient is {:.6e} after {} of {max_iter} \
-                 iterations, above grad_tol {:.6e}. There is no fit away from a stationary point; \
-                 go on from this exception's `checkpoint_t` and `grad_t_norm_init`, passed as `t` \
-                 and `stationarity_reference`, or raise grad_tol",
-                stationarity.scaled, stationarity.iterations, stationarity.tolerance,
-            ));
-            return Err(with_attributes(error, |value| {
-                value.setattr("variant", "LatentOptimizeError::NotStationary")?;
-                value.setattr("category", gam::FailureCategory::Convergence.label())?;
-                value.setattr("grad_t_norm", stationarity.gradient_norm)?;
-                value.setattr("grad_t_norm_init", stationarity.reference)?;
-                value.setattr("grad_t_norm_scaled", stationarity.scaled)?;
-                value.setattr("reml_score", reml_score)?;
-                value.setattr("checkpoint_t", checkpoint.into_pyarray(value.py()))
-            }));
-        }
-    };
-    let out = PyDict::new(py);
-    set_fit_items(&out, &optimum.fit)?;
-    out.set_item("t", optimum.t.into_pyarray(py))?;
-    if let Some(strength) = optimum.aux_strength {
-        out.set_item("aux_strength", strength.mu)?;
-    }
-    out.set_item("grad_t_norm", optimum.stationarity.gradient_norm)?;
-    out.set_item("grad_t_norm_init", optimum.stationarity.reference)?;
-    out.set_item("grad_t_norm_scaled", optimum.stationarity.scaled)?;
     Ok(out)
 }

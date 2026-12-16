@@ -55,7 +55,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_constrained, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_blocks, module)?)?;
     module.add_function(wrap_pyfunction!(reml::gaussian_reml_fit_blocks_orthogonal, module)?)?;
-    module.add_function(wrap_pyfunction!(reml::gaussian_reml_optimize_latent, module)?)?;
     module.add_class::<reml::GaussianRemlState>()?;
     module.add_class::<reml::BatchedGaussianRemlState>()?;
     module.add_class::<reml::ConstrainedGaussianRemlState>()?;

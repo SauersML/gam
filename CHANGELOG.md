@@ -28,7 +28,7 @@
     their corrected AIC.
   - **REML on arrays.** `gamfit.reml` has one function per problem, on NumPy, torch and JAX arrays,
     and gradients come from the library's own differentiation. The `*_backward`, `*_positions` and
-    `*_latent` functions are gone; `gaussian_reml_optimize_latent` stays.
+    `*_latent` functions are gone.
   - **Response geometry.** `predict(include_tangent=)` is gone; predictions are points of the space.
     Fixed: a fit ignored fourteen options that it cannot use, such as `negative_binomial_theta`; it
     refuses all of them now.
@@ -56,12 +56,13 @@
     `log` lost digits for near points, half of them at a distance of 1e-8; they keep all now.
   - **Families.** The model of a categorical response has the one name `"multinomial"`. The
     spellings `"softmax"`, `"categorical"`, `"categorical-logit"` and `"multinomial-logit"` are gone.
-  - **Latent coordinates.** `fit(latents=, penalties=)`, `LatentCoord` and `gamfit.penalties` are
-    gone. The criterion of such a fit has no minimum: every row has a point of its own, so the
-    points can follow the response until the residual, and with it the estimated scale, is zero.
-    With 60 rows of `tanh(t)` plus noise and the true precision of the prior, the criterion with
-    the prior is 21 at the true points and −745 next to the response. A search that stopped
-    somewhere on the way returned that place as the fit.
+  - **Latent coordinates.** `fit(latents=, penalties=)`, `LatentCoord`, `gamfit.penalties` and
+    `gamfit.reml.gaussian_reml_optimize_latent` are gone. The criterion of such a fit has no
+    minimum: every row has a point of its own, so the points can follow the response until the
+    residual, and with it the estimated scale, is zero. With 60 rows of `tanh(t)` plus noise and
+    the true precision of the prior, the criterion with the prior is 21 at the true points and
+    −745 next to the response. A search that stopped somewhere on the way returned that place as
+    the fit.
   - **Errors.** There is one class per category that the engine and the CLI's exit codes know:
     `FormulaError` (with `ColumnNotFoundError`), `DataError` (with `SchemaMismatchError`),
     `ConvergenceError`, `NotFittedError` and `InternalError`. Thirty finer classes are gone, such as
@@ -191,8 +192,6 @@
   `AffineDesign.matrix` is always its gradient: `eta_gradient` is gone, and with it
   `coefficient_start`, `coefficient_stop` and `coefficient_slice`, which always covered all
   coefficients.
-||||||| 283add4cb3
-  not affected. `AffineDesign.eta_gradient` is now the same array as `matrix` for these fits.
 
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the

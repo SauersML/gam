@@ -6,9 +6,8 @@
 //!
 //!   * [`IsometryPenalty`] — pulls the decoder pullback metric
 //!     `J(t)^T W J(t)` toward a reference metric on the latent manifold. Lives
-//!     on the extension-coordinate tier (specifically on a
-//!     [`crate::latent::LatentCoordValues`] slice). Breaks the
-//!     diffeomorphism gauge so the inner Hessian on `t` is full-rank and the
+//!     on the extension-coordinate tier. Breaks the diffeomorphism
+//!     gauge so the inner Hessian on `t` is full-rank and the
 //!     IFT is well-defined.
 //!   * [`SparsityPenalty`] — smoothed L¹ (`sqrt(x² + ε²)`), Hoyer, or Log
 //!     sparsifier. Applied to a `β` slice (SAE codes) or extension-coordinate
@@ -21,7 +20,7 @@
 //!   * [`ARDPenalty`] — one penalty parameter per latent axis. The marginal
 //!     likelihood's Occam factor sends unused axes' precision to infinity,
 //!     discovering intrinsic dimension only after a separate gauge fix
-//!     (`AuxPrior` or `Isometry`) pins rotations / reparameterisations.
+//!     (`IvaeRidgeMeanGauge` or `Isometry`) pins rotations / reparameterisations.
 //!   * [`TotalVariationPenalty`] — smoothed L¹ on first differences of a
 //!     latent coefficient block. This is coordinatewise/anisotropic TV: each
 //!     latent axis is penalized independently on every edge. Promotes
@@ -36,7 +35,7 @@
 //!   * [`RowPrecisionPriorPenalty`] — zero-mean Gaussian row-precision
 //!     prior on latent rows. This fixed-precomputed variant accepts one
 //!     precision matrix per row. It is not an iVAE conditional-mean gauge;
-//!     use [`crate::latent::AuxPrior`] for the projection residual.
+//!     use [`IvaeRidgeMeanGauge`] for the projection residual.
 //!   * [`IvaeRidgeMeanGauge`] — iVAE-style conditional-mean gauge fixing:
 //!     penalizes the component of the latent field not explained by auxiliary
 //!     covariates via the ridge projection `U(UᵀU + εI)⁻¹Uᵀ`.

@@ -41,7 +41,6 @@ mod duchon_thinplate;
 mod fixed;
 mod fixed_duchon;
 mod implicit_psi_derivative;
-pub mod input_loc_derivatives;
 pub mod ispline_boundary;
 pub mod ispline_ramp;
 mod internal;
