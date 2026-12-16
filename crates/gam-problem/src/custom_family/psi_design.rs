@@ -221,26 +221,6 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
         Ok(None)
     }
 
-    /// Exact row-local contractions for
-    /// `trace(F^T · D_beta H[d_j] · F)` over many coefficient directions.
-    ///
-    /// Workspaces that own the current row cache can implement this to avoid
-    /// rebuilding row contexts or materializing each `D_beta H[d_j]` as a
-    /// coefficient-space operator when the caller only needs its projected
-    /// trace against the fixed logdet factor `F`.
-    fn projected_directional_derivative_traces(
-        &self,
-        factor: &Array2<f64>,
-        directions: &Array2<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(
-            factor.nrows(),
-            directions.nrows(),
-            "projected directional derivative traces require shared coefficient dimension"
-        );
-        Ok(None)
-    }
-
     /// Differentiate the coefficient Hessian along `d_beta_flat`.
     ///
     /// The direction must match the flattened coefficient dimension. Returns

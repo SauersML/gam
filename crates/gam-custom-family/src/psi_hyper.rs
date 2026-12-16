@@ -3,30 +3,6 @@
 
 use super::*;
 
-/// A family's batched outer-gradient terms must carry one entry per outer hyperparameter
-/// (ρ then ψ) in each of their three vectors. A length that disagrees is a family bug, not a
-/// decline, so it is reported rather than silently replaced by the generic path.
-fn batched_outer_gradient_terms_match(
-    batch: &BatchedOuterGradientTerms,
-    expected: usize,
-) -> Result<(), CustomFamilyError> {
-    let lengths = [
-        batch.objective_theta.len(),
-        batch.trace_h_inv_hdot.len(),
-        batch.trace_s_pinv_sdot.len(),
-    ];
-    if lengths.iter().any(|&len| len != expected) {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "batched outer gradient terms: objective_theta/trace_h_inv_hdot/trace_s_pinv_sdot \
-                 lengths {}/{}/{} disagree with the {expected} outer hyperparameters",
-                lengths[0], lengths[1], lengths[2],
-            ),
-        });
-    }
-    Ok(())
-}
-
 pub(crate) fn evaluate_custom_family_hyper_internal<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -230,62 +206,14 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         }
         None => None,
     };
-    // A family that contracts every gradient trace in one pass over its rows supplies the
-    // whole gradient, where it differentiates the same objective: no prior on ρ, no
-    // Jeffreys curvature, and a mode at its own KKT tolerance. Its terms are the envelope's;
-    // the correction `−gᵀq + ½qᵀḢq` for a residual `r = Hq` left at the mode belongs to the
-    // evaluator below, and `‖H⁻¹‖` can make it large.
-    let at_kkt_tolerance = inner.kkt_residual.as_ref().is_none_or(|residual| {
-        residual
-            .residual_tol()
-            .is_some_and(|tol| residual.as_array().iter().all(|entry| entry.abs() <= tol))
-    });
-    let batched_gradient = if eval_mode != EvalMode::ValueOnly
-        && matches!(rho_prior, gam_problem::RhoPrior::Flat)
-        && at_kkt_tolerance
-        && jeffreys.is_none()
-    {
-        family
-            .batched_outer_gradient_terms(
-                &mode.states,
-                specs,
-                hyper_layout.as_ref(),
-                rho_current,
-                options,
-                mode.workspace.clone(),
-            )?
-            .map(|batch| {
-                batched_outer_gradient_terms_match(&batch, rho_dim + psi_dim)?;
-                let mut gradient = batch.objective_theta;
-                gradient.scaled_add(0.5, &batch.trace_h_inv_hdot);
-                gradient.scaled_add(-0.5, &batch.trace_s_pinv_sdot);
-                Ok::<_, CustomFamilyError>(gradient)
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    // Beside a batched gradient only the value, or the Hessian, is left to assemble.
-    let assembly_mode = if batched_gradient.is_some() && eval_mode == EvalMode::ValueAndGradient {
-        EvalMode::ValueOnly
-    } else {
-        eval_mode
-    };
-    mode.warm_up(assembly_mode)?;
-    // The batched gradient contracts its traces through the family's smooth pseudo-logdet, so the
-    // value beside it takes the same convention; the projected generalized determinant (#752)
-    // belongs to the evaluator's own gradient.
-    let project_hessian_logdet = batched_gradient.is_none();
+    mode.warm_up(eval_mode)?;
     // Decided before the derivative order is looked at, so value screening and derivative
     // assembly price one criterion (gam#2930).
-    let completion_priced = criterion_is_projected(
-        &inner,
-        project_hessian_logdet,
-        family.pseudo_logdet_mode(),
-    ) && jeffreys
-        .as_ref()
-        .is_some_and(OuterJeffreys::completion_is_differentiable);
-    let ext_bundle = if psi_dim > 0 && assembly_mode != EvalMode::ValueOnly {
+    let completion_priced = criterion_is_projected(&inner, family.pseudo_logdet_mode())
+        && jeffreys
+            .as_ref()
+            .is_some_and(OuterJeffreys::completion_is_differentiable);
+    let ext_bundle = if psi_dim > 0 && eval_mode != EvalMode::ValueOnly {
         Some(PsiCalculus::coordinates(
             family,
             &mode.states,
@@ -297,7 +225,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                 .as_ref()
                 .map(|jeffreys| &jeffreys.calculus),
             completion_priced,
-            assembly_mode,
+            eval_mode,
         )?)
     } else {
         None
@@ -311,17 +239,13 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         mode.likelihood,
         drifts,
         specs,
-        project_hessian_logdet,
-        assembly_mode,
+        eval_mode,
         options,
         rho_prior,
         family.pseudo_logdet_mode(),
         ext_bundle,
         jeffreys.map(|jeffreys| jeffreys.into_criterion(completion_priced)),
     )?;
-    if let Some(gradient) = batched_gradient {
-        result.gradient = gradient;
-    }
     result.hyper_values = hyper_layout.values().clone();
     Ok(result)
 }

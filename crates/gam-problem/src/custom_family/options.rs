@@ -2,9 +2,7 @@
 //! outer-derivative policy + order selection, coefficient cost models, and the
 //! argument-validation asserts shared by the solver entry points.
 
-use crate::custom_family::psi_design::{
-    CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
-};
+use crate::custom_family::psi_design::CustomFamilyHyperLayout;
 use crate::{ParameterBlockSpec, ParameterBlockState};
 use ndarray::Array1;
 use std::ops::Range;
@@ -17,7 +15,7 @@ pub use crate::ExactOuterDerivativeOrder;
 // undamped score equation.
 pub use crate::validate_blockspec_consistency;
 
-/// Precondition check for the family capability hooks (e.g. `batched_outer_gradient_terms`).
+/// Precondition check for the family capability hooks.
 ///
 /// These hooks operate on whatever block geometry the caller has assembled and
 /// must validate the *consistency* of the specs they are handed — never the
@@ -201,32 +199,6 @@ pub(crate) fn assert_hyper_layout_matches_specs(
         specs.len(),
         "{context}: hyper-layout/spec block count mismatch"
     );
-}
-
-pub(crate) fn assert_rho_matches_specs(
-    rho: &Array1<f64>,
-    specs: &[ParameterBlockSpec],
-    context: &str,
-) {
-    let expected = specs.iter().map(|spec| spec.penalties.len()).sum::<usize>();
-    assert_eq!(
-        rho.len(),
-        expected,
-        "{context}: rho length does not match penalty count"
-    );
-}
-
-pub(crate) fn validate_hessian_workspace_ready(
-    hessian_workspace: &Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
-    context: &str,
-    eval_mode: crate::EvalMode,
-) -> Result<(), String> {
-    if let Some(workspace) = hessian_workspace.as_ref() {
-        workspace
-            .warm_up_outer_caches_for_mode(eval_mode)
-            .map_err(|err| format!("{context}: failed to warm Hessian workspace caches: {err}"))?;
-    }
-    Ok(())
 }
 
 /// Realized outer-derivative policy: the family's capability, wrapped for the

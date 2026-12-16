@@ -363,7 +363,6 @@ pub(crate) struct CustomOuterState {
     /// The last coefficient solve of this search that did not converge. Nothing clears it: a
     /// search that ends without a certificate names it even after later finite trials (#2943).
     pub(crate) last_inner_refusal: Option<CustomFamilyError>,
-    pub(crate) outer_derivative_pilot: Option<OuterDerivativePilotSchedule>,
     /// Raised by the optimizer to leave a stall that the history of modes caused (#2349).
     pub(crate) force_cold_signal: Arc<AtomicBool>,
     /// Set by the first such signal. Every later evaluation then starts cold, the terminal one
@@ -468,7 +467,6 @@ impl CustomOuterState {
             terminal_mode: None,
             last_error: None,
             last_inner_refusal: None,
-            outer_derivative_pilot: None,
             force_cold_signal,
             force_cold_latched: false,
             accepted_step_signal,
@@ -599,36 +597,6 @@ impl CustomOuterState {
             self.last_inner_refusal = Some(refusal.clone());
         }
         self.last_error = Some(refusal);
-    }
-
-    pub(crate) fn with_outer_derivative_pilot(
-        mut self,
-        schedule: Option<OuterDerivativePilotSchedule>,
-    ) -> Self {
-        self.outer_derivative_pilot = schedule;
-        self
-    }
-
-    pub(crate) fn begin_exact_polish(&mut self) -> bool {
-        let transitioned = self
-            .outer_derivative_pilot
-            .as_ref()
-            .is_some_and(OuterDerivativePilotSchedule::enter_exact_phase);
-        if transitioned {
-            // The pilot's modes belong to the sampled measure. Its last one is a start only,
-            // and what the other starts reached there says nothing about the exact likelihood.
-            if let Some(mode) = self.warm_cache.as_mut() {
-                mode.agreement = None;
-            }
-            self.reset_warm_cache = self.warm_cache.clone();
-            self.terminal_mode = None;
-            self.last_error = None;
-            self.walk_endpoints.clear();
-            self.walk_iterate = None;
-            self.published = None;
-            self.pending_first_order_mode = None;
-        }
-        transitioned
     }
 
     pub(crate) fn reset(&mut self) {

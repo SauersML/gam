@@ -573,7 +573,7 @@ fn quadratic_outer(
     blocks: &[(Vec<Array2<f64>>, usize)],
     rho: &Array1<f64>,
     beta: &Array1<f64>,
-    project_hessian_logdet: bool,
+    pseudo_logdet_mode: PseudoLogdetMode,
 ) -> OuterObjectiveEvalResult {
     let (mut specs, mut states, mut per_block) = (Vec::new(), Vec::new(), Vec::new());
     let (mut start, mut first) = (0, 0);
@@ -606,11 +606,10 @@ fn quadratic_outer(
         LikelihoodCurvature::unscaled(h.clone()),
         curvature_without_drift(),
         &specs,
-        project_hessian_logdet,
         EvalMode::ValueAndGradient,
         &options,
         gam_problem::RhoPrior::Flat,
-        PseudoLogdetMode::Smooth,
+        pseudo_logdet_mode,
         None,
         None,
     )
@@ -681,9 +680,11 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         for strength in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
             let rho = array![strength];
             let exact = quadratic_outer_gradient(&h, &blocks, &rho, &beta, &[2.0])[0];
-            for (projected, tolerance) in [(true, 1e-12), (false, 1e-8)] {
+            for (mode, tolerance) in
+                [(PseudoLogdetMode::Smooth, 1e-12), (PseudoLogdetMode::HardPseudo, 1e-8)]
+            {
                 assert_relative_eq!(
-                    quadratic_outer(&h, &blocks, &rho, &beta, projected).gradient[0],
+                    quadratic_outer(&h, &blocks, &rho, &beta, mode).gradient[0],
                     exact,
                     epsilon = tolerance,
                     max_relative = tolerance
@@ -701,8 +702,8 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
 pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
     let blocks = [(vec![array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]]], 1)];
     let h = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
-    let evaluated =
-        quadratic_outer(&h, &blocks, &array![0.0], &array![1.0, -1.0, 3.0], true);
+    let beta = array![1.0, -1.0, 3.0];
+    let evaluated = quadratic_outer(&h, &blocks, &array![0.0], &beta, PseudoLogdetMode::Smooth);
     assert!(evaluated.objective.is_finite());
     assert_relative_eq!(
         evaluated.gradient[0],
@@ -739,7 +740,7 @@ pub(crate) fn large_scale_multiblock_outer_gradient_is_the_closed_form() {
     // The two penalties of one block share its rank of 10 in the ratio of their scales.
     let exact =
         quadratic_outer_gradient(&h, &blocks, &rho, &beta, &[8.0, 10.0 / 1.7, 7.0 / 1.7, 10.0]);
-    let gradient = quadratic_outer(&h, &blocks, &rho, &beta, true).gradient;
+    let gradient = quadratic_outer(&h, &blocks, &rho, &beta, PseudoLogdetMode::Smooth).gradient;
     assert_eq!(gradient.len(), exact.len());
     for (evaluated, exact) in gradient.iter().zip(&exact) {
         assert_relative_eq!(evaluated, exact, epsilon = 1e-10, max_relative = 1e-10);

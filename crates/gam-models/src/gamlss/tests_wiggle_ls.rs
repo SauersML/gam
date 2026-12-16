@@ -492,19 +492,10 @@ pub(crate) fn binomial_location_scale_generative_matches_coremu() {
     }
 }
 
-/// The batched outer-gradient override on `BinomialLocationScaleFamily`
-/// must produce a gradient that agrees with the central finite
-/// difference of the same family's outer cost. This is the strongest
-/// available correctness property: it does not depend on whether the
-/// generic per-coordinate path is reachable in this build, only on the
-/// scale-invariant identity `g_k = (V(ρ + h e_k) − V(ρ − h e_k)) / (2h)`
-/// at converged β̂. Because the unified evaluator already routes
-/// `ValueAndGradient` calls through the batched override (custom_family.rs
-/// at the `batched_outer_gradient_terms` call site), this also pins the
-/// wiring: any future regression that detaches the override from the
-/// dispatcher will trip the FD check via stale (zero) gradients.
+/// The outer gradient of a binomial location-scale fit is the central difference of its cost,
+/// each side at its own converged mode.
 #[test]
-pub(crate) fn binomial_location_scale_batched_gradient_matches_finite_difference() {
+pub(crate) fn binomial_location_scale_outer_gradient_matches_finite_difference() {
     use crate::custom_family::BlockwiseFitOptions;
 
     // 7-row, two-block intercept-only problem with a unit-Identity
@@ -571,8 +562,8 @@ pub(crate) fn binomial_location_scale_batched_gradient_matches_finite_difference
             let rel_err = abs_err / gfd.abs().max(g0[k].abs()).max(1e-12);
             assert!(
                 rel_err < 1e-3 || abs_err < 1e-6,
-                "batched gradient mismatch at coord {k}: \
-                     batched={:.6e}, fd={:.6e}, abs_err={:.3e}, rel_err={:.3e}",
+                "gradient mismatch at coord {k}: \
+                     gradient={:.6e}, fd={:.6e}, abs_err={:.3e}, rel_err={:.3e}",
                 g0[k],
                 gfd,
                 abs_err,
