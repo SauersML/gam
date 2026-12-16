@@ -12,9 +12,9 @@ use crate::inference::model::{
     SchemaColumn,
 };
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView2};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A request to extend a fitted model with one or more new group levels.
 ///
@@ -130,6 +130,85 @@ impl FittedModel {
         self.validate_for_persistence()?;
         self.validate_numeric_finiteness()?;
         Ok(())
+    }
+
+    /// The variance of `η` that the rows of `data` carry beyond that of the coefficients, `None`
+    /// where no row does: what the measure-jet terms cannot know away from their support, and the
+    /// effect of a `group()` level that training never saw. Such a level is a draw `N(0, σ_b²)`
+    /// from the fitted variance between groups, as [`FittedModel::extend_with_group`] has it.
+    ///
+    /// `data` are the raw rows: clipped to the training ranges they no longer show how far out they
+    /// lie. The groups of a model that is not `Standard`, bends its link or obeys inequality
+    /// constraints are left out, because its predictor adds no variance to its law.
+    pub fn extrapolation_variance(
+        &self,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let jets = self.measure_jet_extrapolation_variance(data, col_map)?;
+        let groups = self.unseen_group_variance(data, col_map)?;
+        Ok(match (jets, groups) {
+            (Some(jets), Some(groups)) => Some(jets + groups),
+            (jets, groups) => jets.or(groups),
+        })
+    }
+
+    fn unseen_group_variance(
+        &self,
+        data: ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        let (Some(saved), Some(fit)) = (&self.resolved_termspec, &self.fit_result) else {
+            return Ok(None);
+        };
+        let constrained = fit
+            .geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.constrained_posterior.is_some());
+        if self.predict_model_class() != PredictModelClass::Standard
+            || self.has_link_wiggle()
+            || constrained
+            || !saved.random_effect_terms.iter().any(|term| term.lenient_unseen)
+        {
+            return Ok(None);
+        }
+        let spec = crate::survival::predict::resolve_termspec_for_prediction(
+            &self.resolved_termspec,
+            self.training_headers.as_ref(),
+            col_map,
+            "resolved_termspec",
+        )
+        .map_err(|error| format!("variance of an unseen group: {error}"))?;
+        let mut total: Option<Array1<f64>> = None;
+        for (index, term) in spec.random_effect_terms.iter().enumerate() {
+            let (true, Some(frozen)) = (term.lenient_unseen, &term.frozen_levels) else {
+                continue;
+            };
+            let added = self
+                .deployment_extensions
+                .iter()
+                .filter(|extension| extension.term == term.name)
+                .map(|extension| extension.level_bits);
+            let canonical = |bits: u64| gam_data::canonical_level_bits(f64::from_bits(bits));
+            let known: HashSet<u64> = frozen.iter().copied().chain(added).map(canonical).collect();
+            let unseen: Vec<usize> = data
+                .column(term.feature_col)
+                .iter()
+                .enumerate()
+                .filter(|(_, level)| !known.contains(&gam_data::canonical_level_bits(**level)))
+                .map(|(row, _)| row)
+                .collect();
+            if unseen.is_empty() {
+                continue;
+            }
+            let penalty = spec.random_effect_penalty_index(index);
+            let variance = default_unseen_level_prior_variance(fit, penalty, &term.name)?;
+            let total = total.get_or_insert_with(|| Array1::zeros(data.nrows()));
+            for row in unseen {
+                total[row] += variance;
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -370,11 +449,11 @@ fn default_unseen_level_prior_variance(
         .copied()
         .filter(|lambda| lambda.is_finite() && *lambda > 0.0)
         .ok_or_else(|| {
-            format!("extend_with_group term '{term_name}' has no finite positive prior lambda")
+            format!("group term '{term_name}' has no finite positive prior lambda")
         })?;
     let variance = extension_covariance_scale(fit)? / lambda;
     if !(variance.is_finite() && variance > 0.0) {
-        return Err(format!("extend_with_group term '{term_name}' prior variance is not finite and positive ({variance})"));
+        return Err(format!("group term '{term_name}' has a prior variance that is not finite and positive ({variance})"));
     }
     Ok(variance)
 }

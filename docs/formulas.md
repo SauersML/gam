@@ -248,11 +248,23 @@ They differ in two ways only:
 | --- | --- | --- |
 | `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
 | `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
-| `group(site)` | forced to categorical levels | predicted at the population level (the level effect is 0) |
+| `group(site)` | forced to categorical levels | predicted as a new group, drawn from the fitted distribution of the groups |
 
 So `factor(year)` treats `year` as levels rather than as a slope, and a
 held-out level is a schema mismatch for `+ site` and `factor(site)` but an
 expected new group for `group(site)`.
+
+The effect of such a new group is `N(0, σ_b²)`, with the variance between groups that the fit
+estimated. `linear_predictor_plugin` and `mean_plugin` have the effect 0, the population level. The
+prediction itself is the average over new groups: under a curved link that is not the population
+value, and with 12 % at the population level and groups that differ by a standard deviation of 1.5
+on the logit scale it is 19 %. Standard errors and intervals contain `σ_b²`. They hold for one row
+at a time; two rows of the same new group share its effect.
+
+Not everything has this yet. In the following cases a new group has the effect 0 and its variance
+is **missing** from the mean and the intervals, which are then too narrow for it: location-scale,
+survival, marginal-slope, transformation-normal and multinomial models; fits with a shape
+constraint or a flexible link; `s(x, site, bs="re")`; and draws (`sample`, `sample_replicates`).
 
 `factor()` and `group()` take no options: the penalty
 strength is always estimated, so `factor(site, k=3)` is rejected as an

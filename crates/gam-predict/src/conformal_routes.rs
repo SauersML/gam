@@ -314,7 +314,7 @@ pub fn full_conformal_prediction_columns(
             covariance_mode: fit.published_covariance_mode(),
             observation_interval: false,
             observation_prior_weights: None,
-            extrapolation_variance: None,
+            extrapolation_variance: model.extrapolation_variance(test.data, test.col_map)?,
         },
     )
     .map_err(|err| format!("full conformal point prediction failed: {err}"))?;
@@ -397,6 +397,7 @@ pub fn split_conformal_prediction_columns(
         covariance_mode,
         includeobservation_interval: observation_interval,
         conformal_level: Some(conformal_level),
+        extrapolation_variance: model.extrapolation_variance(test.data, test.col_map)?,
         ..PredictUncertaintyOptions::default()
     };
 
@@ -433,6 +434,8 @@ pub fn split_conformal_prediction_columns(
     let calibration_fold = ConformalCalibrationFold {
         input: cal_input,
         y: cal_y.view(),
+        extrapolation_variance: model
+            .extrapolation_variance(calibration.data, calibration.col_map)?,
     };
     let prediction = predict_full_uncertainty_conformal(
         predictor.as_ref(),
@@ -457,7 +460,7 @@ pub fn split_conformal_prediction_columns(
             covariance_mode,
             observation_interval: false,
             observation_prior_weights: None,
-            extrapolation_variance: None,
+            extrapolation_variance: uncertainty_options.extrapolation_variance.clone(),
         },
     )
     .map_err(|err| format!("conformal point prediction failed: {err}"))?;

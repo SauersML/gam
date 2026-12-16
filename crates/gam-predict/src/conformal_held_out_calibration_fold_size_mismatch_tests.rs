@@ -175,6 +175,7 @@ fn held_out_calibration_fold_of_different_size_is_accepted_and_covers() {
     let calibration = ConformalCalibrationFold {
         input: predict_input_for(&cal_design),
         y: y_cal.view(),
+        extrapolation_variance: None,
     };
 
     // Property 1: a held-out fold of a different size must be ACCEPTED — no

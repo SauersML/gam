@@ -323,6 +323,7 @@ impl PredictableModel for StandardPredictor {
                 input.offset.view(),
                 &backend,
                 &strategy,
+                options.extrapolation_variance.as_ref(),
                 "standard posterior mean",
             )?;
             result.point_covariance_provenance = PointCovarianceProvenance::of_fit(fit);
@@ -345,8 +346,6 @@ impl PredictableModel for StandardPredictor {
                     // moments of μ under the requested covariance's η law (#3140),
                     // so it is adopted as it comes.
                     includeobservation_interval: options.include_observation_interval,
-                    // V∞ §5: the measure-jet extrapolation variance widens the
-                    // band adopted below, never the posterior-mean point above.
                     extrapolation_variance: options.extrapolation_variance.clone(),
                     // The adopted band is a weighted Gaussian's `σ̂²/w_i` band
                     // under a curved link too (#2077, #3957).

@@ -4184,13 +4184,9 @@ fn predict_columns(
     // a requirement and refuses when the fit cannot supply it.
     let covariance_mode = parse_covariance_mode(options.covariance_mode.as_deref())?
         .unwrap_or_else(|| fit.published_covariance_mode());
-    // V∞ §5: price the measure-jet terms' off-support ignorance over the RAW rows;
-    // the predict input above clips the design input to the training ranges.
-    // Only an interval consumes it.
-    let extrapolation_variance = if options.interval.is_some() {
-        model
-            .measure_jet_extrapolation_variance(dataset.values.view(), &col_map)
-            .map_err(String::from)?
+    // Over the raw rows: the predict input above clips its design to the training ranges.
+    let extrapolation_variance = if options.interval.is_some() || uses_posterior_mean {
+        model.extrapolation_variance(dataset.values.view(), &col_map)?
     } else {
         None
     };

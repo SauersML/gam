@@ -1204,10 +1204,8 @@ pub struct PredictionRequest {
     /// `Var(y_i) = σ̂²/w_i` (#2077). `None` is the unweighted case and keeps the
     /// band byte-identical to a pooled scalar `σ̂²`.
     pub observation_prior_weights: Option<Array1<f64>>,
-    /// Per-row η-scale variance the band adds to `Var(η)` (V∞ §5): the priced
-    /// off-support ignorance of the model's measure-jet terms,
-    /// `FittedModel::measure_jet_extrapolation_variance` over the RAW query rows.
-    /// `None` when the model prices none or no interval is requested.
+    /// What each row adds to `Var(η)`, `FittedModel::extrapolation_variance` over the RAW query
+    /// rows. The band and the mean of a curved link read it.
     pub extrapolation_variance: Option<Array1<f64>>,
 }
 
@@ -1367,7 +1365,10 @@ pub fn resolve_prediction_request(
             let prediction = predictor.predict_posterior_mean(
                 input,
                 fit,
-                &PosteriorMeanOptions::point_only(),
+                &PosteriorMeanOptions {
+                    extrapolation_variance: request.extrapolation_variance.clone(),
+                    ..PosteriorMeanOptions::point_only()
+                },
             )?;
             Ok(PredictionColumns {
                 score_derivative: prediction.score_derivative,

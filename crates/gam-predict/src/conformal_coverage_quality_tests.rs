@@ -178,6 +178,7 @@ fn predict_with_conformal(
     let calibration = ConformalCalibrationFold {
         input: predict_input_for(cal_design),
         y: cal_y.view(),
+        extrapolation_variance: None,
     };
 
     predict_full_uncertainty_conformal(
