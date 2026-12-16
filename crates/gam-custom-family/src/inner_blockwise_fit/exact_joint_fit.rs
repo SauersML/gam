@@ -7657,20 +7657,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     ..
                 }) = terminal_convergence_state.as_mut()
                 {
-                    *termination_reason = match (contracting, ray) {
-                        (true, ray) => gam_problem::JointNewtonTerminalReason::SlowGeometricRate {
-                            rate_per_cycle,
-                            window_cycles: LINEAR_RATE_WINDOW,
-                            projected_cycles_to_tolerance: effective_projection_cap,
-                            residual,
-                            residual_tol,
-                            ray: match ray {
-                                DescendingRayReading::Closable(ray) => Some(ray),
-                                DescendingRayReading::Unpenalized { .. }
-                                | DescendingRayReading::NoRay => None,
-                            },
-                        },
-                        (false, DescendingRayReading::Closable(ray)) => {
+                    *termination_reason = match ray {
+                        DescendingRayReading::Closable(ray) => {
                             gam_problem::JointNewtonTerminalReason::StalledOnDescendingRay {
                                 residual,
                                 residual_tol,
@@ -7678,14 +7666,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                                 ray,
                             }
                         }
-                        (
-                            false,
-                            DescendingRayReading::Unpenalized {
-                                likelihood_slope,
-                                penalty_slope,
-                                step_inf,
-                            },
-                        ) => gam_problem::JointNewtonTerminalReason::StalledOnUnpenalizedRay {
+                        DescendingRayReading::Unpenalized {
+                            likelihood_slope,
+                            penalty_slope,
+                            step_inf,
+                        } => gam_problem::JointNewtonTerminalReason::StalledOnUnpenalizedRay {
                             residual,
                             residual_tol,
                             cycles: cycle + 1,
@@ -7693,7 +7678,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                             penalty_slope,
                             step_inf,
                         },
-                        (false, DescendingRayReading::NoRay) => {
+                        DescendingRayReading::NoRay if contracting => {
+                            gam_problem::JointNewtonTerminalReason::SlowGeometricRate {
+                                rate_per_cycle,
+                                window_cycles: LINEAR_RATE_WINDOW,
+                                projected_cycles_to_tolerance: effective_projection_cap,
+                                residual,
+                                residual_tol,
+                            }
+                        }
+                        DescendingRayReading::NoRay => {
                             gam_problem::JointNewtonTerminalReason::ResidualNotContracting {
                                 rate_per_cycle,
                                 window_cycles: LINEAR_RATE_WINDOW,
