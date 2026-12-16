@@ -1684,17 +1684,10 @@ impl CustomOuterState {
         specs: &[ParameterBlockSpec],
         beta: &Array1<f64>,
     ) -> Result<gam_solve::rho_optimizer::SeedOutcome, EstimationError> {
-        // A seed β whose length disagrees with this fit's per-block
-        // coefficient widths is NOT an error: the outer warm-start cache
-        // looks up a *row-relaxed* prefix (`cache_seed_key`), so two folds
-        // of the same model share an ρ-dim and transfer ρ, but their
-        // realized basis ranks — hence the flattened inner β length — are
-        // row-population dependent and legitimately differ across folds
-        // (the LOSO p=37-vs-p=85 case). Cross-length β transfer is the job
-        // of the gauge-projected `FitArtifact` channel, which re-expresses
-        // the parent's raw β into this fold's reduced subspace. Here we
-        // simply decline the incompatible β and let the (already-installed)
-        // ρ seed stand — a ρ-only resume, never a full cold start.
+        // A seed β whose length disagrees with this fit's per-block coefficient
+        // widths is not an error: the realized basis ranks depend on the rows, so
+        // a prior fit's β may have another length. Decline it and let the
+        // already-installed ρ seed stand.
         let expected = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
         if beta.len() != expected {
             return Ok(gam_solve::rho_optimizer::SeedOutcome::Incompatible);
@@ -1864,10 +1857,6 @@ pub(crate) fn outer_eval_result_into_joint_hyper_owned_result(
             psi_scores,
         },
     }
-}
-
-pub(crate) struct OwnedDenseHessianOperator {
-    pub(crate) matrix: Array2<f64>,
 }
 
 #[cfg(test)]

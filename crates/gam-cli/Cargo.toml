@@ -12,7 +12,6 @@ path = "src/main.rs"
 [dependencies]
 gam = { path = "../.." }
 gam-build-identity = { path = "../gam-build-identity" }
-gam-data = { path = "../gam-data" }
 gam-problem = { path = "../gam-problem" }
 gam-predict = { path = "../gam-predict" }
 gam-runtime = { path = "../gam-runtime" }
@@ -27,6 +26,7 @@ serde_json = "1.0.149"
 thiserror = "2.0.18"
 
 [dev-dependencies]
+gam-data = { path = "../gam-data" }
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 # The binary's `#[cfg(test)] mod cli_tests` pulls in the shared CLI test suite
 # (tests/src_modules/misc/cli_tests.rs) by `#[path]` (see src/main.rs). That
@@ -45,5 +45,5 @@ tempfile = "3.27.0"
 gam-test-support = { path = "../gam-test-support" }
 gam-math = { path = "../gam-math" }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

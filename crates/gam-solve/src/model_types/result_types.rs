@@ -12,8 +12,6 @@ use gam_problem::{
     MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
 };
 
-pub use gam_problem::ExecutionPath;
-
 pub fn dispersion_from_likelihood(
     likelihood: &GlmLikelihoodSpec,
     profiled_gaussian_standard_deviation: Option<f64>,
@@ -564,19 +562,6 @@ impl OuterStationarityCertificate {
             Self::AnalyticGradient { rung, .. }
             | Self::FixedPoint { rung, .. }
             | Self::AsymptoteRail { rung, .. } => rung,
-        }
-    }
-
-    /// A stable label for which stationarity equation certified this point.
-    ///
-    /// Each variant has its own label, so an `AsymptoteRail` certificate is
-    /// never reported as an analytic gradient in the evidence map a reader
-    /// consults to find out which route ran.
-    pub(crate) fn kind_label(&self) -> &'static str {
-        match self {
-            Self::AnalyticGradient { .. } => "analytic_gradient",
-            Self::FixedPoint { .. } => "fixed_point",
-            Self::AsymptoteRail { .. } => "asymptote_rail",
         }
     }
 
@@ -1435,10 +1420,6 @@ pub struct FitOptions {
     /// Prior on the smoothing parameters, added to the criterion. `Flat` leaves
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
-    /// Explicit cross-process warm-start capability. `None` is disk-silent;
-    /// `Some` carries one lazy/opened caller-configured store through every
-    /// standard REML owner.
-    pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// Where the search starts, one entry per penalty block, when an earlier fit
     /// of the same terms left it: `ln(λ/c)`, `c` the scale the block's penalty was
     /// normalized by. That is the strength of the penalty itself, which a nested
@@ -1462,7 +1443,6 @@ impl Default for FitOptions {
             linear_constraints: None,
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
-            persistent_warm_start_store: None,
             start_log_strengths: None,
         }
     }
@@ -3062,7 +3042,6 @@ impl FitConvergenceEvidence {
             // there is no step comparison to report either.
             step: FitStationarityEvidence::NoComparison,
             rho_checkpoint: parts.log_lambdas.to_vec(),
-            resume_token: None,
         }
     }
 
@@ -4288,10 +4267,6 @@ fn standard_errors_of_published_covariance(covariance: &Array2<f64>) -> Array1<f
 /// weights; a survival transformation fit passes the entry time, the exit time, the event code
 /// and the weights. [`gam_linalg::matrix::array2_bits_fingerprint`] absorbs the column and row
 /// counts before any value, so identities over different column sets never collide.
-///
-/// This is not the warm-start key of `fit_survival_transformation_model`, which also absorbs
-/// the design, the offsets, the penalty blocks and `ρ`: two models of one dataset share this
-/// identity and must not share that key.
 pub fn training_response_fingerprint(columns: &[ndarray::ArrayView1<'_, f64>]) -> u64 {
     // One matrix over every column, with each column's own length absorbed as
     // the matrix's first row. A fit's columns have one length, and a view that

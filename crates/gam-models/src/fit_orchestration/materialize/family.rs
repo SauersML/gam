@@ -648,15 +648,10 @@ pub fn scalar_family_from_name(
             // `LikelihoodSpec` (one `ResponseFamily` × one
             // `InverseLink`) that this entry point produces.
             //
-            // The principled coefficient-space solver lives in
-            // `crate::multinomial::fit_penalized_multinomial`,
-            // which routes the canonical
-            // `MultinomialLogitLikelihood: VectorLikelihood` through
-            // `gam_solve::pirls::dense_block_xtwx` in output-major
-            // coefficient ordering. The table fit entry points (CLI
-            // `fit`, Python `fit_table`) route these names there via
-            // `is_multinomial_family_name` before reaching this scalar
-            // resolver.
+            // `crate::multinomial::fit_penalized_multinomial_formula` fits it.
+            // The table fit entry points (CLI `fit`, Python `fit_table`) send
+            // these names there via `is_multinomial_family_name` before they
+            // reach this scalar resolver.
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
                     "family '{name}' is a vector-response family; fit it \

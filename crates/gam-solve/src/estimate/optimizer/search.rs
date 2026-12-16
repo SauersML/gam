@@ -97,13 +97,7 @@ impl SearchProblem<'_> {
         {
             problem = problem.with_initial_curvature(rho.clone(), hessian.clone());
         }
-        let mut first = problem
-            .clone()
-            .with_initial_rho(self.start_rho(state, restart)?);
-        // The on-disk iterate belongs to this search, not to the face's.
-        if let Some(session) = state.outer_cache_session() {
-            first = first.with_cache_session(session);
-        }
+        let first = problem.clone().with_initial_rho(self.start_rho(state, restart)?);
         let certified = run_over_rho(state, &first, analytic_hessian, corrected)?;
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
@@ -155,12 +149,9 @@ impl SearchProblem<'_> {
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let k = self.domain.lower.len();
         let problem = self.outer_problem(state, Some(shape));
-        let mut first = problem
+        let first = problem
             .clone()
             .with_initial_rho(joint(&self.start_rho(state, None)?, shape.start()));
-        if let Some(session) = state.outer_cache_session() {
-            first = first.with_cache_session(session);
-        }
         let certified = self.run_over_rho_and_shape(state, &first, shape)?;
         if k == 0 {
             return Ok((certified, None));
@@ -469,15 +460,14 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
 /// load-bearing, and was wrong, is WHERE ψ got captured.
 ///
 /// Capturing ψ at the first inner solve that happened to converge made the
-/// criterion a function of the search path: a warm-start cache chooses which
+/// criterion a function of the search path: a donated start chooses which
 /// solve that is, and one Beta fit reported REML −6.382e2 cold and −7.408e2 warm.
 ///
 /// So ψ is defined by a computation that depends on nothing but
 /// `(data, model spec)`: solve P-IRLS at the symmetric reference ρ = 0 (every
 /// λ = 1 — the same order-invariant reference point `canonical_rho_keys` uses to
-/// label ρ-coordinates) on a state that has no warm start attached and no
-/// persistent session open, and let the ordinary capture path freeze ψ at THAT
-/// solve's converged η. If the reference point's inner solve does not converge,
+/// label ρ-coordinates) on a state that has no warm start attached, and let
+/// the ordinary capture path freeze ψ at THAT solve's converged η. If the reference point's inner solve does not converge,
 /// the caller's full-length heuristic ρ (clamped into the design's
 /// resolvability envelope) is the one other anchor tried, so the anchor stays a
 /// pure function of the problem in every branch.
@@ -488,20 +478,10 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
 /// letting the search start from it keeps both a cold and a warm run entering the
 /// search from the same predictor — and it is the same β the ρ = 0 reference solve
 /// used to leave there before this function existed, so the cold path is
-/// unchanged. It does mean `load_persistent_warm_start_once` finds an occupied
-/// slot and skips its restore, which is the point: that restore would hand the
-/// warm run a different starting β and a different set of adaptive LM/tolerance
-/// signals. Nothing is lost — the cached β still reaches the inner solve at the
-/// cached ρ through `OuterConfig::initial_inner_seed`, which installs it at
-/// exactly the outer coordinate that owns it.
+/// unchanged.
 ///
-/// The on-disk session must not be active while this computation runs (the inner
-/// solve would reload the cached β mid-anchor), so a direct call on an attached
-/// state is refused. The design-moving evaluator satisfies this precondition
-/// with `RemlState::without_persistent_warm_start_store`; the standard evaluator
-/// calls before attaching persistence. The ρ-keyed eval/P-IRLS memos are kept:
-/// they cache a deterministic computation at a ρ the caller is about to evaluate
-/// again.
+/// The ρ-keyed eval/P-IRLS memos are kept: they cache a deterministic
+/// computation at a ρ the caller is about to evaluate again.
 ///
 /// Negative-Binomial θ is not handled here: it is searched with ρ
 /// ([`ShapeSearch::NegativeBinomial`]).
@@ -533,14 +513,6 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     };
     if k == 0 || frozen.load(Ordering::Relaxed) != 0 {
         return Ok(());
-    }
-    if reml_state.persistent_warm_start_store().is_some() {
-        crate::bail_invalid_estim!(
-            "the {family} λ-search freeze must be anchored before the persistent warm-start \
-             layer is attached, or while it is scoped off (#2363/#2426); with the on-disk \
-             session open the anchor solve would reload the cached β and the outer criterion \
-             would again depend on cache state"
-        );
     }
     // The anchor must see the same starting predictor on every machine, so an
     // externally supplied seed is not admissible input to it.
@@ -722,7 +694,6 @@ mod certified_shape_tests {
             linear_constraints: None,
             firth_bias_reduction: None,
             rho_prior: Default::default(),
-            persistent_warm_start_store: None,
         };
         let fit = optimize_external_designwith_heuristic_log_lambdas(
             y.view(),

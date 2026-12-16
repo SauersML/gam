@@ -81,9 +81,9 @@ const Z_90: f64 = 1.644_853_626_951_472_2;
 /// (`= nu/(nu−2) = 3`) so the unit-variance rescale `√((nu−2)/nu)` is well
 /// defined and the conformal set stays finite and efficient.
 fn draw_heteroscedastic(n: usize, base_sd: f64, rng: &mut StdRng) -> (Array1<f64>, Array1<f64>) {
-    let unit = Normal::new(0.0, 1.0).unwrap();
+    let unit = Normal::new(0.0, 1.0).expect("valid distribution");
     let nu = 3.0_f64;
-    let t = StudentT::new(nu).unwrap();
+    let t = StudentT::new(nu).expect("valid distribution");
     // Rescale the raw t (variance nu/(nu−2)) to unit variance so `base_sd` is the
     // true noise SD; the misspecification is tail shape rather than a simple
     // variance mismatch.

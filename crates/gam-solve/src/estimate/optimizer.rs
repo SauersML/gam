@@ -160,9 +160,6 @@ pub(crate) fn optimize_external_design_with_specs(
         start_curvature.as_ref(),
         &canonical,
     );
-    if let Some(store) = opts.persistent_warm_start_store.clone() {
-        state.attach_persistent_warm_start_store(store);
-    }
     // The anchor's mode is not where the search starts.
     state.setwarm_start_original_beta(None);
     let search = SearchProblem {

@@ -5109,9 +5109,6 @@ fn try_exact_joint_latent_coord_optimization(
                 .hyper_dirs()
                 .map_err(EstimationError::InvalidInput)?;
             let design_revision = Some(self.cache.design_revision());
-            let registry_for_key = self.cache.analytic_penalties();
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
             let mut eval = evaluate_joint_reml_outer_eval_at_theta(
                 &mut self.evaluator,
                 self.cache.design(),
@@ -5123,7 +5120,7 @@ fn try_exact_joint_latent_coord_optimization(
                 design_revision,
             )?;
             let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
-            if let Some(registry) = registry_for_key {
+            if let Some(registry) = self.cache.analytic_penalties() {
                 add_analytic_penalty_objective_to_eval(
                     theta,
                     self.rho_dim,
@@ -5150,11 +5147,10 @@ fn try_exact_joint_latent_coord_optimization(
             self.cache
                 .ensure_theta(theta)
                 .map_err(EstimationError::InvalidInput)?;
-            let registry_for_key = self.cache.analytic_penalties();
             let latent = self.cache.latent().map_err(EstimationError::InvalidInput)?;
             if latent_joint_criterion_has_driver_terms(
                 latent.id_mode(),
-                registry_for_key.is_some(),
+                self.cache.analytic_penalties().is_some(),
             ) {
                 // The outer problem disables the fixed point for this
                 // criterion (see `latent_joint_criterion_has_driver_terms`),
@@ -5169,8 +5165,6 @@ fn try_exact_joint_latent_coord_optimization(
                 .cache
                 .hyper_dirs()
                 .map_err(EstimationError::InvalidInput)?;
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
             evaluate_joint_reml_efs_at_theta(
                 &mut self.evaluator,
                 self.cache.design(),
@@ -5190,9 +5184,6 @@ fn try_exact_joint_latent_coord_optimization(
                 return f64::INFINITY;
             }
             let design_revision = Some(self.cache.design_revision());
-            let registry_for_key = self.cache.analytic_penalties();
-            self.evaluator
-                .set_analytic_penalty_registry(registry_for_key.as_deref());
             let result = {
                 let design = self.cache.design();
                 self.evaluator.evaluate_cost_only(
@@ -5263,24 +5254,6 @@ fn try_exact_joint_latent_coord_optimization(
             "latent-coordinate-joint",
         )?,
     };
-    let registry_for_key = ctx.cache.analytic_penalties();
-    ctx.evaluator
-        .set_analytic_penalty_registry(registry_for_key.as_deref());
-    ctx.evaluator
-        .set_persistent_latent_values_fingerprint(latent.values.id_mode());
-    if let Some(cached_t) = ctx
-        .evaluator
-        .load_persistent_latent_values(latent.values.n_obs(), latent.values.latent_dim())
-    {
-        let cached_t: Array2<f64> = cached_t;
-        for (dst, src) in theta0
-            .slice_mut(s![rho_dim..rho_dim + latent_flat_dim])
-            .iter_mut()
-            .zip(cached_t.iter())
-        {
-            *dst = *src;
-        }
-    }
     let (auxiliary_lower, auxiliary_upper) = latent_joint_auxiliary_domain(
         theta0.slice(s![rho_dim..]),
         latent_flat_dim,
@@ -5397,8 +5370,6 @@ fn try_exact_joint_latent_coord_optimization(
         family,
         options,
     )?;
-    ctx.evaluator
-        .store_persistent_latent_values(&fitted.as_matrix());
     // The search's own value is in the units the evaluator fits the response in.
     ctx.cache
         .ensure_theta(&theta_star)

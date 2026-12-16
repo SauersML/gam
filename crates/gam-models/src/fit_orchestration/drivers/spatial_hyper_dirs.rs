@@ -691,8 +691,7 @@ fn latent_id_objective_contribution(
             // as the reconstruction term and REML balances the two channels.
             // The head coefficients occupy `head.n_coeffs(d)` direct-hyper slots
             // starting at `cursor`; their gradient drives the β-tier update and
-            // the head's latent-code gradient flows into the `t` block (the
-            // arrow-Schur cross-channel coupling).
+            // the head's latent-code gradient flows into the `t` block.
             let n_coeffs = head.n_coeffs(latent_dim);
             if cursor + n_coeffs > theta.len() {
                 crate::bail_invalid_estim!(

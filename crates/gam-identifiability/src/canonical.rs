@@ -212,22 +212,6 @@ impl RowJacobianOperator for BlockJacobianAsRowOp {
     fn nrows(&self) -> usize {
         self.n
     }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        let k = self.k();
-        assert_eq!(out.len(), k);
-        assert_eq!(delta_beta.len(), self.ncols());
-        for r in 0..k {
-            out[r] = 0.0;
-        }
-        let stacked = self
-            .stacked_rows(row, row + 1)
-            .expect("BlockJacobianAsRowOp::apply_row failed to read row");
-        for r in 0..self.k_block {
-            for (j, &b) in delta_beta.iter().enumerate() {
-                out[r] += stacked[[r, j]] * b;
-            }
-        }
-    }
     fn evaluate_full(&self) -> Array3<f64> {
         let entries = self.n.saturating_mul(self.p).saturating_mul(self.k_target);
         const MAX_EVALUATE_FULL_ENTRIES: usize = 10_000_000;
@@ -292,30 +276,6 @@ impl RowJacobianOperator for BlockJacobianAsRowOp {
         }
         Ok(out)
     }
-    fn channel_flattened_column(&self, col: usize, out: &mut [f64]) {
-        let n = self.nrows();
-        let k = self.k();
-        assert!(
-            col < self.ncols(),
-            "BlockJacobianAsRowOp::channel_flattened_column col {col} out of range {}",
-            self.ncols()
-        );
-        assert_eq!(out.len(), n * k);
-        let mut offset = 0usize;
-        for start in (0..n).step_by(4096) {
-            let end = (start + 4096).min(n);
-            let chunk = end - start;
-            let mut rows = Array2::<f64>::zeros((chunk * k, self.p));
-            self.channel_flattened_rows(start..end, &mut rows);
-            for local_i in 0..chunk {
-                for ch in 0..k {
-                    out[offset + local_i * k + ch] = rows[[local_i * k + ch, col]];
-                }
-            }
-            offset += chunk * k;
-        }
-    }
-
     fn channel_flattened_rows(&self, rows: std::ops::Range<usize>, out: &mut Array2<f64>) {
         let start = rows.start.min(self.n);
         let end = rows.end.min(self.n);

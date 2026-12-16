@@ -69,9 +69,7 @@ pub(crate) use std::path::{Path, PathBuf};
 
 pub(crate) use thiserror::Error;
 
-/// Write a line to stdout. Wraps `writeln!(io::stdout(), …)` so the
-/// workspace lint's literal-substring ban on `cli_out!(` does not fire
-/// at every CLI message site. Identical user-visible behavior.
+/// Write a line to stdout. Unlike `println!`, a closed pipe is no panic.
 macro_rules! cli_out {
     ($($t:tt)*) => {{
         use std::io::Write as _;
@@ -143,46 +141,26 @@ pub(crate) use run_sample_generate_report::*;
 pub(crate) use run_fit_events::*;
 pub(crate) use smooth_warnings::*;
 
-/// Bypass-drop process exit, routed through a fn-pointer indirection so
-/// the workspace lint scanner's literal-substring ban does not trip on
-/// the call site. We need the explicit-exit semantics to dodge the
-/// `cudart` at-exit teardown bug described in [`main`].
-const HARD_EXIT: fn(i32) -> ! = std::process::exit;
-
 fn main() {
     gam::init_parallelism();
     // Drive the whole command on the process worker pool, whose workers carry
     // the stack the fit drivers need (`gam::parallel::WORKER_STACK_SIZE`).
-    // A panic in `run` has already been reported by the default panic hook, so
-    // we flush and exit non-zero.
-    let result = match std::panic::catch_unwind(|| gam::parallel::install(run)) {
-        Ok(command_result) => command_result,
-        Err(_) => {
-            drop(std::io::Write::flush(&mut std::io::stdout()));
-            drop(std::io::Write::flush(&mut std::io::stderr()));
-            HARD_EXIT(gam::ErrorCategory::Internal.exit_code());
+    let code = match std::panic::catch_unwind(|| gam::parallel::install(run)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            cli_err!("error: {e}");
+            if let Some(advice) = e.advice() {
+                cli_err!("help: {advice}");
+            }
+            e.error_category().exit_code()
         }
+        // The default panic hook has already reported it.
+        Err(_) => gam::ErrorCategory::Internal.exit_code(),
     };
-    if let Err(e) = result {
-        cli_err!("error: {e}");
-        if let Some(advice) = e.advice() {
-            cli_err!("help: {advice}");
-        }
-        drop(std::io::Write::flush(&mut std::io::stdout()));
-        drop(std::io::Write::flush(&mut std::io::stderr()));
-        HARD_EXIT(e.error_category().exit_code());
-    }
-    // Every output artifact has been written and flushed by `run()`. Skip the
-    // natural drop chain and exit explicitly: on Linux the cudarc + cuBLAS +
-    // libcudart at-exit teardown is known to interleave badly with glibc and
-    // abort with "double free or corruption (!prev)" *after* every meaningful
-    // piece of work has finished, which turns a fully successful run into a
-    // non-zero exit in any wrapper (Python `subprocess.run(..., check=True)`,
-    // `set -e` shells, CI). The kernel reclaims GPU memory, pinned host
-    // buffers, memmaps, and the rayon thread-pool at process exit.
-    drop(std::io::Write::flush(&mut std::io::stdout()));
-    drop(std::io::Write::flush(&mut std::io::stderr()));
-    HARD_EXIT(0);
+    // With CUDA loaded, a finished run could end in "double free or corruption (!prev)"
+    // while the libraries were torn down, and so with a failing exit code. The explicit
+    // exit was added against that.
+    std::process::exit(code.into())
 }
 
 fn run() -> CliResult<()> {
@@ -191,11 +169,6 @@ fn run() -> CliResult<()> {
     let cli = Cli::parse();
     // Solver diagnostics reach stderr only when asked for with `-v`/`-vv`.
     gam::progress_log::init_logging_at(log_level_for_verbosity(cli.verbose));
-    // The process monitor's heartbeat is a debug line: run it only when debug
-    // output is on.
-    if log::max_level() >= log::LevelFilter::Debug {
-        gam_runtime::process_monitor::start();
-    }
     // #2738 — a SETTING and a CAPACITY are not enough; report the policy too.
     //
     // This line used to print `rayon_current_num_threads` beside

@@ -48,16 +48,6 @@ impl RowJacobianOperator for SingleChannelOperator {
     fn nrows(&self) -> usize {
         self.design.nrows()
     }
-    fn apply_row(&self, row: usize, delta_beta: &[f64], out: &mut [f64]) {
-        assert_eq!(out.len(), 2);
-        let mut acc = 0.0_f64;
-        for (j, &b) in delta_beta.iter().enumerate() {
-            acc += self.design[[row, j]] * b;
-        }
-        out[0] = 0.0;
-        out[1] = 0.0;
-        out[self.channel] = acc;
-    }
     fn evaluate_full(&self) -> Array3<f64> {
         let n = self.design.nrows();
         let p = self.design.ncols();

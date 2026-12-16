@@ -2122,59 +2122,6 @@ pub(crate) fn projected_factor_cache_oversize_entry_is_cached_unconditionally() 
     assert_eq!(cache.len(), 1);
 }
 
-pub(crate) struct SentinelHessianOperator {
-    pub(crate) matrix: Array2<f64>,
-}
-
-impl gam_problem::HessianOperator for SentinelHessianOperator {
-    fn dim(&self) -> usize {
-        self.matrix.nrows()
-    }
-
-    fn apply_into(
-        &self,
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), opt::ObjectiveEvalError> {
-        out.assign(&self.matrix.dot(v));
-        Ok(())
-    }
-
-    fn materialization(&self) -> opt::HessianMaterialization {
-        opt::HessianMaterialization::Explicit
-    }
-
-    fn materialize_dense(&self) -> Result<Array2<f64>, opt::ObjectiveEvalError> {
-        Ok(self.matrix.clone())
-    }
-}
-
-pub(crate) struct FamilyOperatorOnlyDerivatives {
-    pub(crate) op: Arc<dyn gam_problem::HessianOperator>,
-}
-
-impl HessianDerivativeProvider for FamilyOperatorOnlyDerivatives {
-    fn hessian_derivative_correction(
-        &self,
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(None)
-    }
-
-    fn has_corrections(&self) -> bool {
-        false
-    }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        None
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        Some(Arc::clone(&self.op))
-    }
-}
-
 /// Helper: the inflated-`penalty_logdet` sentinel `InnerSolution` shared by
 /// the envelope-tripwire regression tests. They differ only in the
 /// dispersion handling and whether a projected KKT residual is attached.
@@ -2183,12 +2130,6 @@ pub(crate) fn build_sentinel_tripwire_solution(
     kkt_residual: Option<ProjectedKktResidual>,
 ) -> InnerSolution<'static> {
     let hop = Arc::new(DenseSpectralOperator::from_symmetric(&Array2::eye(2)).unwrap());
-    let family_operator = Arc::new(SentinelHessianOperator {
-        matrix: array![[42.0]],
-    });
-    let deriv_provider = FamilyOperatorOnlyDerivatives {
-        op: family_operator,
-    };
 
     InnerSolution {
         cone_normalizer: None,
@@ -2203,7 +2144,7 @@ pub(crate) fn build_sentinel_tripwire_solution(
             first: array![1.0e20],
             second: Some(array![[0.0]]),
         },
-        deriv_provider: Box::new(deriv_provider),
+        deriv_provider: Box::new(GaussianDerivatives),
         firth: None,
         hessian_logdet_correction: 0.0,
         penalty_subspace_trace: None,
@@ -2261,65 +2202,6 @@ pub(crate) fn dense_and_materialized_outer_hessian(
         gam_problem::HessianOperator::apply_mat(&operator, Array2::eye(operator.dim()).view())
             .unwrap();
     (dense, operator, materialized)
-}
-
-#[test]
-pub(crate) fn value_gradient_hessian_prefers_family_supplied_outer_operator() {
-    let hop = Arc::new(DenseSpectralOperator::from_symmetric(&Array2::eye(2)).unwrap());
-    let family_matrix = array![[42.0]];
-    let family_operator = Arc::new(SentinelHessianOperator {
-        matrix: family_matrix.clone(),
-    });
-    let deriv_provider = FamilyOperatorOnlyDerivatives {
-        op: family_operator,
-    };
-
-    let solution = InnerSolution {
-        cone_normalizer: None,
-        log_likelihood: -1.25,
-        penalty_quadratic: 0.4,
-        hessian_op: hop,
-        mode_response_op: None,
-        beta: array![0.5, -0.25],
-        penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::eye(2))],
-        penalty_logdet: PenaltyLogdetDerivs {
-            value: 0.0,
-            first: array![0.0],
-            second: Some(array![[0.0]]),
-        },
-        deriv_provider: Box::new(deriv_provider),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
-        n_observations: 2,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
-        // Profiled Gaussian does not satisfy the fixed-dispersion IFT
-        // identity used by the projected KKT residual correction, so an
-        // inconsistent envelope gradient remains a soft "unavailable
-        // derivative" result rather than a missing-residual contract
-        // violation.
-        dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        barrier_config: None,
-        kkt_residual: None,
-        active_constraints: None,
-    };
-
-    let result = reml_laml_evaluate(&solution, &[0.0], EvalMode::ValueGradientHessian, None)
-        .expect("family outer operator evaluation");
-    let gam_problem::HessianValue::Operator(op) = result.hessian else {
-        panic!("expected family-supplied operator Hessian route");
-    };
-    let dense = op.materialize_dense().expect("sentinel materialization");
-    assert_eq!(dense, family_matrix);
 }
 
 // ───────────────────────────────────────────────────────────────────────
@@ -4915,130 +4797,6 @@ pub(crate) fn fixed_dispersion_firth_cost_subtracts_jeffreys_term() {
 
     let result = reml_laml_evaluate(&solution, &[], EvalMode::ValueOnly, None).unwrap();
     assert_relative_eq!(result.cost, -firth_value, epsilon = 1e-12);
-}
-
-pub(crate) struct FixedHessianOperator {
-    pub(crate) matrix: Array2<f64>,
-}
-
-impl gam_problem::HessianOperator for FixedHessianOperator {
-    fn dim(&self) -> usize {
-        self.matrix.nrows()
-    }
-
-    fn apply_into(
-        &self,
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), opt::ObjectiveEvalError> {
-        if v.len() != self.dim() {
-            return Err(opt::ObjectiveEvalError::fatal(format!(
-                "fixed test outer Hessian dimension mismatch: got {}, expected {}",
-                v.len(),
-                self.dim()
-            )));
-        }
-        out.assign(&self.matrix.dot(v));
-        Ok(())
-    }
-
-    fn materialization(&self) -> opt::HessianMaterialization {
-        opt::HessianMaterialization::Explicit
-    }
-
-    fn materialize_dense(&self) -> Result<Array2<f64>, opt::ObjectiveEvalError> {
-        Ok(self.matrix.clone())
-    }
-}
-
-pub(crate) struct FamilyOperatorDerivatives {
-    pub(crate) op: Arc<dyn gam_problem::HessianOperator>,
-}
-
-impl HessianDerivativeProvider for FamilyOperatorDerivatives {
-    fn hessian_derivative_correction(
-        &self,
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        panic!("family operator dispatch should not request pairwise first derivatives")
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        arr: &Array1<f64>,
-        arr2: &Array1<f64>,
-        arr3: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        assert!(arr2.iter().all(|v| !v.is_nan()));
-        assert!(arr3.iter().all(|v| !v.is_nan()));
-        panic!("family operator dispatch should not request pairwise second derivatives")
-    }
-
-    fn has_corrections(&self) -> bool {
-        false
-    }
-
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        Some(Arc::clone(&self.op))
-    }
-}
-
-#[test]
-pub(crate) fn family_outer_hessian_operator_short_circuits_dense_pairwise_assembly() {
-    let supplied = array![[2.5]];
-    let provider_op: Arc<dyn gam_problem::HessianOperator> = Arc::new(FixedHessianOperator {
-        matrix: supplied.clone(),
-    });
-    let solution = InnerSolution {
-        cone_normalizer: None,
-        log_likelihood: 0.0,
-        penalty_quadratic: 0.4,
-        hessian_op: Arc::new(DenseSpectralOperator::from_symmetric(&array![[3.0]]).unwrap()),
-        mode_response_op: None,
-        beta: array![0.2],
-        penalty_coords: vec![PenaltyCoordinate::from_dense_root(array![[1.0]])],
-        penalty_logdet: PenaltyLogdetDerivs {
-            value: 0.0,
-            first: array![1.0],
-            second: Some(array![[0.0]]),
-        },
-        deriv_provider: Box::new(FamilyOperatorDerivatives { op: provider_op }),
-        firth: None,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
-        n_observations: 1,
-        nullspace_dim: 0.0,
-        gaussian_weight_log_sum_half: 0.0,
-        dp_floor_scale: 1.0,
-        dispersion: DispersionHandling::Fixed {
-            phi: 1.0,
-            include_logdet_h: true,
-            include_logdet_s: true,
-        },
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-        barrier_config: None,
-        kkt_residual: None,
-        active_constraints: None,
-    };
-
-    let result =
-        reml_laml_evaluate(&solution, &[0.0], EvalMode::ValueGradientHessian, None).unwrap();
-    let gam_problem::HessianValue::Operator(op) = result.hessian else {
-        panic!("expected family-supplied operator Hessian");
-    };
-    assert_eq!(op.dim(), 1);
-    let hv = op.apply(&array![4.0]).unwrap();
-    assert_relative_eq!(hv[0], 10.0, epsilon = 1e-12);
-    let dense = op.materialize_dense().unwrap();
-    assert_relative_eq!(dense[[0, 0]], supplied[[0, 0]], epsilon = 1e-12);
 }
 
 pub(crate) struct FixedCorrectionDerivatives {
@@ -9755,4 +9513,3 @@ pub(crate) fn the_profiled_constrained_criterion_is_differentiable_across_a_face
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
-

@@ -14,8 +14,7 @@ Why the release profile: `[profile.test.package.gam-models]` sets
 `codegen-units = 16` and the test profile carries no LTO, while the shipped
 profile is `codegen-units = 1` + thin-LTO. A compiled-vs-hand ratio whose margin
 is cross-CGU inlining measures a different program in the test profile, which is
-why `SpeedGate::open` returns `None` outside the release profile and why this
-runner always passes `--release`.
+why this runner always passes `--release`.
 """
 
 # Runs under the oldest python3 a build host may carry (3.6): no dataclasses,
@@ -63,7 +62,7 @@ def target_for(crate_dir, file):
     return None
 
 
-def test_fns_with_marker(source):
+def marked_tests(source):
     """Yield the name of every `#[test]` fn whose body contains MARKER."""
     for attr in TEST_ATTR.finditer(source):
         head = FN_HEAD.search(source, attr.end())
@@ -116,7 +115,7 @@ def derive(root):
             continue
         if crate_dir not in packages:
             packages[crate_dir] = package_name(crate_dir)
-        names = list(test_fns_with_marker(source))
+        names = list(marked_tests(source))
         target = target_for(crate_dir, file)
         if target is None:
             # A non-test file may USE the harness (the `paired_timing_report`

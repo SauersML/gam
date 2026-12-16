@@ -226,7 +226,7 @@ pub(crate) fn materialize_survival<'a>(
         });
     }
     let cause_count =
-        crate::survival::cause_count_from_event_codes(event_codes.view()).into_workflow_result()?;
+        crate::survival::cause_count_from_event_codes(event_codes.view()).map_err(|error| error.to_string())?;
     if cause_count > 1
         && !matches!(
             survival_mode,
@@ -957,9 +957,6 @@ pub(crate) fn materialize_survival<'a>(
             timewiggle_block: prepared.timewiggle_block,
             linkwiggle_block: None,
             baseline_chart,
-            cache_session: None,
-            persistent_warm_start_store: config.persistent_warm_start_store.clone(),
-            cache_mirror_sessions: Vec::new(),
         };
         Ok::<_, String>(SurvivalLocationScaleFitRequest {
             data: data.values.view(),
@@ -1260,7 +1257,6 @@ pub(crate) fn materialize_survival<'a>(
                     weibull_seed,
                     penalty_block_gamma_priors: config.penalty_block_gamma_priors.clone(),
                 },
-                persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             })
         }
         SurvivalLikelihoodMode::LocationScale => {

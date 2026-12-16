@@ -33,10 +33,6 @@
 //! (Same pathology class as #1788,
 //! [`super::gaussian_reml_stall_edf_collapse_1788_tests`], whose interior-optimum
 //! fix does not cover the near-null-space rail case.)
-//!
-//! The top-level `gam` crate cannot build here (a `build.rs` author tripwire), so
-//! the fixture is exercised through `fit_from_formula` in `gam-models`, which
-//! builds standalone — mirroring the #1788 repro.
 
 use super::entry::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};

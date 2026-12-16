@@ -82,7 +82,7 @@ impl Scratch {
     /// The error text of a run that has to be refused as `category`.
     pub(crate) fn refusal(&self, args: &[&str], category: gam::ErrorCategory) -> String {
         let ran = self.run(args);
-        let expected = Some(category.exit_code());
+        let expected = Some(i32::from(category.exit_code()));
         assert_eq!(ran.code, expected, "gam {args:?}\n{}\n{}", ran.stdout, ran.stderr);
         ran.stderr
     }

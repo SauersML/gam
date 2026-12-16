@@ -1999,7 +1999,6 @@ impl LikelihoodSpec {
         )
     }
 
-
     #[inline]
     pub fn binomial_mixture(state: MixtureLinkState) -> Self {
         Self::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
@@ -3199,7 +3198,6 @@ impl GlmLikelihoodSpec {
     pub fn resolved_beta_precision(&self) -> Result<f64, InvalidLikelihoodScale> {
         self.resolved_scale()?.beta_precision()
     }
-
 
     #[inline]
     pub fn link_function(&self) -> LinkFunction {

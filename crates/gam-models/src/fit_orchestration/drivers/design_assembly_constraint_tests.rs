@@ -21,7 +21,7 @@ mod design_assembly_constraint_tests {
     // and `MaternIdentifiability` already arrive via `super::*` (the drivers'
     // explicit `gam_terms::basis` import), so re-listing them here would collide
     // (E0252); every other name is pulled in explicitly.
-    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, SphericalSplineBasisSpec, ThinPlateBasisSpec, build_bspline_basis_1d};
+    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d};
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
@@ -45,78 +45,6 @@ fn remap_test_bspline(feature_col: usize) -> SmoothBasisSpec {
             boundary: OneDimensionalBoundary::Open,
         },
     }
-}
-
-fn structural_shape_hex(spec: &TermCollectionSpec) -> String {
-    let mut h = gam_runtime::warm_start::Fingerprinter::new();
-    spec.write_structural_shape_hash(&mut h);
-    h.finish_hex()
-}
-
-fn smooth_only_collection(basis: SmoothBasisSpec) -> TermCollectionSpec {
-    TermCollectionSpec {
-        linear_terms: vec![],
-        random_effect_terms: vec![],
-        smooth_terms: vec![SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: "s".to_string(),
-            basis,
-            shape: ShapeConstraint::None.into(),
-            joint_null_rotation: None,
-        }],
-        level: Default::default(),
-    }
-}
-
-#[test]
-fn structural_shape_hash_separates_topologies_but_repeats_for_same_topology(/* #869 */) {
-    // Two collections that differ only in their smooth's basis variant must
-    // hash differently, so AUTO topology candidates fit on the same data
-    // cannot share one warm-start key and cross-seed incompatible β/ρ.
-    let bspline = smooth_only_collection(remap_test_bspline(0));
-    let sphere = smooth_only_collection(SmoothBasisSpec::Sphere {
-        feature_cols: vec![0, 1, 2],
-        spec: SphericalSplineBasisSpec::default(),
-    });
-    assert_ne!(
-        structural_shape_hex(&bspline),
-        structural_shape_hex(&sphere),
-        "bspline and sphere topologies must key distinctly"
-    );
-
-    // Same topology on a different axis is still a different fit.
-    let bspline_axis1 = smooth_only_collection(remap_test_bspline(1));
-    assert_ne!(
-        structural_shape_hex(&bspline),
-        structural_shape_hex(&bspline_axis1),
-        "same basis kind on a different feature column must key distinctly"
-    );
-
-    // The same topology on the same axis keys identically, so a refit of one
-    // candidate (the screen→full-refit cascade) still hits its own key.
-    let bspline_again = smooth_only_collection(remap_test_bspline(0));
-    assert_eq!(
-        structural_shape_hex(&bspline),
-        structural_shape_hex(&bspline_again),
-        "identical topology must reuse the same warm-start key"
-    );
-}
-
-#[test]
-fn structural_kind_and_feature_cols_track_basis_identity(/* #869 */) {
-    // Distinct basis variants get distinct discriminants, and a wrapper
-    // delegates feature columns to its inner basis so a `by=` smooth keys
-    // off the same axis as the bare smooth.
-    let bspline = remap_test_bspline(2);
-    let sphere = SmoothBasisSpec::Sphere {
-        feature_cols: vec![0, 1, 2],
-        spec: SphericalSplineBasisSpec::default(),
-    };
-    assert_ne!(bspline.structural_kind(), sphere.structural_kind());
-    assert_eq!(bspline.structural_kind(), "bspline_1d");
-    assert_eq!(sphere.structural_kind(), "sphere");
-    assert_eq!(bspline.structural_feature_cols(), vec![2]);
-    assert_eq!(sphere.structural_feature_cols(), vec![0, 1, 2]);
 }
 
 #[test]

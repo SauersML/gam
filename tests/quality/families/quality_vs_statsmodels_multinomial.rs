@@ -33,19 +33,18 @@
 //! to statsmodels' fitted output".
 //!
 //! Multinomial logit is a vector-response family (`K-1` active linear
-//! predictors, per-row dense Fisher block) reached through
-//! `gam::families::multinomial::fit_penalized_multinomial`, which this test
-//! drives directly on a purely-linear design `y ~ x1 + x2 + x3 + x4` with zero
-//! penalty (the plain unpenalized multinomial MLE).
+//! predictors, per-row dense Fisher block). Each slope opts out of its
+//! null-recovery ridge, so the formula fit is the plain unpenalized multinomial
+//! MLE that statsmodels computes.
 
 use csv::StringRecord;
 use gam::families::multinomial::{
-    MultinomialFitInputs, MultinomialFitRequest, fit_penalized_multinomial,
-    fit_penalized_multinomial_formula, predict_multinomial_formula_with_intervals,
+    MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula,
+    predict_multinomial_formula_with_intervals,
 };
 use gam::test_support::reference::{Column, relative_l2, run_python};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
-use ndarray::{Array1, Array2};
+use ndarray::Array2;
 use std::path::Path;
 
 const PENGUINS_CSV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/datasets/penguins.csv");
@@ -94,6 +93,60 @@ fn softmax_row(coef: &Array2<f64>, xrow: &[f64; P]) -> [f64; K] {
         probs[c] /= denom;
     }
     probs
+}
+
+/// Fit the unpenalized softmax regression of the class on `covariates` to the rows
+/// `train`, and predict the rows `test`: class probabilities, row-major in the order of
+/// `class_names`, which must be sorted. `labels` index `class_names`.
+fn fit_and_predict_unpenalized(
+    covariates: &[(&str, &[f64])],
+    labels: &[usize],
+    class_names: &[&str],
+    train: &[usize],
+    test: &[usize],
+) -> Vec<f64> {
+    let encode = |rows: &[usize]| {
+        let headers = covariates
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["y"])
+            .map(str::to_string)
+            .collect();
+        let records = rows
+            .iter()
+            .map(|&i| {
+                covariates
+                    .iter()
+                    .map(|(_, values)| values[i].to_string())
+                    .chain([class_names[labels[i]].to_string()])
+                    .collect::<StringRecord>()
+            })
+            .collect();
+        encode_recordswith_inferred_schema(headers, records).expect("encode dataset")
+    };
+    let terms: Vec<String> = covariates
+        .iter()
+        .map(|(name, _)| format!("linear({name}, double_penalty=false)"))
+        .collect();
+    let model = fit_penalized_multinomial_formula(&MultinomialFitRequest {
+        data: &encode(train),
+        formula: &format!("y ~ {}", terms.join(" + ")),
+        config: &FitConfig::default(),
+        init_lambda: 1.0,
+        max_iter: usize::MAX,
+        tol: 1e-10,
+    })
+    .expect("multinomial formula fit");
+    assert!(
+        model.lambdas.is_empty(),
+        "the opted-out fit must carry no penalty, got lambdas {:?}",
+        model.lambdas
+    );
+    assert_eq!(model.class_levels, class_names, "class order of the fit");
+    let probabilities =
+        predict_multinomial_formula(&model, &encode(test)).expect("predict held-out rows");
+    assert_eq!(probabilities.dim(), (test.len(), class_names.len()));
+    probabilities.iter().copied().collect()
 }
 
 #[test]
@@ -171,52 +224,21 @@ fn multinomial_logit_recovers_true_softmax_and_beats_statsmodels() {
     let test_idx: Vec<usize> = (N_TRAIN..N).collect();
     let n_test = test_idx.len();
 
-    // ---- gam: fit on the TRAIN split only ---------------------------------
-    let mut design = Array2::<f64>::zeros((N_TRAIN, P));
-    let mut y_one_hot = Array2::<f64>::zeros((N_TRAIN, K));
-    for (r, &i) in train_idx.iter().enumerate() {
-        design[[r, 0]] = 1.0;
-        design[[r, 1]] = x1[i];
-        design[[r, 2]] = x2[i];
-        design[[r, 3]] = x3[i];
-        design[[r, 4]] = x4[i];
-        y_one_hot[[r, labels[i]]] = 1.0;
-    }
-    // Zero penalty ⇒ unpenalized multinomial MLE.
-    let penalty = Array2::<f64>::zeros((P, P));
-    // #2344: one λ per CLASS, reference class included (permutation-equivariant).
-    let lambdas = Array1::<f64>::zeros(K);
+    // ---- gam: fit on the TRAIN split only, predict the held-out rows ------
+    let gam_probs_flat = fit_and_predict_unpenalized(
+        &[("x1", &x1), ("x2", &x2), ("x3", &x3), ("x4", &x4)],
+        &labels,
+        &["a", "b", "c", "d"],
+        &train_idx,
+        &test_idx,
+    );
 
-    let out = fit_penalized_multinomial(MultinomialFitInputs {
-        design: design.view(),
-        y_one_hot: y_one_hot.view(),
-        penalty: penalty.view(),
-        lambdas: lambdas.view(),
-        row_weights: None,
-        fisher_w_override: None,
-        max_iter: 100,
-        tol: 1e-10,
-        resume_from: None,
-    })
-    .expect("gam multinomial fit");
-
-    // gam coefficients_active: shape (P, K-1), column a = β_a for class a.
-    let gam_coef = out.coefficients_active.clone();
-
-    // ---- predict held-out probabilities with gam + oracle -----------------
-    // Row-major (n_test, K) probability matrices for gam, the oracle truth, and
-    // (filled below) statsmodels.
-    let mut gam_probs_flat = Vec::with_capacity(n_test * K);
+    // ---- the oracle's held-out probabilities ------------------------------
     let mut oracle_probs_flat = Vec::with_capacity(n_test * K);
     let mut test_labels = Vec::with_capacity(n_test);
     for &i in &test_idx {
         let xrow = [1.0, x1[i], x2[i], x3[i], x4[i]];
-        let gp = softmax_row(&gam_coef, &xrow);
-        let op = softmax_row(&true_coef, &xrow);
-        for c in 0..K {
-            gam_probs_flat.push(gp[c]);
-            oracle_probs_flat.push(op[c]);
-        }
+        oracle_probs_flat.extend(softmax_row(&true_coef, &xrow));
         test_labels.push(labels[i]);
     }
 
@@ -293,10 +315,9 @@ emit("probs", probs_gam.reshape(-1))        # row-major flat
     let prob_rel_vs_sm = relative_l2(&gam_probs_flat, sm_probs);
 
     eprintln!(
-        "multinomial held-out: n_train={N_TRAIN} n_test={n_test} K={K} gam_iters={} \
+        "multinomial held-out: n_train={N_TRAIN} n_test={n_test} K={K} \
          gam_logloss={gam_log_loss:.5} oracle_logloss={oracle_log_loss:.5} \
-         sm_logloss={sm_log_loss:.5} prob_rel_l2_vs_sm={prob_rel_vs_sm:.5}",
-        out.iterations
+         sm_logloss={sm_log_loss:.5} prob_rel_l2_vs_sm={prob_rel_vs_sm:.5}"
     );
 
     // ---- ASSERTION 2: valid simplex (structural calibration) --------------
@@ -376,7 +397,6 @@ emit("probs", probs_gam.reshape(-1))        # row-major flat
 // ===========================================================================
 
 const PENGUIN_K: usize = 3; // Adelie, Chinstrap, Gentoo
-const PENGUIN_P: usize = 4; // intercept + 3 standardized covariates
 
 /// Top-1 accuracy of a row-major `(m, K)` probability matrix against the true
 /// held-out class labels: fraction of rows whose argmax-probability class is
@@ -398,31 +418,6 @@ fn top1_accuracy(probs_flat: &[f64], labels: &[usize], k: usize) -> f64 {
         }
     }
     correct as f64 / m as f64
-}
-
-/// Softmax probabilities for one standardized covariate row under a `(P, K-1)`
-/// active-class coefficient matrix (reference class `K-1` has `η ≡ 0`), used to
-/// score gam's fitted coefficients on held-out rows.
-fn softmax_row_p(coef: &Array2<f64>, xrow: &[f64; PENGUIN_P]) -> [f64; PENGUIN_K] {
-    let mut eta = [0.0_f64; PENGUIN_K];
-    for a in 0..PENGUIN_K - 1 {
-        let mut e = 0.0;
-        for p in 0..PENGUIN_P {
-            e += coef[[p, a]] * xrow[p];
-        }
-        eta[a] = e;
-    }
-    let max_eta = eta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut probs = [0.0_f64; PENGUIN_K];
-    let mut denom = 0.0_f64;
-    for c in 0..PENGUIN_K {
-        probs[c] = (eta[c] - max_eta).exp();
-        denom += probs[c];
-    }
-    for c in 0..PENGUIN_K {
-        probs[c] /= denom;
-    }
-    probs
 }
 
 #[test]
@@ -511,46 +506,15 @@ fn multinomial_logit_recovers_true_softmax_and_beats_statsmodels_on_real_data() 
         "penguin split sizes: train={n_train} test={n_test}"
     );
 
-    // ---- gam: fit the softmax GLM on the TRAIN rows -----------------------
-    let mut design = Array2::<f64>::zeros((n_train, PENGUIN_P));
-    let mut y_one_hot = Array2::<f64>::zeros((n_train, PENGUIN_K));
-    for (r, &i) in train_idx.iter().enumerate() {
-        design[[r, 0]] = 1.0;
-        design[[r, 1]] = bill_s[i];
-        design[[r, 2]] = flipper_s[i];
-        design[[r, 3]] = mass_s[i];
-        y_one_hot[[r, label[i]]] = 1.0;
-    }
-    // Zero penalty ⇒ unpenalized multinomial MLE on the linear design.
-    let penalty = Array2::<f64>::zeros((PENGUIN_P, PENGUIN_P));
-    // #2344: one λ per CLASS, reference class included (permutation-equivariant).
-    let lambdas = Array1::<f64>::zeros(PENGUIN_K);
-
-    let out = fit_penalized_multinomial(MultinomialFitInputs {
-        design: design.view(),
-        y_one_hot: y_one_hot.view(),
-        penalty: penalty.view(),
-        lambdas: lambdas.view(),
-        row_weights: None,
-        fisher_w_override: None,
-        max_iter: 100,
-        tol: 1e-10,
-        resume_from: None,
-    })
-    .expect("gam multinomial fit on penguins");
-    let gam_coef = out.coefficients_active.clone();
-
-    // ---- predict held-out class probabilities with gam --------------------
-    let mut gam_probs_flat = Vec::with_capacity(n_test * PENGUIN_K);
-    let mut test_labels = Vec::with_capacity(n_test);
-    for &i in &test_idx {
-        let xrow = [1.0, bill_s[i], flipper_s[i], mass_s[i]];
-        let gp = softmax_row_p(&gam_coef, &xrow);
-        for c in 0..PENGUIN_K {
-            gam_probs_flat.push(gp[c]);
-        }
-        test_labels.push(label[i]);
-    }
+    // ---- gam: fit the softmax GLM on the TRAIN rows, predict the rest ------
+    let gam_probs_flat = fit_and_predict_unpenalized(
+        &[("bill", &bill_s), ("flipper", &flipper_s), ("mass", &mass_s)],
+        &label,
+        &["Adelie", "Chinstrap", "Gentoo"],
+        &train_idx,
+        &test_idx,
+    );
+    let test_labels: Vec<usize> = test_idx.iter().map(|&i| label[i]).collect();
 
     let gam_acc = top1_accuracy(&gam_probs_flat, &test_labels, PENGUIN_K);
     let gam_log_loss = mean_log_loss(&gam_probs_flat, &test_labels, PENGUIN_K);
@@ -621,10 +585,9 @@ emit("probs", probs_gam.reshape(-1))        # row-major flat
 
     eprintln!(
         "penguins multinomial held-out: n_train={n_train} n_test={n_test} K={PENGUIN_K} \
-         gam_iters={} gam_acc={gam_acc:.4} sm_acc={sm_acc:.4} \
+         gam_acc={gam_acc:.4} sm_acc={sm_acc:.4} \
          gam_logloss={gam_log_loss:.5} sm_logloss={sm_log_loss:.5} \
-         prob_rel_l2_vs_sm={prob_rel_vs_sm:.5}",
-        out.iterations
+         prob_rel_l2_vs_sm={prob_rel_vs_sm:.5}"
     );
 
     // ---- structural calibration: gam predicts a valid simplex -------------

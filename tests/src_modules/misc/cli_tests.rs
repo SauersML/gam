@@ -911,7 +911,7 @@ mod saved_survival_marginal_slope_test_support {
         };
         let scale = probit_frailty_scale(gaussian_frailty_sd);
         let a_init = q * (1.0 + (scale * slope) * (scale * slope)).sqrt();
-        let (root, _, residual) = gam::families::monotone_root::solve_monotone_root(
+        let solution = gam::families::monotone_root::solve_monotone_root(
             eval,
             a_init,
             "saved survival intercept",
@@ -922,6 +922,7 @@ mod saved_survival_marginal_slope_test_support {
         // Top-level CLI entry returns Result<_, String>; stringify the typed
         // monotone-root error here to keep the surrounding pipeline uniform.
         .map_err(|e| e.to_string())?;
+        let (root, residual) = (solution.root, solution.residual);
         let target_survival = gam::probability::normal_cdf(-q);
         let tail_mass = target_survival.min(1.0 - target_survival).max(0.0);
         let probability_tol = 1e-12_f64.max(1e-8 * tail_mass);
@@ -4661,7 +4662,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
     resolved_marginalspec: TermCollectionSpec,
     resolved_slopespec: TermCollectionSpec,
     fit_result: gam::estimate::UnifiedFitResult,
-    p_marginal: usize,
     baseline_marginal: f64,
     baseline_slope: f64,
     latent_z_normalization: SavedLatentZNormalization,
@@ -4682,7 +4682,6 @@ fn bernoulli_marginal_slope_saved_model_fixture(
             resolved_marginalspec,
             resolved_slopespec,
             fit_result,
-            p_marginal,
             baseline_marginal,
             baseline_slope,
             latent_z_normalization,
@@ -4724,9 +4723,6 @@ fn bernoulli_marginal_slope_saved_model_persists_exact_kernel_metadata_only() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.2, sd: 1.3 },
@@ -4807,9 +4803,6 @@ fn cli_and_ffi_bernoulli_marginal_slope_payloads_have_one_contract() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber ⇒ truncation
-        // is a no-op (p_marginal == block-0 width).
-        p_marginal: 1,
         baseline_marginal: -0.2,
         baseline_slope: 0.7,
         latent_z_normalization: SavedLatentZNormalization { mean: 1.1, sd: 2.2 },
@@ -4946,9 +4939,6 @@ fn saved_bernoulli_marginal_slope_prediction_replays_latent_z_normalization() {
         empty_termspec(),
         empty_termspec(),
         fit_result,
-        // Block-0 ("Mean") has a single coefficient — no influence absorber
-        // is present in the fixture, so p_marginal == block-0 width = 1.
-        1,
         0.0,
         1.0,
         SavedLatentZNormalization { mean: 1.0, sd: 2.0 },
@@ -5044,9 +5034,6 @@ fn saved_marginal_slope_models_require_latent_z_normalization() {
             None,
             saved_fit_summary_fixture(),
         ).expect("saved fit reconstruction"),
-        // Single marginal coefficient, no influence absorber → truncation
-        // is a no-op (p_marginal == block-0 width).
-        1,
         0.0,
         0.0,
         SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
@@ -6687,8 +6674,6 @@ fn structural_survival_fit_is_time_unit_invariant() {
                 time_exit: time_build.x_exit_time.to_dense(),
                 time_derivative: time_build.x_derivative_time.to_dense(),
                 covariates: Arc::new(Array2::zeros((age_entry.len(), 0))),
-                monotonicity_constraint_rows: None,
-                monotonicity_constraint_offsets: None,
                 eta_offset_entry: Some(eta_offset_entry.view()),
                 eta_offset_exit: Some(eta_offset_exit.view()),
                 derivative_offset_exit: Some(derivative_offset_exit.view()),
@@ -6696,7 +6681,7 @@ fn structural_survival_fit_is_time_unit_invariant() {
         )
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "construct structural survival model", e));
         model
-            .set_structural_monotonicity(true, p_time)
+            .set_structural_monotonicity(p_time)
             .unwrap_or_else(|e| panic!("{} failed: {:?}", "enable structural monotonicity", e));
         let mut beta0 = Array1::<f64>::zeros(p_time);
         beta0.fill(0.1);

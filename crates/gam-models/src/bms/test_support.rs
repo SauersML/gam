@@ -24,20 +24,13 @@
 //! Leibniz / Faà di Bruno rules — bit-identical channel-for-channel to
 //! `gam_math::jet_tower::Tower2`, just `Vec`-backed) and the filtered
 //! implicit-function-theorem lift that calibrates the intercept `a(θ)` directly
-//! in the jet (the runtime-dimension analogue of
-//! `gam_math::jet_scalar::filtered_implicit_solve_scalar`). The flex calibration
+//! in the jet (compare
+//! `gam_math::jet_scalar::filtered_implicit_solve_runtime_scalar`). The flex calibration
 //! `F(a, θ) = −μ(m) + ∫ Φ(η(z; a, θ)) dν(z) = 0` is lifted with this operator,
 //! exactly as the rigid path lifts `Σ_k π_k Φ(a + s·g·x_k) − μ(m) = 0`.
 //!
-//! Lives in the BMS **parent** module (a bare `#[cfg(test)] mod test_support;`
-//! in `bms/mod.rs`) so both consumers — this module's own FD gates (below) and
-//! the `bms::cell_moment_assembly` flex-fixture oracle gate — reach it as a
-//! private child of their common ancestor `bms` via `crate::bms::test_support`
-//! (`super::test_support` from within `bms`), with NO
-//! `pub(crate)` on the module itself: the build.rs ban-scanner exempts a
-//! `#[cfg(test)]` module ONLY when it is declared bare `mod NAME;` with an
-//! allowed name (`test_support`), never `pub(crate) mod …`. The whole module is
-//! `cfg(test)`, so the substrate carries no dead code into the shipped build.
+//! Lives in the parent module so that both consumers reach it: this module's own
+//! finite-difference gates (below) and the `bms::cell_moment_assembly` oracle gate.
 
 pub(super) struct RigidStandardNormalRow {
     pub(super) marginal: super::family::BernoulliMarginalLinkMap,
@@ -239,8 +232,8 @@ impl RuntimeJet for Jet2 {
 /// runtime jet, given the converged primal root `a0` (so `value(F(a0)) = 0`) and
 /// the inverse primal Jacobian `inv_fa = 1 / F_a(a0, θ0)`.
 ///
-/// This is the runtime-dimension analogue of
-/// [`gam_math::jet_scalar::filtered_implicit_solve_scalar`]: the filtered Hensel
+/// Compare
+/// [`gam_math::jet_scalar::filtered_implicit_solve_runtime_scalar`]: the filtered Hensel
 /// / Newton iteration `a ← a − F(a)·inv_fa` is nilpotency-exact for an order-≤2
 /// jet after `iters ≥ 2` passes — the value channel is fixed at the certified
 /// root (`value(F) = 0`), and each pass lifts the gradient then the Hessian by

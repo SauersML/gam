@@ -3,7 +3,7 @@ name = "gam-runtime"
 version = "0.3.157"
 edition = "2024"
 rust-version = "1.97"
-description = "Resource policy, caching, and warm-start runtime foundation for the gam penalized-likelihood engine"
+description = "Resource policy, memory budget and input fingerprints for the gam penalized-likelihood engine"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/SauersML/gam"
 
@@ -27,5 +27,5 @@ libc = "0.2"
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 tempfile = "3.27.0"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

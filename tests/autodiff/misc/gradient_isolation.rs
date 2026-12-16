@@ -54,7 +54,6 @@ fn default_logit_opts() -> ExternalOptimOptions {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 
@@ -198,4 +197,3 @@ fn sas_helpercost_depends_on_link_state() {
         "SAS helper cost should change with SAS link state, got cost_a={cost_a} cost_b={cost_b}"
     );
 }
-

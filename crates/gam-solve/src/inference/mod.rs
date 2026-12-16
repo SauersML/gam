@@ -8,9 +8,6 @@ pub mod alo;
 /// `compare_models` ranking.
 pub mod information_criteria;
 
-/// `Certificate` implementations for this crate's certificate types.
-pub mod certificate_impls;
-
 /// Closed-form Riesz representers and one-step debiasing for linear functionals
 /// of a fitted smooth.
 pub mod riesz;

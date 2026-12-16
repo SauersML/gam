@@ -10,7 +10,8 @@ use crate::coefficient_law::{
 };
 use crate::fit_orchestration::PreparedSurvivalTimeStack;
 use crate::survival::construction::SurvivalTimeBasisConfig;
-use crate::survival::lognormal_kernel::{HazardLoading, LatentSurvivalRow, LatentSurvivalRowJet};
+use crate::survival::latent::latent_window_log_survival;
+use crate::survival::lognormal_kernel::HazardLoading;
 use gam_solve::quadrature::QuadratureContext;
 use gam_terms::inference::formula_dsl::{parse_formula, parse_surv_interval_response};
 use ndarray::Axis;
@@ -267,17 +268,12 @@ impl LatentWindows {
         [eta, q_entry, q_exit]: [f64; 3],
         sigma: f64,
     ) -> Result<f64, SurvivalPredictError> {
-        let window = LatentSurvivalRow::right_censored(
-            q_entry.exp(),
-            q_exit.exp(),
-            stack.unloaded_mass_entry[row],
-            stack.unloaded_mass_exit[row],
-        );
-        let value = LatentSurvivalRowJet::evaluate(&self.quadrature, &window, eta, sigma)
+        let unloaded = (stack.unloaded_mass_entry[row], stack.unloaded_mass_exit[row]);
+        let window = (q_entry, q_exit);
+        let value = latent_window_log_survival(&self.quadrature, window, unloaded, eta, sigma)
             .map_err(|error| SurvivalPredictError::NumericalFailure {
                 reason: format!("latent-window row {row} evaluation failed: {error}"),
             })?
-            .log_lik
             .exp();
         if !(0.0..=1.0).contains(&value) {
             return Err(SurvivalPredictError::NumericalFailure {

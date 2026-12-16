@@ -799,15 +799,9 @@ where
     // one O(p) candidate allocation for the whole solve.
     let mut candidate_buf: Array1<f64> = Array1::zeros(beta.len());
     let kkt_tolerance = options.convergence_tolerance;
-    // Only this geometry admits a plain coefficient-space Newton certificate:
-    // Arrow-Schur has latent directions outside beta, so the coefficient-space
-    // Newton system is not the objective's system at all. That is structural and
-    // cannot change during the solve.
-    //
-    // The geometric half of the old predicate — "the fit carries no
-    // inequalities" — was the wrong question (#2705 group B). The mathematical
-    // requirement, stated in the comment this replaces, is that no ACTIVE
-    // constraint carries a multiplier. A fit whose constraint system is present
+    // A plain coefficient-space Newton certificate requires that no ACTIVE
+    // constraint carries a multiplier, not that the fit carries no inequalities
+    // (#2705 group B). A fit whose constraint system is present
     // but whose ACTIVE SET IS EMPTY has no multipliers: its KKT system reduces
     // exactly to the unconstrained one, and the coefficient-space certificate is
     // valid verbatim. Gating on the system's existence denied both the exact
@@ -919,8 +913,7 @@ where
         // the large-scale duchon60 lane (n=320 K, p_eff=42), where it doubled
         // wall-clock per iter on top of the candidate eval that already paid
         // the same cost. Reuse `final_state` only when the cached curvature
-        // kind, Firth mode, exact coefficient bits, and any arrow-Schur latent
-        // snapshot bits match what this iter requests; the Hessian depends on
+        // kind, Firth mode and exact coefficient bits match what this iter requests; the Hessian depends on
         // the working weights/linearization point, so curvature kind alone is
         // not a sufficient freshness predicate.
         // Otherwise fall through to the rebuild path.
@@ -1244,8 +1237,7 @@ where
             // correction term generalises the scalar `λ‖δ‖²` to a D²-weighted
             // norm; this keeps the gain-ratio numerator calibrated regardless
             // of the column-scale anisotropy that exists across
-            // basis/penalty/latent/tensor blocks. Cross-coordinate issue #295
-            // (Arrow-Schur predicted reduction) needs the same generalisation.
+            // basis/penalty/tensor blocks (#295).
             let predred_start = std::time::Instant::now();
             let lin = state.gradient.dot(direction);
             // `step_rayleigh_curvature` = δᵀHδ / δᵀD²δ: the bare model
@@ -1429,11 +1421,9 @@ where
                         // a certificate for this state nor, under anisotropic
                         // LM damping, convertible without an independently
                         // certified lower spectral bound for H.  Do not reuse
-                        // it. This exact check is restricted to
-                        // unconstrained coefficient geometry: constrained KKT
-                        // points and Arrow-Schur joint states require their own
-                        // projected/block decrement, so the raw beta Hessian is
-                        // not a valid certificate for them.
+                        // it. The raw beta Hessian is not a valid certificate
+                        // at a constrained KKT point, which requires the
+                        // projected decrement.
                         let numerical_plateau = actual_reduction.abs() <= noise_floor;
                         let should_check_exact_nd =
                             numerical_plateau && !exact_decrement_checked_at_plateau;

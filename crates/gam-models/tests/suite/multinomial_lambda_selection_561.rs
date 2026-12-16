@@ -64,10 +64,10 @@ fn softmax(eta: &[f64; K]) -> [f64; K] {
 
 fn synth() -> (gam_data::EncodedDataset, Vec<[f64; K]>) {
     let mut rng = StdRng::seed_from_u64(0xC0FFEE_u64);
-    let ux = Uniform::new(-1.0_f64, 1.0_f64).unwrap();
-    let u01 = Uniform::new(0.0_f64, 1.0_f64).unwrap();
-    let ux3 = Uniform::new(-1.5_f64, 1.5_f64).unwrap();
-    let udraw = Uniform::new(0.0_f64, 1.0_f64).unwrap();
+    let ux = Uniform::new(-1.0_f64, 1.0_f64).expect("valid distribution");
+    let u01 = Uniform::new(0.0_f64, 1.0_f64).expect("valid distribution");
+    let ux3 = Uniform::new(-1.5_f64, 1.5_f64).expect("valid distribution");
+    let udraw = Uniform::new(0.0_f64, 1.0_f64).expect("valid distribution");
     let mut rows = Vec::with_capacity(N);
     let mut truth = Vec::with_capacity(N);
     for _ in 0..N {
@@ -125,7 +125,7 @@ fn rmse_vs_truth(
     let col_code: Vec<usize> = model
         .class_levels
         .iter()
-        .map(|l| l.trim_start_matches('c').parse::<usize>().unwrap())
+        .map(|l| l.trim_start_matches('c').parse::<usize>().expect("class label"))
         .collect();
     let row_squared_error: Vec<f64> = (0..N)
         .map(|i| {

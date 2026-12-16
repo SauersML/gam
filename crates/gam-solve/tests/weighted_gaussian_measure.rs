@@ -42,7 +42,7 @@ fn whiten(matrix: &Array2<f64>, weights: &Array1<f64>) -> Array2<f64> {
 }
 
 #[test]
-fn independent_dispersion_scores_obey_whitening_measure() {
+fn dispersion_scores_obey_whitening_measure() {
     let (x, y, penalty, weights) = inputs();
     let white_x = whiten(&x, &weights);
     let white_y = whiten(&y, &weights);

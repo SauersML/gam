@@ -28,10 +28,6 @@
 //! `#[global_allocator]` costs one const-initialized `thread_local` read per
 //! allocation for the rest of this test binary and is disabled outside the
 //! measured regions.
-//!
-//! Ban-scanner-safe: a bare `#[cfg(test)] mod flex_measure_932_tests;` in
-//! `bms/mod.rs` (the `*_tests` allowed name), reaching the production path as
-//! a private child of the common ancestor `bms`.
 
 use super::family::*;
 use super::hessian_paths::*;
@@ -433,4 +429,3 @@ fn empirical_flex_warmed_row_allocation_gate_score_warp_932() {
 fn empirical_flex_warmed_row_allocation_gate_link_dev_932() {
     measure_branch(false);
 }
-

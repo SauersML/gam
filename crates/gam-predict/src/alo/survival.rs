@@ -402,8 +402,7 @@ fn marginal_slope_alo(
     })?;
     let expected_blocks = 3
         + usize::from(runtime.score_warp.is_some())
-        + usize::from(runtime.link_deviation.is_some())
-        + usize::from(payload.influence_absorber_width.is_some());
+        + usize::from(runtime.link_deviation.is_some());
     if fit.blocks.len() != expected_blocks {
         return Err(invalid(format!(
             "saved survival marginal-slope ALO expects {expected_blocks} coefficient blocks, got {}",
@@ -434,11 +433,6 @@ fn marginal_slope_alo(
         beta
     });
     let link_deviation_beta = runtime.link_deviation.as_ref().map(|_| {
-        let beta = &fit.blocks[cursor].beta;
-        cursor += 1;
-        beta
-    });
-    let influence_beta = payload.influence_absorber_width.map(|_| {
         let beta = &fit.blocks[cursor].beta;
         cursor += 1;
         beta
@@ -496,26 +490,6 @@ fn marginal_slope_alo(
         )));
     }
     let score_variance = saved_score_covariance[0][0];
-    let influence_design = match payload.influence_absorber_design.as_ref() {
-        None => None,
-        Some(rows) => {
-            let width = payload.influence_absorber_width.ok_or_else(|| {
-                invalid("saved survival marginal-slope ALO influence design has no persisted width")
-            })?;
-            if rows.len() != n || rows.iter().any(|row| row.len() != width) {
-                return Err(invalid(format!(
-                    "saved survival marginal-slope ALO influence design is not {n}x{width}"
-                )));
-            }
-            Some(
-                Array2::from_shape_vec(
-                    (n, width),
-                    rows.iter().flat_map(|row| row.iter().copied()).collect(),
-                )
-                .map_err(|error| invalid(format!("saved influence design shape: {error}")))?,
-            )
-        }
-    };
     let gaussian_frailty_sd = payload
         .family_state
         .frailty()
@@ -554,10 +528,10 @@ fn marginal_slope_alo(
             slope_beta,
             score_warp_beta,
             link_deviation_beta,
-            influence_beta,
+            influence_beta: None,
             score_warp_runtime: runtime.score_warp.as_ref(),
             link_deviation_runtime: runtime.link_deviation.as_ref(),
-            influence_design: influence_design.as_ref(),
+            influence_design: None,
             gaussian_frailty_sd,
             latent_measure: payload.latent_measure.as_ref(),
             local_law_conditioning: local_law_conditioning.as_ref(),
@@ -570,8 +544,7 @@ fn marginal_slope_alo(
     let labels = ["time", "marginal", "slope"]
         .into_iter()
         .chain(runtime.score_warp.is_some().then_some("score-warp"))
-        .chain(runtime.link_deviation.is_some().then_some("link-deviation"))
-        .chain(influence_beta.is_some().then_some("influence-absorber"));
+        .chain(runtime.link_deviation.is_some().then_some("link-deviation"));
     let mut coordinates = Vec::with_capacity(fit.beta.len());
     for (label, &width) in labels.zip(&replay.block_dimensions) {
         let start = coordinates.len();

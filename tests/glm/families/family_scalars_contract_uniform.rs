@@ -43,7 +43,7 @@ fn lcg_next(state: &mut u64) -> f64 {
 /// Build a small (n × p) dense design matrix with random entries.
 fn random_design(n: usize, p: usize, rng: &mut u64) -> Array2<f64> {
     let data: Vec<f64> = (0..n * p).map(|_| lcg_next(rng)).collect();
-    Array2::from_shape_vec((n, p), data).unwrap()
+    Array2::from_shape_vec((n, p), data).expect("one value per entry")
 }
 
 /// Compute g_i = offset_s[i] + slope_design[i,:p_s_use] · beta_s[..p_s_use].

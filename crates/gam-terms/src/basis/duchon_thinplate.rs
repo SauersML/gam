@@ -142,7 +142,6 @@ fn duchon_basis_fingerprint(
         let storage_mode = match policy.derivative_storage_mode {
             gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired => 0_u8,
             gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => 1_u8,
-            gam_runtime::resource::DerivativeStorageMode::DiagnosticsOnly => 2_u8,
         };
         storage_mode.hash(h);
     }
@@ -4604,4 +4603,3 @@ mod range_floor_psi_jet_tests {
 
 #[cfg(test)]
 mod sum_to_zero_sparse_projector_idempotence_tests;
-

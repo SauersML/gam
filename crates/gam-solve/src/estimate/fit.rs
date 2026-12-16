@@ -113,7 +113,6 @@ fn fit_penalized_design(
             linear_constraints: opts.linear_constraints.clone(),
             firth_bias_reduction: Some(opts.firth_bias_reduction),
             rho_prior: opts.rho_prior.clone(),
-            persistent_warm_start_store: opts.persistent_warm_start_store.clone(),
         },
     )?;
     let mut fit = UnifiedFitResult::try_from_parts(UnifiedFitResultParts {

@@ -133,7 +133,6 @@ fn firthfd_step_size_sensitivity() {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     };
     let base_rho = 12.0;
     let cost_at = |rho: f64| -> f64 {

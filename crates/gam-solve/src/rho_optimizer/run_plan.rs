@@ -352,10 +352,7 @@ pub(crate) fn reactive_arrival_postcondition(
 
 /// A transferred dense outer Hessian is eligible as a BFGS seed only when the
 /// current objective itself declares analytic second-order geometry. Shape and
-/// finiteness are necessary but cannot establish provenance: without this gate,
-/// a persistent checkpoint can inject curvature produced by an older objective
-/// implementation (including the deleted SAE finite-difference path) into a
-/// current Hessian-unavailable solve (#2253).
+/// finiteness are necessary but cannot establish provenance (#2253).
 pub(crate) fn eligible_transferred_outer_hessian<'a>(
     hessian: Option<&'a Array2<f64>>,
     declared: DeclaredHessianForm,
@@ -1868,22 +1865,15 @@ pub(crate) fn run_outer_with_plan(
                         .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
                     let mut installed_initial_metric = false;
                     if is_warm_seed {
-                        // Prefer the converged outer curvature transferred from
-                        // the prior structurally-matching fit (`H(θ̂)_parent`):
-                        // its inverse is the ideal BFGS iter-0 metric, making the
-                        // first outer direction a quasi-Newton step `d = -H⁻¹g₀`
-                        // rather than the unscaled `-g₀`. Across LOSO folds the
-                        // curvature differs by one held-out row, so the parent's
-                        // anisotropic Hessian is a far better local model than the
-                        // single-magnitude scalar — it eliminates most of the
-                        // StrongWolfe bracketing whose every probe is a full inner
-                        // joint-Newton re-solve. Only an exact certified SPD
-                        // transferred Hessian can seed this metric; an indefinite
-                        // or singular parent curvature is rejected without
-                        // perturbing it and the scalar metric is selected. Either
-                        // way the converged
-                        // optimum is unchanged: BFGS reaches ∇V=0 under any SPD
-                        // initial metric, and the gradient/KKT tests are identical.
+                        // Prefer the outer curvature transferred from the
+                        // sampled pilot: its inverse makes the first outer
+                        // direction the quasi-Newton step `d = -H⁻¹g₀` rather
+                        // than the unscaled `-g₀`. Only an exact SPD Hessian
+                        // can seed the metric; an indefinite or singular one is
+                        // rejected without perturbing it and the scalar metric
+                        // is selected. Either way the converged optimum is
+                        // unchanged: BFGS reaches ∇V=0 under any SPD initial
+                        // metric, and the gradient/KKT tests are identical.
                         let dense_metric = eligible_transferred_outer_hessian(
                             config.warm_start_outer_hessian.as_ref(),
                             cap.hessian,

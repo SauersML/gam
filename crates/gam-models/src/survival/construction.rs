@@ -5710,7 +5710,7 @@ mod tests {
         assert_eq!(knots, knots_1e4, "every entry time must share the exit-inferred knots");
         assert_eq!(knots, knots_1e6, "every entry time must share the exit-inferred knots");
         assert_eq!(knots, knots_origin, "every entry time must share the exit-inferred knots");
-        assert!(1e-6 > ENTRY_AT_ORIGIN_THRESHOLD, "1e-6 must be a delayed entry");
+        const { assert!(1e-6 > ENTRY_AT_ORIGIN_THRESHOLD, "1e-6 must be a delayed entry") };
 
         // Linear in log ε on the lower tail: equal log-spacing, equal steps.
         let (step_high, step_low) = (at_1e2 - at_1e4, at_1e4 - at_1e6);

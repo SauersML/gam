@@ -979,10 +979,7 @@ pub(crate) fn inner_block_accepts_penalty_improving_step_even_if_loglik_drops() 
         early_exit_threshold: None,
         outer_score_subsample: None,
         auto_outer_subsample: false,
-        cache_session: None,
         warm_start: None,
-        persistent_warm_start_store: None,
-        cache_mirror_sessions: Vec::new(),
         joint_penalties: None,
     };
     let per_block_log_lambdas = vec![array![10.0_f64.ln()]];

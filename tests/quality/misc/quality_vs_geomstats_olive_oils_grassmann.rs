@@ -216,7 +216,7 @@ fn sym_eig(mat: &Array2<f64>) -> (Vec<f64>, Array2<f64>) {
     }
     let mut order: Vec<usize> = (0..m).collect();
     let evals: Vec<f64> = (0..m).map(|i| a[[i, i]]).collect();
-    order.sort_by(|&x, &y| evals[y].partial_cmp(&evals[x]).unwrap());
+    order.sort_by(|&x, &y| evals[y].total_cmp(&evals[x]));
     let evals_sorted: Vec<f64> = order.iter().map(|&i| evals[i]).collect();
     let mut vecs = Array2::<f64>::zeros((m, m));
     for (newc, &oldc) in order.iter().enumerate() {
@@ -329,7 +329,7 @@ fn principal_angles(y: &Array2<f64>, z: &Array2<f64>) -> Vec<f64> {
         .into_iter()
         .map(|e| e.max(0.0).min(1.0).sqrt().acos())
         .collect();
-    angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    angles.sort_by(|a, b| a.total_cmp(b));
     angles
 }
 
@@ -338,7 +338,7 @@ fn singular_values(m: &Array2<f64>) -> Vec<f64> {
     let gram = m.t().dot(m);
     let (evals, _) = sym_eig(&gram);
     let mut s: Vec<f64> = evals.into_iter().map(|e| e.max(0.0).sqrt()).collect();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s.sort_by(|a, b| a.total_cmp(b));
     s
 }
 

@@ -31,7 +31,6 @@ pub mod report;
 pub mod response_geometry;
 
 pub mod bernoulli_link;
-pub mod binomial_multi;
 pub mod block_layout;
 pub mod bms;
 pub mod cell_moment_family;
@@ -58,7 +57,6 @@ pub use multinomial_reml::{MultinomialFamily, MultinomialLogitRowProgram};
 pub mod outer_subsample;
 pub mod parameter_block;
 pub mod penalized_projection;
-pub mod penalized_vector_glm;
 pub(crate) mod row_kernel;
 pub mod scale_design;
 pub mod sigma_link;

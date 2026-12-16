@@ -108,7 +108,7 @@ fn timed_build(n: usize) -> (f64, gam::basis::BasisBuildResult) {
     let built = build_measure_jet_basis(data.view(), &spec)
         .unwrap_or_else(|e| panic!("measure-jet build must succeed on an {n}-row 8-D filament: {e}"));
     let elapsed = started.elapsed().as_secs_f64();
-    println!(
+    eprintln!(
         "measure-jet scale smoke: n={n} d={N_DIMS} m={N_CENTERS} \
          build={elapsed:.2}s rate={:.0} rows/s",
         n as f64 / elapsed.max(f64::MIN_POSITIVE)

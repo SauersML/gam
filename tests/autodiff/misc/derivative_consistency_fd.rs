@@ -56,7 +56,6 @@ fn gaussian_opts(nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
         linear_constraints: None,
         firth_bias_reduction: None,
         rho_prior: Default::default(),
-        persistent_warm_start_store: None,
     }
 }
 
@@ -661,4 +660,3 @@ fn weak_tail_penalty_sharing_a_range_gradient_matches_finite_difference() {
         fd.to_vec(),
     );
 }
-
