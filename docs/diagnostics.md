@@ -25,12 +25,6 @@ an exact function of the design.
 `gamfit.validate_formula(...)` validates a formula and data against the
 parser and schema without fitting.
 
-`gamfit.inference` has the instruments `lawley_bartlett_factor` and
-`glm_full_conformal`. These are low-level
-building blocks rather than `Model` methods; see the
-[API reference](api-reference.md) for signatures. (`debiased_functional`, by
-contrast, is a `Model` method.)
-
 ## summary()
 
 ```python

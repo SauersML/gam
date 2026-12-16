@@ -14,7 +14,7 @@
     have them.
   - **Bases.** Every smooth has `evaluate`, `jacobian`, `hessian` and `penalty()`, on NumPy, torch
     and JAX arrays, and both libraries can differentiate them. They replace `gamfit.basis`.
-    Knots and centers must be given: only a fit places them on data.
+    Knots, centers and the origin of a circle must be given: only a fit places them on data.
   - **Topology.** `select_topology(data, formula, candidates)` fills a term `s(..., bs=auto)`.
     Candidates are `"euclidean"`, `"circle"`, `"sphere"`, `"torus"` and `"cylinder"`, or a mapping
     from names to those or to smooths. The constructors in `gamfit.topology` and
@@ -68,6 +68,10 @@
     probabilities get an interval with `interval=0.95`, as other predictions do, in place of
     `interval="confidence", level=0.95`. `Diagnostics` has no `from_predictions`, `to_dict`,
     `interval_lower` and `interval_upper`: the bounds are columns of `predicted`.
+  - `gamfit.inference` keeps `cross_fit_shared_precision_groups`. `glm_full_conformal`,
+    `lawley_bartlett_factor` and `lawley_bartlett_factor_estimated_lambda` took a design matrix, a
+    penalty and a linear predictor by hand. A model has all of them:
+    `predict(..., interval="conformal", training_data=...)` and `smooth_significance(...)`.
   - `gamfit.diagnostics` is gone. It examined fits of latent-factor decoders, which are not in this
     package any more.
   - `FormulaValidation` has plain fields. `SurvivalPrediction` has `columns` and

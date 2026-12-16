@@ -48,7 +48,6 @@ __all__ = [
     "compile_model",
     "cross_fit_shared_precision_groups_json",
     "curvature_inference_json",
-    "debiased_functional",
     "diagnostics_from_predictions",
     "difference_smooth_rows",
     "encoded_table_from_arrow",
@@ -72,11 +71,8 @@ __all__ = [
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
     "generative_replicates",
-    "glm_full_conformal",
     "is_multinomial_family_name",
     "latent_conditional_residual_table",
-    "lawley_bartlett_factor",
-    "lawley_bartlett_factor_estimated_lambda",
     "load_joint_event_model",
     "loads_joint_event_model",
     "log_loss_from_predictions",
@@ -334,8 +330,6 @@ def cross_fit_shared_precision_groups_json(models: Sequence[_FittedModel], reque
 
 def curvature_inference_json(model: _FittedModel, rows: _EncodedTable, level: float | None) -> str: ...
 
-def debiased_functional(beta: NDArray[np.float64], penalized_hessian: NDArray[np.float64], row_scores: NDArray[np.float64], penalty_beta: NDArray[np.float64], target: str, design_row: NDArray[np.float64] | None = ..., design_row_b: NDArray[np.float64] | None = ..., design_matrix: NDArray[np.float64] | None = ..., weights: NDArray[np.float64] | None = ..., leverage: NDArray[np.float64] | None = ...) -> dict[Any, Any]: ...
-
 def diagnostics_from_predictions(observed: Sequence[float], predicted_mean: Sequence[float]) -> dict[Any, Any]: ...
 
 def difference_smooth_rows(model: _FittedModel, view: str, group: str | None, pairs: Sequence[tuple[str, str]] | None, n: int, level: float | None, simultaneous: bool, n_sim: int | None, seed: int | None, marginalise_random: bool, group_means: bool, template: _EncodedTable | None) -> Any: ...
@@ -382,15 +376,9 @@ def gaussian_weighted_ridge_batch(x: ArrayLike, y: ArrayLike, penalty: ArrayLike
 
 def generative_replicates(model: _FittedModel, rows: _EncodedTable, first_draw: int, n_draws: int, seed: int) -> NDArray[np.float64]: ...
 
-def glm_full_conformal(design: NDArray[np.float64], response: NDArray[np.float64], s_lambda: NDArray[np.float64], x_star: NDArray[np.float64], family: str, alpha: float, theta: float | None = ..., offset: NDArray[np.float64] | None = ..., offset_star: float = ...) -> dict[Any, Any]: ...
-
 def is_multinomial_family_name(family: str) -> bool: ...
 
 def latent_conditional_residual_table(model: _FittedModel, rows: _EncodedTable) -> NDArray[np.float64] | None: ...
-
-def lawley_bartlett_factor(design: NDArray[np.float64], family: str, eta: NDArray[np.float64], tested_start: int, tested_end: int, ref_df: float, penalty: NDArray[np.float64] | None = ..., dispersion: float = ..., prior_weights: NDArray[np.float64] | None = ..., lr_statistic: float | None = ...) -> dict[Any, Any]: ...
-
-def lawley_bartlett_factor_estimated_lambda(design: NDArray[np.float64], family: str, eta: NDArray[np.float64], tested_start: int, tested_end: int, ref_df: float, penalty: NDArray[np.float64], components: Sequence[NDArray[np.float64]], rho_cov: NDArray[np.float64], dispersion: float = ..., prior_weights: NDArray[np.float64] | None = ..., lr_statistic: float | None = ...) -> dict[Any, Any]: ...
 
 def load_joint_event_model(path: str) -> _JointEventModel: ...
 

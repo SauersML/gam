@@ -9,7 +9,7 @@
 //! * [`ffi_errors`] — engine errors as Python exceptions.
 
 // Concern modules are grouped into a submodule tree on disk (issue #1521
-// navigability carve): `ffi/` (foundation prelude/errors), `inference/` (inference instruments),
+// navigability carve): `ffi/` (foundation prelude/errors),
 // `io/` (summary render, survival predictions, survival-surface I/O),
 // `sklearn/` (sklearn-compat metadata), and `manifold/` (the maps of a manifold,
 // alongside the geometry/posterior entrypoint fragments). The five large engine-entrypoint files are `include!`d at the
@@ -35,8 +35,6 @@ mod basis;
 mod event_history_ffi;
 mod ffi;
 
-mod inference;
-
 mod io;
 
 mod sklearn;
@@ -59,8 +57,7 @@ pub(crate) use ffi::ffi_prelude::*;
 
 // Re-export every concern module at the crate root under its historical flat
 // name. The `include!`-fragment entrypoint code is textually inlined at the
-// crate root and reaches these modules by bare name (`summary_render::…`,
-// `inference_instruments::register`, …); the flat
+// crate root and reaches these modules by bare name (`summary_render::…`); the flat
 // re-export keeps every such path resolving while the source files live in the
 // grouped subdirectories above. The Rust module paths now also exist in their
 // canonical grouped form (`crate::io::summary_render`, …); the Python
@@ -69,7 +66,6 @@ pub(crate) use ffi::ffi_prelude::*;
 // include!-fragment entrypoints reach them by item name, not via a
 // `crate::ffi_errors::…` module path, so the module itself needs no flat alias.
 pub(crate) use ffi::ffi_prelude;
-pub(crate) use inference::inference_instruments;
 pub(crate) use io::{summary_render, survival_prediction, survival_surface_io};
 pub(crate) use sklearn::sklearn_metadata;
 

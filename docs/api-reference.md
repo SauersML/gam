@@ -26,7 +26,7 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.reml` | array-level Gaussian / GLM REML and ridge primitives |
 | `gamfit.topology` | topology selection and stacking |
 | `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
-| `gamfit.inference` | conformal, Bartlett, and shared-precision inference helpers |
+| `gamfit.inference` | one precision shared by several fits |
 | `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
 | `gamfit.cuda` | CUDA runtime diagnostics |
 | `gamfit.sklearn` | scikit-learn integration (optional extra) |
@@ -79,16 +79,6 @@ Everything else lives in a public submodule, imported on first access
       heading_level: 3
 
 ::: gamfit.cuda.cuda_subprocess_env
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.inference.glm_full_conformal
-    options:
-      show_root_heading: true
-      heading_level: 3
-
-::: gamfit.inference.lawley_bartlett_factor
     options:
       show_root_heading: true
       heading_level: 3
