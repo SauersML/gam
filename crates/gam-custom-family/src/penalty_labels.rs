@@ -75,6 +75,13 @@ impl PenaltyLabelLayout {
         self.physical_to_outer.len()
     }
 
+    /// The outer coordinate of every penalty in the evaluator's order: the
+    /// per-block ones, then the joint ones. `None` for a fixed penalty.
+    pub(crate) fn evaluator_to_outer(&self) -> Vec<Option<usize>> {
+        let joint = self.joint_to_outer.iter().copied().map(Some);
+        self.physical_to_outer.iter().copied().chain(joint).collect()
+    }
+
     /// Whether an optimizer-coordinate rho must be expanded before it can be
     /// stored in a warm start consumed by the physical per-block solver.
     ///
@@ -270,14 +277,10 @@ pub(crate) fn aggregate_labeled_gradient(
         });
     }
     let mut out = Array1::<f64>::zeros(layout.initial_rho.len());
-    for (physical, outer) in layout.physical_to_outer.iter().enumerate() {
-        if let Some(outer) = *outer {
-            out[outer] += gradient[physical];
+    for (slot, outer) in layout.evaluator_to_outer().into_iter().enumerate() {
+        if let Some(outer) = outer {
+            out[outer] += gradient[slot];
         }
-    }
-    let joint_base = layout.physical_count();
-    for (joint_idx, &outer) in layout.joint_to_outer.iter().enumerate() {
-        out[outer] += gradient[joint_base + joint_idx];
     }
     Ok(out)
 }
