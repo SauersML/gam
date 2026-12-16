@@ -114,8 +114,8 @@ pub enum SmoothPValueUnavailable {
     ///
     /// - The chi-bar-square law (Silvapulle & Sen 2005; Meyer 2003) is the
     ///   null law of the cone-*projected* estimate, whose face is the active
-    ///   set. The term's estimate is the truncated posterior mean, which lies
-    ///   strictly inside the cone and has no active set.
+    ///   set. The term's estimate is a posterior mean over such projections,
+    ///   which mixes the faces and has no single active set.
     /// - Conditioning on the active set is unavailable for the same reason.
     /// - Both laws hold for a fixed, unpenalized cone. Here the penalty and its
     ///   REML-selected λ shrink every face together, and the mixture weights

@@ -148,8 +148,9 @@ bounded(x, min=0, max=1, target=0.5, strength=3)
   box of the coefficient. It is exactly
   `linear(x, min=, max=, double_penalty=false)`. The bounds are linear
   inequality constraints, so the posterior mode is the constrained
-  maximum-likelihood fit and sits on the bound when the box binds; the
-  published coefficient is the mean of that truncated posterior. It
+  maximum-likelihood fit and sits on the bound when the box binds. The
+  published coefficient is the mean of the posterior without the box,
+  each draw moved to its nearest point in the box. It
   cannot take `double_penalty=true`. (A flat prior on the logit chart
   would be improper: the likelihood tends to a positive constant as the
   chart runs to either rail. Flat on the box pulled back to the chart is

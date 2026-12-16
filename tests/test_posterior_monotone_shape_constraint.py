@@ -5,9 +5,7 @@ Root cause: a ``shape='monotone_increasing'`` smooth imposes the monotone cone
 as coefficient inequalities ``γ_j ≥ 0`` enforced by the constrained P-IRLS, so
 the fitted curve is monotone — but ``model.sample()`` drew an unconstrained
 Gaussian on the spline coefficients, leaving the cone, so ~30% of drawn curves
-were non-monotone. The fix samples the Laplace posterior truncated to the
-coefficient cone (exact reflective HMC), so every drawn coefficient vector — and
-hence every drawn curve — is in the cone.
+were non-monotone. Every draw now moves to its nearest point in the cone.
 
 Angles:
 
@@ -15,7 +13,7 @@ Angles:
 * monotone-decreasing: the mirror image;
 * the fitted point estimate stays monotone (untouched by the fix); and
 * the posterior is non-degenerate (the drawn curves are not all identical —
-  truncation restricts the cone but does not collapse the spread).
+  the cone does not collapse the spread).
 """
 from __future__ import annotations
 
@@ -94,8 +92,7 @@ def test_convex_posterior_curves_are_convex() -> None:
 
 
 def test_monotone_posterior_is_non_degenerate() -> None:
-    # The truncated posterior must still be dispersed: the drawn curves should
-    # not all collapse onto the point estimate.
+    # The drawn curves should not all collapse onto the point estimate.
     rng = np.random.default_rng(0)
     n = 300
     x = np.sort(rng.uniform(0, 1, n))

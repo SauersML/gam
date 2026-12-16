@@ -104,9 +104,9 @@ Why the number is withheld:
 - Chi-bar-square (a mixture of χ² laws weighted by the cone's face
   probabilities) and tests conditional on the active set are the textbook fixes.
   Both are the null law of the **cone projection** with a fixed cone. The
-  coefficients here are the **truncated posterior mean**, which lies strictly
-  inside the cone and has no active set. Its λ is selected by REML on the same
-  data. Neither reference applies.
+  coefficients here are a **posterior mean over projections**, which mixes the
+  faces of the cone and has no single active set. Its λ is selected by REML on
+  the same data. Neither reference applies.
 
 `basis_check` still reports for these terms. It tests structure outside the
 term's column span, which the cone does not restrict: its score is built from
@@ -115,7 +115,7 @@ design, so for a Gaussian identity fit the score equals the enrichment
 projection of `y` and does not depend on the shape term's coefficients at all.
 The fit enters only through the dispersion estimate, as it does for an
 unconstrained term. For other families the score uses the fitted mean, which
-is consistent under the null for the truncated posterior mean as it is for the
+is consistent under the null for a constrained posterior mean as it is for the
 unconstrained one.
 
 ## basis_check() — is the basis big enough?

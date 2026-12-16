@@ -177,8 +177,8 @@ model class, so it is always one of:
 | `"nuts"` | No-U-Turn HMC on the exact posterior | `True` |
 | `"polya-gamma"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior | `True` |
 | `"polya-gamma-jeffreys"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior under the Jeffreys prior `det I(β)^½` (a Firth fit): each Gibbs coefficient draw is an independence proposal accepted with probability `min(1, det I(β')^½ / det I(β)^½)`; `acceptance_rate` is reported | `True` |
-| `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, and the transformation-normal rejection draws | `False` |
-| `"truncated-laplace"` | Reflective HMC on the inequality-truncated Gaussian approximation (shape-constrained standard fits); `rhat` / `ess` are measured | `False` |
+| `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, the draws of a standard fit under constraints (each moved to its nearest point that satisfies them), and the transformation-normal rejection draws | `False` |
+| `"truncated-laplace"` | Reflective HMC on the inequality-truncated Gaussian approximation (constrained fits of the other model classes); `rhat` / `ess` are measured | `False` |
 
 `is_exact` therefore means "the draws target the model's exact posterior
 rather than a Gaussian approximation of it". A Gaussian-identity standard

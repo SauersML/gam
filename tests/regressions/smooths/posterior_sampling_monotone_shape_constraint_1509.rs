@@ -10,9 +10,7 @@
 //! Before the fix, `model.sample()` drew a plain Gaussian on the raw spline
 //! coefficients with no awareness of the shape inequalities, so ~30% of drawn
 //! curves decreased while the sampler still reported `rhat ≈ 1` /
-//! `converged = true`. The sampler now routes shape constraints (and box
-//! constraints, #1507) through a truncated-Gaussian Gibbs sampler whose every
-//! draw satisfies `A·β ≥ b` by construction.
+//! `converged = true`. Every draw now moves to its nearest point with `A·β ≥ b`.
 //!
 //! The constraint rows `A` are exactly the first-derivative B-spline control
 //! differences, independent of observed covariate locations or an evaluation

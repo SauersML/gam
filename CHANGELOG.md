@@ -1,6 +1,15 @@
 ## Unreleased
 
 - **The standard fit was reviewed for wrong answers.** These results change:
+  - *Coefficients under constraints.* A standard fit with `shape=`, `nonnegative()`,
+    `nonpositive()` or `linear(min=, max=)` reports the mean of the posterior without the
+    constraints, each draw moved to its nearest point that satisfies them, and `sample()`
+    draws from that law. It reported the mean of the posterior cut off at the constraints,
+    which lies inside every constraint that binds, by up to a standard error each, and these
+    shifts add up along a curve. In a simulation of a monotone smooth on a step (2,000 rows,
+    20 basis functions) the error falls from 0.029 to 0.018 and the 95% intervals cover 93%
+    instead of 68%. With 10 basis functions it falls from 0.035 to 0.028, but there the
+    smooth without the constraint is still better (0.023), and the intervals cover only 68%.
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
     constraints bind. Smoothing-corrected predictions beside a parametric covariate used the
     solver's internal columns, and an improper posterior could be certified as proper when the
