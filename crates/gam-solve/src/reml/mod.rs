@@ -6321,7 +6321,7 @@ impl RemlArena {
 /// 1246493). A search therefore prices the Laplace criterion, decides once at
 /// its certified optimum, and either declines there or latches and continues
 /// the corrected search from that optimum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlockCorrectionDecision {
     /// Decided at the first evaluation whose verdict engages (a fixed-ρ caller).
     AtFirstEngagedEvaluation,
@@ -6330,11 +6330,26 @@ pub(crate) enum BlockCorrectionDecision {
     DeferredToOptimum,
     /// The next evaluation, at the search's certified optimum, decides.
     DecidingAtOptimum,
-    /// The skewness did not engage at the certified optimum, or the correction
-    /// moves the curve negligibly there: zero for the fit.
+    /// The skewness did not engage at the certified optimum: zero for the fit.
     DeclinedAtOptimum,
+    /// The correction moves the curve negligibly from the certified optimum: no
+    /// evaluation carries it, and the published criterion adds it once.
+    NegligibleAtOptimum(NegligibleBlockCorrection),
     /// Admitted at the certified optimum and latched.
     AdmittedAtOptimum,
+}
+
+/// A block correction at the Laplace optimum of a search that did not have to
+/// follow it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NegligibleBlockCorrection {
+    /// `−Δ_b`, which the corrected criterion adds there.
+    pub(crate) cost: f64,
+    /// `½ δρᵀ V_ρρ δρ`: how far the corrected criterion falls from there to its
+    /// own minimum, for the first-order shift `δρ` of the optimum.
+    pub(crate) decrease_left: f64,
+    /// The certified error of the quadrature behind `cost`.
+    pub(crate) error: f64,
 }
 
 /// The #784 block quadrature latched beside the admission (#2623): whether the
