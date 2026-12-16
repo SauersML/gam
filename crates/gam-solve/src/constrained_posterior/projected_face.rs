@@ -215,7 +215,7 @@ impl ProjectedFace {
         Ok(squares.iter().fold(0.0f64, |most, &square| most.max(square)).sqrt())
     }
 
-    /// A standard deviation whose normal tails bound, around their mean, those of
+    /// A standard deviation whose normal tails bound, around their median, those of
     /// `lift·values` over the nodes. A move to the nearest point lengthens no distance of
     /// the metric. `width` is what [`Self::widening`] gives.
     pub(super) fn deviation(&self, lift: ArrayView1<'_, f64>, width: f64) -> f64 {

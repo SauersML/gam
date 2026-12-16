@@ -351,12 +351,13 @@ pub(super) fn constrained_posterior(
         mode.clone()
     } else {
         // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
-        let step = factor.certified_vector_solve(
+        let gradient = pirls.penalized_gradient_transformed.view().insert_axis(Axis(1));
+        let step = factor.certified_solve(
             &pirls.stabilizedhessian_transformed,
-            &pirls.penalized_gradient_transformed,
+            &gradient.to_owned(),
             "constrained posterior unconstrained centre",
         )?;
-        qs.dot(&(pirls.beta_transformed.as_ref() - &step))
+        qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
     };
     ConstrainedPosteriorGeometry::projected(constraints.clone(), mode, center, normals)
         .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))

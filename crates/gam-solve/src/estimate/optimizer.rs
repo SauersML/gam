@@ -269,7 +269,10 @@ pub(crate) fn optimize_external_design_with_specs(
     let constrained = constraints
         .as_ref()
         .filter(|_| !gaussian)
-        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
+        .map(|constraints| {
+            let constrained = Some((constraints, &free.likelihood));
+            accept_fit(&state, &cfg, constrained, y, w, offset, &rho)
+        })
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
     let nearest = constraints
@@ -554,27 +557,27 @@ pub(crate) fn optimize_external_design_with_specs(
 /// The reported fit: the solve at the certified ρ, with the family's own dispersion
 /// refined at the converged predictor (#678, #769). λ is fixed, so the two cannot
 /// chase each other. A Gaussian fit solves from the search's own sufficient statistics.
+///
+/// Constraints come with the likelihood of the fit without them, whose dispersion the
+/// solve holds: what they take out of the fit is not noise.
 fn accept_fit(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
-    constraints: Option<&pirls::LinearInequalityConstraints>,
+    constrained: Option<(&pirls::LinearInequalityConstraints, &GlmLikelihoodSpec)>,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
     let statistics = state.gaussian_fixed_cache_if_eligible();
+    let (constraints, estimated) = constrained.unzip();
+    let likelihood = estimated.unwrap_or(&cfg.likelihood);
+    // The outer search estimated `θ`, so every solve holds it.
+    let held = constrained.is_some()
+        || matches!(likelihood.scale, LikelihoodScaleMetadata::EstimatedNegBinTheta { .. });
     let mut config = cfg.as_pirls_config();
-    // The outer search estimated `θ`; the solve holds it there.
-    let searched_theta = match config.likelihood.spec.response {
-        ResponseFamily::NegativeBinomial {
-            theta,
-            theta_fixed: false,
-        } => Some(theta),
-        _ => None,
-    };
-    if let Some(theta) = searched_theta {
-        config.likelihood = config.likelihood.with_negbin_theta_frozen_for_search(theta);
+    if held {
+        config.likelihood = with_given_dispersion(likelihood);
     }
     let rho = LogSmoothingParamsView::new(rho.view())?;
     let solve = |start: Option<&Coefficients>| {
@@ -597,12 +600,12 @@ fn accept_fit(
             },
             &config,
             start,
-            true,
+            !held,
             None,
         )
         .map(|(mut fit, _)| {
-            if searched_theta.is_some() {
-                fit.likelihood = cfg.likelihood.clone();
+            if held {
+                fit.likelihood = likelihood.clone();
             }
             fit
         })
@@ -620,6 +623,20 @@ fn accept_fit(
         return Ok(fit);
     }
     solve(None)
+}
+
+/// `likelihood` with the dispersion it carries given instead of estimated.
+fn with_given_dispersion(likelihood: &GlmLikelihoodSpec) -> GlmLikelihoodSpec {
+    use LikelihoodScaleMetadata as Scale;
+    let given = likelihood.clone();
+    match likelihood.scale {
+        Scale::EstimatedGammaShape { shape } => given.with_gamma_shape_frozen_for_search(shape),
+        Scale::EstimatedBetaPhi { phi } => given.with_beta_phi_frozen_for_search(phi),
+        Scale::EstimatedTweediePhi { phi } => given.with_tweedie_phi_frozen_for_search(phi),
+        Scale::EstimatedDispersion { phi } => given.with_dispersion_phi_frozen_for_search(phi),
+        Scale::EstimatedNegBinTheta { theta } => given.with_negbin_theta_frozen_for_search(theta),
+        _ => given,
+    }
 }
 
 /// `Σ w(y − η)²`, exactly zero where every residual is the rounding of the `terms`

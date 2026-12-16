@@ -204,6 +204,35 @@ mod tests {
         assert!((total / y.sum() - 1.0).abs() < 1e-6, "{total} against {}", y.sum());
     }
 
+    /// A slope that may not rise leaves the rise of a Gamma response in the residuals. It is
+    /// no noise, so the shape is that of the fit without the bound.
+    #[test]
+    fn a_binding_bound_leaves_the_gamma_shape_alone() {
+        let n = 400;
+        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+            0 => 1.0,
+            1 => (3.0 * i as f64).sin(),
+            _ => 2.0 * i as f64 / (n - 1) as f64 - 1.0,
+        });
+        let y = Array1::from_shape_fn(n, |i| {
+            let noise = 0.2 * (1.7 * (i * i) as f64).sin();
+            (1.5 + 0.3 * x[[i, 1]] + 1.5 * x[[i, 2]] + noise).exp()
+        });
+        let family =
+            LikelihoodSpec::new(ResponseFamily::Gamma, InverseLink::Standard(StandardLink::Log));
+        let slack = bounded_fit(&x, &y, family.clone(), 1.0);
+        let binding = bounded_fit(&x, &y, family, -1.0);
+        assert!(slack.beta_flat()[2] > 1.0, "the bound is far from the fit");
+        assert_eq!(binding.beta_flat()[2], 0.0, "the slope sits on its bound");
+        assert_eq!(binding.likelihood_scale, slack.likelihood_scale);
+        let gam_problem::LikelihoodScaleMetadata::EstimatedGammaShape { shape } =
+            binding.likelihood_scale
+        else {
+            panic!("an estimated shape, not {:?}", binding.likelihood_scale);
+        };
+        assert!((25.0..100.0).contains(&shape), "the noise has shape 50, not {shape}");
+    }
+
     /// `β₂ ≥ 0` binds, so the degrees of freedom are those of the ridge fit on the other
     /// two columns, while `σ̂²` is that of the fit without the bound.
     #[test]

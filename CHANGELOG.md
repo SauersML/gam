@@ -10,8 +10,13 @@
     20 basis functions) the error falls from 0.029 to 0.018 and the 95% intervals cover 93%
     instead of 68%. With 10 basis functions it falls from 0.035 to 0.028, but there the
     smooth without the constraint is still better (0.023), and the intervals cover only 68%.
+    Its mean and its intervals are those of the moved draws. Where constraints bind, the
+    intervals cover less often than those of the smooth without them, and a coefficient that
+    sits on its bound can have the interval [0, 0].
   - *Shape constraints.* A constrained fit counts its degrees of freedom on the face where its
-    constraints bind. Smoothing-corrected predictions beside a parametric covariate used the
+    constraints bind. Its smoothing parameters, its dispersion and its `reml_score` are those of
+    the fit without the constraints, so that score cannot compare the two. A Gamma, Beta or
+    Tweedie fit counted what a bound took out of it as noise. Smoothing-corrected predictions beside a parametric covariate used the
     solver's internal columns, and an improper posterior could be certified as proper when the
     curvature was above about 1e6. A Gaussian response of size 1e-7 lost its shape, and one of
     size 1e9 was refused: the fit now runs in the response's own units.
