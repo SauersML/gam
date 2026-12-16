@@ -3862,7 +3862,6 @@ name = "gam-solve"
 version = "0.3.157"
 dependencies = [
  "approx",
- "cudarc",
  "faer",
  "gam-gpu",
  "gam-linalg",
