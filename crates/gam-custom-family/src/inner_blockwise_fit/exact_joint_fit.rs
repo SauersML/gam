@@ -1217,10 +1217,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             hessian += &jeffreys.term.curvature;
             hessian += &jeffreys.completion;
         }
-        let model = FaceModel::new(hessian, rhs.clone(), &metric, &beta, constraints.as_ref())?;
-
-        // ---- the certificate
-        let spectrum = &model.spectrum;
         let row_bands = row_sum_bands(at.workspace.as_ref(), total_p)?.unwrap_or(assembled_band);
         let gradient_bands = stationarity_bands(
             row_bands + predictor_rounding_bands(&likelihood, &beta),
@@ -1229,11 +1225,22 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             joint_bundle,
             jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
         )?;
+        let model = FaceModel::new(
+            hessian,
+            rhs.clone(),
+            &gradient_bands,
+            &metric,
+            &beta,
+            constraints.as_ref(),
+        )?;
+
+        // ---- the certificate
+        let spectrum = &model.spectrum;
         // No trust region can referee a decrement below what one evaluation of the
         // objective resolves (#2695).
         let resolution = search.resolution.measured();
         let floor = joint_objective_roundoff_slack(objective, objective, resolution);
-        let mut bands = spectrum.decrement_rounding_bands(&gradient_bands);
+        let mut bands = spectrum.decrement_rounding_bands();
         bands.identified = bands.identified.max(floor);
         bands.weakly_identified = bands.weakly_identified.max(floor);
         let decrement = spectrum.newton_decrement();

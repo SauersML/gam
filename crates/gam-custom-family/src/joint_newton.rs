@@ -918,7 +918,8 @@ mod penalized_hessian_rank_tests {
         let mut rhs = Array1::<f64>::zeros(P);
         rhs[WEAK_INDEX] = 0.25;
         let metric = Array1::<f64>::ones(P);
-        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &metric)
+        let exact = Array1::zeros(P);
+        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &exact, &metric)
             .expect("diagonal penalized Hessian must decompose");
         assert!(
             WEAK_CURVATURE > spectrum.numerical_floor,

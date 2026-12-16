@@ -32,10 +32,12 @@ pub(crate) struct FaceModel {
 }
 
 impl FaceModel {
-    /// The model at `beta`, which must satisfy `constraints`.
+    /// The model at `beta`, which must satisfy `constraints`. The right-hand side is known to
+    /// within `rhs_band` per coefficient.
     pub(crate) fn new(
         hessian: Array2<f64>,
         rhs: Array1<f64>,
+        rhs_band: &Array1<f64>,
         metric_diag: &Array1<f64>,
         beta: &Array1<f64>,
         constraints: Option<&ConstraintSet>,
@@ -43,6 +45,7 @@ impl FaceModel {
         let p = beta.len();
         if hessian.dim() != (p, p)
             || rhs.len() != p
+            || rhs_band.len() != p
             || metric_diag.len() != p
             || constraints.is_some_and(|set| set.ncols() != p)
         {
@@ -75,7 +78,8 @@ impl FaceModel {
             project_onto_tangent(&mut hessian, &mut tangent_rhs, &root, &normals)?;
             Some(full)
         };
-        let spectrum = WhitenedHessianSpectrum::decompose(&hessian, &tangent_rhs, &metric)?;
+        let spectrum =
+            WhitenedHessianSpectrum::decompose(&hessian, &tangent_rhs, rhs_band, &metric)?;
         Ok(Self {
             hessian,
             rhs,
@@ -330,7 +334,9 @@ mod tests {
         set: &ConstraintSet,
         radius: f64,
     ) -> (FaceModel, Array1<f64>) {
-        let model = FaceModel::new(hessian.clone(), rhs.clone(), metric, beta, Some(set)).expect("model");
+        let exact = Array1::zeros(beta.len());
+        let model = FaceModel::new(hessian.clone(), rhs.clone(), &exact, metric, beta, Some(set))
+            .expect("model");
         let step = model.step(beta, Some(set), radius).expect("step");
         assert_eq!(
             feasible_fraction(set, beta, &step).expect("feasibility"),
@@ -553,7 +559,8 @@ mod tests {
     fn a_singular_or_indefinite_model_has_a_step_without_a_radius() {
         let free = |hessian: Array2<f64>, rhs: Array1<f64>| {
             let beta = Array1::zeros(rhs.len());
-            let model = FaceModel::new(hessian, rhs, &Array1::ones(beta.len()), &beta, None)
+            let exact = beta.clone();
+            let model = FaceModel::new(hessian, rhs, &exact, &Array1::ones(beta.len()), &beta, None)
                 .expect("model");
             model.step(&beta, None, f64::INFINITY).expect("step")
         };
@@ -567,6 +574,7 @@ mod tests {
         let model = FaceModel::new(
             array![[-1.0]],
             array![-1.0],
+            &array![0.0],
             &array![1.0],
             &beta,
             Some(&set),
@@ -596,8 +604,10 @@ mod tests {
             );
             let rhs = &across * 0.2;
             let beta = Array1::zeros(3);
+            let exact = beta.clone();
             let model =
-                FaceModel::new(likelihood + penalty, rhs, &metric, &beta, None).expect("model");
+                FaceModel::new(likelihood + penalty, rhs, &exact, &metric, &beta, None)
+                    .expect("model");
             let step = model.step(&beta, None, f64::INFINITY).expect("step");
             assert_close(&step, (&across * 0.5).as_slice().expect("contiguous"), 1e-6);
         }
@@ -609,6 +619,7 @@ mod tests {
         let refused = FaceModel::new(
             Array2::eye(2),
             array![1.0],
+            &Array1::zeros(2),
             &Array1::ones(2),
             &Array1::zeros(2),
             Some(&set),
