@@ -88,6 +88,19 @@ fn a_difference_of_comparable_scores_does_not_depend_on_units() {
     }
 }
 
+/// A smooth that estimates its length scale is searched and scored on another route.
+#[test]
+fn an_estimated_length_scale_keeps_the_score_in_the_units_of_the_response() {
+    let gap = |unit: f64| {
+        score(&fit("y ~ matern(z)", 1.0, unit)) - score(&fit(SMALL, 1.0, unit))
+    };
+    let (one, thousand) = (gap(1.0), gap(1e3));
+    assert!(
+        (thousand - one).abs() <= 1e-4 * one.abs().max(1.0),
+        "the gap is {thousand} in units of a thousandth, and {one} in units of one"
+    );
+}
+
 /// Only the intercept is unpenalized, and its curvature `H₀` is `n` for a
 /// Gaussian fit and `Σμ = Σy` for a Poisson one. A criterion at a fixed
 /// dispersion leaves out the `½·log 2π` that the profiled one holds.
