@@ -179,22 +179,6 @@ impl BmsFlexGpuBackend {
             .module
             .get_or_compile(&self.inner.ctx, "bms_flex", PROBE_KERNEL_SOURCE)
     }
-
-    /// Return a short string describing the backend state, for logs.
-    pub fn describe(&self) -> String {
-        #[cfg(target_os = "linux")]
-        {
-            return format!(
-                "bms_flex backend: device={:?} module_loaded={}",
-                self.inner.ctx.name().ok(),
-                self.inner.module.get().is_some()
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            "bms_flex backend: unavailable (not Linux)".to_string()
-        }
-    }
 }
 
 // ────────────────────────────────────────────────────────────────────────

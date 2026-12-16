@@ -1185,7 +1185,6 @@ impl BernoulliMarginalSlopeFamily {
         let plan = decide_row_primary_hessian_cache(
             n,
             r,
-            BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
             stable_capacity,
             runtime_available,
             workspace_pinned,
@@ -1205,16 +1204,6 @@ impl BernoulliMarginalSlopeFamily {
                 <= plan.global_pin_budget_bytes;
         let race = gpu_decision.race.filter(|_| resident || host_pin_race_fits);
         let use_gpu = gpu_decision.use_gpu && (resident || host_pin_admitted);
-        let gpu_decision = if (use_gpu, race) == (gpu_decision.use_gpu, gpu_decision.race) {
-            gpu_decision
-        } else {
-            gam_gpu::GpuDecision {
-                use_gpu,
-                race,
-                reason: "cpu-device-host-pin-outside-memory-plan",
-                ..gpu_decision
-            }
-        };
         // When policy selects GPU, or races it, backend readiness is part of the
         // execution contract. A failed probe is surfaced immediately; silently
         // changing algorithms after selection would make both performance and
@@ -1237,14 +1226,7 @@ impl BernoulliMarginalSlopeFamily {
             if resident {
                 let (race, cpu, device) = gam_gpu::ReusedStateRace::build(
                     shape,
-                    || {
-                        self.build_row_primary_hessian_cpu_cache(
-                            block_states,
-                            cache,
-                            &plan,
-                            &gpu_decision,
-                        )
-                    },
+                    || self.build_row_primary_hessian_cpu_cache(block_states, cache, &plan),
                     || self.build_row_primary_hessian_device_resident(block_states, cache),
                 )?;
                 return Ok(RowPrimaryEvalCache::Racing(Box::new(RowPrimaryEvalRace {
@@ -1255,14 +1237,7 @@ impl BernoulliMarginalSlopeFamily {
             }
             return gam_gpu::race_row_kernel(
                 shape,
-                || {
-                    self.build_row_primary_hessian_cpu_cache(
-                        block_states,
-                        cache,
-                        &plan,
-                        &gpu_decision,
-                    )
-                },
+                || self.build_row_primary_hessian_cpu_cache(block_states, cache, &plan),
                 || {
                     self.build_row_primary_hessian_device_outputs(block_states, cache)
                         .map(drop)
@@ -1270,12 +1245,7 @@ impl BernoulliMarginalSlopeFamily {
             );
         }
         if !use_gpu {
-            return self.build_row_primary_hessian_cpu_cache(
-                block_states,
-                cache,
-                &plan,
-                &gpu_decision,
-            );
+            return self.build_row_primary_hessian_cpu_cache(block_states, cache, &plan);
         }
         let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
             "BMS row-primary-hessian-device n={n} r={r} kernel={}",
@@ -1351,14 +1321,13 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// The CPU executor's cache under the memory plan: a pin when the plan
-    /// materializes one, tiles when reuse pays for them and they fit, otherwise
+    /// materializes one, tiles when they fit together, otherwise
     /// nothing, and the rows are streamed.
     fn build_row_primary_hessian_cpu_cache(
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
         plan: &RowPrimaryHessianCachePlan,
-        gpu_decision: &gam_gpu::GpuDecision,
     ) -> Result<RowPrimaryEvalCache, String> {
         let n = self.y.len();
         let r = cache.primary.total;
@@ -1366,10 +1335,7 @@ impl BernoulliMarginalSlopeFamily {
             let tiled_budget_bytes = plan
                 .global_pin_budget_bytes
                 .saturating_sub(plan.workspace_pinned_bytes);
-            if plan.expected_reuse_passes >= BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES
-                && plan.bytes <= tiled_budget_bytes
-                && n > 0
-            {
+            if plan.bytes <= tiled_budget_bytes && n > 0 {
                 let process_monitor_guard = gam_runtime::process_monitor::track_scope(format!(
                     "BMS row-primary-hessian-tiles n={n} r={r} bytes={} tile_rows={} global_budget={}",
                     plan.bytes, BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS, plan.global_pin_budget_bytes
@@ -1386,12 +1352,10 @@ impl BernoulliMarginalSlopeFamily {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 drop(process_monitor_guard);
-                return Ok(RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles::new(
-                    n,
-                    r,
-                    BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS,
+                return Ok(RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles {
+                    tile_rows: BMS_ROW_PRIMARY_HESSIAN_TILE_ROWS,
                     tiles,
-                )));
+                }));
             }
             return Ok(RowPrimaryEvalCache::Empty);
         }

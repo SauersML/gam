@@ -761,7 +761,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_materializes_aou_shape() {
     let plan = decide_row_primary_hessian_cache(
         195_780,
         20,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         16 * 1024 * 1024 * 1024,
         16 * 1024 * 1024 * 1024,
         0,
@@ -770,7 +769,7 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_materializes_aou_shape() {
     assert!(plan.materialize);
     assert_eq!(
         plan.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     );
 }
 
@@ -781,7 +780,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_streams_when_single_cache_exc
     let plan = decide_row_primary_hessian_cache(
         195_780,
         20,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         2 * 1024 * 1024 * 1024,
         2 * 1024 * 1024 * 1024,
         0,
@@ -800,7 +798,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_streams_when_global_pin_exhau
     let plan = decide_row_primary_hessian_cache(
         195_780,
         20,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         16 * 1024 * 1024 * 1024,
         16 * 1024 * 1024 * 1024,
         (15 * 1024 * 1024 * 1024) / 2,
@@ -810,20 +807,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_streams_when_global_pin_exhau
         plan.reason,
         RowPrimaryHessianCacheReason::GlobalPinExceedsRamFraction
     );
-}
-
-#[test]
-fn bernoulli_flex_row_primary_hessian_cache_policy_streams_low_reuse() {
-    let plan = decide_row_primary_hessian_cache(
-        100,
-        4,
-        1,
-        16 * 1024 * 1024 * 1024,
-        16 * 1024 * 1024 * 1024,
-        0,
-    );
-    assert!(!plan.materialize);
-    assert_eq!(plan.reason, RowPrimaryHessianCacheReason::ReuseTooLow);
 }
 
 #[test]
@@ -843,7 +826,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     let plan_hot = decide_row_primary_hessian_cache(
         n,
         r,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         plentiful,
         plentiful,
         0,
@@ -851,7 +833,7 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     assert!(plan_hot.materialize);
     assert_eq!(
         plan_hot.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     );
 
     // Later in the same fit, live available RAM has dropped to 3.18 GiB but
@@ -862,7 +844,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     let plan_cold = decide_row_primary_hessian_cache(
         n,
         r,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         plentiful,
         pressured,
         0,
@@ -873,7 +854,7 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     );
     assert_eq!(
         plan_cold.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     );
 
     // Sanity: feeding the pressured value as BOTH the stable floor and the
@@ -882,7 +863,6 @@ fn bernoulli_flex_row_primary_hessian_cache_policy_no_flip_under_memory_pressure
     let plan_prefix = decide_row_primary_hessian_cache(
         n,
         r,
-        BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
         pressured,
         pressured,
         0,
@@ -964,7 +944,6 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
         .row_primary_hessians
         .host_pin()
         .expect("host row-primary cache");
-    let r = host_cache.primary.total;
     let mut tiles = Vec::new();
     for rows in [0..5, 5..10, 10..14] {
         tiles.push(RowPrimaryEvalTile {
@@ -985,12 +964,10 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
         cell_family_forest: None,
         row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
         row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
-        row_primary_hessians: RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles::new(
-            family.y.len(),
-            r,
-            5,
+        row_primary_hessians: RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles {
+            tile_rows: 5,
             tiles,
-        )),
+        }),
         surface_thirds: RowTensors::new(family.y.len()),
         surface_fourths: RowTensors::new(family.y.len()),
         full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
@@ -1043,146 +1020,38 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
     }
 }
 
-/// The per-row primary-Hessian cache is taken exactly when the planner's own
-/// work ledger says building it amortizes, and at a large-scale flex shape it
-/// does.
-///
-/// #2425/#2487: this test used to run two `Instant::elapsed()` loops and assert
-/// `cached_elapsed < uncached_elapsed` with no margin at all. That is a
-/// wall-clock gate (SPEC rule 19) and a coin flip under fleet co-tenancy — the
-/// same defect that retired four GPU ratio gates in `4fa4012b4`. The claim
-/// worth keeping never needed a clock, because the planner already *counts* the
-/// work each route does:
-///
-///   * materialize → each row's primary Hessian is lowered once, `n` in total;
-///   * stream → `exact_newton_joint_hessian_matvec_from_cache` finds
-///     `row_primary_hessians` `Empty` and re-runs
-///     `lower_flex_row` for every row on every reuse
-///     pass, `n · expected_reuse_passes` in total.
-///
-/// So the saving is `(passes − 1) · n` row lowerings — an integer, identical on
-/// every box, and the quantity `decide_row_primary_hessian_cache` actually
-/// branches on. This test owns that decision and the crossover on both of its
-/// gates; that the two routes compute the *same* numbers is
-/// `bernoulli_flex_hvp_cache_matches_uncached_path_small_case`.
+/// The row-primary Hessian cache of a small flex fit is built, and at one shape
+/// the plan turns exactly at its single-cache budget.
 #[test]
-fn bernoulli_flex_hvp_cache_materializes_when_reuse_amortizes_the_row_lowering() {
+fn bernoulli_flex_row_primary_hessian_cache_turns_at_its_memory_budget() {
     let (family, states) = make_flex_hvp_cache_test_family(96);
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("exact eval cache");
     let n = family.y.len();
     let r = cache.primary.total;
-    assert!(
-        r > 0,
-        "the flex fixture must carry a non-empty primary block, got r={r}"
-    );
-
-    // Budgets are supplied explicitly rather than read from the host so the
-    // decision under test is a function of the shape alone. `capacity` is far
-    // above the `n · (r² + r + 1) · 8 B` this shape needs, so the two memory
-    // gates are slack here and the reuse gate is the only thing deciding.
     let capacity: u64 = 64 << 30;
-    let passes = BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES;
-    let min_passes = BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES;
-    let plan = decide_row_primary_hessian_cache(n, r, passes, capacity, capacity, 0);
-    assert!(
-        plan.materialize,
-        "at n={n} r={r} with the production reuse count {passes} and a slack memory budget, the \
-         row-primary Hessian cache declined to materialize — reason={}",
-        plan.reason.as_str()
-    );
-    assert_eq!(
-        plan.reason,
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild,
-        "materializing here must be justified by reuse, not by a memory gate falling through"
-    );
+    let plan = decide_row_primary_hessian_cache(n, r, capacity, capacity, 0);
+    assert!(plan.materialize, "n={n} r={r}: {plan:?}");
 
-    // The work ledger itself: the whole point of the cache, stated as counts.
-    assert_eq!(
-        plan.materialized_row_hessian_evals, n,
-        "materializing must lower each of the {n} rows exactly once"
-    );
-    assert_eq!(
-        plan.streamed_row_hessian_evals,
-        n * passes,
-        "streaming must re-lower all {n} rows on each of the {passes} reuse passes"
-    );
-    assert!(
-        plan.streamed_row_hessian_evals > plan.materialized_row_hessian_evals,
-        "the ledger the decision is made on says streaming costs no more than materializing: \
-         streamed={} materialized={}",
-        plan.streamed_row_hessian_evals,
-        plan.materialized_row_hessian_evals
-    );
-
-    // Crossover on the reuse gate, pinned by the adjacent pair. Without the
-    // negative arm the positive one proves nothing — a planner that
-    // materialized unconditionally would pass it.
-    let at_min = decide_row_primary_hessian_cache(n, r, min_passes, capacity, capacity, 0);
-    assert!(
-        at_min.materialize,
-        "{min_passes} reuse passes is the documented minimum that amortizes the build, yet the \
-         plan declined — reason={}",
-        at_min.reason.as_str()
-    );
-    let below_min = decide_row_primary_hessian_cache(n, r, min_passes - 1, capacity, capacity, 0);
-    assert!(
-        !below_min.materialize,
-        "one pass below the minimum the build cannot be amortized — a single pass lowers every row \
-         once either way — yet the plan materialized: reason={}",
-        below_min.reason.as_str()
-    );
-    assert_eq!(
-        below_min.reason,
-        RowPrimaryHessianCacheReason::ReuseTooLow,
-        "below the reuse minimum the refusal must name the reuse gate"
-    );
-
-    // Crossover on the single-cache memory gate, at the same shape: the budget
-    // is derived from `plan.bytes` so the pair straddles `bytes >= budget`
-    // exactly, whatever `r` the fixture produces.
     let exact_fit_capacity = plan
         .bytes
         .saturating_mul(BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_DEN)
         / BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_NUM;
-    let too_small = decide_row_primary_hessian_cache(n, r, passes, exact_fit_capacity, capacity, 0);
-    assert!(
-        !too_small.materialize,
-        "a cache needing {} B against a single-cache budget of exactly {} B must decline, \
-         yet the plan materialized: reason={}",
-        plan.bytes,
-        too_small.single_cache_budget_bytes,
-        too_small.reason.as_str()
-    );
+    let too_small = decide_row_primary_hessian_cache(n, r, exact_fit_capacity, capacity, 0);
     assert_eq!(
         too_small.reason,
-        RowPrimaryHessianCacheReason::SingleCacheExceedsRamFraction,
-        "at the memory crossover the refusal must name the single-cache gate"
+        RowPrimaryHessianCacheReason::SingleCacheExceedsRamFraction
     );
-    // One budget-unit above that crossover the same shape must be admitted, so
-    // the refusal above is attributable to the gate and not to the shape.
     let just_fits = decide_row_primary_hessian_cache(
         n,
         r,
-        passes,
         exact_fit_capacity + BMS_ROW_PRIMARY_HESSIAN_SINGLE_FRACTION_DEN,
         capacity,
         0,
     );
-    assert!(
-        just_fits.materialize,
-        "one budget unit above the crossover the single-cache gate must admit {} B against {} B, \
-         yet the plan declined: reason={}",
-        plan.bytes,
-        just_fits.single_cache_budget_bytes,
-        just_fits.reason.as_str()
-    );
+    assert!(just_fits.materialize, "{just_fits:?}");
 
-    // Reachability: the production builder must actually take the materialized
-    // route at this shape, or the counts above describe a path this test never
-    // reaches. `n · (r² + r + 1) · 8 B` is well under a megabyte here, so a
-    // refusal means the host could not spare that — which is worth failing on.
     let built = family
         .build_row_primary_hessian_cache(&states, &cache)
         .expect("row Hessian cache");

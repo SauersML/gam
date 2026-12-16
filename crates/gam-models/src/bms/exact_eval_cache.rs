@@ -78,42 +78,26 @@ pub(super) fn row_primary_cache_memory_readings(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowPrimaryHessianCacheReason {
-    ReuseTooLow,
     SingleCacheExceedsRamFraction,
     GlobalPinExceedsRamFraction,
-    ReuseAmortizesBuild,
-}
-
-impl RowPrimaryHessianCacheReason {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReuseTooLow => "reuse_too_low",
-            Self::SingleCacheExceedsRamFraction => "single_cache_exceeds_ram_fraction",
-            Self::GlobalPinExceedsRamFraction => "global_pin_exceeds_ram_fraction",
-            Self::ReuseAmortizesBuild => "reuse_amortizes_build",
-        }
-    }
+    Fits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RowPrimaryHessianCachePlan {
     pub(super) materialize: bool,
     pub(super) bytes: u64,
-    pub(super) stable_capacity_bytes: u64,
-    pub(super) runtime_available_bytes: u64,
     pub(super) workspace_pinned_bytes: u64,
     pub(super) single_cache_budget_bytes: u64,
     pub(super) global_pin_budget_bytes: u64,
-    pub(super) expected_reuse_passes: usize,
-    pub(super) materialized_row_hessian_evals: usize,
-    pub(super) streamed_row_hessian_evals: usize,
     pub(super) reason: RowPrimaryHessianCacheReason,
 }
 
+/// Whether the row-primary block of `n` rows is kept. Every inner step reads it
+/// several times, so it is kept wherever it fits.
 pub(super) fn decide_row_primary_hessian_cache(
     n: usize,
     r: usize,
-    expected_reuse_passes: usize,
     // Stable, monotone capacity floor (`max` of available RAM ever observed
     // this process). Drives the per-shape single-cache budget so the decision
     // does not flip mid-fit on a transient available-memory dip.
@@ -142,28 +126,19 @@ pub(super) fn decide_row_primary_hessian_cache(
     let global_pin_budget_bytes = runtime_available_bytes
         .saturating_mul(BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_NUM)
         / BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN.max(1);
-    let streamed_row_hessian_evals = n.saturating_mul(expected_reuse_passes);
-    let materialized_row_hessian_evals = n;
-    let reason = if expected_reuse_passes < BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES {
-        RowPrimaryHessianCacheReason::ReuseTooLow
-    } else if bytes >= single_cache_budget_bytes {
+    let reason = if bytes >= single_cache_budget_bytes {
         RowPrimaryHessianCacheReason::SingleCacheExceedsRamFraction
     } else if workspace_pinned_bytes.saturating_add(bytes) > global_pin_budget_bytes {
         RowPrimaryHessianCacheReason::GlobalPinExceedsRamFraction
     } else {
-        RowPrimaryHessianCacheReason::ReuseAmortizesBuild
+        RowPrimaryHessianCacheReason::Fits
     };
     RowPrimaryHessianCachePlan {
-        materialize: matches!(reason, RowPrimaryHessianCacheReason::ReuseAmortizesBuild),
+        materialize: reason == RowPrimaryHessianCacheReason::Fits,
         bytes,
-        stable_capacity_bytes,
-        runtime_available_bytes,
         workspace_pinned_bytes,
         single_cache_budget_bytes,
         global_pin_budget_bytes,
-        expected_reuse_passes,
-        materialized_row_hessian_evals,
-        streamed_row_hessian_evals,
         reason,
     }
 }
@@ -230,14 +205,12 @@ pub(super) fn outer_search_working_set_bytes(
         let plan = decide_row_primary_hessian_cache(
             n as usize,
             r as usize,
-            BMS_ROW_PRIMARY_HESSIAN_EXPECTED_REUSE_PASSES,
             serial_available_bytes,
             serial_available_bytes,
             0,
         );
-        let tiled = plan.expected_reuse_passes >= BMS_ROW_PRIMARY_HESSIAN_MIN_REUSE_PASSES
-            && plan.bytes <= plan.global_pin_budget_bytes;
-        if (plan.materialize || tiled) && plan.bytes > 0 {
+        let kept = plan.materialize || plan.bytes <= plan.global_pin_budget_bytes;
+        if kept && plan.bytes > 0 {
             let pinned_caches = (plan.global_pin_budget_bytes / plan.bytes).min(caches);
             row_primary_blocks = pinned_caches.saturating_mul(plan.bytes);
         }
@@ -302,8 +275,6 @@ pub(super) struct RowPrimaryEvalTile {
 }
 
 pub(crate) struct RowPrimaryEvalTiles {
-    pub(super) n_rows: usize,
-    pub(super) r: usize,
     /// Uniform row stride the tiles were built at (every tile except possibly
     /// the last holds exactly `tile_rows` rows). Lets `tile_for_row` resolve a
     /// global row to its tile by a single division instead of a linear scan —
@@ -314,20 +285,6 @@ pub(crate) struct RowPrimaryEvalTiles {
 }
 
 impl RowPrimaryEvalTiles {
-    pub(super) fn new(
-        n_rows: usize,
-        r: usize,
-        tile_rows: usize,
-        tiles: Vec<RowPrimaryEvalTile>,
-    ) -> Self {
-        Self {
-            n_rows,
-            r,
-            tile_rows,
-            tiles,
-        }
-    }
-
     #[inline]
     pub(super) fn tile_for_row(&self, row: usize) -> Option<(&RowPrimaryEvalTile, usize)> {
         // Tiles are built at a uniform `tile_rows` stride starting at row 0, so
