@@ -80,6 +80,50 @@ fn outer_search_follows_one_trajectory_from_one_start() {
     );
 }
 
+/// A problem with an analytic Hessian runs the same search at any number of smoothing
+/// parameters. From 64 on it used to run a decoupled fixed-point walk instead, and a
+/// stall of that walk refused the fit with no other search tried.
+#[test]
+fn many_smoothing_parameters_run_the_search_their_derivatives_allow() {
+    let n = 70;
+    let center = Array1::from_shape_fn(n, |k| (0.7 * k as f64).sin());
+    let problem = OuterProblem::new(n)
+        .with_gradient(Derivative::Analytic)
+        .with_hessian(DeclaredHessianForm::Either)
+        .with_initial_rho(Array1::zeros(n))
+        .with_max_iter(64);
+    let cost_center = center.clone();
+    let eval_center = center.clone();
+    let mut obj = problem.build_objective(
+        (),
+        move |_: &mut (), theta: &Array1<f64>| {
+            let d = theta - &cost_center;
+            Ok(0.5 * d.dot(&d))
+        },
+        move |_: &mut (), theta: &Array1<f64>| {
+            let d = theta - &eval_center;
+            Ok(OuterEval {
+                cost: 0.5 * d.dot(&d),
+                gradient: d,
+                hessian: HessianValue::Dense(Array2::eye(theta.len())),
+                inner_beta_hint: None,
+            })
+        },
+        None::<fn(&mut ())>,
+        Some(
+            |_: &mut (), theta: &Array1<f64>| -> Result<EfsEval, EstimationError> {
+                panic!("a fixed-point step was asked for at {theta}")
+            },
+        ),
+    );
+    let result = problem
+        .run(&mut obj, "seventy smoothing parameters")
+        .expect("a convex quadratic certifies at any dimension");
+    assert_eq!(result.plan_used.solver, Solver::Arc);
+    let miss = (&result.rho - &center).mapv(f64::abs).sum();
+    assert!(miss < 1e-3, "converged {miss:.3e} away from the minimum");
+}
+
 /// With no caller start, the run enters from the problem's data-derived
 /// heuristic start, projected into the box, and nowhere else first.
 #[test]

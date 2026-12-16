@@ -3,7 +3,7 @@ use crate::model_types::PenaltySpec;
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::Array1;
 
-const DEFAULT_GAUGE_PRIORITY: u8 = 100;
+pub(crate) const DEFAULT_GAUGE_PRIORITY: u8 = 100;
 
 /// Generic block input for high-level built-in family APIs.
 #[derive(Clone)]

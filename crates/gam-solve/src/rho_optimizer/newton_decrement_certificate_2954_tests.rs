@@ -1724,6 +1724,33 @@ fn a_backtrack_without_a_resolved_decrease_is_a_typed_refusal_3012() {
     assert_eq!(published[0].to_bits(), theta.to_bits());
 }
 
+/// The other side of the deferral: the same contradicted model at a point whose
+/// projected gradient is inside the first-order band. `V` is constant while the
+/// reported gradient is `1e-3` with curvature `2e-3`, so the decrement
+/// `λ̂² = 5e-4 = 2·τ_stat` promises a decrease no step and no limit face delivers.
+/// The coordinate band there is `1e-3·(1 + ½ + 1e-3)`, above `|Pg|`, so the point
+/// certifies on that band and not on the bound the contradicted decrement had set.
+#[test]
+fn a_contradicted_decrement_certifies_on_the_first_order_band_3228() {
+    let theta = 5.0e-4;
+    let (outcome, published) = certify_scripted_2954(
+        2_000,
+        theta,
+        (-20.0, 20.0),
+        Some((true, true)),
+        |_| [0.6, 5.0e-7, 1.0e-6],
+        None,
+    );
+    let certificate =
+        outcome.expect("a decrement its criterion contradicts must not refuse a stationary point");
+    assert_eq!(certificate.stationarity.rung().label, "coordinate-band");
+    assert!(
+        certificate.criterion_error.is_none(),
+        "a contradicted decrement bounds no decrease: {certificate:?}",
+    );
+    assert_eq!(published[0].to_bits(), theta.to_bits());
+}
+
 /// The decrement tolerance is the statistical resolution less the objective
 /// band while the arithmetic resolves more than half of it, and the band itself
 /// once it does not (C3): continuous at `band_f = τ_stat/2`, never above

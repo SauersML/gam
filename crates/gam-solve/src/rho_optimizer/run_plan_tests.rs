@@ -3269,7 +3269,7 @@ fn finite_cost_stall_refuses_to_certify_strict_saddle_incumbent_2357() {
     // certified strict saddle (the #2357 eval#5 analogue at ρ₂≈5.4).
     let saddle_rho = array![5.4];
     let verdict = guard.observe(guard_sample(&saddle_rho, 100.0, 5.0e-4, Some(false)), NO_MODEL_DECREASE);
-    assert!(matches!(verdict, CostStallVerdict::Continue));
+    assert!(matches!(verdict, StallVerdict::Continue));
 
     // Three no-improvement evals (the ρ₂≈10.7 oscillation), each a stalled step
     // on a point the search had not visited. Pre-fix this certified the SADDLE as
@@ -3279,7 +3279,7 @@ fn finite_cost_stall_refuses_to_certify_strict_saddle_incumbent_2357() {
         let osc_rho = array![osc];
         let verdict = guard.observe(guard_sample(&osc_rho, 100.5, 5.0e-4, Some(true)), NO_MODEL_DECREASE);
         assert!(
-            matches!(verdict, CostStallVerdict::Continue),
+            matches!(verdict, StallVerdict::Continue),
             "stall #{k} at a strict-saddle incumbent must refuse to stop there, \
              not certify the saddle"
         );
@@ -3303,7 +3303,7 @@ fn finite_cost_stall_refuses_to_certify_strict_saddle_incumbent_2357() {
     let settled_rho = array![6.1];
     let last = guard.observe(guard_sample(&settled_rho, 99.0, 4.0e-4, Some(true)), 1.0);
     assert!(
-        matches!(last, CostStallVerdict::Converged),
+        matches!(last, StallVerdict::Converged),
         "a PSD best inside the certification band must certify at its own stall"
     );
     let published = exit
@@ -3349,7 +3349,7 @@ fn rejected_trials_that_move_do_not_prove_a_replay_at_a_strict_saddle() {
         let point = array![-2.6 - step, 4.8];
         let verdict = guard.observe(guard_sample(&point, 937.3, 8.0, Some(false)), NO_MODEL_DECREASE);
         assert!(
-            matches!(verdict, CostStallVerdict::Continue),
+            matches!(verdict, StallVerdict::Continue),
             "trial {trial}: a stall on a trial that moved is not a replay, so the strict-saddle \
              escape must be granted again"
         );
@@ -3367,13 +3367,13 @@ fn rejected_trials_that_move_do_not_prove_a_replay_at_a_strict_saddle() {
     assert!(
         matches!(
             guard.observe(guard_sample(&revisited, 937.3, 8.0, Some(false)), NO_MODEL_DECREASE),
-            CostStallVerdict::Continue
+            StallVerdict::Continue
         ),
         "the first stall on a fresh trial is not yet a replay"
     );
     let last = guard.observe(guard_sample(&revisited, 937.3, 8.0, Some(false)), NO_MODEL_DECREASE);
     assert!(
-        matches!(last, CostStallVerdict::FlatValleyStall { .. }),
+        matches!(last, StallVerdict::Floor { .. }),
         "a stall on the same trial from the same incumbent replays the last one and must halt"
     );
     assert!(
@@ -3924,21 +3924,21 @@ fn arc_cost_stall_guard_uses_cached_initial_sample_as_feasible_best() {
     assert!(
         matches!(
             guard.observe_infeasible(&separating_probe, ADAPTING_DECREASE),
-            CostStallVerdict::Continue
+            StallVerdict::Continue
         ),
         "a refusal whose model promised a resolvable decrease reaches no verdict"
     );
     assert!(
         matches!(
             guard.observe_infeasible(&separating_probe, ADAPTING_DECREASE),
-            CostStallVerdict::Continue
+            StallVerdict::Continue
         ),
         "nor does a second one"
     );
     assert!(
         matches!(
             guard.observe_infeasible(&separating_probe, NO_MODEL_DECREASE),
-            CostStallVerdict::Converged
+            StallVerdict::Converged
         ),
         "a refusal whose model promised nothing halts back to the cached seed"
     );
@@ -3966,7 +3966,7 @@ fn arc_infeasible_stall_refuses_cached_strict_saddle_2316() {
         assert!(
             matches!(
                 guard.observe_infeasible(&infeasible, NO_MODEL_DECREASE),
-                CostStallVerdict::Continue
+                StallVerdict::Continue
             ),
             "strict-saddle infeasible probe {probe} must return control to ARC"
         );
@@ -4070,115 +4070,14 @@ fn bfgs_bridge_halts_infeasible_probe_run_back_to_cached_seed() {
     assert!(published.claim.converged());
 }
 
-#[test]
-fn constrained_stationary_probe_replaces_stale_nonstationary_best() {
-    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
-    let mut guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
-    let stale_seed = array![0.0, 0.0];
-    guard.observe_seed(&stale_seed, 1.0, GUARD_REL_RESOLUTION * (1.0 + f64::abs(1.0)), 2.0);
-
-    // Genuine near-separable case: the REML criterion decreases monotonically
-    // toward the λ→0 lower bound, so the bound probe carries a cost AT OR BELOW
-    // the seed. It is the certificate-bearing optimum and must be published with
-    // a converged verdict — superseding the (non-stationary, higher raw-cost)
-    // seed.
-    let boundary_probe = array![-10.0, -10.0];
-    let verdict = guard.observe_constrained_stationary(guard_sample(&boundary_probe, 0.5, 0.0, None), NO_MODEL_DECREASE);
-    assert!(
-        matches!(verdict, CostStallVerdict::Converged),
-        "a finite constrained-stationary separation probe should halt immediately"
-    );
-
-    let published = exit
-        .lock()
-        .unwrap()
-        .take()
-        .expect("stationary probe published");
-    assert_eq!(
-        published.rho, boundary_probe,
-        "publish the KKT-certified boundary probe, not the older raw-cost best"
-    );
-    assert_eq!(published.value, 0.5);
-    assert_eq!(published.grad_norm, 0.0);
-    assert!(published.claim.converged());
-}
-
-/// #1355 regression: a constrained-stationary (lower-bound separation) probe
-/// that REGRESSES materially on the best feasible iterate must NOT be adopted.
-///
-/// For a multi-penalty RKHS smooth (duchon/matern) an over-smoothing collapse
-/// corner — some operator penalties railed at the λ→0 lower bound, OTHERS railed
-/// at the λ→∞ upper bound shrinking the fit to a bare constant — passes the
-/// `lower_bound_outward_active_count` separation test yet has a REML cost far
-/// worse than the interior optimum the optimizer already found (typically the
-/// grid-prepass seed). Adopting it published a degenerate EDF≈1 constant fit.
-/// The guard must keep the strictly-better incumbent instead.
-#[test]
-fn constrained_stationary_probe_keeps_better_incumbent() {
-    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
-    let mut guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
-    // A good interior fit (the prepass seed): low cost on a flat valley floor,
-    // with a residual outer gradient above the claim band, so it is not certified
-    // stationary but it is the incumbent every later publish must keep.
-    let good_seed = array![3.0, 30.0, 3.0, 3.0];
-    let good_seed_grad = 2.5;
-    guard.observe_seed(&good_seed, -231.86, GUARD_REL_RESOLUTION * (1.0 + f64::abs(-231.86)), good_seed_grad);
-
-    // The collapse corner: two axes pinned at the λ→0 lower bound (looks like a
-    // separation probe) while two more rail at λ→∞; its cost is hundreds of
-    // units WORSE than the incumbent.
-    let collapse_corner = array![30.0, 29.95, -30.0, -30.0];
-    let verdict =
-        guard.observe_constrained_stationary(guard_sample(&collapse_corner, 587.84, 0.0, None), NO_MODEL_DECREASE);
-
-    // The probe regresses, so the guard must NOT halt-and-publish it as the
-    // optimum; it folds in as an ordinary stalled step, judged at the GOOD
-    // incumbent. That incumbent's residual is above the band, so the verdict is
-    // an escape (#3018: one stalled step reaches a verdict).
-    assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
-        "a constrained-stationary probe that regresses the incumbent must not be \
-         adopted as the optimum; the stall it makes is judged at the incumbent"
-    );
-    // `observe_seed` seeds the shared exit cell with the feasible best (#1371),
-    // so the cell tracks the GOOD incumbent — never the regressing corner.
-    {
-        let cell = exit.lock().unwrap();
-        let best = cell.as_ref().expect("seed best tracked in exit cell");
-        assert_eq!(
-            best.rho, good_seed,
-            "the exit cell must track the good incumbent, not the regressing corner"
-        );
-    }
-
-    // The same corner again is a replay of that escape, which halts, on the GOOD
-    // incumbent, never on the collapse corner.
-    let final_verdict =
-        guard.observe_constrained_stationary(guard_sample(&collapse_corner, 587.84, 0.0, None), NO_MODEL_DECREASE);
-    assert!(
-        matches!(final_verdict, CostStallVerdict::FlatValleyStall { .. }),
-        "a replayed stall at a non-stationary incumbent halts"
-    );
-    let published = exit
-        .lock()
-        .unwrap()
-        .take()
-        .expect("incumbent best tracked on stall");
-    assert_eq!(
-        published.rho, good_seed,
-        "halt back to the good interior incumbent, not the collapse corner"
-    );
-    assert_eq!(published.value, -231.86);
-}
-
 /// #1426 regression: a cost stall whose best-iterate projected gradient is FAR
 /// above the outer tolerance is NOT a flat-valley floor and must NOT be halted
 /// as one. On ~7% of gamma/log datasets at default k the inner PIRLS hit its
 /// iteration cap, leaving the outer objective and analytic gradient
 /// inconsistent: the cost flatlined while the projected gradient stayed at
-/// |g|≈11. The old guard classified that as a `FlatValleyStall`, halted, and
+/// |g|≈11. The old guard classified that as a `Floor`, halted, and
 /// shipped a silent near-unpenalized full-basis overfit. The fixed guard must
-/// instead return `StuckKeepDescending` (no halt) so the optimizer keeps
+/// instead return `Escape` (no halt) so the optimizer keeps
 /// descending toward the well-penalized optimum, for a bounded number of escapes
 /// before it falls back to a halt so a genuinely pathological surface still
 /// terminates.
@@ -4203,15 +4102,15 @@ fn cost_stall_far_above_tolerance_keeps_descending_not_flat_valley() {
     let probe = array![-10.0, -10.0];
     assert!(matches!(
         guard.observe_infeasible(&probe, ADAPTING_DECREASE),
-        CostStallVerdict::Continue
+        StallVerdict::Continue
     ));
     assert!(matches!(
         guard.observe_infeasible(&probe, ADAPTING_DECREASE),
-        CostStallVerdict::Continue
+        StallVerdict::Continue
     ));
     let verdict = guard.observe_infeasible(&probe, NO_MODEL_DECREASE);
     assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(verdict, StallVerdict::Escape { .. }),
         "a cost stall with |g|≈11 ≫ band must NOT be classified as a \
          flat-valley floor and halted (#1426); it must keep descending. Got {:?}",
         std::mem::discriminant(&verdict)
@@ -4222,7 +4121,7 @@ fn cost_stall_far_above_tolerance_keeps_descending_not_flat_valley() {
 
     // The escapes are finite: an infeasible probe leaves the incumbent
     // BIT-IDENTICAL, so the second escape would replay the first and is cut,
-    // falling back to a FlatValleyStall halt so the loop still terminates.
+    // falling back to a Floor halt so the loop still terminates.
     // This loop deliberately allows more rounds than that: the assertion is
     // that a halt arrives, not when.
     let mut last = verdict;
@@ -4231,12 +4130,12 @@ fn cost_stall_far_above_tolerance_keeps_descending_not_flat_valley() {
         guard.observe_infeasible(&probe, ADAPTING_DECREASE);
         guard.observe_infeasible(&probe, ADAPTING_DECREASE);
         last = guard.observe_infeasible(&probe, NO_MODEL_DECREASE);
-        if matches!(last, CostStallVerdict::FlatValleyStall { .. }) {
+        if matches!(last, StallVerdict::Floor { .. }) {
             break;
         }
     }
     assert!(
-        matches!(last, CostStallVerdict::FlatValleyStall { .. }),
+        matches!(last, StallVerdict::Floor { .. }),
         "once an escape would replay a bit-identical incumbent the guard must \
          halt (reported non-converged) so the loop terminates"
     );
@@ -4301,14 +4200,14 @@ fn cost_stall_productive_descent_replenishes_escape_budget_2253() {
             "test premise: the per-trial step must be resolvable ({roundoff:.3e}) \
              yet under the no-improvement floor ({floor:.3e})",
         );
-        let mut verdict = CostStallVerdict::Continue;
+        let mut verdict = StallVerdict::Continue;
         for trial in 0..3 {
             shelf_value -= SUBFLOOR_STEP;
             let rho = array![escape_idx as f64, trial as f64];
             verdict = guard.observe(guard_sample(&rho, shelf_value, stuck_grad, None), NO_MODEL_DECREASE);
         }
         assert!(
-            matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
+            matches!(verdict, StallVerdict::Escape { .. }),
             "escape {} of {} must still keep descending",
             escape_idx + 1,
             SHELVES,
@@ -4320,23 +4219,23 @@ fn cost_stall_productive_descent_replenishes_escape_budget_2253() {
     let descended = array![1.0, -1.0];
     let descent = guard.observe(guard_sample(&descended, -20.0, stuck_grad, None), NO_MODEL_DECREASE);
     assert!(
-        matches!(descent, CostStallVerdict::Continue),
+        matches!(descent, StallVerdict::Continue),
         "genuine descent must resume the trajectory rather than halt"
     );
 
     // At the next shelf the guard must grant a fresh escape. Without c28e6f9f7
-    // the lifetime counter remains exhausted and this is FlatValleyStall.
+    // the lifetime counter remains exhausted and this is Floor.
     assert!(matches!(
         guard.observe_infeasible(&infeasible_probe, ADAPTING_DECREASE),
-        CostStallVerdict::Continue
+        StallVerdict::Continue
     ));
     assert!(matches!(
         guard.observe_infeasible(&infeasible_probe, ADAPTING_DECREASE),
-        CostStallVerdict::Continue
+        StallVerdict::Continue
     ));
     let verdict = guard.observe_infeasible(&infeasible_probe, NO_MODEL_DECREASE);
     assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(verdict, StallVerdict::Escape { .. }),
         "a productive descent must replenish the stuck-stall escape budget (#2253)"
     );
 
@@ -4348,7 +4247,7 @@ fn cost_stall_productive_descent_replenishes_escape_budget_2253() {
 }
 
 /// #2817: a stall only modestly above the certificate's band has no "close enough"
-/// halt. The guard used to halt it directly as a `FlatValleyStall` when its
+/// halt. The guard used to halt it directly as a `Floor` when its
 /// residual sat within 1.5× of the score-relative term, capped at 5.0; neither
 /// number had a derivation, and the halt ended non-stationary searches. Now the
 /// first stall grants an escape, exactly as for any residual above the band, and
@@ -4374,7 +4273,7 @@ fn a_stall_modestly_above_the_band_escapes_then_halts_on_the_replay_cut_2817() {
     guard.observe_infeasible(&probe, ADAPTING_DECREASE);
     let first = guard.observe_infeasible(&probe, NO_MODEL_DECREASE);
     assert!(
-        matches!(first, CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(first, StallVerdict::Escape { .. }),
         "a residual above the band is non-stationary and must be granted an escape, \
          not halted on a margin. Got {:?}",
         std::mem::discriminant(&first)
@@ -4383,7 +4282,7 @@ fn a_stall_modestly_above_the_band_escapes_then_halts_on_the_replay_cut_2817() {
     guard.observe_infeasible(&probe, ADAPTING_DECREASE);
     let second = guard.observe_infeasible(&probe, NO_MODEL_DECREASE);
     assert!(
-        matches!(second, CostStallVerdict::FlatValleyStall { .. }),
+        matches!(second, StallVerdict::Floor { .. }),
         "the bit-identical incumbent makes the next stall a proven replay, which must \
          halt. Got {:?}",
         std::mem::discriminant(&second)
@@ -4426,7 +4325,7 @@ fn cost_stall_above_score_relative_band_keeps_descending() {
     guard.observe_infeasible(&probe, ADAPTING_DECREASE);
     let verdict = guard.observe_infeasible(&probe, NO_MODEL_DECREASE);
     assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(verdict, StallVerdict::Escape { .. }),
         "an interior stall well clear of the certificate's band has feasible \
          descent left and must keep descending, not halt (#509). Got {:?}",
         std::mem::discriminant(&verdict)
@@ -4462,7 +4361,7 @@ fn a_stall_inside_its_probe_noise_floor_is_not_claimed_2241() {
     guard.observe(guard_sample(&array![2.0e-3, 0.0], score + 4.0e-4, residual_grad, None), NO_MODEL_DECREASE);
     let verdict = guard.observe(guard_sample(&array![3.0e-3, 0.0], score + 1.0e-3, residual_grad, None), NO_MODEL_DECREASE);
     assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
+        matches!(verdict, StallVerdict::Escape { .. }),
         "a residual inside its samples' noise scale but above the certificate's band \
          must be granted an escape, not claimed (#2817). Got {:?}",
         std::mem::discriminant(&verdict)
@@ -4511,9 +4410,9 @@ fn collapsed_probe_radius_leaves_the_claim_band_unchanged_2456() {
     );
     assert_eq!(
         wide_verdict,
-        std::mem::discriminant(&CostStallVerdict::StuckKeepDescending {
+        std::mem::discriminant(&StallVerdict::Escape {
             residual_grad_norm: residual_grad,
-            escape_threshold: wide_band,
+            band: wide_band,
         }),
         "the wide-radius stall above the band must be granted an escape"
     );
@@ -4653,30 +4552,9 @@ fn probe_noise_floor_capped_never_certifies_steep_point_2241() {
     guard.observe(guard_sample(&array![2.0e-9, 0.0], 10.0 + 4.0e-4, steep_grad, None), NO_MODEL_DECREASE);
     let verdict = guard.observe(guard_sample(&array![3.0e-9, 0.0], 10.0 + 1.0e-3, steep_grad, None), NO_MODEL_DECREASE);
     assert!(
-        !matches!(verdict, CostStallVerdict::Converged),
+        !matches!(verdict, StallVerdict::Converged),
         "collapsed probe steps must never manufacture a convergence claim at a \
          genuinely steep point (#2241)"
-    );
-}
-
-#[test]
-fn lower_bound_outward_axes_mark_separation_stationarity() {
-    let lower = array![-10.0, -10.0, -10.0, -10.0];
-    let upper = array![10.0, 10.0, 10.0, 10.0];
-    let rho = array![-10.0, -10.0, 0.25, 1.0];
-    // #1074/#1082 sign fix (mirrors a14b712): "outward" at an active LOWER bound
-    // means the minimization descent step -g_i exits BELOW the box, i.e. g_i > 0.
-    // Idx 0,1 are pinned at the lower bound with strong POSITIVE gradients (the
-    // genuine outward/separation pull) and must be counted; idx 2,3 are interior
-    // and must not. (The earlier fixture used negative gradients here, which is
-    // feasible interior descent under the corrected convention, not outward.)
-    let gradient = array![2.0e-2, 4.0e-2, 3.0, -1.0];
-
-    assert_eq!(
-        lower_bound_outward_active_count(&rho, &gradient, Some(&(lower, upper)), 1.0e-3),
-        LOWER_BOUND_SEPARATION_ACTIVE_MIN,
-        "two lower-bound axes with outward (positive) gradients are enough to \
-         identify a separation-bound stationary probe"
     );
 }
 

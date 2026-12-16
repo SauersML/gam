@@ -326,7 +326,7 @@ At a nondegenerate local minimum, where H ≻ 0, κ ∈ (0, 1). So the eigenvalu
 
 *Check (F2).* spec(B^{-1/2}HB^{-1/2}) over all fixed points lies in [0.034, 0.4935]. The bound 1 is not sharp, and constructions reach 0.75, so there is no general ½ bound.
 
-*Consequence.* An FS limit with numerically verified ρ(J) < 1 is a strict local minimum. For the per-atom frontier lane (`reml/per_atom_efs.rs`), where exact outer Hessians are unavailable, this is the certificate.
+*Consequence.* An FS limit with numerically verified ρ(J) < 1 is a strict local minimum. Where no exact outer Hessian is available, this is the certificate.
 
 **Proposition 4d (face behaviour).**
 - Let κ0 = lim_{λ→∞} a/b along the released direction. FS in ρ satisfies ρ_{t+1} − ρ_t → log κ0 (F4: 6.26 observed, with κ0 = 522).
@@ -519,7 +519,7 @@ All paths are relative to `crates/gam-solve/src/` of the reviewed snapshot unles
 
 **FS/EFS.**
 - Remove it from the main path.
-- Keep it only where no exact outer Hessian exists (the per-atom frontier lane, `reml/per_atom_efs.rs`).
+- Keep it only where no exact outer Hessian exists.
 - There, accept a limit only if the Jacobian test ρ(I − 2B⁻¹Ĥ) < 1 holds with an enclosure, which certifies a strict local minimum by Thm 4c. At faces, use κ0 > 1 together with the c_j test.
 
 ### 6.2 The certificate (theorem)
