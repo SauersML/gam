@@ -998,6 +998,81 @@ fn linear_spec() -> TermCollectionSpec {
     }
 }
 
+/// The information behind Jeffreys' prior and every derivative of it the engine
+/// reads, each against central differences of the one before.
+#[test]
+fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
+    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
+    use gam_problem::ParameterBlockSpec;
+    use gam_problem::custom_family::CustomFamily;
+    let mut cohort = simulate_cohort(6, 3.0, -0.5, 0.4, 0.8, 0.5, 11);
+    cohort.validate().expect("valid");
+    let nodes = Arc::new(expand_nodes(&cohort, 3, 0).expect("nodes"));
+    let design = Array2::from_shape_fn((nodes.total_nodes, 2), |(row, j)| {
+        if j == 0 { 1.0 } else { nodes.node_data[[row, 0]] }
+    });
+    let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
+    let family = EventHistoryFamily::new(
+        nodes, vec![Arc::new(design.clone())], 0, 3, cohort.time_scale(), Vec::new(), tolerance,
+    )
+    .expect("family");
+    let specs = [ParameterBlockSpec {
+        name: "mark".to_string(),
+        design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(design.clone()))),
+        offset: Array1::zeros(design.nrows()),
+        penalties: Vec::new(),
+        nullspace_dims: Vec::new(),
+        initial_log_lambdas: Array1::zeros(0),
+        initial_beta: None,
+        gauge_priority: 150,
+        jacobian_callback: None,
+        stacked_design: None,
+        stacked_offset: None,
+    }];
+    let states = |beta: &Array1<f64>| vec![ParameterBlockState { beta: beta.clone(), eta: design.dot(beta) }];
+    let read = |matrix: Result<Option<Array2<f64>>, String>| matrix.expect("evaluated").expect("supplied");
+    let beta = array![-0.4, 0.3];
+    let (u, v) = (array![0.7, -0.2], array![-0.1, 0.9]);
+    let weight = array![[1.0, 0.3], [0.3, -2.0]];
+    let axes = [array![1.0, 0.0], array![0.0, 1.0]];
+    let check = |what: &str, exact: &Array2<f64>, of: &dyn Fn(&Array1<f64>) -> Array2<f64>, along: &Array1<f64>| {
+        let h = 1e-4;
+        let difference = (of(&(&beta + &(along * h))) - of(&(&beta - &(along * h)))) / (2.0 * h);
+        let largest = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |most, x| most.max(x.abs()));
+        let gap = largest(&(exact - &difference));
+        assert!(gap < 1e-6 * largest(exact), "{what}: {exact} against {difference}");
+    };
+
+    let information = |at: &Array1<f64>| read(family.joint_jeffreys_information_with_specs(&states(at), &specs));
+    let first = |at: &Array1<f64>| {
+        read(family.joint_jeffreys_information_directional_derivative_with_specs(&states(at), &specs, &u))
+    };
+    let second = |at: &Array1<f64>, a: &Array1<f64>, b: &Array1<f64>| {
+        read(family.joint_jeffreys_information_second_directional_derivative_with_specs(&states(at), &specs, a, b))
+    };
+    check("first", &first(&beta), &information, &u);
+    check("second", &second(&beta, &u, &v), &first, &v);
+    let third = family.jeffreys_third_information_derivative().expect("supplied");
+    let third = third.third_directional_all_axes(&states(&beta), &specs, &u, &v).expect("evaluated").expect("supplied");
+    for (matrix, axis) in third.iter().zip(&axes) {
+        check("third", matrix, &|at| second(at, &u, &v), axis);
+    }
+
+    let trace = |at: &Array1<f64>| {
+        read(family.joint_jeffreys_information_contracted_trace_hessian_with_specs(&states(at), &specs, &weight))
+    };
+    let contracted = Array2::from_shape_fn((2, 2), |(a, b)| (&weight * &second(&beta, &axes[a], &axes[b])).sum());
+    let largest_gap = (&trace(&beta) - &contracted).iter().fold(0.0_f64, |most, x| most.max(x.abs()));
+    assert!(largest_gap < 1e-12 * trace(&beta).sum().abs(), "{} against {contracted}", trace(&beta));
+    let completion = family.jeffreys_completion_outer_derivatives().expect("supplied");
+    let along = |at: &Array1<f64>| {
+        read(completion.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
+    };
+    check("trace, first", &along(&beta), &trace, &u);
+    let twice = read(completion.contracted_trace_hessian_second_directional(&states(&beta), &specs, &weight, &u, &v));
+    check("trace, second", &twice, &along, &v);
+}
+
 #[test]
 fn family_joint_hessian_matches_finite_differences_of_its_gradient() {
     let mut cohort = simulate_cohort(6, 3.0, -0.5, 0.4, 0.8, 0.5, 11);
@@ -2416,7 +2491,7 @@ fn the_weighted_interpolation_norm_stays_small_as_the_order_grows() {
 
 /// A start that carries the given atoms, no mark coefficients and no new atom.
 fn atoms_start(loadings: Vec<f64>, log_rates: Vec<f64>, log_lambdas: Vec<f64>, rate_held: Vec<bool>) -> RankStart {
-    RankStart { mark_betas: Vec::new(), loadings, log_rates, log_lambdas, rate_held, atom: None }
+    RankStart { mark_betas: Vec::new(), loadings, log_rates, log_lambdas, rate_held, jeffreys: None, atom: None }
 }
 
 /// At zero loading the curvature in the loading is a quadratic form in the

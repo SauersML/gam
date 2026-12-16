@@ -20,10 +20,12 @@ use super::marginal::{
 };
 use super::preserve::{ReferenceGrid, ReferenceStrata, stratum_normalisers};
 use super::scalar::{Jet, OneSeed, Rows, TANGENT_WIDTH, TwoSeed, add_real, recip};
-use gam_custom_family::fit_custom_family;
+use gam_custom_family::{JeffreysArming, fit_custom_family, fit_custom_family_arming_on_evidence};
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
+    JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative,
 };
+use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam_math::nested_dual::JetField;
@@ -38,6 +40,8 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
+#[path = "jeffreys.rs"]
+mod jeffreys;
 #[path = "objective.rs"]
 mod objective;
 use objective::unit_tangents;
@@ -127,6 +131,10 @@ pub struct EventHistoryFamily {
     /// The reference population's grid and designs, when the baselines are
     /// the risk sets' marginal rates.
     reference: Option<Arc<ReferenceTables>>,
+    /// The blocks' penalties, whose kernel within the mark blocks is what
+    /// Jeffreys' prior may act on ([`jeffreys::aggregate_penalty`]).
+    penalty: Option<Arc<Array2<f64>>>,
+    jeffreys_armed: bool,
     /// The last joint evaluation, keyed on the exact state it was made at.
     cache: Arc<Mutex<Option<(Vec<f64>, Arc<JointEvaluation>)>>>,
     /// The reference step the latest evaluation refused, typed. Evaluations
@@ -409,6 +417,8 @@ impl EventHistoryFamily {
             quadrature_tolerance,
             time_scale,
             reference: None,
+            penalty: None,
+            jeffreys_armed: false,
             cache: Arc::new(Mutex::new(None)),
             reference_refusal: Arc::new(Mutex::new(None)),
         })
@@ -420,6 +430,12 @@ impl EventHistoryFamily {
         self.reference = reference;
         self.cache = Arc::new(Mutex::new(None));
         self.reference_refusal = Arc::new(Mutex::new(None));
+        self
+    }
+
+    /// Let Jeffreys' prior reach what the penalties of these blocks do not.
+    fn with_penalties(mut self, specs: &[ParameterBlockSpec]) -> Self {
+        self.penalty = Some(Arc::new(jeffreys::aggregate_penalty(specs, self.marks())));
         self
     }
 
@@ -1085,13 +1101,7 @@ impl CustomFamily for EventHistoryFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "event-history joint gradient: {} specs for {} block states",
-                specs.len(),
-                block_states.len()
-            ));
-        }
+        self.check_blocks(block_states, specs)?;
         let joint = self.joint_evaluation(block_states)?;
         Ok(Some(ExactNewtonJointGradientEvaluation {
             log_likelihood: joint.log_likelihood,
@@ -1118,6 +1128,62 @@ impl CustomFamily for EventHistoryFamily {
             d_beta_u_flat,
             d_betav_flat,
         )?))
+    }
+
+    fn joint_jeffreys_term_required(&self) -> bool {
+        self.jeffreys_armed
+    }
+
+    fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
+        Ok(self.penalty.as_deref().cloned())
+    }
+
+    fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
+        false
+    }
+
+    fn joint_jeffreys_information_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs, None, &[]).map(Some)
+    }
+
+    fn joint_jeffreys_information_directional_derivative_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs, None, &[d_beta_flat]).map(Some)
+    }
+
+    fn joint_jeffreys_information_second_directional_derivative_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        d_beta_u_flat: &Array1<f64>,
+        d_beta_v_flat: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs, None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
+    }
+
+    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.mark_information(block_states, specs, Some(weight), &[]).map(Some)
+    }
+
+    fn jeffreys_third_information_derivative(&self) -> Option<&dyn JeffreysThirdInformationDerivative> {
+        Some(self)
+    }
+
+    fn jeffreys_completion_outer_derivatives(&self) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
+        Some(self)
     }
 }
 
@@ -1621,6 +1687,8 @@ pub(crate) struct RankStart {
     /// Whether each of those atoms' rates is held at a limit of the mesh's
     /// resolution rather than fitted.
     pub rate_held: Vec<bool>,
+    /// Why the fit armed Jeffreys' prior, where it did.
+    pub jeffreys: Option<JeffreysArmingEvidence>,
     /// The atom the covariance score proposed, when this start grows the
     /// rank. `None` re-starts the same rank from its own converged values,
     /// which is what certifying an accepted fit needs.
@@ -1636,6 +1704,7 @@ impl RankStart {
             log_rates: fit.log_rates.clone(),
             log_lambdas: fit.atom_log_lambdas.clone(),
             rate_held: fit.rate_held.clone(),
+            jeffreys: fit.fit.artifacts.jeffreys_arming_evidence.clone(),
             atom,
         }
     }
@@ -2261,7 +2330,7 @@ pub(crate) fn fit_at_rank(
             start.map_or_else(Vec::new, RankStart::held_rates),
             spec.quadrature_tolerance,
         )?;
-        let family = family.with_reference(reference);
+        let family = family.with_reference(reference).with_penalties(&specs);
         preflight(order, EvaluationSize::of(&family))?;
         Ok(Built {
             nodes,
@@ -2327,10 +2396,23 @@ pub(crate) fn fit_at_rank(
     };
     let mut built = build(order, refinement)?;
     let mut admitted = admitted.filter(|admitted| admitted.defines(&built, (order, refinement)));
+    // Whether the marks need Jeffreys' prior is settled without factors, and
+    // then kept for every order, mesh and rank: their criteria are compared, so
+    // they must be of one objective.
+    let mut jeffreys = start.and_then(|start| start.jeffreys.clone());
     loop {
-        let solved = match admitted.take() {
-            Some(admitted) => Ok(admitted.fit),
-            None => fit_custom_family(&built.family, &built.specs, &options),
+        let solved = match (admitted.take(), &jeffreys) {
+            (Some(admitted), _) => Ok(admitted.fit),
+            (None, None) if atoms == 0 => {
+                fit_custom_family_arming_on_evidence(&built.family, &built.specs, &options)
+            }
+            (None, evidence) => {
+                let family = built.family.with_jeffreys_armed(evidence.as_ref());
+                fit_custom_family(&family, &built.specs, &options).map(|mut fit| {
+                    fit.artifacts.jeffreys_arming_evidence = evidence.clone();
+                    fit
+                })
+            }
         };
         let fit = match solved {
             Ok(fit) => fit,
@@ -2347,6 +2429,7 @@ pub(crate) fn fit_at_rank(
                 ));
             }
         };
+        jeffreys = fit.artifacts.jeffreys_arming_evidence.clone();
         let (covariance, sd) = posterior_scale(&fit, built.family.total_width())?;
         let value = fit.log_likelihood;
         let current_gradient = built
