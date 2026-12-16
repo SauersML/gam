@@ -56,6 +56,5 @@ mod rail_face_limit;
 mod state_caches;
 
 pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue};
-pub(crate) use gradient_hessian::*;
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;
