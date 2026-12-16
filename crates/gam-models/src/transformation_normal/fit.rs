@@ -131,7 +131,6 @@ pub struct TransformationNormalFitResult {
     pub fit: UnifiedFitResult,
     pub covariate_spec_resolved: TermCollectionSpec,
     pub covariate_design: TermCollectionDesign,
-    pub score_calibration: TransformationScoreCalibration,
 }
 
 /// Fit a conditional transformation model with N-block spatial length-scale
@@ -202,19 +201,12 @@ pub(crate) fn fit_transformation_normal(
             FitFailure::from(e).context("failed to freeze bootstrap covariate spatial basis centers")
         })?;
     let mut effective_config = config.clone();
-    // When the caller has already resolved the knot count (cross-fit pins it
-    // once at the smallest fold complement so every fold shares one p_resp),
-    // use it verbatim — re-applying the data-driven complexity cap on this
-    // fold's response subsample would round to a different count and break the
-    // fold-invariant `p₁` the cross-fit OOF assembly requires.
-    if !config.response_num_internal_knots_pinned {
-        effective_config.response_num_internal_knots = effective_response_num_internal_knots(
-            config,
-            response.len(),
-            boot_design.design.ncols(),
-            response.view(),
-        );
-    }
+    effective_config.response_num_internal_knots = effective_response_num_internal_knots(
+        config,
+        response.len(),
+        boot_design.design.ncols(),
+        response.view(),
+    );
 
     // 2. Build response basis ONCE — it is independent of κ once the effective
     // response complexity has been chosen.
@@ -268,9 +260,9 @@ pub(crate) fn fit_transformation_normal(
                 .block_spec(&rho0)
                 .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?,
         ];
-        let fit = fit_custom_family(&family, &blocks, &options)
+        let mut fit = fit_custom_family(&family, &blocks, &options)
             .map_err(|e| FitFailure::from(e).context("transformation fit failed"))?;
-        let (fit, score_calibration) = calibrate_transformation_scores(&family, fit)
+        publish_transformation_scores(&family, &mut fit)
             .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
 
         return Ok(TransformationNormalFitResult {
@@ -278,7 +270,6 @@ pub(crate) fn fit_transformation_normal(
             fit,
             covariate_spec_resolved: cov_spec_resolved,
             covariate_design: cov_design,
-            score_calibration,
         });
     }
 
@@ -588,7 +579,6 @@ pub(crate) fn fit_transformation_normal(
                 fit,
                 covariate_spec_resolved: geometry.covariate_spec_resolved.clone(),
                 covariate_design: geometry.covariate_design.clone(),
-                score_calibration: TransformationScoreCalibration::finite_support_pit(),
             })
         },
         // exact_fn
@@ -691,10 +681,7 @@ pub(crate) fn fit_transformation_normal(
     )?;
 
     let mut fit = solved.fit;
-    let (calibrated_fit, score_calibration) =
-        calibrate_transformation_scores(&fit.family, fit.fit.clone())
-            .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    fit.fit = calibrated_fit;
-    fit.score_calibration = score_calibration;
+    publish_transformation_scores(&fit.family, &mut fit.fit)
+        .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
     Ok(fit)
 }

@@ -319,52 +319,19 @@ pub(crate) fn estimate_default_warm_start(
     Ok(TransformationWarmStart { location, scale })
 }
 
-pub(crate) fn calibrate_transformation_scores(
+/// Report the scores of the fitted transformation as the block's `eta`, and its
+/// unpenalized likelihood.
+pub(crate) fn publish_transformation_scores(
     family: &TransformationNormalFamily,
-    mut fit: UnifiedFitResult,
-) -> Result<(UnifiedFitResult, TransformationScoreCalibration), String> {
-    let Some(block_state) = fit.block_states.first() else {
-        return Err(TransformationNormalError::InvalidInput {
-            reason: "transformation score calibration requires one fitted block".to_string(),
-        }
-        .into());
-    };
-    let (p_resp, p_cov) = (family.p_resp(), family.p_cov());
-    let p_total = p_resp * p_cov;
-    if block_state.beta.len() != p_total {
-        return Err(TransformationNormalError::InvalidInput {
-            reason: format!(
-                "transformation calibration beta length {} != p_resp({p_resp}) * p_cov({p_cov})",
-                block_state.beta.len()
-            ),
-        }
-        .into());
-    }
-
-    let row_quantities = family.row_quantities(&block_state.beta)?;
-    let mut pit_values = Vec::with_capacity(family.n_obs());
-    for i in 0..family.n_obs() {
-        pit_values.push(
-            transformation_normal_pit_score(row_quantities.h[i], TRANSFORMATION_SCORE_PIT_CLIP_EPS)
-            .map_err(|err| {
-                format!("transformation-normal fitted PIT score failed at row {i}: {err}")
-            })?,
-        );
-    }
-    let calibrated_h = Array1::from_vec(pit_values);
-    if calibrated_h
-        .iter()
-        .any(|value| !value.is_finite() || value.abs() > TRANSFORMATION_NORMAL_H_ABS_MAX)
-    {
-        return Err(
-            "transformation PIT calibration produced non-finite or out-of-range scores".to_string(),
-        );
-    }
-
-    if let Some(state) = fit.block_states.first_mut() {
-        state.eta = calibrated_h;
-    }
-    fit.log_likelihood = row_quantities.log_likelihood;
-    fit.deviance = -2.0 * row_quantities.log_likelihood;
-    Ok((fit, TransformationScoreCalibration::finite_support_pit()))
+    fit: &mut UnifiedFitResult,
+) -> Result<(), String> {
+    let block = fit
+        .block_states
+        .first_mut()
+        .ok_or("a transformation-normal fit has one coefficient block")?;
+    let row = family.row_quantities(&block.beta)?;
+    block.eta = ctn_scores(&row.h)?;
+    fit.log_likelihood = row.log_likelihood;
+    fit.deviance = -2.0 * row.log_likelihood;
+    Ok(())
 }

@@ -34,8 +34,6 @@ use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
     ModelKind, SavedAnchorComponent, SavedAnchorKind, SavedCompiledFlexBlock, SavedLatentZNormalization,
     SavedResidualCascade, SavedSplineScan, SavedSurvivalLocationScaleStructure,
-    SavedTransformationNormalGeometry, TransformationNormalParameterization,
-    TransformationScoreCalibration,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, survival_baseline_targetname,
@@ -925,14 +923,12 @@ pub struct TransformationNormalInputs<'a> {
     pub resolved_covariate_spec: TermCollectionSpec,
     pub fit_result: UnifiedFitResult,
     pub family: &'a TransformationNormalFamily,
-    pub score_calibration: TransformationScoreCalibration,
 }
 
 /// Assemble the canonical transformation-normal payload.
 ///
-/// Centralizing the response-transform snapshot (`knots`, `transform`,
-/// `degree`, `median`) and the fixed Gaussian-identity likelihood means the CLI
-/// and FFI cannot encode a transformation-normal model two different ways.
+/// The CLI and FFI both save a transformation-normal model through here, so they
+/// cannot encode it two different ways.
 pub fn assemble_transformation_normal_payload(
     inputs: TransformationNormalInputs<'_>,
     source: SavedModelSourceMetadata,
@@ -943,7 +939,6 @@ pub fn assemble_transformation_normal_payload(
         resolved_covariate_spec,
         fit_result,
         family,
-        score_calibration,
     } = inputs;
 
     fit_result.require_posterior_mean("transformation-normal saved-model assembly")
@@ -963,47 +958,9 @@ pub fn assemble_transformation_normal_payload(
     payload.fit_result = Some(fit_result);
     payload.data_schema = Some(data_schema);
     payload.resolved_termspec = Some(resolved_covariate_spec);
-    payload.transformation_response_knots = Some(family.response_knots().to_vec());
-    payload.transformation_response_transform = Some(
-        family
-            .response_transform()
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-    );
-    payload.transformation_response_degree = Some(family.response_degree());
-    payload.transformation_response_median = Some(family.response_median());
-    payload.transformation_geometry = Some(transformation_normal_geometry(family));
-    payload.transformation_score_calibration = Some(score_calibration);
+    payload.transformation_chart = Some(family.response_chart().clone());
     source.apply_to(&mut payload);
     Ok(payload)
-}
-
-/// Snapshot the direct-α CTN geometry (gam#2306) a saved model needs to replay
-/// the transform and the certified-domain prediction refusal.
-///
-/// The response value basis is `[1, I_1, …, I_K]` (`p_resp` columns), so the
-/// shape-coordinate count is `p_resp − 1` (column 0 is the unconstrained
-/// location field). The Khatri-Rao positivity-cone carrier is the `n × p_cov`
-/// covariate design, and the certified response support is the clamped-knot
-/// span `[knots.first, knots.last]` the endpoint bases were evaluated at.
-fn transformation_normal_geometry(
-    family: &TransformationNormalFamily,
-) -> SavedTransformationNormalGeometry {
-    let knots = family.response_knots();
-    let lo = knots.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = knots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    SavedTransformationNormalGeometry {
-        parameterization: TransformationNormalParameterization::DirectAlpha,
-        response_degree: family.response_degree(),
-        response_knot_count: knots.len(),
-        shape_coordinate_count: family.p_resp().saturating_sub(1),
-        cone_carrier_covariate_width: family.p_cov(),
-        cone_carrier_row_count: family.n_obs(),
-        certified_response_support: (lo, hi),
-        response_median: family.response_median(),
-    }
 }
 
 /// Which likelihood a (non-survival) location-scale model carries: Gaussian
@@ -2071,7 +2028,6 @@ fn payload_for_transformation_normal(
             resolved_covariate_spec: frozen_covariate,
             fit_result: tn_result.fit.clone(),
             family: &tn_result.family,
-            score_calibration: tn_result.score_calibration.clone(),
         },
         SavedModelSourceMetadata {
             training_headers: dataset.headers.clone(),

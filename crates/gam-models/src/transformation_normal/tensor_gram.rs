@@ -391,7 +391,9 @@ mod tests {
             -1.0, -1.0, -1.0, -1.0, -1.0, -0.6, -0.3, 0.1, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0,
         ]);
         let response = Array1::from_shape_fn(61, |i| -1.3 + 2.6 * ((i * 37) % 61) as f64 / 60.0);
-        ctn_response_bases_at(response.view(), knots.view(), 3, None).expect("response rows")
+        CtnResponseChart::new(knots, 3, 0.0)
+            .and_then(|chart| chart.bases_at(response.view()))
+            .expect("response rows")
     }
 
     fn covariate_rows(n: usize, p: usize, seed: f64) -> Array2<f64> {

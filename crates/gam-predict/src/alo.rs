@@ -22,10 +22,7 @@ use gam_models::survival::{
     survival_event_code_from_value, survival_location_scale_alo_row_geometry,
     survival_location_scale_time_wiggle_basis_authority,
 };
-use gam_models::transformation_normal::{
-    CTN_LOCATION_COLUMNS, TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalAloRowInput,
-    ctn_endpoint_bases, ctn_response_bases_at, transformation_normal_alo_row_geometry,
-};
+use gam_models::transformation_normal::ctn_row_nll_derivatives;
 use gam_problem::{BlockRole, EstimationError, Gauge, ResponseFamily};
 use gam_solve::inference::alo::{
     AloInput, MultiBlockAloDiagnostics, MultiBlockAloInput, compute_alo_from_input,
@@ -1598,7 +1595,7 @@ fn compute_saved_bernoulli_marginal_slope_alo(
     )
 }
 
-/// Replay exact saved-H ALO for a finite-support transformation-normal fit.
+/// Replay exact saved-H ALO for a transformation-normal fit.
 fn compute_saved_transformation_normal_alo(
     model: &FittedModel,
     covariate_design: &DesignMatrix,
@@ -1626,77 +1623,12 @@ fn compute_saved_transformation_normal_alo(
         )));
     }
     let payload = model.payload();
-    let knots = payload
-        .transformation_response_knots
+    let chart = payload
+        .transformation_chart
         .as_ref()
-        .ok_or_else(|| invalid("saved transformation-normal ALO is missing response knots"))?;
-    let transform_rows = payload
-        .transformation_response_transform
-        .as_ref()
-        .ok_or_else(|| {
-            invalid("saved transformation-normal ALO is missing its response transform")
-        })?;
-    let degree = payload
-        .transformation_response_degree
-        .ok_or_else(|| invalid("saved transformation-normal ALO is missing its response degree"))?;
-    let response_median = payload
-        .transformation_response_median
-        .ok_or_else(|| invalid("saved transformation-normal ALO is missing its response median"))?;
-    if knots.is_empty() || transform_rows.is_empty() {
-        return Err(invalid(
-            "saved transformation-normal ALO response basis metadata is empty",
-        ));
-    }
-    let transform_columns = transform_rows[0].len();
-    if transform_columns == 0
-        || transform_rows
-            .iter()
-            .any(|row| row.len() != transform_columns)
-    {
-        return Err(invalid(
-            "saved transformation-normal ALO response transform is empty or ragged",
-        ));
-    }
-    let mut transform = Array2::<f64>::zeros((transform_rows.len(), transform_columns));
-    for (row_index, row) in transform_rows.iter().enumerate() {
-        for (column_index, &value) in row.iter().enumerate() {
-            transform[[row_index, column_index]] = value;
-        }
-    }
-    let knots = Array1::from_vec(knots.clone());
-    // Response bases and endpoint bases come from the shared chart helpers, so
-    // the ALO replay assembles the transform the way the fit did rather than
-    // re-transcribing it: same location column, and endpoint bases stated
-    // STRUCTURALLY (`I_k(y_lo) = 0`, `I_k(y_hi) = 1` for an anchored I-spline)
-    // instead of re-evaluated at the boundary knots (gam#2680).
-    let (response_value_basis, response_derivative_basis) = ctn_response_bases_at(
-        observations.response.view(),
-        knots.view(),
-        degree,
-        Some(&transform),
-    )
-    .map_err(|error| {
-        invalid(format!(
-            "saved transformation-normal ALO response basis: {error}"
-        ))
-    })?;
-    let response_dimension = transform_columns + CTN_LOCATION_COLUMNS;
-    if response_value_basis.ncols() != response_dimension || response_value_basis.nrows() != n {
-        return Err(invalid(format!(
-            "saved transformation-normal ALO response basis is {}x{}; the saved layout requires {n}x{response_dimension}",
-            response_value_basis.nrows(),
-            response_value_basis.ncols(),
-        )));
-    }
-
-    let lower_response = knots[0];
-    let upper_response = knots[knots.len() - 1];
-    if !(upper_response > lower_response) {
-        return Err(invalid(format!(
-            "saved transformation-normal ALO support is degenerate: lower={lower_response}, upper={upper_response}"
-        )));
-    }
-    let (lower_basis, upper_basis) = ctn_endpoint_bases(&transform);
+        .ok_or_else(|| invalid("saved transformation-normal ALO is missing its response chart"))?;
+    let (value, slope) = chart.bases_at(observations.response.view()).map_err(invalid)?;
+    let response_dimension = chart.p_resp();
 
     let fit = payload.fit_result.as_ref().ok_or_else(|| {
         invalid("saved transformation-normal ALO requires a canonical fit result")
@@ -1728,46 +1660,25 @@ fn compute_saved_transformation_normal_alo(
             .assign(&covariate_design.dot(&beta_component));
     }
 
-    let lower_floor = TRANSFORMATION_MONOTONICITY_EPS * (lower_response - response_median);
-    let upper_floor = TRANSFORMATION_MONOTONICITY_EPS * (upper_response - response_median);
-    let lower_basis_slice = lower_basis
-        .as_slice()
-        .expect("owned lower basis contiguous");
-    let upper_basis_slice = upper_basis
-        .as_slice()
-        .expect("owned upper basis contiguous");
     let mut observed_hessians = Vec::with_capacity(n);
     let mut scores = Vec::with_capacity(n);
     let mut coordinate_values = Vec::with_capacity(n);
     for row in 0..n {
-        let response_value_row = response_value_basis.row(row);
-        let response_derivative_row = response_derivative_basis.row(row);
-        let alpha_row = alpha.row(row);
-        let geometry = transformation_normal_alo_row_geometry(TransformationNormalAloRowInput {
-            response_value_basis: response_value_row
-                .as_slice()
-                .expect("response value row contiguous"),
-            response_derivative_basis: response_derivative_row
-                .as_slice()
-                .expect("response derivative row contiguous"),
-            response_lower_basis: lower_basis_slice,
-            response_upper_basis: upper_basis_slice,
-            alpha: alpha_row.as_slice().expect("alpha row contiguous"),
-            additive_offset: additive_offset[row],
-            response_floor_offset: TRANSFORMATION_MONOTONICITY_EPS
-                * (observations.response[row] - response_median),
-            response_lower_floor_offset: lower_floor,
-            response_upper_floor_offset: upper_floor,
-            prior_weight: observations.prior_weights[row],
-        })
+        let (score, hessian) = ctn_row_nll_derivatives(
+            alpha.row(row),
+            value.row(row),
+            slope.row(row),
+            additive_offset[row] + chart.floor(observations.response[row]),
+            observations.prior_weights[row],
+        )
         .map_err(|reason| {
             invalid(format!(
                 "saved transformation-normal ALO row {row}: {reason}"
             ))
         })?;
-        observed_hessians.push(geometry.observed_hessian);
-        scores.push(geometry.nll_score);
-        coordinate_values.push(alpha_row.to_owned());
+        observed_hessians.push(hessian);
+        scores.push(score);
+        coordinate_values.push(alpha.row(row).to_owned());
     }
     let coordinate_designs = (0..response_dimension)
         .map(|_| covariate_design.clone())

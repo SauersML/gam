@@ -100,26 +100,16 @@ impl RowQuantities {
         h_prime: Array1<f64>,
         weights: &Array1<f64>,
     ) -> Result<Self, String> {
-        let barrier = [
-            weights / &h_prime * -1.0,
-            weights / &h_prime.mapv(|q| q.powi(2)),
-            weights / &h_prime.mapv(|q| q.powi(3)) * -2.0,
-            weights / &h_prime.mapv(|q| q.powi(4)) * 6.0,
-        ];
-        for (order, derivative) in (1..).zip(&barrier) {
-            if let Some((i, value)) = derivative
-                .iter()
+        let mut barrier: [Array1<f64>; 4] = std::array::from_fn(|_| Array1::zeros(h.len()));
+        for (i, (&w, &q)) in weights.iter().zip(&h_prime).enumerate() {
+            for (order, value) in slope_barrier_derivatives(w, q)
+                .map_err(|reason| TransformationNormalError::NonFinite {
+                    reason: format!("CTN row {i}: {reason}"),
+                })?
+                .into_iter()
                 .enumerate()
-                .find(|(_, value)| !value.is_finite())
             {
-                return Err(TransformationNormalError::NonFinite {
-                    reason: format!(
-                        "CTN row {i}: w/h'^{order} gives {value} at h' = {}, outside the finite \
-                         exact-derivative range",
-                        h_prime[i]
-                    ),
-                }
-                .into());
+                barrier[order][i] = value;
             }
         }
         let normal_constant = 0.5 * (2.0 * std::f64::consts::PI).ln();
@@ -220,8 +210,8 @@ impl TransformationNormalFamily {
         );
         let p_resp = basis.p_resp();
         let affine_shape = affine_shape_direction(
-            basis.knots.view(),
-            basis.degree,
+            basis.chart.knots().view(),
+            basis.chart.degree(),
             p_resp - CTN_LOCATION_COLUMNS,
         )?;
         let (tensor_penalties, tensor_penalty_layout) = build_tensor_penalties_kronecker(
@@ -250,19 +240,9 @@ impl TransformationNormalFamily {
         })
     }
 
-    /// Response basis metadata for serialization/prediction.
-    pub fn response_knots(&self) -> &Array1<f64> {
-        &self.basis.knots
-    }
-    /// The shape coefficients are the I-spline coordinates themselves.
-    pub fn response_transform(&self) -> Array2<f64> {
-        Array2::eye(self.p_resp() - CTN_LOCATION_COLUMNS)
-    }
-    pub fn response_degree(&self) -> usize {
-        self.basis.degree
-    }
-    pub fn response_median(&self) -> f64 {
-        self.basis.median
+    /// The response chart a saved model keeps.
+    pub fn response_chart(&self) -> &CtnResponseChart {
+        &self.basis.chart
     }
 
     /// Derive the one cold-start smoothing vector from the likelihood/penalty
@@ -343,47 +323,6 @@ impl TransformationNormalFamily {
         self.covariate_rows.ncols()
     }
 
-    /// Evaluate the response value / derivative bases `[1, I_k(y)]` and
-    /// `[0, M_k(y)]` (both n × p_resp) at arbitrary response values using the
-    /// *fitted* clamped knots and degree.
-    ///
-    /// This is the out-of-sample analogue of the in-sample [`ResponseBasis`], and it goes through the same
-    /// [`ctn_response_bases_at`] the fit's own basis build uses, so the location
-    /// column is prepended identically and `I_k(y)` on held-out rows is the same
-    /// function `h` was assembled from during the fit (gam#2680). Knots are taken
-    /// from the family, never re-derived from `response`.
-    pub(crate) fn evaluate_response_bases(
-        &self,
-        response: ArrayView1<'_, f64>,
-    ) -> Result<(Array2<f64>, Array2<f64>), String> {
-        for (i, &v) in response.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(TransformationNormalError::NonFinite {
-                    reason: format!("evaluate_response_bases: response[{i}] is not finite: {v}"),
-                }
-                .into());
-            }
-        }
-        let (value, derivative) = ctn_response_bases_at(
-            response,
-            self.basis.knots.view(),
-            self.basis.degree,
-            None,
-        )?;
-        let p_resp = self.p_resp();
-        if value.ncols() != p_resp {
-            return Err(TransformationNormalError::InvalidInput {
-                reason: format!(
-                    "evaluate_response_bases: rebuilt basis has {} columns but the fitted basis \
-                     has {p_resp}",
-                    value.ncols()
-                ),
-            }
-            .into());
-        }
-        Ok((value, derivative))
-    }
-
     /// `h`, `h'` and the log-likelihood at `beta`, refusing any β outside the
     /// likelihood's domain: `h` must be finite and within the standard-normal
     /// runaway bound, and `h'` must be positive at every row.
@@ -399,20 +338,18 @@ impl TransformationNormalFamily {
         }
         let fields = self.fields(&self.covariate_rows, beta)?;
         let n = self.n_obs();
-        let h = Array1::from_shape_fn(n, |i| {
-            ctn_chart_component(
+        let mut h = Array1::zeros(n);
+        let mut h_prime = Array1::zeros(n);
+        for i in 0..n {
+            let row = ctn_row_geometry(
                 fields.row(i),
                 self.basis.value.row(i),
-                self.offset[i] + self.basis.floor_offset[i],
-            )
-        });
-        let h_prime = Array1::from_shape_fn(n, |i| {
-            ctn_chart_component(
-                fields.row(i),
                 self.basis.slope.row(i),
-                TRANSFORMATION_MONOTONICITY_EPS,
-            )
-        });
+                self.offset[i] + self.basis.floor_offset[i],
+            );
+            h[i] = row.h;
+            h_prime[i] = row.h_prime;
+        }
         if let Some((i, value)) = h
             .iter()
             .chain(&h_prime)

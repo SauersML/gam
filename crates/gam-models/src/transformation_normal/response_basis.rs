@@ -17,11 +17,8 @@ pub struct ResponseBasis {
     pub(crate) windows: ResponseWindows,
     /// Function roughness penalties, with an unpenalized location row and column.
     pub(crate) penalties: Vec<Array2<f64>>,
-    pub(crate) knots: Array1<f64>,
-    pub(crate) degree: usize,
+    pub(crate) chart: CtnResponseChart,
     pub(crate) response: Array1<f64>,
-    /// Anchor of the monotonicity floor `ε (y − median)`.
-    pub(crate) median: f64,
     /// `ε (y_i − median)`.
     pub(crate) floor_offset: Array1<f64>,
 }
@@ -64,35 +61,21 @@ pub(crate) fn build_response_basis(
         }
         .into());
     }
-    // The knot vector fixes both the response-basis chart and the anchors of
-    // its affine tails. A caller that has already resolved it supplies it
-    // verbatim; see `ctn_response_knots` for why the cross-fit must.
-    let knots = ctn_resolved_response_knots(
-        response.view(),
+    let mut sorted = response.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let chart = CtnResponseChart::new(
+        ctn_response_knots(
+            response.view(),
+            response_degree,
+            config.response_num_internal_knots,
+        )?,
         response_degree,
-        config.response_num_internal_knots,
-        config.response_knots_pinned.as_ref(),
+        0.5 * (sorted[(n - 1) / 2] + sorted[n / 2]),
     )?;
-
-    // Response-direction value / derivative bases `[1, I_k(y)]` / `[0, M_k(y)]`,
-    // assembled by the chart module so the fit and every replay path (predict,
-    // observed score, generated-regressor Jacobian) prepend the location column
-    // the same way. See gam#2680.
-    let (resp_val, resp_deriv) =
-        ctn_response_bases_at(response.view(), knots.view(), response_degree, None)?;
+    let knots = chart.knots();
+    let (resp_val, resp_deriv) = chart.bases_at(response.view())?;
     let p_resp = resp_val.ncols();
     let p_shape = p_resp - CTN_LOCATION_COLUMNS;
-    if resp_val.nrows() != n || resp_deriv.nrows() != n {
-        return Err(TransformationNormalError::InvalidInput {
-            reason: format!(
-                "response basis row counts ({}, {}) do not match n = {n}",
-                resp_val.nrows(),
-                resp_deriv.nrows()
-            ),
-        }
-        .into());
-    }
-
     // SPEC-5: the response-direction penalty is the EXACT function-space
     // roughness of the represented I-spline value function, not a
     // coefficient-difference operator. For derivative order `m` the shape
@@ -186,20 +169,14 @@ pub(crate) fn build_response_basis(
         add_penalty(order, &mut resp_penalties)?;
     }
 
-    let mut sorted = response.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let median = 0.5 * (sorted[(n - 1) / 2] + sorted[n / 2]);
-    let (floor_offset, _, _) = ctn_floor_offsets(response.view(), knots.view(), median)?;
     Ok(ResponseBasis {
         windows: ResponseWindows::new(&resp_val, &resp_deriv),
         value: Arc::new(resp_val),
         slope: resp_deriv,
         penalties: resp_penalties,
-        knots,
-        degree: response_degree,
+        floor_offset: response.mapv(|y| chart.floor(y)),
         response: response.clone(),
-        median,
-        floor_offset,
+        chart,
     })
 }
 

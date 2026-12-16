@@ -24,14 +24,8 @@
 //! continues affinely past its boundary knots, so `h` remains strictly
 //! increasing on the real line and the model CDF is `F(y | x) = Φ(h(y, x))`.
 
-mod alo_replay;
-
 // Shared imports re-exported so every concern submodule pulls them through
 // `use super::*;` without re-listing. `pub(crate)` lets the child globs see them.
-pub use alo_replay::{
-    TransformationNormalAloRowGeometry, TransformationNormalAloRowInput,
-    transformation_normal_alo_row_geometry,
-};
 
 pub(crate) use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative,
@@ -51,10 +45,6 @@ pub(crate) use crate::fit_orchestration::drivers::{
     spatial_length_scale_term_indices,
 };
 pub(crate) use crate::exact_mode_branch::ExactCoefficientModeBranch;
-pub(crate) use crate::inference::model::{
-    TRANSFORMATION_SCORE_PIT_CLIP_EPS, TransformationNormalParameterization,
-    TransformationScoreCalibration,
-};
 pub(crate) use crate::model_types::UnifiedFitResult;
 pub(crate) use crate::penalized_projection::solve_penalizedweighted_projection;
 pub(crate) use crate::probability::standard_normal_quantile;
@@ -94,7 +84,6 @@ mod likelihood;
 mod psi_operator;
 mod quantile_table;
 mod response_basis;
-mod scop_density;
 mod tensor_gram;
 mod tensor_penalties;
 mod warm_start;
@@ -105,11 +94,11 @@ pub use error::*;
 pub use family::*;
 pub use fit::*;
 pub(crate) use likelihood::*;
+pub use likelihood::ctn_row_nll_derivatives;
 pub use psi_operator::*;
 pub use quantile_table::*;
 pub use response_basis::effective_response_num_internal_knots;
 pub(crate) use response_basis::{ResponseBasis, affine_shape_direction, build_response_basis};
-pub use scop_density::*;
 pub(crate) use tensor_gram::*;
 pub(crate) use tensor_penalties::*;
 pub(crate) use warm_start::*;

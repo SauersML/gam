@@ -8,6 +8,7 @@ use crate::survival::location_scale::{
     ResidualDistribution, SurvivalCovariateTimeBasis, SurvivalLocationScaleTimeParameterization,
 };
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
+use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
     WigglePenaltyMetadata, canonical_wiggle_function_penalties,
     monotone_wiggle_basis_with_derivative_order, validate_monotone_wiggle_beta_nonnegative,
@@ -55,167 +56,7 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-// v34 records the closed-form certificate's null law (gam#2926):
-// `ClosedFormAnchorResidual::{null_p_value, null_p_value_relative_error, null_modes}`,
-// whose decision is now the null tail against its design rate instead of the sign of
-// `D̂`.
-// v35 carries the constant variance stage in the latent-Z calibration's first-stage
-// covariance (`theta1_cov`, gam#3030): a fit whose variance stage does not fire now
-// records the `(p+2)²` joint covariance, with the variance row and column, where v34
-// recorded `(p+1)²`.
-// v36 freezes a gauged smooth's term-local chart and its joint-null rotation `Q` apart, and
-// records the collection chart `T` on the term's parametric residualization chart
-// (`ParametricResidualizationChart::coefficient_transform`, #3001), so the replay forms
-// `((B·z_local)·Q)·T − C·R` in the fit's own order instead of `B·(z_local·Q·T) − C·R`, which
-// moved μ by up to 2 ulp.
-// v37 moves the version out of the payload and into the shared `{kind, version, model}`
-// envelope, stores the fit once (the `unified` copy of `fit_result` is gone) and reads the
-// file in one streaming pass (#3350).
-// v38 fits the latent-Z calibration's conditional variance log-linearly,
-// `log v(C) = γ·[1 | a(C)]` (gam#4019), stored as `log_var_coeffs`, and deletes the
-// linear fit's `var_coeffs` and `var_floor`; the variance stage of `theta1_cov` is in
-// log units. A v37 document carries the linear pair and no `log_var_coeffs`, so it is a
-// different wire shape at the same field names and must not be read as this one.
-// v39 deletes the flat coefficient copies a fit already stores in its blocks (#4507):
-// `beta_link_wiggle` and the location-scale survival trio `survival_beta_time`,
-// `survival_beta_threshold` and `survival_beta_log_sigma`. The point predictor read the
-// copy while the covariance was indexed by `fit_result`'s blocks, so a file whose copy had
-// drifted from its fit predicted as a silent mix of two models. A v38 document carries the
-// four keys and is a different wire shape at the same field names, so it must not be read
-// as this one; link-wiggle metadata without a `fit_result` or without the block is now a
-// refusal rather than a fallback to the copy.
-// v40 carries the conformal penalty's COMPONENTS beside their sum (#4103):
-// `ExactFullConformalPenalty` gains `components`, the per-penalty blocks in the fit's
-// own basis, and `log_strengths`, their fitted `ln λ_k`. The honest full-conformal map
-// re-selects the smoothing strength from the augmented rows, and the criterion it
-// re-selects against carries `log|Σ_k e^{ρ_k}S_k|₊`, which is not a function of
-// `Σ_k λ_k S_k` -- an assembled sum has already lost it (#2644). At ONE penalty the term
-// is `rank(S)·ρ` plus a constant that drops out of every comparison, which is why the
-// single-penalty arm worked off the sum alone and why it stopped at two. A v39 document
-// carries `s_lambda` and `penalty_count` with no components, so its multi-penalty rows
-// read as `Refused(MultiPenalty)` exactly as they did; it is a different wire shape at
-// the same field names and must not be read as this one.
-// v41 carries a constrained fit's smoothing-corrected posterior as the θ-mixture of its
-// cone-truncated laws (#3229): `ConstrainedPosteriorGeometry` gains `smoothing_mixture`, the
-// symmetric `2r`-node rule over `Var(θ̂)` stored as the ambient centre, the scale, the penalty
-// drifts as roots `R_k` (`D_k = R_kᵀR_k`) and the node offsets, beside the mixture's mean and,
-// on a dense route, its covariance. Each node's precision is rebuilt from the fit's penalized
-// Hessian. The fit publishes the mixture's covariance (or, factorized, its standard errors)
-// as its smoothing-corrected covariance and a predictor reads the same mixture as its
-// smoothing-corrected law, so the two are one object. Before it, a custom-family fit
-// published `V_cond + C` against the truncated covariance while the predictor read the same
-// `C` as an inflation of the AMBIENT Gaussian and truncated `Σ + C`: two posteriors for one
-// fit, and neither carried `½ tr(V″ V_θ)`. A v40 document of a constrained fit carries a `C`
-// under one of those readings and no mixture, so it is a different wire shape at the same
-// field names and must not be read as this one.
-pub const MODEL_PAYLOAD_VERSION: u32 = 41;
-
-/// Coefficient parameterization of a saved transformation-normal (CTN) fit.
-///
-/// The direct-α cutover (gam#2306) made the transform
-/// `h(y, x) = α_0(x) + Σ_k α_k(x)·I_k(y)` LINEAR in the coefficient matrix,
-/// with per-covariate-row monotonicity enforced by the factored Khatri-Rao
-/// positivity cone rather than the pre-cutover squared-γ latent chart. The
-/// marker exists so a reader can reject coefficients written under any other
-/// chart as a typed mismatch instead of silently reinterpreting them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TransformationNormalParameterization {
-    /// Direct-α chart: `h` linear in the coefficient matrix `A`, monotonicity
-    /// certified by the factored Khatri-Rao cone `α_k(x_i) = ψ_iᵀ A[k,:] ≥ 0`.
-    DirectAlpha,
-}
-
-/// Direct-α SCOP-CTN transformation geometry required to replay a saved
-/// transformation-normal fit (gam#2306).
-///
-/// Beyond the response knots/degree/median/transform snapshot, direct-α replay
-/// — and in particular the certified-domain refusal that
-/// [`crate::transformation_normal::transformation_normal_pit_score`] raises for
-/// out-of-support prediction — needs the coefficient parameterization marker,
-/// the response value-basis spec, the shape-coordinate count, the cone-carrier
-/// (Khatri-Rao factor) shape, and the response support the positivity cone was
-/// certified over. This is a REQUIRED v13 field for a transformation-normal
-/// model: loading a CTN payload that lacks it (a v12-or-older squared-γ model)
-/// is a typed rejection in `FittedModelPayload::validate_for_persistence`,
-/// never a heuristic conversion.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SavedTransformationNormalGeometry {
-    /// Coefficient chart. Only `DirectAlpha` is written by a v13+ CTN writer.
-    pub parameterization: TransformationNormalParameterization,
-    /// I-spline response value-basis degree (`response_degree`).
-    pub response_degree: usize,
-    /// Number of response knots persisted in `transformation_response_knots`
-    /// (a provenance cross-check: replay rebuilds the value basis from those
-    /// knots and this count must agree).
-    pub response_knot_count: usize,
-    /// Number of shape coordinates `p_resp − 1`: the non-negativity-constrained
-    /// I-spline columns. Response column 0 is the unconstrained location field.
-    pub shape_coordinate_count: usize,
-    /// Covariate-side design width `p_cov`. The Khatri-Rao cone carrier factor
-    /// is `n × p_cov`, so the coefficient block is `p_resp × p_cov`.
-    pub cone_carrier_covariate_width: usize,
-    /// Number of covariate rows the positivity cone was certified over (the
-    /// fitted observation count `n`).
-    pub cone_carrier_row_count: usize,
-    /// Response support `[y_lo, y_hi]` (the clamped-knot span) the transform and
-    /// positivity cone were certified over — the certified domain the
-    /// out-of-support prediction refusal is defined against.
-    pub certified_response_support: (f64, f64),
-    /// Response median anchoring the per-row monotonicity floor `ε·(y − median)`.
-    pub response_median: f64,
-}
-
-impl SavedTransformationNormalGeometry {
-    /// Self-contained structural validation. Cross-checks against the sibling
-    /// response-basis payload fields (knot count, degree) are done by the
-    /// caller in `validate_for_persistence`.
-    pub fn validate(&self, context: &str) -> Result<(), FittedModelError> {
-        // Direct-alpha is the only parameterization the certified geometry is
-        // defined against. This binding is irrefutable only while that is the
-        // whole enum, so a second variant fails to compile here rather than
-        // silently reaching validation written for the first.
-        let TransformationNormalParameterization::DirectAlpha = self.parameterization;
-        if self.response_degree < 1 {
-            return Err(FittedModelError::PayloadCorrupt {
-                reason: format!(
-                    "{context} CTN geometry response_degree must be >= 1, got {}",
-                    self.response_degree
-                ),
-            });
-        }
-        if self.shape_coordinate_count == 0 {
-            return Err(FittedModelError::PayloadCorrupt {
-                reason: format!("{context} CTN geometry needs at least one shape coordinate"),
-            });
-        }
-        if self.cone_carrier_covariate_width == 0 || self.cone_carrier_row_count == 0 {
-            return Err(FittedModelError::PayloadCorrupt {
-                reason: format!(
-                    "{context} CTN geometry cone carrier must be non-empty: {} rows x {} covariate columns",
-                    self.cone_carrier_row_count, self.cone_carrier_covariate_width
-                ),
-            });
-        }
-        let (lo, hi) = self.certified_response_support;
-        if !(lo.is_finite() && hi.is_finite() && lo < hi) {
-            return Err(FittedModelError::PayloadCorrupt {
-                reason: format!(
-                    "{context} CTN geometry certified response support must be finite and ordered lo < hi, got [{lo}, {hi}]"
-                ),
-            });
-        }
-        if !self.response_median.is_finite() {
-            return Err(FittedModelError::PayloadCorrupt {
-                reason: format!(
-                    "{context} CTN geometry response_median must be finite, got {}",
-                    self.response_median
-                ),
-            });
-        }
-        Ok::<(), _>(())
-    }
-}
+pub const MODEL_PAYLOAD_VERSION: u32 = 42;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// This is a required v11 payload field: `None` is explicit for every other
@@ -419,54 +260,6 @@ impl SavedLatentZNormalization {
             });
         }
         Ok(z.mapv(|zi| (zi - self.mean) / self.sd))
-    }
-}
-
-pub const TRANSFORMATION_SCORE_PIT_CLIP_EPS: f64 = 1.0e-12;
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-#[derive(Default)]
-pub enum TransformationScoreKind {
-    #[default]
-    FiniteSupportPit,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct TransformationScoreCalibration {
-    #[serde(default)]
-    pub score_kind: TransformationScoreKind,
-    #[serde(default = "default_transformation_score_pit_clip_eps")]
-    pub clip_eps: f64,
-}
-
-const fn default_transformation_score_pit_clip_eps() -> f64 {
-    TRANSFORMATION_SCORE_PIT_CLIP_EPS
-}
-
-impl TransformationScoreCalibration {
-    pub(crate) fn finite_support_pit() -> Self {
-        Self {
-            score_kind: TransformationScoreKind::FiniteSupportPit,
-            clip_eps: TRANSFORMATION_SCORE_PIT_CLIP_EPS,
-        }
-    }
-
-    pub fn validate(&self, context: &str) -> Result<(), FittedModelError> {
-        if self.score_kind != TransformationScoreKind::FiniteSupportPit {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: format!("{context} supports only finite-support CTN PIT score semantics"),
-            });
-        }
-        if !(self.clip_eps.is_finite() && self.clip_eps > 0.0 && self.clip_eps < 0.5) {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: format!(
-                    "{context} requires PIT clip_eps in (0, 0.5), got {}",
-                    self.clip_eps
-                ),
-            });
-        }
-        Ok::<(), _>(())
     }
 }
 
@@ -780,29 +573,10 @@ pub struct FittedModelPayload {
     /// ledger preserves provenance without requiring a refit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
-    /// Transformation-normal: B-spline knots for the response-direction basis.
+    /// The response chart of a transformation-normal model; `None` for every
+    /// other family.
     #[serde(default)]
-    pub transformation_response_knots: Option<Vec<f64>>,
-    /// Transformation-normal: deviation nullspace transform matrix (row-major).
-    #[serde(default)]
-    pub transformation_response_transform: Option<Vec<Vec<f64>>>,
-    /// Transformation-normal: B-spline degree for the response basis.
-    #[serde(default)]
-    pub transformation_response_degree: Option<usize>,
-    /// Transformation-normal: median of the response used for anchoring.
-    #[serde(default)]
-    pub transformation_response_median: Option<f64>,
-    /// Transformation-normal: direct-α geometry record (gam#2306). REQUIRED for
-    /// a transformation-normal model at v13+; `None` for every other family and
-    /// for pre-cutover CTN payloads, whose load `validate_for_persistence`
-    /// refuses (typed) rather than heuristically converting.
-    #[serde(default)]
-    pub transformation_geometry: Option<SavedTransformationNormalGeometry>,
-    /// Transformation-normal saved score contract. The score is the exact
-    /// finite-support PIT:
-    /// z = Phi^{-1}((Phi(h) - Phi(h_L)) / (Phi(h_U) - Phi(h_L))).
-    #[serde(default)]
-    pub transformation_score_calibration: Option<TransformationScoreCalibration>,
+    pub transformation_chart: Option<CtnResponseChart>,
     #[serde(default)]
     pub resolved_termspec: Option<TermCollectionSpec>,
     #[serde(default)]
@@ -1043,12 +817,7 @@ impl FittedModelPayload {
             training_feature_ranges: None,
             group_metadata: None,
             deployment_extensions: Vec::new(),
-            transformation_response_knots: None,
-            transformation_response_transform: None,
-            transformation_response_degree: None,
-            transformation_response_median: None,
-            transformation_geometry: None,
-            transformation_score_calibration: None,
+            transformation_chart: None,
             score_transform: None,
             score_crossfit_folds: None,
             resolved_termspec: None,
@@ -3418,7 +3187,7 @@ impl FittedModel {
     /// Only bases with a *bounded* out-of-hull contract are listed, so removing
     /// the clip cannot reintroduce the wild basis blow-up the clip guards against:
     ///   - B-spline 1D / tensor margins: first-order linear extension off the
-    ///     boundary slope (`apply_linear_extension_from_first_derivative`) — grows
+    ///     boundary slope — grows
     ///     at most linearly.
     ///   - Duchon / thin-plate: the natural-spline boundary conditions make the
     ///     fit linear outside the data span — also at most linear growth.
@@ -5416,53 +5185,14 @@ impl FittedModel {
             validate_frozen_term_collectionspec(spec_noise, "resolved_termspec_noise")?;
         }
         if matches!(self.family_state, FittedFamily::TransformationNormal { .. }) {
-            let score = self.transformation_score_calibration.ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "transformation-normal model is missing transformation_score_calibration; refit"
+            self.transformation_chart
+                .as_ref()
+                .ok_or_else(|| FittedModelError::MissingField {
+                    reason: "transformation-normal model is missing transformation_chart; refit"
                         .to_string(),
-                }
-            })?;
-            score.validate("transformation-normal model")?;
-            // Direct-α cutover (gam#2306): the geometry record is REQUIRED. A
-            // CTN payload without it is a pre-cutover (v12-or-older) squared-γ
-            // model whose coefficients cannot be replayed under the direct-α
-            // contract — refuse it (typed) rather than heuristically convert.
-            let geometry = self.transformation_geometry.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "transformation-normal model is missing the direct-α geometry record \
-                             (transformation_geometry); this is a pre-cutover (v12-or-older) CTN \
-                             model whose squared-γ chart is not replayable under the direct-α \
-                             cutover (gam#2306) — refit"
-                        .to_string(),
-                }
-            })?;
-            geometry.validate("transformation-normal model")?;
-            // Cross-check the geometry against the sibling response-basis fields
-            // so a mismatched (hand-edited / partially-migrated) payload cannot
-            // slip through: replay rebuilds the value basis from these.
-            if let Some(knots) = self.transformation_response_knots.as_ref() {
-                if geometry.response_knot_count != knots.len() {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "transformation-normal geometry response_knot_count {} disagrees with \
-                             transformation_response_knots length {}",
-                            geometry.response_knot_count,
-                            knots.len()
-                        ),
-                    });
-                }
-            }
-            if let Some(degree) = self.transformation_response_degree {
-                if geometry.response_degree != degree {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "transformation-normal geometry response_degree {} disagrees with \
-                             transformation_response_degree {degree}",
-                            geometry.response_degree
-                        ),
-                    });
-                }
-            }
+                })?
+                .validate()
+                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
         }
         if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
             if self.slope_formula.is_none() {
@@ -6265,10 +5995,7 @@ mod tests {
         );
     }
 
-    /// Minimal transformation-normal payload that reaches (and passes, when the
-    /// geometry record is present) the CTN branch of `validate_for_persistence`.
-    /// The response-basis snapshot fields are made consistent with the geometry
-    /// record so the cross-checks accept.
+    /// A minimal transformation-normal payload that validates.
     fn transformation_normal_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "y ~ s(x)".to_string(),
@@ -6295,23 +6022,9 @@ mod tests {
         });
         payload.set_training_feature_metadata(vec!["x".to_string()], vec![(0.0, 1.0)]);
         payload.resolved_termspec = Some(empty_termspec());
-        let knots = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
-        payload.transformation_response_knots = Some(knots.clone());
-        payload.transformation_response_transform = Some(vec![vec![1.0]]);
-        payload.transformation_response_degree = Some(2);
-        payload.transformation_response_median = Some(0.5);
-        payload.transformation_score_calibration =
-            Some(TransformationScoreCalibration::finite_support_pit());
-        payload.transformation_geometry = Some(SavedTransformationNormalGeometry {
-            parameterization: TransformationNormalParameterization::DirectAlpha,
-            response_degree: 2,
-            response_knot_count: knots.len(),
-            shape_coordinate_count: 3,
-            cone_carrier_covariate_width: 2,
-            cone_carrier_row_count: 16,
-            certified_response_support: (0.0, 1.0),
-            response_median: 0.5,
-        });
+        let knots = Array1::from_vec(vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+        payload.transformation_chart =
+            Some(CtnResponseChart::new(knots, 2, 0.5).expect("response chart"));
         payload
     }
 
@@ -6324,74 +6037,31 @@ mod tests {
         }])
     }
 
-    /// gam#2306 v13: the direct-α geometry record must survive a JSON
-    /// round-trip and keep validating, with every field preserved.
     #[test]
-    fn transformation_normal_geometry_round_trips_and_validates() {
+    fn a_transformation_chart_round_trips_and_is_required() {
         let payload = transformation_normal_payload(transformation_normal_fit());
-        let model = FittedModel::from_payload(payload);
-        model
-            .validate_for_persistence()
-            .expect("CTN model carrying the direct-α geometry record validates");
-
-        let json = serde_json::to_string(&model).expect("serialize CTN model");
-        let restored: FittedModel = serde_json::from_str(&json).expect("parse CTN model");
-        restored
-            .validate_for_persistence()
-            .expect("restored CTN model validates");
-        let geometry = restored
-            .payload()
-            .transformation_geometry
-            .as_ref()
-            .expect("restored payload carries the direct-α geometry record");
+        let model = FittedModel::from_payload(payload.clone());
+        let bytes = model.to_saved_bytes().expect("save");
+        let restored = FittedModel::from_saved_bytes(&bytes).expect("load");
         assert_eq!(
-            geometry.parameterization,
-            TransformationNormalParameterization::DirectAlpha
-        );
-        assert_eq!(geometry.response_degree, 2);
-        assert_eq!(geometry.response_knot_count, 7);
-        assert_eq!(geometry.shape_coordinate_count, 3);
-        assert_eq!(geometry.cone_carrier_covariate_width, 2);
-        assert_eq!(geometry.cone_carrier_row_count, 16);
-        assert_eq!(geometry.certified_response_support, (0.0, 1.0));
-        assert_eq!(geometry.response_median, 0.5);
-    }
-
-    /// gam#2306 v13: a CTN payload lacking the geometry record — a pre-cutover
-    /// (v12-or-older) squared-γ model, whose geometry slot deserializes to
-    /// `None` — must be a typed rejection, never a heuristic conversion.
-    #[test]
-    fn validate_for_persistence_rejects_ctn_without_geometry_record() {
-        let mut payload =
-            transformation_normal_payload(transformation_normal_fit());
-        payload.transformation_geometry = None;
-        let err = FittedModel::from_payload(payload)
-            .validate_for_persistence()
-            .expect_err("CTN model without the direct-α geometry record must be rejected");
-        assert!(
-            err.to_string().contains("transformation_geometry"),
-            "message names the field: {err}"
-        );
-        assert!(
-            err.to_string().contains("pre-cutover"),
-            "message explains the pre-cutover rejection: {err}"
+            restored.transformation_chart, payload.transformation_chart,
+            "the chart changed on the way through the file"
         );
 
-        // A geometry record that disagrees with the persisted response basis is
-        // also rejected (cross-check), so a partially-migrated payload cannot
-        // slip through.
-        let mut mismatched =
-            transformation_normal_payload(transformation_normal_fit());
-        if let Some(geometry) = mismatched.transformation_geometry.as_mut() {
-            geometry.response_knot_count += 1;
-        }
-        let err = FittedModel::from_payload(mismatched)
+        let mut without = payload.clone();
+        without.transformation_chart = None;
+        let error = FittedModel::from_payload(without)
             .validate_for_persistence()
-            .expect_err("geometry disagreeing with the persisted knots must be rejected");
-        assert!(
-            err.to_string().contains("response_knot_count"),
-            "message names the mismatch: {err}"
-        );
+            .expect_err("a transformation-normal model needs its chart");
+        assert!(error.to_string().contains("transformation_chart"), "{error}");
+
+        // A chart read from a file has not been through its constructor.
+        let mut json: JsonValue = serde_json::from_slice(&bytes).expect("parse");
+        json["model"]["transformation_chart"]["median"] = JsonValue::Null;
+        let error = FittedModel::from_saved_bytes(&serde_json::to_vec(&json).expect("write"))
+            .err()
+            .expect("a chart without a median must be refused");
+        assert!(error.to_string().contains("null"), "{error}");
     }
 
     /// #1030/#1034: a scan-bearing payload must round-trip through JSON +

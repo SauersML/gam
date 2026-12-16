@@ -1,5 +1,3 @@
-use ndarray::Array1;
-
 #[derive(Clone, Debug)]
 pub struct TransformationNormalConfig {
     /// B-spline degree for the response-direction deviation basis (default 3).
@@ -12,27 +10,6 @@ pub struct TransformationNormalConfig {
     pub response_extra_penalty_orders: Vec<usize>,
     /// Whether to add a global identity (ridge) penalty (default true).
     pub double_penalty: bool,
-    /// When true, `response_num_internal_knots` is treated as an already-resolved
-    /// effective value: `fit_transformation_normal` uses it verbatim instead of
-    /// re-running `effective_response_num_internal_knots`. This is required by the
-    /// cross-fit Stage-1 calibration, which pins the knot count once at the
-    /// smallest fold complement so `p_resp` (and hence `p₁ = p_resp · p_cov`)
-    /// is fold-invariant; the data-driven complexity cap would otherwise round
-    /// to different counts on each fold's response subsample (workflow.rs §3).
-    pub response_num_internal_knots_pinned: bool,
-    /// A pre-resolved response knot vector, used verbatim by
-    /// `build_response_basis` instead of regenerating one from this fit's own
-    /// response. The knot vector fixes the response-basis chart and the
-    /// boundary anchors of its affine tails, so it is a shared object whenever
-    /// several CTN fits must produce comparable scores.
-    ///
-    /// The cross-fit Stage-1 calibration is that case and it is why this exists
-    /// (gam#2680): it refits the CTN on each fold complement and scores the
-    /// held-out rows. Re-resolving the response knots on each complement would
-    /// express those `K` transforms in `K` different spline charts and anchor
-    /// their affine tails at `K` different points. `None` means "resolve it from
-    /// this fit's own response", which is right for every single-fit path.
-    pub response_knots_pinned: Option<Array1<f64>>,
 }
 
 impl Default for TransformationNormalConfig {
@@ -43,8 +20,6 @@ impl Default for TransformationNormalConfig {
             response_penalty_order: 2,
             response_extra_penalty_orders: vec![1],
             double_penalty: true,
-            response_num_internal_knots_pinned: false,
-            response_knots_pinned: None,
         }
     }
 }

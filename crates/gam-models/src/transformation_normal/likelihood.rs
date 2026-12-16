@@ -51,6 +51,48 @@ fn combine_rows(terms: &[(&Array1<f64>, &Array2<f64>)]) -> Array2<f64> {
     out
 }
 
+/// Derivatives of `−w ln q` in `q`, orders one to four. One outside the `f64`
+/// range is refused, so that a solver retreats instead of using a clamped one.
+pub(crate) fn slope_barrier_derivatives(w: f64, q: f64) -> Result<[f64; 4], String> {
+    let derivatives = [
+        w / q * -1.0,
+        w / q.powi(2),
+        w / q.powi(3) * -2.0,
+        w / q.powi(4) * 6.0,
+    ];
+    if derivatives.iter().all(|value| value.is_finite()) {
+        Ok(derivatives)
+    } else {
+        Err(format!(
+            "the derivatives of -w ln h' at w = {w}, h' = {q} are outside the finite range"
+        ))
+    }
+}
+
+/// Gradient and Hessian of one row's negative log-likelihood in its coordinates
+/// `α`: `w h r − (w/q) m` and `w r rᵀ + (w/q²) m mᵀ`.
+pub fn ctn_row_nll_derivatives(
+    alpha: ArrayView1<'_, f64>,
+    value: ArrayView1<'_, f64>,
+    slope: ArrayView1<'_, f64>,
+    additive: f64,
+    weight: f64,
+) -> Result<(Array1<f64>, Array2<f64>), String> {
+    let row = ctn_row_geometry(alpha, value, slope, additive);
+    if !(row.h.is_finite() && row.h_prime > 0.0) {
+        return Err(format!(
+            "the transformation is not finite and increasing: h = {}, h' = {}",
+            row.h, row.h_prime
+        ));
+    }
+    let [d1, d2, ..] = slope_barrier_derivatives(weight, row.h_prime)?;
+    let score = &value * (weight * row.h) + &slope * d1;
+    let hessian = Array2::from_shape_fn((alpha.len(), alpha.len()), |(k, l)| {
+        weight * value[k] * value[l] + d2 * slope[k] * slope[l]
+    });
+    Ok((score, hessian))
+}
+
 impl TransformationNormalFamily {
     /// The coefficient vector as `A`, one row per response column.
     fn coefficient_matrix<'a>(&self, beta: &'a Array1<f64>) -> Result<ArrayView2<'a, f64>, String> {
