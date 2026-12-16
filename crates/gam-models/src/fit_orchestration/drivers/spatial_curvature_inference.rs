@@ -935,4 +935,3 @@ mod curvature_profile_score_tests {
         );
     }
 }
-
