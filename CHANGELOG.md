@@ -631,11 +631,7 @@
   band no producer carries yet; a declaration above the block's own dimension is refused with both
   numbers named. `SmoothTerm::declared_unpenalized_dim` reads the same intersection through each
   penalty's declared frame where one exists, as a sum of orthogonal projectors whose spectrum is
-  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`, and
-  `gam_solve::estimate::term_edf_below_declared_null` is the acceptance those two feed: a term's
-  EDF is `p_local − tr(H⁻¹ S_term(λ))` and `rank(S_term(λ)) = p_local − m`, so under the `H ⪰ λ_k
-  S̃_k` certificate each block already publishes, `edf_term ≥ m` with no tolerance on either side.
-  It is the per-term form of the `[mp, p]` floor the bundle already applies to `edf_total`.
+  `0` on the intersection and at least `1` off it rather than one carrying the builder's `√ε`.
 
 - **A penalty's structural rank was read off its SQUARED Gram, which resolves half the digits its
   energy factor does, so a rank frozen at one κ could not be realized at another and every trial
