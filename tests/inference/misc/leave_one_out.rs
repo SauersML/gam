@@ -1,5 +1,5 @@
-//! The leave-one-out shortcut of a saved model against fits without the row, for the model
-//! classes with several linear predictors. `gam diagnose` once refused them all (#2301).
+//! What `gam diagnose` computes from a saved model: the leave-one-out shortcut and the criteria
+//! that compare models.
 
 use crate::common::{config, dataset};
 use gam::FitConfig;
@@ -7,14 +7,19 @@ use gam::data::EncodedDataset;
 use gam::inference::model::{FittedModel, PredictModelClass};
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::matrix::DesignMatrix;
+use gam::model_comparison::model_comparison_from_unified;
 use gam::predict::input::build_predict_input_for_model;
 use gam::predict::{
     PredictInput, SavedAloObservations, SavedModelAloDiagnostics, SavedModelAloInput,
     compute_saved_model_alo,
 };
 use gam::smooth::build_term_collection_design;
-use gam::test_support::rng::TestRng;
+use gam::test_support::rng::{Distributions, TestRng};
+use gam::types::LikelihoodScaleMetadata as Scale;
+use gam_math::special::logistic;
 use ndarray::{Array1, s};
+use statrs::function::gamma::ln_gamma;
+use std::f64::consts::TAU;
 
 fn saved(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
     let payload = fit_formula_to_payload(formula.to_string(), data, config);
@@ -61,7 +66,8 @@ fn shortcut(model: &FittedModel, data: &EncodedDataset) -> SavedModelAloDiagnost
     compute_saved_model_alo(model, &SavedModelAloInput::affine(input), rows).expect("the shortcut")
 }
 
-/// Leaves out each of the `folds` rows with the greatest leverage in turn and fits again.
+/// Leaves out each of the `folds` rows with the greatest leverage in turn and fits again. The
+/// program once refused every model with several linear predictors (#2301).
 /// The shortcut must explain how the first linear predictor of that row moves, but for
 /// `share` of the mean square.
 #[track_caller]
@@ -153,4 +159,116 @@ fn diagnose_alo_transformation_normal_matches_brute_force_loo_2301() {
     let settings = FitConfig { transformation_normal: true, ..FitConfig::default() };
     let class = PredictModelClass::TransformationNormal;
     assert_shortcut(class, "y ~ x", &[("y", y), ("x", x)], &settings, 4, 0.5);
+}
+
+struct Family {
+    name: &'static str,
+    mean: fn(f64) -> f64,
+    draw: fn(&mut TestRng, f64) -> f64,
+    /// The logarithm of the density at a response, for a mean and a scale.
+    log_density: fn(f64, f64, f64) -> f64,
+    /// The scale of the draws. `None` if the family has none.
+    scale: Option<f64>,
+}
+
+const FAMILIES: [Family; 5] = [
+    Family {
+        name: "gaussian",
+        mean: |eta| eta,
+        draw: |rng, mean| mean + 0.2 * rng.normal(),
+        log_density: |y, mean, scale| -0.5 * ((TAU * scale).ln() + (y - mean).powi(2) / scale),
+        scale: Some(0.04),
+    },
+    Family {
+        name: "poisson",
+        mean: f64::exp,
+        draw: |rng, mean| rng.poisson(mean) as f64,
+        log_density: |y, mean, _| y * mean.ln() - mean - ln_gamma(y + 1.0),
+        scale: None,
+    },
+    Family {
+        name: "negative-binomial",
+        mean: f64::exp,
+        draw: |rng, mean| {
+            let rate = rng.gamma(2.0, mean / 2.0);
+            rng.poisson(rate) as f64
+        },
+        log_density: |y, mean, scale| {
+            let ways = ln_gamma(y + scale) - ln_gamma(scale) - ln_gamma(y + 1.0);
+            ways + scale * (scale / (scale + mean)).ln() + y * (mean / (scale + mean)).ln()
+        },
+        scale: Some(2.0),
+    },
+    Family {
+        name: "gamma",
+        mean: f64::exp,
+        draw: |rng, mean| rng.gamma(5.0, mean / 5.0),
+        log_density: |y, mean, scale| {
+            let rate = scale / mean;
+            scale * rate.ln() + (scale - 1.0) * y.ln() - rate * y - ln_gamma(scale)
+        },
+        scale: Some(5.0),
+    },
+    Family {
+        name: "beta",
+        mean: logistic,
+        draw: |rng, mean| rng.beta(22.0 * mean, 22.0 * (1.0 - mean)),
+        log_density: |y, mean, scale| {
+            let (a, b) = (scale * mean, scale * (1.0 - mean));
+            let total = ln_gamma(scale) - ln_gamma(a) - ln_gamma(b);
+            total + (a - 1.0) * y.ln() + (b - 1.0) * (1.0 - y).ln()
+        },
+        scale: Some(22.0),
+    },
+];
+
+/// The logarithms once had no `-ln y!` for a count and a variance of 1 for a Gaussian response
+/// (#1581, #1582, #1583), and those of a share had a precision of 1.
+#[test]
+fn the_criteria_are_log_densities_at_the_fitted_scale() {
+    gam::init_parallelism();
+    for Family { name, mean, draw, log_density, scale } in FAMILIES {
+        let mut rng = TestRng::new(1581);
+        let x: Vec<f64> = (0..400).map(|_| rng.unit()).collect();
+        let y: Vec<f64> =
+            x.iter().map(|x| draw(&mut rng, mean(0.6 + (TAU * x).sin()))).collect();
+        let data = dataset(&[("y", &y), ("x", &x)]);
+        let model = saved("y ~ s(x)", &data, &config(name));
+        let fit = model.unified().expect("a fit with one predictor");
+        let fitted = match fit.likelihood_scale {
+            Scale::EstimatedNegBinTheta { theta } => theta,
+            Scale::EstimatedGammaShape { shape } => shape,
+            Scale::EstimatedBetaPhi { phi } => phi,
+            _ => fit.dispersion_phi().expect("a dispersion"),
+        };
+        if let Some(scale) = scale {
+            assert!((fitted / scale).ln().abs() < 0.4, "{name}: the scale {fitted} is not {scale}");
+        }
+
+        let fitted_eta = leading(&model, &data);
+        let left_out: Array1<f64> =
+            shortcut(&model, &data).diagnostics.eta_tilde.iter().map(|eta| eta[0]).collect();
+        let ones = Array1::ones(y.len());
+        let response = Array1::from(y);
+        let found = model_comparison_from_unified(
+            fit,
+            response.view(),
+            fitted_eta.view(),
+            ones.view(),
+            Some(left_out.view()),
+        )
+        .expect("the criteria");
+        let sum = |eta: &Array1<f64>| -> f64 {
+            response.iter().zip(eta).map(|(y, eta)| log_density(*y, mean(*eta), fitted)).sum()
+        };
+        let (here, elsewhere) = (sum(&fitted_eta), sum(&left_out));
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+        assert!(near(found.log_lik, here), "{name}: {} is not {here}", found.log_lik);
+        let free = found.edf.conditional + f64::from(scale.is_some());
+        let criterion = -2.0 * here + 2.0 * free;
+        assert!(near(found.aic_conditional, criterion), "{name}: {found:?}, not {criterion}");
+        let elpd = found.loo.expect("the rows left out").elpd;
+        assert!(near(elpd, elsewhere), "{name}: {elpd} is not {elsewhere}");
+        assert!(elpd < here, "{name}: a row left out is predicted better: {elpd} and {here}");
+    }
 }
