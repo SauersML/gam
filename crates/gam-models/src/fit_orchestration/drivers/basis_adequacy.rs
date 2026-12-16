@@ -1,15 +1,12 @@
-// #2774: the per-smooth basis-adequacy report — the driver that turns a fitted
-// model into "is each smooth's realized basis rich enough for the function it
-// was asked to represent?".
+// The basis check of every smooth of a fitted standard model (#2774): is there structure left
+// in its covariates that its basis cannot represent?
 //
-// `include!`d into `drivers/mod.rs` like the other self-contained inference
-// subsystems, so it shares the driver's flat namespace and import surface.
-//
-// The statistic itself lives in `gam_terms::inference::basis_adequacy` and is
-// basis-agnostic: hand it an enrichment `Z`, the design, the weights and the
-// working score and it returns a lack-of-fit p-value. This file owns the two
-// decisions that statistic deliberately does not make — *what* to enrich with,
-// and *when* the evidence is missing rather than negative.
+// `include!`d into `drivers/mod.rs`. The test itself is `gam_terms::inference::basis_adequacy`;
+// here is what it is given: the finer basis of a term, the rows, and the fitted model on them.
+
+use gam_terms::inference::basis_adequacy::{
+    BasisAdequacyResult, CanonicalExponentialFamily, NullModel, Refusal, gather_design_rows,
+};
 
 /// Why a term's adequacy check produced (or failed to produce) a verdict.
 ///
@@ -38,23 +35,12 @@ pub enum BasisAdequacyProvenance {
     /// an ill-conditioned kernel chart).
     EnrichmentBuildFailed,
     /// The fit did not retain the IRLS row state (weights, working response,
-    /// linear predictor) the score needs. Saved-model and warm-start replays
-    /// can land here.
+    /// linear predictor) the score needs.
     NoIrlsRowState,
-    /// The fitted design's weighted Gram `XᵀW_H X` could not be assembled or
-    /// factored — a rank-degenerate or non-finite design in the fit's own frame.
-    /// This is a statement about the design, not about storage: the design is
-    /// read in row chunks, so no representation or size makes the check skip.
-    DesignGramUnavailable,
-    /// The test itself declined: no estimable enrichment direction survived the
-    /// projection, or the assembled quadratic form was not finite.
+    /// No direction of the enrichment is new to the design, the design is zero or not finite
+    /// on the rows of the test, or it leaves no residual to estimate the scale from.
     StatisticUnavailable,
-    /// A KNOWN-scale fit's coefficient-covariance multiplier (`1` for families
-    /// carrying their dispersion in the IRLS weight) could not be resolved to a
-    /// finite positive value, so the score has no scale to be read against. An
-    /// estimated-scale fit does not reach this: its reference is the
-    /// unpenalized residual on the report's own rows, and a residual that
-    /// cannot hold the test's rank is `StatisticUnavailable`.
+    /// The dispersion of a fit whose family fixes it is not a finite positive number.
     DispersionUnavailable,
     /// Canonical binomial/Poisson fits only: the unpenalized null-model MLE the
     /// conditional reference is built at did not certify on the test's rows
@@ -80,7 +66,6 @@ impl BasisAdequacyProvenance {
             Self::EnrichmentBudgetBelowRealizedWidth => "enrichment_budget_below_realized_width",
             Self::EnrichmentBuildFailed => "enrichment_build_failed",
             Self::NoIrlsRowState => "no_irls_row_state",
-            Self::DesignGramUnavailable => "design_gram_unavailable",
             Self::StatisticUnavailable => "statistic_unavailable",
             Self::DispersionUnavailable => "dispersion_unavailable",
             Self::NullFitUnavailable => "null_fit_unavailable",
@@ -228,49 +213,13 @@ fn enrichment_width(realized_width: usize, n_rows: usize, fitted_rows: usize) ->
 
 /// Cap on the number of rows the report is computed on.
 ///
-/// The statistic is EXACT on any fixed subset of rows: `Z̃ᵀW_H X_S = 0` and
-/// `Var(s_S) = φ·W_F,S` are properties of the selected sub-design, not of the
-/// whole sample. So the only thing a cap costs is POWER, and power is the one
-/// resource this test has in surplus — its non-centrality grows linearly in the
-/// row count, and on the filed fixture at `n = 200_000` the excess over the
-/// reference d.f. is `1473 − 75 = 1398`. A quarter of the rows leaves ~350,
-/// which is `p ≈ 1e-40`.
-///
-/// What the cap buys is a bound on cost that does not depend on `n`. Measured
-/// A/B on the filed fixture, same data and seed, on an otherwise idle machine,
-/// wheels differing only in whether the check runs:
-///
-/// ```text
-///   n           baseline   uncapped    capped
-///    50_000      16.11 s    16.89 s    17.48 s
-///   100_000      27.28 s    29.68 s    28.04 s
-///   200_000      87.23 s   110.62 s    87.50 s     (+26.8%  ->  +0.3%)
-/// ```
-///
-/// The uncapped growth is worse than linear and it is NOT in the parts this
-/// module budgets for — at `n = 200_000` the enrichment kernel itself measures
-/// 0.94 s and the `O(m·q²)` Gram 0.15 s. It tracks a regime change the BASELINE
-/// shows too (37.8 s at `n = 140_000` to 87.2 s at `n = 200_000`, for a 1.43×
-/// row increase). Rather than chase it through the radial builder, the cap makes
-/// it unreachable: past `REPORT_ROW_CAP` the report's work stops growing with
-/// `n` entirely. A diagnostic that runs on every fit, unasked, may not cost a
-/// quarter of that fit.
-///
-/// The power it costs, on the same fixture at `n = 200_000`: the statistic goes
-/// from `T = 1473` to `T = 443` against `r = 75` — an excess of 368 against
-/// 1398, exactly the 1/4 row ratio the linear non-centrality predicts — and the
-/// p-value from `3e-258` to `1.4e-53`. That is the trade this constant makes.
+/// The test is exact on any fixed subset of the rows, so the cap costs power only, of which
+/// there is plenty: on the fixture of #2774 with 200,000 rows the p-value went from 3e-258 to
+/// 1.4e-53, and the time of fit and check from 27% above the time without the check to 0.3%.
 const REPORT_ROW_CAP: usize = 50_000;
 
-/// Byte budget for the one dense array this report materializes: the gathered
-/// `m × p` design.
-///
-/// The design has to be read ONCE rather than streamed per pass and per term,
-/// because a lazy/operator backing can recompute on every chunk fetch. `m` is
-/// therefore additionally capped so that array stays bounded: a wide model
-/// lowers the row count instead of the check going dark, which keeps "not
-/// measured" a statement about the fit rather than about its width. Same 256 MiB
-/// ceiling as [`ENRICHMENT_BYTE_BUDGET`], and for the same reason.
+/// Byte budget for the design on the rows of the test. A wide model lowers the row count
+/// and is still checked.
 const GATHERED_DESIGN_BYTE_BUDGET: f64 = 2.56e8;
 
 /// Multiplier of the golden-ratio odd constant used to walk the LCG state for
@@ -278,24 +227,11 @@ const GATHERED_DESIGN_BYTE_BUDGET: f64 = 2.56e8;
 /// `u64`; this one is the standard 64-bit Weyl increment.
 const ROW_SELECTION_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Strictly increasing rows the report is computed on.
+/// Strictly increasing rows the report is computed on: one from each of equally wide strata,
+/// so that rows sorted by time or by subject are covered evenly. The draw has a fixed seed,
+/// and the same fit always gets the same report.
 ///
-/// STRATIFIED, not simple random: the sample space is split into `m` contiguous
-/// strata of equal width and one row is drawn from each. That guarantees
-/// coverage across the row ORDER, which matters because a caller's rows are
-/// routinely sorted by something — a time index, a subject id, a cohort — and a
-/// simple random draw would occasionally miss a whole region of it. It is also
-/// `O(m)` in time and memory with no set and no `n`-length permutation, and it
-/// produces the indices already sorted, which is what the streaming reader
-/// wants.
-///
-/// Deterministic by construction: the offsets come from a fixed-seed Weyl
-/// sequence, so the same fit reports the same verdict on every machine and every
-/// rerun. A diagnostic whose answer moved between runs would be unusable as a
-/// gate.
-///
-/// `reference_cap` is the row count the chosen reference law's own cost admits
-/// (`usize::MAX` when it adds no bound of its own).
+/// `reference_cap` is the row count the reference law's own cost admits.
 fn report_rows(n_rows: usize, design_width: usize, reference_cap: usize) -> Vec<usize> {
     let byte_cap = (GATHERED_DESIGN_BYTE_BUDGET / (8.0 * design_width.max(1) as f64)) as usize;
     let cap = REPORT_ROW_CAP.min(byte_cap).min(reference_cap).max(1);
@@ -516,58 +452,14 @@ fn term_enrichment(
     Ok(enrichment)
 }
 
-/// The IRLS row state the score test needs, read off the fit's retained P-IRLS
-/// result.
-struct ScoreRowState {
-    hessian_weights: Array1<f64>,
-    score_weights: Array1<f64>,
-    score: Array1<f64>,
-    /// `η̂`, offset included: the start of the canonical null-model Newton
-    /// iteration, which stays in the model's affine span from there.
-    linear_predictor: Array1<f64>,
-}
-
-fn score_row_state(fit: &UnifiedFitResult, n_rows: usize) -> Option<ScoreRowState> {
-    let pirls = fit.artifacts.pirls.as_ref()?;
-    if pirls.finalweights.len() != n_rows
-        || pirls.solveweights.len() != n_rows
-        || pirls.solveworking_response.len() != n_rows
-        || pirls.final_eta.len() != n_rows
-    {
-        return None;
-    }
-    // The working score `s = W_F ⊙ (z − η̂)`: the same object the outer
-    // REML/LAML gradient calls its working residual (`reml/hyper.rs`), so the
-    // score this test differentiates is the score the fit itself solved to zero.
-    let score = &pirls.solveweights * &(&pirls.solveworking_response - &pirls.final_eta);
-    let hessian_weights = pirls.finalweights.to_owned();
-    let score_weights = pirls.solveweights.to_owned();
-    if hessian_weights.iter().any(|w| !w.is_finite())
-        || score_weights.iter().any(|w| !(w.is_finite() && *w >= 0.0))
-        || score.iter().any(|value| !value.is_finite())
-        || pirls.final_eta.iter().any(|value| !value.is_finite())
-    {
-        return None;
-    }
-    Some(ScoreRowState {
-        hessian_weights,
-        score_weights,
-        score,
-        linear_predictor: pirls.final_eta.to_owned(),
-    })
-}
-
-/// The response side of a standard fit: what the conditional reference for a
-/// canonical binomial/Poisson fit conditions on.
+/// The response side of a standard fit, for the conditional law of a canonical family.
 pub struct BasisAdequacyResponse<'a> {
     /// The response on the fit's rows (a proportion for binomial).
     pub y: ArrayView1<'a, f64>,
     /// Prior weights on the fit's rows (the trial count for binomial).
     pub prior_weights: ArrayView1<'a, f64>,
-    /// The canonical family whose sufficient statistic the test conditions
-    /// on, from [`basis_adequacy_canonical_family`]; `None` keeps the
-    /// Gaussian reference.
-    pub canonical_family: Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily>,
+    /// From [`basis_adequacy_canonical_family`]; `None` is the Gaussian law.
+    pub canonical_family: Option<CanonicalExponentialFamily>,
 }
 
 /// The canonical exponential family a standard fit's likelihood is, when its
@@ -579,8 +471,7 @@ pub fn basis_adequacy_canonical_family(
     likelihood: &LikelihoodSpec,
     has_link_wiggle: bool,
     has_latent_coordinate: bool,
-) -> Option<gam_terms::inference::basis_adequacy::CanonicalExponentialFamily> {
-    use gam_terms::inference::basis_adequacy::CanonicalExponentialFamily;
+) -> Option<CanonicalExponentialFamily> {
     if has_link_wiggle || has_latent_coordinate {
         return None;
     }
@@ -595,17 +486,52 @@ pub fn basis_adequacy_canonical_family(
     }
 }
 
-/// The per-smooth basis-adequacy report for a fitted standard GAM.
+/// The fitted model on `rows`: at its unpenalized maximum likelihood for a canonical family,
+/// whose score is referred to its conditional law, and at the penalized fit otherwise.
+fn null_model(
+    design: &DesignMatrix,
+    fit: &UnifiedFitResult,
+    response: &BasisAdequacyResponse<'_>,
+    rows: &[usize],
+) -> Result<NullModel, BasisAdequacyProvenance> {
+    let state = fit.artifacts.pirls.as_ref().ok_or(BasisAdequacyProvenance::NoIrlsRowState)?;
+    let on_rows = |values: ArrayView1<'_, f64>| {
+        (values.len() == design.nrows() && values.iter().all(|value| value.is_finite()))
+            .then(|| select_rows(values, rows))
+            .ok_or(BasisAdequacyProvenance::NoIrlsRowState)
+    };
+    let eta = on_rows(state.final_eta.view())?;
+    // Read once for all terms: a lazy design is computed as it is read.
+    let gathered = gather_design_rows(design, rows)
+        .ok_or(BasisAdequacyProvenance::StatisticUnavailable)?;
+    if let Some(family) = response.canonical_family {
+        let y = on_rows(response.y)?;
+        let prior_weights = on_rows(response.prior_weights)?;
+        return NullModel::canonical(&gathered, y.view(), prior_weights.view(), eta, family)
+            .ok_or(BasisAdequacyProvenance::NullFitUnavailable);
+    }
+    let dispersion = if fit.likelihood_scale.wald_scale_is_estimated() {
+        None
+    } else {
+        let known = fit.coefficient_covariance_scale().unwrap_or(f64::NAN);
+        if !(known.is_finite() && known > 0.0) {
+            return Err(BasisAdequacyProvenance::DispersionUnavailable);
+        }
+        Some(known)
+    };
+    let curvature = on_rows(state.finalweights.view())?;
+    let variance = on_rows(state.solveweights.view())?;
+    // The working score, which the fit itself solved for.
+    let score = &variance * &(on_rows(state.solveworking_response.view())? - eta);
+    NullModel::at_fit(&gathered, curvature, variance, score, dispersion)
+        .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
+}
+
+/// The basis check of every smooth of a fitted standard model.
 ///
-/// Never fails: a term whose evidence is missing gets an `Undetermined` row
-/// carrying the reason. This runs on the ordinary fit path, so it may not be
-/// able to refuse a fit, evict memory, or raise.
-///
-/// `data` is the materialized numeric feature matrix the design was built from
-/// — the frame `SmoothBasisSpec::structural_feature_cols` indexes. Nothing in
-/// this computation touches the coefficient frame: `X`, the weights and the
-/// score are all row-space objects and the Gram is formed from `X` itself, so
-/// there is no frame to get wrong.
+/// It runs with every fit and never fails: a term without a test gets a row with the reason.
+/// `data` is the numeric matrix the design was built from, whose columns
+/// `SmoothBasisSpec::structural_feature_cols` counts.
 pub fn basis_adequacy_report(
     data: ArrayView2<'_, f64>,
     design: &gam_terms::smooth::TermCollectionDesign,
@@ -613,259 +539,64 @@ pub fn basis_adequacy_report(
     fit: &UnifiedFitResult,
     response: &BasisAdequacyResponse<'_>,
 ) -> Vec<BasisAdequacyRow> {
-    let term_count = design.smooth.terms.len();
-    if term_count == 0 || term_count != spec.smooth_terms.len() {
-        return Vec::new();
-    }
+    let terms = &design.smooth.terms;
     let n_rows = design.design.nrows();
-    if n_rows == 0 || data.nrows() != n_rows {
+    if terms.is_empty() || terms.len() != spec.smooth_terms.len() || data.nrows() != n_rows {
         return Vec::new();
     }
-    // A canonical family is only ever referred to its conditional law; a
-    // response that does not cover the design's rows is a caller bug, not a
-    // reason to publish the first-order reference instead.
-    if response.canonical_family.is_some()
-        && (response.y.len() != n_rows || response.prior_weights.len() != n_rows)
-    {
-        return Vec::new();
-    }
-
-    // The term's EDF, read through the design's OWN penalty-range accessor
-    // rather than by re-deriving the flat-layout cursor walk. That walk has been
-    // a filed defect five times (#1219, #1277, #1360, #1368, #1372) and
-    // `smooth_term_penalty_range` exists so a consumer never has to redo it.
+    let smooth_start = design.design.ncols().saturating_sub(design.smooth.total_smooth_cols());
     let per_term_edf = |idx: usize| -> Option<f64> {
-        let realized = design.smooth.terms.get(idx)?;
-        let penalty_range = design.smooth_term_penalty_range(idx).ok().flatten()?;
-        let smooth_start = design
-            .design
-            .ncols()
-            .saturating_sub(design.smooth.total_smooth_cols());
-        let global_range =
-            (smooth_start + realized.coeff_range.start)..(smooth_start + realized.coeff_range.end);
-        let edf = fit.per_term_edf(global_range, penalty_range.start, penalty_range.len());
+        let penalties = design.smooth_term_penalty_range(idx).ok().flatten()?;
+        let own = &terms[idx].coeff_range;
+        let columns = (smooth_start + own.start)..(smooth_start + own.end);
+        let edf = fit.per_term_edf(columns, penalties.start, penalties.len());
         edf.is_finite().then_some(edf)
     };
-    let undetermined = |idx: usize, reason: BasisAdequacyProvenance| BasisAdequacyRow {
-        name: design.smooth.terms[idx].name.clone(),
-        term_idx: idx,
-        basis_dim: design.smooth.terms[idx].coeff_range.len(),
-        nullspace_dim: design.smooth.terms[idx].wald_unpenalized_dim(),
-        edf: per_term_edf(idx),
-        enrichment_dim: None,
-        enrichment_rank: None,
-        statistic: None,
-        p_value: None,
-        provenance: reason,
-    };
-
-    let Some(rows_state) = score_row_state(fit, n_rows) else {
-        return (0..term_count)
-            .map(|idx| undetermined(idx, BasisAdequacyProvenance::NoIrlsRowState))
-            .collect();
-    };
-    let canonical_family = response.canonical_family;
-    // The conditional reference's cost grows with the design width squared, so
-    // for a canonical family the row sample is also sized to ITS budget, at the
-    // widest enrichment any term can ask for.
-    let reference_cap = match canonical_family {
+    // The conditional law costs more the wider the design is, so it has a row budget of its
+    // own, at the widest enrichment any term can ask for.
+    let reference_cap = match response.canonical_family {
         Some(_) => {
-            let widest = design
-                .smooth
-                .terms
-                .iter()
-                .map(|term| enrichment_target(term.coeff_range.len()))
-                .max()
-                .unwrap_or(ENRICHMENT_WIDTH_MIN);
-            conditional_reference_row_cap(design.design.ncols(), widest)
+            let widest = terms.iter().map(|term| enrichment_target(term.coeff_range.len())).max();
+            conditional_reference_row_cap(
+                design.design.ncols(),
+                widest.unwrap_or(ENRICHMENT_WIDTH_MIN),
+            )
         }
         None => usize::MAX,
     };
-    // Everything below is computed on ONE selected row sample, chosen once so
-    // every term is tested against the same rows and the model-wide Gram matches
-    // them.
-    let report_rows = report_rows(n_rows, design.design.ncols(), reference_cap);
-    // The design is gathered ONCE, for those rows, and reused by every pass and
-    // every term. Two things force that shape. `as_dense_ref` is `Some` only for
-    // `Dense(Materialized)`, and a reparameterized smooth ships
-    // `Dense(Lazy(op))` — `X·Qs` held as an operator — which is what every
-    // radial term the fit path reparameterizes becomes, INCLUDING the 16-D
-    // `duchon(pc1..pc16, centers=24)` fixture this issue was filed on; requiring
-    // a dense view made the report go dark on exactly the fits it exists to
-    // diagnose. And a lazy backing can RECOMPUTE per chunk, so streaming it
-    // again per pass and per term would pay that recompute several times over.
-    let Some(gathered_design) =
-        gam_terms::inference::basis_adequacy::gather_design_rows(&design.design, &report_rows)
-    else {
-        return (0..term_count)
-            .map(|idx| undetermined(idx, BasisAdequacyProvenance::DesignGramUnavailable))
-            .collect();
+    let rows = report_rows(n_rows, design.design.ncols(), reference_cap);
+    let model = null_model(&design.design, fit, response, &rows);
+    let test = |idx: usize| -> Result<(usize, BasisAdequacyResult), BasisAdequacyProvenance> {
+        let model = model.as_ref().map_err(|reason| *reason)?;
+        let width = terms[idx].coeff_range.len();
+        let enrichment = term_enrichment(&spec.smooth_terms[idx].basis, data, &rows, width)?;
+        let columns = enrichment.ncols();
+        let result = model.test(enrichment).map_err(|refusal| match refusal {
+            Refusal::NoTest => BasisAdequacyProvenance::StatisticUnavailable,
+            Refusal::OutsideExpansion => BasisAdequacyProvenance::ConditionalReferenceUnavailable,
+        })?;
+        Ok((columns, result))
     };
-    let reference = match canonical_family {
-        // A canonical family is referred to the score's law GIVEN the null
-        // model's sufficient statistic, built at the unpenalized null MLE on
-        // these rows — one fit for the whole model, shared by every term.
-        Some(family) => {
-            let Some(null_fit) = gam_terms::inference::basis_adequacy::canonical_null_fit(
-                gathered_design.view(),
-                select_rows(response.y, &report_rows).view(),
-                select_rows(response.prior_weights, &report_rows).view(),
-                select_rows(rows_state.linear_predictor.view(), &report_rows).view(),
-                family,
-            ) else {
-                return (0..term_count)
-                    .map(|idx| undetermined(idx, BasisAdequacyProvenance::NullFitUnavailable))
-                    .collect();
-            };
-            ScoreReference::Conditional(null_fit)
-        }
-        None => {
-            let hessian_weights = select_rows(rows_state.hessian_weights.view(), &report_rows);
-            // `G = X_SᵀW_H X_S` over exactly those rows, factored ONCE for the
-            // whole model. It has to be the SELECTED-row Gram: `Z̃ᵀW_H X_S = 0`
-            // is what annihilates the penalized fit's shrinkage bias, and that
-            // orthogonality is a property of the sub-design the test actually
-            // uses. Factoring is once rather than per term because `G` depends
-            // only on the design and the weights, and re-factoring it per term
-            // would charge `O(p³)` per smooth on a fit that runs only a few
-            // dozen IRLS iterations in total.
-            let Some(design_gram) = gam_terms::inference::basis_adequacy::weighted_gram(
-                gathered_design.view(),
-                hessian_weights.view(),
-            )
-            .as_ref()
-            .and_then(|gram| {
-                gam_terms::inference::basis_adequacy::DesignGramFactor::new(gram.view())
-            }) else {
-                return (0..term_count)
-                    .map(|idx| undetermined(idx, BasisAdequacyProvenance::DesignGramUnavailable))
-                    .collect();
-            };
-            let score_weights = select_rows(rows_state.score_weights.view(), &report_rows);
-            let score = select_rows(rows_state.score.view(), &report_rows);
-            let scale = if fit.likelihood_scale.wald_scale_is_estimated() {
-                // The estimated scale is the UNPENALIZED residual on these same
-                // rows, never the fit's `φ̂ = RSS_λ/(n − edf)`: that residual is
-                // the penalized one, biased by the shrinkage and not orthogonal
-                // to the score, and it belongs to all `n` rows rather than the
-                // report's sample (see the gam-terms module header).
-                let Some(residual) = gam_terms::inference::basis_adequacy::unpenalized_residual(
-                    gathered_design.view(),
-                    hessian_weights.view(),
-                    score_weights.view(),
-                    score.view(),
-                    &design_gram,
-                ) else {
-                    return (0..term_count)
-                        .map(|idx| undetermined(idx, BasisAdequacyProvenance::StatisticUnavailable))
-                        .collect();
-                };
-                gam_terms::inference::basis_adequacy::BasisAdequacyScale::Estimated(residual)
-            } else {
-                // A known dispersion is the multiplier the fit publishes on its
-                // coefficient covariance (`1` for every family carrying its
-                // dispersion inside the IRLS weight). One the fit cannot
-                // resolve is a typed absence, never a substituted `1`: that
-                // would publish a p-value on a scale the fit never had.
-                let dispersion = match fit.coefficient_covariance_scale() {
-                    Ok(value) if value.is_finite() && value > 0.0 => value,
-                    _ => {
-                        return (0..term_count)
-                            .map(|idx| {
-                                undetermined(idx, BasisAdequacyProvenance::DispersionUnavailable)
-                            })
-                            .collect();
-                    }
-                };
-                gam_terms::inference::basis_adequacy::BasisAdequacyScale::Known { dispersion }
-            };
-            ScoreReference::Product {
-                hessian_weights,
-                score_weights,
-                score,
-                design_gram,
-                scale,
-            }
-        }
-    };
-
-    (0..term_count)
+    (0..terms.len())
         .map(|idx| {
-            let realized = &design.smooth.terms[idx];
-            let realized_width = realized.coeff_range.len();
-            let basis = &spec.smooth_terms[idx].basis;
-            let enrichment = match term_enrichment(basis, data, &report_rows, realized_width) {
-                Ok(enrichment) => enrichment,
-                Err(reason) => return undetermined(idx, reason),
+            let (measured, provenance) = match test(idx) {
+                Ok(measured) => (Some(measured), BasisAdequacyProvenance::RadialEnrichment),
+                Err(reason) => (None, reason),
             };
-            let outcome = match &reference {
-                ScoreReference::Conditional(null_fit) => {
-                    use gam_terms::inference::basis_adequacy::ConditionalTestRefusal;
-                    gam_terms::inference::basis_adequacy::conditional_basis_adequacy_test(
-                        enrichment.view(),
-                        gathered_design.view(),
-                        null_fit,
-                    )
-                    .map_err(|refusal| match refusal {
-                        ConditionalTestRefusal::NoTest => {
-                            BasisAdequacyProvenance::StatisticUnavailable
-                        }
-                        ConditionalTestRefusal::OutsideExpansion => {
-                            BasisAdequacyProvenance::ConditionalReferenceUnavailable
-                        }
-                    })
-                }
-                ScoreReference::Product {
-                    hessian_weights,
-                    score_weights,
-                    score,
-                    design_gram,
-                    scale,
-                } => gam_terms::inference::basis_adequacy::basis_adequacy_score_test(
-                    gam_terms::inference::basis_adequacy::BasisAdequacyInput {
-                        enrichment: enrichment.view(),
-                        design: gathered_design.view(),
-                        hessian_weights: hessian_weights.view(),
-                        score_weights: score_weights.view(),
-                        score: score.view(),
-                        design_gram,
-                        scale: *scale,
-                    },
-                )
-                .ok_or(BasisAdequacyProvenance::StatisticUnavailable),
-            };
-            match outcome {
-                Ok(result) => BasisAdequacyRow {
-                    name: realized.name.clone(),
-                    term_idx: idx,
-                    basis_dim: realized_width,
-                    nullspace_dim: realized.wald_unpenalized_dim(),
-                    edf: per_term_edf(idx),
-                    enrichment_dim: Some(enrichment.ncols()),
-                    enrichment_rank: Some(result.rank),
-                    statistic: Some(result.statistic),
-                    p_value: Some(result.p_value),
-                    provenance: BasisAdequacyProvenance::RadialEnrichment,
-                },
-                Err(reason) => undetermined(idx, reason),
+            BasisAdequacyRow {
+                name: terms[idx].name.clone(),
+                term_idx: idx,
+                basis_dim: terms[idx].coeff_range.len(),
+                nullspace_dim: terms[idx].wald_unpenalized_dim(),
+                edf: per_term_edf(idx),
+                enrichment_dim: measured.as_ref().map(|(columns, _)| *columns),
+                enrichment_rank: measured.as_ref().map(|(_, result)| result.rank),
+                statistic: measured.as_ref().map(|(_, result)| result.statistic),
+                p_value: measured.map(|(_, result)| result.p_value),
+                provenance,
             }
         })
         .collect()
-}
-
-/// The reference law a report's rows are tested against, fixed once per model.
-enum ScoreReference {
-    /// The first-order score reference at the penalized fit: exact for a
-    /// Gaussian response, `χ²_r` or the added-variable `F`.
-    Product {
-        hessian_weights: Array1<f64>,
-        score_weights: Array1<f64>,
-        score: Array1<f64>,
-        design_gram: gam_terms::inference::basis_adequacy::DesignGramFactor,
-        scale: gam_terms::inference::basis_adequacy::BasisAdequacyScale,
-    },
-    /// The conditional reference for a canonical binomial/Poisson fit.
-    Conditional(gam_terms::inference::basis_adequacy::CanonicalNullFit),
 }
 
 /// Family-wise level at which a fit-time note is raised.

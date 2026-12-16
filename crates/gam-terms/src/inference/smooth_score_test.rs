@@ -636,6 +636,7 @@ fn select_vector(vector: &Array1<f64>, rows: &[usize]) -> Array1<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::uniformity::{assert_uniform, standard_normal};
     use gam_linalg::faer_ndarray::FaerCholesky;
     use gam_linalg::matrix::DenseDesignMatrix;
     use rand::rngs::StdRng;
@@ -645,12 +646,6 @@ mod tests {
     enum Scale {
         Known,
         Estimated,
-    }
-
-    fn standard_normal(rng: &mut StdRng) -> f64 {
-        let u1 = 1.0 - rng.random::<f64>();
-        let u2 = rng.random::<f64>();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
 
     /// A penalized regression with an intercept, an unpenalized linear column
@@ -1403,28 +1398,5 @@ mod tests {
         let p_with = test(&padded, &with_row, Scale::Estimated).p_value;
         let p_without = test(&trimmed, &without_row, Scale::Estimated).p_value;
         assert!((p_with - p_without).abs() <= 1e-10, "p {p_with} with the row, {p_without} without");
-    }
-
-    /// Two-sided calibration of a whole null law: the p-values pass a
-    /// Kolmogorov–Smirnov test of uniformity at level 0.001, and the size at
-    /// 0.10, 0.05 and 0.01 sits within three Monte-Carlo standard errors of the
-    /// level on both sides, so a conservative test fails exactly as an
-    /// anti-conservative one does.
-    fn assert_uniform(label: &str, mut p_values: Vec<f64>) {
-        let reps = p_values.len();
-        p_values.sort_by(f64::total_cmp);
-        let ks = p_values
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| ((i + 1) as f64 / reps as f64 - p).max(p - i as f64 / reps as f64))
-            .fold(0.0_f64, f64::max);
-        let ks_level: f64 = 0.001;
-        let ks_critical = (-0.5 * (ks_level / 2.0).ln()).sqrt() / (reps as f64).sqrt();
-        assert!(ks <= ks_critical, "{label}: KS distance {ks} above {ks_critical}");
-        for level in [0.10, 0.05, 0.01] {
-            let size = p_values.iter().filter(|&&p| p <= level).count() as f64 / reps as f64;
-            let mcse = (level * (1.0 - level) / reps as f64).sqrt();
-            assert!((size - level).abs() <= 3.0 * mcse, "{label}: size {size} at level {level} (MCSE {mcse})");
-        }
     }
 }
