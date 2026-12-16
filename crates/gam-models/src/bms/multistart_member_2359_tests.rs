@@ -7,7 +7,6 @@
 //! `bms/mod.rs` with the allowed `*_tests` name.
 
 use super::family::*;
-use super::hessian_paths::*;
 use super::row_kernel::{
     BernoulliMarginalSlopeExactNewtonJointHessianWorkspace, BernoulliRigidRowKernel,
 };

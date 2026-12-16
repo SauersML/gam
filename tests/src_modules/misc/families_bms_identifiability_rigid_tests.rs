@@ -1898,7 +1898,6 @@ fn bernoulli_sigma_psi_terms_subsample_full_equals_unsampled() {
     let n = 200usize;
     let family = make_sigma_aware_test_family(n);
     let states = rigid_block_states(&family, 0.3, 0.4);
-    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
 
     let baseline = family
         .sigma_exact_joint_psi_terms(&states, &BlockwiseFitOptions::default())
@@ -1940,7 +1939,6 @@ fn bernoulli_sigma_psi_terms_subsample_half_scales_correctly() {
     let n = 200usize;
     let family = make_sigma_aware_test_family(n);
     let states = rigid_block_states(&family, 0.3, 0.4);
-    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
 
     let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
     let m = even_mask.len();
@@ -7484,7 +7482,6 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
         scalar_block_state(0.25, z.len()),
         scalar_block_state(0.6, z.len()),
     ];
-    let specs = vec![dummy_blockspec(1, z.len()), dummy_blockspec(1, z.len())];
 
     let terms = family
         .sigma_exact_joint_psi_terms(&block_states, &BlockwiseFitOptions::default())

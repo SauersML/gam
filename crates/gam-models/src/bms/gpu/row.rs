@@ -3147,7 +3147,7 @@ mod row_kernel_tests {
     // the production CPU lowering and the generated CUDA launch.
     pub(crate) mod parity_415 {
         use crate::bms::family::*;
-        use crate::bms::{DeviationBlockConfig, LatentMeasureKind, exact_kernel};
+        use crate::bms::{DeviationBlockConfig, LatentMeasureKind};
         use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
         use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
         use ndarray::{Array1, Array2};
