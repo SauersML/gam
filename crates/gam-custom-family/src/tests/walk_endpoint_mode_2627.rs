@@ -180,9 +180,9 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
 }
 
 /// #979: a line search prices a trial θ by value and then asks for its gradient at the same θ.
-/// The gradient prices the mode the value published. The two together evaluate the family as
-/// often as one gradient from the same seed does, and read the same numbers, bit for bit. Asked
-/// again, the finished evaluation is handed back.
+/// The gradient prices the mode the value published and solves nothing. It reads the numbers of
+/// a gradient from the same seed, bit for bit. Asked again, the finished evaluation is handed
+/// back.
 #[test]
 fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     let evaluations = Arc::new(AtomicUsize::new(0));
@@ -229,10 +229,9 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
 
     let mut state = walk();
     evaluate(&mut state, &start_theta, OuterEvalOrder::ValueAndGradient);
-    let (_, value_count) = evaluate(&mut state, &trial_theta, OuterEvalOrder::Value);
-    assert!(value_count > 0, "a solve evaluates the family, or the sum below says nothing");
+    evaluate(&mut state, &trial_theta, OuterEvalOrder::Value);
     let (served, served_count) = evaluate(&mut state, &trial_theta, OuterEvalOrder::ValueAndGradient);
-    assert_eq!(value_count + served_count, fresh_count, "the gradient solves no mode again");
+    assert!(served_count < fresh_count, "the gradient solves its mode again");
     assert_eq!(served.cost.to_bits(), fresh.cost.to_bits());
     assert_eq!(bits(&served.gradient), bits(&fresh.gradient));
 
@@ -253,6 +252,7 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     }
     let (told, told_count) = evidence(&mut state, OuterEvalOrder::ValueAndGradient);
     assert!(told_count > 0, "a gradient at a known mode evaluates the family, or a count of 0 says nothing");
+    assert_eq!(served_count, told_count, "a gradient after a value only prices its mode");
     let told_again = evidence(&mut state, OuterEvalOrder::ValueAndGradient);
     assert_eq!(told_again, (told, 0));
 

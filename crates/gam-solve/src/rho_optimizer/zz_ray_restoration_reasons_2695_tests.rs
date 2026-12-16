@@ -60,7 +60,7 @@ fn a_stalled_exit_carries_its_ray_to_the_restoration_2695() {
         "the residual-stall / divergence exit's ray must reach the outer restoration (gam#2695)",
     );
     assert_eq!(read.block, 2);
-    assert_eq!(read.rho_indices().collect::<Vec<_>>(), vec![3]);
+    assert_eq!(read.rho_indices, [3]);
     assert_eq!(read.log_strength_ratio, 5.75);
 
     assert!(stalled.to_string().contains("under-penalized"), "{stalled}");
