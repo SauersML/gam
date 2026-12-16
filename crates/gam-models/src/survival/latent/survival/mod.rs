@@ -1640,7 +1640,7 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
 /// right-censored-at-`L` surrogate has no finite failures at all, and the
 /// finite-lower-endpoint surrogate's grid-tied events leave `Jᵀ W J` near-flat
 /// along the affine mode — so the MAP is non-unique and the fit refuses
-/// at convergence, naming `time_transform` as the dominant block.
+/// at convergence.
 ///
 /// The shared [`gam_terms::basis::function_space_nullspace_shrinkage`] builds the
 /// function-metric ridge `G Z (ZᵀGZ)⁻¹ ZᵀG` (`Z` spanning the primary penalty's

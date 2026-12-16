@@ -302,3 +302,32 @@ fn a_direction_found_at_the_mode_refuses_only_a_reduced_fit_3304() {
     assert_eq!(widths(&reduced), vec![2, 1]);
     assert_refused(check_mode(&specs, &reduced));
 }
+
+/// A pair on one side of the solver's limit at the pilot and on the other at the
+/// mode changed by nothing a step resolves. Losing the difference altogether is a
+/// lost direction, and beside a dropped near copy a moved alias is still found.
+#[test]
+fn crossing_the_solver_s_limit_at_the_mode_is_no_change() {
+    let pair = |apart: f64| columns(&[&[(0, 1.0)], &[(0, 1.0), (1, apart)]]);
+    let others = columns(&[&[(2, 1.0)], &[(3, 1.0)]]);
+    let last = |alias: usize| columns(&[&[(alias, 1.0)], &[(5, 1.0)]]);
+    let spanning = [CoefficientCoordinate::Spanning; 3];
+    let (below, above) = (4e-8, 8e-8);
+    for (pilot, mode, moved, width, refused) in [
+        (above, below, false, 2, false),
+        (below, above, false, 1, false),
+        (above, 0.0, false, 2, true),
+        (below, below, true, 1, true),
+        (above, below, true, 2, true),
+    ] {
+        let specs = [
+            two_channel_block(1, pair(pilot), pair(mode), 120),
+            two_channel_block(2, others.clone(), others.clone(), 110),
+            two_channel_block(3, last(2), last(if moved { 4 } else { 2 }), 100),
+        ];
+        let canonical = canonicalize(&specs, &spanning);
+        assert_eq!(widths(&canonical), vec![width, 2, 1], "{}", canonical.audit.summary);
+        let verdict = check_mode(&specs, &canonical);
+        if refused { assert_refused(verdict) } else { verdict.expect("nothing changed") }
+    }
+}

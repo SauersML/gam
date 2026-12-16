@@ -706,8 +706,7 @@
 
     /// The latent-survival time-block ridge must COVER the monotone baseline's
     /// unpenalized affine null direction — the exact direction whose flat MAP
-    /// makes the interval-censored warm-start refuse
-    /// (dominant block `time_transform`).
+    /// makes the interval-censored warm-start refuse.
     ///
     /// The I-spline value-space penalty leaves a 1-D null space spanned by the
     /// constant coefficient direction (`constant γ ↦ affine log Λ`). We stand it
