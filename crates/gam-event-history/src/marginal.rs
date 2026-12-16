@@ -739,19 +739,28 @@ pub(crate) struct FilteredNode<S> {
 
 impl FilteredNode<f64> {
     /// Of a node filtered with derivatives, every measured mark read here with the
-    /// score of its readings' predictive density in the predictor `η` and the
-    /// information there: the posterior mean of the complete-data score and, by Louis'
-    /// identity, its curvature less its variance.
-    pub fn reading_scores(&self) -> impl Iterator<Item = (usize, f64, f64)> {
+    /// score of the readings' joint predictive density in its predictor `η`, and the
+    /// information matrix there, which is the scores' covariance: `(mark, score,
+    /// variance)` and, for each two of the marks, `(mark, mark, covariance)`. A score is
+    /// the posterior mean of the complete-data score; by Louis' identity the information
+    /// is that score's curvature, which is diagonal, less its posterior covariance.
+    pub fn reading_scores(&self) -> (Vec<(usize, f64, f64)>, Vec<(usize, usize, f64)>) {
         let size = self.grid.size();
         let mass: Vec<f64> = self.grid.weights.iter().zip(&self.alpha).map(|(w, a)| w * a).collect();
-        self.likelihood.noise.iter().map(move |noise| {
-            let row = noise.mark * size..(noise.mark + 1) * size;
-            let (score, curvature) = (&self.likelihood.score[row.clone()], self.likelihood.curvature[row.start]);
-            let mean: f64 = mass.iter().zip(score).map(|(m, s)| m * s).sum();
-            let variance: f64 = mass.iter().zip(score).map(|(m, s)| m * (s - mean).powi(2)).sum();
-            (noise.mark, mean, curvature - variance)
-        })
+        let marks: Vec<usize> = self.likelihood.noise.iter().map(|noise| noise.mark).collect();
+        let score = |r: usize| &self.likelihood.score[marks[r] * size..(marks[r] + 1) * size];
+        let means: Vec<f64> =
+            (0..marks.len()).map(|r| mass.iter().zip(score(r)).map(|(m, s)| m * s).sum()).collect();
+        let covariance = |a: usize, b: usize| -> f64 {
+            let both = score(a).iter().zip(score(b));
+            mass.iter().zip(both).map(|(m, (s, t))| m * (s - means[a]) * (t - means[b])).sum()
+        };
+        let (mut own, mut pairs) = (Vec::with_capacity(marks.len()), Vec::new());
+        for r in 0..marks.len() {
+            own.push((marks[r], means[r], self.likelihood.curvature[marks[r] * size] - covariance(r, r)));
+            pairs.extend((0..r).map(|q| (marks[q], marks[r], -covariance(q, r))));
+        }
+        (own, pairs)
     }
 }
 

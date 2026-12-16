@@ -697,7 +697,8 @@ impl EventHistoryFamily {
     /// density `p(y | past)` in the predictor `η`, and its curvature the information
     /// there: `(y − E[η | past])/S` and `1/S` for the predictive variance `S`. Both
     /// are read as `E[(y − η)/σ² | y, past]` and `1/σ² − Var(η | y, past)/σ⁴`, on the
-    /// grid the reading placed.
+    /// grid the reading placed. For marks read together `S` is a matrix, and the scores
+    /// covary by `S⁻¹`.
     pub(crate) fn residuals(
         &self,
         states: &[ParameterBlockState],
@@ -747,6 +748,7 @@ impl EventHistoryFamily {
                 let mut scores = Vec::with_capacity(n * marks);
                 let mut curvatures = Vec::with_capacity(n * marks);
                 let mut fourth_cumulants = Vec::with_capacity(n * marks);
+                let mut pairs = Vec::new();
                 let mut node = 0;
                 forward_filter(&inputs, None, &all_marks, !log_noise.is_empty(), &mut |filtered| {
                     let intensities = expected_intensities(
@@ -764,10 +766,12 @@ impl EventHistoryFamily {
                         curvatures.push(c);
                         fourth_cumulants.push(c);
                     }
-                    for (mark, score, information) in filtered.reading_scores() {
+                    let (own, together) = filtered.reading_scores();
+                    for (mark, score, information) in own {
                         scores[node * marks + mark] = score;
                         curvatures[node * marks + mark] = information;
                     }
+                    pairs.extend(together.into_iter().map(|(a, b, covariance)| (node, a, b, covariance)));
                     node += 1;
                 })
                 .map_err(|e| e.to_string())?;
@@ -776,6 +780,7 @@ impl EventHistoryFamily {
                     scores,
                     curvatures,
                     fourth_cumulants,
+                    pairs,
                 })
             })
             .collect()

@@ -7,8 +7,8 @@ use super::cohort::{
     design_rows, expand_nodes, mesh_cells,
 };
 use super::covariance::{
-    DirectionEvidence, DirectionProfile, empirical_bayes_ridge, quartic_direction_moments,
-    ridge_profile,
+    DirectionEvidence, DirectionProfile, SubjectResiduals, covariance_score, direction_information,
+    empirical_bayes_ridge, quartic_direction_moments, ridge_profile,
 };
 use super::family::{
     Directional, EventHistoryFamily, EventHistoryFit, EventHistorySpec,
@@ -17,7 +17,9 @@ use super::family::{
 use super::forecast::{ForecastRequest, FutureSegment, PopulationForecastRequest, SpellPit, pit_uniform_distance};
 use super::posterior::CoefficientPosterior;
 use super::predictor::EventHistoryPredictor;
-use super::marginal::{Coefficients, Evaluation, SubjectInputs, SubjectOutput, subject_marginal};
+use super::marginal::{
+    Coefficients, Evaluation, SubjectInputs, SubjectOutput, forward_filter, subject_marginal,
+};
 use super::scalar::{Jet, OneSeed, Rows, TwoSeed};
 use super::window::WindowSpec;
 use super::preserve::{ReferenceGrid, ReferenceStrata, killing_masks, stratum_normalisers};
@@ -6149,6 +6151,60 @@ fn a_reading_moves_the_survival_after_it_and_adds_no_factor_2961() {
     let hazard = integral(&|z| (-1.6 * rate(z)).exp() * read(z) * rate(z)) / after;
     let intensity = spells[0].intensities.as_ref().expect("an event closes the spell")[0];
     assert!((intensity - hazard).abs() < 1e-6 * hazard, "{intensity} vs {hazard}");
+}
+
+/// Two marks read at one time covary through the fitted factor, which is no evidence
+/// for another. The readings `√2 L e_i`, with `L Lᵀ` the predictive covariance `S`, have
+/// covariance `S` over the two subjects, so the covariance score is zero in every entry.
+#[test]
+fn marks_read_together_leave_no_covariance_score_2961() {
+    let (loadings, noise) = ([0.8, -0.5], [0.6_f64, 0.9]);
+    let s: [[f64; 2]; 2] = [[0.64 + 0.36, -0.4], [-0.4, 0.25 + 0.81]];
+    let first = s[0][0].sqrt();
+    let factor = [[first, s[1][0] / first], [0.0, (s[1][1] - s[1][0] * s[1][0] / s[0][0]).sqrt()]];
+    let gh = GaussHermite::new(9).expect("rule");
+    let subjects: Vec<SubjectResiduals> = factor
+        .iter()
+        .map(|column| {
+            let mut nodes = subject(&[0.0], &[0.0], &[vec![0.0, 0.0]]);
+            nodes.readings[0] = (0..2).map(|d| (d, std::f64::consts::SQRT_2 * column[d])).collect();
+            let inputs = SubjectInputs {
+                nodes: &nodes,
+                eta0: &[0.0, 0.0],
+                loadings: &loadings,
+                rates: &[0.7],
+                time_scale: 1.0,
+                gh: &gh,
+                continuation_gap: 0.0,
+                log_normaliser: None,
+                log_noise: &[(0, noise[0].ln()), (1, noise[1].ln())],
+            };
+            let mut read = None;
+            forward_filter(&inputs, None, &[true, true], true, &mut |node| read = Some(node.reading_scores()))
+                .expect("filter");
+            let (own, pairs) = read.expect("one node");
+            SubjectResiduals {
+                times: vec![0.0],
+                scores: own.iter().map(|&(_, score, _)| score).collect(),
+                curvatures: own.iter().map(|&(_, _, variance)| variance).collect(),
+                fourth_cumulants: vec![0.0; 2],
+                pairs: pairs.iter().map(|&(d, e, covariance)| (0, d, e, covariance)).collect(),
+            }
+        })
+        .collect();
+    let determinant = s[0][0] * s[1][1] - s[0][1] * s[1][0];
+    let information = [[s[1][1] / determinant, -s[0][1] / determinant], [-s[1][0] / determinant, s[0][0] / determinant]];
+    let [score, ..] = covariance_score(&subjects, 2, 0.0, 1.0);
+    assert!(score.iter().all(|m| m.abs() < 1e-12), "{score:?}, where a pair adds {}", information[0][1]);
+    let form = |v: &[f64], w: &[f64]| -> f64 {
+        (0..2).map(|d| (0..2).map(|e| v[d] * information[d][e] * w[e]).sum::<f64>()).sum()
+    };
+    let (v, v_slope) = ([0.6, 0.8], [-0.8, 0.6]);
+    let (value, slope) = direction_information(&subjects, 2, 1.0, &v, Some(&v_slope));
+    let kappa = form(&v, &v);
+    assert!((value - 2.0 * kappa * kappa).abs() < 1e-12, "{value} vs {}", 2.0 * kappa * kappa);
+    let exact = 2.0 * 4.0 * kappa * form(&v, &v_slope);
+    assert!((slope - exact).abs() < 1e-12, "{slope} vs {exact}");
 }
 
 /// A cohort whose first diagnosis and laboratory value share an Ornstein-Uhlenbeck
