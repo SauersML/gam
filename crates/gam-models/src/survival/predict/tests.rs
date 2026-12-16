@@ -1446,16 +1446,17 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
     use crate::survival::location_scale::factorize_psd_covariance;
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-    // `log T = 0.4x + e^{−0.3 + 0.4x}·ε` with independent censoring: a
-    // linear log-scale, as in the report.
+    // `h(T) = 0.4x + e^{−0.3 + 0.4x}·ε`, a linear log-scale as in the report. The warp `h` is a
+    // logarithm of slope one on either side of the times between 0.2 and 4.5 and constant between
+    // them. No event falls there, so the coefficients of the fitted warp lie on their bound.
     let n = 400;
     let mut rng = Lcg3038(0x3038);
     let mut records = Vec::with_capacity(n);
     for _ in 0..n {
         let x = rng.normal();
-        let log_t = 0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal();
-        let censor = (-0.5 + 2.5 * rng.unit()).exp();
-        let event_time = log_t.exp();
+        let index: f64 = 0.4 * x + (-0.3 + 0.4 * x).exp() * rng.normal();
+        let censor = (-1.5 + 6.0 * rng.unit()).exp();
+        let event_time = (index + 1.5_f64.copysign(index)).exp();
         let (time, event) = if event_time <= censor {
             (event_time, 1)
         } else {
@@ -1491,7 +1492,7 @@ fn location_scale_posterior_mean_integrates_the_cone_truncated_law_3038() {
     let frame = ndarray::array![[1.0, 0.0, -1.5], [1.0, 0.0, 0.0], [1.0, 0.0, 1.5]];
     let col_map = data.column_map();
     let zeros = Array1::<f64>::zeros(frame.nrows());
-    let times = [0.25, 0.5, 1.0, 2.0, 4.0];
+    let times = [0.1, 0.25, 1.0, 4.0, 10.0];
     let request = |estimand| SurvivalPredictRequest {
         model: &model,
         data: frame.view(),
