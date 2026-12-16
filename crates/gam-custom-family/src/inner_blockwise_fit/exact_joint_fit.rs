@@ -870,7 +870,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut last_cycle_obj_change_below_tol = false;
 
     let mut joint_trust_radius = 1.0_f64;
-    let mut joint_block_trust_radii = vec![1.0_f64; ranges.len()];
     let mut last_accepted_hit_joint_trust_boundary = false;
     // Hard upper bound for the for-loop's range. The cap is fixed at
     // `inner_max_cycles` for the lifetime of this outer call (the
@@ -1137,7 +1136,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     struct FullyRejectedCycleSignature {
         beta_bits: Vec<u64>,
         joint_trust_radius_bits: u64,
-        block_trust_radius_bits: Vec<u64>,
         first_trial_delta_bits: Option<Vec<u64>>,
         first_trial_objective_bits: Option<u64>,
         rejection_counts: [usize; 4],
@@ -2395,32 +2393,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let mut accepted_joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>> = None;
         let mut line_search_attempts = 0usize;
 
-        // The first radius admits the whole Newton step when the model has one.
+        // The first radius admits the whole step, unless a null mode sets its length.
         if cycle == 0
             && joint_spectrum.is_none_or(|spectrum| {
-                spectrum.gamma.iter().all(|&curvature| curvature > spectrum.null_cutoff)
+                spectrum.gamma.iter().all(|curvature| curvature.abs() > spectrum.null_cutoff)
             })
         {
-            let initial_global_norm =
+            let newton_norm =
                 joint_trust_region_metric_step_norm(&delta, &joint_trust_metric_diag);
-            let initial_block_norms =
-                joint_trust_region_block_metric_norms(&delta, &ranges, &joint_trust_metric_diag);
-            for (radius, norm) in joint_block_trust_radii.iter_mut().zip(initial_block_norms) {
-                if norm.is_finite() && norm > *radius {
-                    *radius = norm;
-                }
-            }
-            let block_radius = joint_block_trust_radii
-                .iter()
-                .copied()
-                .fold(0.0_f64, f64::max);
-            joint_trust_radius = if initial_global_norm.is_finite() {
-                block_radius.max(initial_global_norm)
-            } else {
-                block_radius
-            };
-            if !joint_trust_radius.is_finite() || joint_trust_radius <= 0.0 {
-                joint_trust_radius = 1.0;
+            if newton_norm.is_finite() {
+                joint_trust_radius = joint_trust_radius.max(newton_norm);
             }
         }
 
@@ -2673,16 +2655,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     if correction_norm.is_finite() {
                         joint_trust_radius = joint_trust_radius.max(correction_norm);
                     }
-                    let correction_blocks = joint_trust_region_block_metric_norms(
-                        &delta,
-                        &ranges,
-                        &joint_trust_metric_diag,
-                    );
-                    for (radius, norm) in joint_block_trust_radii.iter_mut().zip(correction_blocks) {
-                        if norm.is_finite() {
-                            *radius = radius.max(norm);
-                        }
-                    }
                 }
                 converged = false;
                 last_cycle_residual_below_tol = false;
@@ -2749,7 +2721,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // switch once to a diagonally preconditioned gradient step and keep
         // the same exact full-objective accept/reject test.
         const JOINT_TRUST_MAX_ATTEMPTS: usize = 24;
-        let mut search_delta = delta.clone();
         // A constrained Newton step can discover a different critical cone.
         // Residual/objective-rate samples collected on the previous active
         // face are not evidence about stationarity on the new face: the KKT
@@ -2759,63 +2730,30 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let active_face_before_step =
             flatten_joint_active_set(&cached_active_sets, &block_constraints);
         let mut accepted_active_face_changed = false;
-        let mut tried_preconditioned_descent = false;
-        // Dogleg Cauchy leg (gam#826/#808). Compute the unconstrained Cauchy
-        // point of the penalized (Firth-augmented) quadratic model ONCE per
-        // cycle: the M-metric steepest-descent direction `p_sd = M⁻¹·rhs`
-        // and its curvature `p_sd·H·p_sd` (a coupled Hessian-vector product,
-        // so it must be hoisted out of the radius-shrink loop). When the
-        // Newton step exceeds a block's trust radius the dogleg blends
-        // toward this Cauchy leg, guaranteeing at least the Cauchy decrease
-        // even when the spectral Newton step is numerically frozen at the
-        // oversmoothed seed (the high-curvature log_sigma block's Newton
-        // component is `O(g/λ) ≈ 5e-21`). `joint_active_set` is the
-        // unconstrained joint Newton path; the constrained-QP path keeps its
-        // own globalization, so the dogleg is only built (and used) when no
-        // active set is in force.
-        // Only the dogleg/box-truncation globalization (no spectrum) ever
-        // consumes the Cauchy leg; when the exact Moré–Sorensen spectrum is
-        // present the trust loop re-solves from it and `dogleg_cauchy` is dead.
-        // Skipping its construction there removes one coupled Hessian-vector
-        // product per cycle — an `O(n·p)` operator row-sweep on the matrix-free
-        // DENSE_SPECTRAL path that produced no value (gam#1040).
-        let dogleg_cauchy: Option<Array1<f64>> =
-            if joint_spectrum.is_none() {
-                let mut p_sd = Array1::<f64>::zeros(total_p);
-                let metric_floor = crate::covariance::joint_metric_resolution_floor(
-                    joint_trust_metric_diag.view(),
-                );
-                for (i, (r, w)) in rhs.iter().zip(joint_trust_metric_diag.iter()).enumerate() {
-                    p_sd[i] = r / positive_joint_diagonal_entry(*w, metric_floor);
-                }
-                let mut h_psd = Array1::<f64>::zeros(total_p);
-                let mut cauchy_penalty_scratch = Array1::<f64>::zeros(total_p);
-                match apply_joint_penalized_hessian_into_with_workspace(
-                    effective_hessian_source,
-                    &ranges,
-                    &s_lambdas,
-                    0.0,
-                    &p_sd,
-                    &mut h_psd,
-                    &mut cauchy_penalty_scratch,
-                    joint_bundle,
-                ) {
-                    Ok(()) => {
-                        if let Some((_grad_phi, hphi)) = head_jeffreys_term.as_ref() {
-                            h_psd += &hphi.dot(&p_sd);
-                        }
-                        let cauchy = joint_cauchy_step(&rhs, &p_sd, &h_psd);
-                        if cauchy.iter().all(|v| v.is_finite()) {
-                            Some(cauchy)
-                        } else {
-                            None
-                        }
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+        // The conjugate-gradient route has no spectrum to re-solve from, so its step
+        // follows Powell's dogleg through the Cauchy point of the same model.
+        let cauchy = if face_model.is_none() {
+            let floor =
+                crate::covariance::joint_metric_resolution_floor(joint_trust_metric_diag.view());
+            let descent = Array1::from_shape_fn(total_p, |i| {
+                rhs[i] / positive_joint_diagonal_entry(joint_trust_metric_diag[i], floor)
+            });
+            let mut curvature = Array1::<f64>::zeros(total_p);
+            let mut scratch = Array1::<f64>::zeros(total_p);
+            apply_joint_penalized_hessian_into(
+                effective_hessian_source,
+                &ranges,
+                &s_lambdas,
+                0.0,
+                &descent,
+                &mut curvature,
+                &mut scratch,
+                joint_bundle,
+            )?;
+            joint_cauchy_step(&rhs, &descent, &curvature)
+        } else {
+            Array1::zeros(0)
+        };
         let mut model_rejects = 0usize;
         let mut likelihood_rejects = 0usize;
         let mut objective_rejects = 0usize;
@@ -2846,10 +2784,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             .map(|value| value.to_bits())
             .collect::<Vec<_>>();
         let cycle_start_joint_trust_radius_bits = joint_trust_radius.to_bits();
-        let cycle_start_block_trust_radius_bits = joint_block_trust_radii
-            .iter()
-            .map(|value| value.to_bits())
-            .collect::<Vec<_>>();
         let mut first_attempt_trial_delta_bits: Option<Vec<u64>> = None;
         let mut first_attempt_trial_objective: Option<f64> = None;
         // Frozen-step line-search short-circuit (n≈3e5 marginal-slope floor
@@ -2891,36 +2825,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         for trust_attempt in 0..JOINT_TRUST_MAX_ATTEMPTS {
             line_search_attempts = trust_attempt + 1;
             accepted_joint_workspace = None;
-            let mut trial_delta;
-            let mut block_step_norms = if let Some(model) = face_model.as_ref() {
-                trial_delta =
-                    model.step(&beta_joint, joint_constraints.as_ref(), joint_trust_radius)?;
-                joint_trust_region_block_metric_norms(
-                    &trial_delta,
-                    &ranges,
-                    &joint_trust_metric_diag,
-                )
-            } else if let Some(cauchy) = dogleg_cauchy.as_ref()
-                && !tried_preconditioned_descent
-            {
-                trial_delta = Array1::<f64>::zeros(total_p);
-                joint_dogleg_step_to_block_metric_radii(
-                    &search_delta,
-                    cauchy,
-                    &ranges,
-                    &joint_trust_metric_diag,
-                    &joint_block_trust_radii,
-                    &mut trial_delta,
-                )
-            } else {
-                trial_delta = search_delta.clone();
-                truncate_joint_step_to_block_metric_radii(
-                    &mut trial_delta,
-                    &ranges,
-                    &joint_trust_metric_diag,
-                    &joint_block_trust_radii,
-                )
+            let mut trial_delta = match face_model.as_ref() {
+                Some(model) => {
+                    model.step(&beta_joint, joint_constraints.as_ref(), joint_trust_radius)?
+                }
+                None => {
+                    joint_dogleg_step(&delta, &cauchy, &joint_trust_metric_diag, joint_trust_radius)
+                }
             };
+            let mut step_norm =
+                joint_trust_region_metric_step_norm(&trial_delta, &joint_trust_metric_diag);
             // The family may bound the step by a barrier it does not state as
             // linear rows. A step of the face model already satisfies the rows,
             // so a block that reports a tight one of them has nothing to add.
@@ -2940,11 +2854,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         refusal
                     );
                     feasibility_rejects += 1;
-                    joint_trust_radius = shrink_active_joint_block_trust_radii(
-                        &mut joint_block_trust_radii,
-                        &block_step_norms,
-                        0.25,
-                    );
+                    joint_trust_radius = shrunk_trust_radius(joint_trust_radius, step_norm);
                     continue;
                 }
             };
@@ -2963,11 +2873,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         block,
                     );
                     feasibility_rejects += 1;
-                    joint_trust_radius = shrink_active_joint_block_trust_radii(
-                        &mut joint_block_trust_radii,
-                        &block_step_norms,
-                        0.25,
-                    );
+                    joint_trust_radius = shrunk_trust_radius(joint_trust_radius, step_norm);
                     continue;
                 }
             }
@@ -2975,51 +2881,14 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 first_attempt_trial_delta_bits =
                     Some(trial_delta.iter().map(|value| value.to_bits()).collect());
             }
-            block_step_norms = joint_trust_region_block_metric_norms(
-                &trial_delta,
-                &ranges,
-                &joint_trust_metric_diag,
-            );
-            // THE JOINT RADIUS IS JUDGED IN THE JOINT NORM (gam#2612).
-            //
-            // Two trust constraints act on this step: the D-metric ball on the
-            // WHOLE step, which is what `spectrum.trust_region_step(
-            // joint_trust_radius)` solves against, and one box per coefficient
-            // block. Their norms are related by `‖δ‖² = Σ_b ‖δ_b‖²`, so a step
-            // sitting EXACTLY on the joint sphere has `max_b ‖δ_b‖ = ‖δ‖/√K`
-            // whenever `K` blocks carry comparable mass — `0.707` of the
-            // radius for the two coefficient blocks of a three-class softmax.
-            //
-            // Handing that per-block maximum to the controller alongside the
-            // JOINT radius therefore reports every boundary step as interior,
-            // `hit_boundary` is false for the whole solve, and the region can
-            // only ever shrink. Measured on this issue's penguins witness
-            // before the repair: of 4427 accepted attempts at a held radius,
-            // ZERO reached `0.99 · r` and 1295 sat in `[0.70, 0.99)` — the
-            // `1/√2` band — with 1149 of those carrying a Newton proposal at
-            // least `1.5×` the step actually taken (424 of them `≥ 10×`). The
-            // fit then dies with `|prop|∞ = 7.686e-5` against an accepted
-            // `|δ|∞ = 5.270e-7` and the residual crawling at `0.9932×/cycle`.
-            //
-            // So the controller gets the length measured in ITS radius's own
-            // norm. The per-block boxes keep their own pairing below.
-            let joint_step_norm =
-                joint_trust_region_metric_step_norm(&trial_delta, &joint_trust_metric_diag);
-            let step_norm = joint_step_norm;
+            step_norm = joint_trust_region_metric_step_norm(&trial_delta, &joint_trust_metric_diag);
             let trial_step_inf = trial_delta
                 .iter()
                 .copied()
                 .map(f64::abs)
                 .fold(0.0_f64, f64::max);
-            // Which constraint actually bound this step: the joint ball, or
-            // some block's box. Either one makes the step a boundary step, and
-            // each is asked in its own norm.
-            let joint_ball_bound_the_step =
-                joint_block_step_hit_trust_boundary(joint_step_norm, joint_trust_radius);
-            let step_hit_trust_boundary = joint_ball_bound_the_step
-                || block_step_norms.iter().zip(&joint_block_trust_radii).any(
-                    |(step_norm, radius)| joint_block_step_hit_trust_boundary(*step_norm, *radius),
-                );
+            let step_hit_trust_boundary =
+                joint_block_step_hit_trust_boundary(step_norm, joint_trust_radius);
             // Predicted reduction must use the TRUE penalized Hessian
             // (the one that appears in `f(β) = -ℓ + ½βᵀSβ`),
             // NOT the SPD-stabilized version. The stabilizing shift
@@ -3044,7 +2913,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             // this loop; the workspace variant reuses them without
             // allocating per attempt.
             hpen_delta.fill(0.0);
-            if apply_joint_penalized_hessian_into_with_workspace(
+            if apply_joint_penalized_hessian_into(
                 effective_hessian_source,
                 &ranges,
                 &s_lambdas,
@@ -3130,60 +2999,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 && !proposal_at_step_floor
             {
                 model_rejects += 1;
-                // CONSTRAINED-PATH GUARD (#1108). The preconditioned-descent
-                // substitution replaces `search_delta` with an UNCONSTRAINED
-                // diagonally-preconditioned gradient step (`δ = M⁻¹·rhs`). That
-                // direction respects neither the active set nor the linear
-                // inequality cone `Aβ ≥ b`, and nothing downstream re-projects
-                // it: a constrained family that maintains feasibility purely
-                // through the QP (e.g. `LatentSurvivalFamily`, whose
-                // `max_feasible_step_size` is `None` and whose
-                // `post_update_block_beta` is the identity) has no barrier clip
-                // in `apply_joint_feasibility_limit` to pull the gradient step
-                // back onto the monotone time-derivative cone. The trial β then
-                // leaves the cone, the objective-descent test ACCEPTS it (the
-                // gradient step does lower the unconstrained merit), and the
-                // NEXT cycle's `check_linear_feasibility` rejects the accepted
-                // iterate as an "infeasible iterate" (raw `Aβ−b` violation
-                // ~5.5e-3) — aborting the whole interval-censored warm start.
-                // The QP's `search_delta` is a feasible-to-feasible chord
-                // (`candidate_beta − beta_joint`, both endpoints in the convex
-                // cone), so box-truncating it to a SMALLER trust radius keeps
-                // every sub-step feasible. On the constrained path we therefore
-                // never swap in the unconstrained descent direction; we only
-                // shrink the radius and re-truncate the constrained chord. The
-                // comment on the preconditioned branch already promised it
-                // "preserves linear constraints when present" — this makes the
-                // implementation honor that contract.
-                let constrained_path_active = joint_constraints.is_some();
-                if !tried_preconditioned_descent && !constrained_path_active {
-                    match joint_preconditioned_descent_delta(
-                        effective_hessian_source,
-                        &ranges,
-                        &s_lambdas,
-                        joint_solver_diagonal_ridge,
-                        &rhs,
-                        joint_bundle,
-                    ) {
-                        Ok(descent_delta) => {
-                            search_delta = descent_delta;
-                        }
-                        Err(_) => {
-                            joint_trust_radius = shrink_active_joint_block_trust_radii(
-                                &mut joint_block_trust_radii,
-                                &block_step_norms,
-                                0.25,
-                            );
-                        }
-                    }
-                    tried_preconditioned_descent = true;
-                } else {
-                    joint_trust_radius = shrink_active_joint_block_trust_radii(
-                        &mut joint_block_trust_radii,
-                        &block_step_norms,
-                        0.25,
-                    );
-                }
+                joint_trust_radius = shrunk_trust_radius(joint_trust_radius, step_norm);
                 continue;
             }
 
@@ -3401,11 +3217,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                         states[b].beta.assign(old);
                     }
                     refresh_all_block_etas(family, specs, &mut states)?;
-                    joint_trust_radius = shrink_active_joint_block_trust_radii(
-                        &mut joint_block_trust_radii,
-                        &block_step_norms,
-                        0.25,
-                    );
+                    joint_trust_radius = shrunk_trust_radius(joint_trust_radius, step_norm);
                     continue;
                 }
             };
@@ -3561,65 +3373,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 "reject"
             };
             if floor_reached || secondary_ok {
-                if joint_ball_bound_the_step {
-                    // The JOINT ball is what limited this step, so the joint
-                    // decision — taken above on `(joint_trust_radius,
-                    // joint_step_norm)`, one norm, one radius — is the one
-                    // that owns the outcome. Carry it to every block by the
-                    // factor it chose: the Moré–Sorensen solve is handed
-                    // `max_b R_b`, so scaling all of them moves that maximum
-                    // exactly as the controller decided while preserving
-                    // whatever relative sizes the per-block path left behind.
-                    //
-                    // Running the per-block loop here instead is what made the
-                    // region a ratchet (gam#2612): under a joint constraint no
-                    // block reaches its OWN radius, so every per-block verdict
-                    // is "hold" and a step that was genuinely truncated —
-                    // `|prop|∞` an order or more above `|δ|∞` — buys no room.
-                    let factor = if old_radius.is_finite() && old_radius > 0.0 {
-                        trust_update.radius / old_radius
-                    } else {
-                        1.0
-                    };
-                    if factor.is_finite() && factor > 0.0 && factor != 1.0 {
-                        for block_radius in joint_block_trust_radii.iter_mut() {
-                            *block_radius = (*block_radius * factor)
-                                .clamp(JOINT_TRUST_RADIUS_FLOOR, JOINT_TRUST_RADIUS_CEILING);
-                        }
-                    }
-                } else {
-                    for (block_radius, block_step_norm) in joint_block_trust_radii
-                        .iter_mut()
-                        .zip(block_step_norms.iter())
-                    {
-                        let block_update = update_joint_trust_region_radius(
-                            *block_radius,
-                            *block_step_norm,
-                            actual_reduction,
-                            predicted_reduction,
-                            reduction_along_ray,
-                            objective_tol,
-                            measured_objective_resolution,
-                            accumulation.roundoff_ceiling(),
-                            current_stationarity_residual > residual_tol,
-                        );
-                        if block_update.radius >= *block_radius
-                            || joint_block_step_hit_trust_boundary(*block_step_norm, *block_radius)
-                        {
-                            *block_radius = block_update.radius;
-                        }
-                    }
-                }
-                joint_trust_radius = joint_block_trust_radii
-                    .iter()
-                    .copied()
-                    .fold(0.0_f64, f64::max);
+                joint_trust_radius = trust_update.radius;
             } else {
-                joint_trust_radius = shrink_active_joint_block_trust_radii(
-                    &mut joint_block_trust_radii,
-                    &block_step_norms,
-                    0.25,
-                );
+                joint_trust_radius = shrunk_trust_radius(joint_trust_radius, step_norm);
             }
             // A shrink pinned at the radius floor returns the floor bit for bit,
             // and any other update moves the radius by a factor, so "held" is
@@ -3866,12 +3622,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 f64::from_bits(cycle_start_joint_trust_radius_bits),
             );
             joint_trust_radius = f64::from_bits(cycle_start_joint_trust_radius_bits);
-            for (radius, bits) in joint_block_trust_radii
-                .iter_mut()
-                .zip(cycle_start_block_trust_radius_bits.iter())
-            {
-                *radius = f64::from_bits(*bits);
-            }
         }
         if let Some(sig) = tr_log_sig.take() {
             if tr_log_first == tr_log_last {
@@ -4002,7 +3752,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 let signature = FullyRejectedCycleSignature {
                     beta_bits: cycle_start_beta_bits,
                     joint_trust_radius_bits: cycle_start_joint_trust_radius_bits,
-                    block_trust_radius_bits: cycle_start_block_trust_radius_bits,
                     first_trial_delta_bits: first_attempt_trial_delta_bits,
                     first_trial_objective_bits: first_attempt_trial_objective
                         .map(|value| value.to_bits()),
@@ -4255,28 +4004,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 converged = false;
                 break;
             }
-            // CONTINUE rather than break (gam#826/#872/#715). The comment
-            // above documents the intent — "retry the joint Newton loop from
-            // the same state after a failed trust-region search" — but the old
-            // code BROKE instead, giving up after a SINGLE cycle of failed line
-            // search. On a severely near-separating coupled fit (matern
-            // binomial location-scale, quasi-separating multinomial, flexible
-            // linkwiggle) the cycle-0 Newton proposal is huge (the separation
-            // gradient ÷ the Firth-bounded curvature), the trust region clamps
-            // it, and the clamped step does not yet reduce the merit — so the
-            // FIRST cycle's backtracking exhausts without acceptance. The
-            // attempt loop already shrank `joint_trust_radius` /
-            // `joint_block_trust_radii` (carried across cycles), so the NEXT
-            // cycle re-proposes under the tighter radius and eventually accepts
-            // a productive step — standard trust-region globalization. Breaking
-            // at cycle 0 aborted the coupled solve ("exited the joint Newton
-            // path before convergence — no math snapshot") before the trust
-            // region could adapt. The inner cycle cap and the residual-stall /
-            // trust-region-floor guards above still bound the loop, so a
-            // genuinely stuck fit exits with a diagnosed non-convergence rather
-            // than spinning. Falling through to blockwise (the old `break`)
-            // would switch the coupled exact-Hessian problem onto a
-            // principal-block surrogate (the ridge-drift mode this path avoids).
+            // The radius already shrank, so the next cycle proposes a shorter step from
+            // the same iterate.
             if joint_workspace_requested {
                 cached_joint_hessian_source = Some(joint_hessian_source);
             }

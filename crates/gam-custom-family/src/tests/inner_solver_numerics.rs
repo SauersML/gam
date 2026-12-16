@@ -1811,6 +1811,7 @@ pub(crate) fn ridge_stabilization_gap_produces_exact_rho_two_in_null_direction()
         joint_solver_diagonal_ridge,
         &delta,
         &mut hpen_delta,
+        &mut Array1::<f64>::zeros(delta.len()),
         None,
     )
     .expect("apply joint penalized hessian must succeed");
@@ -1831,6 +1832,7 @@ pub(crate) fn ridge_stabilization_gap_produces_exact_rho_two_in_null_direction()
         joint_mode_diagonal_ridge,
         &delta,
         &mut h_true_delta,
+        &mut Array1::<f64>::zeros(delta.len()),
         None,
     )
     .expect("apply true (un-stabilized) hessian must succeed");
@@ -1867,6 +1869,7 @@ pub(crate) fn ridge_stabilization_gap_produces_exact_rho_two_in_null_direction()
             joint_solver_diagonal_ridge,
             &scaled_delta,
             &mut scaled_hpen,
+            &mut Array1::<f64>::zeros(scaled_delta.len()),
             None,
         )
         .expect("apply scaled");
@@ -1880,6 +1883,7 @@ pub(crate) fn ridge_stabilization_gap_produces_exact_rho_two_in_null_direction()
             joint_mode_diagonal_ridge,
             &scaled_delta,
             &mut scaled_h_true_delta,
+            &mut Array1::<f64>::zeros(scaled_delta.len()),
             None,
         )
         .expect("apply scaled true");
@@ -6006,110 +6010,6 @@ pub(crate) fn joint_inner_convergence_rejects_objective_flat_non_kkt_stall() {
     );
 }
 
-#[test]
-pub(crate) fn joint_trust_region_block_metric_does_not_starve_unrelated_blocks() {
-    const TIME_W: usize = 12;
-    const MARG_W: usize = 11;
-    const LOG_W: usize = 10;
-    const P: usize = TIME_W + MARG_W + LOG_W;
-
-    let mut h = Array2::<f64>::zeros((P, P));
-    let mut g = Array1::<f64>::zeros(P);
-    h[[0, 0]] = 2.24e8;
-    g[0] = -5.6e8;
-    for i in 1..TIME_W {
-        h[[i, i]] = 1.0 + 0.3 * i as f64;
-        g[i] = -0.3 - 0.07 * i as f64;
-    }
-    for j in 0..MARG_W {
-        let idx = TIME_W + j;
-        h[[idx, idx]] = 1.2 + 0.2 * j as f64;
-        g[idx] = -0.9;
-    }
-    let log0 = TIME_W + MARG_W;
-    h[[log0, log0]] = 1.0e-5;
-    g[log0] = -2.173;
-    for k in 1..LOG_W {
-        let idx = log0 + k;
-        h[[idx, idx]] = 1.5 + 0.1 * k as f64;
-        g[idx] = -0.4;
-    }
-
-    let mut newton = Array1::<f64>::zeros(P);
-    for i in 0..P {
-        newton[i] = -g[i] / h[[i, i]];
-    }
-
-    let mut raw_global = newton.clone();
-    let raw_norm = raw_global.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if raw_norm.is_finite() && raw_norm > 20.0 {
-        raw_global.mapv_inplace(|v| v * (20.0 / raw_norm));
-    }
-    let raw_linearized = (&g + &h.dot(&raw_global))
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max)
-        / (1.0 + g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max));
-    assert!(
-        raw_linearized > 0.99,
-        "raw concatenated L2 truncation should reproduce the starvation mechanism"
-    );
-
-    let ranges = vec![(0, TIME_W), (TIME_W, TIME_W + MARG_W), (TIME_W + MARG_W, P)];
-    let metric_diag = h.diag().to_owned();
-    let full_block_norms = joint_trust_region_block_metric_norms(&newton, &ranges, &metric_diag);
-    let mut block_metric = newton.clone();
-    let block_radii = vec![full_block_norms[0], full_block_norms[1], 20.0];
-    truncate_joint_step_to_block_metric_radii(
-        &mut block_metric,
-        &ranges,
-        &metric_diag,
-        &block_radii,
-    );
-    let block_linearized = (&g + &h.dot(&block_metric))
-        .iter()
-        .map(|v| v.abs())
-        .fold(0.0_f64, f64::max)
-        / (1.0 + g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max));
-    assert!(
-        block_linearized < 1.0e-6,
-        "block-local curvature metric must let the time block neutralize its KKT defect; got {block_linearized:.3e}"
-    );
-}
-
-#[test]
-pub(crate) fn shrink_active_joint_block_trust_radii_strictly_decreases_max_radius() {
-    // Regression for the joint-Newton fully-rejected stall. Before the
-    // fix, when a boundary block's radius was already at the 1e-12 floor
-    // and an interior block held the max, `shrink_active_joint_block_trust_radii`
-    // returned the same `max(block_radii)` on every call — the trust
-    // region never actually shrank, the dogleg recomputed an identical
-    // joint δ, and the inner solver burned `inner_loop_hard_ceiling`
-    // cycles before the 8-cycle stall guard finally bailed it out. The
-    // fix must guarantee that every call strictly decreases the joint
-    // trust radius until the floor.
-    let mut block_radii = vec![1.0, 1.0e-12];
-    // Boundary block (#1) sits at the radius floor with step at boundary;
-    // interior block (#0) has step well inside its radius. Before the
-    // fix: only block #1 participates, its radius re-clamps to 1e-12,
-    // returned max stays at 1.0 — byte-identical to the previous call.
-    let block_step_norms = vec![1.0e-3, 1.0e-12];
-    let old_max = block_radii.iter().copied().fold(0.0_f64, f64::max);
-    let new_max = shrink_active_joint_block_trust_radii(&mut block_radii, &block_step_norms, 0.25);
-    assert!(
-        new_max < old_max,
-        "joint trust radius must strictly decrease when a step is rejected (was {old_max:.3e}, now {new_max:.3e})"
-    );
-    // Interior block must have shrunk below its current step norm so the
-    // next dogleg step is forced strictly smaller in that block.
-    assert!(
-        block_radii[0] < block_step_norms[0],
-        "interior block radius must drop below its step norm to force a strictly smaller next step (radius {:.3e}, step {:.3e})",
-        block_radii[0],
-        block_step_norms[0]
-    );
-}
-
 /// gam#2612: a boundary step whose prediction the objective cannot read must not
 /// HOLD a radius that is itself the binding constraint.
 ///
@@ -6228,51 +6128,6 @@ pub(crate) fn a_boundary_step_below_the_evaluation_band_grows_the_region_2612() 
     assert_eq!(unsizable.radius, radius);
 }
 
-/// gam#2612: a step sitting EXACTLY on the joint trust sphere must not read as
-/// interior just because its mass is split across blocks.
-///
-/// The joint solve carries two trust constraints — one `D`-metric ball on the
-/// whole step and one box per coefficient block — and
-/// `WhitenedHessianSpectrum::trust_region_step` scales the JOINT norm to the
-/// radius. Because `‖δ‖² = Σ_b ‖δ_b‖²`, `K` blocks of equal mass put every
-/// per-block norm at `1/√K` of that radius: `0.707` for the two coefficient
-/// blocks of a three-class softmax. Asking the boundary question with a
-/// per-block norm and a joint radius therefore answers `false` on a boundary
-/// step for every `K ≥ 2`.
-#[test]
-pub(crate) fn a_joint_boundary_step_is_not_interior_in_its_own_norm_2612() {
-    let metric_diag = Array1::from(vec![1.0_f64; 4]);
-    let ranges = vec![(0usize, 2usize), (2usize, 4usize)];
-    // ‖δ‖ = 1 exactly, split evenly between the two blocks.
-    let delta = Array1::from(vec![0.5_f64, 0.5, 0.5, 0.5]);
-    let radius = 1.0_f64;
-
-    let joint_norm = joint_trust_region_metric_step_norm(&delta, &metric_diag);
-    let block_norms = joint_trust_region_block_metric_norms(&delta, &ranges, &metric_diag);
-    assert!(
-        (joint_norm - radius).abs() <= 1.0e-15,
-        "the fixture must sit on the joint sphere; got {joint_norm:.17e}"
-    );
-    for norm in &block_norms {
-        assert!(
-            (norm - std::f64::consts::FRAC_1_SQRT_2).abs() <= 1.0e-15,
-            "two blocks of equal mass each carry 1/sqrt(2) of the joint norm; got {norm:.17e}"
-        );
-    }
-
-    let per_block_reading = block_norms
-        .iter()
-        .all(|norm| !joint_block_step_hit_trust_boundary(*norm, radius));
-    assert!(
-        per_block_reading,
-        "the mismatched reading is what this test pins: every block reads as interior"
-    );
-    assert!(
-        joint_block_step_hit_trust_boundary(joint_norm, radius),
-        "the step IS on the boundary, and the norm paired with this radius must say so"
-    );
-}
-
 /// gam#2612, the same defect stated as its consequence: with the joint norm the
 /// controller GROWS at a boundary step it modelled well; with the per-block
 /// reading of the identical step it holds, which is the ratchet — the region
@@ -6324,81 +6179,6 @@ pub(crate) fn the_joint_norm_is_what_lets_a_well_modelled_boundary_step_grow_261
         "the per-block reading of the SAME step must not grow — this is the ratchet, and it is \
          why a multi-block joint solve could only ever shrink (gam#2612); got {:.3e}",
         per_block.radius
-    );
-}
-
-/// gam#2612 scope: with ONE block the joint norm IS the block norm, so every
-/// single-block family is byte-identical under the repair. This is the claim
-/// the fix's blast radius rests on, so it is asserted rather than argued.
-#[test]
-pub(crate) fn a_single_block_joint_step_reads_identically_in_both_norms_2612() {
-    let metric_diag = Array1::from(vec![2.0_f64, 0.5, 3.0]);
-    let ranges = vec![(0usize, 3usize)];
-    let delta = Array1::from(vec![0.25_f64, -1.5, 0.75]);
-
-    let joint_norm = joint_trust_region_metric_step_norm(&delta, &metric_diag);
-    let block_norms = joint_trust_region_block_metric_norms(&delta, &ranges, &metric_diag);
-    assert_eq!(block_norms.len(), 1);
-    assert_eq!(
-        joint_norm.to_bits(),
-        block_norms[0].to_bits(),
-        "one block: the two norms are the same accumulation in the same order, so they must agree \
-         bit for bit, not merely closely"
-    );
-}
-
-#[test]
-pub(crate) fn shrink_active_joint_block_trust_radii_decreases_max_when_max_held_by_interior_block()
-{
-    // Production stall (Rust CI Test job ~2-hour hang, cycles
-    // 117..305+ all logging
-    // `r=1.562e-2 (held) decision=shrink_reject |δ|=1.562e-2`
-    // identically): the Moré–Sorensen inner trust-region step
-    // (`spectrum.trust_region_step(joint_trust_radius)`) uses the
-    // SCALAR `joint_trust_radius = max(block_radii)` as its trust
-    // constraint. When a boundary block hits its per-block radius
-    // (and shrinks) while an interior block holds the joint MAX
-    // radius — but the boundary block is NOT yet at the floor, so
-    // the `all_boundary_blocks_at_floor` carve-out doesn't fire —
-    // only the boundary block participates, the interior max-holder
-    // keeps its radius, `max(block_radii)` is held, MS re-computes
-    // the byte-identical rejected step, and the inner Newton loop
-    // stalls at `inner_loop_hard_ceiling`. The fix makes the
-    // max-holder participate even when it's an interior block, so
-    // the scalar joint radius strictly decreases on every rejected
-    // attempt until the floor (where the `FULLY_REJECTED_STALL_MAX_CYCLES`
-    // guard bails cleanly).
-    let mut block_radii = vec![1.562e-2, 1.562e-2];
-    // Block 0: step at per-block boundary (the boundary block).
-    // Block 1: interior step well below its radius.
-    // Both blocks share the joint max radius 1.562e-2 — the MS step
-    // is constrained by that scalar value.
-    let block_step_norms = vec![1.562e-2, 1.0e-6];
-    let old_max = block_radii.iter().copied().fold(0.0_f64, f64::max);
-    let new_max = shrink_active_joint_block_trust_radii(&mut block_radii, &block_step_norms, 0.25);
-    assert!(
-        new_max < old_max,
-        "joint trust radius (= scalar Moré–Sorensen constraint) must \
-             strictly decrease on rejection even when the max is held by \
-             an interior block (was {old_max:.3e}, now {new_max:.3e})"
-    );
-}
-
-#[test]
-pub(crate) fn shrink_active_joint_block_trust_radii_pulls_radius_below_step_norm() {
-    // The accept-path radius update (`update_joint_trust_region_radius`)
-    // pulls the new radius below `0.5 * step_norm` on rejection so the
-    // next step is provably smaller; the reject-path block shrink must
-    // do the same. Otherwise an interior block with `step_norm <<
-    // factor * radius` re-takes the identical Newton step on the next
-    // dogleg attempt and the trust-region globalization is degenerate.
-    let mut block_radii = vec![1.0];
-    let block_step_norms = vec![1.0e-3];
-    let new_max = shrink_active_joint_block_trust_radii(&mut block_radii, &block_step_norms, 0.25);
-    assert!(
-        new_max <= 0.5 * block_step_norms[0],
-        "shrunken radius must be ≤ 0.5 · step_norm to force a strictly smaller next step (was {new_max:.3e}, step {:.3e})",
-        block_step_norms[0]
     );
 }
 
@@ -7471,4 +7251,46 @@ fn kkt_refusal_names_an_incomplete_active_set_only_when_it_holds_a_row_3019() {
          got {:?}",
         pinned.diagnosis,
     );
+}
+
+/// A refused step is never proposed again: the next radius excludes it whether it
+/// sat on the boundary or far inside the ball.
+#[test]
+pub(crate) fn a_refused_step_is_excluded_from_the_next_radius() {
+    for (radius, step) in [(1.562e-2, 1.562e-2), (1.0, 1.0e-3), (20.0, 19.0)] {
+        let next = shrunk_trust_radius(radius, step);
+        assert!(next < step && next <= 0.25 * radius, "radius {radius}, step {step}: {next}");
+    }
+    assert_eq!(shrunk_trust_radius(1.0, f64::NAN), 0.25);
+    assert_eq!(
+        shrunk_trust_radius(JOINT_TRUST_RADIUS_FLOOR, JOINT_TRUST_RADIUS_FLOOR),
+        JOINT_TRUST_RADIUS_FLOOR
+    );
+}
+
+/// The dogleg is Newton's step inside the ball, the scaled Cauchy step in a small
+/// one, and sits on the boundary with a decreasing model in between.
+#[test]
+pub(crate) fn the_dogleg_follows_the_radius_from_newton_to_steepest_descent() {
+    let hessian = array![[4.0, 1.0], [1.0, 9.0]];
+    let rhs = array![1.0, -20.0];
+    let metric = hessian.diag().to_owned();
+    let newton = array![
+        (9.0 * rhs[0] - rhs[1]) / 35.0,
+        (4.0 * rhs[1] - rhs[0]) / 35.0
+    ];
+    let descent = &rhs / &metric;
+    let cauchy = joint_cauchy_step(&rhs, &descent, &hessian.dot(&descent));
+    let norm = |step: &Array1<f64>| joint_trust_region_metric_step_norm(step, &metric);
+    let gain = |step: &Array1<f64>| rhs.dot(step) - 0.5 * step.dot(&hessian.dot(step));
+    assert!(norm(&cauchy) < norm(&newton), "the fixture has a second leg");
+
+    assert_eq!(joint_dogleg_step(&newton, &cauchy, &metric, norm(&newton)), newton);
+    let middle = 0.5 * (norm(&cauchy) + norm(&newton));
+    let bent = joint_dogleg_step(&newton, &cauchy, &metric, middle);
+    assert!((norm(&bent) - middle).abs() <= 1e-13 * middle);
+    assert!(gain(&bent) > gain(&cauchy) && gain(&bent) < gain(&newton));
+    let short = joint_dogleg_step(&newton, &cauchy, &metric, 1e-3);
+    assert!((norm(&short) - 1e-3).abs() <= 1e-16);
+    assert!((short[0] * descent[1] - short[1] * descent[0]).abs() <= 1e-15);
 }

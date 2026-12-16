@@ -120,8 +120,9 @@ impl FaceModel {
         Ok(best)
     }
 
-    /// `H + λD` is strictly convex once λ clears the most negative curvature by
-    /// the spectrum's own resolution. The length of its constrained minimizer
+    /// `H + λD` is strictly convex once λ clears the most negative curvature. It
+    /// clears it by that curvature's own size, or by the spectrum's resolution if
+    /// that is larger, so the step stays bounded at any radius. The length of its constrained minimizer
     /// falls as λ grows, because δ = 0 is feasible. The right-hand side is the
     /// full one: a wall is left only when that pays for its multiplier.
     fn step_against_walls(
@@ -138,7 +139,8 @@ impl FaceModel {
             .copied()
             .fold(f64::INFINITY, f64::min);
         let scale = self.spectrum.median_identified_curvature();
-        let mut shift = free_shift.max(self.spectrum.negative_curvature_fill_bar() - lowest);
+        let clearance = self.spectrum.negative_curvature_fill_bar().max(-lowest);
+        let mut shift = free_shift.max(clearance - lowest);
         let walls = crate::blockwise_solve::shift_linear_constraints_to_delta(constraints, beta)?;
         let origin = Array1::<f64>::zeros(beta.len());
         let mut active = self.pinned.clone();

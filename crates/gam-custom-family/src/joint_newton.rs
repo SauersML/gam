@@ -2746,47 +2746,6 @@ pub(crate) fn joint_trust_region_metric_step_norm_view(
         .sqrt()
 }
 
-pub(crate) fn joint_trust_region_block_metric_norms(
-    delta: &Array1<f64>,
-    ranges: &[(usize, usize)],
-    metric_diag: &Array1<f64>,
-) -> Vec<f64> {
-    assert_eq!(delta.len(), metric_diag.len());
-    ranges
-        .iter()
-        .map(|(start, end)| {
-            joint_trust_region_metric_step_norm_view(
-                delta.slice(s![*start..*end]),
-                metric_diag.slice(s![*start..*end]),
-            )
-        })
-        .collect()
-}
-
-pub(crate) fn truncate_joint_step_to_block_metric_radii(
-    delta: &mut Array1<f64>,
-    ranges: &[(usize, usize)],
-    metric_diag: &Array1<f64>,
-    block_radii: &[f64],
-) -> Vec<f64> {
-    assert_eq!(ranges.len(), block_radii.len());
-    assert_eq!(delta.len(), metric_diag.len());
-    let mut norms = Vec::with_capacity(ranges.len());
-    for (block_idx, (start, end)) in ranges.iter().copied().enumerate() {
-        let metric_view = metric_diag.slice(s![start..end]);
-        let mut block = delta.slice_mut(s![start..end]);
-        let norm = joint_trust_region_metric_step_norm_view(block.view(), metric_view);
-        let radius = block_radii[block_idx];
-        if norm.is_finite() && norm > radius && radius > 0.0 {
-            block.mapv_inplace(|v| v * (radius / norm));
-            norms.push(radius);
-        } else {
-            norms.push(norm);
-        }
-    }
-    norms
-}
-
 /// Did a step of length `step_norm` reach the boundary of a trust region of
 /// radius `radius`?
 ///
@@ -2816,123 +2775,32 @@ pub(crate) fn joint_block_step_hit_trust_boundary(step_norm: f64, radius: f64) -
 pub(crate) const JOINT_TRUST_RADIUS_FLOOR: f64 = 1.0e-12;
 pub(crate) const JOINT_TRUST_RADIUS_CEILING: f64 = 1.0e6;
 
-/// Per-block dogleg step (Powell, blending the Cauchy and Newton points within
-/// the block's M-metric trust radius). This is the principled globalization for
-/// the coupled location-scale inner Newton (gam#826/#808): box-truncating the
-/// Newton step alone freezes progress when the spectral solve is degenerate at
-/// the oversmoothed seed — the high-curvature `log_sigma` block has
-/// `λ ~ exp(2·ρ_bound)` so its Newton component is `O(g/λ) ≈ 5e-21`, the
-/// mean/trend blocks get isotropically shrunk to the radius, and the residual
-/// stalls while β barely moves. The dogleg always includes the Cauchy leg
-/// (the model-minimizing steepest-descent step in the block metric), so the
-/// realized decrease is at least the Cauchy decrease whenever the block
-/// gradient is nonzero — progress is guaranteed even when the Newton step is
-/// numerically frozen. Inside the radius the dogleg returns the exact Newton
-/// step, so the converged β, the KKT certificate, and the well-conditioned /
-/// #729 endgame are byte-identical to the undamped solve.
-///
-/// Inputs per block `b`:
-///   * `newton[start..end]`  — Newton (spectral) step block `δ_N`.
-///   * `cauchy[start..end]`  — the FULL (unconstrained) Cauchy block
-///     `δ_C = τ·p_sd`, where `p_sd = M⁻¹·rhs` is the M-metric steepest-descent
-///     direction of the model and `τ` minimizes the model along it; precomputed
-///     once per cycle by `joint_cauchy_step` (the curvature `p_sd·H·p_sd` needs
-///     a coupled Hessian-vector product, so it must be hoisted out of the
-///     radius-shrink loop).
-///   * `radius`              — the block's current M-metric trust radius.
-///
-/// Returns the block step norms in the M-metric (same contract as
-/// `truncate_joint_step_to_block_metric_radii`) and overwrites `out` with the
-/// dogleg blend per block.
-pub(crate) fn joint_dogleg_step_to_block_metric_radii(
+/// Powell's dogleg in the trust metric: the Newton step when it fits the ball,
+/// otherwise the point where the path through the Cauchy point leaves it. As the
+/// radius falls the step turns to preconditioned steepest descent.
+pub(crate) fn joint_dogleg_step(
     newton: &Array1<f64>,
     cauchy: &Array1<f64>,
-    ranges: &[(usize, usize)],
     metric_diag: &Array1<f64>,
-    block_radii: &[f64],
-    out: &mut Array1<f64>,
-) -> Vec<f64> {
-    assert_eq!(ranges.len(), block_radii.len());
-    assert_eq!(newton.len(), metric_diag.len());
-    assert_eq!(cauchy.len(), metric_diag.len());
-    assert_eq!(out.len(), metric_diag.len());
-    let mut norms = Vec::with_capacity(ranges.len());
-    for (block_idx, (start, end)) in ranges.iter().copied().enumerate() {
-        let metric_view = metric_diag.slice(s![start..end]);
-        let newton_b = newton.slice(s![start..end]);
-        let cauchy_b = cauchy.slice(s![start..end]);
-        let radius = block_radii[block_idx];
-        let newton_norm = joint_trust_region_metric_step_norm_view(newton_b, metric_view);
-        let cauchy_norm = joint_trust_region_metric_step_norm_view(cauchy_b, metric_view);
-        let mut out_b = out.slice_mut(s![start..end]);
-
-        // Degenerate radius (non-finite or non-positive): nothing moves.
-        if !radius.is_finite() || radius <= 0.0 {
-            out_b.fill(0.0);
-            norms.push(0.0);
-            continue;
-        }
-
-        // Newton step (or a non-finite Cauchy fallback) inside the radius: take
-        // the exact Newton step. This is the only branch a well-conditioned /
-        // converging fit ever reaches near the optimum, so the endgame numerics
-        // are unchanged.
-        if newton_norm.is_finite() && newton_norm <= radius {
-            out_b.assign(&newton_b);
-            norms.push(newton_norm);
-            continue;
-        }
-
-        // Cauchy leg longer than the radius (or Newton/Cauchy not comparable):
-        // scale the Cauchy step to the boundary. When the Cauchy step itself is
-        // unusable, fall back to scaling the Newton step (pre-dogleg behavior).
-        if !(cauchy_norm.is_finite() && cauchy_norm > 0.0) {
-            let scale = if newton_norm.is_finite() && newton_norm > 0.0 {
-                radius / newton_norm
-            } else {
-                0.0
-            };
-            out_b.assign(&newton_b);
-            out_b.mapv_inplace(|v| v * scale);
-            norms.push(if scale > 0.0 { radius } else { 0.0 });
-            continue;
-        }
-        if cauchy_norm >= radius {
-            let scale = radius / cauchy_norm;
-            out_b.assign(&cauchy_b);
-            out_b.mapv_inplace(|v| v * scale);
-            norms.push(radius);
-            continue;
-        }
-
-        // Dogleg blend: δ(θ) = δ_C + θ·(δ_N − δ_C), θ ∈ [0,1], pick θ so
-        // ‖δ(θ)‖_M = radius. Solve the quadratic ‖δ_C + θ·d‖²_M = radius² with
-        // d = δ_N − δ_C, a = ‖d‖²_M, b = 2·⟨δ_C, d⟩_M, c = ‖δ_C‖²_M − radius².
-        let mut a = 0.0_f64;
-        let mut b = 0.0_f64;
-        let floor = crate::covariance::joint_metric_resolution_floor(metric_view);
-        for ((cb, nb), w) in cauchy_b.iter().zip(newton_b.iter()).zip(metric_view.iter()) {
-            let m = positive_joint_diagonal_entry(*w, floor);
-            let d = nb - cb;
-            a += m * d * d;
-            b += 2.0 * m * cb * d;
-        }
-        let c = cauchy_norm * cauchy_norm - radius * radius;
-        // a > 0 because δ_N ≠ δ_C here (Newton outside, Cauchy inside the
-        // radius). Largest root in [0,1] keeps the step on the dogleg path.
-        let disc = (b * b - 4.0 * a * c).max(0.0);
-        let theta = if a > 0.0 {
-            ((-b + disc.sqrt()) / (2.0 * a)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        for ((o, cb), nb) in out_b.iter_mut().zip(cauchy_b.iter()).zip(newton_b.iter()) {
-            *o = cb + theta * (nb - cb);
-        }
-        let norm = joint_trust_region_metric_step_norm_view(out_b.view(), metric_view);
-        norms.push(norm);
+    radius: f64,
+) -> Array1<f64> {
+    if joint_trust_region_metric_step_norm(newton, metric_diag) <= radius {
+        return newton.clone();
     }
-    norms
+    let cauchy_norm = joint_trust_region_metric_step_norm(cauchy, metric_diag);
+    if cauchy_norm >= radius {
+        return cauchy * (radius / cauchy_norm);
+    }
+    let leg = newton - cauchy;
+    let floor = crate::covariance::joint_metric_resolution_floor(metric_diag.view());
+    let weighted_leg = Array1::from_shape_fn(leg.len(), |i| {
+        positive_joint_diagonal_entry(metric_diag[i], floor) * leg[i]
+    });
+    let a = leg.dot(&weighted_leg);
+    let half_b = cauchy.dot(&weighted_leg);
+    let c = cauchy_norm * cauchy_norm - radius * radius;
+    let fraction = ((half_b * half_b - a * c).max(0.0).sqrt() - half_b) / a;
+    cauchy + &(leg * fraction.clamp(0.0, 1.0))
 }
 
 /// Unconstrained Cauchy point of the joint penalized quadratic model in the
@@ -2969,102 +2837,17 @@ pub(crate) fn joint_cauchy_step(
     delta
 }
 
-pub(crate) fn shrink_active_joint_block_trust_radii(
-    block_radii: &mut [f64],
-    block_step_norms: &[f64],
-    factor: f64,
-) -> f64 {
-    assert_eq!(block_radii.len(), block_step_norms.len());
-    // Joint-Newton step-rejection radius shrink. Must guarantee strict
-    // monotone decrease of `max(block_radii)` until the floor, otherwise the
-    // next trust-region attempt computes a step byte-identical to the rejected
-    // one and the inner loop stalls forever (gam joint-Newton fully-rejected
-    // cycles, root cause behind the 8-cycle bail at FULLY_REJECTED_STALL_MAX_CYCLES).
-    //
-    // Two cooperating mechanisms:
-    //   * For every block that participates in the shrink, the new radius is
-    //     pulled below the rejected step's magnitude (`0.5 · step_norm`),
-    //     matching the analogous clamp in `update_joint_trust_region_radius`'s
-    //     reject branch. This forces the next step to be strictly smaller
-    //     than the current one even when `radius * factor` is still larger
-    //     than `step_norm` (which happens whenever the dogleg/truncate path
-    //     returned a Newton step shorter than the block's radius).
-    //   * Block participation: by default only shrink blocks whose step hit
-    //     the per-block trust boundary (the boundary block was the one the
-    //     trust radius actually constrained — interior blocks took their
-    //     natural Newton step and shrinking their radius is wasted). BUT when
-    //     every boundary block already sits at the 1e-12 floor, further
-    //     shrinking those blocks is a no-op (they'd just re-clamp to the
-    //     floor), so we *must* shrink the interior blocks instead to actually
-    //     change the joint step. Without this carve-out the deadlock was:
-    //     boundary block pinned at 1e-12, interior block radius held at its
-    //     pre-stall value, `max(block_radii)` held by the interior block, the
-    //     dogleg/truncate produces an identical joint δ every cycle, every
-    //     trust attempt rejects on the same objective check, the cycle burns
-    //     to `inner_loop_hard_ceiling` (1200) cycles wasting ~120 s per
-    //     outer ρ-evaluation — the Rust CI Test hang and the
-    //     `rust_margslope_aniso_duchon16d_*` large-scale 2400 s timeout.
-    const RADIUS_FLOOR: f64 = JOINT_TRUST_RADIUS_FLOOR;
-    let any_boundary_block = block_radii
-        .iter()
-        .zip(block_step_norms)
-        .any(|(radius, step_norm)| joint_block_step_hit_trust_boundary(*step_norm, *radius));
-    let all_boundary_blocks_at_floor = any_boundary_block
-        && block_radii
-            .iter()
-            .zip(block_step_norms)
-            .filter(|(radius, step_norm)| {
-                joint_block_step_hit_trust_boundary(**step_norm, **radius)
-            })
-            // Radii are clamped to `RADIUS_FLOOR`, so one at the floor equals it.
-            .all(|(radius, _)| *radius <= RADIUS_FLOOR);
-    // Snapshot the joint max BEFORE the shrink loop so the max-holding
-    // block(s) — boundary OR interior — always participate. The
-    // Moré–Sorensen inner step uses the SCALAR
-    // `joint_trust_radius = max(block_radii)` as its trust constraint
-    // (`spectrum.trust_region_step(joint_trust_radius)`); if the max-holder
-    // is an interior block whose step came in well below its per-block
-    // radius, the original boundary-only rule left the joint max held, the
-    // MS solve re-computed a byte-identical rejected step, and the inner
-    // loop stalled at `inner_loop_hard_ceiling`. Surfaced as the ~2-hour
-    // Rust CI test hang where cycles 117..305+ all logged
-    // `r=1.562e-2 (held) decision=shrink_reject |δ|=1.562e-2 |δ|∞=1.052e-4`
-    // identically: the boundary block's per-block radius collapsed toward
-    // the floor without ever changing the scalar joint radius, and the
-    // existing `all_boundary_blocks_at_floor` carve-out was unreachable
-    // because the boundary block kept getting deeper than the interior
-    // max-holder. Forcing the max-holder to participate makes the scalar
-    // `max(block_radii)` strictly decrease on every rejected attempt until
-    // the floor, after which the fully-rejected stall guard
-    // (`FULLY_REJECTED_STALL_MAX_CYCLES`) takes over and bails the cycle
-    // cleanly.
-    let max_radius_before = block_radii.iter().copied().fold(0.0_f64, f64::max);
-    for (radius, step_norm) in block_radii.iter_mut().zip(block_step_norms) {
-        let at_boundary = joint_block_step_hit_trust_boundary(*step_norm, *radius);
-        let holds_max = max_radius_before > 0.0
-            && max_radius_before.is_finite()
-            // `max_radius_before` is a fold-max of these same radii, so the holder
-            // equals it.
-            && *radius >= max_radius_before;
-        let participates = if all_boundary_blocks_at_floor {
-            // Boundary-at-floor stall: the boundary blocks cannot shrink any
-            // further, so participate every block (including interior ones)
-            // so the joint step magnitude actually changes.
-            true
-        } else if any_boundary_block {
-            at_boundary || holds_max
-        } else {
-            true
-        };
-        if participates {
-            let mut new_radius = *radius * factor;
-            if step_norm.is_finite() && *step_norm > 0.0 {
-                new_radius = new_radius.min(0.5 * *step_norm);
-            }
-            *radius = new_radius.clamp(RADIUS_FLOOR, JOINT_TRUST_RADIUS_CEILING);
-        }
-    }
-    block_radii.iter().copied().fold(0.0_f64, f64::max)
+/// The radius after a refused step: a quarter of the last one, and never long
+/// enough to admit the same step again.
+pub(crate) fn shrunk_trust_radius(radius: f64, refused_step_norm: f64) -> f64 {
+    let bound = if refused_step_norm.is_finite() && refused_step_norm > 0.0 {
+        0.5 * refused_step_norm
+    } else {
+        f64::INFINITY
+    };
+    (0.25 * radius)
+        .min(bound)
+        .clamp(JOINT_TRUST_RADIUS_FLOOR, JOINT_TRUST_RADIUS_CEILING)
 }
 
 /// What the joint fraction-to-boundary rule decided about a trial step.
@@ -5788,37 +5571,8 @@ impl JointPcgConditionRecord {
     }
 }
 
+/// `out = (H + S + ridge·I)·vector`, with `penalty` as scratch space.
 pub(crate) fn apply_joint_penalized_hessian_into(
-    source: &JointHessianSource,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    diagonal_ridge: f64,
-    vector: &Array1<f64>,
-    out: &mut Array1<f64>,
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) -> Result<(), CustomFamilyError> {
-    let mut penalty = Array1::<f64>::zeros(vector.len());
-    apply_joint_penalized_hessian_into_with_workspace(
-        source,
-        ranges,
-        s_lambdas,
-        diagonal_ridge,
-        vector,
-        out,
-        &mut penalty,
-        joint_full_width,
-    )
-}
-
-/// Variant of [`apply_joint_penalized_hessian_into`] that reuses a
-/// caller-supplied scratch buffer for the penalty term instead of
-/// allocating per call.  Use this in hot loops (e.g. the trust-region
-/// trial loop) where `penalty_scratch` and the output `out` are hoisted
-/// outside the loop and reused across attempts.
-///
-/// `penalty_scratch` must have the same length as `vector`; its contents
-/// are overwritten on every call.
-pub(crate) fn apply_joint_penalized_hessian_into_with_workspace(
     source: &JointHessianSource,
     ranges: &[(usize, usize)],
     s_lambdas: &[Array2<f64>],
@@ -5924,52 +5678,6 @@ pub(crate) fn joint_quadratic_reduction_along_ray(
     } else {
         slope - 0.5 * curvature
     }
-}
-
-pub(crate) fn joint_preconditioned_descent_delta(
-    source: &JointHessianSource,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    diagonal_ridge: f64,
-    rhs: &Array1<f64>,
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) -> Result<Array1<f64>, CustomFamilyError> {
-    let base_diagonal = match source {
-        JointHessianSource::Dense(h_joint) => h_joint.diag().to_owned(),
-        JointHessianSource::Operator { diagonal, .. } => diagonal.clone(),
-    };
-    let preconditioner = joint_penalty_preconditioner_diag(
-        &base_diagonal,
-        ranges,
-        s_lambdas,
-        diagonal_ridge,
-        joint_full_width,
-    );
-    let mut delta = rhs / &preconditioner;
-    if !delta.iter().all(|v| v.is_finite()) || rhs.dot(&delta) <= 0.0 {
-        delta.assign(rhs);
-    }
-    let directional = rhs.dot(&delta);
-    if directional.is_finite() && directional > 0.0 {
-        let mut hpen_delta = Array1::<f64>::zeros(rhs.len());
-        apply_joint_penalized_hessian_into(
-            source,
-            ranges,
-            s_lambdas,
-            diagonal_ridge,
-            &delta,
-            &mut hpen_delta,
-            joint_full_width,
-        )?;
-        let curvature = delta.dot(&hpen_delta);
-        if curvature.is_finite() && curvature > 0.0 {
-            // Both factors are positive here, so the model-minimizing scale is
-            // positive and only the full preconditioned step caps it.
-            let alpha = (directional / curvature).min(1.0);
-            delta.mapv_inplace(|v| alpha * v);
-        }
-    }
-    Ok(delta)
 }
 
 pub(crate) fn joint_line_search_log_likelihood<F: CustomFamily + Clone + Send + Sync + 'static>(
