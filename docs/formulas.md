@@ -393,13 +393,16 @@ Default basis of a 1-D `s(x)`: the data size it. The fit starts from a
 pilot whose penalized span holds the `⌈n^{1/3}⌉` directions an optimally
 smoothed fit of the roughest admissible (order-1 Sobolev) truth keeps, plus
 the penalty's polynomial null space. After the fit converges, the engine
-refits with the next level of a nested refinement (`K` interior knots become
-`2K + 1`, keeping every old knot) and keeps the larger basis only when its
-REML/LAML criterion improves by more than both fits' certified error. There
-is no trigger threshold: neither an edf pressed against the basis dimension
-nor a lack-of-fit test decides whether to try. Growth repeats until a refit
-is not certified better, does not converge, or is not nested, and the
-certified smaller fit then stands. Only the data bound the growth:
+compares every size of a nested refinement (`K` interior knots become
+`2K + 1`, keeping every old knot) on the working data of that fit, which
+costs far less than a refit. It takes the smallest size from which every
+larger basis moves the curve by less than the noise of one observation, and
+refits there. The larger basis is kept only when its REML/LAML criterion
+improves by more than both fits' certified error. Neither an edf pressed
+against the basis dimension nor a lack-of-fit test decides whether to try.
+Growth ends when no term needs a larger size, or when the refit is not
+certified better, does not converge, or is not nested; the certified smaller
+fit then stands. Only the data bound the growth:
 
 - a smooth never gets more coefficients than its covariate has distinct
   values, which is the interpolating limit;
@@ -470,9 +473,8 @@ Six full periods of a sine need more than a dozen basis functions. The
 fixed `k=12` basis runs out: its edf (10.4) presses against the basis
 dimension (11 after centering), the basis check's p-value is about
 `1e-309`, and the error against the truth is 0.63. The default `s(x)`
-starts from the same dozen functions and refines them (8, then 17, then 35
-interior knots) for as long as each larger basis certifiably improves the
-REML criterion. Here it stops at 38 dimensions with an edf of 32.7, a
+starts from the same dozen functions (8 interior knots) and goes to the size
+the data need. Here it stops at 38 dimensions with an edf of 32.7, a
 basis check p of about 0.94, and an error of 0.06. Nobody had to tell it
 how many.
 
