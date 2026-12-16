@@ -396,7 +396,7 @@ the penalty's polynomial null space. After the fit converges, the engine
 compares every size of a nested refinement (`K` interior knots become
 `2K + 1`, keeping every old knot) on the working data of that fit, which
 costs far less than a refit. It takes the smallest size from which every
-larger basis moves the curve by less than the noise of one observation, and
+larger basis moves the curve by at most 2 % of its posterior variance, and
 refits there. The larger basis is kept only when its REML/LAML criterion
 improves by more than both fits' certified error. Neither an edf pressed
 against the basis dimension nor a lack-of-fit test decides whether to try.

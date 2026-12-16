@@ -2015,6 +2015,16 @@ pub struct FitOptions {
     pub persistent_warm_start_store: Option<gam_runtime::warm_start::ConfiguredWarmStartStore>,
 }
 
+/// The move of a curve below which two fits are the same fit: a share of the
+/// mean posterior variance of the curve. A fit that stays short of another by
+/// this move adds it to its mean squared error: `√1.02 − 1 = 1 %` in root mean
+/// square, and `1.96·φ(1.96)·0.02 = 0.23` points of a 95 % interval's coverage.
+/// Simulated curves of 100 to 3,000 rows keep, on every kind of signal, their
+/// error within 0.5 % of growing for as long as the evidence rises. A move of
+/// one observation's noise in all, which would need no number, lets a narrow
+/// bump lose 1.4 %; the evidence alone never stops at a simple curve.
+pub const NEGLIGIBLE_MOVE: f64 = 0.02;
+
 impl Default for FitOptions {
     fn default() -> Self {
         Self {

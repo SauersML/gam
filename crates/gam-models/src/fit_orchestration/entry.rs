@@ -4,6 +4,7 @@ use gam_linalg::matrix::LinearOperator;
 use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
+use gam_solve::model_types::NEGLIGIBLE_MOVE;
 use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
 use gam_terms::smooth::AdaptiveResolution;
 
@@ -2465,17 +2466,15 @@ fn needed_resolution(
     own.slice_mut(s![columns.clone()]).assign(&result.fit.beta.slice(s![columns]));
     let response =
         result.design.design.apply(&own) + &mode.solveworking_response - &mode.final_eta;
-    let profiled = matches!(
-        result.fit.likelihood_scale,
-        gam_problem::types::LikelihoodScaleMetadata::ProfiledGaussian
-    );
     let working = gam_terms::smooth::WorkingData {
         response: response.view(),
         weights: mode.solveweights.view(),
-        scale: (!profiled).then_some(1.0),
+        // An estimated scale still holds the signal that this basis is too small for, so
+        // every size profiles its own. The weights' own estimate is a constant factor.
+        scale: (!result.fit.likelihood_scale.wald_scale_is_estimated()).then_some(1.0),
     };
     let values = data.values.view();
-    gam_terms::smooth::needed_internal_knots(basis, values, *limit, &working)
+    gam_terms::smooth::needed_internal_knots(basis, values, *limit, &working, NEGLIGIBLE_MOVE)
         .map(|needed| needed.map(AdaptiveResolution::InternalKnots))
         .map_err(|error| raised_fit_failure(FailureCategory::Invariant, error.to_string()))
 }

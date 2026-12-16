@@ -2,9 +2,9 @@
 
 - **A default `s(x)` stops growing sooner and gets there in fewer fits** (gam#4595). It used to
   double its knots for as long as the criterion improved at all, up to hundreds of coefficients
-  that changed nothing. Now every size is compared on the working data of the first fit, and the
-  smooth stops growing where every larger basis moves the curve by less than the noise of one
-  observation.
+  that changed nothing. Now every size is compared on the working data of the fit at hand, and the
+  smooth stops growing where every larger basis moves the curve by at most 2 % of its posterior
+  variance.
 
 - **A default smooth keeps growing when its first basis is far too small** (gam#3993). The best
   smoothing parameter of such a basis can sit at the edge of its range, and the comparison with a

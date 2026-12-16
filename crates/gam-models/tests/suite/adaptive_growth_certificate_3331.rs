@@ -10,7 +10,7 @@ use gam_linalg::matrix::LinearOperator;
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand_distr::{Distribution, Normal, Poisson, Uniform};
+use rand_distr::{Distribution, Gamma, Normal, Poisson, Uniform};
 use std::f64::consts::PI;
 
 fn dataset(x: &[f64], y: &[f64]) -> EncodedDataset {
@@ -132,16 +132,18 @@ fn growth_ends_where_the_next_size_is_the_same_curve() {
     let curve = |fit: &StandardFitResult| fit.design.design.apply(&fit.fit.beta);
     let moved = |other: &StandardFitResult| {
         let (from, to) = (curve(&grown), curve(other));
-        from.iter()
+        let sum: f64 = from
+            .iter()
             .zip(&to)
             .map(|(from, to)| (to - from).powi(2) * 0.25 / (0.5 * to).cosh().powi(2))
-            .sum::<f64>()
+            .sum();
+        sum / other.fit.edf_total().expect("degrees of freedom")
     };
     let same = moved(&sized(columns));
-    assert!(same < 1e-5, "a request for {columns} columns is another curve: {same:e}");
+    assert!(same < 1e-6, "a request for {columns} columns is another curve: {same:e}");
     // The chain takes k internal knots to 2k + 1.
     let next = moved(&sized(2 * columns - 2));
-    assert!(next < 1.0, "growth ended at {columns} columns, {next} short of the next size");
+    assert!(next < 0.02, "growth ended at {columns} columns, {next} short of the next size");
     assert!(columns < 100, "growth went on to {columns} columns");
 }
 
@@ -156,6 +158,23 @@ fn a_tone_beyond_the_next_size_is_resolved() {
     let truth: Vec<f64> = x.iter().map(|&x| (2.0 * PI * 30.0 * x).sin()).collect();
     let y: Vec<f64> = truth.iter().map(|truth| truth + noise.sample(&mut rng)).collect();
     let grown = standard_fit("y ~ s(x)", "gaussian", &dataset(&x, &y));
+    let fitted = grown.design.design.apply(&grown.fit.beta);
+    let error = fitted.iter().zip(&truth).map(|(fit, truth)| (fit - truth).powi(2)).sum::<f64>();
+    let rmse = (error / truth.len() as f64).sqrt();
+    let columns = grown.design.smooth.terms[0].coeff_range.len();
+    assert!(rmse < 0.3, "{columns} columns leave an error of {rmse}; the tone's own size is 0.71");
+}
+
+/// The first fit misses this tone, and its estimated dispersion then holds the
+/// tone's power. Read as a known scale it would make the tone look like noise.
+#[test]
+fn a_gamma_tone_is_not_taken_for_its_own_dispersion() {
+    let mut rng = StdRng::seed_from_u64(4595);
+    let x = covariate(400, &mut rng);
+    let truth: Vec<f64> = x.iter().map(|&x| (2.0 * PI * 40.0 * x).sin()).collect();
+    let noise = Gamma::new(100.0, 0.01).expect("noise of mean one");
+    let y: Vec<f64> = truth.iter().map(|truth| truth.exp() * noise.sample(&mut rng)).collect();
+    let grown = standard_fit("y ~ s(x)", "gamma", &dataset(&x, &y));
     let fitted = grown.design.design.apply(&grown.fit.beta);
     let error = fitted.iter().zip(&truth).map(|(fit, truth)| (fit - truth).powi(2)).sum::<f64>();
     let rmse = (error / truth.len() as f64).sqrt();
