@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **A fit no longer discards the point its first search reached** (gam#3400). A search that
+  stopped because a trial step was refused gave up its result, and the second search started
+  over. Where that found no optimum, the fit was refused, although the second search succeeds
+  from the first one's result. It is now tried from there as well. Rounding could decide which
+  happened: a binomial location-scale fit with a link wiggle failed for 12 of 61 changes in the
+  last digit of its basis.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
