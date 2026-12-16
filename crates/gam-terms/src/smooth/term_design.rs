@@ -1,16 +1,5 @@
-// Term-collection design construction (#1521): the `build_term_collection_design`
-// subgraph relocated DOWN from `gam-models`
-// (`fit_orchestration/drivers/design_construction.rs`) into `gam_terms::smooth`,
-// where all of its callees and output types already live. This breaks the old
-// families -> fit_orchestration::drivers back-edge for design construction.
-//
-// This is a child module of `gam_terms::smooth` (not an `include!`d flat file),
-// so `use super::*` inherits the whole smooth-module import + definition surface
-// (prelude imports, `term_specs.rs` spec/design machinery, the
-// `structure_analysis` re-exports). Bodies are byte-identical to the gam-models
-// original except: (1) `gam_terms::basis::` paths rewritten to `crate::basis::`
-// for the in-crate boundary, and (2) the three entry points that staying
-// gam-models drivers still call are `pub` (re-exported from `smooth.rs`).
+//! The design of a whole term collection, with each smooth identified against the rest.
+
 use super::*;
 
 use super::structure_analysis::smooth_has_frozen_identifiability;
@@ -1708,7 +1697,6 @@ pub fn place_term_in_collection_gauge(
         &metadata,
         duchon_operator_penalties,
         bspline_null_ridge,
-        termname,
     )?;
     let linear_constraints_local = linear_constraints_local.map(|lin| {
         gam_problem::LinearInequalityConstraints {
@@ -1788,7 +1776,6 @@ fn penalties_in_collection_chart(
     placed_metadata: &BasisMetadata,
     duchon_operator_penalties: Option<&crate::basis::DuchonOperatorPenaltySpec>,
     bspline_null_ridge: Option<&crate::basis::BSplineBasisSpec>,
-    term_name: &str,
 ) -> Result<(Vec<ActivePenalty>, Vec<DroppedPenaltyInfo>), BasisError> {
     if coefficient_gauge.is_some() && matches!(placed_metadata, BasisMetadata::Matern { .. }) {
         // The term-local build replaced its penalties with this same triplet
@@ -1834,7 +1821,7 @@ fn penalties_in_collection_chart(
         return Ok((filtered.active, filtered.dropped));
     }
     let candidates =
-        penalty_candidates_under_collection_gauge(active_penalties, coefficient_gauge, term_name)?;
+        penalty_candidates_under_collection_gauge(active_penalties, coefficient_gauge)?;
     // A gauge rebuilt a B-spline ridge in the collection chart; charge it as the
     // frozen replay of this chart does, so fit and rebuild agree.
     let candidates = match bspline_null_ridge {
@@ -2193,7 +2180,7 @@ fn apply_global_smooth_identifiability(
                 replay_z.is_none()
                     && !skip_global_transform
                     && (!parametric_products(linear_terms, termspec).is_empty()
-                        || smooth_requires_parametric_orthogonality(termspec)
+                        || smooth_requires_parametric_orthogonality(&termspec.basis)
                         // A factor-by-level smooth must always be centered against its
                         // gated level indicator (see `factor_by_level_gate`) so its
                         // within-level constant cannot collide with the treatment-coded
@@ -2390,12 +2377,8 @@ fn apply_global_smooth_identifiability(
                     );
                 }
                 Some(chart.coefficient_transform.clone())
-            } else if skip_global_transform {
-                None
             } else {
-                // No constraint block by construction (`plan` is `Absent`), so
-                // this can only return the basis's own frozen chart or nothing.
-                maybe_smooth_identifiability_transform(termspec, &design_local, None)?
+                None
             };
             let design_transformed = match z_opt.as_ref() {
                 Some(z) => apply_smooth_transform_to_design(design_local, z, &term.name)?,
@@ -2501,7 +2484,6 @@ fn apply_global_smooth_identifiability(
                 &placed_metadata,
                 duchon_operator_penalty_request(termspec),
                 bspline_null_ridge_request(termspec),
-                &term.name,
             )?,
             // The collection chart only relabels penalties; the design above
             // is already placed.
@@ -2808,35 +2790,18 @@ pub fn apply_smooth_transform_to_design(
     transform: &Array2<f64>,
     termname: &str,
 ) -> Result<DesignMatrix, BasisError> {
-    match design_local {
-        DesignMatrix::Dense(inner) => {
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
-        DesignMatrix::Sparse(inner) => {
-            // The same lazy `X · T` as the dense arm, over the sparse inner: `apply` is
-            // `X (T v)` through the sparse matvec and `diag_xtw_x` is `Tᵀ (XᵀWX) T` from
-            // the sparse cross-product, so no n×p dense copy exists. An operator-backed
-            // inner never populates the operator's `X · T` cache.
-            let inner = gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(
-                inner,
-            )));
-            let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
-                BasisError::InvalidInput(format!(
-                    "smooth identifiability transform failed for term '{termname}': {e}"
-                ))
-            })?;
-            Ok(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op)),
-            ))
-        }
-    }
+    let inner = match design_local {
+        DesignMatrix::Dense(inner) => inner,
+        // `X · T` stays lazy over a sparse `X`: `apply` is `X (T v)` and `diag_xtw_x` is
+        // `Tᵀ (XᵀWX) T`, so no n×p dense copy exists.
+        sparse => gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(sparse)),
+    };
+    let op = CoefficientTransformOperator::new(inner, transform.clone()).map_err(|e| {
+        BasisError::InvalidInput(format!(
+            "smooth identifiability transform failed for term '{termname}': {e}"
+        ))
+    })?;
+    Ok(DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(op))))
 }
 
 fn design_constraint_cross(
@@ -2902,403 +2867,115 @@ fn frozen_global_orthogonality(termspec: &SmoothTermSpec) -> Option<&Array2<f64>
     }
 }
 
-/// Transport one smooth term's active penalties through the COLLECTION gauge.
+/// A term's penalties restricted through its collection's gauge, or as they are without one.
 ///
-/// Extracted from `apply_global_smooth_identifiability` (#2747) so that the
-/// collection build and the outer search's incremental single-term realizer
-/// apply the same congruence and the same double-penalty rebuild. Two callers
-/// of one gauge is the point: a term realization spliced back into a collection
-/// design has to be in that collection's gauge, and a second implementation of
-/// "restrict a penalty through `Z`" is a second answer to one question.
+/// The collection build and the outer search's rebuild of a single term both come here, so a
+/// rebuilt term is in its collection's gauge.
 ///
-/// `coefficient_gauge` is `None` exactly when no global transform was applied,
-/// in which case the penalties are passed through with their declared
-/// structural frames re-attached and nothing else moved.
+/// The restriction of a null-space ridge is not the ridge of the restricted null space: the
+/// gauge `Z` drops directions and does not preserve norms, so `Zᵀ R Z` would also charge
+/// directions the curvature penalties charge (#1266, #1476). Each ridge is therefore rebuilt
+/// on the null space of the restricted curvature, which is the sum over the term's `Primary`
+/// penalties: `bs="sz"` has one for every level. A term with none, such as a Wahba sphere on
+/// two centers, is null everywhere, and its restricted ridge is right as it stands.
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
     coefficient_gauge: Option<&gam_problem::Gauge>,
-    term_name: &str,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    let penalty_candidates = active_penalties
+    let mut candidates = active_penalties
         .par_iter()
         .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
-            let raw = ConstructiveQuadratic::try_from_dense_psd(
-                penalty.matrix.clone(),
-                "global smooth source penalty",
-            )?;
-            // Re-attach the structural null frame the basis factory
-            // declared (#2445): `try_from_dense_psd` sees only the dense
-            // matrix, and the declaration must survive this chokepoint so
-            // the double-penalty rebuild below decides topology from the
-            // carried theorem, not from a rank test on a matrix carrying
-            // the Duchon conditioning ridge. `.restricted` transports it
-            // through the global gauge.
-            let raw = match penalty.info.structural_null_frame.as_ref() {
-                Some(frame) => raw.with_structural_null_frame(
-                    frame.clone(),
-                    "global smooth source penalty structural frame",
-                )?,
-                None => raw,
-            };
-            let restricted = if let Some(gauge) = coefficient_gauge {
-                raw.restricted(gauge, "global smooth identifiability restriction")?
-            } else {
-                raw
-            };
-            let (_, c_new) = normalize_penalty_in_constrained_space(restricted.dense())?;
-            let matrix = restricted.scaled(1.0 / c_new, "normalized global smooth penalty")?;
+            let mut quadratic =
+                ConstructiveQuadratic::try_from_dense_psd(penalty.matrix.clone(), "smooth penalty")?;
+            // The dense matrix does not say which null directions are structural and which
+            // are the conditioning of a Duchon penalty (#2445).
+            if let Some(frame) = &penalty.info.structural_null_frame {
+                quadratic = quadratic.with_structural_null_frame(frame.clone(), "smooth penalty")?;
+            }
+            if let Some(gauge) = coefficient_gauge {
+                quadratic = quadratic.restricted(gauge, "restricted smooth penalty")?;
+            }
+            let (_, scale) = normalize_penalty_in_constrained_space(quadratic.dense())?;
             Ok(PenaltyCandidate {
-                matrix,
+                matrix: quadratic.scaled(1.0 / scale, "normalized smooth penalty")?,
                 source: penalty.info.source.clone(),
-                normalization_scale: penalty.info.normalization_scale * c_new,
+                normalization_scale: penalty.info.normalization_scale * scale,
                 kronecker_factors: None,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // #1476-class fix (central, basis-agnostic): when a non-trivial GLOBAL
-    // identifiability/orthogonalization transform `z_opt` was applied above,
-    // it congruence-restricts EVERY penalty — including a Marra & Wood double-
-    // penalty null-space shrinkage ridge (`DoublePenaltyNullspace`). A merely-
-    // restricted ridge `Zᵀ (Z_null Z_nullᵀ) Z` is NOT the projector onto the
-    // null space of the *constrained* bending penalty `Zᵀ S_bend Z`: the
-    // sum-to-zero / parametric-orthogonalization `Z` is not norm-preserving and
-    // typically DROPS the constant direction, so the restricted ridge is
-    // neither idempotent nor aligned with `null(Zᵀ S_bend Z)` and shrinks
-    // penalized directions (the #1266/#1476 flat-collapse / EDF mis-allocation
-    // class). This is the single chokepoint every basis flows through, so
-    // rebuild the ridge here from the null space of the constrained `Primary`
-    // penalty, exactly as the 1-D B-spline / tensor / thin-plate paths do in
-    // their own local builds. (Idempotent with those local rebuilds: when no
-    // further `Primary`-null directions survive, the rebuilt ridge equals the
-    // local one; when this global `Z` removes more, only this rebuild is
-    // correct.) Scoped to `coefficient_gauge.is_some()`: with no global
-    // transform the penalties are untouched and the basis-local ridge already
-    // lives in the fit chart.
-    let mut penalty_candidates = penalty_candidates;
-    if coefficient_gauge.is_some()
-        && penalty_candidates
-            .iter()
-            .any(|c| matches!(c.source, PenaltySource::DoublePenaltyNullspace))
-    {
-        // Nonzero-row support of a (symmetric) penalty matrix: the coefficient
-        // range it actually penalizes. A per-level `by=factor` smooth emits one
-        // `Primary`+`DoublePenaltyNullspace` pair PER LEVEL, each confined to
-        // that level's disjoint `[off..off+p]` diagonal block (#1427), so a
-        // ridge must be rebuilt from the Primary sharing ITS support — not the
-        // first global Primary, and not the summed bending (which would collapse
-        // the independent per-level λ). For a single smooth term there is one
-        // Primary spanning the whole block and this reduces to the simple case.
-        const SUPPORT_TOL: f64 = 0.0;
-        let support_rows = |m: &Array2<f64>| -> (usize, usize) {
-            let n = m.nrows();
-            let mut lo = n;
-            let mut hi = 0usize;
-            for i in 0..n {
-                let any = (0..m.ncols()).any(|j| m[[i, j]].abs() > SUPPORT_TOL);
-                if any {
-                    lo = lo.min(i);
-                    hi = hi.max(i + 1);
-                }
+    let is_ridge = |candidate: &PenaltyCandidate| {
+        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
+    };
+    if coefficient_gauge.is_none() || !candidates.iter().any(is_ridge) {
+        return Ok(candidates);
+    }
+    let physical = |candidate: &PenaltyCandidate| {
+        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
+    };
+    let curvature = candidates
+        .iter()
+        .filter(|candidate| matches!(candidate.source, PenaltySource::Primary))
+        .map(physical)
+        .collect::<Result<Vec<_>, _>>()?;
+    if curvature.is_empty() {
+        return Ok(candidates);
+    }
+    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
+    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
+        let ridge =
+            crate::basis::rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?;
+        // Curvature of full rank leaves nothing to shrink, and the filter drops a zero.
+        (candidate.matrix, candidate.normalization_scale) = match ridge {
+            Some(ridge) => {
+                let (_, scale) = normalize_penalty_in_constrained_space(ridge.dense())?;
+                (ridge.scaled(1.0 / scale, "normalized null-space ridge")?, scale)
             }
-            (lo, hi)
+            None => (ConstructiveQuadratic::zero(curvature.nrows()), 1.0),
         };
-        // Snapshot each Primary's support + a clone of its matrix (immutable
-        // borrow released before we mutate the ridges below).
-        let primaries: Vec<((usize, usize), ConstructiveQuadratic)> = penalty_candidates
-            .iter()
-            .filter(|c| matches!(c.source, PenaltySource::Primary))
-            .map(|c| -> Result<_, BasisError> {
-                Ok((
-                    support_rows(&c.matrix),
-                    c.matrix
-                        .scaled(c.normalization_scale, "physical global smooth primary")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for candidate in &mut penalty_candidates {
-            if !matches!(candidate.source, PenaltySource::DoublePenaltyNullspace) {
-                continue;
-            }
-            // No Primary survived the term's own build: its wiggliness penalty is
-            // zero on this chart (a Wahba sphere on two centers), so the whole
-            // chart is its null space. The metric-consistent rebuild on `N = I`
-            // is `N (Nᵀ R_c N) Nᵀ = R_c`, the restricted ridge itself, which
-            // already charges every direction; there is nothing to rebuild.
-            if primaries.is_empty() {
-                continue;
-            }
-            let q = candidate.matrix.nrows();
-            let (rlo, rhi) = support_rows(&candidate.matrix);
-            // The Primary whose support CONTAINS this ridge's support (the
-            // co-located bending block). Falls back to the unique Primary when
-            // the ridge is (numerically) empty.
-            let owner = primaries
-                .iter()
-                .find(|((plo, phi), _)| *plo <= rlo && rhi <= *phi)
-                .or_else(|| (primaries.len() == 1).then(|| &primaries[0]))
-                .ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "double-penalty ridge for smooth '{}' has no co-located primary penalty",
-                        term_name
-                    ))
-                })?;
-            let ((plo, phi), s_full) = owner;
-            // Rebuild from the physical Primary and ridge submatrices. Rank
-            // revelation on the Primary's retained energy factor preserves
-            // the structural null space through this global chart, while the
-            // restricted ridge supplies the function-metric action. No signed
-            // spectrum of a rounded dense congruence is classified (#2318).
-            let block = ConstructiveQuadratic::from_energy_factor(
-                s_full.factor().slice(s![.., *plo..*phi]).to_owned(),
-                "owned global smooth primary block",
-            )?;
-            // The support-block extraction rebuilds the quadratic from a
-            // sliced factor, so re-attach the declared structural frame
-            // restricted to the same block (it is `None` when the frame
-            // has support outside the block, and the rebuild then falls
-            // back to measuring — never guesses).
-            let block = match s_full.structural_null_frame_block(*plo, *phi) {
-                Some(frame) => block.with_structural_null_frame(
-                    frame,
-                    "owned global smooth primary block structural frame",
-                )?,
-                None => block,
-            };
-            let ridge_full = candidate.matrix.scaled(
-                candidate.normalization_scale,
-                "physical global smooth null ridge",
-            )?;
-            let ridge_block = ConstructiveQuadratic::from_energy_factor(
-                ridge_full.factor().slice(s![.., *plo..*phi]).to_owned(),
-                "owned global smooth null-ridge block",
-            )?;
-            let rebuilt_block =
-                crate::basis::rebuild_metric_consistent_ridge(&block, &ridge_block)?;
-            match rebuilt_block {
-                Some(ridge_block) => {
-                    let mut full_factor =
-                        Array2::<f64>::zeros((ridge_block.factor().nrows(), q));
-                    full_factor
-                        .slice_mut(s![.., *plo..*phi])
-                        .assign(ridge_block.factor());
-                    let full = ConstructiveQuadratic::from_energy_factor(
-                        full_factor,
-                        "embedded global smooth null ridge",
-                    )?;
-                    let (_, scale) = normalize_penalty_in_constrained_space(full.dense())?;
-                    candidate.matrix = full
-                        .scaled(1.0 / scale, "normalized embedded global smooth null ridge")?;
-                    candidate.normalization_scale = scale;
-                    candidate.kronecker_factors = None;
-                }
-                // Constrained bending block is full rank: no null space to
-                // shrink. Zero the ridge; the filter drops it.
-                None => {
-                    candidate.matrix = ConstructiveQuadratic::zero(q);
-                    candidate.normalization_scale = 1.0;
-                    candidate.kronecker_factors = None;
-                }
-            }
-        }
     }
-    Ok(penalty_candidates)
+    Ok(candidates)
 }
 
-fn maybe_smooth_identifiability_transform(
-    termspec: &SmoothTermSpec,
-    design_local: &DesignMatrix,
-    constraint_block: Option<ArrayView2<'_, f64>>,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    if let Some(SpatialIdentifiability::FrozenTransform { transform }) =
-        spatial_identifiability_policy(termspec)
-    {
-        if design_local.ncols() != transform.nrows() {
-            gam_problem::bail_dim_basis!(
-                "frozen spatial identifiability transform mismatch: design has {} columns but transform has {} rows",
-                design_local.ncols(),
-                transform.nrows()
-            );
-        }
-        return Ok(Some(transform.clone()));
-    }
-
-    if let Some(c) = constraint_block {
-        if c.ncols() == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(orthogonality_transform_for_design(
-                design_local,
-                c,
-                None, // fixed subspace: do not use iteration-varying PIRLS weights
-            )?))
-        }
-    } else {
-        Ok(None)
-    }
-}
-
-/// Whether this smooth's *realized* design (the basis evaluated at the n data
-/// rows) must be residualized against the model's parametric block (intercept +
-/// any overlapping linear columns) by `apply_global_smooth_identifiability`.
+/// Whether a smooth's design on the data rows must be made orthogonal to the intercept and
+/// the products other terms carry.
 ///
-/// This is the universal identifiability invariant for **kernel / radial**
-/// spatial smooths (#531): without this step the smooth and the parametric
-/// intercept fight over the same direction. The collision is invisible to the
-/// kernels' *own* identifiability constraints because those act in **coefficient
-/// space at the K centers**, not on the realized design rows:
-///   - Matérn `CenterSumToZero` enforces `1ᵀα = 0` over the centers, so
-///     `Kα` evaluated at the data rows still carries a near-constant direction.
-///   - Duchon / TPS `OrthogonalToParametric` *defers* its centering to this very
-///     step, which is why it is listed here too.
-///
-/// # This list says which smooths must be ORTHOGONALIZED, not which ones may be
-/// # constrained for free
-///
-/// The text here used to justify the whole class with *"their realized column
-/// span contains the constant … a structural rank-1 collision"*, and that
-/// sentence is measured false for half of it
-/// (the #2747 containment probe: `‖1 − P_X 1‖/‖1‖` on the
-/// realized design against the `√ε` bar the deletion is licensed at):
-///
-/// ```text
-///     thinplate                                      9.90e-15   contained
-///     duchon                                         1.33e-14   contained
-///     matern (both policies, ν = 3/2 and 5/2)   7.8e-4 .. 8.4e-1   NOT
-///     curv (κ ∈ {−1,0,+1}, ℓ = 0.2 … 100)       5.1e-2 .. 9.5e-1   NOT
-/// ```
-///
-/// The polynomial-nullspace bases really do contain the constant; the kernel
-/// half does not, and for Matérn the residual falls monotonically toward the bar
-/// as the range grows (`8.4e-1 → 7.8e-4` over `ℓ = 0.2 → 10`) — with the range an
-/// ESTIMATED coordinate, so containment is a function of a fitted parameter and
-/// not a property of the family.
-///
-/// That does not shorten this list. Returning `true` here asks for the smooth to
-/// be made ORTHOGONAL to the parametric block, which is licensed for every
-/// member; whether that is done by deleting a coefficient direction (free only
-/// under containment) or by projecting in row space (always) is decided per
-/// build by `apply_global_smooth_identifiability`, on the measured geometry
-/// rather than on a claim about the family (#2747).
-///
-/// Tensor-product and B-spline bases instead apply a realized-design sum-to-zero
-/// at basis-build time (`apply_sum_to_zero_constraint`), so they already satisfy
-/// the invariant and must NOT be double-constrained — they return `false`.
-///
-/// The remaining bases are excluded, each for a concrete reason:
-///   - **Sphere, Harmonic method**: the real-spherical-harmonic basis starts at
-///     degree `l = 1` (`build_spherical_harmonic_basis`), so it never spans the
-///     degree-0 constant — no centering is needed.
-///   - **Sphere, Wahba method**: INCLUDED (#532). Its raw finite-center kernel
-///     chart can span a near-constant realized direction even though the
-///     continuous kernel omits the l=0 mode — same collision class as Matérn
-///     `CenterSumToZero`. The composed parametric transform is frozen
-///     onto `SphericalSplineBasisSpec::identifiability`
-///     (`SphericalSplineIdentifiability::FrozenTransform`) and replayed by
-///     `build_spherical_spline_basis` at predict time, so the orthogonalization
-///     survives save → reload exactly as it does for Matérn.
-///   - **PCA**: its `with_identifiability_transform` arm rejects a post-hoc
-///     transform (the constraint lives inside the orthonormal loadings), and its
-///     constant content is governed by the `centered` flag, not a residualizable
-///     design.
-///
-/// `FrozenTransform` bases are excluded: a transform frozen by *this* pipeline
-/// already has the parametric orthogonalization composed in (see
-/// `with_identifiability_transform`), and they are gated out upstream by
-/// `skip_global_transform` regardless.
-fn smooth_requires_parametric_orthogonality(termspec: &SmoothTermSpec) -> bool {
-    match &termspec.basis {
+/// A kernel smooth is constrained in its coefficients at the centers, which leaves a nearly
+/// constant part on the rows for the intercept to fight over (#531, #532). B-spline and
+/// tensor bases are centered on the rows when they are built, harmonics start at degree one,
+/// and PCA loadings take no transform after their build. Only the polynomial null spaces
+/// contain the constant exactly, so whether the direction is deleted or projected out is
+/// decided from the design (#2747).
+fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
+    match basis {
         SmoothBasisSpec::ByVariable { inner, .. } => {
-            smooth_requires_parametric_orthogonality(&SmoothTermSpec {
-                frozen_parametric_residualization: None,
-                name: termspec.name.clone(),
-                basis: (**inner).clone(),
-                shape: termspec.shape.clone(),
-                joint_null_rotation: None,
-            })
+            smooth_requires_parametric_orthogonality(inner)
         }
         SmoothBasisSpec::ThinPlate { spec, .. } => {
-            matches!(
-                spec.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            )
+            matches!(spec.identifiability, SpatialIdentifiability::OrthogonalToParametric)
         }
         SmoothBasisSpec::Duchon { spec, .. } => {
-            matches!(
-                spec.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            )
+            matches!(spec.identifiability, SpatialIdentifiability::OrthogonalToParametric)
         }
         SmoothBasisSpec::Matern { spec, .. } => matches!(
             spec.identifiability,
             MaternIdentifiability::CenterSumToZero | MaternIdentifiability::CenterLinearOrthogonal
         ),
-        // Wahba sphere (method=Wahba): the finite-center Sobolev kernel chart
-        // can still span a near-constant realized direction on the data rows,
-        // so it requires global parametric orthogonalization (#532). The
-        // harmonic engine's degree l=1 start never spans the constant, and
-        // forcing it through this post-build transform would renormalize away
-        // its physical spectral penalty scale.
         SmoothBasisSpec::Sphere { spec, .. } => {
             matches!(spec.method, crate::basis::SphereMethod::Wahba)
-                && matches!(
-                    spec.identifiability,
-                    SphericalSplineIdentifiability::CenterSumToZero
-                )
+                && matches!(spec.identifiability, SphericalSplineIdentifiability::CenterSumToZero)
         }
-        // Constant-curvature geodesic kernel: same #531 collision class as the
-        // raw finite-center Wahba sphere. Its coefficient-space sum-to-zero `z`
-        // leaves the realized `K·z` design carrying a near-constant direction on
-        // the data rows, so the global parametric orthogonalization must compose
-        // onto `z` (#532). It does NOT span the constant — measured at
-        // `5.1e-2 … 9.5e-1` across κ and the range — which is why that
-        // orthogonalization is a projection here and not a deletion (#2747).
-        SmoothBasisSpec::ConstantCurvature { spec, .. } => matches!(
-            spec.identifiability,
-            ConstantCurvatureIdentifiability::CenterSumToZero
-        ),
-        // Measure-jet representer: identical #531 collision class to the raw
-        // finite-center Wahba sphere. Gaussian RBF columns times the
-        // center-space sum-to-zero `z` still carry a near-constant direction on
-        // the data rows, so `z` must absorb the parametric orthogonalization
-        // (#532).
-        SmoothBasisSpec::MeasureJet { spec, .. } => matches!(
-            spec.identifiability,
-            MeasureJetIdentifiability::CenterSumToZero
-        ),
+        SmoothBasisSpec::ConstantCurvature { spec, .. } => {
+            matches!(spec.identifiability, ConstantCurvatureIdentifiability::CenterSumToZero)
+        }
+        SmoothBasisSpec::MeasureJet { spec, .. } => {
+            matches!(spec.identifiability, MeasureJetIdentifiability::CenterSumToZero)
+        }
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
         | SmoothBasisSpec::Pca { .. }
         | SmoothBasisSpec::FactorSmooth { .. } => false,
-    }
-}
-
-fn compose_identifiability_transforms(
-    existing: Option<&Array2<f64>>,
-    extra: Option<&Array2<f64>>,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    match (existing, extra) {
-        (Some(lhs), Some(rhs)) => {
-            if lhs.ncols() == rhs.nrows() {
-                Ok(Some(lhs.dot(rhs)))
-            } else if lhs.nrows() == rhs.nrows() && lhs.ncols() == rhs.ncols() {
-                // Rebuilding from an already-frozen spec can surface the same
-                // raw->frozen transform twice. Treat that as idempotent
-                // metadata, not a sequential Z_left * Z_right composition.
-                Ok(Some(rhs.clone()))
-            } else {
-                Err(BasisError::DimensionMismatch(format!(
-                    "identifiability transform mismatch: existing is {}x{}, extra is {}x{}",
-                    lhs.nrows(),
-                    lhs.ncols(),
-                    rhs.nrows(),
-                    rhs.ncols(),
-                )))
-            }
-        }
-        (Some(lhs), None) => Ok(Some(lhs.clone())),
-        (None, Some(rhs)) => Ok(Some(rhs.clone())),
-        (None, None) => Ok(None),
     }
 }
 
@@ -3308,8 +2985,19 @@ fn with_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
 ) -> Result<BasisMetadata, BasisError> {
-    map_identifiability_transform(metadata, &|existing| {
-        compose_identifiability_transforms(existing, transform)
+    map_identifiability_transform(metadata, &|existing| match (existing, transform) {
+        (Some(chart), Some(transform)) if chart.ncols() != transform.nrows() => {
+            Err(BasisError::DimensionMismatch(format!(
+                "identifiability transform mismatch: the chart is {}x{}, the transform {}x{}",
+                chart.nrows(),
+                chart.ncols(),
+                transform.nrows(),
+                transform.ncols(),
+            )))
+        }
+        (Some(chart), Some(transform)) => Ok(Some(chart.dot(transform))),
+        (chart, None) => Ok(chart.cloned()),
+        (None, transform) => Ok(transform.cloned()),
     })
 }
 
@@ -3600,6 +3288,44 @@ pub fn orthogonality_relative_residual_for_design(
         return Ok(0.0);
     }
     Ok(num / denom)
+}
+
+#[cfg(test)]
+mod gauged_ridge_tests {
+    use super::*;
+    use ndarray::array;
+
+    /// Two levels, each with a curvature penalty on its first coefficient, and a ridge on
+    /// the second ones, as `bs="sz"` has. In the gauge only `e₂` is free of both curvatures,
+    /// and there the ridge charges what it did: `‖R^½ Z e₂‖² = 2`. A rebuild on the null
+    /// space of one level's curvature alone also charges the other level's.
+    #[test]
+    fn a_gauged_ridge_charges_no_level_s_curvature() {
+        let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        let candidates = [
+            (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
+            (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
+            (array![0.0, 1.0, 0.0, 1.0], PenaltySource::DoublePenaltyNullspace),
+        ]
+        .into_iter()
+        .map(|(diagonal, source)| PenaltyCandidate {
+            matrix: ConstructiveQuadratic::try_from_dense_psd(Array2::from_diag(&diagonal), "test")
+                .expect("a diagonal penalty"),
+            source,
+            normalization_scale: 1.0,
+            kronecker_factors: None,
+        })
+        .collect();
+        let active = filter_penalty_candidates(candidates).expect("three penalties").active;
+        let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
+        let gauged = penalty_candidates_under_collection_gauge(&active, Some(&gauge))
+            .expect("the gauge restricts them");
+        let ridge = gauged[2].matrix.dense() * gauged[2].normalization_scale;
+        let expected = Array2::from_diag(&array![0.0, 2.0, 0.0]);
+        for (got, want) in ridge.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-12, "{ridge:?}");
+        }
+    }
 }
 
 #[cfg(test)]
