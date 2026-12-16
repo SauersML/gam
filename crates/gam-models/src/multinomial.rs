@@ -2629,6 +2629,11 @@ impl MultinomialSavedModel {
                         variance += jacobian[a] * gram[[a, b]] * jacobian[b];
                     }
                 }
+                if !variance.is_finite() {
+                    crate::bail_invalid_estim!(
+                        "the smoothing correction of class {class} is not finite at prediction row {row}"
+                    );
+                }
                 // `C` is PSD by construction (`J V_ρ Jᵀ` with `V_ρ` PSD), so a
                 // negative quadratic form here is round-off on a direction the
                 // correction does not reach, not a measurement. Clamping at zero
