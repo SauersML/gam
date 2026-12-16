@@ -3662,42 +3662,6 @@ fn exact_matern_log_kappa_derivative_uses_feature_columns_only() {
     );
 }
 
-#[test]
-fn spatial_kappa_result_requires_exact_availability() {
-    let err = require_available_spatial_optimization_result::<()>(Ok(None))
-        .expect_err("missing exact spatial result must be surfaced");
-    let msg = err.to_string();
-    assert!(msg.contains("unavailable"), "unexpected error: {msg}");
-}
-
-/// A worse candidate is NOT this function's business any more (#2748). It used
-/// to turn one into a `RemlOptimizationFailed` and kill a fit that already
-/// existed; the caller now keeps whichever of the incumbent and the candidate
-/// scores better, which is monotone by construction and needs no bar. This
-/// asserts the removal rather than leaving it silent: a candidate arriving here
-/// is admitted, whatever its score, because the score decision happens where
-/// both fits are in hand.
-#[test]
-fn spatial_kappa_result_no_longer_grades_the_candidates_score() {
-    let value = require_available_spatial_optimization_result(Ok(Some("candidate")))
-        .expect("an available candidate must be admitted regardless of its score");
-    assert_eq!(value, "candidate");
-}
-
-#[test]
-fn spatial_kappa_result_surfaces_optimizer_failure() {
-    let err = require_available_spatial_optimization_result::<()>(Err(
-        EstimationError::InvalidInput("boom".to_string()),
-    ))
-    .expect_err("exact spatial optimizer failure must be surfaced");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("spatial kappa optimization failed"),
-        "unexpected error: {msg}"
-    );
-    assert!(msg.contains("boom"), "unexpected error: {msg}");
-}
-
 /// A trial length scale at which a gauged Duchon term's block lies numerically inside
 /// the collection's constraint span refuses the trial, so the κ search retreats,
 /// instead of failing the fit (gam#2959). The κ search of this fixture proposed

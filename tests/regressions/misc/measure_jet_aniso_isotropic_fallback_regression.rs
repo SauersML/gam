@@ -6,30 +6,17 @@
 //! then tries the anisotropy-seeded joint `[ρ, ψ]` candidate. When that
 //! candidate worsens the certified profiled REML score, the optimizer
 //! correctly keeps the frozen baseline geometry and refits it under the full
-//! inference option set as a β/inference harvester. The harvest re-derives a
-//! `reml_score` that drifts a few REML units below the certified baseline
-//! score because it runs the full-inference path + adaptive spatial overlay
-//! rather than the superseded baseline path that produced `best`. The
-//! downstream gate compared the returned `fit_score` against
-//! `fit_score(&best.fit)`; before the fix the drift spuriously read as
-//! "spatial kappa optimization made REML score worse" and aborted the WHOLE
-//! fit with `RemlOptimizationFailed`.
+//! inference option set. That refit's score differs a little from the
+//! baseline's. A later gate compared the two and, reading the difference as
+//! "spatial kappa optimization made REML score worse", aborted the WHOLE fit
+//! with `RemlOptimizationFailed`.
 //!
-//! The fix stamps the certified baseline score onto the harvested fit (exactly
-//! as the optimized branch already stamps its certified `joint_final_value`),
-//! so the returned score is consistent with the gate decision that selected
-//! the geometry. These tests drive the real helix that triggered the
-//! regression through `fit_from_formula` at both 3-D and 5-D and assert (a) the
-//! fit returns without error and (b) the helix signal is recovered (training R²
-//! well above the noise floor).
-//!
-//! #2748 removed the score comparison from that gate entirely — a refinement
-//! that does not improve on the fit it refines now ships the incumbent instead
-//! of destroying it, and `require_available_spatial_optimization_result` only
-//! surfaces "no candidate at all". These tests keep their value under that
-//! change: they assert the fit CONVERGES and RECOVERS THE SIGNAL, which a
-//! retreat-to-incumbent must also satisfy, so they still fail if the retreat
-//! ever ships a geometry that cannot fit the helix.
+//! The candidate and the baseline are compared once, where both are at hand,
+//! and the better one ships. These tests drive the real helix that triggered
+//! the regression through `fit_from_formula` at both 3-D and 5-D and assert
+//! (a) the fit returns without error and (b) the helix signal is recovered
+//! (training R² well above the noise floor), which also holds a retreat to the
+//! baseline to a geometry that can fit the helix.
 
 use csv::StringRecord;
 use gam::matrix::LinearOperator;

@@ -119,47 +119,8 @@ pub(crate) fn penalized_block_rho_domain<'a>(
     (lower, upper)
 }
 
-/// What the joint `[rho, psi]` spatial route did, as three answers rather than
-/// two (#2748).
-///
-/// The route used to return `Option<FittedTermCollectionWithSpec>`, and `None`
-/// carried two facts that call for opposite responses:
-///
-/// * the route could not be BUILT — no `psi` hyper-directions exist for these
-///   terms, so a caller that requires kappa optimisation has nothing; and
-/// * the route RAN, produced a candidate, graded it against the shipped
-///   scalar-route score and correctly DECLINED it. Its own log line says
-///   "keeping the incumbent fit and treating joint kappa optimization as a
-///   no-op for this fit" -- a successful decision, taken by the one routine
-///   that holds both candidates.
-///
-/// The sole caller mapped `None` to
-/// `"spatial kappa optimization is unavailable for one or more eligible spatial
-/// terms"` and failed the whole fit, so the second case killed fits the route
-/// had just decided were fine. Measured on `geo_disease_eas_matern_k6`,
-/// `papuan_oce4_matern_k6` and `papuan_oce_matern_k12`: after #2748 cleared the
-/// rho-Hessian refusal, this is what they died of instead.
-///
-/// Same species as #2578 (a verdict channel whose absence-of-observation was
-/// read as an observation) and #2737 (a timeout branch and an error branch that
-/// both ended in a bare `exit 1`): one channel, two verdicts, and the consumer
-/// reading the wrong one.
-enum JointSpatialKappaOutcome {
-    /// The joint route ran and its candidate improved the shipped score.
-    Optimized(Box<FittedTermCollectionWithSpec>),
-    /// The joint route ran to completion and declined its own candidate. The
-    /// incumbent scalar-route fit is the better of the two, and is what ships.
-    DeclinedKeepIncumbent {
-        baseline_score: f64,
-        optimized_score: f64,
-        /// The κ trial's own timing. The route ran, so its cost is reported
-        /// whichever fit ships.
-        kappa_timing: SpatialLengthScaleOptimizationTiming,
-    },
-    /// The joint route could not be built for these terms at all.
-    Unavailable,
-}
-
+/// Search the length scales jointly with the smoothing strengths and return the better of two
+/// fits by the criterion each ships with: the one at the length scales found, and the incumbent.
 fn try_exact_joint_spatial_length_scale_optimization(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -171,10 +132,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     options: &FitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
     spatial_terms: &[usize],
-) -> Result<JointSpatialKappaOutcome, EstimationError> {
-    if spatial_terms.is_empty() {
-        return Ok(JointSpatialKappaOutcome::Unavailable);
-    }
+) -> Result<FittedTermCollectionWithSpec, EstimationError> {
     // Fail loud on nonsensical κ options rather than letting them propagate
     // silent NaNs (e.g. inverted min/max inverts the BFGS window, negative
     // scales produce NaN logs). This is the first function on every outer-κ
@@ -192,7 +150,10 @@ fn try_exact_joint_spatial_length_scale_optimization(
                  κ̂ comes from a NON-joint path"
             );
         }
-        return Ok(JointSpatialKappaOutcome::Unavailable);
+        return Err(EstimationError::RemlOptimizationFailed(
+            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
+                .to_string(),
+        ));
     }
     if !constant_curvature_term_indices(resolvedspec).is_empty() {
         log::debug!(
@@ -382,18 +343,24 @@ fn try_exact_joint_spatial_length_scale_optimization(
              comparison is like-for-like and a regression here is a real one.",
             optimized_score - baseline_score,
         );
-        return Ok(JointSpatialKappaOutcome::DeclinedKeepIncumbent {
-            baseline_score,
-            optimized_score,
-            kappa_timing,
+        let incumbent = refit_term_collection_at_fitted_strengths(
+            data,
+            y,
+            weights,
+            offset,
+            resolvedspec,
+            &best.fit,
+            family,
+            options,
+        )?;
+        return Ok(FittedTermCollectionWithSpec {
+            fit: incumbent.fit,
+            design: incumbent.design,
+            resolvedspec: resolvedspec.clone(),
+            kappa_timing: Some(kappa_timing),
         });
     }
 
-    // Stamp reml_score with joint_final_value so downstream consumers see a
-    // score consistent with the gate decision; the refit serves as a
-    // β/inference harvester at the certified (ρ*, ψ*).
-    let mut fit = optimized.fit;
-    fit.set_criterion(Some(joint_final_value));
     // The spec the fit ships is frozen from the design it was fitted on. Moving a
     // length scale marks each moved term's parametric residualization chart stale
     // (`set_spatial_length_scale`), and a stale chart re-derives its row-space
@@ -403,16 +370,12 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // 0.098, and the same fit rebuilt on half its own rows moved by 0.61. The
     // freeze replaces a stale chart with the correction the fitted design applied.
     let resolvedspec = freeze_term_collection_from_design(&optimized_spec, &optimized.design)?;
-    let optimized_result = FittedTermCollectionWithSpec {
-        fit,
+    Ok(FittedTermCollectionWithSpec {
+        fit: optimized.fit,
         design: optimized.design,
         resolvedspec,
         kappa_timing: Some(kappa_timing),
-    };
-
-    Ok(JointSpatialKappaOutcome::Optimized(Box::new(
-        optimized_result,
-    )))
+    })
 }
 
 /// The joint [ρ, ψ] route's seed and search box, derived from the scalar-ρ
@@ -5836,7 +5799,7 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
     // Any eligible spatial smooth participates in this outer solve. If an
     // eligible spatial basis does not expose derivative information, that is
     // now a hard error.
-    let (resolvedspec, best, spatial_terms, initial_score) = match spatial_kappa_incumbent(
+    let (resolvedspec, best, spatial_terms) = match spatial_kappa_incumbent(
         data,
         y.view(),
         weights.view(),
@@ -5852,108 +5815,20 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
             resolvedspec,
             best,
             spatial_terms,
-            initial_score,
-        } => (resolvedspec, best, spatial_terms, initial_score),
+        } => (resolvedspec, best, spatial_terms),
     };
-    let exact_joint = match try_exact_joint_spatial_length_scale_optimization(
+    try_exact_joint_spatial_length_scale_optimization(
         data,
         y.view(),
         weights.view(),
         offset.view(),
         &resolvedspec,
         &best,
-        family.clone(),
+        family,
         options,
         kappa_options,
         &spatial_terms,
-    )? {
-        JointSpatialKappaOutcome::Optimized(optimized) => *optimized,
-        JointSpatialKappaOutcome::DeclinedKeepIncumbent {
-            baseline_score,
-            optimized_score,
-            kappa_timing,
-        } => {
-            // The route ran, graded its own candidate against the shipped
-            // score and declined it. Shipping the incumbent is what the
-            // decline MEANS -- its own log line promises exactly that -- so
-            // the fit continues at the incumbent κ, which is the same thing
-            // that happens when there is no eligible spatial term at all
-            // (the branch above). It is not an unavailability, and turning it
-            // into one killed fits the route had just decided were fine
-            // (#2748).
-            log::debug!(
-                "[spatial-kappa] joint kappa optimization DECLINED its own candidate                  (incumbent={baseline_score:.12e}, candidate={optimized_score:.12e},                  regression={:.3e}); shipping the incumbent scalar-route fit at the                  incumbent κ, which is what the decline means. Not an unavailability.",
-                optimized_score - baseline_score,
-            );
-            let fitted = refit_term_collection_at_fitted_strengths(
-                data,
-                y.view(),
-                weights.view(),
-                offset.view(),
-                &resolvedspec,
-                &best.fit,
-                family,
-                options,
-            )?;
-            return Ok(FittedTermCollectionWithSpec {
-                fit: fitted.fit,
-                design: fitted.design,
-                resolvedspec,
-                kappa_timing: Some(kappa_timing),
-            });
-        }
-        JointSpatialKappaOutcome::Unavailable => {
-            return Err(EstimationError::RemlOptimizationFailed(
-                "spatial kappa optimization is unavailable for one or more eligible spatial                  terms"
-                    .to_string(),
-            ));
-        }
-    };
-    let exact_joint = require_available_spatial_optimization_result(Ok(Some(exact_joint)))?;
-    let exact_score = fit_score(&exact_joint.fit);
-
-    // Keep whichever of the two SCORED fits is better (#2748). κ optimization
-    // is a refinement of a fit that already exists, so "the refinement did not
-    // improve on the incumbent" is an argument for shipping the incumbent, not
-    // for destroying it — which is what this site did, on a bar of
-    // `max(1e-6, |score|·1e-8)`, until `geo_disease_eas_matern_k6` lost all
-    // four of its non-flexible benchmark lanes to a `1.267594e3 → 1.267595e3`
-    // regression. It is also exactly the conclusion the sibling
-    // `DeclinedKeepIncumbent` arm above reaches when the joint route grades its
-    // own candidate one level in; two graders of one comparison must not reach
-    // opposite responses.
-    //
-    // An `argmin` over two measured numbers needs no tolerance and admits no
-    // drift argument: it cannot ship something worse than what it was handed.
-    // A tie goes to the candidate, because the refinement is what was asked
-    // for and a tied score means the two fits are equally supported.
-    if exact_score.is_finite() && exact_score <= initial_score {
-        log_spatial_aniso_scales(&exact_joint.resolvedspec);
-        return Ok(exact_joint);
-    }
-    log::debug!(
-        "[spatial-kappa] the optimized-κ fit scores {exact_score:.12e} against the incumbent's \
-         {initial_score:.12e} (regression {:.3e}); shipping the INCUMBENT, which is the better \
-         of the two fits this call has in hand. A refinement that does not improve on the fit \
-         it refines is not a reason to have no fit (#2748).",
-        exact_score - initial_score,
-    );
-    let fitted = refit_term_collection_at_fitted_strengths(
-        data,
-        y.view(),
-        weights.view(),
-        offset.view(),
-        &resolvedspec,
-        &best.fit,
-        family,
-        options,
-    )?;
-    Ok(FittedTermCollectionWithSpec {
-        fit: fitted.fit,
-        design: fitted.design,
-        resolvedspec,
-        kappa_timing: exact_joint.kappa_timing,
-    })
+    )
 }
 
 /// What the spatial length-scale pipeline hands the joint κ route: a fit that
@@ -5961,13 +5836,12 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
 enum SpatialKappaIncumbent {
     /// κ optimization is disabled, or no spatial coordinate is left to optimize.
     Final(FittedTermCollectionWithSpec),
-    /// The frozen spec, its scalar-ρ fit, the spatial terms the joint route
-    /// enrolls, and that fit's score.
+    /// The frozen spec, its scalar-ρ fit and the spatial terms the joint route
+    /// enrolls.
     Joint {
         resolvedspec: TermCollectionSpec,
         best: FittedTermCollection,
         spatial_terms: Vec<usize>,
-        initial_score: f64,
     },
 }
 
@@ -6208,8 +6082,7 @@ fn spatial_kappa_incumbent(
             kappa_timing: None,
         }));
     }
-    let initial_score = fit_score(&best.fit);
-    if !initial_score.is_finite() {
+    if !fit_score(&best.fit).is_finite() {
         crate::bail_invalid_estim!(
             "spatial kappa optimization received a non-finite initial profiled score"
         );
@@ -6218,7 +6091,6 @@ fn spatial_kappa_incumbent(
         resolvedspec,
         best,
         spatial_terms,
-        initial_score,
     })
 }
 
