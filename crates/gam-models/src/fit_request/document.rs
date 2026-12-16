@@ -1,3 +1,4 @@
+use crate::fit_orchestration::SmoothOverride;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
@@ -86,8 +87,12 @@ pub struct FitRequestConfigDocument {
     pub baseline_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctn_stage1: Option<CtnStage1Document>,
+    /// The text of a saved transformation-normal model, exactly as it was saved.
+    /// It is text and not a JSON object because the saved-model reader needs the
+    /// document's own key order: its header comes before its model, and a parsed
+    /// object sorts `model` before `version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frozen_ctn: Option<serde_json::Value>,
+    pub frozen_ctn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transformation_normal_config: Option<CtnStage1ConfigDocument>,
     /// Expectile level(s): one level, or a strictly increasing list fitted
@@ -146,7 +151,7 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma_time_k: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub smooth_descriptors: Option<SmoothDescriptorsDocument>,
+    pub smooths: Option<Vec<SmoothOverride>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub survival_distribution: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -266,10 +271,6 @@ pub struct LatentCoordinateDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifold: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retraction: Option<JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_prior: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dim_selection: Option<JsonValue>,
@@ -297,25 +298,6 @@ impl AnalyticPenaltiesDocument {
         }
         serde_json::to_value(self)
             .map_err(|error| format!("failed to serialize analytic penalties: {error}"))
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct SmoothDescriptorsDocument(pub BTreeMap<String, JsonValue>);
-
-impl SmoothDescriptorsDocument {
-    pub(crate) fn to_json_value(&self) -> Result<JsonValue, String> {
-        for (symbol, descriptor) in &self.0 {
-            if symbol.trim().is_empty() {
-                return Err("smooth_descriptors keys must be non-empty symbols".to_string());
-            }
-            if !descriptor.is_object() {
-                return Err(format!("smooth_descriptors['{symbol}'] must be an object"));
-            }
-        }
-        serde_json::to_value(self)
-            .map_err(|error| format!("failed to serialize smooth descriptors: {error}"))
     }
 }
 

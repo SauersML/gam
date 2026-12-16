@@ -120,6 +120,36 @@ def test_multiclass_integer_sample_weight_equals_repeated_rows():
     np.testing.assert_allclose(weighted.predict_proba(X), repeated.predict_proba(X), atol=1e-4)
 
 
+def test_a_class_of_zero_weight_keeps_its_column_at_probability_zero():
+    X, _ = _classification_data()
+    y = np.array(["a", "b", "c"])[np.digitize(X[:, 0], [-0.5, 0.5])]
+    noise = np.random.default_rng(5).uniform(size=y.size) < 0.3
+    y[noise] = np.random.default_rng(6).permutation(y)[noise]
+    clf = GAMClassifier(formula=CONTRACT_FORMULA).fit(X, y, sample_weight=(y != "b").astype(float))
+    np.testing.assert_array_equal(clf.classes_, ["a", "b", "c"])
+    probabilities = clf.predict_proba(X)
+    assert probabilities.shape == (y.size, 3)
+    np.testing.assert_array_equal(probabilities[:, 1], 0.0)
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
+    assert set(clf.predict(X)) == {"a", "c"}
+    # "c" is the class of large x0.
+    assert probabilities[X[:, 0] > 1.0, 2].mean() > 0.5 > probabilities[X[:, 0] < -1.0, 2].mean()
+
+
+def test_one_class_with_positive_weight_is_a_value_error_naming_the_classes():
+    X, y = _classification_data()
+    with pytest.raises(ValueError, match="two observed classes with nonzero sample_weight"):
+        GAMClassifier(formula=CONTRACT_FORMULA).fit(X, y, sample_weight=y.astype(float))
+
+
+def test_regressor_predicts_a_model_whose_point_column_is_not_the_posterior_mean():
+    X, y = _regression_data()
+    reg = GAMRegressor(formula="x0", family="transformation-normal").fit(X, y)
+    prediction = reg.predict(X)
+    assert prediction.shape == (y.size,)
+    assert np.all(np.isfinite(prediction))
+
+
 def test_automatic_formula_does_not_read_the_sample_weight_column():
     X, y = _regression_data()
     w = np.random.default_rng(2).uniform(0.5, 2.0, size=y.size)

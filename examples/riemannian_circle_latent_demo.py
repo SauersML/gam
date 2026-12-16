@@ -24,13 +24,11 @@ def main() -> None:
                 d=1,
                 init=theta[:, None],
                 aux_prior={"u": theta[:, None], "family": "ridge", "strength": 1.0},
-                manifold="circle",
-                retraction="circle",
             )
         },
     )
     summary = model.summary()
-    print(f"family={summary['family_name']} reml={summary['reml_score']:.6g}")
+    print(f"family={summary.family_name} reml={summary.reml_score:.6g}")
 
 
 if __name__ == "__main__":

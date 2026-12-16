@@ -391,48 +391,25 @@ fn standardized_covariates(
 /// the same null, instead of by a per-kind rebuild whose calibration would have
 /// to be established separately for each.
 ///
-/// The spec-chart entry point is used rather than `build_duchon_basis` because
-/// its realized width is a function of the centers alone: a data-metric chart
-/// would make the enrichment's dimension depend on the rows it is evaluated at,
-/// and the reference d.f. of a test may not depend on that.
+/// The basis depends on its centers alone: a data-metric chart would make the
+/// enrichment's dimension depend on the rows it is evaluated at, and the
+/// reference d.f. of a test may not depend on that.
 fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<Array2<f64>> {
     let dimension = covariates.ncols();
     if dimension == 0 || centers < 2 {
         return None;
     }
-    let (nullspace_order, power) = gam_terms::basis::duchon_cubic_default(dimension);
-    // Only the columns are read, so no operator penalty is built: each would
-    // search all rows for its collocation points. The centers are chosen here
-    // because the spec-chart builder would otherwise choose them twice.
-    let centers = gam_terms::basis::select_centers_by_strategy(
-        covariates,
-        &CenterStrategy::EqualMass { num_centers: centers },
-    )
-    .ok()?;
-    let spec = gam_terms::basis::DuchonBasisSpec {
-        center_strategy: CenterStrategy::UserProvided(centers),
-        periodic: None,
-        length_scale: None,
-        power,
-        nullspace_order,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: gam_terms::basis::DuchonOperatorPenaltySpec::all_disabled(),
-        boundary: gam_terms::basis::OneDimensionalBoundary::Open,
-        radial_reparam: None,
+    let strategy = CenterStrategy::EqualMass {
+        num_centers: centers,
     };
-    let built = gam_terms::basis::build_duchon_basis_spec_chart(covariates, &spec).ok()?;
-    // `as_dense_cow` PANICS on an operator-backed design; a diagnostic on the
-    // ordinary fit path may not take the process down over its own scratch
-    // basis, so take the fallible route and treat a refusal as "no enrichment".
-    let dense = match built.design.as_dense_ref() {
-        Some(matrix) => matrix.clone(),
-        None => built
-            .design
-            .try_to_dense_by_chunks("basis_adequacy enrichment")
-            .ok()?,
-    };
-    (dense.ncols() > 0 && dense.iter().all(|value| value.is_finite())).then_some(dense)
+    let design = gam_terms::basis::select_centers_by_strategy(covariates, &strategy)
+        .and_then(|centers| {
+            let open = vec![None; dimension];
+            gam_terms::basis::FixedDuchonBasis::new(centers.view(), 2, &open, None, None)?
+                .design(covariates)
+        })
+        .ok()?;
+    design.iter().all(|value| value.is_finite()).then_some(design)
 }
 
 /// The continuous covariates a term's alternative is drawn over, and the

@@ -14,9 +14,9 @@ def main() -> None:
     data = pd.DataFrame({"y": y})
     lambda_per_row = np.broadcast_to(np.eye(d), (n, d, d))
     penalties = [
-        gamfit.penalties.AuxConditionalPriorPenalty(lambda_per_row, weight=1.0, n_eff=n),
-        gamfit.penalties.ScadMcpPenalty(weight=0.1, n_eff=n, variant="mcp"),
-        gamfit.penalties.OrthogonalityPenalty(weight=0.1, n_eff=n),
+        gamfit.penalties.AuxConditionalPriorPenalty(lambda_per_row, weight=1.0),
+        gamfit.penalties.ScadMcpPenalty(weight=0.1, variant="mcp"),
+        gamfit.penalties.OrthogonalityPenalty(weight=0.1),
     ]
 
     model = gamfit.fit(

@@ -91,8 +91,7 @@ impl std::fmt::Debug for IsometryReference {
 /// * `W_n` is a metric weight, not a scalar confidence. Changing it changes the
 ///   canonical units of latent motion.
 ///
-/// The per-row Jacobian `J_n` is exactly the radial-derivative jet
-/// `design_gradient_wrt_t` already computes for `LatentCoordValues`; its
+/// The per-row Jacobian `J_n` is the derivative of the design in the point; its
 /// motion `H = ∂J/∂t` and the third jet `K = ∂H/∂t` are decoder jets the owner
 /// installs ([`Self::refresh_caches`] / [`Self::set_third_decoder_derivative`]).
 /// A finite-difference oracle for the docstring is

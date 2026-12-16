@@ -1,8 +1,7 @@
 # Data input formats
 
 `gamfit.fit()` and `Model.predict()` accept several rectangular Python
-inputs. The Python layer normalises the input to `(headers, rows)`
-before crossing the Rust FFI boundary.
+inputs. Each column crosses to the engine once, as numbers or as labels.
 
 ## Supported input types
 
@@ -52,8 +51,12 @@ whose declared dtype is neither numbers nor labels (NumPy or pandas
 `gamfit.errors.DataError` naming the column; encode such values as numbers first.
 Labels are trimmed on every path, and a label of only whitespace raises
 `gamfit.errors.DataError` naming its row and column.
-Table normalization itself enforces only shape rules, because it runs before
-any formula is known:
+
+A fit encodes only the columns its formula and options name, and a fitted model
+only the columns it was fitted from. Any other column may hold anything, such as
+dates. The automatic `.` term names every column.
+
+Three rules cover the table as a whole:
 
 - Column lengths must agree. Mismatches raise `ValueError` before the engine
   sees the data.
@@ -124,11 +127,11 @@ table["posterior_mean_lower"]
 model.predict(test_df, return_type="pandas")
 ```
 
-A positional NumPy array passed to `predict` for a model fitted on a named
-table binds to the model's predictor columns in training-table order when its
-width equals their count; any other width raises
+A NumPy array or a list of rows passed to `predict` has no column names. A model
+fitted on a named table binds it to its predictor columns in training-table order
+when its width equals their count; any other width raises
 `gamfit.errors.SchemaMismatchError` naming the expected columns. A model fitted
-on an array keeps reading its columns as `x0`, `x1`, ….
+on an array or a list of rows reads the columns as `x0`, `x1`, ….
 
 ## Array-returning model classes
 
