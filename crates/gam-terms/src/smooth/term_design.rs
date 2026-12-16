@@ -218,10 +218,16 @@ fn build_term_collection_design_inner_with_policy_and_plan(
     let mut random_effect_ranges =
         Vec::<(String, Range<usize>)>::with_capacity(random_blocks.len());
     let mut random_effect_levels = Vec::<(String, Vec<u64>)>::with_capacity(random_blocks.len());
+    let mut exchangeable_ranges = Vec::new();
     let mut col_cursor = p_intercept + p_lin;
-    for block in &random_blocks {
+    for (block, term) in random_blocks.iter().zip(&spec.random_effect_terms) {
         let q = block.num_groups;
         let end = col_cursor + q;
+        // A term that tolerates an unseen level predicts it from the prior: its
+        // levels are draws from that prior. A fixed factor's are not.
+        if term.lenient_unseen {
+            exchangeable_ranges.push(col_cursor..end);
+        }
         random_effect_ranges.push((block.name.clone(), col_cursor..end));
         random_effect_levels.push((block.name.clone(), block.kept_levels.clone()));
         col_cursor = end;
@@ -492,6 +498,7 @@ fn build_term_collection_design_inner_with_policy_and_plan(
         linear_ranges,
         linear_function_masses,
         random_effect_ranges,
+        exchangeable_ranges,
         random_effect_levels,
         smooth,
     })

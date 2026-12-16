@@ -2794,6 +2794,9 @@ impl MultinomialSavedModel {
                     weighted_gram: information,
                     coeff_range,
                     structural_penalties,
+                    // The saved model does not record which spans are random effects,
+                    // so a term one of them spans is refused, not misjudged.
+                    random_effects: &[],
                     scale: ScoreTestScale::Known { covariance_scale: 1.0 },
                 },
                 working_score,
