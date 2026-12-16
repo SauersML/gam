@@ -1671,10 +1671,9 @@ fn latent_certified_cumulants<const M: usize>(
 /// term list is constructed.
 ///
 /// Extracted so the value-only lift and the order-two lift cannot drift: the
-/// bundle's `max_k` decides which rungs exist AND (through
-/// `log_scaled_a_derivative_tower`) how long the `∂_a` tower is, so two lifts
-/// that computed it differently would evaluate the same base term list on
-/// different data (#2714).
+/// bundle's `max_k` decides which rungs and which `∂_a` derivatives exist, so
+/// two lifts that computed it differently would evaluate the same base term list
+/// on different data (#2714).
 fn latent_kernel_sum_max_k<const K: usize>(
     base_terms: &[LatentKernelPrimaryTerm],
     primary_directions: &[LatentKernelPrimaryDirection; K],
