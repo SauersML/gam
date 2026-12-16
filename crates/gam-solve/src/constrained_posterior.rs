@@ -161,11 +161,6 @@ pub use cone_normalizer::{
     ConeCoordinateMotion, ConeDriftWeight, ConeFirstOrder, ConeNormalizer, ConeNormalizerRefusal,
     ConePairMotion, OrthantLogMass,
 };
-mod smoothing_mixture;
-pub use smoothing_mixture::{
-    ConstrainedMixtureProjectionLaw, DenseNodePrecision, NodePrecision, NodeSolve,
-    NodeTruncation, SmoothingMixture, SmoothingMixtureInputs, drift_root,
-};
 mod cone_laplace;
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
@@ -745,42 +740,9 @@ pub struct ConstrainedPosteriorGeometry {
     /// `None` when no mean was published and on geometry saved before it existed.
     #[serde(default)]
     pub mode_log_likelihood: Option<f64>,
-    /// The smoothing-corrected posterior of this constrained fit: the θ-mixture
-    /// of its node laws (gam#3229, payload v41). The fit's smoothing-corrected
-    /// covariance is this mixture's covariance and a predictor's
-    /// smoothing-corrected law is this mixture, so the two are one object.
-    /// `None` when the fit selected no smoothing coordinate, when its moments
-    /// are not the ambient truncation this mixture is built on, or when the
-    /// correction is absent for a typed reason.
-    #[serde(default)]
-    smoothing_mixture: Option<SmoothingMixture>,
 }
 
 impl ConstrainedPosteriorGeometry {
-    /// The smoothing-corrected θ-mixture this fit publishes, if any (gam#3229).
-    pub fn smoothing_mixture(&self) -> Option<&SmoothingMixture> {
-        self.smoothing_mixture.as_ref()
-    }
-
-    /// Attach the smoothing-corrected θ-mixture. Only a law with ambient moments
-    /// has one: a declined or boundary-mode posterior is not a truncation of an
-    /// ambient Gaussian, so it cannot carry a mixture of such truncations.
-    pub fn set_smoothing_mixture(&mut self, mixture: SmoothingMixture) -> Result<(), String> {
-        if !matches!(
-            self.moment_status,
-            ConstrainedPosteriorMomentStatus::Available
-        ) {
-            return Err(
-                "a smoothing mixture is a mixture of ambient truncations, and this constrained \
-                 posterior has no ambient moments"
-                    .to_string(),
-            );
-        }
-        mixture.validate_for_dimension(self.mode.len())?;
-        self.smoothing_mixture = Some(mixture);
-        Ok(())
-    }
-
     pub fn with_moments(
         constraints: LinearInequalityConstraints,
         mode: Array1<f64>,
@@ -794,7 +756,6 @@ impl ConstrainedPosteriorGeometry {
             correction,
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
         }
     }
 
@@ -810,7 +771,6 @@ impl ConstrainedPosteriorGeometry {
             correction: None,
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
-            smoothing_mixture: None,
         }
     }
 
@@ -833,7 +793,6 @@ impl ConstrainedPosteriorGeometry {
                 approximation,
             },
             mode_log_likelihood: None,
-            smoothing_mixture: None,
         }
     }
 
@@ -910,6 +869,33 @@ impl ConstrainedPosteriorGeometry {
             .correction()?
             .map(|correction| correction.posterior_mean(center))
             .unwrap_or_else(|| center.clone()))
+    }
+
+    /// This posterior at another ambient covariance: `N(ĉ, ambient)` restricted to the same
+    /// constraints. A constrained fit's smoothing-corrected law is the one at `Σ + J·V_ρ·Jᵀ`,
+    /// so a constraint too far away to matter leaves the correction of an unconstrained fit.
+    ///
+    /// The truncation is rebuilt at `ambient`, with its own lift and orthant moments, because a
+    /// lift derived from another covariance is not a projector for this one (#2705).
+    pub fn at_ambient_covariance(&self, ambient: &Array2<f64>) -> Result<Self, String> {
+        let center = self.unconstrained_center()?.clone();
+        let correction =
+            constrained_posterior_correction_from_covariance(ambient, &center, &self.constraints)?;
+        Ok(Self::with_moments(
+            self.constraints.clone(),
+            self.mode.clone(),
+            center,
+            correction,
+        ))
+    }
+
+    /// The covariance of [`Self::at_ambient_covariance`], as a sum of Grams, whose diagonal
+    /// cannot cancel below zero on a coordinate the constraints pin (#2705).
+    pub fn truncated_covariance_at(&self, ambient: &Array2<f64>) -> Result<Array2<f64>, String> {
+        match self.at_ambient_covariance(ambient)?.correction {
+            Some(correction) => correction.truncated_covariance_psd(ambient, &self.constraints),
+            None => Ok(ambient.clone()),
+        }
     }
 
     pub fn validate_for_dimension(&self, dimension: usize) -> Result<(), String> {
@@ -1048,18 +1034,6 @@ impl ConstrainedPosteriorGeometry {
                     correction.normal_upper_limits
                 ));
             }
-        }
-        if let Some(mixture) = self.smoothing_mixture.as_ref() {
-            if !matches!(
-                self.moment_status,
-                ConstrainedPosteriorMomentStatus::Available
-            ) {
-                return Err(
-                    "a constrained posterior without ambient moments carries a smoothing mixture"
-                        .to_string(),
-                );
-            }
-            mixture.validate_for_dimension(dimension)?;
         }
         Ok(())
     }
@@ -4537,7 +4511,6 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
         };
         let (lower, upper) = constrained_projection_equal_tailed_interval(
             &covariance,
@@ -4594,8 +4567,7 @@ mod tests {
                 correction: Some(correction),
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
-                smoothing_mixture: None,
-            };
+                };
             let (lower, upper) = constrained_projection_equal_tailed_interval(
                 &covariance,
                 &geometry,
@@ -4679,7 +4651,6 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
         };
         let contrasts = array![
             [1.0, 0.0, 0.0],
@@ -6088,7 +6059,6 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
-            smoothing_mixture: None,
         };
         let (low, high) = constrained_projection_equal_tailed_interval(
             &covariance,

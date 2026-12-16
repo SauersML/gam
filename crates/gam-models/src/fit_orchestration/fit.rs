@@ -2661,27 +2661,6 @@ fn survival_bound_truncated_posterior(
     Ok(Some(geometry))
 }
 
-/// `N(β_unc, Σ)` restricted to the fit's cone, for the ambient covariance `Σ`
-/// of one covariance definition (conditional `Vb` or corrected `Vp`). The
-/// truncation is rebuilt AT `Σ` — its own lift `ΣAᵀW⁻¹` and orthant moments at
-/// `W = AΣAᵀ` — because a lift derived from another covariance is not a
-/// projector for this one; it is assembled in the sum-of-Grams form whose
-/// diagonal cannot cancel below zero (#2705).
-fn survival_truncated_covariance(
-    geometry: &gam_solve::constrained_posterior::ConstrainedPosteriorGeometry,
-    ambient: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    let center = geometry.unconstrained_center()?;
-    match gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
-        ambient,
-        center,
-        &geometry.constraints,
-    )? {
-        Some(correction) => correction.truncated_covariance_psd(ambient, &geometry.constraints),
-        None => Ok(ambient.clone()),
-    }
-}
-
 fn survival_unified_fit_result(
     beta: Array1<f64>,
     lambdas: Array1<f64>,
@@ -2817,7 +2796,7 @@ fn survival_unified_fit_result(
     // itself. Its mean — not the mode — is what the fit publishes, and its
     // covariance is the truncated one. With no cone row within reach of the
     // ambient law the truncation is invisible and nothing changes.
-    let mut constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
+    let constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
         (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
             ambient,
             &beta,
@@ -2829,7 +2808,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match (constrained_posterior.as_ref(), ambient_conditional.as_ref())
     {
-        (Some(geometry), Some(ambient)) => Some(survival_truncated_covariance(geometry, ambient)?),
+        (Some(geometry), Some(ambient)) => Some(geometry.truncated_covariance_at(ambient)?),
         _ => ambient_conditional.clone(),
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
@@ -2878,30 +2857,23 @@ fn survival_unified_fit_result(
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
     let mut smoothing_correction_absence = None;
     let mut smoothing_corrected = None;
-    if let (false, Some(v_cond)) = (lambda_is_fixed, ambient_conditional.as_ref()) {
+    if let (false, Some(ambient)) = (lambda_is_fixed, ambient_conditional.as_ref()) {
         match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
             (Some(outer_hessian), Some(certificate)) => {
                 let mut excluded = certificate.lambdas_railed.clone();
                 excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
-                let drifts: Vec<Array2<f64>> = penalty_blocks
-                    .iter()
-                    .zip(&lambdas)
-                    .map(|(block, &lambda)| {
-                        let mut drift = Array2::<f64>::zeros((beta.len(), beta.len()));
-                        drift
-                            .slice_mut(s![block.range.clone(), block.range.clone()])
-                            .scaled_add(lambda, &block.matrix);
-                        drift
-                    })
-                    .collect();
+                let mut scores = Array2::<f64>::zeros((beta.len(), lambdas.len()));
+                for (coordinate, block) in penalty_blocks.iter().enumerate() {
+                    let score = block.matrix.dot(&beta.slice(s![block.range.clone()]));
+                    scores
+                        .slice_mut(s![block.range.clone(), coordinate])
+                        .scaled_add(lambdas[coordinate], &score);
+                }
                 match gam_custom_family::smoothing_correction(
                     gam_custom_family::CertifiedPosterior {
-                        v_cond,
-                        precision: penalized_hessian.as_array(),
-                        mode: &beta,
-                        constrained: constrained_posterior.as_mut(),
-                        drifts: &drifts,
-                        psi_scores: None,
+                        ambient,
+                        constrained: constrained_posterior.as_ref(),
+                        scores: &scores,
                         outer_hessian,
                         outer_gradient: outer_gradient.as_ref().unwrap_or(&Array1::zeros(0)),
                         excluded_outer: &excluded,

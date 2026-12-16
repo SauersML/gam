@@ -87,7 +87,7 @@ fn certified_smoothing_correction(
     specs: &[ParameterBlockSpec],
     inner: &BlockwiseInnerResult,
     v_cond: &Array2<f64>,
-    geometry: &mut FitGeometry,
+    geometry: &FitGeometry,
 ) -> Result<
     Result<SmoothingCorrection, gam_solve::model_types::SmoothingCorrectionAbsence>,
     CustomFamilyError,
@@ -190,7 +190,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
             (Some(v_cond), Some(outer))
                 if outer.coordinates.rho.len() + outer.coordinates.psi_dimension > 0 =>
             {
-                match certified_smoothing_correction(outer, specs, &inner, v_cond, &mut geometry)? {
+                match certified_smoothing_correction(outer, specs, &inner, v_cond, &geometry)? {
                     Ok(correction) => (
                         Some(SmoothingCorrection {
                             first_order: canonical.gauge.lift_covariance(&correction.first_order),
