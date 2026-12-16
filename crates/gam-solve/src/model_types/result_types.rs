@@ -2020,6 +2020,12 @@ pub struct FitOptions {
     pub start_log_strengths: Option<Vec<f64>>,
 }
 
+/// The move of a curve below which two fits are the same fit: a share of the
+/// mean posterior variance of the curve. A fit that stays short of another by
+/// this move adds it to its mean squared error: `√1.02 − 1 = 1 %` in root mean
+/// square, and `1.96·φ(1.96)·0.02 = 0.23` points of a 95 % interval's coverage.
+pub const NEGLIGIBLE_MOVE: f64 = 0.02;
+
 impl Default for FitOptions {
     fn default() -> Self {
         Self {

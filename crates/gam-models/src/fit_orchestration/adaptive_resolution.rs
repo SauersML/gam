@@ -3,6 +3,7 @@
 use super::*;
 use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
 use gam_problem::FailureCategory;
+use gam_solve::model_types::NEGLIGIBLE_MOVE;
 use gam_terms::smooth::AdaptiveResolution;
 
 /// Grow every formula-default smooth basis while the converged fits' own
@@ -240,14 +241,6 @@ fn certified_refinement(
     }
     Ok(None)
 }
-
-/// The move of a term at which a larger basis is the same fit, as a share of
-/// the mean posterior variance the larger fit gives the term. The larger fit's
-/// error averages to zero given the data, and the move is a function of the
-/// data, so keeping the smaller basis adds the move to the mean squared error:
-/// `√1.02 − 1 = 1 %` in root mean square, and `1.96·φ(1.96)·0.02 = 0.23` points
-/// of a 95 % interval's coverage.
-const NEGLIGIBLE_MOVE: f64 = 0.02;
 
 /// How far smooth term `term` moves from `current` to `candidate`, as a share of
 /// its mean posterior variance: `Σᵢ wᵢ (f_candidate,i − f_current,i)² / (φ̂·edf)`,

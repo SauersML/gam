@@ -1472,9 +1472,19 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
         let before = solves();
+        let optimum = crate::rho_optimizer::OuterResult::new(
+            rho.clone(),
+            0.0,
+            0,
+            true,
+            crate::rho_optimizer::OuterPlan {
+                solver: crate::rho_optimizer::Solver::Arc,
+                hessian_source: crate::rho_optimizer::HessianSource::Analytic,
+            },
+        );
         assert!(
             !state
-                .decide_block_correction_admission(&rho, None)
+                .decide_block_correction_admission(&rho, &optimum)
                 .expect("decision"),
             "the correction never applies to a Gaussian-identity fit"
         );
@@ -6263,7 +6273,8 @@ pub(crate) enum BlockCorrectionDecision {
     DeferredToOptimum,
     /// The next evaluation, at the search's certified optimum, decides.
     DecidingAtOptimum,
-    /// The verdict declined at the certified optimum: zero for the fit.
+    /// The skewness did not engage at the certified optimum, or the correction
+    /// moves the curve negligibly there: zero for the fit.
     DeclinedAtOptimum,
     /// Admitted at the certified optimum and latched.
     AdmittedAtOptimum,
