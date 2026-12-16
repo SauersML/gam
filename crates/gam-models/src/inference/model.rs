@@ -56,8 +56,11 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-/// Since 43 a file states each fact once, and an unknown field is refused. Since 44 a constrained
-/// fit stores one smoothing-corrected covariance in place of a mixture of truncated laws.
+/// Since 42 a file states each fact once, and an unknown field is refused. 43
+/// records where the posterior of a curved-link fit is centred
+/// (`FitArtifacts::posterior_center`) and no longer stores `rho_posterior`. 44
+/// stores one smoothing-corrected covariance of a constrained fit in place of a
+/// mixture of truncated laws.
 pub const MODEL_PAYLOAD_VERSION: u32 = 44;
 
 /// Exact topology required to replay a saved survival location-scale fit.
