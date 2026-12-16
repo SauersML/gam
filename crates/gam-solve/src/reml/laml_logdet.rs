@@ -1044,6 +1044,127 @@ mod tests {
         }
     }
 
+    /// A mode the assembled spectrum cannot resolve but the root can is a mode, not
+    /// a fold: one penalty at `λ = 6.2e11` puts the assembled band `p·ε·‖H‖₂` at
+    /// 8.2e-4, above the data curvature 5e-5 of a direction that penalty does not
+    /// touch, while the root resolves it to `2·band/√5e-5 ≈ 4e-7` relative. The
+    /// forward error reported for `log|H|` is the root's too: the assembled one is
+    /// about 16 here, which would leave the outer certificate no resolvable value.
+    #[test]
+    fn a_mode_only_the_root_resolves_is_not_a_fold() {
+        use super::super::reml_outer_engine::{
+            HessianFactorization, InvertedSpan, grade_inner_mode_fold,
+        };
+        let p = 6usize;
+        let q = dense_orthogonal(p);
+        let d_pen = [1.0_f64, 0.7, 0.44];
+        let d_data = [105.0_f64, 15.5, 8.1, 3.3, 1.03, 5.0e-5];
+        let lambda = 6.193e11_f64;
+        let h = rotated_diagonal(&q, &d_data) + rotated_diagonal(&q, &d_pen).mapv(|v| v * lambda);
+        let design = gam_linalg::matrix::DesignMatrix::from(scaled_mode_rows(&q, &d_data));
+        let weights = Array1::<f64>::ones(p);
+        let penalty = CanonicalPenalty::from_dense_root(scaled_mode_rows(&q, &d_pen), p);
+        let root = root_scale_hessian_operator(
+            &HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: std::slice::from_ref(&penalty),
+                lambdas: &[lambda],
+                data_root: None,
+            },
+            &h,
+            None,
+        )
+        .expect("the root reproduces H and resolves every mode");
+        let grade = |span: Option<InvertedSpan>| {
+            grade_inner_mode_fold(&span.expect("a dense operator names its span"), 1.0, None)
+                .expect("a non-empty span is graded")
+        };
+        let resolved = grade(InvertedSpan::from_dense_spectral(&root));
+        assert!(resolved.is_valid(), "{resolved}");
+        assert!((resolved.sigma / 5.0e-5 - 1.0).abs() < 1.0e-6, "{resolved}");
+        let (values, vectors) = h.eigh(Side::Lower).expect("a finite symmetric matrix decomposes");
+        let assembled = grade(Some(InvertedSpan::from_eigenpairs(vectors, values.to_vec())));
+        assert!(!assembled.is_valid(), "{assembled}");
+        let exact: f64 = (0..p)
+            .map(|i| (d_data[i] + lambda * d_pen.get(i).copied().unwrap_or(0.0)).ln())
+            .sum();
+        let bound = root.logdet_forward_error().expect("a root derives its error");
+        assert!((root.logdet() - exact).abs() <= bound, "{} vs {exact}: {bound}", root.logdet());
+        assert!(bound < 1.0e-6, "{bound}");
+    }
+
+    /// The ρ-Hessian of `log|H|` at `λ = 1.2e15`, beside data modes no penalty reaches.
+    /// `H` and both penalties share one eigenbasis, so with `h_i = g_i + Σ_k λ_k d_ki`
+    /// the diagonal is `Σ_i λ_k d_ki (h_i − λ_k d_ki)/h_i²` and the cross term is
+    /// `−Σ_i λ_k d_ki λ_l d_li/h_i²`. Read off the eigenvectors and the squared penalty
+    /// block, the first penalty's diagonal is rounding noise over a soft mode's `σ²`: a
+    /// Gaussian fit of 10⁵ rows returned `-5.96e4` for it and its search could not move.
+    #[test]
+    fn a_root_priced_logdet_hessian_is_exact_at_a_railed_penalty() {
+        use super::super::reml_outer_engine::{BlockRootDrift, EigenbasisDrift};
+        let p = 6usize;
+        let q = dense_orthogonal(p);
+        let d_data = [105.0_f64, 15.5, 8.1, 3.3, 1.03, 5.0e-3];
+        let d_pen: [&[f64]; 2] = [&[1.0, 0.7], &[0.3, 0.0, 0.44]];
+        let lambdas = [1.2e15_f64, 2.5];
+        let mut h = rotated_diagonal(&q, &d_data);
+        for (d, lambda) in d_pen.iter().zip(lambdas) {
+            h += &rotated_diagonal(&q, d).mapv(|v| v * lambda);
+        }
+        let penalties: Vec<CanonicalPenalty> = d_pen
+            .iter()
+            .map(|d| CanonicalPenalty::from_dense_root(scaled_mode_rows(&q, d), p))
+            .collect();
+        let design = gam_linalg::matrix::DesignMatrix::from(scaled_mode_rows(&q, &d_data));
+        let weights = Array1::<f64>::ones(p);
+        let operator = root_scale_hessian_operator(
+            &HessianRootInputs {
+                design: &design,
+                weights: weights.view(),
+                penalties: &penalties,
+                lambdas: &lambdas,
+                data_root: None,
+            },
+            &h,
+            None,
+        )
+        .expect("the root reproduces H and resolves every mode");
+        let weight = |k: usize, i: usize| lambdas[k] * d_pen[k].get(i).copied().unwrap_or(0.0);
+        let curvature = |i: usize| d_data[i] + weight(0, i) + weight(1, i);
+        // What the root's SVD resolves of its softest mode, the largest relative error it
+        // can leave in a singular vector's row.
+        let softest = operator.raw_spectrum().iter().copied().fold(f64::INFINITY, f64::min);
+        let resolution = operator.root.as_ref().expect("priced from a root").band / softest.sqrt();
+        let assert_close = |what: &str, got: f64, exact: f64| {
+            assert!(
+                (got - exact).abs() <= resolution * exact.abs(),
+                "{what}: {got:.9e} against {exact:.9e} at relative resolution {resolution:.1e}"
+            );
+        };
+        let root = |k: usize| BlockRootDrift {
+            root: penalties[k].root.view(),
+            start: 0,
+            end: p,
+            scale: lambdas[k],
+        };
+        for k in 0..2 {
+            let rest = |i: usize| d_data[i] + weight(1 - k, i);
+            let exact: f64 = (0..p).map(|i| weight(k, i) * rest(i) / curvature(i).powi(2)).sum();
+            let diagonal = operator.fused_logdet_hessian_diagonal_block(k, &root(k));
+            assert_close("diagonal", diagonal, exact);
+        }
+        let drift = |k: usize| EigenbasisDrift::Root {
+            penalty: Some(k),
+            root: root(k),
+        };
+        let cross = operator.trace_logdet_hessian_crosses(vec![drift(0), drift(1)])[[0, 1]];
+        let exact = -(0..p)
+            .map(|i| weight(0, i) * weight(1, i) / curvature(i).powi(2))
+            .sum::<f64>();
+        assert_close("cross", cross, exact);
+    }
+
     /// gam#2735. A root whose smallest singular value is inside its own rounding
     /// band cannot call `H` positive definite, so it must decline rather than
     /// price that roundoff as `2·log σ`. Here the sixth mode carries neither data

@@ -4275,6 +4275,20 @@ impl HyperDesignDerivative {
         }
     }
 
+    /// The rows this derivative can be nonzero in.
+    pub(crate) fn row_support(&self) -> Range<usize> {
+        match &self.storage {
+            DerivativeMatrixStorage::Zero(_) => 0..0,
+            DerivativeMatrixStorage::LatentCoord(backend) => {
+                let (row, _) = backend.derivative.row(backend.coordinate);
+                row..row + 1
+            }
+            DerivativeMatrixStorage::Dense(_)
+            | DerivativeMatrixStorage::Embedded(_)
+            | DerivativeMatrixStorage::Implicit(_) => 0..self.nrows(),
+        }
+    }
+
     /// `X_τ[rows, ·] · factor`. Stored values multiply directly, and an implicit
     /// derivative forms its rows one chunk at a time from the term's radial jets.
     pub(crate) fn dense_rows_times(

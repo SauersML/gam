@@ -308,28 +308,40 @@ impl HyperOperator for CompositeHyperOperator {
 
 pub(crate) use gam_runtime::resource::byte_balanced_row_chunk;
 
-/// Stream `X · F` in byte-balanced row chunks, handing each chunk's design
+/// `rows` in byte-balanced chunks, for matrices that have `width` columns together.
+fn row_chunks(
+    rows: std::ops::Range<usize>,
+    width: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let size = byte_balanced_row_chunk(width, rows.len());
+    let end = rows.end;
+    rows.step_by(size).map(move |start| start..(start + size).min(end))
+}
+
+/// The product of every row of `a` with the same row of `b`.
+fn row_dots(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Array1<f64> {
+    ndarray::Zip::from(a.rows()).and(b.rows()).map_collect(|a, b| a.dot(&b))
+}
+
+/// Stream `(X · F)[rows, ·]` in byte-balanced row chunks, handing each chunk's design
 /// rows, `X_c F` and first row index to `visit`.
 fn for_each_projected_row_chunk(
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
+    rows: std::ops::Range<usize>,
     mut visit: impl FnMut(Array2<f64>, Array2<f64>, usize),
 ) {
-    let n_obs = x_design.nrows();
-    let chunk_rows = byte_balanced_row_chunk(factor.nrows() + factor.ncols(), n_obs);
-    let mut start = 0usize;
-    while start < n_obs {
-        let end = (start + chunk_rows).min(n_obs);
+    for chunk in row_chunks(rows, factor.nrows() + factor.ncols()) {
+        let start = chunk.start;
         let rows = x_design
-            .try_row_chunk(start..end)
-            // SAFETY: `start..end` is a sub-range of `0..x_design.nrows()`;
+            .try_row_chunk(chunk)
+            // SAFETY: the chunk is a sub-range of `0..x_design.nrows()`;
             // a failure means the design broke its row-chunk contract.
             .unwrap_or_else(|err| {
                 reml_contract_panic(format!("Hessian-drift row chunk failed: {err}"))
             });
         let xf = gam_linalg::faer_ndarray::fast_ab(&rows, factor);
         visit(rows, xf, start);
-        start = end;
     }
 }
 
@@ -346,7 +358,7 @@ fn shared_projection(
     let cache = cache.filter(|_| bytes <= limit)?;
     Some(cache.get_or_insert_with(design_product_key("XF", x_design, factor), || {
         let mut xf = Array2::<f64>::zeros(shape);
-        for_each_projected_row_chunk(x_design, factor, |_, chunk, start| {
+        for_each_projected_row_chunk(x_design, factor, 0..shape.0, |_, chunk, start| {
             xf.slice_mut(ndarray::s![start..start + chunk.nrows(), ..])
                 .assign(&chunk);
         });
@@ -354,23 +366,22 @@ fn shared_projection(
     }))
 }
 
-/// Visit `X · F` one row chunk at a time, through [`shared_projection`] where it is kept.
+/// Visit `(X · F)[rows, ·]` one row chunk at a time, through [`shared_projection`] where it is
+/// kept.
 fn for_each_shared_projected_row_chunk(
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
     cache: Option<&ProjectedFactorCache>,
+    rows: std::ops::Range<usize>,
     mut visit: impl FnMut(std::ops::Range<usize>, ArrayView2<'_, f64>),
 ) {
     let Some(xf) = shared_projection(x_design, factor, cache) else {
-        for_each_projected_row_chunk(x_design, factor, |_, xf, start| {
+        for_each_projected_row_chunk(x_design, factor, rows, |_, xf, start| {
             visit(start..start + xf.nrows(), xf.view());
         });
         return;
     };
-    let n_obs = xf.nrows();
-    let chunk_rows = byte_balanced_row_chunk(factor.nrows() + factor.ncols(), n_obs);
-    for start in (0..n_obs).step_by(chunk_rows) {
-        let rows = start..(start + chunk_rows).min(n_obs);
+    for rows in row_chunks(rows, factor.nrows() + factor.ncols()) {
         visit(rows.clone(), xf.slice(ndarray::s![rows, ..]));
     }
 }
@@ -489,7 +500,7 @@ impl HyperOperator for DesignDriftOperator {
             |dense| dense.dot(factor),
         );
         if let Some(c) = self.curvature.as_ref() {
-            for_each_projected_row_chunk(&self.x, factor, |rows, xf, start| {
+            for_each_projected_row_chunk(&self.x, factor, 0..self.x.nrows(), |rows, xf, start| {
                 let mut weighted = Array2::<f64>::zeros(xf.raw_dim());
                 let c = c.slice(ndarray::s![start..start + xf.nrows()]);
                 add_weighted_rows(&mut weighted, 1.0, c, xf.view());
@@ -554,7 +565,7 @@ impl DesignDriftOperator {
         mut visit: impl FnMut(std::ops::Range<usize>, &[Array2<f64>], ArrayView2<'_, f64>),
     ) {
         assert_eq!(factor.nrows(), self.dim());
-        for_each_shared_projected_row_chunk(&self.x, factor, cache, |rows, xf| {
+        for_each_shared_projected_row_chunk(&self.x, factor, cache, 0..self.x.nrows(), |rows, xf| {
             let moved: Vec<Array2<f64>> = self
                 .moved
                 .iter()
@@ -564,65 +575,66 @@ impl DesignDriftOperator {
         });
     }
 
-    /// For every row `i`: `⟨(D_kF)_i, (XF)_i⟩` by `k`, then `‖(XF)_i‖²`, and for a pair
-    /// `⟨(D_aF)_i, (D_bF)_i⟩`.
-    fn row_products(
-        &self,
-        factor: &Array2<f64>,
-        cache: Option<&ProjectedFactorCache>,
-    ) -> Array2<f64> {
-        let energy = self.moved.len();
-        if self.moved.is_empty()
-            && let Some(energies) = self.x.structured_row_energy(factor.view())
-        {
-            return energies.insert_axis(ndarray::Axis(1));
+    /// `‖(XF)_i‖²` for every row `i`.
+    fn row_energies(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> Array1<f64> {
+        if let Some(energies) = self.x.structured_row_energy(factor.view()) {
+            return energies;
         }
-        let columns = energy + 1 + usize::from(self.cross.is_some());
-        let mut products = Array2::<f64>::zeros((self.x.nrows(), columns));
-        self.for_each_projected_chunk(factor, cache, |rows, moved, xf| {
-            let mut chunk = products.slice_mut(ndarray::s![rows, ..]);
-            for (local, mut out) in chunk.rows_mut().into_iter().enumerate() {
-                let xf_row = xf.row(local);
-                for (k, values) in moved.iter().enumerate() {
-                    out[k] = values.row(local).dot(&xf_row);
-                }
-                out[energy] = xf_row.dot(&xf_row);
-                if let Some((a, b, _)) = self.cross.as_ref() {
-                    out[energy + 1] = moved[*a].row(local).dot(&moved[*b].row(local));
-                }
-            }
+        let mut energies = Array1::<f64>::zeros(self.x.nrows());
+        for_each_shared_projected_row_chunk(&self.x, factor, cache, 0..self.x.nrows(), |rows, xf| {
+            energies.slice_mut(ndarray::s![rows]).assign(&row_dots(xf, xf));
         });
-        products
+        energies
     }
 
-    /// `tr(FᵀBF)`, a contraction of the weights with [`Self::row_products`].
+    /// `tr(FᵀBF)`, a contraction of the weights with row products that do not depend on them.
     ///
-    /// The products do not depend on the weights. Every coordinate of the outer Hessian moves the
-    /// drift of a `D_k` along its own mode response, and all those traces, with the first-order
-    /// one, share a single pass over the rows. The products of a pair are read once and not kept.
+    /// The energies serve every coordinate. `⟨(D_kF)_i, (XF)_i⟩` serves every drift with `D_k`: the
+    /// first-order one, its motion along each mode response, and the pairs of its coordinate. A
+    /// `D_k` is read in its own rows alone, which for a coordinate of one point is one row.
     fn trace_over_rows(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> f64 {
+        assert_eq!(factor.nrows(), self.dim());
         // `XF` is worth keeping only where a `D_k` reads it again.
         let shared = cache.filter(|_| !self.moved.is_empty());
-        let products = match cache.filter(|_| self.cross.is_none()) {
-            Some(cache) => {
-                let tokens: Vec<u64> =
-                    self.moved.iter().map(|(derivative, _)| derivative.token()).collect();
-                let key = design_product_key(("row products", tokens), &self.x, factor);
-                cache.get_or_insert_with(key, || self.row_products(factor, shared))
+        let kept = |product: (&str, u64), form: &dyn Fn() -> Array1<f64>| {
+            let form = || form().insert_axis(ndarray::Axis(1));
+            match cache {
+                Some(cache) => {
+                    cache.get_or_insert_with(design_product_key(product, &self.x, factor), form)
+                }
+                None => Arc::new(form()),
             }
-            None => Arc::new(self.row_products(factor, shared)),
         };
-        let energy = self.moved.len();
         let mut trace =
             self.dense.as_ref().map_or(0.0, |dense| dense_trace_projected_factor(dense, factor));
-        for (k, (_, w)) in self.moved.iter().enumerate() {
-            trace += w.as_ref().map_or(0.0, |w| 2.0 * w.dot(&products.column(k)));
-        }
         if let Some(c) = self.curvature.as_ref() {
-            trace += c.dot(&products.column(energy));
+            let energies = kept(("row energies", 0), &|| self.row_energies(factor, shared));
+            trace += c.dot(&energies.column(0));
         }
-        if let Some((_, _, w)) = self.cross.as_ref() {
-            trace += 2.0 * w.dot(&products.column(energy + 1));
+        for (derivative, w) in &self.moved {
+            let Some(w) = w else { continue };
+            let own = derivative.row_support();
+            let products = kept(("moved rows", derivative.token()), &|| {
+                let mut products = Array1::<f64>::zeros(own.len());
+                for_each_shared_projected_row_chunk(&self.x, factor, shared, own.clone(), |rows, xf| {
+                    let moved = derivative.dense_rows_times(rows.clone(), factor);
+                    products
+                        .slice_mut(ndarray::s![rows.start - own.start..rows.end - own.start])
+                        .assign(&row_dots(moved.view(), xf));
+                });
+                products
+            });
+            trace += 2.0 * w.slice(ndarray::s![own.clone()]).dot(&products.column(0));
+        }
+        if let Some((a, b, w)) = self.cross.as_ref() {
+            let (a, b) = (&self.moved[*a].0, &self.moved[*b].0);
+            let (left, right) = (a.row_support(), b.row_support());
+            let both = left.start.max(right.start)..left.end.min(right.end);
+            for rows in row_chunks(both, factor.nrows() + factor.ncols()) {
+                let left = a.dense_rows_times(rows.clone(), factor);
+                let right = b.dense_rows_times(rows.clone(), factor);
+                trace += 2.0 * w.slice(ndarray::s![rows]).dot(&row_dots(left.view(), right.view()));
+            }
         }
         trace
     }
@@ -639,7 +651,7 @@ impl DesignDriftOperator {
         if let Some(xf) = shared_projection(&self.x, factor, cache) {
             return gam_linalg::faer_ndarray::fast_xt_diag_x(&*xf, &**c);
         }
-        for_each_projected_row_chunk(&self.x, factor, |_, xf, start| {
+        for_each_projected_row_chunk(&self.x, factor, 0..self.x.nrows(), |_, xf, start| {
             let c = c.slice(ndarray::s![start..start + xf.nrows()]);
             gram += &gam_linalg::faer_ndarray::fast_xt_diag_x(&xf, &c);
         });
