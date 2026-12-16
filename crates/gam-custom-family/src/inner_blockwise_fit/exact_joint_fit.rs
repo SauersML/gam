@@ -642,8 +642,9 @@ fn stalled_reason(
 ///
 /// The solve gives up when the cycles left cannot reach a mode at the rate its
 /// distance to the certificate contracts, or when no step is accepted down to the
-/// smallest radius. Where the curvature is indefinite that distance says nothing,
-/// and a falling `F` is the progress.
+/// smallest radius. That distance contracts only on the way into one basin. Over a
+/// window with an indefinite model in it, the solve may have left one basin for
+/// another, so there a falling `F` is the progress (gam#4592).
 pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
@@ -690,7 +691,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut best_residual_cycle = 0usize;
     let mut step_inf = f64::INFINITY;
     let mut last_step: Option<AcceptedStep> = None;
-    let mut window = std::collections::VecDeque::<([f64; 3], f64)>::with_capacity(RATE_WINDOW + 1);
+    // The readings, the objective and whether the model was convex, of each cycle.
+    let mut window =
+        std::collections::VecDeque::<([f64; 3], f64, bool)>::with_capacity(RATE_WINDOW + 1);
     let mut window_reads_decrements = false;
     let mut terminal: Option<gam_problem::InnerConvergenceTerminalState> = None;
     let mut reason = Reason::CycleBudget;
@@ -970,14 +973,15 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         if window.len() > RATE_WINDOW {
             window.pop_front();
         }
-        window.push_back((reading, objective));
+        window.push_back((reading, objective, convex));
         if window.len() > RATE_WINDOW
-            && let Some((oldest, oldest_objective)) = window.front()
+            && let Some((oldest, oldest_objective, _)) = window.front()
             && let Some(step) = last_step.as_ref()
         {
             let remaining_cycles = inner_max_cycles - cycle;
             let falling = oldest_objective - objective > resolution.measured();
-            if !(falling && !convex)
+            let one_basin = window.iter().all(|&(_, _, convex)| convex);
+            if (one_basin || !falling)
                 && contracts_too_slowly(oldest, &reading, &targets, remaining_cycles)
             {
                 let ray = descending_ray_reading(

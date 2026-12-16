@@ -5157,6 +5157,59 @@ pub(crate) fn a_radius_left_by_refusals_does_not_certify_a_saddle() {
     assert!((x.abs() - 1.0).abs() <= 1.0e-4, "the solve ended at x={x}");
 }
 
+/// `F' = −gap − x²/2 + x³/(6a)` had a mode at 0 until the gap opened, and has its only one near
+/// `3a`. From -1 the residual first contracts toward the vanished mode for a dozen cycles, then
+/// the walk crosses negative curvature up to `2a` and arrives in the basin of the mode with a
+/// residual far above the first ones. That is no stall: the mode is a few Newton steps away.
+#[test]
+fn a_walk_past_a_vanished_mode_reaches_the_other_one_4592() {
+    #[derive(Clone)]
+    struct VanishedMode {
+        gap: f64,
+        a: f64,
+    }
+
+    impl CustomFamily for VanishedMode {
+        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+            let Self { gap, a } = *self;
+            let x = states[0].beta[0];
+            Ok(FamilyEvaluation {
+                log_likelihood: gap * x + x.powi(3) / 6.0 - x.powi(4) / (24.0 * a),
+                blockworking_sets: vec![exact_newton_block(
+                    array![gap + x * x / 2.0 - x.powi(3) / (6.0 * a)],
+                    array![[x * x / (2.0 * a) - x]],
+                )],
+            })
+        }
+
+        fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+            true
+        }
+    }
+
+    for (gap, a) in [(1.0e-6, 10.0), (1.0e-8, 10.0), (1.0e-6, 100.0), (1.0e-8, 100.0)] {
+        let result = inner_blockwise_fit(
+            &VanishedMode { gap, a },
+            &[ParameterBlockSpec {
+                initial_beta: Some(array![-1.0]),
+                ..spec_from_dense("x", array![[1.0]])
+            }],
+            &[Array1::zeros(0)],
+            &BlockwiseFitOptions::default(),
+            None,
+        )
+        .expect("the solve returns the point it stopped at");
+        let x = result.block_states[0].beta[0];
+        assert!(
+            result.converged,
+            "gap {gap:e}, a {a}: stopped at x={x}: {:?}",
+            result.terminal_convergence_state
+        );
+        assert!((x - 3.0 * a).abs() <= 1.0e-5 * a, "gap {gap:e}, a {a}: the mode is at x={x}");
+        assert!(result.cycles > 16, "the walk must outlast one window of the rate");
+    }
+}
+
 /// The solve stopped on the fixture's saddle `(target, 0)`, says so, and does not
 /// call it a mode.
 fn assert_refused_as_saddle(family: &OneStepReturnedSaddleFamily, result: &BlockwiseInnerResult) {
