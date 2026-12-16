@@ -10,10 +10,9 @@
 //!   * `evaluate_externalcost` — V(ρ).
 //!   * `evaluate_externalgradient`      — ∇V(ρ) (analytic).
 //!
-//! The outer Hessian ∇²V and the IFT predictor `predict_warm_start_beta_
-//! ift_with_outcome` are NOT exposed via the integration-test boundary
-//! (`pub(crate)` only). See the module-level NOTE blocks on the Hessian
-//! and IFT tests for the workaround and the limitation.
+//! The outer Hessian ∇²V is NOT exposed via the integration-test boundary
+//! (`pub(crate)` only). See the module-level NOTE block on the Hessian
+//! tests for the workaround and the limitation.
 
 use gam::estimate::{ExternalOptimOptions, evaluate_externalcost, evaluate_externalgradient};
 use gam::smooth::BlockwisePenalty;

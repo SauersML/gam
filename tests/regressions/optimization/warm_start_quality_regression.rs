@@ -7,10 +7,9 @@
 //! invariant down with two integration tests:
 //!
 //! 1. `warm_start_with_nearby_rho_seed_converges_to_cold_beta` — seeds the
-//!    new fit with β from a NEARBY ρ. The IFT predictor / tangent-line
-//!    machinery in production tests this same path on every accepted
-//!    outer iteration; here we confirm the cold-vs-warm ‖Δβ‖ is at
-//!    PIRLS convergence-tolerance level.
+//!    new fit with β from a NEARBY ρ, as every outer iteration starts from
+//!    the last accepted mode; the cold-vs-warm ‖Δβ‖ is at PIRLS
+//!    convergence-tolerance level.
 //! 2. `warm_start_with_far_rho_seed_still_converges_to_cold_beta` — seeds
 //!    with β from a far-away ρ. This exercises the case where the warm
 //!    start is a poor predictor; PIRLS must still recover the true KKT
