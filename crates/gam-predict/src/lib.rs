@@ -1318,7 +1318,7 @@ pub trait PerRowDispersionChannel {
 /// Implemented by each model class (standard, GAMLSS, survival) to provide
 /// a uniform prediction interface. Eliminates the match-dispatch pattern in
 /// main.rs for predict, NUTS, and summary commands.
-pub trait PredictableModel {
+pub trait PredictableModel: Sync {
     /// Response-scale plug-in prediction at the fitted parameter value.
     fn predict_plugin_response(
         &self,
