@@ -545,12 +545,7 @@ pub(crate) fn fit_standard_model_on_design(
     let selected_wiggle_basis = select_binomial_mean_link_wiggle_basis_from_pilot(
         &result.design,
         &result.fit,
-        &WiggleBlockConfig {
-            degree: wiggle.wiggle.degree,
-            num_internal_knots: wiggle.wiggle.num_internal_knots,
-            penalty_order: 2,
-            double_penalty: wiggle.wiggle.double_penalty,
-        },
+        &WiggleBlockConfig::from(&wiggle.wiggle),
         &wiggle.wiggle.penalty_orders,
     )?;
     let wiggle_penalty_metadata = selected_wiggle_basis.penalty_metadata.clone();
@@ -907,12 +902,7 @@ impl LocationScaleWorkflowAdapter for GaussianLocationScaleWorkflow {
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
         let selected_wiggle_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )?;
         fit_gaussian_location_scale_terms_with_selected_wiggle(
@@ -1031,12 +1021,7 @@ impl LocationScaleWorkflowAdapter for BinomialLocationScaleWorkflow {
     ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
         let selected_wiggle_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
             pilot,
-            &WiggleBlockConfig {
-                degree: wiggle_cfg.degree,
-                num_internal_knots: wiggle_cfg.num_internal_knots,
-                penalty_order: 2,
-                double_penalty: wiggle_cfg.double_penalty,
-            },
+            &WiggleBlockConfig::from(wiggle_cfg),
             &wiggle_cfg.penalty_orders,
         )?;
         fit_binomial_location_scale_terms_with_selected_wiggle(
@@ -4263,12 +4248,7 @@ pub(crate) fn fit_survival_location_scale_model(
             let selected_wiggle_basis = select_survival_link_wiggle_basis_from_pilot(
                 &pilot,
                 spec.age_exit.view(),
-                &WiggleBlockConfig {
-                    degree: wiggle.degree,
-                    num_internal_knots: wiggle.num_internal_knots,
-                    penalty_order: 2,
-                    double_penalty: wiggle.double_penalty,
-                },
+                &WiggleBlockConfig::from(&wiggle),
                 &wiggle.penalty_orders,
             )?;
             wiggle_knots = Some(selected_wiggle_basis.knots.clone());

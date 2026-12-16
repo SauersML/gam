@@ -2,6 +2,7 @@ use crate::parameter_block::ParameterBlockInput;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::basis::ispline_function_penalties;
+use gam_terms::inference::formula_dsl::LinkWiggleFormulaSpec;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,19 @@ pub(crate) struct WiggleBlockConfig {
     pub num_internal_knots: usize,
     pub penalty_order: usize,
     pub double_penalty: bool,
+}
+
+/// The basis a `linkwiggle(...)` request builds. The curvature penalty is the
+/// primary one; `penalty_orders` of the request is passed beside this config.
+impl From<&LinkWiggleFormulaSpec> for WiggleBlockConfig {
+    fn from(spec: &LinkWiggleFormulaSpec) -> Self {
+        Self {
+            degree: spec.degree,
+            num_internal_knots: spec.num_internal_knots,
+            penalty_order: 2,
+            double_penalty: spec.double_penalty,
+        }
+    }
 }
 
 /// Semantic identity of one canonical I-spline penalty block.
