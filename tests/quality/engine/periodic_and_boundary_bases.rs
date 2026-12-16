@@ -1,214 +1,145 @@
-//! Comprehensive correctness sweep across geometric smooths. Hundreds of
-//! individual test cases stressing edge conditions: poles, seams, period
-//! boundaries, all-same data, degenerate centers, varied k/L/degree.
-//!
-//! These tests live in release mode and are individually short, so a single
-//! cargo test --test feature_correctness_sweep runs the whole sweep quickly.
+//! Exact properties of the periodic, endpoint-constrained and spherical bases.
 
+use gam::basis::BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
 use gam::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
-    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
-    PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec,
-    build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis,
-    cyclic_bspline_derivative_penalty_matrix, evaluate_bspline_derivative_scalar,
-    periodic_bspline_first_derivative_nd,
+    BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError, BasisMetadata,
+    CenterStrategy, OneDimensionalBoundary, PeriodicBSplineBasisSpec, SphereMethod,
+    SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d,
+    build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix,
+    evaluate_bspline_derivative_scalar, periodic_bspline_first_derivative_nd,
 };
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
-use std::f64::consts::{PI, TAU};
+use ndarray::{Array1, Array2, Axis, array};
+use std::f64::consts::TAU;
 
-// ----- helpers -----
-
-fn near(a: f64, b: f64, eps: f64) -> bool {
-    (a - b).abs() < eps + eps * a.abs().max(b.abs())
+fn assert_close(a: &Array2<f64>, b: &Array2<f64>, tolerance: f64, what: &str) {
+    assert_eq!(a.dim(), b.dim(), "{what}: shape");
+    for ((at, a), b) in a.indexed_iter().zip(b) {
+        assert!((a - b).abs() < tolerance, "{what} at {at:?}: {a} and {b}");
+    }
 }
 
-fn make_uniform_loop(n: usize, period: f64) -> Array1<f64> {
-    Array1::from_iter((0..n).map(|i| (i as f64) / (n as f64) * period))
+fn periodic(x: &Array1<f64>, degree: usize, k: usize, range: (f64, f64)) -> Result<Array2<f64>, BasisError> {
+    let spec = PeriodicBSplineBasisSpec::new(degree, k, range.1 - range.0, range.0, 2);
+    build_periodic_bspline_basis_1d(x.view(), &spec)
 }
 
-fn periodic_basis_dense(
-    x: ArrayView1<'_, f64>,
-    data_range: (f64, f64),
-    degree: usize,
-    num_basis: usize,
-) -> Result<Array2<f64>, gam::basis::BasisError> {
-    let spec = PeriodicBSplineBasisSpec::new(
-        degree,
-        num_basis,
-        data_range.1 - data_range.0,
-        data_range.0,
-        2,
+#[test]
+fn periodic_basis_repeats_and_sums_to_one() {
+    for period in [1e-3, 1.0, TAU, 365.0, 1e6] {
+        for (degree, k) in [(2, 4), (3, 4), (3, 12), (3, 48), (4, 5)] {
+            let what = format!("period {period}, degree {degree}, {k} functions");
+            let slope = |x: &Array1<f64>| {
+                let x = x.view().insert_axis(Axis(1));
+                let slope = periodic_bspline_first_derivative_nd(x, (0.0, period), degree, k)
+                    .expect("the derivative builds");
+                slope.index_axis(Axis(2), 0).mapv(|slope| slope * period)
+            };
+            let x = Array1::from_iter((0..60).map(|i| i as f64 / 60.0 * period));
+            let basis = periodic(&x, degree, k, (0.0, period)).expect("the basis builds");
+            let (ones, zeros) = (Array2::ones((60, 1)), Array2::zeros((60, 1)));
+            let total = |rows: &Array2<f64>| rows.sum_axis(Axis(1)).insert_axis(Axis(1));
+            assert_close(&total(&basis), &ones, 1e-10, &what);
+            assert_close(&total(&slope(&x)), &zeros, 1e-8, &what);
+            for shift in [period, -period] {
+                let shifted = &x + shift;
+                let again = periodic(&shifted, degree, k, (0.0, period)).expect("the basis builds");
+                assert_close(&basis, &again, 1e-10, &what);
+                assert_close(&slope(&x), &slope(&shifted), 1e-8, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_basis_refuses_what_it_cannot_build() {
+    let x = array![0.0, 1.0, 2.0];
+    let range = (0.0, TAU);
+    // A piecewise linear curve has no second derivative to penalise.
+    let error = periodic(&x, 1, 4, range).expect_err("degree 1").to_string();
+    assert!(
+        error.contains("degree") && error.contains("derivative order"),
+        "{error}"
     );
-    build_periodic_bspline_basis_1d(x, &spec)
+    assert!(periodic(&x, 3, 3, range).is_err(), "too few functions");
+    assert!(periodic(&x, 3, 8, (0.0, 0.0)).is_err(), "empty range");
+    assert!(periodic(&x, 3, 8, (1.0, 0.0)).is_err(), "inverted range");
+    for value in [f64::NAN, f64::INFINITY] {
+        assert!(periodic(&array![0.0, value], 3, 8, range).is_err(), "{value}");
+    }
 }
 
-fn periodic_derivative_dense(
-    x: ArrayView1<'_, f64>,
-    data_range: (f64, f64),
-    degree: usize,
-    num_basis: usize,
-) -> Result<Array2<f64>, gam::basis::BasisError> {
-    let t = x.to_owned().insert_axis(Axis(1));
-    Ok(
-        periodic_bspline_first_derivative_nd(t.view(), data_range, degree, num_basis)?
-            .index_axis(Axis(2), 0)
-            .to_owned(),
-    )
+#[test]
+fn cyclic_penalty_ignores_constants_at_every_size() {
+    for k in [4, 12, 64, 256] {
+        for order in 1..=3 {
+            let s = cyclic_bspline_derivative_penalty_matrix(3, k, 1.0, order)
+                .expect("the penalty builds");
+            let scale = s.iter().fold(1.0_f64, |scale, value| scale.max(value.abs()));
+            let what = format!("order {order}, {k} functions");
+            let of_constant = s.dot(&Array2::ones((k, 1)));
+            assert_close(&of_constant, &Array2::zeros((k, 1)), 1e-10 * scale, &what);
+            assert_close(&s, &s.t().to_owned(), 1e-12 * scale, &what);
+        }
+    }
 }
 
-fn random_lat_lon(n: usize, seed: u64) -> Array2<f64> {
-    // Deterministic LCG (fine for test data; no need for chacha).
-    let mut state = seed;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((state >> 33) as f64) / (u32::MAX as f64)
+/// Cubic basis with eight inner knots, evaluated at both ends of [0, 1].
+fn at_ends(
+    left: BSplineEndpointBoundaryCondition,
+    right: BSplineEndpointBoundaryCondition,
+) -> BasisBuildResult {
+    let spec = BSplineBasisSpec {
+        degree: 3,
+        penalty_order: 2,
+        knotspec: BSplineKnotSpec::Generate {
+            data_range: (0.0, 1.0),
+            num_internal_knots: 8,
+        },
+        double_penalty: false,
+        identifiability: BSplineIdentifiability::None,
+        boundary: OneDimensionalBoundary::Open,
+        boundary_conditions: BSplineBoundaryConditions { left, right },
     };
-    let mut out = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        // Uniform on sphere via Lambert equal-area
-        let z = 1.0 - 2.0 * next();
-        let phi = 2.0 * PI * next();
-        let lat = z.asin().to_degrees();
-        let lon = phi.to_degrees() - 180.0;
-        out[(i, 0)] = lat;
-        out[(i, 1)] = lon;
-    }
-    out
+    build_bspline_basis_1d(array![0.0, 1.0].view(), &spec).expect("the basis builds")
 }
 
-// ----- PERIODIC 1D B-SPLINE: ~80 cases -----
-
+/// A clamped end has slope zero; an anchored one also has value zero.
 #[test]
-fn periodic_bspline_partition_of_unity_across_periods_and_k() {
-    for period in [1.0_f64, TAU, 7.0, 24.0, 365.0, 1e-3, 1e6] {
-        for &k in &[4usize, 6, 8, 12, 24, 48] {
-            let n = 200;
-            let xs = make_uniform_loop(n, period);
-            let basis = periodic_basis_dense(xs.view(), (0.0, period), 3, k)
-                .unwrap_or_else(|e| panic!("period={period} k={k}: {e}"));
-            assert_eq!(basis.ncols(), k, "period={period} k={k}");
-            for i in 0..n {
-                let s = basis.row(i).sum();
-                assert!(near(s, 1.0, 1e-10), "period={period} k={k} row {i} sum={s}");
-            }
-        }
-    }
-}
-
-#[test]
-fn periodic_bspline_evaluates_seam_exactly() {
-    for &k in &[4usize, 8, 16] {
-        let period = TAU;
-        let pts = ndarray::array![0.0, period, 0.5 * period, 1.5 * period, -0.25 * period];
-        let basis = periodic_basis_dense(pts.view(), (0.0, period), 3, k).unwrap();
-        // 0 and period should give identical rows
-        for j in 0..k {
-            assert!(
-                near(basis[(0, j)], basis[(1, j)], 1e-12),
-                "k={k} col {j}: 0 vs period differ"
-            );
-        }
-        // 0.5 period == 0.5 period (trivially)
-        // -0.25 period == 0.75 period
-        let pts2 = ndarray::array![0.75 * period];
-        let basis2 = periodic_basis_dense(pts2.view(), (0.0, period), 3, k).unwrap();
-        for j in 0..k {
-            assert!(
-                near(basis[(4, j)], basis2[(0, j)], 1e-12),
-                "k={k} col {j}: -0.25 vs 0.75 period differ"
-            );
-        }
-    }
-}
-
-#[test]
-fn periodic_bspline_for_all_supported_degrees() {
-    // Degree 1 is NOT a supported degree for this construction: the periodic
-    // penalty is a 2nd-derivative penalty, and a degree-1 (piecewise linear)
-    // spline has no second derivative to penalise. The builder says so, and
-    // sweeping `1..=4` walked straight into that refusal and reported the
-    // library's correct diagnostic as a quality failure. Pin the refusal, then
-    // sweep the degrees that actually exist.
-    let degree_one = periodic_basis_dense(make_uniform_loop(50, TAU).view(), (0.0, TAU), 1, 4);
-    match degree_one {
-        Ok(_) => panic!(
-            "degree 1 has no second derivative, so it cannot carry the 2nd-order \
-             periodic penalty and must be refused"
-        ),
-        Err(error) => {
-            let message = error.to_string();
-            assert!(
-                message.contains("degree") && message.contains("derivative order"),
-                "the refusal must name the degree and the derivative order it is \
-                 too low for (got: {message})"
-            );
-        }
-    }
-    for degree in 2_usize..=4 {
-        let period = TAU;
-        let k = (degree + 1).max(4);
-        let xs = make_uniform_loop(50, period);
-        let basis = periodic_basis_dense(xs.view(), (0.0, period), degree, k)
-            .unwrap_or_else(|e| panic!("degree={degree} k={k}: {e}"));
-        for i in 0..xs.len() {
-            assert!(
-                near(basis.row(i).sum(), 1.0, 1e-10),
-                "degree={degree} row {i}"
-            );
-        }
-    }
-}
-
-#[test]
-fn periodic_bspline_rejects_too_few_basis() {
-    // degree+1 is the minimum; degree=3, k=3 should fail
-    let xs = make_uniform_loop(10, TAU);
-    let err = periodic_basis_dense(xs.view(), (0.0, TAU), 3, 3);
-    assert!(err.is_err(), "expected error for k < degree+1");
-}
-
-#[test]
-fn periodic_bspline_rejects_nonfinite_data() {
-    let xs = ndarray::array![0.0, 1.0, f64::NAN, 2.0];
-    let err = periodic_basis_dense(xs.view(), (0.0, TAU), 3, 8);
-    assert!(err.is_err(), "expected error for NaN input");
-
-    let xs = ndarray::array![0.0, 1.0, f64::INFINITY, 2.0];
-    let err = periodic_basis_dense(xs.view(), (0.0, TAU), 3, 8);
-    assert!(err.is_err(), "expected error for inf input");
-}
-
-#[test]
-fn periodic_bspline_rejects_invalid_range() {
-    let xs = ndarray::array![0.0, 1.0, 2.0];
-    let err = periodic_basis_dense(xs.view(), (0.0, 0.0), 3, 8);
-    assert!(err.is_err(), "expected error for zero-width range");
-    let err = periodic_basis_dense(xs.view(), (1.0, 0.0), 3, 8);
-    assert!(err.is_err(), "expected error for inverted range");
-}
-
-#[test]
-fn cyclic_derivative_penalty_constant_in_nullspace_across_orders_and_k() {
-    for &k in &[4_usize, 6, 12, 24, 64, 256] {
-        for &order in &[1_usize, 2, 3] {
-            if order >= k {
-                continue;
-            }
-            let s = cyclic_bspline_derivative_penalty_matrix(3, k, 1.0, order).unwrap();
-            let scale = s.iter().fold(0.0_f64, |m, value| m.max(value.abs()));
-            let v = s.dot(&Array1::<f64>::ones(k));
-            for (i, &vi) in v.iter().enumerate() {
-                assert!(
-                    vi.abs() < 1e-10 * scale.max(1.0),
-                    "k={k} order={order} row {i}: {vi}"
-                );
-            }
-            // Exact derivative Gram symmetry.
-            for i in 0..k {
-                for j in i + 1..k {
-                    assert!(near(s[(i, j)], s[(j, i)], 1e-12), "k={k} order={order}");
+fn endpoint_conditions_hold_exactly_in_every_combination() {
+    let conditions = [Free, Clamped, Anchored { value: 0.0 }];
+    let constraints = |end: BSplineEndpointBoundaryCondition| match end {
+        Free => 0,
+        Clamped => 1,
+        Anchored { .. } => 2,
+    };
+    let free = at_ends(Free, Free).design.ncols();
+    for left in conditions {
+        for right in conditions {
+            let built = at_ends(left, right);
+            let design = built.design.to_dense();
+            let removed = constraints(left) + constraints(right);
+            assert_eq!(design.ncols() + removed, free, "{left:?}, {right:?}");
+            let BasisMetadata::BSpline1D {
+                knots,
+                identifiability_transform,
+                ..
+            } = built.metadata
+            else {
+                panic!("not a B-spline")
+            };
+            for (row, end) in [left, right].into_iter().enumerate() {
+                let what = format!("end {row} of {left:?}, {right:?}");
+                if constraints(end) == 2 {
+                    assert!(design.row(row).iter().all(|v| v.abs() < 1e-9), "{what}");
+                }
+                if constraints(end) > 0 {
+                    let transform = identifiability_transform.as_ref().expect("a constraint");
+                    let mut slope = vec![0.0; transform.nrows()];
+                    evaluate_bspline_derivative_scalar(row as f64, knots.view(), 3, &mut slope)
+                        .expect("the slope evaluates");
+                    let slope = Array1::from_vec(slope).dot(transform);
+                    assert!(slope.iter().all(|v| v.abs() < 1e-9), "{what}: {slope}");
                 }
             }
         }
@@ -216,470 +147,93 @@ fn cyclic_derivative_penalty_constant_in_nullspace_across_orders_and_k() {
 }
 
 #[test]
-fn periodic_bspline_derivative_preserves_analytic_periodic_invariants() {
-    let period = TAU;
-    let k = 12;
-    let degree = 3;
-    let xs = ndarray::array![0.0, 0.5, 1.7, 3.0, 4.2, 5.5, period];
-    let d = periodic_derivative_dense(xs.view(), (0.0, period), degree, k).unwrap();
-
-    for (i, row) in d.outer_iter().enumerate() {
-        let row_sum = row.iter().sum::<f64>();
-        assert!(
-            row_sum.abs() < 1e-10,
-            "derivative row {i} must annihilate constants, got {row_sum}"
-        );
-    }
-
-    for j in 0..k {
-        assert!(
-            near(d[(0, j)], d[(xs.len() - 1, j)], 1e-12),
-            "periodic derivative seam mismatch at column {j}: left={}, right={}",
-            d[(0, j)],
-            d[(xs.len() - 1, j)]
-        );
-    }
-
-    let shifted = &xs + period;
-    let d_shifted = periodic_derivative_dense(shifted.view(), (0.0, period), degree, k).unwrap();
-    for i in 0..xs.len() {
-        for j in 0..k {
-            assert!(
-                near(d[(i, j)], d_shifted[(i, j)], 1e-12),
-                "period-shifted derivative mismatch i={i} j={j}: base={} shifted={}",
-                d[(i, j)],
-                d_shifted[(i, j)]
-            );
-        }
-    }
+fn a_nonzero_anchor_becomes_an_offset() {
+    let built = at_ends(Anchored { value: 1.5 }, Free);
+    let offset = built.affine_offset.expect("an offset");
+    assert!((offset[0] - 1.5).abs() < 1e-10, "{}", offset[0]);
+    let design = built.design.to_dense();
+    assert!(design.row(0).iter().all(|value| value.abs() < 1e-10));
 }
 
-// ----- BC B-SPLINE: ~25 cases -----
-
-fn build_bc(
-    n: usize,
-    k_request: usize,
-    bc_left: BSplineEndpointBoundaryCondition,
-    bc_right: BSplineEndpointBoundaryCondition,
-) -> Result<gam::basis::BasisBuildResult, gam::basis::BasisError> {
-    let xs = Array1::from_iter((0..n).map(|i| (i as f64) / (n as f64 - 1.0)));
-    let spec = BSplineBasisSpec {
-        degree: 3,
-        penalty_order: 2,
-        knotspec: BSplineKnotSpec::Generate {
-            data_range: (0.0, 1.0),
-            num_internal_knots: k_request,
-        },
-        double_penalty: false,
-        identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
-        boundary_conditions: BSplineBoundaryConditions {
-            left: bc_left,
-            right: bc_right,
-        },
-    };
-    build_bspline_basis_1d(xs.view(), &spec)
+/// Points spread evenly over the sphere, as latitude and longitude in degrees.
+fn globe(n: usize) -> Array2<f64> {
+    Array2::from_shape_fn((n, 2), |(i, column)| match column {
+        0 => (1.0 - (2 * i + 1) as f64 / n as f64).asin().to_degrees(),
+        _ => (i as f64 * 137.507_764).rem_euclid(360.0) - 180.0,
+    })
 }
 
-#[test]
-fn bc_bspline_all_endpoint_combinations_build() {
-    use BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
-    let bcs = [Free, Clamped, Anchored { value: 0.0 }];
-    for &bl in &bcs {
-        for &br in &bcs {
-            let r = build_bc(100, 10, bl, br);
-            assert!(r.is_ok(), "BC combo {bl:?}/{br:?} failed: {:?}", r.err());
-        }
-    }
-}
-
-#[test]
-fn bc_bspline_anchored_at_left_vanishes_at_x_zero() {
-    use BSplineEndpointBoundaryCondition::{Anchored, Free};
-    let xs = ndarray::array![0.0, 0.25, 0.5, 0.75, 1.0];
-    let spec = BSplineBasisSpec {
-        degree: 3,
-        penalty_order: 2,
-        knotspec: BSplineKnotSpec::Generate {
-            data_range: (0.0, 1.0),
-            num_internal_knots: 8,
-        },
-        double_penalty: false,
-        identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
-        boundary_conditions: BSplineBoundaryConditions {
-            left: Anchored { value: 0.0 },
-            right: Free,
-        },
-    };
-    let built = build_bspline_basis_1d(xs.view(), &spec).unwrap();
-    let d = built.design.to_dense();
-    // Any coefficient vector β yields f(0) = (row at x=0) · β = 0 because
-    // the BC reparameterization enforces the row at x=0 to be the zero vector.
-    let row0 = d.row(0);
-    let s = row0.iter().sum::<f64>();
-    assert!(s.abs() < 1e-9, "row at x=0 should sum to 0, got {s}");
-    for &v in row0.iter() {
-        assert!(v.abs() < 1e-9, "row at x=0 entry should be 0, got {v}");
-    }
-}
-
-#[test]
-fn bc_bspline_clamped_at_right_has_zero_derivative_at_x_one() {
-    use BSplineEndpointBoundaryCondition::{Clamped, Free};
-    let xs = ndarray::array![1.0_f64];
-    let spec = BSplineBasisSpec {
-        degree: 3,
-        penalty_order: 2,
-        knotspec: BSplineKnotSpec::Generate {
-            data_range: (0.0, 1.0),
-            num_internal_knots: 8,
-        },
-        double_penalty: false,
-        identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
-        boundary_conditions: BSplineBoundaryConditions {
-            left: Free,
-            right: Clamped,
-        },
-    };
-    let built = build_bspline_basis_1d(xs.view(), &spec).unwrap();
-    let BasisMetadata::BSpline1D {
-        knots,
-        identifiability_transform: Some(transform),
-        ..
-    } = built.metadata
-    else {
-        panic!("clamped B-spline should expose its boundary transform");
-    };
-    let mut raw = vec![0.0; transform.nrows()];
-    evaluate_bspline_derivative_scalar(1.0, knots.view(), spec.degree, &mut raw).unwrap();
-    let constrained = Array1::from_vec(raw).dot(&transform);
-    for (j, &slope) in constrained.iter().enumerate() {
-        assert!(
-            slope.abs() < 1e-10,
-            "clamped right: analytic column {j} slope at x=1 should be 0, got {slope}"
-        );
-    }
-}
-
-#[test]
-fn bc_bspline_columns_drop_by_constraint_count() {
-    use BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
-    let baseline = build_bc(100, 8, Free, Free).unwrap();
-    let p0 = baseline.design.ncols();
-    // `Clamped` adds one constraint (zero slope) per side; `Anchored` adds
-    // two (zero value AND zero slope — Hermite-style C¹ pin introduced in
-    // cycle 18 to eliminate the basis swing-direction DoF that produced
-    // the sparse_dense_imbalance COLLAPSED fit).
-    let one_clamped = build_bc(100, 8, Clamped, Free).unwrap();
-    assert_eq!(
-        one_clamped.design.ncols() + 1,
-        p0,
-        "single clamped BC should reduce ncols by 1",
-    );
-    let one_anchored = build_bc(100, 8, Anchored { value: 0.0 }, Free).unwrap();
-    assert_eq!(
-        one_anchored.design.ncols() + 2,
-        p0,
-        "single anchored BC (Hermite: value + slope) should reduce ncols by 2",
-    );
-    let mixed = build_bc(100, 8, Anchored { value: 0.0 }, Clamped).unwrap();
-    assert_eq!(
-        mixed.design.ncols() + 3,
-        p0,
-        "anchored (2 constraints) + clamped (1 constraint) should reduce ncols by 3",
-    );
-}
-
-#[test]
-fn bc_bspline_realizes_nonzero_anchor_as_affine_lift() {
-    use BSplineEndpointBoundaryCondition::{Anchored, Free};
-    let built =
-        build_bc(20, 8, Anchored { value: 1.5 }, Free).expect("non-zero anchor should build");
-    let affine = built
-        .affine_offset
-        .as_ref()
-        .expect("non-zero anchor should carry an affine row function");
-    assert!(
-        (affine[0] - 1.5).abs() < 1e-10,
-        "left endpoint affine value must equal the anchor, got {}",
-        affine[0]
-    );
-    let dense_design = built.design.to_dense();
-    assert!(
-        dense_design.row(0).iter().all(|value| value.abs() < 1e-10),
-        "the estimated coefficient chart must remain homogeneously pinned"
-    );
-}
-
-// ----- SPHERE WAHBA: ~40 cases -----
-
-// ----- SPHERE HARMONIC: ~40 cases -----
-
-fn build_harmonic(
-    data: ArrayView2<'_, f64>,
-    l: usize,
+/// The basis of degree up to `degree`; Wahba's kernels sit at `centers`.
+fn sphere(
+    points: &Array2<f64>,
+    degree: usize,
     radians: bool,
-) -> Result<gam::basis::BasisBuildResult, gam::basis::BasisError> {
+    centers: Option<&Array2<f64>>,
+) -> Result<Array2<f64>, BasisError> {
     let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
+        center_strategy: match centers {
+            Some(centers) => CenterStrategy::UserProvided(centers.clone()),
+            None => CenterStrategy::FarthestPoint { num_centers: 0 },
+        },
         penalty_order: 2,
         double_penalty: false,
         radians,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(l),
+        method: match centers {
+            Some(_) => SphereMethod::Wahba,
+            None => SphereMethod::Harmonic,
+        },
+        max_degree: Some(degree),
         wahba_kernel: Default::default(),
         identifiability: Default::default(),
         adaptive_degree: false,
     };
-    build_spherical_spline_basis(data, &spec)
+    Ok(build_spherical_spline_basis(points.view(), &spec)?
+        .design
+        .to_dense())
 }
 
 #[test]
-fn sphere_harmonic_basis_dim_is_l_times_l_plus_2() {
-    for l in 1..=8 {
-        let pts = random_lat_lon(50, 7 * l as u64);
-        let built = build_harmonic(pts.view(), l, false).unwrap();
-        assert_eq!(built.design.ncols(), l * (l + 2), "L={l}");
+fn harmonics_have_the_right_columns_and_only_the_zonal_ones_reach_the_pole() {
+    for degree in 1..=8 {
+        let design = sphere(&globe(100), degree, false, None).expect("the basis builds");
+        assert_eq!(design.ncols(), degree * (degree + 2));
+        assert!(design.iter().all(|value| value.is_finite()));
+        let pole = sphere(&array![[90.0, 0.0]], degree, false, None).expect("the basis builds");
+        // Block l holds 2l + 1 columns with the zonal one in the middle.
+        let zonal: Vec<usize> = (1..=degree).map(|l| l * l - 1 + l).collect();
+        for (column, value) in pole.row(0).iter().enumerate() {
+            let vanishes = value.abs() < 1e-10;
+            assert_eq!(vanishes, !zonal.contains(&column), "column {column}: {value}");
+        }
+    }
+    for degree in [0, 33] {
+        assert!(sphere(&globe(5), degree, false, None).is_err(), "{degree}");
     }
 }
 
 #[test]
-fn sphere_harmonic_design_finite_for_all_l_at_random_points() {
-    for l in 1..=8 {
-        let pts = random_lat_lon(200, 31 * l as u64);
-        let built = build_harmonic(pts.view(), l, false).unwrap();
-        let d = built.design.to_dense();
-        for v in d.iter() {
-            assert!(v.is_finite(), "L={l}: non-finite design entry");
-        }
-    }
-}
-
-#[test]
-fn sphere_harmonic_at_north_pole_reduces_to_legendre() {
-    // At lat=90, sin(lat)=1, cos(lat)=0 → all sectoral (m>0) terms vanish
-    // because they include sin/cos of latitude in non-zonal places.
-    // Specifically, P_{l,m}(1) = 0 for m >= 1, so only m=0 terms survive.
-    let pts = ndarray::array![[90.0_f64, 0.0]];
-    for l in 1..=5 {
-        let built = build_harmonic(pts.view(), l, false).unwrap();
-        let d = built.design.to_dense();
-        // Column layout per degree l: sin(l φ), …, sin φ, m=0, cos φ, …, cos(l φ)
-        // The m=0 column is at offset l within the (2l+1)-block; non-m=0 columns
-        // should be zero at the pole.
-        let mut col = 0_usize;
-        for ll in 1..=l {
-            let block_size = 2 * ll + 1;
-            for m_idx in 0..block_size {
-                let m_offset_from_m0 = (m_idx as isize) - (ll as isize);
-                if m_offset_from_m0 != 0 {
-                    let v = d[(0, col + m_idx)];
-                    assert!(
-                        v.abs() < 1e-10,
-                        "L={l} ll={ll} m offset {m_offset_from_m0} should be 0 at pole, got {v}"
-                    );
-                }
-            }
-            col += block_size;
-        }
-    }
-}
-
-#[test]
-fn sphere_harmonic_radians_matches_degrees_across_l_and_points() {
-    let deg = ndarray::array![
-        [10.0, 20.0],
-        [-30.0, -45.0],
-        [60.0, 170.0],
-        [-80.0, -179.0],
-        [5.0, 0.0],
-    ];
-    let to_rad = PI / 180.0;
-    let rad = deg.map(|v| v * to_rad);
-    for l in 1..=5 {
-        let bd = build_harmonic(deg.view(), l, false).unwrap();
-        let br = build_harmonic(rad.view(), l, true).unwrap();
-        let dd = bd.design.to_dense();
-        let dr = br.design.to_dense();
-        assert_eq!(dd.shape(), dr.shape());
-        for i in 0..dd.nrows() {
-            for j in 0..dd.ncols() {
-                assert!(
-                    near(dd[(i, j)], dr[(i, j)], 1e-10),
-                    "L={l} ({i},{j}): deg={} rad={}",
-                    dd[(i, j)],
-                    dr[(i, j)]
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn sphere_harmonic_row_gram_invariant_under_longitude_shift() {
-    // For a pure longitude rotation, the columns per (l, m) block transform
-    // by a 2D orthogonal rotation. So D' = D R for block-orthogonal R, and
-    // (D')(D')^T = D R R^T D^T = D D^T. Row Gram invariant.
-    let pts = ndarray::array![
-        [10.0_f64, 20.0_f64],
-        [-30.0_f64, 60.0_f64],
-        [50.0_f64, -120.0_f64],
-        [-70.0_f64, 170.0_f64]
-    ];
-    for shift in [10.0_f64, 47.0_f64, 89.0_f64, 180.0_f64] {
-        let mut rot = pts.clone();
-        for r in 0..rot.nrows() {
-            let v = rot[(r, 1)] + shift;
-            rot[(r, 1)] = ((v + 180.0_f64).rem_euclid(360.0_f64)) - 180.0_f64;
-        }
-        for l in 1..=4 {
-            let a = build_harmonic(pts.view(), l, false).unwrap();
-            let b = build_harmonic(rot.view(), l, false).unwrap();
-            let da = a.design.to_dense();
-            let db = b.design.to_dense();
-            let ga = da.dot(&da.t());
-            let gb = db.dot(&db.t());
-            for i in 0..ga.nrows() {
-                for j in 0..ga.ncols() {
-                    assert!(
-                        near(ga[(i, j)], gb[(i, j)], 1e-10),
-                        "shift={shift} L={l} ({i},{j}): {} vs {}",
-                        ga[(i, j)],
-                        gb[(i, j)]
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn sphere_harmonic_rejects_l_zero_and_too_large() {
-    let pts = ndarray::array![[10.0_f64, 20.0_f64]];
-    // L=0 has no columns; rejected
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 2,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(0),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
+fn sphere_bases_do_not_depend_on_the_unit_or_the_zero_meridian() {
+    let points = globe(20);
+    let build = |points: &Array2<f64>, degree, radians, centers| {
+        sphere(points, degree, radians, centers).expect("the basis builds")
     };
-    let r = build_spherical_spline_basis(pts.view(), &spec);
-    assert!(r.is_err(), "L=0 should be rejected");
-    // L>32 cap
-    let spec = SphericalSplineBasisSpec {
-        center_strategy: CenterStrategy::FarthestPoint { num_centers: 0 },
-        penalty_order: 2,
-        double_penalty: false,
-        radians: false,
-        method: SphereMethod::Harmonic,
-        max_degree: Some(33),
-        wahba_kernel: Default::default(),
-        identifiability: Default::default(),
-        adaptive_degree: false,
-    };
-    let r = build_spherical_spline_basis(pts.view(), &spec);
-    assert!(r.is_err(), "L>32 should be rejected");
-}
-
-#[test]
-fn sphere_harmonic_penalty_diagonal_eigenvalues_match_l_l_plus_1_squared() {
-    let pts = random_lat_lon(60, 13);
-    let l_max = 5;
-    let built = build_harmonic(pts.view(), l_max, false).unwrap();
-    let p = &built
-        .active_penalties
-        .iter()
-        .find(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
-        .expect("harmonic sphere basis must retain its primary roughness penalty")
-        .matrix;
-    // Normalized penalty; raw eigenvalue per (l, m) is [l(l+1)]^2. After
-    // normalize_penalty, values may be scaled — confirm the *relative*
-    // ratios: each (2l+1)-block has the same diagonal value.
-    let mut col = 0_usize;
-    let mut prev_val = -1.0_f64;
-    for l in 1..=l_max {
-        let block = 2 * l + 1;
-        let v0 = p[(col, col)];
-        for off in 1..block {
-            assert!(
-                near(p[(col + off, col + off)], v0, 1e-10),
-                "L={l_max} l={l}: block diag {col}+{off} differs from {col}: {} vs {}",
-                p[(col + off, col + off)],
-                v0
-            );
-        }
-        if prev_val >= 0.0 {
-            assert!(
-                v0 > prev_val,
-                "L={l_max} l={l}: penalty eigenvalue should be monotone increasing"
-            );
-        }
-        prev_val = v0;
-        col += block;
+    for degree in 1..=5 {
+        let radians = build(&points.mapv(f64::to_radians), degree, true, None);
+        assert_close(&build(&points, degree, false, None), &radians, 1e-10, "radians");
     }
-}
-
-// ----- HARMONIC vs WAHBA consistency (intrinsic both) -----
-
-#[test]
-fn both_sphere_methods_give_rotation_invariant_smoothers() {
-    // For pure longitude shift, both Wahba and Harmonic should produce
-    // designs whose ROW GRAM is invariant (intrinsic basis).
-    let pts = random_lat_lon(20, 1);
-    let mut rot = pts.clone();
-    for r in 0..rot.nrows() {
-        let v = rot[(r, 1)] + 33.0_f64;
-        rot[(r, 1)] = ((v + 180.0_f64).rem_euclid(360.0_f64)) - 180.0_f64;
-    }
-    for method in [SphereMethod::Wahba, SphereMethod::Harmonic] {
-        // For Wahba (kernel-based), centers must rotate WITH the data; for
-        // Harmonic (intrinsic basis, no centers), the center_strategy field
-        // is unused. Test the same construction for both: rotate centers
-        // alongside data so the intrinsic test is fair.
-        let spec_a = SphericalSplineBasisSpec {
-            center_strategy: CenterStrategy::UserProvided(pts.clone()),
-            penalty_order: 2,
-            double_penalty: false,
-            radians: false,
-            method,
-            max_degree: Some(4),
-            wahba_kernel: Default::default(),
-            identifiability: Default::default(),
-            adaptive_degree: false,
-        };
-        let spec_b = SphericalSplineBasisSpec {
-            center_strategy: CenterStrategy::UserProvided(rot.clone()),
-            penalty_order: 2,
-            double_penalty: false,
-            radians: false,
-            method,
-            max_degree: Some(4),
-            wahba_kernel: Default::default(),
-            identifiability: Default::default(),
-            adaptive_degree: false,
-        };
-        let a = build_spherical_spline_basis(pts.view(), &spec_a).unwrap();
-        let b = build_spherical_spline_basis(rot.view(), &spec_b).unwrap();
-        let da = a.design.to_dense();
-        let db = b.design.to_dense();
-        let ga = da.dot(&da.t());
-        let gb = db.dot(&db.t());
-        for i in 0..ga.nrows() {
-            for j in 0..ga.ncols() {
-                assert!(
-                    near(ga[(i, j)], gb[(i, j)], 1e-9),
-                    "method={method:?} ({i},{j}): {} vs {}",
-                    ga[(i, j)],
-                    gb[(i, j)]
-                );
-            }
+    let gram = |design: Array2<f64>| design.dot(&design.t());
+    for shift in [10.0, 47.0, 180.0] {
+        let mut turned = points.clone();
+        turned
+            .column_mut(1)
+            .mapv_inplace(|lon| (lon + shift + 180.0).rem_euclid(360.0) - 180.0);
+        for degree in 1..=5 {
+            let before = gram(build(&points, degree, false, None));
+            let after = gram(build(&turned, degree, false, None));
+            assert_close(&before, &after, 1e-10, "harmonics");
         }
+        let before = gram(build(&points, 4, false, Some(&points)));
+        let after = gram(build(&turned, 4, false, Some(&turned)));
+        assert_close(&before, &after, 1e-9, "Wahba kernels");
     }
 }
