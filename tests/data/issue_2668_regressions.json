@@ -26,7 +26,7 @@
   },
   {
     "original": "families::multinomial_blocks_collapse_to_zero_width::multinomial_three_class_fit_keeps_all_blocks_full_width",
-    "test": "multinomial_three_class_fit_keeps_all_blocks_full_width",
+    "test": "each_class_has_a_line_of_its_own",
     "harness": "suite"
   },
   {

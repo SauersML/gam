@@ -8,8 +8,6 @@ mod gamlss_binomial_location_scale_bug_hunt_3_of_3;
 pub(crate) mod gaussian_duchon_inference_nuts_not_quadratic;
 mod gaussian_smooth_high_leverage_alo_hessian_abort;
 mod iso_kappa_2d_binomial;
-mod multinomial_blocks_collapse_to_zero_width;
-mod multinomial_predict_requires_response_column;
 mod poisson_observation_interval_below_support;
 mod sample_generative_polya_gamma;
 mod solver_links_and_topology;
