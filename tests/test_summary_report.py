@@ -3,9 +3,7 @@
 """
 
 import re
-import shutil
 import subprocess
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,9 +11,6 @@ import pytest
 import gamfit
 from gamfit._summary import Summary
 
-# CI builds the program without putting it on the PATH.
-_BUILT = Path(__file__).resolve().parents[1] / "target" / "release" / "gam"
-GAM = str(_BUILT) if _BUILT.exists() else shutil.which("gam")
 COLUMNS = ["name", "edf", "ref_df", "chi_sq", "p_value", "lambdas"]
 
 
@@ -39,12 +34,11 @@ def model(data):
     return gamfit.fit(data, "y ~ x + s(z) + s(noise)")
 
 
-def test_the_program_and_a_saved_model_give_the_same_report(model, tmp_path):
-    assert GAM is not None, "the gam program must be built (target/release/gam or PATH)"
+def test_the_program_and_a_saved_model_give_the_same_report(model, tmp_path, gam_program):
     path = tmp_path / "model.gam"
     model.save(path)
     text = str(model.summary())
-    program = subprocess.run([GAM, "summary", str(path)], capture_output=True, text=True)
+    program = subprocess.run([gam_program, "summary", str(path)], capture_output=True, text=True)
     assert program.returncode == 0, program.stderr
     assert program.stdout == text
     saved = gamfit.load(path).summary()
