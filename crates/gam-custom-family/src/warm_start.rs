@@ -1077,15 +1077,17 @@ pub fn blockwise_fit_from_parts(
     if let Some(corrected) = smoothing_corrected.as_ref() {
         require_standard_errors("corrected covariance V_c", &corrected.covariance)?;
     }
-    let (smoothing_correction, smoothing_correction_method, corrected_cov) =
-        match smoothing_corrected {
-            Some(corrected) => (
-                Some(corrected.correction),
-                Some(corrected.method),
-                Some(corrected.covariance),
-            ),
-            None => (None, None, None),
-        };
+    let (correction, first_order, corrected_cov) = match smoothing_corrected {
+        Some(corrected) => (
+            Some((corrected.correction, corrected.method)),
+            Some((corrected.first_order, corrected.method_first_order)),
+            Some(corrected.covariance),
+        ),
+        None => (None, None, None),
+    };
+    let (smoothing_correction, smoothing_correction_method) = correction.unzip();
+    let (smoothing_correction_first_order, smoothing_correction_method_first_order) =
+        first_order.unzip();
     // The likelihood curvature `H − S(λ)` beside `H`, so the smooth score test
     // can read the score's covariance off the fit as it does on the standard
     // lane. It is stored in `H`'s own frame. Under a gauge `β = Tθ + a` that
@@ -1104,13 +1106,8 @@ pub fn blockwise_fit_from_parts(
         penalty_block_trace: penalty_trace,
         edf_rank_bound: rank_bound,
         edf_total,
-        // This custom-family lane only ever computes the first-order IFT
-        // correction (never a cubature upgrade — see `smoothing_corrected`'s
-        // doc comment above), so its retained "first-order" pair is exactly
-        // its primary pair; mirror it so the #946 exact corrected-EDF/AIC
-        // channel keeps reading a populated value from this lane too.
-        smoothing_correction_first_order: smoothing_correction.clone(),
-        smoothing_correction_method_first_order: smoothing_correction_method,
+        smoothing_correction_first_order,
+        smoothing_correction_method_first_order,
         smoothing_correction,
         smoothing_correction_method,
         smoothing_correction_absence,

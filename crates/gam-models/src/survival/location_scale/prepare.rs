@@ -887,14 +887,19 @@ pub(crate) fn finalize_survival_location_scale_fit(
         .inference
         .as_ref()
         .and_then(|inference| {
-            inference
-                .smoothing_correction
-                .as_ref()
-                .zip(inference.smoothing_correction_method)
+            let averaged = inference.smoothing_correction.as_ref();
+            let first_order = inference.smoothing_correction_first_order.as_ref();
+            Some([
+                averaged.zip(inference.smoothing_correction_method)?,
+                first_order.zip(inference.smoothing_correction_method_first_order)?,
+            ])
         })
-        .map(|(correction, method)| {
-            lift_conditional_covariance(correction, &finalization_gauge)
-                .map(|lifted| (lifted, method))
+        .map(|corrections| {
+            let [averaged, first_order] = corrections.map(|(correction, method)| {
+                lift_conditional_covariance(correction, &finalization_gauge)
+                    .map(|lifted| (lifted, method))
+            });
+            Ok::<_, String>([averaged?, first_order?])
         })
         .transpose()?;
     let geometry = fit
