@@ -1,5 +1,5 @@
-//! A Duchon smooth with a scale for each axis: the derivatives of its design in the logarithms of
-//! the two scales, and a design that is too large to store.
+//! A Duchon smooth of two covariates: the derivatives of its design in the logarithms of the scales
+//! of the axes, a design that is too large to store, and one that is built from a kept basis.
 
 use Derivative::{First, Mixed, Second};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
@@ -186,4 +186,27 @@ fn a_design_that_is_not_stored_has_orthonormal_radial_columns_1818() {
     }
     let lazy = matches!(basis.design, DesignMatrix::Dense(DenseDesignMatrix::Lazy(_)));
     assert!(lazy, "the design was stored");
+}
+
+/// A fit turns the radial columns of a design that it has built, and a prediction turns them while
+/// it builds one. The two designs must be the same.
+#[test]
+fn a_kept_basis_gives_the_design_of_the_fit_1718() {
+    let data = Array2::from_shape_fn((400, 2), |(i, axis)| {
+        let step = [0.754_877_666_246_692_7, 0.569_840_290_998_053_2][axis];
+        ((i + 1) as f64 * step).fract()
+    });
+    let mut spec = spec(CenterStrategy::FarthestPoint { num_centers: 40 }, 0.5, 0.0);
+    spec.aniso_log_scales = None;
+    spec.identifiability = SpatialIdentifiability::None;
+    spec.operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
+    let fitted = build_duchon_basis(data.view(), &spec).expect("a basis");
+    let BasisMetadata::Duchon { radial_reparam: Some(radial), .. } = &fitted.metadata else {
+        panic!("the radial columns are not turned");
+    };
+    spec.radial_reparam = Some(radial.clone());
+    let kept = build_duchon_basis(data.view(), &spec).expect("the kept basis");
+    let gaps = fitted.design.to_dense() - kept.design.to_dense();
+    let worst = gaps.iter().fold(0.0, |worst: f64, gap| worst.max(gap.abs()));
+    assert!(worst <= 1e-9 && gaps.iter().all(|gap| gap.is_finite()), "off by {worst:e}");
 }
