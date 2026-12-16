@@ -1,31 +1,37 @@
 //! The bivariate standard normal distribution function
 //! `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)`, for standard normal `X, Y` with correlation
-//! `ρ`.
+//! `ρ`, together with its analytic partials (#2946).
 //!
 //! # One route
 //!
 //! Every value of `Φ₂` comes from the apex tree of `apex_form` (#3158, #3253): exact branches for infinite bounds and
 //! `ρ ∈ {−1, 0, 1}`, then an exact reduction onto leaves `Φ₂ = c·φ₂·K` whose integrands never cancel. Each value
-//! carries an a-priori bound on its error at the computed arguments, so [`bivariate_normal_cdf`] and
-//! [`bivariate_normal_interval_probability`] return a [`BoundedProbability`].
+//! carries an a-priori bound on its error at the computed arguments, so [`bivariate_normal_cdf`],
+//! [`bivariate_normal_cdf_with_complement`] and [`bivariate_normal_interval_probability`] all return a
+//! [`BoundedProbability`].
 //!
 //! # Contract
 //!
 //! - **Error bound.** The bound scales with the value however small it is (#3226). The tree's `exp`, Mills-ratio and
 //!   `Φ` contracts, and the one difference it takes, at `ρ > 0` with its minuend below twice the value, are stated in
-//!   `apex_form`. It does not include the caller's own argument error.
+//!   `apex_form`. [`BivariateNormalPartials`] carries a per-evaluation rounding bound next to each partial. Neither
+//!   includes the caller's own argument error.
 //! - **Rounding model.** Under round-to-nearest every `+ − × ÷ √` errs by at most `u = ε/2` of its result. The
-//!   density adds one ulp, `2u`, for libm's `exp`, which is assumed of the platform's libm. A count of `k`
+//!   partials add one ulp, `2u`, per libm `exp` or `erfc`, which is assumed of the platform's libm. A count of `k`
 //!   rounded operations is carried as Wilkinson's `γ_k` ([`accumulation_growth`]), which sits above the first-order
 //!   `k·u` and agrees with it to `O(u²)`.
 //! - **Exact branches.** Infinite bounds and `ρ ∈ {−1, 0, 1}` are exact special cases.
-//! - **Correlation input.** `1 − ρ² = (1 − ρ)(1 + ρ)` is formed in binary64, and the bound charges that rounding.
+//! - **Correlation input.** A caller who resolves `1 − ρ²` more finely than `ρ` passes it to the `_with_complement`
+//!   entry points. Every `1 ∓ ρ` is then derived from it, and the input conditioning `φ₂·δρ` of a rounded `ρ`
+//!   near `±1` never enters. From `ρ` alone, `1 − ρ² = (1 − ρ)(1 + ρ)` is formed in binary64, and the bound charges
+//!   that rounding.
 //! - **Projection.** Every result is projected onto `[0, 1]`, which contains the truth, so the projection never
 //!   increases the error.
 
 mod apex_form;
 
 use crate::double_double::SMALLEST_SUBNORMAL;
+use crate::probability::{normal_cdf, normal_pdf};
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use std::f64::consts::PI;
 use std::fmt;
@@ -37,6 +43,10 @@ pub enum BivariateNormalError {
     NanBound { name: &'static str },
     /// The correlation was `NaN` or outside `[−1, 1]`.
     CorrelationOutsideUnitInterval { rho: f64 },
+    /// The partials exist only for `|ρ| < 1`.
+    SingularCorrelation { rho: f64 },
+    /// A caller-supplied `1 − ρ²` was `NaN` or outside `[0, 1]`.
+    ComplementOutsideUnitInterval { complement: f64 },
 }
 
 impl fmt::Display for BivariateNormalError {
@@ -49,6 +59,14 @@ impl fmt::Display for BivariateNormalError {
                 formatter,
                 "bivariate normal correlation must lie in [-1, 1], got {rho}"
             ),
+            Self::SingularCorrelation { rho } => write!(
+                formatter,
+                "bivariate normal partials need |rho| < 1, got {rho}"
+            ),
+            Self::ComplementOutsideUnitInterval { complement } => write!(
+                formatter,
+                "bivariate normal complement 1 - rho^2 must lie in [0, 1], got {complement}"
+            ),
         }
     }
 }
@@ -59,6 +77,30 @@ impl From<BivariateNormalError> for String {
     fn from(error: BivariateNormalError) -> Self {
         error.to_string()
     }
+}
+
+/// The analytic partials of `Φ₂(h, k; ρ)`, each with a first-order bound on its absolute rounding at the computed
+/// arguments. The model is the module's (Contract), and the caller's argument error is not included.
+/// - `∂_h Φ₂ = φ(h) Φ(t)`, with `t = (k − ρh)/√(1 − ρ²)`, and symmetrically for `k`.
+///   - The numerator `(k − h) + h(1 − ρ)` errs by `u|num| + u|k − h| + 3u|h(1 − ρ)|`, and `√(1 − ρ²)` by `3u`. So `t`
+///     errs by at most `6u|t| + 4u|h|√((1 − ρ)/(1 + ρ)) ≤ 6u|t| + 4u|h|` (mirrored for `ρ < 0`).
+///   - `Φ(t)` adds `2uΦ + 2u|t|φ(t)`, `φ(h)` adds `5u` of itself and the product `u`.
+///   - The bound is `u·(8 ∂_hΦ₂ + φ(h)·φ(t)·(8|t| + 4|h|√((1 − ρ)/(1 + ρ))))`, with the computed `φ(t)`. It scales with the
+///     partial: for `t ≤ 0` it is at most `u·(8 + (|t| + 1)(8|t| + 4|h|))` of it, because `φ(t)/Φ(t) ≤ |t| + 1` there.
+/// - `∂_ρ Φ₂ = φ₂(h, k; ρ) = exp(−E)/(2π√(1 − ρ²))` (Plackett).
+///   - The exponent `E = a/(1 − ρ²) + b/(1 ± ρ)` errs by `8uE`: `a` by `3u`, `b` by `u`, `1 − ρ²` by `3u`, the factor
+///     by `2u`, the quotients and the addition.
+///   - `exp` adds `2u`, the scale `4.5u` and the division `u`, so the bound is `u·φ₂·(8 + 8E)`.
+/// - Gradual underflow quantizes a result by at most the smallest subnormal `2^−1074`, and a vanished `exp(−E)` by that
+///   over the scale. Each bound adds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BivariateNormalPartials {
+    pub d_h: f64,
+    pub d_k: f64,
+    pub d_rho: f64,
+    pub d_h_rounding: f64,
+    pub d_k_rounding: f64,
+    pub d_rho_rounding: f64,
 }
 
 /// A probability with a bound on its error at the computed arguments.
@@ -79,14 +121,29 @@ fn validate(bounds: &[(&'static str, f64)], rho: f64) -> Result<(), BivariateNor
     Ok(())
 }
 
-/// A correlation with its singular factors `1 − ρ` and `1 + ρ`, each exact near its own singular end, and their product
-/// `1 − ρ²`, which rounds three times and so is within `γ₃` of `1 − ρ²` at the stored `ρ`.
+fn validate_complement(complement: f64) -> Result<(), BivariateNormalError> {
+    if !(0.0..=1.0).contains(&complement) {
+        return Err(BivariateNormalError::ComplementOutsideUnitInterval { complement });
+    }
+    Ok(())
+}
+
+/// A correlation with its singular factors `1 − ρ` and `1 + ρ`, their product `1 − ρ²`, and a bound on that product's
+/// relative error against `1 − ρ²` at the stored `ρ`.
+///
+/// - From `ρ` alone, each factor is formed directly, and is exact near its own singular end. The product rounds three
+///   times: `(1 − ρ)(1 + ρ)` is within `γ₃` of `1 − ρ²`.
+/// - From a caller's `1 − ρ²`, the product is the caller's value itself, taken as exact, and the vanishing factor is
+///   `(1 − ρ²)/(1 + |ρ|)`. So a correlation that rounds to `±1` still carries the complement the caller resolved. A
+///   complement whose vanishing factor underflows, such as the smallest subnormal at `|ρ| = 1`, keeps a nonzero
+///   determinant instead of collapsing to `0·2`.
 #[derive(Clone, Copy)]
 struct Correlation {
     rho: f64,
     one_minus: f64,
     one_plus: f64,
     complement: f64,
+    complement_error: f64,
 }
 
 impl Correlation {
@@ -97,6 +154,20 @@ impl Correlation {
             one_minus,
             one_plus,
             complement: one_minus * one_plus,
+            complement_error: accumulation_growth(3),
+        }
+    }
+
+    fn from_complement(rho: f64, complement: f64) -> Self {
+        let far = 1.0 + rho.abs();
+        let near = complement / far;
+        let (one_minus, one_plus) = if rho >= 0.0 { (near, far) } else { (far, near) };
+        Self {
+            rho,
+            one_minus,
+            one_plus,
+            complement,
+            complement_error: 0.0,
         }
     }
 
@@ -108,6 +179,10 @@ impl Correlation {
             ..self
         }
     }
+
+    fn complement(self) -> f64 {
+        self.complement
+    }
 }
 
 /// `Φ₂(h, k; ρ) = P(X ≤ h, Y ≤ k)` through the apex tree, with a bound on its error at the computed arguments. Bounds
@@ -115,6 +190,27 @@ impl Correlation {
 pub fn bivariate_normal_cdf(h: f64, k: f64, rho: f64) -> Result<BoundedProbability, BivariateNormalError> {
     validate(&[("h", h), ("k", k)], rho)?;
     Ok(apex_form::orthant(h, k, Correlation::from_rho(rho)))
+}
+
+/// `Φ₂(h, k; ρ)` for a caller who resolves `1 − ρ²` more finely than `ρ` itself, such as `Δ/(AB)` with
+/// `Δ = AB − r²` formed by fma, through the apex tree, with a bound on its error at the computed arguments.
+///
+/// Every `1 ∓ ρ` is derived from `complement`, so a correlation rounded to `±1` keeps the complement's digits.
+/// `complement == 0` selects the singular branch by the sign of `ρ`. `complement` must be `1 − ρ²` of the same
+/// correlation, to rounding: the bound takes it as exact and does not include the caller's argument error.
+pub fn bivariate_normal_cdf_with_complement(
+    h: f64,
+    k: f64,
+    rho: f64,
+    complement: f64,
+) -> Result<BoundedProbability, BivariateNormalError> {
+    validate(&[("h", h), ("k", k)], rho)?;
+    validate_complement(complement)?;
+    Ok(apex_form::orthant(
+        h,
+        k,
+        Correlation::from_complement(rho, complement),
+    ))
 }
 
 /// `P(X ≤ h, lower ≤ Y ≤ upper)`, with a bound on its error at the computed arguments.
@@ -162,18 +258,14 @@ pub fn bivariate_normal_interval_probability(
     })
 }
 
-/// `φ₂(h, k; ρ) = exp(−E)/(2π√(1 − ρ²))` for `|ρ| < 1`, with its rounding bound. The quadratic form
-/// `E = a/(1 − ρ²) + b/(1 + σρ)` has non-negative terms, `a = (|h| − |k|)²/2` and `b = |hk|` with `σ = sign(hk)`, so it
-/// never cancels and never forms `∞ − ∞`.
-/// - `E` errs by `8uE`: `a` by `3u`, `b` by `u`, `1 − ρ²` by `3u`, the factor by `2u`, the quotients and the addition.
-/// - `exp` adds `2u`, the scale `4.5u` and the division `u`, so the bound is `u·φ₂·(8 + 8E)`.
-/// - Gradual underflow quantizes the result by at most the smallest subnormal `2^−1074`, and a vanished `exp(−E)` by
-///   that over the scale. The bound adds both.
+/// `φ₂(h, k; ρ)` for `|ρ| < 1`, with its rounding bound (derived at [`BivariateNormalPartials`]). The quadratic
+/// form is carried with non-negative terms, `a = (|h| − |k|)²/2` over `1 − ρ²` and `b = |hk|` over `1 + σρ`, with
+/// `σ = sign(hk)`, so it never cancels and never forms `∞ − ∞`.
 fn density(h: f64, k: f64, correlation: Correlation) -> (f64, f64) {
     if h.is_infinite() || k.is_infinite() {
         return (0.0, 0.0);
     }
-    let determinant = correlation.complement;
+    let determinant = correlation.complement();
     let a = 0.5 * (h.abs() - k.abs()).powi(2);
     let b = (h * k).abs();
     // `1 + σρ` is the factor `1 + ρ` when `hk ≥ 0` and the factor `1 − ρ` when `hk < 0`.
@@ -194,12 +286,71 @@ fn density(h: f64, k: f64, correlation: Correlation) -> (f64, f64) {
     (value, relative + SMALLEST_SUBNORMAL * (1.0 + scale.recip()))
 }
 
+/// `φ(x) Φ((y − ρx)/√(1 − ρ²))`. The numerator is `(y − x) + x(1 − ρ)` for `ρ ≥ 0` and `(y + x) − x(1 + ρ)`
+/// for `ρ < 0`, so it keeps its digits as `|ρ| → 1`. Its rounding bound is derived at [`BivariateNormalPartials`].
+fn conditional_partial(x: f64, y: f64, correlation: Correlation) -> (f64, f64) {
+    let weight = normal_pdf(x);
+    if weight == 0.0 {
+        return (0.0, SMALLEST_SUBNORMAL);
+    }
+    let numerator = if correlation.rho >= 0.0 {
+        (y - x) + x * correlation.one_minus
+    } else {
+        (y + x) - x * correlation.one_plus
+    };
+    let t = numerator / correlation.complement().sqrt();
+    let value = weight * normal_cdf(t);
+    // `Φ(t)` moves by `φ(t)` per unit of the argument's rounding. An infinite argument gives `Φ` exactly.
+    let argument = if t.is_finite() {
+        let (near, far) = if correlation.rho >= 0.0 {
+            (correlation.one_minus, correlation.one_plus)
+        } else {
+            (correlation.one_plus, correlation.one_minus)
+        };
+        normal_pdf(t) * (accumulation_growth(8) * t.abs() + accumulation_growth(4) * x.abs() * (near / far).sqrt())
+    } else {
+        0.0
+    };
+    let rounding = accumulation_growth(8) * value + weight * argument + SMALLEST_SUBNORMAL;
+    (value, rounding)
+}
+
+fn partials_of(h: f64, k: f64, correlation: Correlation) -> BivariateNormalPartials {
+    let (d_h, d_h_rounding) = conditional_partial(h, k, correlation);
+    let (d_k, d_k_rounding) = conditional_partial(k, h, correlation);
+    let (d_rho, d_rho_rounding) = density(h, k, correlation);
+    BivariateNormalPartials {
+        d_h,
+        d_k,
+        d_rho,
+        d_h_rounding,
+        d_k_rounding,
+        d_rho_rounding,
+    }
+}
+
+/// The analytic partials `(∂_h, ∂_k, ∂_ρ)` of `Φ₂(h, k; ρ)` from a caller-resolved `1 − ρ²`, as in
+/// [`bivariate_normal_cdf_with_complement`]. They exist for `complement > 0`.
+pub fn bivariate_normal_cdf_partials_with_complement(
+    h: f64,
+    k: f64,
+    rho: f64,
+    complement: f64,
+) -> Result<BivariateNormalPartials, BivariateNormalError> {
+    validate(&[("h", h), ("k", k)], rho)?;
+    validate_complement(complement)?;
+    if complement == 0.0 {
+        return Err(BivariateNormalError::SingularCorrelation { rho });
+    }
+    Ok(partials_of(h, k, Correlation::from_complement(rho, complement)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::double_double::DoubleDouble;
     use crate::probability::{
-        NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_cdf, normal_cdf_and_pdf, normal_pdf_bounded,
+        NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_cdf_and_pdf, normal_pdf_bounded,
     };
     use crate::special::gauss_legendre;
     use std::f64::consts::TAU;
@@ -297,6 +448,96 @@ mod tests {
         }
     }
 
+    /// `sup |x| φ(x) = 1/√(2πe) = 0.241970…`, rounded up: the scale of a partial's bound taken at the sup instead of at
+    /// the partial.
+    const ARGUMENT_SENSITIVITY: f64 = 0.2420;
+
+    /// The square root of a double-double, by one correction of the rounded root.
+    fn root_of(value: DoubleDouble) -> DoubleDouble {
+        let root = value.high.sqrt();
+        let remainder = value.sub(DoubleDouble::from_f64(root).mul(DoubleDouble::from_f64(root)));
+        DoubleDouble::renormalized(root, remainder.high / (2.0 * root))
+    }
+
+    const PI_DOUBLE_DOUBLE: DoubleDouble = DoubleDouble {
+        high: PI,
+        low: 1.224_646_799_147_353_2e-16,
+    };
+
+    /// `(1 − ρ, 1 + ρ, 1 − ρ²)` exactly as the production correlation defines them from its computed inputs.
+    fn reference_factors(rho: f64, complement: Option<f64>) -> (DoubleDouble, DoubleDouble, DoubleDouble) {
+        match complement {
+            None => {
+                let one_minus = DoubleDouble::from_f64(1.0).sub(DoubleDouble::from_f64(rho));
+                let one_plus = DoubleDouble::from_f64(1.0).add(DoubleDouble::from_f64(rho));
+                (one_minus, one_plus, one_minus.mul(one_plus))
+            }
+            Some(c) => {
+                let far = DoubleDouble::from_f64(1.0).add(DoubleDouble::from_f64(rho.abs()));
+                let near = DoubleDouble::from_f64(c).div(far);
+                if rho >= 0.0 {
+                    (near, far, DoubleDouble::from_f64(c))
+                } else {
+                    (far, near, DoubleDouble::from_f64(c))
+                }
+            }
+        }
+    }
+
+    /// `φ(x)Φ(t)` with `t` carried in double-double, with an allowance for the reference's own `normal_cdf`
+    /// rounding and product. Production and reference read identical `φ(x)` bits.
+    fn reference_conditional_partial(
+        x: f64,
+        y: f64,
+        rho: f64,
+        factors: (DoubleDouble, DoubleDouble, DoubleDouble),
+    ) -> (f64, f64) {
+        let weight = normal_pdf(x);
+        if weight == 0.0 {
+            return (0.0, 0.0);
+        }
+        let (one_minus, one_plus, complement) = factors;
+        let numerator = if rho >= 0.0 {
+            DoubleDouble::from_f64(y)
+                .sub(DoubleDouble::from_f64(x))
+                .add(DoubleDouble::from_f64(x).mul(one_minus))
+        } else {
+            DoubleDouble::from_f64(y)
+                .add(DoubleDouble::from_f64(x))
+                .sub(DoubleDouble::from_f64(x).mul(one_plus))
+        };
+        let t = numerator.div(root_of(complement));
+        let density = normal_pdf(t.high);
+        let cdf = normal_cdf(t.high) + density * t.low;
+        let value = weight * cdf;
+        let allowance = weight * 2.0 * UNIT_ROUNDOFF * (cdf + density * t.high.abs()) + 2.0 * UNIT_ROUNDOFF * value;
+        (value, allowance)
+    }
+
+    /// `φ₂` with its exponent and scale carried in double-double, with an allowance for the reference's `exp`,
+    /// its first-order correction and the division.
+    fn reference_density(h: f64, k: f64, factors: (DoubleDouble, DoubleDouble, DoubleDouble)) -> (f64, f64) {
+        let (one_minus, one_plus, complement) = factors;
+        let gap = DoubleDouble::from_f64(h.abs()).sub(DoubleDouble::from_f64(k.abs()));
+        let a = gap.mul(gap).mul(DoubleDouble::from_f64(0.5));
+        let product = DoubleDouble::from_f64(h).mul(DoubleDouble::from_f64(k));
+        let b = if product.high < 0.0 { product.negated() } else { product };
+        let signed_factor = if h * k < 0.0 { one_minus } else { one_plus };
+        let exponent = a.div(complement).add(b.div(signed_factor));
+        let head = (-exponent.high).exp() * (1.0 - exponent.low);
+        let scale = DoubleDouble::from_f64(2.0).mul(PI_DOUBLE_DOUBLE).mul(root_of(complement));
+        let value = DoubleDouble::from_f64(head).div(scale).high;
+        (
+            value,
+            3.0 * UNIT_ROUNDOFF * value + SMALLEST_SUBNORMAL * (1.0 + scale.high.recip()),
+        )
+    }
+
+    /// The partials with the complement formed from `ρ`.
+    fn plain_partials(h: f64, k: f64, rho: f64) -> BivariateNormalPartials {
+        partials_of(h, k, Correlation::from_rho(rho))
+    }
+
     /// Neumaier's compensated sum, returned with `Σ|term|`. The rounding left over is the terms' own,
     /// at most a few ε of that magnitude.
     fn compensated_sum(terms: impl IntoIterator<Item = f64>) -> (f64, f64) {
@@ -312,6 +553,20 @@ mod tests {
             magnitude += term.abs();
         }
         (sum + compensation, magnitude)
+    }
+
+    /// Composite Gauss-Legendre with `order` nodes per panel over `breaks`. It returns the integral and
+    /// `Σ|term|`.
+    fn composite(breaks: &[f64], order: usize, integrand: &dyn Fn(f64) -> f64) -> (f64, f64) {
+        let (nodes, weights) = gauss_legendre(order);
+        compensated_sum(breaks.windows(2).flat_map(|panel| {
+            let (middle, half) = (0.5 * (panel[0] + panel[1]), 0.5 * (panel[1] - panel[0]));
+            nodes
+                .iter()
+                .zip(weights.iter())
+                .map(move |(&node, &weight)| half * weight * integrand(middle + half * node))
+                .collect::<Vec<_>>()
+        }))
     }
 
     /// An independent reference: the conditional form `∫_{−40}^{h} φ(x) Φ((k − ρx)/√(1 − ρ²)) dx`, with its value, the
@@ -333,7 +588,7 @@ mod tests {
         if upper <= lower {
             return (0.0, 0.0, 0.0);
         }
-        let s = Correlation::from_rho(rho).complement.sqrt();
+        let s = Correlation::from_rho(rho).complement().sqrt();
         let grid = 2.0_f64.powi(40);
         let distance = |x: f64| ((upper - x) * grid).round() / grid;
         let mut breaks = vec![0.0, distance(lower)];
@@ -454,6 +709,48 @@ mod tests {
     }
 
     #[test]
+    fn partials_integrate_back_to_the_distribution_function() {
+        let panels = |lower: f64, upper: f64| -> Vec<f64> {
+            (0..=8).map(|i| lower + (upper - lower) * f64::from(i) / 8.0).collect()
+        };
+        // `exact` is a difference of two bounded values: their bounds plus the subtraction's rounding.
+        let difference = |upper: BoundedProbability, lower: BoundedProbability| {
+            let value = upper.value - lower.value;
+            (value, upper.rounding + lower.rounding + UNIT_ROUNDOFF * value.abs())
+        };
+        let agree = |(exact, rounding): (f64, f64), integrand: &dyn Fn(f64) -> f64, breaks: &[f64]| {
+            let (integral, magnitude) = composite(breaks, 40, integrand);
+            let coarse = composite(breaks, 20, integrand).0;
+            let allowance = rounding + 4.0 * f64::EPSILON * magnitude + (integral - coarse).abs();
+            (exact - integral).abs() <= allowance
+        };
+        let cdf = |h: f64, k: f64, rho: f64| bivariate_normal_cdf(h, k, rho).unwrap();
+        let partials = plain_partials;
+        for &(h0, h1, k, rho) in &[
+            (-3.0, 1.0, 0.4, 0.3),
+            (-2.0, 2.0, -1.0, -0.8),
+            (-1.0, 0.5, 0.5, 0.97),
+            (0.0, 3.0, 1.0, -0.99),
+        ] {
+            let exact = difference(cdf(h1, k, rho), cdf(h0, k, rho));
+            assert!(agree(exact, &|h| partials(h, k, rho).d_h, &panels(h0, h1)), "d_h {h0} {h1} {k} {rho}");
+            assert!(agree(exact, &|h| partials(k, h, rho).d_k, &panels(h0, h1)), "d_k {h0} {h1} {k} {rho}");
+        }
+        for &(h, k, rho0, rho1) in &[
+            (0.3, -0.7, -0.6, 0.4),
+            (-1.2, -1.0, 0.2, 0.9),
+            (1.5, -1.4, -0.95, -0.5),
+        ] {
+            let exact = difference(cdf(h, k, rho1), cdf(h, k, rho0));
+            assert!(agree(exact, &|rho| partials(h, k, rho).d_rho, &panels(rho0, rho1)), "d_rho {h} {k}");
+        }
+        // Positive control: the conditional partial with the correlation's sign flipped must fail.
+        let (h0, h1, k, rho) = (-3.0, 1.0, 0.4, 0.3);
+        let wrong = |h: f64| conditional_partial(h, k, Correlation::from_rho(-rho)).0;
+        assert!(!agree(difference(cdf(h1, k, rho), cdf(h0, k, rho)), &wrong, &panels(h0, h1)));
+    }
+
+    #[test]
     fn near_singular_correlation_approaches_the_limit_at_the_derived_rate() {
         // |Φ₂(ρ) − Φ₂(±1)| ≤ ∫ dr/(2π√(1 − r²)) = acos|ρ|/2π, and Φ₂ is non-decreasing in ρ.
         for &(h, k) in &[(0.4, 0.4), (-1.0, 2.0), (1.3, -0.2), (-2.5, -2.4), (2.0, -2.0)] {
@@ -490,6 +787,14 @@ mod tests {
         ));
         assert!(bivariate_normal_cdf(0.0, 0.0, f64::NAN).is_err());
         assert!(bivariate_normal_interval_probability(0.0, f64::NAN, 1.0, 0.2).is_err());
+        assert!(matches!(
+            bivariate_normal_cdf_partials_with_complement(0.0, 0.0, -1.0, 0.0),
+            Err(BivariateNormalError::SingularCorrelation { .. })
+        ));
+        assert!(matches!(
+            bivariate_normal_cdf_with_complement(0.0, 0.0, 0.5, -1.0e-3),
+            Err(BivariateNormalError::ComplementOutsideUnitInterval { .. })
+        ));
         let (h, k) = (-0.35, 0.8);
         let phi = |x: f64| normal_cdf_and_pdf(x).0;
         assert_eq!(bivariate_normal_cdf(h, k, 0.0).unwrap().value, phi(h) * phi(k));
@@ -543,6 +848,80 @@ mod tests {
     }
 
     #[test]
+    fn complement_route_agrees_with_the_plain_route() {
+        let bounds = [-3.0_f64, -0.6, 0.0, 0.9, 2.5];
+        let rhos = [-0.99_f64, -0.6, -0.2, 0.3, 0.7, 0.999];
+        for &h in &bounds {
+            for &k in &bounds {
+                for &rho in &rhos {
+                    let complement = Correlation::from_rho(rho).complement();
+                    let plain = bivariate_normal_cdf(h, k, rho).unwrap();
+                    let carried = bivariate_normal_cdf_with_complement(h, k, rho, complement).unwrap();
+                    // Re-forming the vanishing factor by one division moves it by ≤ ε relative, and with it the split's
+                    // `ĉ` and the density's factor. That moves the value by at most `(φ(u*)|u*| + φ₂·c)ε < ε`, on top of
+                    // both calls' own bounds.
+                    assert!(
+                        (plain.value - carried.value).abs() <= plain.rounding + carried.rounding + f64::EPSILON,
+                        "h={h} k={k} rho={rho}"
+                    );
+                    let p = plain_partials(h, k, rho);
+                    let q = bivariate_normal_cdf_partials_with_complement(h, k, rho, complement).unwrap();
+                    // The exponent Q carries ≤ 3ε relative from the re-formed factor, and the arguments of Φ ≤ 2ε
+                    // per unit of |x|. Each side also has its own few ulps.
+                    let exponent = (h * h - 2.0 * rho * h * k + k * k) / (2.0 * complement);
+                    let density_allowance = (8.0 + 6.0 * exponent) * f64::EPSILON * p.d_rho.max(q.d_rho);
+                    assert!((p.d_rho - q.d_rho).abs() <= density_allowance, "d_rho h={h} k={k} rho={rho}");
+                    assert!((p.d_h - q.d_h).abs() <= 4.0 * (1.0 + h.abs()) * f64::EPSILON, "d_h h={h} k={k} rho={rho}");
+                    assert!((p.d_k - q.d_k).abs() <= 4.0 * (1.0 + k.abs()) * f64::EPSILON, "d_k h={h} k={k} rho={rho}");
+                }
+            }
+        }
+        assert!(bivariate_normal_cdf_partials_with_complement(0.0, 0.0, 1.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn complement_keeps_the_digits_a_rounded_correlation_loses() {
+        // The caller's correlation rounds to 1, while its complement is resolved.
+        let (rho, complement) = (1.0_f64, 2.0e-17_f64);
+        // Sheppard at the origin, through the half angle: Φ₂(0,0;ρ) = ½ − asin(√((1 − ρ)/2))/π, with 1 − ρ = c/2. The
+        // reference's own rounding is the subtraction's, `u` of ½, since its quotient is below 10⁻⁹.
+        let expected = 0.5 - (0.5 * complement.sqrt()).asin() / PI;
+        let reference_rounding = 2.0 * UNIT_ROUNDOFF * expected;
+        let carried = bivariate_normal_cdf_with_complement(0.0, 0.0, rho, complement).unwrap();
+        assert!(
+            (carried.value - expected).abs() <= carried.rounding + reference_rounding,
+            "carried={carried:?} expected={expected:e}"
+        );
+        let plain = bivariate_normal_cdf(0.0, 0.0, rho).unwrap();
+        assert!(
+            (plain.value - expected).abs() > plain.rounding + reference_rounding,
+            "the rounded correlation must lose these digits: {plain:?}"
+        );
+
+        // Partials at a nearly equal pair, against an independent route: ρ = √(1 − c), so
+        // 1 − ρ = −expm1(½ log1p(−c)), and φ₂ = φ(h)·φ(t)/√c with t = (k − ρh)/√c.
+        let (h, k) = (0.3_f64, 0.3 + 2.0e-9);
+        let one_minus_rho = -libm::expm1(0.5 * libm::log1p(-complement));
+        let t = ((k - h) + h * one_minus_rho) / complement.sqrt();
+        let expected_d_h = normal_pdf(h) * normal_cdf(t);
+        let expected_d_rho = normal_pdf(h) * normal_pdf(t) / complement.sqrt();
+        let partials = bivariate_normal_cdf_partials_with_complement(h, k, rho, complement).unwrap();
+        assert!(
+            (partials.d_h - expected_d_h).abs() <= 4.0 * f64::EPSILON * normal_pdf(h),
+            "d_h={:e} expected={expected_d_h:e}",
+            partials.d_h
+        );
+        assert!(
+            (partials.d_rho / expected_d_rho - 1.0).abs() <= 16.0 * f64::EPSILON,
+            "d_rho={:e} expected={expected_d_rho:e}",
+            partials.d_rho
+        );
+        // Positive control: the nearest double below 1 forms 1 − ρ² = 2.2e−16 instead of 2e−17, and misses d_h.
+        let rounded = plain_partials(h, k, 1.0 - 0.5 * f64::EPSILON);
+        assert!((rounded.d_h - expected_d_h).abs() > 4.0 * f64::EPSILON * normal_pdf(h));
+    }
+
+    #[test]
     fn bounds_cover_the_complementary_orthant_identity() {
         // Φ₂(h, k; ρ) + Φ₂(h, −k; −ρ) = Φ(h). A constraint active in one orthant is inactive in the other, so the two take
         // different branches of the tree and their errors do not cancel by construction.
@@ -560,12 +939,20 @@ mod tests {
             1.0 - 1.0e-15,
         ];
         // `sign` is the second orthant's correlation over `−ρ`: 1 is the identity, −1 its positive control.
-        let violation = |h: f64, k: f64, rho: f64, sign: f64| {
-            let first = bivariate_normal_cdf(h, k, rho).unwrap();
-            let second = bivariate_normal_cdf(h, -k, -sign * rho).unwrap();
+        let violation = |h: f64, k: f64, rho: f64, complement: Option<f64>, sign: f64| {
+            let (first, second) = match complement {
+                None => (
+                    bivariate_normal_cdf(h, k, rho).unwrap(),
+                    bivariate_normal_cdf(h, -k, -sign * rho).unwrap(),
+                ),
+                Some(c) => (
+                    bivariate_normal_cdf_with_complement(h, k, rho, c).unwrap(),
+                    bivariate_normal_cdf_with_complement(h, -k, -sign * rho, c).unwrap(),
+                ),
+            };
             let total = DoubleDouble::two_sum(first.value, second.value);
             let marginal = normal_cdf_and_pdf(h).0;
-            let gap = ((total.high - marginal) + total.low).abs();
+            let gap = total.sub(DoubleDouble::from_f64(marginal)).high.abs();
             let allowance = first.rounding
                 + second.rounding
                 + NORMAL_CDF_RELATIVE_ERROR * marginal
@@ -576,10 +963,16 @@ mod tests {
         for &h in &bounds {
             for &k in &bounds {
                 for &rho in &rhos {
-                    let (gap, allowance) = violation(h, k, rho, 1.0);
-                    assert!(gap <= allowance, "h={h} k={k} rho={rho} gap={gap:e} allowance={allowance:e}");
-                    let (gap, allowance) = violation(h, k, rho, -1.0);
-                    control_fails |= gap > allowance;
+                    let complement = Correlation::from_rho(rho).complement();
+                    for route in [None, Some(complement)] {
+                        let (gap, allowance) = violation(h, k, rho, route, 1.0);
+                        assert!(
+                            gap <= allowance,
+                            "h={h} k={k} rho={rho} route={route:?} gap={gap:e} allowance={allowance:e}"
+                        );
+                        let (gap, allowance) = violation(h, k, rho, route, -1.0);
+                        control_fails |= gap > allowance;
+                    }
                 }
             }
         }
@@ -592,9 +985,136 @@ mod tests {
             (39.19201545958627, -39.19205436181838, -0.9999990463256836),
             (-0.03, -0.03, -0.9999990463256836),
         ] {
-            let (gap, allowance) = violation(h, k, rho, 1.0);
+            let (gap, allowance) = violation(h, k, rho, None, 1.0);
             assert!(gap <= allowance, "h={h} k={k} rho={rho} gap={gap:e} allowance={allowance:e}");
         }
         assert!(control_fails, "the identity with the second correlation's sign dropped must fail somewhere");
+    }
+
+    #[test]
+    fn partial_rounding_bounds_cover_a_double_double_reference() {
+        let bounds = [-10.0_f64, -4.5, -1.3, 0.0, 0.6, 2.2, 5.0, 9.5, 25.0];
+        let rhos = [-0.9999_f64, -0.9, -0.4, 0.2, 0.7, 0.99, 0.999_999];
+        let mut density_needs_its_exponent_term = false;
+        let mut partial_bound_is_resolved = false;
+        let mut check = |h: f64, k: f64, rho: f64, complement: Option<f64>| {
+            let partials = match complement {
+                None => plain_partials(h, k, rho),
+                Some(c) => bivariate_normal_cdf_partials_with_complement(h, k, rho, c).unwrap(),
+            };
+            let factors = reference_factors(rho, complement);
+            for (production, rounding, (reference, allowance), name) in [
+                (
+                    partials.d_h,
+                    partials.d_h_rounding,
+                    reference_conditional_partial(h, k, rho, factors),
+                    "d_h",
+                ),
+                (
+                    partials.d_k,
+                    partials.d_k_rounding,
+                    reference_conditional_partial(k, h, rho, factors),
+                    "d_k",
+                ),
+            ] {
+                let gap = (production - reference).abs();
+                assert!(
+                    gap <= rounding + allowance,
+                    "{name} h={h} k={k} rho={rho} c={complement:?} gap={gap:e} rounding={rounding:e}"
+                );
+                partial_bound_is_resolved |= gap > (rounding + allowance) / 64.0;
+            }
+            let (reference, allowance) = reference_density(h, k, factors);
+            let gap = (partials.d_rho - reference).abs();
+            assert!(
+                gap <= partials.d_rho_rounding + allowance,
+                "d_rho h={h} k={k} rho={rho} c={complement:?} gap={gap:e} rounding={:e}",
+                partials.d_rho_rounding
+            );
+            density_needs_its_exponent_term |= gap > 8.0 * UNIT_ROUNDOFF * partials.d_rho + allowance;
+        };
+        for &h in &bounds {
+            for &k in &bounds {
+                for &rho in &rhos {
+                    check(h, k, rho, None);
+                    check(h, k, rho, Some(Correlation::from_rho(rho).complement()));
+                }
+            }
+        }
+        check(0.3, 0.3 + 2.0e-9, 1.0, Some(2.0e-17));
+        // Positive controls: the exponent's 8uE term is needed somewhere, and some gap exceeds 1/64 of its bound.
+        assert!(density_needs_its_exponent_term, "dropping the 8uE term must break the density bound somewhere");
+        assert!(partial_bound_is_resolved, "the reference must resolve the partial bounds to 1/64");
+    }
+
+    #[test]
+    fn partials_keep_a_subnormal_complement_resolved() {
+        // At |ρ| = 1 the vanishing factor of the smallest subnormal complement rounds to zero. So a determinant formed
+        // as the product of the factors collapses. It gave a zero scale, and NaN or infinite partials.
+        let complement = f64::from_bits(1);
+        assert_eq!((complement / 2.0) * 2.0, 0.0, "the factor product underflows at this complement");
+        let root = complement.sqrt();
+        // A tie at ρ = 1: t = 0, so ∂_hΦ₂ = ½φ(h), and φ₂ = exp(−h²/2)/(2π√c) is finite and representable.
+        let h = 0.4_f64;
+        let tie = bivariate_normal_cdf_partials_with_complement(h, h, 1.0, complement).unwrap();
+        assert!(tie.d_h.is_finite() && tie.d_k.is_finite() && tie.d_rho.is_finite(), "{tie:?}");
+        assert!((tie.d_h - 0.5 * normal_pdf(h)).abs() <= tie.d_h_rounding, "{tie:?}");
+        assert_eq!(tie.d_k, tie.d_h);
+        let expected_density = normal_pdf(h) / ((2.0 * PI).sqrt() * root);
+        // The reference's own rounding: normal_pdf (5u) and the square root, product and division (3u).
+        assert!(
+            (tie.d_rho - expected_density).abs() <= tie.d_rho_rounding + 8.0 * UNIT_ROUNDOFF * expected_density,
+            "d_rho={:e} expected={expected_density:e}",
+            tie.d_rho
+        );
+        assert!(tie.d_h_rounding.is_finite() && tie.d_rho_rounding.is_finite(), "{tie:?}");
+        // Opposite signs at ρ = 1: the step limits φ(h)·1[h < k] and φ(k)·1[k < h], and a vanishing density.
+        let (x, y) = (0.3_f64, -0.2_f64);
+        let split = bivariate_normal_cdf_partials_with_complement(x, y, 1.0, complement).unwrap();
+        assert_eq!(split.d_h, 0.0, "{split:?}");
+        assert!((split.d_k - normal_pdf(y)).abs() <= split.d_k_rounding, "{split:?}");
+        assert_eq!(split.d_rho, 0.0, "{split:?}");
+        assert!(split.d_rho_rounding.is_finite(), "{split:?}");
+        // The value takes the exact singular branch.
+        assert_eq!(
+            bivariate_normal_cdf_with_complement(x, y, 1.0, complement).unwrap().value,
+            normal_cdf_and_pdf(y).0
+        );
+    }
+
+    #[test]
+    fn partial_rounding_bounds_scale_with_the_partials_in_the_lower_tail() {
+        // Where ρ ≤ 0 and both constraints are active, a caller needs relative accuracy, and
+        // t = (k − ρh)/√(1 − ρ²) ≤ 0 and φ(t)/Φ(t) ≤ |t| + 1. So each bound is at most u·(8 + (|t| + 1)(8|t| + 4|h|))
+        // of its partial, plus the smallest subnormal.
+        let cells = [
+            (-3.0_f64, -3.0_f64, -0.9_f64),
+            (-3.0, -3.0, -0.5),
+            (-5.0, -5.0, -0.5),
+            (-8.0, -8.0, -0.5),
+            (-6.0, 1.0, -0.8),
+            (-4.2426, 0.7071, -0.4),
+        ];
+        let mut sup_scale_certifies_nothing = false;
+        for &(h, k, rho) in &cells {
+            let partials = plain_partials(h, k, rho);
+            let sigma = ((1.0 - rho) * (1.0 + rho)).sqrt();
+            for (partial, rounding, x, y) in [
+                (partials.d_h, partials.d_h_rounding, h, k),
+                (partials.d_k, partials.d_k_rounding, k, h),
+            ] {
+                let t = (y - rho * x) / sigma;
+                assert!(t <= 0.0, "cell ({h}, {k}, {rho}) is outside the lower-tail regime");
+                let relative = UNIT_ROUNDOFF * (8.0 + (t.abs() + 1.0) * (8.0 * t.abs() + 4.0 * x.abs()));
+                assert!(
+                    rounding <= relative * partial + SMALLEST_SUBNORMAL,
+                    "({h}, {k}, {rho}) partial={partial:e} rounding={rounding:e} relative={relative:e}"
+                );
+                // Positive control: the previous sup-scale bound u·φ(x)·8·sup|t|φ(t) exceeds the partial itself here,
+                // so it certified no relative digit.
+                sup_scale_certifies_nothing |= UNIT_ROUNDOFF * normal_pdf(x) * 8.0 * ARGUMENT_SENSITIVITY > partial;
+            }
+        }
+        assert!(sup_scale_certifies_nothing, "the sup-scale bound must exceed some lower-tail partial");
     }
 }
