@@ -298,11 +298,10 @@ pub enum FitResult {
     /// the structural detector [`residual_cascade_fast_path`] fires on an
     /// eligible scattered-low-d Gaussian fit past the dense-kernel cliff and
     /// every in-cascade proof succeeds. Structurally ineligible shapes stay on
-    /// the dense `fit_model` path; after the cascade route is selected, a
-    /// quasi-uniformity, automatic-REML, or convergence refusal propagates
-    /// instead of silently changing estimators. The cascade-bearing model carries the
+    /// the dense `fit_model` path; after the cascade route is selected, its
+    /// refusals propagate instead of silently changing estimators. The cascade-bearing model carries the
     /// [`ResidualCascadeFit`](gam_solve::residual_cascade::ResidualCascadeFit)
-    /// directly — knots-free nested geometry, coefficients, the factored
+    /// directly: the nested geometry, the coefficients, the factorized
     /// precision, and an exact per-row `predict`; the CLI/FFI save paths build
     /// the persistence payload from its `to_state` snapshot.
     ResidualCascade(gam_solve::residual_cascade::ResidualCascadeFit),
