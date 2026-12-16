@@ -285,7 +285,6 @@ model = gamfit.fit(train_df, "Surv(entry, exit, event) ~ s(age) + bmi")
 pred = model.predict(test_df)
 S = pred.survival_at([1, 5, 10, 20])
 H = pred.cumulative_hazard_at([10])
-pred.write_survival_at_csv("surv.csv", times=[1, 5, 10])  # streamed
 ```
 
 Event histories. `gam_models::event_history` fits marked counting

@@ -1,8 +1,6 @@
-"""The curves of a survival prediction: at any time, in tiles, as CSV, as an interval."""
+"""The curves of a survival prediction: at any time and as an interval."""
 
 from __future__ import annotations
-
-import csv
 
 import numpy as np
 import pandas as pd
@@ -79,34 +77,6 @@ def test_every_real_time_has_a_value() -> None:
             curve.survival_at(refused)
 
 
-def test_tiles_and_csv_hold_the_same_numbers(tmp_path) -> None:
-    curves = _constant_hazard(
-        [0.1, 0.2, 0.3],
-        [0.0, 5.0, 10.0],
-        id_column="who",
-        row_ids=['plain', 'with, comma', 'with "quote"'],
-    )
-    times = np.linspace(0.0, 12.0, 7)
-    for kind in ("survival", "hazard", "cumulative_hazard"):
-        dense = getattr(curves, f"{kind}_at")(times)
-        tiled = np.full_like(dense, np.nan)
-        for rows, columns, block in getattr(curves, f"{kind}_at_chunks")(
-            times, people_chunk=2, time_grid_chunk=3
-        ):
-            assert block.shape[0] <= 2 and block.shape[1] <= 3
-            tiled[rows, columns] = block
-        np.testing.assert_array_equal(tiled, dense)
-
-    curves.write_survival_at_csv(tmp_path / "curves.csv", times)
-    with open(tmp_path / "curves.csv", newline="") as handle:
-        header, *lines = csv.reader(handle)
-    assert header == ["row", "who", "time", "survival"]
-    assert [line[1] for line in lines] == np.repeat(curves.row_ids, len(times)).tolist()
-    written = np.array([[float(line[2]), float(line[3])] for line in lines])
-    np.testing.assert_array_equal(written[:, 0], np.tile(times, 3))
-    np.testing.assert_array_equal(written[:, 1], curves.survival_at(times).ravel())
-
-
 def test_competing_risks_match_the_constant_hazard_closed_form() -> None:
     times = np.array([0.0, 2.0, 5.0, 10.0])
     disease, death = np.array([0.12, 0.06]), np.array([0.05, 0.02])
@@ -145,7 +115,7 @@ def test_concordance_scores_the_risk_order() -> None:
     assert np.isnan(curves.concordance([5.0, 15.0, 25.0], np.zeros(3)))
 
 
-def test_an_interval_request_returns_the_posterior_interval(weibull, tmp_path) -> None:
+def test_an_interval_request_returns_the_posterior_interval(weibull) -> None:
     model, rows = weibull
     point = model.predict(rows)
     assert point.survival_lower is None and point.survival_interval_at([5.0]) is None
@@ -163,8 +133,4 @@ def test_an_interval_request_returns_the_posterior_interval(weibull, tmp_path) -
     middle = banded.times[len(banded.times) // 2]
     lower, upper = banded.survival_interval_at(middle)
     assert np.all(lower < upper) and lower.shape == (len(rows), 1)
-
-    banded.write_survival_at_csv(tmp_path / "fit.csv", middle)
-    table = pd.read_csv(tmp_path / "fit.csv")
-    assert table["who"].tolist() == rows["who"].tolist()
-    np.testing.assert_allclose(table["survival"], banded.survival_at(middle)[:, 0])
+    assert list(banded.row_ids) == rows["who"].tolist()

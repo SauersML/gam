@@ -350,7 +350,8 @@ df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c), "event": (t <= c).ast
 test_df = df.head(5)
 
 pred = gamfit.fit(df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20, 50, 100])
+times = [1, 5, 10, 20, 50, 100]
+pd.DataFrame(pred.survival_at(times), columns=times).to_csv("surv.csv")
 ```
 
 ## Calibrated marginal-slope pipeline

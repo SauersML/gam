@@ -1,9 +1,6 @@
-//! Typed survival-surface interpolation and resource policy.
-//!
-//! Saved survival, cumulative-hazard, hazard, and standard-error matrices all
-//! share one boundary law and one chunk geometry.  Frontends name the surface
-//! kind; they do not supply numeric extrapolation constants or independently
-//! decide when/how to tile the matrix.
+//! The law by which a saved survival, cumulative-hazard, hazard or standard-error curve is read
+//! between and beyond its grid times. Frontends name the kind of curve; they supply no
+//! extrapolation constants.
 
 use ndarray::{Array2, ArrayView1, ArrayView2};
 use rayon::prelude::*;
@@ -20,7 +17,7 @@ fn validate_dense_surface_shape(n_rows: usize, n_columns: usize) -> Result<(), S
     let cap = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     if bytes > cap {
         return Err(format!(
-            "dense survival surface {n_rows}x{n_columns} requires {bytes} bytes, exceeding the current single-materialization cap of {cap} bytes; consume survival chunks or stream CSV instead"
+            "dense survival surface {n_rows}x{n_columns} requires {bytes} bytes, exceeding the current single-materialization cap of {cap} bytes; ask for fewer rows or times at once"
         ));
     }
     Ok(())
@@ -232,28 +229,6 @@ impl<'a> SurvivalSurface<'a> {
             .map_err(|error| format!("failed to assemble survival surface: {error}"))
     }
 
-    /// Evaluate through explicit tiles chosen by the shared resource policy.
-    pub fn interpolate_chunked(
-        &self,
-        query: ArrayView1<'_, f64>,
-        chunk_policy: SurvivalSurfaceChunkPolicy,
-        people_chunk: Option<usize>,
-        time_chunk: Option<usize>,
-    ) -> Result<Array2<f64>, String> {
-        validate_dense_surface_shape(self.values.nrows(), query.len())?;
-        let chunks =
-            chunk_policy.chunks(self.values.nrows(), query.len(), people_chunk, time_chunk)?;
-        let mut output = Array2::<f64>::zeros((self.values.nrows(), query.len()));
-        for chunk in chunks {
-            for row in chunk.row_start..chunk.row_end {
-                for time_index in chunk.time_start..chunk.time_end {
-                    output[[row, time_index]] = self.value_at(row, query[time_index])?;
-                }
-            }
-        }
-        Ok(output)
-    }
-
     /// Pointwise hazard of a stored piecewise-linear cumulative-hazard
     /// surface.
     ///
@@ -307,21 +282,6 @@ impl<'a> SurvivalSurface<'a> {
         }
         Ok(output)
     }
-}
-
-/// One half-open tile in a row × time surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SurvivalSurfaceChunk {
-    pub row_start: usize,
-    pub row_end: usize,
-    pub time_start: usize,
-    pub time_end: usize,
-}
-
-/// Resource-derived chunk geometry for survival surfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SurvivalSurfaceChunkPolicy {
-    target_cells: usize,
 }
 
 /// Convert a survival-probability matrix to failure probabilities.
@@ -461,78 +421,6 @@ fn exponential_cumulative_hazard_at(hazard: f64, time: f64) -> f64 {
     hazard * time
 }
 
-impl Default for SurvivalSurfaceChunkPolicy {
-    fn default() -> Self {
-        let target_bytes =
-            gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes;
-        Self {
-            target_cells: (target_bytes / std::mem::size_of::<f64>()).max(1),
-        }
-    }
-}
-
-impl SurvivalSurfaceChunkPolicy {
-    pub fn target_cells(self) -> usize {
-        self.target_cells
-    }
-
-    /// Shape used when neither dimension is explicitly pinned.
-    pub fn default_shape(self) -> (usize, usize) {
-        let time = (self.target_cells as f64).sqrt().floor() as usize;
-        let time = time.max(1);
-        let people = (self.target_cells / time).max(1);
-        (people, time)
-    }
-
-    pub fn should_chunk(self, n_rows: usize, n_times: usize) -> bool {
-        n_rows.saturating_mul(n_times) > self.target_cells
-    }
-
-    pub(crate) fn resolve_shape(
-        self,
-        people: Option<usize>,
-        times: Option<usize>,
-    ) -> Result<(usize, usize), String> {
-        if people == Some(0) {
-            return Err("people_chunk must be positive".to_string());
-        }
-        if times == Some(0) {
-            return Err("time_grid_chunk must be positive".to_string());
-        }
-        Ok(match (people, times) {
-            (Some(people), Some(times)) => (people, times),
-            (Some(people), None) => (people, (self.target_cells / people).max(1)),
-            (None, Some(times)) => ((self.target_cells / times).max(1), times),
-            (None, None) => self.default_shape(),
-        })
-    }
-
-    pub fn chunks(
-        self,
-        n_rows: usize,
-        n_times: usize,
-        people: Option<usize>,
-        times: Option<usize>,
-    ) -> Result<Vec<SurvivalSurfaceChunk>, String> {
-        let (people, times) = self.resolve_shape(people, times)?;
-        let row_tiles = n_rows.div_ceil(people);
-        let time_tiles = n_times.div_ceil(times);
-        let mut chunks = Vec::with_capacity(row_tiles.saturating_mul(time_tiles));
-        for row_start in (0..n_rows).step_by(people) {
-            let row_end = (row_start + people).min(n_rows);
-            for time_start in (0..n_times).step_by(times) {
-                chunks.push(SurvivalSurfaceChunk {
-                    row_start,
-                    row_end,
-                    time_start,
-                    time_end: (time_start + times).min(n_times),
-                });
-            }
-        }
-        Ok(chunks)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,23 +453,6 @@ mod tests {
             cumulative.value_at(0, f64::INFINITY).unwrap(),
             f64::INFINITY
         );
-    }
-
-    #[test]
-    fn chunk_defaults_come_from_the_runtime_byte_policy() {
-        let policy = SurvivalSurfaceChunkPolicy::default();
-        let (people, times) = policy.default_shape();
-        assert!(people > 0 && times > 0);
-        assert!(people.saturating_mul(times) <= policy.target_cells());
-        assert!(policy.target_cells() - people * times < times);
-    }
-
-    #[test]
-    fn explicit_chunk_dimension_derives_its_companion_from_the_same_budget() {
-        let policy = SurvivalSurfaceChunkPolicy::default();
-        let (people, times) = policy.resolve_shape(None, Some(8)).unwrap();
-        assert_eq!(times, 8);
-        assert_eq!(people, policy.target_cells() / 8);
     }
 
     #[test]

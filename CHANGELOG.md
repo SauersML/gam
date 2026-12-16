@@ -29,6 +29,9 @@
   - **Penalties.** `value`, `value_grad` and `hvp` work on arrays of the three libraries.
     `CompositePenalty` is `PenaltySum`, which `+` makes. `IsometryPenalty` is gone: no fit could
     use it, since it needs the derivatives of a decoder that a fit does not have.
+  - **Survival curves.** `survival_at`, `hazard_at` and `cumulative_hazard_at` give arrays. Their
+    `*_at_chunks` iterators and `write_survival_at_csv` read curves that the prediction already
+    held in memory, and are gone.
   - **Manifolds.** `gamfit.geometry` is gone; `gamfit.manifolds` has every manifold once, with
     `Product(...)` for products and cylinders. All of them have `distance`, and torch and JAX can
     differentiate `exp` on `Poincare` too. `Poincare.project` is gone. `Poincare.distance` and

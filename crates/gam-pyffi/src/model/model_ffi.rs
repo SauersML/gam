@@ -7,7 +7,7 @@ use gam::families::inference::saved_summary::{
     prediction_model_class_label, saved_model_report_input,
 };
 
-use survival_surface_io::{survival_chunk_ranges, survival_curve_at, write_survival_csv};
+use survival_surface_io::survival_curve_at;
 
 /// How to predict.
 struct PyPredictOptions {

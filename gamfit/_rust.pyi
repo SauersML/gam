@@ -94,7 +94,6 @@ __all__ = [
     "sphere_frechet_mean",
     "stack_topologies_gaussian",
     "stacked_predictive_mean",
-    "survival_chunk_ranges",
     "survival_concordance",
     "survival_curve_at",
     "survival_lifted_metrics_from_predictions",
@@ -107,7 +106,6 @@ __all__ = [
     "transformation_score_table",
     "validate_formula",
     "write_saved_model_file",
-    "write_survival_csv",
 ]
 
 __version__: str
@@ -425,8 +423,6 @@ def stack_topologies_gaussian(y: Sequence[float], means: Sequence[Sequence[float
 
 def stacked_predictive_mean(weights: Sequence[float], means: Sequence[Sequence[float]]) -> list[float]: ...
 
-def survival_chunk_ranges(n_rows: int, n_times: int, people_chunk: int | None = ..., time_grid_chunk: int | None = ...) -> list[tuple[int, int, int, int]]: ...
-
 def survival_concordance(event_times: Sequence[float], risk_score: Sequence[float], events: Sequence[float]) -> float: ...
 
 def survival_curve_at(kind: str, grid: NDArray[np.float64], curve: NDArray[np.float64], times: NDArray[np.float64]) -> NDArray[np.float64]: ...
@@ -450,5 +446,3 @@ def transformation_score_table(model: _FittedModel, rows: _EncodedTable) -> NDAr
 def validate_formula(rows: _EncodedTable, formula: str, config_json: str) -> str: ...
 
 def write_saved_model_file(path: str | os.PathLike[str], saved: bytes) -> None: ...
-
-def write_survival_csv(path: str | os.PathLike[str], grid: NDArray[np.float64], survival: NDArray[np.float64], times: NDArray[np.float64], ids: tuple[str, Sequence[str]] | None) -> None: ...

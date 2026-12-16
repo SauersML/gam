@@ -30,8 +30,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(survival_curve_at, module)?)?;
-    module.add_function(wrap_pyfunction!(survival_chunk_ranges, module)?)?;
-    module.add_function(wrap_pyfunction!(write_survival_csv, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_columns, module)?)?;
     module.add_function(wrap_pyfunction!(encoded_table_from_arrow, module)?)?;
     crate::saved_model::register(module)?;

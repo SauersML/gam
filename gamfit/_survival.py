@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -178,62 +177,6 @@ class SurvivalPrediction:
         return (
             self._at("survival", self.survival_lower, times),
             self._at("survival", self.survival_upper, times),
-        )
-
-    def _chunks(
-        self,
-        kind: str,
-        curve: Any,
-        times: Any,
-        people_chunk: int | None,
-        time_grid_chunk: int | None,
-    ) -> Iterator[tuple[slice, slice, Any]]:
-        times = _query_times(times)
-        for row_start, row_stop, time_start, time_stop in rust_module().survival_chunk_ranges(
-            len(curve), len(times), people_chunk, time_grid_chunk
-        ):
-            rows, columns = slice(row_start, row_stop), slice(time_start, time_stop)
-            yield rows, columns, self._at(kind, curve[rows], times[columns])
-
-    def survival_at_chunks(
-        self,
-        times: Any,
-        *,
-        people_chunk: int | None = None,
-        time_grid_chunk: int | None = None,
-    ) -> Iterator[tuple[slice, slice, Any]]:
-        """:meth:`survival_at` as ``(row_slice, time_slice, block)`` tiles."""
-        return self._chunks("survival", self.survival, times, people_chunk, time_grid_chunk)
-
-    def hazard_at_chunks(
-        self,
-        times: Any,
-        *,
-        people_chunk: int | None = None,
-        time_grid_chunk: int | None = None,
-    ) -> Iterator[tuple[slice, slice, Any]]:
-        """:meth:`hazard_at` as ``(row_slice, time_slice, block)`` tiles."""
-        return self._chunks("hazard", self.hazard, times, people_chunk, time_grid_chunk)
-
-    def cumulative_hazard_at_chunks(
-        self,
-        times: Any,
-        *,
-        people_chunk: int | None = None,
-        time_grid_chunk: int | None = None,
-    ) -> Iterator[tuple[slice, slice, Any]]:
-        """:meth:`cumulative_hazard_at` as ``(row_slice, time_slice, block)`` tiles."""
-        return self._chunks(
-            "cumulative_hazard", self.cumulative_hazard, times, people_chunk, time_grid_chunk
-        )
-
-    def write_survival_at_csv(self, path: str | Path, times: Any) -> None:
-        """Write one ``row[, id], time, survival`` line per row and time."""
-        ids = None
-        if self.id_column is not None and self.row_ids is not None:
-            ids = (self.id_column, [str(value) for value in self.row_ids])
-        rust_module().write_survival_csv(
-            path, self.times, self.survival, _query_times(times), ids
         )
 
     def risk_score_at(self, horizon: float) -> Any:

@@ -286,31 +286,8 @@ Restricted mean survival time is the area under the survival curve up to a
 horizon. `pred.columns["rmst"]` holds it for the horizon `pred.rmst_tau`, the
 last grid time; pass `time_grid=` to `predict` to choose another one.
 
-For dense surfaces on large cohorts use the chunked iterators or stream
-to CSV:
-
-```python
-import numpy as np
-import pandas as pd
-import gamfit
-
-rng = np.random.default_rng(0)
-n = 400
-df = pd.DataFrame({"age": rng.uniform(40, 80, n), "bmi": rng.normal(27, 4, n)})
-t = rng.exponential(10 * np.exp(-0.04 * (df["age"] - 60) - 0.05 * (df["bmi"] - 27)))
-c = rng.uniform(2, 25, n)
-df["entry"], df["exit"], df["event"] = 0.0, np.minimum(t, c), (t <= c).astype(float)
-train_df, test_df = df.iloc[:300], df.iloc[300:]
-
-def process(block):                     # stand-in for your own per-chunk work
-    print(block.shape, block.mean(axis=0))
-
-pred = gamfit.fit(train_df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-for row_slice, time_slice, block in pred.survival_at_chunks([1, 5, 10, 20]):
-    process(block)
-
-pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20])
-```
+The curves are plain arrays, so
+`pd.DataFrame(pred.survival_at(times), columns=times).to_csv(path)` writes them.
 
 For separate cause-specific fits, predict each endpoint and assemble CIFs
 on the same grid:

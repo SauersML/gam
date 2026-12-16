@@ -321,63 +321,8 @@ pred.survival_se_at(times)         # SE of S(t), or None without interval=
 `times` is a number or any array of numbers. `S(t)` is 1 for `t <= 0` and 0 at
 infinity; NaN and an empty input are refused.
 
-### Chunked iteration
-
-To work through a large result without holding the full matrix, iterate over
-its tiles:
-
-```python
-import numpy as np
-import pandas as pd
-import gamfit
-
-rng = np.random.default_rng(0)
-n = 400
-age, bmi = rng.uniform(40, 75, n), rng.normal(27, 4, n)
-t = rng.exponential(1 / np.exp(-3 + 0.04 * (age - 55) + 0.05 * (bmi - 27)))
-c = rng.exponential(20, n)
-train_df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c) + 0.1,
-                         "event": (t < c).astype(float), "age": age, "bmi": bmi})
-test_df = train_df.head(20)
-blocks = []
-process = blocks.append
-
-pred = gamfit.fit(train_df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-for row_slice, time_slice, block in pred.survival_at_chunks(
-    times=[1, 5, 10, 20, 50, 100],
-    people_chunk=50_000,
-    time_grid_chunk=64,
-):
-    process(block)  # shape (len(row_slice), len(time_slice))
-```
-
-`hazard_at_chunks` and `cumulative_hazard_at_chunks` are equivalent
-generators for the matching surfaces.
-
-### Stream to CSV
-
-```python
-import numpy as np
-import pandas as pd
-import gamfit
-
-rng = np.random.default_rng(0)
-n = 400
-age, bmi = rng.uniform(40, 75, n), rng.normal(27, 4, n)
-t = rng.exponential(1 / np.exp(-3 + 0.04 * (age - 55) + 0.05 * (bmi - 27)))
-c = rng.exponential(20, n)
-train_df = pd.DataFrame({"entry": 0.0, "exit": np.minimum(t, c) + 0.1,
-                         "event": (t < c).astype(float), "age": age, "bmi": bmi})
-test_df = train_df.head(20)
-
-pred = gamfit.fit(train_df, "Surv(entry, exit, event) ~ s(age) + bmi").predict(test_df)
-pred.write_survival_at_csv("surv.csv", times=[1, 5, 10, 20])
-```
-
-Writes one row per `(prediction_row, time)` pair. Columns are
-`row, time, survival` when no id column is set, or
-`row, <id_column>, time, survival` when `id_column=` was passed to
-`predict`. The destination is truncated if it exists.
+The curves are plain arrays:
+`pd.DataFrame(pred.survival_at(times), columns=times).to_csv(path)` writes them.
 
 ### Survival uncertainty
 
