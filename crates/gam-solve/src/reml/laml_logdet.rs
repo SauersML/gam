@@ -509,10 +509,12 @@ fn root_scale_hessian_operator_inner(
         vectors_t.ok_or_else(|| "root SVD omitted requested right vectors".to_string())?;
     // ── The first-order error of `log|H| = 2·Σ ln σ_i`. The SVD moves each `σ_i` by at most
     //    `root_band`. The data half's QR moves column `j` of `B` by `Δb_j`, at most
-    //    `γ_{n·p}·‖b_j‖`, and with it `log|BᵀB|` by `2·Σ_j Δb_jᵀ·B·H⁻¹e_j`, where
-    //    `‖B·H⁻¹e_j‖ = √(H⁻¹)_jj`. The assembled matrix's band `p·ε·‖H‖·Σ 1/σ_i²` is not this
-    //    route's error: it is what the root was taken to avoid.
-    let qr_growth = gam_math::roundoff::accumulation_growth(data_root.source_rows.max(1) * p);
+    //    `γ_{m·p}·‖b_j‖`, and with it `log|BᵀB|` by `2·Σ_j Δb_jᵀ·B·H⁻¹e_j`, where
+    //    `‖B·H⁻¹e_j‖ = √(H⁻¹)_jj`. Of `m ≤ 5n/4` rows, `n` are the design's; the rest is the `p`
+    //    rows of `R` each block of at least `4p` rows takes along. The assembled matrix's band
+    //    `p·ε·‖H‖·Σ 1/σ_i²` is not this route's error: it is what the root was taken to avoid.
+    let qr_rows = data_root.source_rows + data_root.source_rows / 4;
+    let qr_growth = gam_math::roundoff::accumulation_growth(qr_rows.max(1) * p);
     let from_svd: f64 = singular.iter().map(|sigma| root_band / sigma).sum();
     let from_qr: f64 = (0..p)
         .map(|j| {
