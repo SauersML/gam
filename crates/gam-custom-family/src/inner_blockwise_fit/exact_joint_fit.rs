@@ -666,7 +666,6 @@ fn jeffreys_at<F: CustomFamily + Clone + Send + Sync + 'static>(
 
 /// The Newton step by preconditioned conjugate gradients, when that is the only
 /// affordable route or a measured spectrum prices it below a dense solve.
-#[allow(clippy::too_many_arguments)]
 fn conjugate_gradient_step(
     source: &JointHessianSource,
     ranges: &[(usize, usize)],
