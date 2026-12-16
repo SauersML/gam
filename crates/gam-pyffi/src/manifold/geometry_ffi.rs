@@ -277,10 +277,10 @@ fn predict_encoded_table_impl(
 /// without an offset. A Gaussian row's set is that of the fit that re-selects
 /// the smoothing strength by REML on the augmented rows, which carries the
 /// distribution-free finite-sample ≥`conformal_level` marginal-coverage
-/// theorem under the symmetry assumptions below. A one-strength Bernoulli row
-/// re-selects that strength by augmented LAML for each label, propagating a
-/// failed selection. Other GLM rows use the certified augmented refit at the frozen
-/// penalty. The returned `conformal_certificate` column is `0` (exact_frozen:
+/// theorem under the symmetry assumptions below. Bernoulli and Poisson rows
+/// re-select every smoothing strength by augmented LAML for each label, and a
+/// failed selection is an error. The other GLM rows use the certified augmented refit
+/// at the frozen penalty. The returned `conformal_certificate` column is `0` (exact_frozen:
 /// representable-f64 membership for the stored affine coefficients), `1`
 /// (honest_refit enclosure), or `2` (conservative_frozen enclosure), with
 /// negative refusal codes otherwise. Layer-1 coordinates do not claim exact

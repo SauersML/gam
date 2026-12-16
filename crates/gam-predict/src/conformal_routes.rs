@@ -320,11 +320,11 @@ pub fn full_conformal_prediction(
         )
     } else {
         format!(
-            "full-conformal by certified augmented refits and per-label LAML re-selection \
-             for one-strength Bernoulli models \
+            "full-conformal by certified augmented refits, with LAML re-selection of the \
+             smoothing strengths for Bernoulli and Poisson models \
              (conservative numerical enclosure at nominal {percent:.0}% marginal coverage under \
              exchangeable supplied rows and a fixed symmetric fitting map; independent tie \
-             randomization; conformal_certificate 1 for Bernoulli re-selection, 2 for a \
+             randomization; conformal_certificate 1 where the strengths are re-selected, 2 for a \
              frozen map with no selected strength, and a negative code for a refused \
              guarantee; endpoint membership is reported by \
              conformal_lower_closed/conformal_upper_closed)"
