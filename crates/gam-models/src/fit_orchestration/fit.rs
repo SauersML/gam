@@ -2136,6 +2136,75 @@ fn survival_first_inner_start(
     selected.map_or_else(|| beta0.clone(), |(_, solve, _)| solve.end_point.clone())
 }
 
+/// Name a failed smoothing search after its cause when the data do not fix the
+/// level of the baseline (#4593).
+///
+/// With delayed entry on every row the likelihood sees only increments of the
+/// cumulative hazard, and the penalized objective has a finite value at an
+/// infinite level ([`crate::survival::WorkingModelSurvival::runaway_level_limit`]).
+/// Where the inner mode is not below that value it is not the best fit, and at the
+/// smoothing parameter where the mode disappears the Laplace criterion falls to
+/// `−∞`: no search can select a smoothing parameter there. `last_mode` is the
+/// search's last certified inner mode with its ρ.
+///
+/// It is read only after the search has failed, so no fit is refused that would
+/// otherwise be returned. A failure with another cause is returned unchanged.
+fn name_unidentified_baseline_level(
+    model: &crate::survival::WorkingModelSurvival,
+    intercept_column: Option<usize>,
+    last_mode: Option<&(Array1<f64>, Array1<f64>)>,
+    failure: FitFailure,
+) -> FitFailure {
+    let (Some(intercept_column), Some((rho, beta))) = (intercept_column, last_mode) else {
+        return failure;
+    };
+    let compare = || -> Result<Option<(f64, f64)>, String> {
+        let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())
+            .map_err(|error| error.to_string())?;
+        let mut at_rho = model.clone();
+        at_rho
+            .set_penalty_lambdas(&lambdas)
+            .map_err(|error| error.to_string())?;
+        let Some(limit) = at_rho.runaway_level_limit(beta, intercept_column)? else {
+            return Ok(None);
+        };
+        let objective = at_rho
+            .update_state(beta)
+            .map_err(|error| error.to_string())?
+            .penalized_objective();
+        Ok(Some((objective, limit)))
+    };
+    match compare() {
+        Ok(Some((objective, limit)))
+            if objective
+                >= limit
+                    - gam_solve::rho_optimizer::outer_value_agreement_bound(objective, limit) =>
+        {
+            FitFailure::from(gam_problem::CustomFamilyError::ModeNotIdentified {
+                reason: format!(
+                    "the penalized objective {objective:.9e} is not below {limit:.9e}, the value it \
+                     approaches when the level grows without bound and the shape flattens, so this \
+                     is not a best fit"
+                ),
+            })
+            .context(
+                "the data do not fix the level of the baseline hazard: every row enters after \
+                 time zero, so only increases of the cumulative hazard are observed, and these \
+                 do not determine its level",
+            )
+            .annotated(
+                "include rows that are followed from time zero (entry = 0), or give the baseline \
+                 a parametric form with baseline_target = \"gompertz\" or \"gompertz-makeham\"",
+            )
+            .annotated(format!("the smoothing search ended with: {failure}"))
+        }
+        Ok(_) => failure,
+        Err(error) => failure.annotated(format!(
+            "whether the data fix the level of the baseline could not be checked: {error}"
+        )),
+    }
+}
+
 fn optimize_survival_transformation_smoothing(
     model: &crate::survival::WorkingModelSurvival,
     penalty_blocks: &[PenaltyBlock],
@@ -2219,6 +2288,10 @@ fn optimize_survival_transformation_smoothing(
             structural_lower_bounds,
             &seed_rho,
         ));
+    // The last certified inner mode with its ρ, whether or not the LAML then
+    // accepted it: what a failed search is explained by (#4593).
+    let last_mode: std::cell::RefCell<Option<(Array1<f64>, Array1<f64>)>> =
+        std::cell::RefCell::new(None);
     // Evaluate the LAML objective at a ρ proposal, its ρ-gradient when the order
     // asks for one, and its analytic ρ-Hessian when it asks for curvature: set the
     // λ, re-run the constrained inner PIRLS, and evaluate the unified survival
@@ -2360,6 +2433,7 @@ fn optimize_survival_transformation_smoothing(
         // best available seed for the next, adjacent probe. Reached only after
         // certification, so a refused probe leaves the previous good β̂ in place.
         *warm_beta.borrow_mut() = beta.clone();
+        *last_mode.borrow_mut() = Some((rho_smooth.to_owned(), beta.clone()));
         let state = candidate.update_state(&beta).map_err(|error| {
             // Same rule as the LAML wrapper below: keep the source's
             // classification, add only context (#2531).
@@ -2524,7 +2598,14 @@ fn optimize_survival_transformation_smoothing(
                 -> Result<gam_problem::EfsEval, gam_solve::estimate::EstimationError>,
         >,
     );
-    let result = problem.run(&mut obj, &context).map_err(FitFailure::from)?;
+    let result = problem.run(&mut obj, &context).map_err(|error| {
+        name_unidentified_baseline_level(
+            model,
+            intercept_column,
+            last_mode.borrow().as_ref(),
+            FitFailure::from(error),
+        )
+    })?;
     let outer_iterations = result.iterations;
     let criterion_certificate = result.criterion_certificate;
     let outer_hessian = result.final_hessian;

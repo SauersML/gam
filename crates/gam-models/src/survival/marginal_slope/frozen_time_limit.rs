@@ -479,7 +479,7 @@ impl FrozenTimeGeometry {
 /// rows the infimum is `0`, at `γ = 0`. `Ok(None)` when no feasible point has a
 /// finite value: an event row with no positive column, or a column that carries
 /// event mass and no exposure (the value is then unbounded below).
-fn cone_minimiser(
+pub(crate) fn cone_minimiser(
     b: &Array1<f64>,
     m: &Array2<f64>,
     v: &Array1<f64>,
@@ -593,9 +593,9 @@ fn cone_minimiser(
 }
 
 /// The point [`cone_minimiser`] attains and its value.
-struct ConeMinimum {
-    value: f64,
-    gamma: Array1<f64>,
+pub(crate) struct ConeMinimum {
+    pub(crate) value: f64,
+    pub(crate) gamma: Array1<f64>,
 }
 
 /// The relative risk row `z` keeps in the slope-hinge limit on a finite law,

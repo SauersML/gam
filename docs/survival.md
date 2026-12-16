@@ -161,6 +161,14 @@ rows are followed from the time origin and others join later — staggered entry
 — counts as left-truncated too, and is the ordinary shape of a registry
 cohort.
 
+When *every* row enters late, the data show only increases of the cumulative
+hazard, and a flexible baseline may leave its level open: the likelihood can be
+as good at an infinite level as at any finite one. `gam` then refuses the
+`survival_likelihood="transformation"` fit and says why. Include rows followed
+from time zero (`entry = 0`), or give the baseline a parametric form with
+`baseline_target="gompertz"` or `"gompertz-makeham"`. Late entry alone is no
+reason for a refusal, because the shape of the hazard can fix the level too.
+
 The baseline time basis is *centered* at an anchor time before fitting.
 Re-centering is an exact affine reparameterization of the baseline offset, so
 it does not change the model being fitted — only the frame the smoothing

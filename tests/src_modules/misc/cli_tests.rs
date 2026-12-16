@@ -7745,7 +7745,9 @@ fn run_fit_request_document(data: PathBuf, out: PathBuf, document: &str) -> Resu
 /// picks it automatically.
 ///
 /// Exercises the PIRLS eta-guard and stall-detection on a small,
-/// underdetermined I-spline survival problem.
+/// underdetermined I-spline survival problem. The first two rows are followed
+/// from time zero, which fixes the level of the cumulative hazard. With all six
+/// entering late there is no best fit to converge to (#4593).
 #[test]
 fn survival_integration_small_dataset_converges() {
     let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
@@ -7754,8 +7756,8 @@ fn survival_integration_small_dataset_converges() {
     std::fs::write(
         &csv_path,
         "entry,exit,event\n\
-             10,15,1\n\
-             20,35,0\n\
+             0,15,1\n\
+             0,35,0\n\
              40,60,1\n\
              80,100,0\n\
              120,150,1\n\
@@ -7775,6 +7777,45 @@ fn survival_integration_small_dataset_converges() {
         result.unwrap_err()
     );
     assert!(out_path.exists(), "model output file should be written");
+}
+
+/// Six rows that all enter late and do not fix the level of the cumulative hazard:
+/// the penalized likelihood is at least as good at an infinite level as at the
+/// fitted one, so there is no best fit. The refusal says so, and says what helps
+/// (#4593). `survival_integration_small_dataset_converges` fits the same rows with
+/// two of them followed from time zero.
+#[test]
+fn survival_late_entry_rows_that_do_not_fix_the_level_are_refused_by_name_4593() {
+    let dir = tempdir().unwrap_or_else(|e| panic!("{} failed: {:?}", "tempdir", e));
+    let csv_path = dir.path().join("late_entry_surv.csv");
+    let out_path = dir.path().join("model.json");
+    std::fs::write(
+        &csv_path,
+        "entry,exit,event\n\
+             10,15,1\n\
+             20,35,0\n\
+             40,60,1\n\
+             80,100,0\n\
+             120,150,1\n\
+             160,220,1\n",
+    )
+    .unwrap_or_else(|e| panic!("{} failed: {:?}", "write csv", e));
+    let error = run_fit_request_document(
+        csv_path,
+        out_path.clone(),
+        r#"{"schema":"gam.fit-request","schema_version":1,
+            "formula":"Surv(entry, exit, event) ~ 1",
+            "config":{"survival_likelihood":"transformation","time_degree":2,"time_num_internal_knots":4}}"#,
+    )
+    .expect_err("rows that do not fix the level have no best fit");
+    for part in [
+        "the data do not fix the level of the baseline hazard",
+        "include rows that are followed from time zero",
+        "baseline_target = \"gompertz\"",
+    ] {
+        assert!(error.contains(part), "the refusal must say {part:?}: {error}");
+    }
+    assert!(!out_path.exists(), "a refused fit writes no model");
 }
 
 #[test]

@@ -2428,6 +2428,119 @@ impl WorkingModelSurvival {
         Some(start)
     }
 
+    /// The value the penalized objective approaches as the baseline loses its
+    /// level (#4593): the intercept `b₀` goes to `+∞` while the structural time
+    /// coefficients go to zero as `γ = e^{−b₀}·c`, and every other coefficient
+    /// stays at `beta`.
+    ///
+    /// A row that enters late contributes only an increment of the cumulative
+    /// hazard. With `r` the exponential of its predictor without `b₀` and the time
+    /// block, it tends to
+    ///
+    ///   `w·[ r·(I(t₁) − I(t₀))·c − δ·log(r·I′(t₁)·c) ]`,
+    ///
+    /// and the penalty on `γ`, a quadratic form, tends to zero at every smoothing
+    /// parameter. The value returned is the smallest over `c ≥ 0` plus the penalty
+    /// on the other coefficients. A mode whose objective is above it is not the
+    /// best fit, since the objective comes as close to this value as one likes
+    /// along the path.
+    ///
+    /// `None` when the path has no such value. A row followed from the time origin
+    /// has a cumulative hazard and not an increment, so its term grows like
+    /// `e^{b₀}`; so does the term of a row whose predictor changes over time
+    /// outside the time block, as a parametric baseline makes it. Neither is there
+    /// a path without structural monotonicity, without an unpenalized intercept or
+    /// without an event. `intercept_column` must be a column of ones in the entry
+    /// and exit designs.
+    pub(crate) fn runaway_level_limit(
+        &self,
+        beta: &Array1<f64>,
+        intercept_column: usize,
+    ) -> Result<Option<f64>, String> {
+        let p = self.coefficient_dim();
+        let p_time = self.structural_time_columns;
+        if beta.len() != p {
+            return Err(format!(
+                "the runaway level limit needs {p} coefficients, got {}",
+                beta.len()
+            ));
+        }
+        if !self.structurally_monotonic || !(p_time..p).contains(&intercept_column) {
+            return Ok(None);
+        }
+        let intercept_is_penalized = self.penalties.blocks.iter().any(|block| {
+            block.lambda != 0.0
+                && block.range.contains(&intercept_column)
+                && block
+                    .matrix
+                    .column(intercept_column - block.range.start)
+                    .iter()
+                    .any(|&entry| entry != 0.0)
+        });
+        if intercept_is_penalized {
+            return Ok(None);
+        }
+        let (time_entry, time_exit, time_derivative) = match &self.design {
+            SurvivalDesign::Flat {
+                x_entry,
+                x_exit,
+                x_derivative,
+            } => (x_entry, x_exit, x_derivative),
+            SurvivalDesign::TimeCovariateShared {
+                time_entry,
+                time_exit,
+                time_derivative,
+                ..
+            } => (time_entry, time_exit, time_derivative),
+        };
+        // The coefficients that stay: neither the level nor the time block.
+        let mut fixed = beta.clone();
+        fixed.slice_mut(ndarray::s![..p_time]).fill(0.0);
+        fixed[intercept_column] = 0.0;
+        let fixed_exit = self.exit_dot(&fixed) + &self.offset_eta_exit;
+        let fixed_entry = self.entry_dot(&fixed) + &self.offset_eta_entry;
+        let fixed_slope = self.derivative_dot(&fixed) + &self.offset_derivative_exit;
+
+        let mut exposure = Array1::<f64>::zeros(p_time);
+        let mut event_rows = Vec::new();
+        let mut value = self.penalties.deviance(&fixed);
+        for i in 0..self.nrows() {
+            let w = self.sampleweight[i];
+            if w <= 0.0 {
+                continue;
+            }
+            if self.entry_at_origin[i] || fixed_entry[i] != fixed_exit[i] || fixed_slope[i] != 0.0
+            {
+                return Ok(None);
+            }
+            let risk = w * fixed_exit[i].exp();
+            for j in 0..p_time {
+                exposure[j] += risk * (time_exit[[i, j]] - time_entry[[i, j]]);
+            }
+            if self.event_target[i] > 0 {
+                event_rows.push(i);
+                value -= w * fixed_exit[i];
+            }
+        }
+        if event_rows.is_empty() {
+            return Ok(None);
+        }
+        let event_slopes = time_derivative
+            .select(Axis(0), &event_rows)
+            .slice(ndarray::s![.., ..p_time])
+            .to_owned();
+        let event_weights = self.sampleweight.select(Axis(0), &event_rows);
+        let shape = crate::survival::marginal_slope::cone_minimiser(
+            &exposure,
+            &event_slopes,
+            &event_weights,
+            None,
+        )?;
+        Ok(shape
+            .map(|minimum| value + minimum.value)
+            .filter(|limit| limit.is_finite()))
+    }
+
     /// The λ-selection domain of the active penalty blocks (#2812): per block,
     /// the resolvability interval of the block's penalty against the exit
     /// design's Gram on the block's columns. Below the lower edge the block is
@@ -5158,6 +5271,140 @@ mod tests {
             log_time_block_model(array![0.0, 0.0, 0.3, 0.0, 0.0], events, true, 0.0)
                 .has_delayed_entry()
         );
+    }
+
+    const LATE_ENTRY_EXIT: [f64; 4] = [1.4, 1.0, 2.0, 1.1];
+    const LATE_ENTRY_EVENT: [u8; 4] = [1, 1, 0, 1];
+    const LATE_ENTRY_COVARIATE: [f64; 4] = [0.4, -1.1, 0.8, 0.2];
+    const LATE_ENTRY_OFFSET: [f64; 4] = [0.2, 0.0, 0.1, -0.3];
+
+    /// Four rows on the one-column structural time block `log t`, with an
+    /// intercept in column 1 and a covariate in column 2. The time block and the
+    /// covariate are penalized, the intercept only by `intercept_penalty`. Each
+    /// row's offset is the same at entry and exit.
+    fn late_entry_model(
+        age_entry: [f64; 4],
+        sampleweight: [f64; 4],
+        derivative_offset: f64,
+        intercept_penalty: f64,
+        structural: bool,
+    ) -> WorkingModelSurvival {
+        let age_entry = Array1::from(age_entry.to_vec());
+        let age_exit = Array1::from(LATE_ENTRY_EXIT.to_vec());
+        let event_target = Array1::from(LATE_ENTRY_EVENT.to_vec());
+        let event_competing = Array1::<u8>::zeros(4);
+        let sampleweight = Array1::from(sampleweight.to_vec());
+        let row = |t: f64, i: usize| [t.max(1e-8).ln(), 1.0, LATE_ENTRY_COVARIATE[i]];
+        let x_entry = Array2::from_shape_fn((4, 3), |(i, j)| row(age_entry[i], i)[j]);
+        let x_exit = Array2::from_shape_fn((4, 3), |(i, j)| row(age_exit[i], i)[j]);
+        let x_derivative =
+            Array2::from_shape_fn((4, 3), |(i, j)| if j == 0 { 1.0 / age_exit[i] } else { 0.0 });
+        let offset = Array1::from(LATE_ENTRY_OFFSET.to_vec());
+        let derivative_offset = Array1::from_elem(4, derivative_offset);
+        let block = |column: usize, entry: f64, lambda: f64| PenaltyBlock {
+            matrix: array![[entry]],
+            lambda,
+            range: column..column + 1,
+            nullspace_dim: 0,
+        };
+        let mut model = survival_model_with_offsets(
+            survival_inputs(
+                &age_entry,
+                &age_exit,
+                &event_target,
+                &event_competing,
+                &sampleweight,
+                &x_entry,
+                &x_exit,
+                &x_derivative,
+            ),
+            Some(SurvivalBaselineOffsets {
+                eta_entry: offset.view(),
+                eta_exit: offset.view(),
+                derivative_exit: derivative_offset.view(),
+            }),
+            PenaltyBlocks::new(vec![
+                block(0, 1.0, 2.0),
+                block(1, intercept_penalty, 1.0),
+                block(2, 1.0, 0.5),
+            ]),
+            SurvivalMonotonicityPenalty { tolerance: 0.0 },
+            SurvivalSpec::Net,
+        )
+        .expect("model build");
+        if structural {
+            model
+                .set_structural_monotonicity(true, 1)
+                .expect("structural monotonicity");
+        }
+        model
+    }
+
+    /// The limit is the one the model's own objective has: along
+    /// `b₀ → +∞, γ = e^{−b₀}·c` the objective approaches it at the rate `e^{−b₀}`,
+    /// with `c` the events over the exposure, and any other `c` stays above it
+    /// (#4593).
+    #[test]
+    fn runaway_level_limit_is_the_objectives_own_limit_4593() {
+        let entry = [0.5, 0.2, 0.3, 0.9];
+        let weight = [1.0, 2.5, 0.7, 1.3];
+        let model = late_entry_model(entry, weight, 0.0, 0.0, true);
+        let effect = 0.6;
+        let limit = model
+            .runaway_level_limit(&array![0.8, -0.4, effect], 1)
+            .expect("the limit evaluates")
+            .expect("rows that all enter late have the limit");
+        let mut events = 0.0;
+        let mut exposure = 0.0;
+        for i in 0..4 {
+            events += weight[i] * f64::from(LATE_ENTRY_EVENT[i]);
+            exposure += weight[i]
+                * (LATE_ENTRY_OFFSET[i] + effect * LATE_ENTRY_COVARIATE[i]).exp()
+                * (LATE_ENTRY_EXIT[i] / entry[i]).ln();
+        }
+        let shape = events / exposure;
+        let along = |level: f64, c: f64| {
+            model
+                .update_state(&array![(-level).exp() * c, level, effect])
+                .expect("the path is feasible")
+                .penalized_objective()
+        };
+        let gaps = [6.0, 8.0, 10.0].map(|level| (along(level, shape) - limit).abs());
+        assert!(gaps[2] < 1e-3, "gaps to the limit {limit}: {gaps:?}");
+        for pair in gaps.windows(2) {
+            // e^{-2} = 0.135 from one level to the next.
+            assert!(pair[1] < 0.2 * pair[0], "gaps to the limit {limit}: {gaps:?}");
+        }
+        for factor in [0.5, 2.0] {
+            let other = along(10.0, factor * shape);
+            assert!(other > limit + 0.1, "{factor} times the best shape: {other} against {limit}");
+        }
+    }
+
+    /// Whatever fixes the level removes the limit: one weighted row followed from
+    /// the time origin, a baseline slope outside the time block, or a penalty on the
+    /// intercept. A row of weight zero fixes nothing (#4593).
+    #[test]
+    fn runaway_level_limit_needs_rows_that_all_enter_late_4593() {
+        let late = [0.5, 0.2, 0.3, 0.9];
+        let first_from_zero = [0.0, 0.2, 0.3, 0.9];
+        let weight = [1.0, 2.5, 0.7, 1.3];
+        let without_first = [0.0, 2.5, 0.7, 1.3];
+        let beta = array![0.8, -0.4, 0.6];
+        let limit = |model: WorkingModelSurvival| {
+            model
+                .runaway_level_limit(&beta, 1)
+                .expect("the limit evaluates")
+        };
+        assert!(limit(late_entry_model(late, weight, 0.0, 0.0, true)).is_some());
+        assert!(limit(late_entry_model(first_from_zero, without_first, 0.0, 0.0, true)).is_some());
+
+        assert!(limit(late_entry_model(first_from_zero, weight, 0.0, 0.0, true)).is_none());
+        assert!(limit(late_entry_model(late, weight, 0.1, 0.0, true)).is_none());
+        assert!(limit(late_entry_model(late, weight, 0.0, 1.0, true)).is_none());
+        assert!(limit(late_entry_model(late, weight, 0.0, 0.0, false)).is_none());
+        // The only event left has weight zero.
+        assert!(limit(late_entry_model(late, [0.0, 0.0, 0.7, 0.0], 0.0, 0.0, true)).is_none());
     }
 
     /// The delayed-entry objective's β-gradient and β-Hessian are the

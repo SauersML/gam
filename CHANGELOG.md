@@ -6,6 +6,11 @@
   are gone from gam, and `gamfit.load` no longer reads saved manifold SAEs. The first commit
   of gam-sae holds the code as it left.
 
+- **A survival fit whose rows all enter late and do not fix the baseline's level says so**
+  (gam#4593). The smoothing search ran into a criterion without a minimum and reported only that it
+  had not converged. The refusal now names the reason, and what helps: rows followed from time zero,
+  or a parametric baseline. No fit that worked before is refused.
+
 - **`gam report` draws each smooth's own curve.** With data given, the partial-effect plots and the
   terminal's preview read a smooth's columns from the start of the design instead of from the start
   of its smooth block. The curve therefore held the intercept and missed the last basis functions.
