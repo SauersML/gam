@@ -79,7 +79,7 @@ fn saved_alo_report_data(
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     validate_positive_optional_usize("--samples", args.samples)?;
-    reject_multinomial_model(&args.model, "sample")?;
+    refuse_multi_output_model(&args.model, "sample")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     require_dataset_rows("sample", &args.data, ds.values.nrows())?;
@@ -217,7 +217,7 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "generate")?;
+    refuse_multi_output_model(&args.model, "generate")?;
     let model = SavedModel::load_from_path(&args.model)?;
 
     // A weighted fit draws each row at its own weight, so the weight column is an input here.
@@ -358,7 +358,10 @@ pub(crate) fn run_generate_unified(
 }
 
 pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "summary")?;
+    if saved_model_kind(&args.model).as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
+        return run_summary_response_geometry(&args);
+    }
+    refuse_multi_output_model(&args.model, "summary")?;
     let model = SavedModel::load_from_path(&args.model)?;
     let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
     // `--json` prints the payload itself, the document gamfit's
@@ -378,7 +381,7 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
 }
 
 pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
-    reject_multinomial_model(&args.model, "report")?;
+    refuse_multi_output_model(&args.model, "report")?;
     let model = SavedModel::load_from_path(&args.model)?;
     // The report card of the saved model has one owner, which gamfit's
     // `Model.report()` renders too. This command adds only what the data it is

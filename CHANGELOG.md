@@ -11,6 +11,9 @@
   `enrichment_dim`, `enrichment_rank` and `hessian_psd` are `None` where the fit has no value; the
   key used to be missing.
 
+- **`gam fit --response-geometry NAME --response-columns A,B,C` fits a response on a manifold**, as
+  `gamfit.fit(..., response_geometry=...)` does. `gam predict` and `gam summary` read its models.
+
 - **A surface fitted as a residual cascade can be printed.** Its `print(model)`, `repr(model)`,
   `Model.summary()` and `gam summary` failed with "model is missing canonical fit_result payload".
   Gaussian Duchon and Matérn surfaces are fitted that way when a dense design would be too large.

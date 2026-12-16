@@ -1115,19 +1115,21 @@ fn location_scale_fit_args(
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(out),
     }
 }
@@ -1503,19 +1505,21 @@ fn cli_scale_dimensions_fit_keeps_one_duchon_penalty_structure_for_every_family(
             frailty_sd: None,
             hazard_loading: None,
             firth: false,
-            family: family.to_string(),
+            family: Some(family.to_string()),
             negative_binomial_theta: None,
             survival_likelihood: None,
-            baseline_target: "linear".to_string(),
+            baseline_target: None,
             baseline_scale: None,
             baseline_shape: None,
             baseline_rate: None,
             baseline_makeham: None,
-            time_basis: "ispline".to_string(),
+            time_basis: None,
             threshold_time_k: None,
             sigma_time_k: None,
             slope_time_k: None,
             scale_dimensions: true,
+            response_geometry: None,
+            response_columns: Vec::new(),
             out: Some(model_path.clone()),
         })
         .unwrap_or_else(|e| {
@@ -1630,19 +1634,21 @@ fn cli_and_engine_agree_on_the_left_truncated_survival_anchor_2631() {
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         survival_likelihood: Some("location-scale".to_string()),
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(model_path.clone()),
     })
     .unwrap_or_else(|e| {
@@ -1715,19 +1721,21 @@ fn cli_weibull_route_anchors_left_truncated_data_at_the_median_exit_2631() {
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         survival_likelihood: Some("weibull".to_string()),
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(model_path.clone()),
     })
     .unwrap_or_else(|e| {
@@ -1865,7 +1873,7 @@ fn cli_request_document_frailty_reaches_the_latent_survival_route() {
         args.formula_positional = None;
         args.predict_noise = None;
         args.survival_likelihood = None;
-        args.family = "auto".to_string();
+        args.family = Some("auto".to_string());
         run_fit(args)
             .expect_err("the latent survival route must refuse a frailty other than HazardMultiplier")
             .to_string()
@@ -1972,7 +1980,7 @@ fn cli_request_document_firth_is_refused_for_multinomial() {
 
     // Control: the flags reach the refusal.
     let mut flag_args = base();
-    flag_args.family = "multinomial".to_string();
+    flag_args.family = Some("multinomial".to_string());
     flag_args.firth = true;
     let from_flags = run_fit(flag_args)
         .expect_err("multinomial must refuse Firth")
@@ -2027,7 +2035,7 @@ fn cli_request_document_survival_only_settings_need_a_surv_response() {
 
     // Control: the flag reaches the refusal.
     let mut flag_args = base();
-    flag_args.baseline_target = "weibull".to_string();
+    flag_args.baseline_target = Some("weibull".to_string());
     let from_flags = run_fit(flag_args)
         .expect_err("a survival baseline on an ordinary response must be refused")
         .to_string();
@@ -2091,7 +2099,7 @@ fn cli_request_document_family_on_a_surv_response_is_refused() {
 
     // Control: the flag reaches the refusal.
     let mut flag_args = base();
-    flag_args.family = "gaussian".to_string();
+    flag_args.family = Some("gaussian".to_string());
     let from_flags = run_fit(flag_args)
         .expect_err("a family on a Surv(...) response must be refused")
         .to_string();
@@ -2153,7 +2161,7 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         // The noise formula IS the log-sigma predictor, so under the DEFAULT
         // likelihood it selects the location-scale model, which is the routing
@@ -2163,16 +2171,18 @@ fn cli_surv_predict_noise_routes_to_survival_location_scale() {
         // rather than dropping the noise formula or swapping the likelihood
         // under the caller. The request, not the refusal, was stale.
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(model_path.clone()),
     })
     .unwrap_or_else(|e| {
@@ -2382,7 +2392,7 @@ fn cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds
         frailty_sd: None,
         hazard_loading: None,
         firth: true,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         // #2301: `survival_likelihood` is `Option<String>` defaulting to `None`,
         // and the single canonical default ("transformation") is resolved at the
@@ -2395,16 +2405,18 @@ fn cli_bernoulli_marginal_slope_fit_saves_covariance_so_default_predict_succeeds
         // This fixture is a NON-survival fit, so `Some("transformation")` here was
         // asking to be rejected. The guard is correct; the fixture predates it.
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(model_path.clone()),
     })
     .unwrap_or_else(|e| {
@@ -2499,19 +2511,21 @@ fn cli_bernoulli_marginal_slope_rejects_z_column_in_main_formula() {
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(td.path().join("model.json")),
     })
     .expect_err("main formula should reject z-column reuse")
@@ -2543,19 +2557,21 @@ fn cli_bernoulli_marginal_slope_rejects_z_column_in_slope_formula() {
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(td.path().join("model.json")),
     })
     .expect_err("slope formula should reject z-column reuse")
@@ -2998,7 +3014,7 @@ fn cli_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         // #2301: `survival_likelihood` is `Option<String>` defaulting to `None`,
         // and the single canonical default ("transformation") is resolved at the
@@ -3011,16 +3027,18 @@ fn cli_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         // This fixture is a NON-survival fit, so `Some("transformation")` here was
         // asking to be rejected. The guard is correct; the fixture predates it.
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(model_path.clone()),
     };
     run_fit(fit_args).unwrap_or_else(|e| panic!("{} failed: {:?}", "fit should succeed", e));
@@ -3136,7 +3154,7 @@ fn binomial_link_fit_args(data: PathBuf, out: PathBuf, formula: &str) -> FitArgs
         frailty_sd: None,
         hazard_loading: None,
         firth: false,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         // #2301: `survival_likelihood` is `Option<String>` defaulting to `None`,
         // and the single canonical default ("transformation") is resolved at the
@@ -3149,16 +3167,18 @@ fn binomial_link_fit_args(data: PathBuf, out: PathBuf, formula: &str) -> FitArgs
         // This fixture is a NON-survival fit, so `Some("transformation")` here was
         // asking to be rejected. The guard is correct; the fixture predates it.
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(out),
     }
 }
@@ -3286,7 +3306,7 @@ fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         frailty_sd: None,
         hazard_loading: None,
         firth: true,
-        family: "auto".to_string(),
+        family: None,
         negative_binomial_theta: None,
         // #2301, same as the three sibling fixtures: this is a NON-survival
         // binomial Firth fit, so an explicit survival_likelihood is a knob the
@@ -3294,16 +3314,18 @@ fn cli_firth_fit_saves_covariance_so_default_binomial_predict_succeeds() {
         // degrade the requested model to an ordinary GAM (#1767), which is why
         // reject_survival_only_config_for_nonsurvival refuses it.
         survival_likelihood: None,
-        baseline_target: "linear".to_string(),
+        baseline_target: None,
         baseline_scale: None,
         baseline_shape: None,
         baseline_rate: None,
         baseline_makeham: None,
-        time_basis: "ispline".to_string(),
+        time_basis: None,
         threshold_time_k: None,
         sigma_time_k: None,
         slope_time_k: None,
         scale_dimensions: false,
+        response_geometry: None,
+        response_columns: Vec::new(),
         out: Some(model_path.clone()),
     };
     run_fit(fit_args).unwrap_or_else(|e| panic!("{} failed: {:?}", "Firth fit should succeed", e));

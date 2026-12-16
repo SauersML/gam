@@ -44,6 +44,14 @@ pred = model.predict(test)          # columns: sand, silt, clay; rows sum to one
 summary = model.summary()
 ```
 
+On the command line
+
+```bash
+gam fit soil.csv 'composition ~ s(x)' --response-geometry simplex \
+  --response-columns sand,silt,clay --out soil.gam
+gam predict soil.gam new.csv --out predicted.csv
+```
+
 `model.summary()` holds
 
 | Field | Meaning |

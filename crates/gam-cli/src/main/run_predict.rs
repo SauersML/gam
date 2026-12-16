@@ -1413,10 +1413,11 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
             .to_string()
             .into());
     }
-    // A multinomial model persists as its own softmax-envelope file, not a
-    // scalar `SavedModel`; dispatch on the file discriminator before the
-    // standard load so `SavedModel::load_from_path` is never handed one.
-    if is_multinomial_model_file(&args.model) {
+    let kind = saved_model_kind(&args.model);
+    if kind.as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
+        return run_predict_response_geometry(&args);
+    }
+    if kind.as_deref() == Some(SAVED_MULTINOMIAL_KIND) {
         if args.conformal {
             return Err("--conformal supports standard models only".to_string().into());
         }
