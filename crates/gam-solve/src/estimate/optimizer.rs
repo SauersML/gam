@@ -3,7 +3,7 @@
 //!
 //! The stages run in this order, each in its own module:
 //!
-//! 1. the response's units for a Gaussian search ([`response_units`]);
+//! 1. the units a Gaussian fit is solved in ([`response_units`]);
 //! 2. the outer search over ρ and any parameter of the link or the likelihood
 //!    ([`search`]);
 //! 3. the accept fit at the certified point;
@@ -81,7 +81,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let k = canonical.len();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(&x, &s_list);
     let x_fit = conditioning.apply_to_design(&x);
-    let constraints =
+    let mut constraints =
         conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
     let (mut cfg, sas_link) = resolved_external_config(opts)?;
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
@@ -102,12 +102,13 @@ pub(crate) fn optimize_external_design_with_specs(
 
     let cfg = Arc::new(cfg);
     let canonical = Arc::new(canonical);
-    let units = ResponseUnits::of(&cfg, &conditioning, constraints.is_some(), y, w, offset);
-    let conditioned_response = units.map(|units| units.condition(y));
+    let units = ResponseUnits::of(&cfg, &conditioning, constraints.as_ref(), y, w, offset);
+    let conditioned = units.map(|units| units.condition(y, offset, constraints.as_mut()));
+    let (y, offset) = conditioned
+        .as_ref()
+        .map_or((y, offset), |(y, offset)| (y.view(), offset.view()));
     let mut state = RemlState::newwith_offset_shared(
-        conditioned_response
-            .as_ref()
-            .map_or(y, |response| response.view()),
+        y,
         x_fit,
         w,
         offset,
@@ -255,14 +256,15 @@ pub(crate) fn optimize_external_design_with_specs(
         outer.final_grad_norm = Some(finalgrad_norm);
     }
 
-    let accepted = accept_fit(&state, &cfg, units, constraints.as_ref(), y, w, offset, &rho)?;
+    let accepted = accept_fit(&state, &cfg, constraints.as_ref(), y, w, offset, &rho)?;
     // A row of zero weight is an absent row, so it is not counted (#584).
     let rows = w.iter().filter(|&&weight| weight > 0.0).count();
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
     let deviance = if gaussian {
-        identity_residual_sum_of_squares(y, w, accepted.final_eta.view(), p + 1)
+        let shift = units.map_or(0.0, |units| units.shift());
+        identity_residual_sum_of_squares(y, w, accepted.final_eta.view(), shift, p + 1)
     } else {
         accepted.deviance
     };
@@ -435,7 +437,7 @@ pub(crate) fn optimize_external_design_with_specs(
         },
         InverseLink::Standard(_) => FittedLinkState::Standard(None),
     };
-    let result = ExternalOptimResult {
+    let mut result = ExternalOptimResult {
         log_lambdas: rho,
         lambdas,
         // The accepted fit's own family, which carries the fitted `θ`, `φ` or
@@ -469,13 +471,8 @@ pub(crate) fn optimize_external_design_with_specs(
         inference,
         covariance_conditional: covariance.conditional,
         covariance_corrected: covariance.corrected,
-        reml_score: (!dispersion.is_zero).then(|| {
-            let criterion = outer.final_value + conditioning.criterion_shift();
-            let unpenalized = p - accepted.reparam_result.e_transformed.nrows();
-            units.map_or(criterion, |units| {
-                units.criterion(criterion, (rows - unpenalized) as f64)
-            })
-        }),
+        reml_score: (!dispersion.is_zero)
+            .then(|| outer.final_value + conditioning.criterion_shift()),
         artifacts: FitArtifacts {
             pirls: Some(accepted),
             criterion_certificate: outer.criterion_certificate,
@@ -502,30 +499,25 @@ pub(crate) fn optimize_external_design_with_specs(
         .unwrap_or(usize::MAX),
         fitted_link,
     };
+    if let Some(units) = units {
+        units.restore(&mut result, rows)?;
+    }
     conditioning.backtransform_external_result(result)
 }
 
-/// The reported fit: the response as given at the certified ρ, with the family's
-/// own dispersion refined at the converged predictor (#678, #769). λ is fixed, so
-/// the two cannot chase each other.
-///
-/// A Gaussian fit solves from the search's own sufficient statistics.
+/// The reported fit: the solve at the certified ρ, with the family's own dispersion
+/// refined at the converged predictor (#678, #769). λ is fixed, so the two cannot
+/// chase each other. A Gaussian fit solves from the search's own sufficient statistics.
 fn accept_fit(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
-    units: Option<ResponseUnits>,
     constraints: Option<&pirls::LinearInequalityConstraints>,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
-    let statistics = state
-        .gaussian_fixed_cache_if_eligible()
-        .map(|cache| match units {
-            Some(units) => Arc::new(units.restore(&cache)),
-            None => cache,
-        });
+    let statistics = state.gaussian_fixed_cache_if_eligible();
     let mut config = cfg.as_pirls_config();
     // The outer search estimated `θ`; the solve holds it there.
     let searched_theta = match config.likelihood.spec.response {
@@ -569,19 +561,17 @@ fn accept_fit(
             fit
         })
     };
-    // The search's last mode is at this ρ, in the units the search read.
-    if units.is_none() {
-        let mode = state
-            .warm_start_beta
-            .read()
-            .expect("warm-start beta lock poisoned")
-            .clone();
-        if let Some(mode) = mode
-            && let Ok(fit) = solve(Some(&mode))
-            && fit.status.is_converged()
-        {
-            return Ok(fit);
-        }
+    // The search's last mode is at this ρ.
+    let mode = state
+        .warm_start_beta
+        .read()
+        .expect("warm-start beta lock poisoned")
+        .clone();
+    if let Some(mode) = mode
+        && let Ok(fit) = solve(Some(&mode))
+        && fit.status.is_converged()
+    {
+        return Ok(fit);
     }
     solve(None)
 }
@@ -591,12 +581,13 @@ fn accept_fit(
 ///
 /// Such a fit has reproduced its response and not estimated a small variance: the
 /// number left over changes by orders of magnitude when the rows are permuted
-/// (#2595). `|y| + |η|` is a lower bound on the operands' size, so a fit that
-/// misses is never taken for an exact one.
+/// (#2595). `|y| + |η|`, with the `shift` the units took off both, is a lower bound
+/// on the operands' size, so a fit that misses is never taken for an exact one.
 fn identity_residual_sum_of_squares(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     eta: ArrayView1<'_, f64>,
+    shift: f64,
     terms: usize,
 ) -> f64 {
     let sum: f64 = y
@@ -608,7 +599,7 @@ fn identity_residual_sum_of_squares(
     let scales = y
         .iter()
         .zip(&eta)
-        .map(|(&yi, &fitted)| yi.abs() + fitted.abs());
+        .map(|(&yi, &fitted)| (yi + shift).abs() + (fitted + shift).abs());
     if gam_problem::weighted_residual_is_at_roundoff_floor(sum, w.iter().copied(), scales, terms) {
         0.0
     } else {

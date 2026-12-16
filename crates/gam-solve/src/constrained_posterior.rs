@@ -708,6 +708,9 @@ pub struct ConstrainedPosteriorGeometry {
     /// `None` when no mean was published and on geometry saved before it existed.
     #[serde(default)]
     pub mode_log_likelihood: Option<f64>,
+    /// One coefficient unit of the solve, in the units of `mode`.
+    #[serde(default = "unscaled")]
+    coefficient_unit: f64,
     /// The smoothing-corrected posterior of this constrained fit: the θ-mixture
     /// of its node laws (gam#3229, payload v41). The fit's smoothing-corrected
     /// covariance is this mixture's covariance and a predictor's
@@ -719,7 +722,22 @@ pub struct ConstrainedPosteriorGeometry {
     smoothing_mixture: Option<SmoothingMixture>,
 }
 
+fn unscaled() -> f64 {
+    1.0
+}
+
 impl ConstrainedPosteriorGeometry {
+    /// One coefficient unit of the solve this posterior comes from. The solver's
+    /// tolerances are absolute in it.
+    pub fn coefficient_unit(&self) -> f64 {
+        self.coefficient_unit
+    }
+
+    /// The violation of a unit-norm constraint row the solver accepts as feasible.
+    pub fn feasibility_tolerance(&self) -> f64 {
+        crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * self.coefficient_unit
+    }
+
     /// The smoothing-corrected θ-mixture this fit publishes, if any (gam#3229).
     pub fn smoothing_mixture(&self) -> Option<&SmoothingMixture> {
         self.smoothing_mixture.as_ref()
@@ -757,6 +775,7 @@ impl ConstrainedPosteriorGeometry {
             correction,
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
             smoothing_mixture: None,
         }
     }
@@ -773,6 +792,7 @@ impl ConstrainedPosteriorGeometry {
             correction: None,
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
             smoothing_mixture: None,
         }
     }
@@ -796,6 +816,7 @@ impl ConstrainedPosteriorGeometry {
                 approximation,
             },
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
             smoothing_mixture: None,
         }
     }
@@ -846,6 +867,27 @@ impl ConstrainedPosteriorGeometry {
                     approximation.summary(),
                 ))
             }
+        }
+    }
+
+    /// The same posterior in units `scale` times smaller. `locate` maps a coefficient
+    /// vector, by `scale` and by a shift that no constraint row reads.
+    pub(crate) fn rescale(&mut self, scale: f64, locate: impl Fn(&mut Array1<f64>)) {
+        self.coefficient_unit *= scale;
+        self.constraints.b *= scale;
+        locate(&mut self.mode);
+        if let Some(center) = self.unconstrained_center.as_mut() {
+            locate(center);
+        }
+        if let Some(correction) = self.correction.as_mut() {
+            correction.removed_normal_variance *= scale * scale;
+            correction.normal_mean_shift *= scale;
+            for limit in &mut correction.normal_upper_limits {
+                *limit *= scale;
+            }
+        }
+        if let Some(mixture) = self.smoothing_mixture.as_mut() {
+            mixture.rescale(scale, locate);
         }
     }
 
@@ -4503,6 +4545,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
             smoothing_mixture: None,
         };
         let (lower, upper) = constrained_projection_equal_tailed_interval(
@@ -4560,6 +4603,7 @@ mod tests {
                 correction: Some(correction),
                 moment_status: ConstrainedPosteriorMomentStatus::Available,
                 mode_log_likelihood: None,
+                coefficient_unit: 1.0,
                 smoothing_mixture: None,
             };
             let (lower, upper) = constrained_projection_equal_tailed_interval(
@@ -4645,6 +4689,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
             smoothing_mixture: None,
         };
         let contrasts = array![
@@ -6054,6 +6099,7 @@ mod tests {
             correction: Some(correction),
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
+            coefficient_unit: 1.0,
             smoothing_mixture: None,
         };
         let (low, high) = constrained_projection_equal_tailed_interval(

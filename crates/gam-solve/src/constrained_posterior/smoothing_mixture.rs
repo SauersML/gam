@@ -274,6 +274,16 @@ struct NodeMoments {
 }
 
 impl SmoothingMixture {
+    /// [`ConstrainedPosteriorGeometry::rescale`]. A precision has no response units.
+    pub(super) fn rescale(&mut self, scale: f64, locate: impl Fn(&mut Array1<f64>)) {
+        locate(&mut self.center);
+        locate(&mut self.mean);
+        self.covariance_scale *= scale * scale;
+        if let Some(covariance) = self.covariance.as_mut() {
+            *covariance *= scale * scale;
+        }
+    }
+
     /// [`ConstrainedPosteriorGeometry::rebase`]. A drift is a precision, `M⁻ᵀD_kM⁻¹`.
     pub(super) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
         self.center = conditioning.backtransform_beta(&self.center);

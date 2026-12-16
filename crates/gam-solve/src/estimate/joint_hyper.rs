@@ -96,20 +96,21 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
     Ok(())
 }
 
-/// The response a Gaussian identity λ search reads ([`super::optimizer::ResponseUnits`]),
-/// for a caller that drives [`ExternalJointHyperEvaluator`] directly, or `None`
-/// where it reads `y` as given.
+/// The response in the units a Gaussian identity fit is solved in
+/// ([`super::optimizer::ResponseUnits`]), with `offset` and the bounds of `opts` put in
+/// the same units, for a caller that drives [`ExternalJointHyperEvaluator`] directly.
+/// `None` where the fit reads all three as given.
 ///
 /// The joint `[ρ, ψ]` route's criterion starts from the scalar route's optimum, so
 /// both have to form it on one response (#2671). It is for the search only: the
-/// accept fit solves for `y` itself at the selected point.
+/// accept fit takes `y` itself at the selected point.
 pub fn gaussian_identity_outer_response_conditioning(
     x: &DesignMatrix,
     s_list: &[BlockwisePenalty],
-    opts: &ExternalOptimOptions,
+    opts: &mut ExternalOptimOptions,
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
+    offset: &mut Array1<f64>,
 ) -> Result<Option<Array1<f64>>, EstimationError> {
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
         crate::bail_invalid_estim!("{}", message);
@@ -117,11 +118,22 @@ pub fn gaussian_identity_outer_response_conditioning(
     let specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let conditioning = ParametricColumnConditioning::infer_from_penalty_specs(x, &specs);
     let (cfg, _) = resolved_external_config(opts)?;
-    let constrained = opts.linear_constraints.is_some();
-    Ok(
-        super::optimizer::ResponseUnits::of(&cfg, &conditioning, constrained, y, w, offset)
-            .map(|units| units.condition(y)),
-    )
+    let constraints =
+        conditioning.transform_linear_constraints_to_internal(opts.linear_constraints.clone());
+    let units = super::optimizer::ResponseUnits::of(
+        &cfg,
+        &conditioning,
+        constraints.as_ref(),
+        y,
+        w,
+        offset.view(),
+    );
+    Ok(units.map(|units| {
+        let (y, conditioned) =
+            units.condition(y, offset.view(), opts.linear_constraints.as_mut());
+        *offset = conditioned;
+        y
+    }))
 }
 
 pub struct ExternalJointHyperEvaluator<'a> {

@@ -466,7 +466,7 @@ fn validate_constraint_geometry(
         .constraints
         .canonicalized()
         .map_err(|reason| inconsistent_state_error(model_class, reason))?;
-    let tolerance = gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+    let tolerance = posterior.feasibility_tolerance();
     for (draw, theta) in active.rows().into_iter().enumerate() {
         for constraint in 0..constraints.a.nrows() {
             let slack = constraints.a.row(constraint).dot(&theta) - constraints.b[constraint];
