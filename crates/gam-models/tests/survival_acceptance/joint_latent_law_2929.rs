@@ -701,13 +701,14 @@ fn default_on_several_scores_certifies_its_closed_form_on_the_joint_law_2926() {
     );
 }
 
-/// Two per-score configurations refuse at fit entry by name (gam#2938), before
+/// Three per-score configurations refuse at fit entry by name (gam#2938), before
 /// any solve: a learned Gaussian frailty, which the likelihood does not
-/// identify beside the surfaces' intercepts and constant offset, and a spatial
+/// identify beside the surfaces' intercepts and constant offset, a spatial
 /// length-scale term in the marginal formula, whose ψ derivatives the fit does
-/// not form on the per-score row program.
+/// not form on the per-score row program, and a time wiggle, whose coefficients
+/// the per-score derivatives leave out.
 #[test]
-fn per_score_fit_refuses_learned_frailty_and_spatial_marginal_by_name_2929() {
+fn per_score_fit_refuses_what_its_row_program_leaves_out_by_name_2929() {
     install();
     let fixture = build_fixture(0x2929_0000_0003);
     let refusal = |formula: &str, config: &FitConfig| -> String {
@@ -740,8 +741,19 @@ fn per_score_fit_refuses_learned_frailty_and_spatial_marginal_by_name_2929() {
         ),
         "a spatial marginal term on a per-score slope must refuse by name; got {error}"
     );
+    let error = refusal(
+        "Surv(time, event) ~ x + timewiggle(internal_knots=2)",
+        &FitConfig {
+            baseline_target: "weibull".to_string(),
+            ..config("standard-normal")
+        },
+    );
+    assert!(
+        error.contains("a time wiggle beside a per-score slope over K=2 scores is refused"),
+        "a time wiggle on a per-score slope must refuse by name; got {error}"
+    );
     eprintln!(
-        "[2929 refusals] both per-score refusals fired by name in {:.3}s",
+        "[2929 refusals] all three per-score refusals fired by name in {:.3}s",
         started.elapsed().as_secs_f64()
     );
 }

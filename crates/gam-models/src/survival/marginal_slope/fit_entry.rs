@@ -456,6 +456,17 @@ pub(crate) fn fit_survival_marginal_slope_terms_impl(
     let slope_surface_specs: Option<Vec<TermCollectionSpec>> =
         slope_topology.is_per_score().then(|| joint_specs.clone());
     if slope_topology.is_per_score() {
+        if spec.timewiggle_block.is_some() {
+            return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration {
+                reason: format!(
+                    "a time wiggle beside a per-score slope over K={} scores is refused: the \
+                     per-score likelihood differentiates a baseline that is linear in its \
+                     coefficients, so the wiggle would get no gradient and be left out of the fit",
+                    spec.z.ncols()
+                ),
+            }
+            .into());
+        }
         // The design-ψ terms are formed on the shared-slope row program, so a
         // per-score slope refuses a spatial marginal term rather than
         // differentiate a likelihood other than the one it fits, before the
