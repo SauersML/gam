@@ -128,8 +128,9 @@ struct Point {
     bend: f64,
     squares: f64,
     farthest: f64,
-    /// The square of the distance from the center to the nearest one whose chart does not hold
-    /// every response, over the variance of the center in that direction.
+    /// The smallest over the responses: the square of the way of the center, straight away from the
+    /// response, until its chart no longer holds it, over the variance of the center in that
+    /// direction.
     room: f64,
 }
 
@@ -367,8 +368,10 @@ impl Cloud {
             pull_drift.scaled_add(bent * turn, &offset);
             pull_drift.scaled_add(-growth, &drift);
             if kappa < 0.0 {
-                // The variance of the center is `K⁻¹/2`.
-                room = room.min(((1.0 + u) / kappa).powi(2) / (2.0 * flexed));
+                // The variance of the center is `K⁻¹/2`. A response at the center gives no number,
+                // which `min` passes over.
+                let way = (-kappa).recip().sqrt() - q.sqrt();
+                room = room.min(2.0 * q * way * way / flexed);
             }
         }
         let flexed_pull = flex.dot(&fit.pull_of_squares);
