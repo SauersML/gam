@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A binary marginal-slope fit says when it drops a requested deviation block.** A score warp or
+  link deviation that the other terms already reproduce is left out of the fit. Since the fit moved
+  into the library nothing reported that, so the fitted model was smaller than the requested one
+  without a word. The fit's advisories now name the block and the reason, in the program's output,
+  in the saved model and in its summary.
+
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
