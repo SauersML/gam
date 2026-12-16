@@ -16,8 +16,6 @@ pub(crate) fn cached_inner_mode_from_result(result: &BlockwiseInnerResult) -> Ca
         penalty_value: result.penalty_value,
         cycles: result.cycles,
         converged: result.converged,
-        block_logdet_h: result.block_logdet_h,
-        block_logdet_s: result.block_logdet_s,
         kkt_residual: result.kkt_residual.clone(),
         active_constraints: result.active_constraints.clone(),
         terminal_working_sets: result.terminal_working_sets.clone(),
@@ -108,33 +106,6 @@ pub(crate) fn constrained_warm_start_from_cached_beta(
         active_sets: vec![None; specs.len()],
         cached_inner: None,
     })
-}
-
-pub(crate) fn inner_penalized_objective(
-    inner: &BlockwiseInnerResult,
-    include_logdet_h: bool,
-    include_logdet_s: bool,
-    context: &str,
-) -> Result<f64, CustomFamilyError> {
-    let reml_term = if include_logdet_h {
-        0.5 * inner
-            .block_logdet_h
-            .ok_or_else(|| CustomFamilyError::trial_point(format!("{context}: certified Hessian logdet is unavailable")))?
-    } else {
-        0.0
-    } - if include_logdet_s {
-        0.5 * inner
-            .block_logdet_s
-            .ok_or_else(|| CustomFamilyError::trial_point(format!("{context}: certified penalty logdet is unavailable")))?
-    } else {
-        0.0
-    };
-    checked_penalizedobjective(
-        inner.log_likelihood,
-        inner.penalty_value,
-        reml_term,
-        context,
-    )
 }
 
 pub(crate) fn nonconverged_outer_efs_result(

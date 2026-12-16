@@ -244,47 +244,30 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         }
     }
 
-    // A refusal names its descending ray in the coordinates of the caller's blocks (#979).
-    let in_raw_frame = |mut refusal: CustomFamilyError| {
-        refusal.map_descending_ray_direction(&|reduced| {
-            lift_direction_to_raw(&canonical.gauge, reduced)
-        });
-        refusal
-    };
+    let in_raw_frame = |refusal| refusal_in_raw_frame(&canonical, refusal);
 
     if rho0.is_empty() {
         let physical_rho0 = expand_labeled_log_lambdas(&rho0, &label_layout)?;
         let per_block = split_labeled_log_lambdas(&rho0, &label_layout)?;
-        let mut inner = inner_blockwise_fit(
+        let OuterObjectiveEvalResult {
+            objective: penalized_objective,
+            inner,
+            warm_start,
+            ..
+        } = criterion_at_given_strengths(
             family,
             specs,
-            &per_block,
             options,
+            &penalty_counts,
+            &physical_rho0,
             persistent_warm_start.as_ref(),
         )
         .map_err(in_raw_frame)?;
-        let warm_start = constrained_warm_start_from_inner(&rho0, &inner);
-        // An unconverged solve never seeds a later fit (#2902).
-        if inner.converged {
-            store_persistent_custom_family_warm_start(
-                persistent_warm_start_cache.as_ref(),
-                specs,
-                &warm_start,
-            );
-        }
-        if !inner.converged {
-            // The terminal verdict travels typed, as the fixed-log-lambda route
-            // returns it (#1561): the Jeffreys arming lifecycle reads its terminal
-            // reason as arming evidence, and text carries none (#979).
-            return Err(in_raw_frame(inner_solve_not_converged_error(&inner, options, 0, 0)));
-        }
-        refresh_all_block_etas(family, specs, &mut inner.block_states)?;
-        let penalized_objective = inner_penalized_objective(
-            &inner,
-            include_exact_newton_logdet_h(family, options),
-            include_exact_newton_logdet_s(family, options),
-            "custom-family fit without smoothing parameters",
-        )?;
+        store_persistent_custom_family_warm_start(
+            persistent_warm_start_cache.as_ref(),
+            specs,
+            &warm_start,
+        );
         let fit = assemble_fit_at_mode(
             family,
             inner,
@@ -748,6 +731,47 @@ fn pulled_back_joint_penalty_specs<F: CustomFamily + Clone + Send + Sync + 'stat
         .collect::<Result<Vec<_>, CustomFamilyError>>()
 }
 
+/// The criterion the outer search minimizes, at the mode a solve at given penalty strengths
+/// reaches. A fit whose strengths are given reports the same objective as one that selects them.
+fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    penalty_counts: &[usize],
+    log_lambdas: &Array1<f64>,
+    warm_start: Option<&ConstrainedWarmStart>,
+) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    let tightened = criterion_inner_solve_options(family, options, 0);
+    let inner = inner_blockwise_fit(
+        family,
+        specs,
+        &split_log_lambdas(log_lambdas, penalty_counts)?,
+        tightened.as_ref().unwrap_or(options),
+        warm_start,
+    )?;
+    evaluate_custom_family_hyper_from_coefficient_mode(
+        family,
+        specs,
+        options,
+        penalty_counts,
+        log_lambdas,
+        gam_problem::RhoPrior::Flat,
+        inner,
+        EvalMode::ValueOnly,
+    )
+}
+
+/// A refusal names its descending ray in the coordinates of the caller's blocks (#979).
+fn refusal_in_raw_frame(
+    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    mut refusal: CustomFamilyError,
+) -> CustomFamilyError {
+    refusal.map_descending_ray_direction(&|reduced| {
+        lift_direction_to_raw(&canonical.gauge, reduced)
+    });
+    refusal
+}
+
 /// Fit coefficients at user-fixed smoothing strengths. No outer coordinate is
 /// optimized, so a converged inner mode is the complete fit provenance.
 pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -790,33 +814,19 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     };
     let options = &fixed_options;
     let reduced_warm_start = fixed_lambda_warm_start_for_reduced_specs(warm_start, &canonical);
-    let mut inner = inner_blockwise_fit(family, specs, &per_block, options, reduced_warm_start)
-        .map_err(|error| CustomFamilyError::Optimization {
-            context: "fit_custom_family_fixed_log_lambdas inner solve",
-            reason: format!(
-                "{error}; rho_checkpoint={:?}; no fit was assembled",
-                rho.as_slice().unwrap_or(&[])
-            ),
-        })?;
-    if !inner.converged {
-        // The inner result holds the terminal verdict (which exit fired, the
-        // KKT residual and its tolerance). Rendering only the cycle count
-        // reported "did not converge after 0 cycles" for a joint-Newton solve
-        // that refused inside its first cycle, and hid which guard refused it
-        // (#1561). The producer used by every outer route keeps that verdict.
-        return Err(inner_solve_not_converged_error(&inner, options, rho.len(), 0));
-    }
-    let penalized_objective = inner_penalized_objective(
-        &inner,
-        include_exact_newton_logdet_h(family, options),
-        include_exact_newton_logdet_s(family, options),
-        "custom-family fixed-log-lambda fit",
+    let OuterObjectiveEvalResult {
+        objective: penalized_objective,
+        inner,
+        ..
+    } = criterion_at_given_strengths(
+        family,
+        specs,
+        options,
+        &penalty_counts,
+        &rho,
+        reduced_warm_start,
     )
-    .map_err(|reason| CustomFamilyError::Optimization {
-        context: "fit_custom_family_fixed_log_lambdas penalized objective",
-        reason: reason.to_string(),
-    })?;
-    refresh_all_block_etas(family, specs, &mut inner.block_states)?;
+    .map_err(|refusal| refusal_in_raw_frame(&canonical, refusal))?;
     assemble_fit_at_mode(
         family,
         inner,

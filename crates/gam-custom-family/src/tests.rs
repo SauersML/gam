@@ -477,8 +477,6 @@ pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
     assert_eq!(kernel.u_s.ncols(), 3);
     let expected = 1.0e17_f64.ln() + 1.0e3_f64.ln() + 0.5_f64.ln();
     assert_relative_eq!(logdet, expected, epsilon = 1e-10);
-    let strict = strict_exact_pseudo_logdet(&precision, 3, 4).expect("strict logdet");
-    assert_relative_eq!(strict, expected, epsilon = 1e-10);
 }
 
 /// gam#2894 positive control for the face geometry. With the identity as the face
@@ -590,8 +588,6 @@ pub(crate) fn joint_outer_gradient_uses_projected_trace_for_rank_deficient_penal
         converged: true,
         terminal_convergence_state: None,
         terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
         s_lambdas: vec![s_lambda.clone()],
         joint_workspace: None,
         kkt_residual: None,
@@ -727,8 +723,6 @@ pub(crate) fn joint_outer_gradient_projected_trace_drops_joint_null() {
         converged: true,
         terminal_convergence_state: None,
         terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
         s_lambdas: vec![s_lambda.clone()],
         joint_workspace: None,
         kkt_residual: None,
@@ -848,8 +842,6 @@ pub(crate) fn large_scale_rho_scan_joint_outer_evaluate_is_projection_invariant(
             converged: true,
             terminal_convergence_state: None,
             terminal_carrying_block: None,
-            block_logdet_h: Some(0.0),
-            block_logdet_s: Some(0.0),
             s_lambdas: vec![s_lambda.clone()],
             joint_workspace: None,
             kkt_residual: None,
@@ -1196,8 +1188,6 @@ pub(crate) fn large_scale_multiblock_outer_gradient_with_realistic_drift_is_boun
         converged: true,
         terminal_convergence_state: None,
         terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
         s_lambdas: s_lambdas_local,
         joint_workspace: None,
         kkt_residual: None,
@@ -4701,37 +4691,6 @@ fn outer_jeffreys_geometry_is_derivative_order_invariant() {
     );
 }
 
-#[test]
-fn blockwise_logdet_reuses_cached_jeffreys_hphi_without_rebuilding_axes() {
-    let information_calls = Arc::new(AtomicUsize::new(0));
-    let axis_batch_calls = Arc::new(AtomicUsize::new(0));
-    let completion_calls = Arc::new(AtomicUsize::new(0));
-    let family = OuterJeffreysModeCountingFamily {
-        information_calls: Arc::clone(&information_calls),
-        axis_batch_calls: Arc::clone(&axis_batch_calls),
-        completion_calls: Arc::clone(&completion_calls),
-    };
-    let specs = vec![jeffreys_seam_spec(1)];
-    let mut states = vec![jeffreys_seam_state(array![0.0])];
-    let cached_hphi = array![[0.25]];
-    let (logdet_h, _) = blockwise_logdet_terms_with_workspace(
-        &family,
-        &specs,
-        &mut states,
-        &[Array1::zeros(0)],
-        &BlockwiseFitOptions::default(),
-        None,
-        Some(&cached_hphi),
-        None,
-    )
-    .expect("cached Jeffreys H_phi should feed the terminal logdet");
-
-    assert!((logdet_h - 1.25_f64.ln()).abs() < 1e-12);
-    assert_eq!(information_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(axis_batch_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(completion_calls.load(Ordering::Relaxed), 0);
-}
-
 /// Observed-default family for the gam#1020 seam contract: implements only
 /// the observed joint Newton Hessian (and its directional derivatives) and
 /// relies on the trait defaults for the Jeffreys information hooks.
@@ -7053,7 +7012,7 @@ pub(crate) fn constrained_mode_certificate_reuses_the_returned_modes_workspace()
         stacked_design: None,
         stacked_offset: None,
     };
-    let mode = inner_blockwise_coefficient_mode(
+    let mode = inner_blockwise_fit(
         &family,
         &[spec],
         &[Array1::zeros(0)],
@@ -7860,18 +7819,6 @@ pub(crate) fn owned_mode_finalizer_preserves_prior_and_active_jeffreys_without_r
     let evaluations_before_finalization = family.evaluations.load(Ordering::Relaxed);
 
     let objective = profiled.objective;
-    let inner_recomposition = inner_penalized_objective(
-        &profiled.inner,
-        include_exact_newton_logdet_h(&family, &options),
-        include_exact_newton_logdet_s(&family, &options),
-        "prior-bearing terminal test mode",
-    )
-    .expect("owned-inner objective probe");
-    assert_ne!(
-        inner_recomposition.to_bits(),
-        flat.objective.to_bits(),
-        "active evaluator-side Jeffreys/Firth augmentation must not be recoverable by reconstructing from inner summary fields",
-    );
     let terminal = CustomFamilyTerminalMode {
         theta: rho.clone(),
         objective,

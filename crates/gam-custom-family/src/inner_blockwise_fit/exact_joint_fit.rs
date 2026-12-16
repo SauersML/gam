@@ -906,12 +906,10 @@ fn stalled_reason(
 pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
-    block_log_lambdas: &[Array1<f64>],
     options: &BlockwiseFitOptions,
     mut states: Vec<ParameterBlockState>,
     penalty_roots: &BlockPenaltyRoots,
     objective_state: crate::assembly::InnerObjectiveState,
-    product: InnerFitProduct,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     use gam_problem::JointNewtonTerminalReason as Reason;
     let inner_tol = options.inner_tol;
@@ -951,8 +949,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
     let mut kkt_gradient = gradient.clone();
-    // The residual target and the Jeffreys curvature at the certified mode.
-    let mut certified: Option<(f64, Option<Array2<f64>>)> = None;
+    // The residual target the certified mode met.
+    let mut certified: Option<f64> = None;
     let mut cycles = 0usize;
 
     for cycle in 0..=inner_max_cycles {
@@ -1189,7 +1187,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 bands.weakly_identified,
             );
             if distance <= 1.0 && !saddle {
-                certified = Some((residual_tol, jeffreys.map(|jeffreys| jeffreys.term.curvature)));
+                certified = Some(residual_tol);
                 break;
             }
         }
@@ -1472,22 +1470,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
          best_residual={best_residual:.3e} refused_resolution={:?} state={terminal:?}",
         resolution.refused(),
     );
-    let (mut block_logdet_h, mut block_logdet_s, mut kkt_residual) = (None, None, None);
+    let mut kkt_residual = None;
     let mut terminal_carrying_block = None;
-    if let Some((residual_tol, jeffreys_curvature)) = certified {
-        if product.requires_laplace_artifacts() {
-            let (h, s) = blockwise_logdet_terms_with_workspace(
-                family,
-                specs,
-                &mut states,
-                block_log_lambdas,
-                options,
-                workspace.clone(),
-                jeffreys_curvature.as_ref(),
-                active_constraints.as_deref(),
-            )?;
-            (block_logdet_h, block_logdet_s) = (Some(h), Some(s));
-        }
+    if let Some(residual_tol) = certified {
         let active_rows: usize = active_sets.iter().flatten().map(Vec::len).sum();
         kkt_residual = Some(
             exact_newton_joint_kkt_residual_for_ift(stationarity, &states, &block_constraints)?
@@ -1523,8 +1508,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         cycles,
         converged,
         terminal_convergence_state: terminal,
-        block_logdet_h,
-        block_logdet_s,
         s_lambdas,
         joint_workspace: workspace,
         terminal_carrying_block,

@@ -40,8 +40,6 @@ fn filed_warm_start_retains_no_joint_workspace_2996() {
         converged: true,
         terminal_convergence_state: None,
         terminal_carrying_block: None,
-        block_logdet_h: Some(0.0),
-        block_logdet_s: Some(0.0),
         s_lambdas: vec![Array2::eye(2)],
         joint_workspace: Some(workspace),
         kkt_residual: None,

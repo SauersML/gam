@@ -102,13 +102,8 @@ pub(crate) fn criterion_inner_solve_options<F: CustomFamily + ?Sized>(
 /// Evaluate the rho-only Laplace criterion in `eval_mode` from a coefficient mode this caller
 /// already owns.
 ///
-/// Continuation correctors deliberately produce no determinant artifacts. The
-/// endpoint, however, is judged by the same complete criterion as every normal
-/// outer evaluation. Consuming the owned mode here avoids a second
-/// coefficient solve while leaving the authoritative joint outer evaluator in
-/// sole ownership of the endpoint logdet and prior scalar. A derivative-bearing
-/// evaluation also files the mode's IFT tangent, which a branch continuation's
-/// next sub-step predicts from (gam#2973).
+/// A derivative-bearing evaluation also files the mode's IFT tangent, which a branch
+/// continuation's next sub-step predicts from (gam#2973).
 pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
     F: CustomFamily + Clone + Send + Sync + 'static,
 >(
@@ -778,8 +773,6 @@ mod mode_selection_value_tests {
                 converged: inner_converged,
                 terminal_convergence_state: None,
                 terminal_carrying_block: None,
-                block_logdet_h: None,
-                block_logdet_s: None,
                 s_lambdas: Vec::new(),
                 joint_workspace: None,
                 kkt_residual: None,

@@ -42,7 +42,8 @@ pub fn cache_schema_tag() -> String {
     // under the old layouts so a mixed-schema store never aliases a legacy
     // payload into the new artifact reader (and vice versa).
     // v4 records coefficient-solve accuracy; older entries cannot certify it.
-    "schema3-unified-fingerprinter-v4".to_string()
+    // v5 drops the determinants from the block record.
+    "schema3-unified-fingerprinter-v5".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,8 +72,6 @@ pub struct PersistentBlockInnerSummary {
     pub penalty_value: f64,
     pub cycles: usize,
     pub converged: bool,
-    pub block_logdet_h: f64,
-    pub block_logdet_s: f64,
     /// Per-block `log λ` this mode was solved at, in block order (#2615).
     ///
     /// The record's own `rho` is the OPTIMIZER's coordinate vector, which for a
@@ -92,8 +91,6 @@ impl PersistentBlockInnerSummary {
             && self.solved_inner_tol >= 0.0
             && self.log_likelihood.is_finite()
             && self.penalty_value.is_finite()
-            && self.block_logdet_h.is_finite()
-            && self.block_logdet_s.is_finite()
             && self
                 .block_log_lambdas
                 .iter()

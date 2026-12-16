@@ -232,7 +232,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
         rho: &Array1<f64>,
         start: Option<&ConstrainedWarmStart>,
     ) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), String> {
-        correct_labeled_coefficient_mode(
+        correct_labeled_mode(
             family,
             self.specs,
             self.options,

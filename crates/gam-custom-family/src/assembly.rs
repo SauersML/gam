@@ -1356,10 +1356,6 @@ pub struct BlockwiseInnerResult {
     /// iterate by design, so this is the only record of which block held the
     /// refusal (gam#2943).
     pub terminal_carrying_block: Option<String>,
-    /// Laplace Hessian log-determinant, defined only at a certified inner mode.
-    pub block_logdet_h: Option<f64>,
-    /// Penalty pseudo-logdeterminant, defined only at a certified inner mode.
-    pub block_logdet_s: Option<f64>,
     /// Cached assembled penalty matrices S(ρ) = Σ_k exp(ρ_k) S_k per block.
     /// Avoids redundant re-assembly in the outer objective evaluation.
     pub s_lambdas: Vec<Array2<f64>>,
@@ -1394,8 +1390,6 @@ impl std::fmt::Debug for BlockwiseInnerResult {
             .field("penalty_value", &self.penalty_value)
             .field("cycles", &self.cycles)
             .field("converged", &self.converged)
-            .field("block_logdet_h", &self.block_logdet_h)
-            .field("block_logdet_s", &self.block_logdet_s)
             .field("s_lambdas", &self.s_lambdas)
             .field(
                 "joint_workspace",
@@ -1420,8 +1414,6 @@ pub(crate) struct CachedInnerMode {
     pub(crate) penalty_value: f64,
     pub(crate) cycles: usize,
     pub(crate) converged: bool,
-    pub(crate) block_logdet_h: Option<f64>,
-    pub(crate) block_logdet_s: Option<f64>,
     // No joint Hessian workspace (#2996): a warm start keeps only arrays. The
     // reuse path re-certifies the cached mode and takes the certificate's
     // fresh workspace, so a filed workspace was never read, but it pinned an

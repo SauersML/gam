@@ -9,26 +9,6 @@ mod exact_joint_fit;
 
 use exact_joint_fit::fit_exact_joint;
 
-/// The certified product requested from one coefficient solve.
-///
-/// A continuation waypoint needs the exact constrained coefficient mode (and
-/// its KKT/returned-curvature certificate) to warm-start the next waypoint. It
-/// does not need a Laplace scalar. Keeping that distinction typed prevents an
-/// interior corrector from paying for determinant artifacts that no caller can
-/// consume, without weakening any fact that makes the returned coefficient
-/// state a mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InnerFitProduct {
-    LaplaceReady,
-    CoefficientMode,
-}
-
-impl InnerFitProduct {
-    fn requires_laplace_artifacts(self) -> bool {
-        self == Self::LaplaceReady
-    }
-}
-
 pub(crate) struct ExactJointModeCurvatureCertificate {
     pub(crate) workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     pub(crate) minimum_whitened_eigenvalue: f64,
@@ -477,49 +457,6 @@ fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sy
     Ok(())
 }
 
-pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    block_log_lambdas: &[Array1<f64>],
-    options: &BlockwiseFitOptions,
-    warm_start: Option<&ConstrainedWarmStart>,
-) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-    inner_blockwise_fit_for_product(
-        family,
-        specs,
-        block_log_lambdas,
-        options,
-        warm_start,
-        InnerFitProduct::LaplaceReady,
-    )
-}
-
-/// Correct a coefficient mode without constructing a Laplace product.
-///
-/// This is deliberately a distinct operation rather than an option bit: the
-/// returned state is still required to pass the identical convergence, KKT,
-/// active-face, and fresh returned-mode curvature certificates. Only the two
-/// determinant artifacts are absent, because a continuation interior consumes
-/// only the coefficient state as the next corrector's predictor.
-pub(crate) fn inner_blockwise_coefficient_mode<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    block_log_lambdas: &[Array1<f64>],
-    options: &BlockwiseFitOptions,
-    warm_start: Option<&ConstrainedWarmStart>,
-) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-    inner_blockwise_fit_for_product(
-        family,
-        specs,
-        block_log_lambdas,
-        options,
-        warm_start,
-        InnerFitProduct::CoefficientMode,
-    )
-}
-
 /// Refuse a workspace-source family whose declared dense joint curvature carries a
 /// non-finite entry at the spec seed state (gam#1088, #979).
 ///
@@ -558,13 +495,17 @@ pub(crate) fn refuse_non_finite_declared_joint_curvature<
     }
 }
 
-fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'static>(
+/// Solve the coefficient mode at the given penalty strengths.
+///
+/// A warm start's cached mode is returned as it is when it was solved for this same
+/// objective at least as accurately and its curvature still certifies; otherwise the
+/// warm start's coefficients seed the solve.
+pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     block_log_lambdas: &[Array1<f64>],
     options: &BlockwiseFitOptions,
     warm_start: Option<&ConstrainedWarmStart>,
-    product: InnerFitProduct,
 ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
     let mut states = buildblock_states(family, specs)?;
     refresh_all_block_etas(family, specs, &mut states)?;
@@ -628,9 +569,6 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
             && cached.objective_state == objective_state
             && cached.converged
             && cached.solved_inner_tol <= inner_tol
-            && (!product.requires_laplace_artifacts()
-                || (cached.block_logdet_h.is_some_and(f64::is_finite)
-                    && cached.block_logdet_s.is_some_and(f64::is_finite)))
             && seed
                 .block_beta
                 .iter()
@@ -686,16 +624,6 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
                         converged: cached.converged,
                         terminal_convergence_state: None,
                         terminal_carrying_block: None,
-                        block_logdet_h: if product.requires_laplace_artifacts() {
-                            cached.block_logdet_h
-                        } else {
-                            None
-                        },
-                        block_logdet_s: if product.requires_laplace_artifacts() {
-                            cached.block_logdet_s
-                        } else {
-                            None
-                        },
                         s_lambdas,
                         joint_workspace: certificate.workspace,
                         kkt_residual: cached.kkt_residual.clone(),
@@ -732,12 +660,10 @@ fn inner_blockwise_fit_for_product<F: CustomFamily + Clone + Send + Sync + 'stat
     fit_exact_joint(
         family,
         specs,
-        block_log_lambdas,
         options,
         states,
         &penalty_roots,
         objective_state,
-        product,
     )
 }
 

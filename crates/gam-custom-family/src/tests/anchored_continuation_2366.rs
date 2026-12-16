@@ -294,12 +294,9 @@ fn double_well_options() -> BlockwiseFitOptions {
     }
 }
 
-/// The continuation corrector and the ordinary inner solve must return the
-/// identical coefficient mode, while the corrector constructs zero of the two
-/// determinant artifacts. Feeding that owned mode to the endpoint evaluator
-/// must then recover the bit-identical complete criterion. This pins both sides
-/// of the typed product boundary: the omitted work is genuinely absent, and no
-/// scalar or certificate fact is lost at the endpoint that consumes it.
+/// A coefficient solve assembles no determinant curvature, and the criterion at the mode it
+/// returns assembles it once: a continuation waypoint, which only needs the mode, pays for
+/// nothing else.
 #[test]
 fn continuation_corrector_builds_only_the_coefficient_product_2714() {
     let outer_curvature_calls = Arc::new(AtomicUsize::new(0));
@@ -313,92 +310,24 @@ fn continuation_corrector_builds_only_the_coefficient_product_2714() {
     let penalty_counts = vec![1];
     let per_block = split_log_lambdas(&rho, &penalty_counts).expect("one penalty block");
 
-    let laplace_ready = inner_blockwise_fit(&family, &specs, &per_block, &options, None)
-        .expect("ordinary coefficient solve");
-    assert_eq!(
-        outer_curvature_calls.swap(0, Ordering::Relaxed),
-        1,
-        "the ordinary inner product must construct its determinant curvature once"
-    );
-    let coefficient_mode =
-        inner_blockwise_coefficient_mode(&family, &specs, &per_block, &options, None)
-            .expect("continuation coefficient corrector");
-    assert_eq!(
-        outer_curvature_calls.load(Ordering::Relaxed),
-        0,
-        "a continuation corrector must not enter determinant curvature assembly"
-    );
-    assert!(laplace_ready.converged && coefficient_mode.converged);
-    assert!(laplace_ready.block_logdet_h.is_some());
-    assert!(laplace_ready.block_logdet_s.is_some());
-    assert_eq!(coefficient_mode.block_logdet_h, None);
-    assert_eq!(coefficient_mode.block_logdet_s, None);
-    assert_eq!(
-        laplace_ready.block_states[0].beta[0].to_bits(),
-        coefficient_mode.block_states[0].beta[0].to_bits(),
-        "changing the requested product must not change the corrected mode"
-    );
-    assert_eq!(
-        laplace_ready.log_likelihood.to_bits(),
-        coefficient_mode.log_likelihood.to_bits()
-    );
-    assert_eq!(
-        laplace_ready.penalty_value.to_bits(),
-        coefficient_mode.penalty_value.to_bits()
-    );
-    assert_eq!(
-        laplace_ready
-            .kkt_residual
-            .as_ref()
-            .map(ProjectedKktResidual::inf_norm),
-        coefficient_mode
-            .kkt_residual
-            .as_ref()
-            .map(ProjectedKktResidual::inf_norm),
-        "the coefficient product must retain the same KKT certificate"
-    );
-
-    let expected = evaluate_custom_family_hyper_from_coefficient_mode(
+    let mode = inner_blockwise_fit(&family, &specs, &per_block, &options, None)
+        .expect("coefficient solve");
+    assert!(mode.converged);
+    assert_eq!(outer_curvature_calls.load(Ordering::Relaxed), 0);
+    let beta = mode.block_states[0].beta[0];
+    let evaluation = evaluate_custom_family_hyper_from_coefficient_mode(
         &family,
         &specs,
         &options,
         &penalty_counts,
         &rho,
         gam_problem::RhoPrior::Flat,
-        laplace_ready,
+        mode,
         EvalMode::ValueOnly,
     )
-    .expect("endpoint criterion from ordinary mode");
-    assert_eq!(
-        outer_curvature_calls.swap(0, Ordering::Relaxed),
-        1,
-        "one endpoint mode must produce one complete criterion"
-    );
-    let actual = evaluate_custom_family_hyper_from_coefficient_mode(
-        &family,
-        &specs,
-        &options,
-        &penalty_counts,
-        &rho,
-        gam_problem::RhoPrior::Flat,
-        coefficient_mode,
-        EvalMode::ValueOnly,
-    )
-    .expect("endpoint criterion from continuation-owned mode");
-    assert_eq!(
-        outer_curvature_calls.load(Ordering::Relaxed),
-        1,
-        "the owned continuation mode must be scored once without a second coefficient solve"
-    );
-    assert_eq!(
-        expected.objective.to_bits(),
-        actual.objective.to_bits(),
-        "endpoint evaluation must restore the complete criterion without re-solving beta"
-    );
-    assert_eq!(
-        expected.warm_start.block_beta[0][0].to_bits(),
-        actual.warm_start.block_beta[0][0].to_bits()
-    );
+    .expect("criterion at the owned mode");
+    assert_eq!(outer_curvature_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(evaluation.warm_start.block_beta[0][0].to_bits(), beta.to_bits());
 }
 
 /// Solve the inner problem at `rho` exactly the way the outer search does, from

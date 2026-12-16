@@ -218,74 +218,20 @@ pub(crate) fn labeled_options_for_rho<'a>(
     Ok(std::borrow::Cow::Owned(owned))
 }
 
-/// Correct one labeled-rho continuation waypoint to its certified coefficient
-/// mode, without constructing a Laplace scalar that an interior waypoint would
-/// discard.
-pub(crate) fn correct_labeled_coefficient_mode<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
+/// The certified coefficient mode at a labeled ρ, and the warm start it leaves.
+pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
     layout: &PenaltyLabelLayout,
     rho: &Array1<f64>,
     warm_start: Option<&ConstrainedWarmStart>,
-) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
-    correct_labeled_mode(
-        family,
-        specs,
-        options,
-        layout,
-        rho,
-        warm_start,
-        inner_blockwise_coefficient_mode::<F>,
-    )
-}
-
-/// Correct a labeled-rho continuation endpoint to its certified mode with the
-/// determinant artifacts an ordinary inner solve carries, so the published mode
-/// is the same reusable seed a direct evaluation files (gam#2973).
-pub(crate) fn correct_labeled_laplace_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho: &Array1<f64>,
-    warm_start: Option<&ConstrainedWarmStart>,
-) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
-    correct_labeled_mode(
-        family,
-        specs,
-        options,
-        layout,
-        rho,
-        warm_start,
-        inner_blockwise_fit::<F>,
-    )
-}
-
-type InnerModeSolve<F> = fn(
-    &F,
-    &[ParameterBlockSpec],
-    &[Array1<f64>],
-    &BlockwiseFitOptions,
-    Option<&ConstrainedWarmStart>,
-) -> Result<BlockwiseInnerResult, CustomFamilyError>;
-
-fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho: &Array1<f64>,
-    warm_start: Option<&ConstrainedWarmStart>,
-    solve: InnerModeSolve<F>,
 ) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
     let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
     let per_block = split_log_lambdas(&physical_rho, &layout.penalty_counts)?;
     let physical_warm_start = physical_warm_start_for_labeled(warm_start, &physical_rho, layout);
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
-    let inner = solve(
+    let inner = inner_blockwise_fit(
         family,
         specs,
         &per_block,
@@ -1167,71 +1113,9 @@ fn root_term_value(term: &PenaltyRootTerm, beta: ndarray::ArrayView1<'_, f64>) -
     }
 }
 
-pub(crate) fn stable_logdet(matrix: &Array2<f64>) -> Result<f64, CustomFamilyError> {
-    let mut a = matrix.clone();
-    symmetrize_dense_in_place(&mut a);
-    let p = a.nrows();
-
-    // #2670 — one determinant semantics, so no dispatch. The deleted
-    // `RidgeDeterminantMode::PositivePartApproximation` arm evaluated a smooth
-    // positive-part spectral surrogate, which is a DIFFERENT estimand from the
-    // exact SPD log-determinant this function's callers consume; no production
-    // path ever selected it (every construction of the policy that reached it
-    // lived under `#[cfg(test)]`). The surrogate itself is untouched and still
-    // live in the REML outer engine's `DenseSpectralOperator`, which is where a
-    // caller that wants it can get it together with its matching gradient.
-    match a.cholesky(Side::Lower) {
-        Ok(chol) => Ok(2.0 * chol.diag().mapv(f64::ln).sum()),
-        Err(_) => {
-            // Cholesky failed. Separate a genuinely INDEFINITE Hessian — a real
-            // SPD-contract violation, no Laplace mode exists — from a PD-but-
-            // ILL-CONDITIONED one (cond > 1/ε: every true eigenvalue is
-            // positive, but a rounding-negative pivot aborts the
-            // factorization). The latter is exactly what a competing-risks
-            // joint Hessian produces from its near-duplicate cross-cause time
-            // columns (fit_orchestration comment on the K block-pairs of
-            // near-identical columns): min_eig ≫ 0 yet cond > 1/ε.
-            //
-            // For a PD matrix the exact SPD log-determinant still exists and
-            // equals `Σ log σ_j` over the symmetric spectrum — the SAME
-            // estimand as `2·Σ log L_ii`, computed stably — so return it rather
-            // than failing the whole ρ evaluation, which otherwise strands the
-            // outer REML search at a non-stationary point (the joint Hessian
-            // logdet is unavailable at that ρ, so no gradient/value is
-            // produced). Only a certified-negative eigenvalue propagates the
-            // error. This is byte-identical on every input where Cholesky
-            // already succeeds.
-            let (evals, _) = gam_linalg::faer_ndarray::FaerEigh::eigh(&a, Side::Lower)
-                .map_err(|_| {
-                    format!(
-                        "cholesky failed and the eigendecomposition also failed while computing the full logdet (p={p})"
-                    )
-                })?;
-            let min_eig = evals.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_eig = evals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            // Negative-eigenvalue tolerance, relative to the spectrum scale.
-            let neg_tol = CUSTOM_FAMILY_CONDITION_RELATIVE_FLOOR * max_eig.abs().max(1.0);
-            if min_eig <= -neg_tol {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "cholesky failed while computing the full logdet and the symmetric spectrum is genuinely indefinite (p={p}, min_eig={min_eig:.6e}, max_eig={max_eig:.6e}); an indefinite Hessian has no SPD log-determinant and defines no Laplace mode"
-                )));
-            }
-            // PD but ill-conditioned: exact logdet from the positive spectrum,
-            // flooring round-off-nonpositive eigenvalues at the negative-eigenvalue
-            // tolerance so a numerically-singular direction contributes a bounded
-            // (not `-inf`) term.
-            Ok(evals.iter().map(|&e| e.max(neg_tol).ln()).sum())
-        }
-    }
-}
-
 pub(crate) fn symmetrize_dense_in_place(matrix: &mut Array2<f64>) {
     gam_linalg::matrix::symmetrize_in_place(matrix);
 }
-
-/// Relative condition guard for rejecting genuinely negative spectrum in the
-/// penalty-direction projection.
-pub(crate) const CUSTOM_FAMILY_CONDITION_RELATIVE_FLOOR: f64 = 1e-14;
 
 /// Eigenpairs of a Laplace precision `M = H + S_λ (+ H_Φ)` that its generalized
 /// log-determinant `log|M|₊` sums and its pseudo-inverse `M⁺` spans: the top
@@ -1314,94 +1198,6 @@ pub(crate) fn penalty_rank_at_rounding_band(penalty: &Array2<f64>) -> Result<usi
         eigenvalues,
         0.0,
     ))
-}
-
-/// Exact pseudo-Laplace log-determinant `log|H + S_λ|` of the REML/LAML
-/// objective, computed from the eigenspectrum with **no δ-ridge** so the value
-/// stays on the same objective as the analytic gradient `tr((H+S_λ)⁻¹ ·)`
-/// (gam#748).
-///
-/// The earlier strict path returned `log|H + S_λ + δI|` with `δ = δ(ρ)`
-/// escalated geometrically until factorization succeeded. That makes `V(ρ)`
-/// carry a ρ-dependent, discontinuous `δ(ρ)` the analytic derivatives ignore —
-/// exactly the objective/derivative mismatch the
-/// operator-dense path's own comment forbids ("mixing an approximate
-/// determinant with exact traces gives ARC a Hessian for a different
-/// objective"). The strict path now computes one honest quantity:
-///
-/// - eigendecompose the symmetrised `H + S_λ`;
-/// - **reject** (return `Err`) when any eigenvalue is genuinely negative
-///   (`λ < −tol`). An indefinite joint coefficient Hessian is a real defect
-///   (a non-stationary inner β or a mis-signed curvature block); rejecting it
-///   tells the outer optimizer to step back, instead of masking it with a
-///   biased finite number;
-/// - sum `log λ` over the eigenpairs [`laplace_precision_kept_eigenpairs`]
-///   keeps for `penalty_rank`, the rank of `S_λ` on this matrix's geometry:
-///   the top identified rank, the rule standard REML prices `log|H|₊` on. A
-///   structural null space contributes no term, matching the projected `tr`
-///   derivative.
-pub(crate) fn strict_exact_pseudo_logdet(
-    matrix: &Array2<f64>,
-    penalty_rank: usize,
-    accumulation_depth: usize,
-) -> Result<f64, CustomFamilyError> {
-    let mut sym = matrix.clone();
-    symmetrize_dense_in_place(&mut sym);
-    let (evals, _) = FaerEigh::eigh(&sym, Side::Lower)
-        .map_err(|e| CustomFamilyError::NumericalFailure { reason: format!("strict pseudo-laplace eigendecomposition failed: {e}") })?;
-    let p = sym.nrows();
-    let max_abs_eval = evals.iter().fold(0.0_f64, |acc, &ev| acc.max(ev.abs()));
-    // Bauer-Fike: |δσ| ≤ p·‖δH‖_∞; n-term fma roundoff gives ‖δH‖_∞ ≤ ε·n·‖H‖,
-    // so σ_noise ≤ ε·n·p·‖H‖₂. Tenfold slack absorbs sign cancellations,
-    // and a 100·ε floor handles the ‖H‖→0 limit. This `neg_tol` is the
-    // INDEFINITENESS-rejection band only: an eigenvalue below `−neg_tol` is a
-    // genuine negative curvature (non-stationary β / mis-signed block) and is
-    // rejected, not masked (gam#748).
-    let eps = f64::EPSILON;
-    let eps_np = eps * (accumulation_depth as f64) * (p as f64);
-    // `neg_tol` is the INDEFINITENESS-rejection band only: an eigenvalue below
-    // `−neg_tol` is a genuine negative curvature (non-stationary β / mis-signed
-    // block) and is rejected, not masked (gam#748).
-    let neg_tol = (10.0 * eps_np * max_abs_eval).max(100.0 * eps);
-    // POSITIVE-eigenspace inclusion for the pseudo-logdet sum. This MUST be the
-    // same kept set the analytic REML gradient's trace kernel uses
-    // (`laplace_precision_kept_eigenpairs`, the `range(H+Sλ)` Moore–Penrose
-    // pinv drop in `projected_log_determinant`), or the LAML VALUE
-    // `½ log|H+Sλ|₊` and its analytic GRADIENT `½ tr((H+Sλ)⁺ ∂Sλ)` are evaluated
-    // over DIFFERENT subspaces and describe DIFFERENT objectives — the "mixing
-    // an approximate determinant with exact traces gives ARC a Hessian for a
-    // different objective" trap (gam#748).
-    //
-    // Historically this sum used the Bauer–Fike `neg_tol = 10·ε·n·p·‖H‖`, a
-    // factor of ~n/10 LARGER than the kernel's `100·ε·p·‖H‖`. At an oversmoothed
-    // marginal-slope ρ probe a penalty-null trend eigenvalue lands in the band
-    // `(100·ε·p·‖H‖, 10·ε·n·p·‖H‖)`: DROPPED from the value logdet but KEPT in
-    // the gradient kernel, so the analytic outer gradient is the derivative of a
-    // different objective than the value. ARC's predicted descent then never
-    // matches the actual objective change and the outer optimizer freezes
-    // (constant ‖g‖, stuck cost — gam#808). Sharing the kernel's rule here
-    // removes the desync at the source.
-    let evals_slice = evals.as_slice().ok_or_else(|| {
-        "strict pseudo-laplace logdet: the eigenvalue array is not contiguous".to_string()
-    })?;
-    if evals.iter().any(|&ev| ev < -neg_tol) {
-        let min_eval = evals.iter().copied().fold(f64::INFINITY, f64::min);
-        let below = evals.iter().filter(|&&ev| ev < -neg_tol).count();
-        return Err(CustomFamilyError::NumericalFailure {
-            reason: format!(
-                "strict pseudo-laplace logdet: {below} eigenvalue(s) below -neg_tol \
-             (min(λ)={min_eval:.6e}, max|λ|={max_abs_eval:.6e}, neg_tol={neg_tol:.6e}, εnp={eps_np:.6e}); \
-             indefinite joint coefficient Hessian rejected (no δ-ridge masking, gam#748)"
-            ),
-        });
-    }
-    Ok(laplace_precision_kept_eigenpairs(evals_slice, penalty_rank)
-        .map_err(|reason| CustomFamilyError::NumericalFailure {
-            reason: format!("strict pseudo-laplace logdet: {reason}"),
-        })?
-        .into_iter()
-        .map(|index| evals[index].ln())
-        .sum())
 }
 
 #[cfg(test)]
@@ -1601,58 +1397,6 @@ mod block_penalty_roots_tests {
             gap <= bound,
             "increment {increment:e} against gᵀδ + ½δᵀHδ = {model:e}: gap {gap:.3e} exceeds \
              {bound:.3e}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod penalty_logdet_unify_tests {
-    use super::*;
-    use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
-    use ndarray::array;
-
-    /// The penalty-logdet fallback was collapsed onto `strict_exact_pseudo_logdet`
-    /// (deleting the ridge-escalating `penalty_logdet_cholesky_fallback`). This
-    /// pins that the strict path computes the SAME quantity as the canonical
-    /// `PenaltyPseudologdet::value()` the analytic REML gradient differentiates:
-    /// the exact positive-eigenspace pseudo-logdet `Σ_{σ>tol} log σ`, so the
-    /// fallback can never re-introduce a ridge-biased, gradient-inconsistent
-    /// value. Covers both the rank-deficient (null space present) and the
-    /// full-rank SPD case.
-    #[test]
-    fn strict_pseudo_logdet_matches_canonical_penalty_value() {
-        // Rank-deficient PSD penalty: 2×2 active block + a structural null dim.
-        // Active eigenvalues 1.5 and 2.5 ⇒ pseudo-logdet = ln 1.5 + ln 2.5.
-        let s_rank_deficient = array![[2.0, 0.5, 0.0], [0.5, 2.0, 0.0], [0.0, 0.0, 0.0],];
-        let expected_deficient = 1.5_f64.ln() + 2.5_f64.ln();
-        let strict = strict_exact_pseudo_logdet(&s_rank_deficient, 0, 3).expect("strict logdet");
-        let canonical =
-            PenaltyPseudologdet::from_components(&[s_rank_deficient.clone()], &[1.0], 0.0)
-                .expect("canonical pseudo-logdet")
-                .value();
-        assert!(
-            (strict - expected_deficient).abs() < 1e-10,
-            "strict pseudo-logdet {strict} != analytic {expected_deficient}"
-        );
-        assert!(
-            (strict - canonical).abs() < 1e-10,
-            "strict pseudo-logdet {strict} != canonical PenaltyPseudologdet value {canonical}"
-        );
-
-        // Full-rank SPD penalty: pseudo-logdet = log|S| = ln(det).
-        let s_spd = array![[2.0, 0.5], [0.5, 3.0]];
-        let expected_spd = (2.0_f64 * 3.0 - 0.5 * 0.5).ln();
-        let strict_spd = strict_exact_pseudo_logdet(&s_spd, 0, 2).expect("strict spd logdet");
-        let canonical_spd = PenaltyPseudologdet::from_components(&[s_spd.clone()], &[1.0], 0.0)
-            .expect("canonical spd pseudo-logdet")
-            .value();
-        assert!(
-            (strict_spd - expected_spd).abs() < 1e-10,
-            "strict SPD logdet {strict_spd} != ln(det) {expected_spd}"
-        );
-        assert!(
-            (strict_spd - canonical_spd).abs() < 1e-10,
-            "strict SPD logdet {strict_spd} != canonical value {canonical_spd}"
         );
     }
 }
