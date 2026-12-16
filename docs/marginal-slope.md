@@ -110,7 +110,7 @@ whether a standard normal is good enough. To decide yourself, set
 
 - **Several scores** (survival only): write one term per score in `slope_formula`,
   such as `slope(score_a, s(age)) + slope(score_b, s(age))`. Their correlation is taken
-  into account.
+  into account, and one distribution is chosen for all of them together.
 - **Known average risk**: put `norm.ppf(prevalence)` in a column, pass it as
   `offset=`, and use `case ~ 1`. Only the slope is then estimated.
   `noise_offset=` does the same for a known part of the slope.

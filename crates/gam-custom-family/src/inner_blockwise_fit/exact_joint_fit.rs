@@ -629,11 +629,11 @@ mod jeffreys_endgame_arming_tests {
 /// What the last accepted step says about the direction the solve was still
 /// descending when a stall or divergence guard stopped it (gam#2695, gam#4592).
 enum DescendingRayReading {
-    /// A block's penalty rises along the step, and raising that block's
-    /// strengths by the named ratio makes the step stationary.
+    /// A penalty rises along the step, and raising its strengths by the named ratio
+    /// makes the step stationary.
     Closable(gam_problem::RayRestoration),
-    /// The step descends the penalized objective and no block's penalty rises
-    /// along it, so no strength closes the ray.
+    /// The step descends the penalized objective and no penalty rises along it, so no
+    /// strength closes the ray.
     Unpenalized {
         likelihood_slope: f64,
         penalty_slope: f64,
@@ -646,29 +646,15 @@ enum DescendingRayReading {
 
 /// Read the direction the last accepted step was descending.
 ///
-/// Along `δ = β_new − β_old` the penalized objective changes to first order by
-/// `D = L + Σ_b P_b`, where `L = ∇(−ℓ)·δ` over the whole step and
-/// `P_b = (λ_b S_b β)·δ` is block `b`'s penalty slope. Multiplying block `b`'s
-/// strength by `r` changes only its own term, so the step is stationary at
-/// `r_b = −(L + Σ_{c≠b} P_c) / P_b`, which exceeds 1 exactly when `D < 0` and
-/// `P_b > 0`. A ray a coupled step carries is therefore read on the whole
-/// step's likelihood slope, not on one block's share of it: the unpenalized
-/// slope coefficient of the #3467 fixture descends while the time block's
-/// penalty is the one that rises. Of the blocks that close the ray, the one
-/// needing the smallest raise is reported: any one of them closes it at first
-/// order, and the smallest raise moves the seed least.
+/// Along `δ` the penalized objective changes to first order by `D = L + Σ_k P_k`, with the
+/// likelihood slope `L = −∇ℓ·δ` and the slope `P_k = (S_k β)·δ` of what one ratio of
+/// strengths scales: all penalties of one block, or one penalty that spans the blocks, as a
+/// multinomial's do. Raising `k` by the ratio `1 − D/P_k` makes the step stationary, and that
+/// ratio exceeds 1 exactly when `D < 0` and `P_k > 0`. The smallest such raise is reported.
 ///
-/// When `D < 0` and no block's penalty rises along `δ`, raising any strength
-/// adds nothing that resists the step. That is a ray only while the objective
-/// is still falling: the step's realized decrease must exceed the objective's
-/// own tolerance, or the solve is parked at its resolution (gam#2977) and the
-/// slope is a rounding-scale reading. Then the reading is
-/// [`DescendingRayReading::Unpenalized`].
-///
-/// This is ONE owner deliberately: the quantity is a property of the accepted
-/// step, not of the exit that noticed it, and computing it at only one of the
-/// three non-converged exits is what left the #2695 seeds refusing "as
-/// evaluated" when they were merely under-penalized.
+/// Where `D < 0` and no penalty rises, no strength closes the ray. It is a ray only while the
+/// objective still falls by more than its tolerance. Below that the solve is parked at its
+/// resolution and the slope is rounding (gam#2977).
 fn descending_ray_reading(
     old_beta: &[Array1<f64>],
     states: &[ParameterBlockState],
@@ -681,73 +667,73 @@ fn descending_ray_reading(
     realized_decrease: f64,
     objective_tol: f64,
 ) -> DescendingRayReading {
-    let beta_old_joint = Array1::from_iter(old_beta.iter().flat_map(|b| b.iter().copied()));
-    let beta_new_joint = Array1::from_iter(states.iter().flat_map(|s| s.beta.iter().copied()));
-    if beta_old_joint.len() != total_p
-        || beta_new_joint.len() != total_p
-        || grad_joint.len() != total_p
-    {
+    let start: Array1<f64> = old_beta.iter().flatten().copied().collect();
+    let end: Array1<f64> = states.iter().flat_map(|state| state.beta.iter().copied()).collect();
+    if start.len() != total_p || end.len() != total_p || grad_joint.len() != total_p {
         return DescendingRayReading::NoRay;
     }
-    let delta = &beta_new_joint - &beta_old_joint;
-    let s_beta =
-        apply_joint_block_penalty(ranges, s_lambdas, &beta_old_joint, 0.0, joint_bundle);
-    let likelihood_slope: f64 = -grad_joint.dot(&delta);
-    let block_penalty_slopes: Vec<f64> = ranges
-        .iter()
-        .map(|&(start, end)| (start..end).map(|i| s_beta[i] * delta[i]).sum())
-        .collect();
-    let penalty_slope: f64 = block_penalty_slopes.iter().sum();
+    let delta = &end - &start;
+    // The slope of `½βᵀSβ` along the step, zero where the products only round to it.
+    let slope_of = |penalty: &Array2<f64>, first: usize, last: usize| {
+        let (beta, step) = (start.slice(s![first..last]), delta.slice(s![first..last]));
+        let slope = penalty.dot(&beta).dot(&step);
+        let size = penalty.mapv(f64::abs).dot(&beta.mapv(f64::abs)).dot(&step.mapv(f64::abs));
+        let rounding = gam_linalg::roundoff::accumulation_growth(2 * step.len().max(1)) * size;
+        if slope.abs() > rounding { slope } else { 0.0 }
+    };
+    // The carrying block, the first strength, the number of strengths, and the slope.
+    let mut penalties = Vec::<(usize, usize, usize, f64)>::new();
+    let mut rho_first = 0;
+    for (block, ((spec, s_lambda), &(first, last))) in
+        specs.iter().zip(s_lambdas).zip(ranges).enumerate()
+    {
+        let rho_count = spec.penalties.len();
+        penalties.push((block, rho_first, rho_count, slope_of(s_lambda, first, last)));
+        rho_first += rho_count;
+    }
+    // The strengths of penalties across blocks follow those of the blocks.
+    if let Some(bundle) = joint_bundle {
+        for (spec, &lambda) in bundle.specs().iter().zip(bundle.lambdas()) {
+            let rise = spec.matrix.dot(&start) * &delta;
+            let share = |block: usize| rise.slice(s![ranges[block].0..ranges[block].1]).sum();
+            let block = (0..ranges.len()).max_by(|&a, &b| share(a).total_cmp(&share(b)));
+            let slope = lambda * slope_of(&spec.matrix, 0, start.len());
+            penalties.push((block.unwrap_or(0), rho_first, 1, slope));
+            rho_first += 1;
+        }
+    }
+    let likelihood_slope = -grad_joint.dot(&delta);
+    let penalty_slope = penalties.iter().map(|penalty| penalty.3).sum::<f64>();
     let objective_slope = likelihood_slope + penalty_slope;
     if !(objective_slope < 0.0) {
         return DescendingRayReading::NoRay;
     }
-    let direction: std::sync::Arc<[f64]> = delta.iter().copied().collect();
-    let mut closing: Option<gam_problem::RayRestoration> = None;
-    let mut rho_offset = 0usize;
-    for (block, &(start, end)) in ranges.iter().enumerate() {
-        let n_pen = specs.get(block).map_or(0, |spec| spec.penalties.len());
-        let rho_first = rho_offset;
-        rho_offset += n_pen;
-        let block_penalty_slope = block_penalty_slopes[block];
-        if n_pen == 0 || !(block_penalty_slope > 0.0) {
-            continue;
-        }
-        let ratio = -(objective_slope - block_penalty_slope) / block_penalty_slope;
-        if !(ratio.is_finite() && ratio > 1.0) {
-            continue;
-        }
-        let candidate = gam_problem::RayRestoration {
-            block,
-            rho_first,
-            rho_count: n_pen,
-            log_strength_ratio: ratio.ln(),
-            likelihood_slope,
-            penalty_slope: block_penalty_slope,
-            block_step_inf: delta
-                .slice(ndarray::s![start..end])
-                .iter()
-                .fold(0.0_f64, |acc, v| acc.max(v.abs())),
-            direction: std::sync::Arc::clone(&direction),
-        };
-        if closing
-            .as_ref()
-            .is_none_or(|c| candidate.log_strength_ratio < c.log_strength_ratio)
-        {
-            closing = Some(candidate);
-        }
-    }
+    let closing = penalties
+        .into_iter()
+        .filter(|&(_, _, rho_count, slope)| rho_count > 0 && slope > 0.0)
+        .max_by(|left, right| left.3.total_cmp(&right.3));
     match closing {
-        Some(ray) => DescendingRayReading::Closable(ray),
-        None if block_penalty_slopes.iter().all(|slope| *slope <= 0.0)
-            && realized_decrease > objective_tol =>
-        {
-            DescendingRayReading::Unpenalized {
+        Some((block, rho_first, rho_count, slope)) => {
+            let (first, last) = ranges[block];
+            DescendingRayReading::Closable(gam_problem::RayRestoration {
+                block,
+                rho_first,
+                rho_count,
+                log_strength_ratio: (-objective_slope / slope).ln_1p(),
                 likelihood_slope,
-                penalty_slope,
-                step_inf: delta.iter().fold(0.0_f64, |acc, v| acc.max(v.abs())),
-            }
+                penalty_slope: slope,
+                block_step_inf: delta
+                    .slice(s![first..last])
+                    .iter()
+                    .fold(0.0_f64, |acc, v| acc.max(v.abs())),
+                direction: delta.iter().copied().collect(),
+            })
         }
+        None if realized_decrease > objective_tol => DescendingRayReading::Unpenalized {
+            likelihood_slope,
+            penalty_slope,
+            step_inf: delta.iter().fold(0.0_f64, |acc, v| acc.max(v.abs())),
+        },
         None => DescendingRayReading::NoRay,
     }
 }
@@ -844,6 +830,77 @@ mod descending_ray_reading_4592_tests {
     #[test]
     fn an_ascending_step_reads_no_ray_4592() {
         assert!(matches!(read(0.0, -0.1, 1.0e-2), DescendingRayReading::NoRay));
+    }
+
+    /// The step of two unpenalized coefficients from `beta` under penalties that span
+    /// both, where the likelihood falls by 10 per unit of the first one's step.
+    fn read_across(penalties: Vec<Array2<f64>>, beta: [f64; 2], step: [f64; 2]) -> DescendingRayReading {
+        let block = fixture_specs().0.remove(2);
+        let strengths = vec![0.0; penalties.len()];
+        let penalties = penalties
+            .into_iter()
+            .map(|matrix| gam_problem::JointPenaltySpec {
+                label: None,
+                matrix,
+                initial_log_lambda: 0.0,
+                nullspace_dim: 1,
+                group: None,
+            })
+            .collect();
+        let bundle = gam_problem::JointPenaltyBundle::new(Arc::new(penalties), strengths, 2)
+            .expect("rank-one penalties");
+        let states = [0, 1].map(|b| ParameterBlockState {
+            beta: array![beta[b] + step[b]],
+            eta: Array1::zeros(1),
+        });
+        descending_ray_reading(
+            &beta.map(|value| array![value]),
+            &states,
+            &array![10.0 * step[0].signum(), 0.0],
+            &[(0, 1), (1, 2)],
+            &[Array2::zeros((1, 1)), Array2::zeros((1, 1))],
+            &[block.clone(), block],
+            Some(&bundle),
+            2,
+            1.0e-2,
+            1.0e-9,
+        )
+    }
+
+    /// A multinomial's class blocks carry no penalty of their own: every strength belongs
+    /// to a penalty across them. Here `β = (1, 0)` and `δ = (0.1, 0.05)`, so the penalties
+    /// `(β₀ − β₁)²` and `(β₀ + β₁)²` rise by 0.05 and 0.15 and `D = −0.8`.
+    #[test]
+    fn a_penalty_across_blocks_closes_the_ray_by_its_own_strength() {
+        let across = || vec![array![[1.0, -1.0], [-1.0, 1.0]], array![[1.0, 1.0], [1.0, 1.0]]];
+        let DescendingRayReading::Closable(ray) = read_across(across(), [1.0, 0.0], [0.1, 0.05])
+        else {
+            panic!("both penalties rise along this step");
+        };
+        assert_eq!((ray.block, ray.rho_first, ray.rho_count), (0, 1, 1));
+        assert!((ray.penalty_slope - 0.15).abs() <= 1e-14);
+        assert!((ray.log_strength_ratio - (1.0_f64 + 0.8 / 0.15).ln()).abs() <= 1e-12);
+
+        let DescendingRayReading::Unpenalized { penalty_slope, .. } =
+            read_across(across(), [1.0, 0.0], [-0.1, -0.05])
+        else {
+            panic!("both penalties fall along this step");
+        };
+        assert!((penalty_slope + 0.2).abs() <= 1e-14);
+    }
+
+    /// `0.1 + 0.2` is not `0.3`, so the difference penalty rises by 5e-18 along a step
+    /// that it does not resist.
+    #[test]
+    fn a_slope_within_its_rounding_closes_no_ray() {
+        let difference = vec![array![[1.0, -1.0], [-1.0, 1.0]]];
+        assert!(difference[0].dot(&array![0.1 + 0.2, 0.3])[0] > 0.0, "the rounding is there");
+        let DescendingRayReading::Unpenalized { penalty_slope, .. } =
+            read_across(difference, [0.1 + 0.2, 0.3], [0.1, 0.0])
+        else {
+            panic!("nothing resists this step");
+        };
+        assert_eq!(penalty_slope, 0.0);
     }
 }
 
@@ -2670,7 +2727,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                 // PCG closure so each CG iter (called hundreds-to-
                 // thousands of times per outer iter at large scale)
                 // reuses the buffer instead of allocating per call.
-                // RefCell because solve_spd_pcg* expects `Fn` (immutable
+                // RefCell because solve_spd_pcg_with_info_into expects `Fn` (immutable
                 // borrow of captures) and we need interior mutability
                 // to write into the workspace.
                 let penalty_workspace = RefCell::new(Array1::<f64>::zeros(total_p));
@@ -7657,20 +7714,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     ..
                 }) = terminal_convergence_state.as_mut()
                 {
-                    *termination_reason = match (contracting, ray) {
-                        (true, ray) => gam_problem::JointNewtonTerminalReason::SlowGeometricRate {
-                            rate_per_cycle,
-                            window_cycles: LINEAR_RATE_WINDOW,
-                            projected_cycles_to_tolerance: effective_projection_cap,
-                            residual,
-                            residual_tol,
-                            ray: match ray {
-                                DescendingRayReading::Closable(ray) => Some(ray),
-                                DescendingRayReading::Unpenalized { .. }
-                                | DescendingRayReading::NoRay => None,
-                            },
-                        },
-                        (false, DescendingRayReading::Closable(ray)) => {
+                    *termination_reason = match ray {
+                        DescendingRayReading::Closable(ray) => {
                             gam_problem::JointNewtonTerminalReason::StalledOnDescendingRay {
                                 residual,
                                 residual_tol,
@@ -7678,14 +7723,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                                 ray,
                             }
                         }
-                        (
-                            false,
-                            DescendingRayReading::Unpenalized {
-                                likelihood_slope,
-                                penalty_slope,
-                                step_inf,
-                            },
-                        ) => gam_problem::JointNewtonTerminalReason::StalledOnUnpenalizedRay {
+                        DescendingRayReading::Unpenalized {
+                            likelihood_slope,
+                            penalty_slope,
+                            step_inf,
+                        } => gam_problem::JointNewtonTerminalReason::StalledOnUnpenalizedRay {
                             residual,
                             residual_tol,
                             cycles: cycle + 1,
@@ -7693,7 +7735,16 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                             penalty_slope,
                             step_inf,
                         },
-                        (false, DescendingRayReading::NoRay) => {
+                        DescendingRayReading::NoRay if contracting => {
+                            gam_problem::JointNewtonTerminalReason::SlowGeometricRate {
+                                rate_per_cycle,
+                                window_cycles: LINEAR_RATE_WINDOW,
+                                projected_cycles_to_tolerance: effective_projection_cap,
+                                residual,
+                                residual_tol,
+                            }
+                        }
+                        DescendingRayReading::NoRay => {
                             gam_problem::JointNewtonTerminalReason::ResidualNotContracting {
                                 rate_per_cycle,
                                 window_cycles: LINEAR_RATE_WINDOW,

@@ -203,4 +203,4 @@ when both coordinates share one scale.
 
 - [Predictions](predictions.md) lists every column `predict` can return.
 - [Checking a fit](diagnostics.md) covers `summary()`, `basis_check()` and plots.
-- [Benchmarks](benchmarks.md) compares gamfit with other packages, losses included.
+- [Benchmarks](benchmarks.md) compares speed, memory and accuracy with mgcv and pyGAM, losses first.

@@ -37,7 +37,9 @@ p-values in the row show what it would be without the small-sample correction.
 - **Smooths and groups in `summary()`** use a score test that the term's variance
   is zero (Lin 1997; Zhang and Lin 2003). It does not depend on how strongly the
   term itself was smoothed. A Wald test on the fitted curve does, and is badly
-  calibrated when the curve has been shrunk to nothing.
+  calibrated when the curve has been shrunk to nothing. How strongly the other terms
+  were smoothed does not matter either, except for groups: a covariate that is constant
+  within groups is judged against the variation between groups.
 - **Linear terms** are shrunk by default, so they get the same score test,
   reported as a signed value. Unpenalized coefficients get the usual t or z test.
 - **`smooth_significance`** compares twice the log-likelihood ratio with its exact

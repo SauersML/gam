@@ -86,7 +86,7 @@ midpoint if zero is outside the range), `prior=uniform`, `prior=center`, or
 | --- | --- |
 | `site`, `factor(site)` | One effect per level. |
 | `group(site)`, `s(site, bs="re")` | The same, and an unseen level is predicted at the average. |
-| `s(x, site, bs="re")` | A random slope in `x` per level. Add `group(site)` for the intercepts. |
+| `s(x, site, bs="re")` | A random slope in `x` per level. Add `group(site)` for the intercepts; when `site` is a number, it is required. |
 | `s(x, by=site)` | A separate curve per level, with its own smoothness. |
 | `fs(x, site)` | A curve per level, all sharing one smoothness. Good for many small groups. |
 | `s(x) + sz(site, x)` | A common curve, plus each level's deviation from it. |
@@ -95,6 +95,10 @@ midpoint if zero is outside the range), `prior=uniform`, `prior=center`, or
 Group effects are always shrunk toward their average, by an amount REML
 estimates. With plenty of rows per level the shrinkage is negligible. Use
 `factor(year)` to treat a numeric column as levels.
+
+In `y ~ x + s(x, site, bs="re")` and `y ~ s(x) + fs(x, site)`, the standard error of the
+common part is for the population the groups come from, so it includes how much they
+differ. For the groups in the data alone, use `sz(site, x)`.
 
 `s(x, by=site)` adds the level offsets for you. With a numeric `by=`, do not add
 `dose` as a separate term, because the curve already contains its constant part.
