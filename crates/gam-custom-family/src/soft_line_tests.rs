@@ -13,13 +13,16 @@ const ACROSS: [f64; 2] = [-0.8, 0.6];
 /// The log smoothing parameter at which the solution at 0 splits.
 const SPLIT: f64 = std::f64::consts::LN_10;
 
+/// The slope at 0 of a function of steps of the length `step`.
+fn slope_of(step: f64, at: &dyn Fn(f64) -> f64) -> f64 {
+    (8.0 * (at(1.0) - at(-1.0)) - at(2.0) + at(-2.0)) / (12.0 * step)
+}
+
 /// `F = ½(e^{θ₀}x² + e^{θ₁}y²) + ¼·50x⁴ − ½·10x² + dx + ½·50(y − ½x²)²`, with its gradient and
-/// curvature in `(x, y)`. `held` adds `½τ(x − c)²`, and `lean` adds `lean·x·(θ₀ + ½θ₁)` to the
-/// determinants, so that they differ much along the line.
+/// curvature in `(x, y)`. `held` adds `½τ(x − c)²`.
 struct Toy {
     theta: [f64; 2],
     tilt: f64,
-    lean: f64,
     held: Option<f64>,
 }
 
@@ -61,8 +64,7 @@ impl Toy {
             }
         }
         let (value, _, [a, b, c]) = self.at(point);
-        let lean = self.lean * point[0] * (self.theta[0] + 0.5 * self.theta[1]);
-        (point, [value, value + 0.5 * (a * c - b * b).ln() + lean])
+        (point, [value, value + 0.5 * (a * c - b * b).ln()])
     }
 
     /// The exact criterion, in the convention `F + ½log|H|`.
@@ -90,19 +92,23 @@ impl Toy {
             assert_eq!(held.direction, array![0.6, 0.8]);
             let start = start.copied().unwrap_or([held.place, 0.0]);
             let step = 1e-3;
+            let solved = |theta: [f64; 2], place: f64| Toy { theta, held: Some(place), ..*self }.solve(start);
             let moved = |i: usize, j: usize, s: f64, t: f64| {
                 let mut theta = self.theta;
                 theta[i] += s * step;
                 theta[j] += t * step;
-                Toy { theta, held: Some(held.place), ..*self }.solve(start)
+                solved(theta, held.place)
             };
+            let onward = |s: f64| solved(self.theta, held.place + s * step);
             let (point, here) = moved(0, 0, 0.0, 0.0);
+            let along = AlongLine {
+                slope: slope_of(step, &|s| onward(s).1[1]),
+                slopes: Array1::from_shape_fn(2, |i| -STRENGTH * slope_of(step, &|s| moved(i, i, s, 0.0).0[0])),
+                curvature: STRENGTH * (1.0 - slope_of(step, &|s| onward(s).0[0])),
+            };
             let priced = |which: usize| Priced {
                 cost: here[which],
-                gradient: Array1::from_shape_fn(2, |i| {
-                    let at = |s: f64| moved(i, i, s, 0.0).1[which];
-                    (8.0 * (at(1.0) - at(-1.0)) - at(2.0) + at(-2.0)) / (12.0 * step)
-                }),
+                gradient: Array1::from_shape_fn(2, |i| slope_of(step, &|s| moved(i, i, s, 0.0).1[which])),
                 hessian: Some(Array2::from_shape_fn((2, 2), |(i, j)| {
                     let at = |s: f64, t: f64| moved(i, j, s, t).1[which];
                     (at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0)) / (4.0 * step * step)
@@ -114,6 +120,7 @@ impl Toy {
                 components: [here[1] - 1.0, 0.5, 0.25, 0.25],
                 rank: Some(2),
                 coefficients: Array1::from_shape_fn(2, |i| point[0] * ALONG[i] + point[1] * ACROSS[i]),
+                along: Some(along),
                 start: point,
             })
         })
@@ -126,7 +133,7 @@ impl Toy {
 fn the_average_is_the_marginal_likelihood_through_a_split() {
     for tilt in [0.0, 0.3] {
         for off in [-1.5, -0.1, -1e-6, 1e-6, 0.1, 1.5] {
-            let toy = Toy { theta: [SPLIT + off, 1.0], tilt, lean: 0.0, held: None };
+            let toy = Toy { theta: [SPLIT + off, 1.0], tilt, held: None };
             let exact = toy.exact();
             let averaged = toy.averaged();
             let gap = averaged.criterion.cost - exact;
@@ -143,33 +150,137 @@ fn the_average_is_the_marginal_likelihood_through_a_split() {
 
 #[test]
 fn the_derivatives_are_those_of_the_averaged_value() {
-    for (off, lean) in [(-0.1, 0.0), (1e-6, 0.0), (0.5, 0.0), (-0.1, 1.0), (0.5, 1.0)] {
-        let at = |first: f64, second: f64| {
-            let theta = [SPLIT + off + first, 1.0 + second];
-            Toy { theta, tilt: 0.3, lean, held: None }.averaged().criterion
-        };
-        let here = at(0.0, 0.0);
-        let hessian = here.hessian.as_ref().expect("a Hessian from every place");
-        let step = 1e-2;
-        for i in 0..2 {
-            let shifted = |s: f64| if i == 0 { at(s, 0.0) } else { at(0.0, s) };
-            let (up, down) = (shifted(step), shifted(-step));
-            let slope = (up.cost - down.cost) / (2.0 * step);
-            let gradient = here.gradient[i];
-            assert!((slope - gradient).abs() < 2e-3, "{off}, lean {lean}: T_{i} {gradient} against {slope}");
-            for j in 0..2 {
-                let bend = (up.gradient[j] - down.gradient[j]) / (2.0 * step);
-                let found = hessian[[i, j]];
-                assert!((bend - found).abs() < 5e-3, "{off}, lean {lean}: T_{i}{j} {found} against {bend}");
-            }
+    for off in [-0.1, 1e-6, 0.5] {
+        assert_derivatives(&format!("{off} from the split"), 1e-2, 2e-3, |by| {
+            let theta = [SPLIT + off + by[0], 1.0 + by[1]];
+            Toy { theta, tilt: 0.3, held: None }.averaged().criterion
+        });
+    }
+    let apart = Wells::at([0.0; 2]).averaged();
+    let near: f64 = apart.fits.iter().filter(|fit| fit.place < 0.0).map(|fit| fit.weight).sum();
+    assert!((0.2..0.8).contains(&near), "one of the two solutions has nearly all of the density: {near}");
+    assert_derivatives("two solutions apart", 1e-3, 1e-4, |by| Wells::at(by).averaged().criterion);
+}
+
+/// Compares the derivatives of `priced` at 0 with central differences.
+fn assert_derivatives(name: &str, step: f64, tolerance: f64, priced: impl Fn([f64; 2]) -> Priced) {
+    let here = priced([0.0; 2]);
+    let hessian = here.hessian.as_ref().expect("a Hessian from every place");
+    for i in 0..2 {
+        let by = |s: f64| priced(std::array::from_fn(|k| if k == i { s } else { 0.0 }));
+        let (up, down) = (by(step), by(-step));
+        let slope = (up.cost - down.cost) / (2.0 * step);
+        let gradient = here.gradient[i];
+        assert!((slope - gradient).abs() < tolerance, "{name}: T_{i} {gradient} against {slope}");
+        for j in 0..2 {
+            let bend = (up.gradient[j] - down.gradient[j]) / (2.0 * step);
+            let found = hessian[[i, j]];
+            assert!((bend - found).abs() < 3.0 * tolerance, "{name}: T_{i}{j} {found} against {bend}");
         }
     }
 }
 
+/// Two solutions at -4 and 4 in one coefficient, each normal, with `L` linear about each.
+struct Wells {
+    /// How much higher `f` is at the second.
+    depth: f64,
+    curvature: [f64; 2],
+    /// The slope of `L` at each, and its value at the second less that at the first.
+    slope: [f64; 2],
+    jump: f64,
+}
+
+impl Wells {
+    fn at([first, second]: [f64; 2]) -> Self {
+        Self {
+            depth: 0.3 + first,
+            curvature: [4.0, (1.0 + second).exp()],
+            slope: [0.8, first - 0.5],
+            jump: 1.0 + 2.0 * second,
+        }
+    }
+
+    fn objective(&self, place: f64) -> f64 {
+        let [near, far] = [(place + 4.0, 0.0), (place - 4.0, self.depth)];
+        let near = 0.5 * self.curvature[0] * near.0 * near.0 + near.1;
+        let far = 0.5 * self.curvature[1] * far.0 * far.0 + far.1;
+        near.min(far) - (-(near - far).abs()).exp().ln_1p()
+    }
+
+    fn criterion(&self, place: f64) -> f64 {
+        let share = (1.0 + (-8.0 * place).exp()).recip();
+        self.objective(place)
+            + (1.0 - share) * self.slope[0] * (place + 4.0)
+            + share * (self.jump + self.slope[1] * (place - 4.0))
+    }
+
+    fn averaged(&self) -> Averaged<()> {
+        let line = SoftLine { direction: array![1.0], strength: STRENGTH };
+        average_along(&line, -4.0, 0.5, [-4.0, 4.0], RESOLUTION, |held, _| {
+            let step = 1e-3;
+            let place = held.place;
+            // The arguments of `Wells::at` that gave these wells.
+            let origin = [self.depth - 0.3, self.curvature[1].ln() - 1.0];
+            let by = |i: usize, s: f64| Self::at(std::array::from_fn(|k| origin[k] + if k == i { s * step } else { 0.0 }));
+            let rise = |wells: &Self| slope_of(step, &|s| wells.objective(place + s * step));
+            let priced = |cost: &dyn Fn(&Self) -> f64| Priced {
+                cost: cost(self),
+                gradient: Array1::from_shape_fn(2, |i| slope_of(step, &|s| cost(&by(i, s)))),
+                hessian: Some(Array2::from_shape_fn((2, 2), |(i, j)| {
+                    let at = |s: f64, t: f64| {
+                        cost(&Self::at(std::array::from_fn(|k| {
+                            origin[k] + step * (f64::from(k == i) * s + f64::from(k == j) * t)
+                        })))
+                    };
+                    (at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0)) / (4.0 * step * step)
+                })),
+            };
+            Ok(HeldFit {
+                objective: priced(&|wells| wells.objective(place)),
+                criterion: priced(&|wells| wells.criterion(place)),
+                components: [0.0; 4],
+                rank: None,
+                coefficients: array![place - rise(self) / STRENGTH],
+                along: Some(AlongLine {
+                    slope: slope_of(step, &|s| self.criterion(place + s * step)),
+                    slopes: Array1::from_shape_fn(2, |i| slope_of(step, &|s| rise(&by(i, s)))),
+                    curvature: slope_of(step, &|s| slope_of(step, &|t| self.objective(place + (s + t) * step))),
+                }),
+                start: (),
+            })
+        })
+        .expect("a fit at every place")
+    }
+}
+
+/// About a normal solution `e^{b f′}` moves the density by `b`, so each has a closed form. `b` is
+/// the mean slope of `L` over the mean curvature, by the shares under `e^{−f}`: the jump of `L`
+/// between the solutions has no part in it.
+#[test]
+fn only_the_slope_of_the_determinants_within_a_solution_is_taken_out() {
+    let wells = Wells::at([0.0; 2]);
+    let depth = [0.0, wells.depth];
+    let level = [0.0, wells.jump];
+    let of_each = |part: &dyn Fn(usize) -> f64| part(0) + part(1);
+    let value = |by_all: f64| {
+        let share = |i: usize| (-depth[i] - by_all * level[i]).exp() / wells.curvature[i].sqrt();
+        let shift = of_each(&|i| share(i) * wells.slope[i]) / of_each(&|i| share(i) * wells.curvature[i]);
+        let whole = of_each(&|i| {
+            let left = wells.slope[i] - shift * wells.curvature[i];
+            (std::f64::consts::TAU / wells.curvature[i]).sqrt()
+                * (0.5 * left * left / wells.curvature[i] - depth[i] - level[i]).exp()
+        });
+        -whole.ln() - 0.5 * (STRENGTH / std::f64::consts::TAU).ln()
+    };
+    let found = wells.averaged().criterion.cost;
+    assert!((found - value(0.0)).abs() < 1e-5, "{found} against {}", value(0.0));
+    assert!((found - value(1.0)).abs() > 1e-2, "the shares under e^(-f-L) would give the same");
+}
+
 /// An intercept with many events and other columns of ±1, balanced, each with a penalty of 1. The
 /// columns separate once the intercept is integrated, so the marginal likelihood is a product of
-/// integrals over one coordinate. Here `½Var(L)` cancels against the held fits' own Laplace error,
-/// and an average that took it in would be ten times as far off as Laplace.
+/// integrals over one coordinate. Here the slope of `L` cancels against the held fits' own Laplace
+/// error, and an average that left it in would be ten times as far off as Laplace.
 #[test]
 fn an_ordinary_fit_is_nearer_to_its_marginal_likelihood_than_by_laplace() {
     for (events, others) in [(200.0_f64, 20.0_f64), (1000.0, 40.0)] {
@@ -199,6 +310,7 @@ fn an_ordinary_fit_is_nearer_to_its_marginal_likelihood_than_by_laplace() {
                 components: [0.0; 4],
                 rank: None,
                 coefficients: array![t],
+                along: None,
                 start: (),
             })
         })
@@ -225,6 +337,7 @@ fn a_place_without_a_fit_refuses_the_point() {
         components: [0.5 * place * place, 0.0, 0.0, 0.0],
         rank: Some(rank),
         coefficients: array![place],
+        along: None,
         start: (),
     };
     let average = |fit_at: &dyn Fn(f64) -> Result<HeldFit<()>, CustomFamilyError>| {

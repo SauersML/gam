@@ -2438,6 +2438,103 @@ fn double_well_marginal(rho: f64) -> f64 {
     0.5 * std::f64::consts::TAU.ln() - integral.ln()
 }
 
+/// The tilted double well with the second derivative of its curvature, so that it has an outer
+/// Hessian.
+#[derive(Clone)]
+struct TwiceMovedDoubleWellFamily(TiltedDoubleWellFamily);
+
+impl CustomFamily for TwiceMovedDoubleWellFamily {
+    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        self.0.evaluate(block_states)
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.0.exact_newton_joint_hessian(block_states)
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.0
+            .exact_newton_joint_hessian_directional_derivative(block_states, direction)
+    }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        block_states: &[ParameterBlockState],
+        first: &Array1<f64>,
+        second: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_eq!(block_states.len(), 1);
+        Ok(Some(array![[24.0 * first[0] * second[0]]]))
+    }
+}
+
+/// A held fit reports how its criterion and its objective move with the place it is held at, and
+/// its own derivatives are those of a fit with one more fixed penalty.
+#[test]
+fn a_held_fit_knows_how_it_moves_with_its_place() {
+    let family = TwiceMovedDoubleWellFamily(TiltedDoubleWellFamily::new(TILT));
+    let specs = [double_well_over_rows(0.5)];
+    let labels = penalty_label_layout_with_joint(&specs, vec![1], Vec::new()).expect("one penalty");
+    let strength = 6.0;
+    // The coefficient, the criterion, its gradient and Hessian, and the motion.
+    let held_at = |place: f64, rho: f64| {
+        let held = gam_problem::HeldDirection { direction: array![1.0], strength, place };
+        let penalties = gam_problem::JointPenaltyBundle::new(Arc::default(), Vec::new(), 1)
+            .and_then(|bundle| bundle.holding(held))
+            .expect("one coefficient");
+        let options = BlockwiseFitOptions {
+            joint_penalties: Some(Arc::new(penalties)),
+            ..double_well_options()
+        };
+        let priced = evaluate_on_branch(
+            &family,
+            &specs,
+            &options,
+            &labels,
+            &array![rho],
+            ModeStarts { incumbent: None, fixed: &[] },
+            &gam_problem::RhoPrior::Flat,
+            EvalMode::ValueGradientHessian,
+        )
+        .expect("a held fit has one mode");
+        let gam_problem::HessianValue::Dense(hessian) = priced.outer_hessian else {
+            panic!("the family has an outer Hessian");
+        };
+        let along = priced.along.expect("a held fit has a motion");
+        assert_eq!((priced.gradient.len(), hessian.dim(), along.slopes.len()), (1, (1, 1), 1));
+        let coefficient = priced.warm_start.block_beta[0][0];
+        (coefficient, priced.objective, priced.gradient[0], hessian[[0, 0]], along)
+    };
+    for (place, rho) in [(-1.1, 0.0), (0.2, 0.5), (1.3, -0.4)] {
+        let step = 1e-3;
+        let (coefficient, _, gradient, hessian, along) = held_at(place, rho);
+        let [(near, low, ..), (far, high, ..)] = [held_at(place - step, rho), held_at(place + step, rho)];
+        let [(less, below, first, ..), (more, above, second, ..)] =
+            [held_at(place, rho - step), held_at(place, rho + step)];
+        let difference = |low: f64, high: f64| (high - low) / (2.0 * step);
+        for (name, found, expected) in [
+            ("the slope", along.slope, difference(low, high)),
+            ("the curvature", along.curvature, strength * (1.0 - difference(near, far))),
+            ("the slope's motion", along.slopes[0], -strength * difference(less, more)),
+            ("the gradient", gradient, difference(below, above)),
+            ("the Hessian", hessian, difference(first, second)),
+        ] {
+            assert!((found - expected).abs() < 1e-4, "at {place} ({coefficient}): {name} {found}, {expected} by differences");
+        }
+    }
+}
+
 /// On a line the exact-joint evaluator prices the marginal likelihood itself, from whichever well
 /// it starts, up to the fold of the shallow one and past it, where the Laplace criterion of that
 /// well falls and jumps. Its gradient is that of its value, a value alone and an upgraded one

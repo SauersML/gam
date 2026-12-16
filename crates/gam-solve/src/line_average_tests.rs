@@ -15,13 +15,18 @@ fn whole(centre: f64, scale: f64) -> Line {
     }
 }
 
+/// The density `e^{−V}` alone.
+fn no_factor<P>(points: &[(f64, &LinePoint<P>)]) -> Vec<f64> {
+    vec![0.0; points.len()]
+}
+
 /// The average of a cost and of one coefficient with the given mean and variance.
 fn average(
     line: Line,
     resolution: f64,
     fit: impl Fn(f64) -> (f64, f64, f64),
 ) -> Result<LineAverage<()>, LineError<Infallible>> {
-    average_over_line(line, resolution, |place, _| {
+    let price = |place: f64, _: Option<&LinePoint<()>>| {
         let (cost, mean, variance) = fit(place);
         Ok(LinePoint {
             cost,
@@ -29,7 +34,8 @@ fn average(
             variance: array![variance],
             carried: (),
         })
-    })
+    };
+    average_over_line(line, resolution, price, no_factor)
 }
 
 /// Fails unless `T`, the mean and the variance are each within the resolution of the exact ones.
@@ -96,15 +102,16 @@ fn a_jump_in_the_slope_stays_within_the_stated_error() {
                 let above = (0.5 * jump * jump + jump * bend).exp() * normal_cdf(-bend - jump);
                 let below = (0.5 * jump * jump - jump * bend).exp() * normal_cdf(bend - jump);
                 let exact = -((2.0 * PI).sqrt() * (above + below)).ln();
-                let got = average_over_line(whole(0.0, 1.0), resolution, |x, _| {
+                let price = |x: f64, _: Option<&LinePoint<()>>| {
                     Ok::<_, Infallible>(LinePoint {
                         cost: 0.5 * x * x + jump * (x - bend).abs(),
                         mean: array![],
                         variance: array![],
                         carried: (),
                     })
-                })
-                .expect("a kinked density has an average");
+                };
+                let got = average_over_line(whole(0.0, 1.0), resolution, price, no_factor)
+                    .expect("a kinked density has an average");
                 let off = (got.cost - exact).abs();
                 assert!(off <= resolution, "slope {jump} at {bend}, resolution {resolution}: off by {off:.2e}");
             }
@@ -155,7 +162,7 @@ fn a_cost_that_no_step_resolves_is_refused() {
 #[test]
 fn every_place_is_fitted_once_next_to_a_fitted_one() {
     let mut places: Vec<f64> = Vec::new();
-    let got = average_over_line(whole(0.0, 3.0), 1e-3, |x, next: Option<&LinePoint<f64>>| {
+    let price = |x: f64, next: Option<&LinePoint<f64>>| {
         assert!(!places.contains(&x), "{x} was fitted twice");
         match next {
             None => assert!(places.is_empty(), "{x} came without a neighbour"),
@@ -168,8 +175,9 @@ fn every_place_is_fitted_once_next_to_a_fitted_one() {
             variance: array![],
             carried: x,
         })
-    })
-    .expect("a normal density has an average");
+    };
+    let got = average_over_line(whole(0.0, 3.0), 1e-3, price, no_factor)
+        .expect("a normal density has an average");
     assert!(got.nodes.iter().all(|node| node.place == node.point.carried));
     assert!(got.nodes.windows(2).all(|pair| pair[0].place < pair[1].place));
 }
@@ -183,15 +191,16 @@ fn a_failed_fit_and_an_unusable_one_are_refused() {
         variance: array![],
         carried: (),
     };
-    let failed = average_over_line(line, 1e-2, |x, _| if x > 1.0 { Err("no fit") } else { Ok(point(x)) });
+    let fit = |x: f64, _: Option<&LinePoint<()>>| if x > 1.0 { Err("no fit") } else { Ok(point(x)) };
+    let failed = average_over_line(line, 1e-2, fit, no_factor);
     assert!(matches!(failed, Err(LineError::Point("no fit"))));
-    let endless = average_over_line(line, 1e-2, |_, _| Ok::<_, Infallible>(point(f64::NAN)));
+    let endless = average_over_line(line, 1e-2, |_, _| Ok::<_, Infallible>(point(f64::NAN)), no_factor);
     assert!(matches!(endless, Err(LineError::Unusable { .. })));
 }
 
 #[test]
 fn the_covariance_is_the_spread_between_the_nodes_plus_their_own() {
-    let got = average_over_line(whole(0.0, 1.0), 1e-4, |x, _| {
+    let price = |x: f64, _: Option<&LinePoint<Array2<f64>>>| {
         let own = array![[1.0 + x * x, 0.5], [0.5, 2.0]];
         Ok::<_, Infallible>(LinePoint {
             cost: 0.5 * x * x,
@@ -199,8 +208,9 @@ fn the_covariance_is_the_spread_between_the_nodes_plus_their_own() {
             variance: own.diag().to_owned(),
             carried: own,
         })
-    })
-    .expect("a normal density has an average");
+    };
+    let got = average_over_line(whole(0.0, 1.0), 1e-4, price, no_factor)
+        .expect("a normal density has an average");
     let mut covariance = got.covariance_of_means();
     for node in &got.nodes {
         covariance.scaled_add(node.weight, &node.point.carried);
@@ -210,4 +220,28 @@ fn the_covariance_is_the_spread_between_the_nodes_plus_their_own() {
     assert!(off < 1e-3, "{covariance}");
     let diagonal = (&covariance.diag() - &got.variance).mapv(f64::abs).sum();
     assert!(diagonal < 1e-12, "the variances and the covariance differ by {diagonal}");
+}
+
+/// `e^{−(x−3)²/2}` times `e^{2(x−m)}`, where `m` is the mean without that factor: the density moves
+/// from 3 to 5 and gains `e²`.
+#[test]
+fn a_factor_may_depend_on_the_average_by_cost() {
+    for resolution in RESOLUTIONS {
+        let price = |x: f64, _: Option<&LinePoint<()>>| {
+            Ok::<_, Infallible>(LinePoint {
+                cost: 0.5 * (x - 3.0).powi(2),
+                mean: array![x],
+                variance: array![0.0],
+                carried: (),
+            })
+        };
+        let got = average_over_line(whole(2.5, 0.7), resolution, price, |points| {
+            let mean: f64 = points.iter().map(|(weight, point)| weight * point.mean[0]).sum();
+            points.iter().map(|(_, point)| 2.0 * (point.mean[0] - mean)).collect()
+        })
+        .expect("a normal density has an average");
+        assert_matches("with a factor", resolution, &got, (-0.5 * (2.0 * PI).ln() - 2.0, 5.0, 1.0));
+        let by_cost: f64 = got.nodes.iter().map(|node| node.weight_by_cost * node.place).sum();
+        assert!((by_cost - 3.0).abs() < resolution, "by cost alone the mean is {by_cost}");
+    }
 }

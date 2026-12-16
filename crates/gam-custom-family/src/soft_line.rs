@@ -6,19 +6,26 @@
 //! direction is integrated exactly. Along a line `c = wᵀβ`, let `f(c)` be the least objective of the
 //! fits with that `c`, and `L(c)` half the log-determinant of their other directions. Then
 //!
-//! `T = −ln ∫ e^{−f(c)} dc + E[L]`, the mean under `e^{−f}`.
+//! `T = −ln ∫ e^{−f − L + b f′} dc` with `b = E[L f′] / E[f′²]` under `e^{−f}`.
 //!
-//! A fit is held at its place by a stiff penalty `½τ(wᵀβ − c)²`; `τ` drops out of `T`.
+//! A fit is held at its place by a stiff penalty `½τ(wᵀβ − c)²`; `τ` drops out of `T`, and
+//! `f′ = τ(c − wᵀβ)`.
 //!
-//! # Why the mean
-//! The marginal likelihood is `−ln ∫ e^{−f−L−e} dc` with the Laplace error `e` of the held fits.
-//! Its expansion goes on with `−½Var(L) + E[e]`. For `m` other directions both are of the size
-//! `m²` over the information, and they cancel in part, for counts in whole. `e` is not known, and
-//! `½Var(L)` alone would take an ordinary fit farther from its marginal likelihood than Laplace.
+//! # Why the shift
+//! The marginal likelihood is `−ln ∫ e^{−f−L−e} dc` with the Laplace error `e` of the held fits,
+//! which is not known. Within one solution `L` has a slope and moves the density `e^{−f}` aside.
+//! For `m` other directions that adds a term of the size `m²` over the information, and `e` adds
+//! another; they cancel in part, for counts in whole. So the one without the other would take an
+//! ordinary fit farther from its marginal likelihood than Laplace. To first order `e^{b f′}` moves
+//! the density back by `b`, which is the slope of `L` over the curvature of `f`. What `L` differs
+//! by between two solutions stays, and decides their shares.
 //!
 //! # Derivatives
-//! With `V = f + L`, `T_i = E[V_i] − Cov(f_i, L)`, and one order more for `T_ij`. They belong to one
-//! function only while `w` and `τ` stay the same, so a search holds them from start to end.
+//! Under the density `q` of `T`, with `U = f + L − b f′`, `T_i = E[U_i]` and
+//! `T_ij = E[U_ij] − Cov(U_i, U_j)`. `b` has derivatives of its own, from the averages under
+//! `e^{−f}`. `f′_i` comes with each fit ([`AlongLine`]). `f′_ij` does not: it is the slope of `f_ij`
+//! along the line, so an average of it is one of `f_ij` by integration by parts. All of them belong
+//! to one function only while `w` and `τ` stay the same, so a search holds them from start to end.
 //!
 //! # When
 //! Most fits have one well-curved solution, and there Laplace is as good. So a search runs on Laplace
@@ -30,7 +37,7 @@ use gam_solve::estimate::outer_eval_capture::{
     CertificateEvidence, QuadratureCharge, peek_certificate_evidence, record_certificate_quadrature,
     republish_certificate_evidence,
 };
-use gam_solve::line_average::{Line, LineError, LinePoint, average_over_line};
+use gam_solve::line_average::{Line, LineError, LineNode, LinePoint, average_over_line};
 use gam_solve::model_types::EstimationError;
 
 /// A value at one point of the outer search, with the derivatives that were asked for.
@@ -71,6 +78,8 @@ pub(crate) struct HeldFit<S> {
     /// Kept rank of the log-determinant. Fits with different ranks price different criteria.
     pub(crate) rank: Option<usize>,
     pub(crate) coefficients: Array1<f64>,
+    /// How the criterion moves with the place; `None` for a value alone.
+    pub(crate) along: Option<AlongLine>,
     /// What the fit at the next place starts from.
     pub(crate) start: S,
 }
@@ -95,6 +104,27 @@ pub(crate) struct Place<S> {
     pub(crate) start: S,
 }
 
+/// A held fit with `f′` at its place.
+struct Held<S> {
+    slope: f64,
+    fit: HeldFit<S>,
+}
+
+impl<S> Held<S> {
+    fn determinants(&self) -> f64 {
+        self.fit.criterion.cost - self.fit.objective.cost
+    }
+}
+
+/// `b`, from fits and their shares under `e^{−f}`. `E[f′]` is zero, so `L` may be taken from its mean.
+fn shift_of<'a, S: 'a>(fits: impl Iterator<Item = (f64, &'a Held<S>)> + Clone) -> f64 {
+    let mean: f64 = fits.clone().map(|(weight, held)| weight * held.determinants()).sum();
+    let [along, square] = fits.fold([0.0; 2], |[along, square], (weight, held)| {
+        [along + weight * (held.determinants() - mean) * held.slope, square + weight * held.slope.powi(2)]
+    });
+    if square > 0.0 { along / square } else { 0.0 }
+}
+
 /// The criterion along `line`, with an error below about `resolution`. `centre` and `scale` say
 /// where along `wᵀβ` the fit has its weight, and `reach` holds the places of all inner solutions
 /// known. A place without a fit, or fits that price different criteria, refuse the point.
@@ -107,82 +137,53 @@ pub(crate) fn average_along<S>(
     mut fit_at: impl FnMut(HeldDirection, Option<&S>) -> Result<HeldFit<S>, CustomFamilyError>,
 ) -> Result<Averaged<S>, CustomFamilyError> {
     let whole = Line::Whole { centre, scale, reach };
-    let average = average_over_line(whole, resolution, |place, neighbour: Option<&LinePoint<HeldFit<S>>>| {
+    let price = |place: f64, neighbour: Option<&LinePoint<Held<S>>>| {
         let held = HeldDirection {
             direction: line.direction.clone(),
             strength: line.strength,
             place,
         };
-        let fit = fit_at(held, neighbour.map(|point| &point.carried.start))?;
-        // The determinants go along as a second mean, resolved as the integral is.
-        let determinants = fit.criterion.cost - fit.objective.cost;
+        let fit = fit_at(held, neighbour.map(|point| &point.carried.fit.start))?;
+        let at = line.direction.dot(&fit.coefficients);
         Ok(LinePoint {
             cost: fit.objective.cost,
-            mean: Array1::from(vec![line.direction.dot(&fit.coefficients), determinants]),
-            variance: Array1::from(vec![line.strength.recip(), 1.0]),
-            carried: fit,
+            mean: Array1::from(vec![at]),
+            variance: Array1::from(vec![line.strength.recip()]),
+            carried: Held { slope: line.strength * (place - at), fit },
         })
+    };
+    let average = average_over_line(whole, resolution, price, |points| {
+        let shift = shift_of(points.iter().map(|(weight, point)| (*weight, &point.carried)));
+        points.iter().map(|(_, point)| shift * point.carried.slope - point.carried.determinants()).collect()
     })
     .map_err(refused)?;
 
-    let determinants = average.mean[1];
-    let fits = || {
-        average.nodes.iter().map(|node| {
-            let fit = &node.point.carried;
-            (node.weight, fit.criterion.cost - fit.objective.cost - determinants, fit)
-        })
-    };
-    let (_, _, first) = fits().next().expect("an average has nodes");
+    let fits = || average.nodes.iter().map(|node| (node.weight, &node.point.carried.fit));
+    let (_, first) = fits().next().expect("an average has nodes");
     let rank = first.rank;
-    if fits().any(|(_, _, fit)| fit.rank != rank) {
+    if fits().any(|(_, fit)| fit.rank != rank) {
         return Err(CustomFamilyError::trial_point(
             "the fits held along the softest direction keep different ranks",
         ));
     }
-    let searched = first.criterion.gradient.len();
     let mut components = [0.0; 4];
     let mut coefficients = Array1::zeros(first.coefficients.len());
-    // The means of the two gradients.
-    let mut slopes = [Array1::zeros(searched), Array1::zeros(searched)];
-    let mut gradient = Array1::zeros(searched);
-    for (weight, excess, fit) in fits() {
+    for (weight, fit) in fits() {
         for (total, part) in components.iter_mut().zip(fit.components) {
             *total += weight * part;
         }
         coefficients.scaled_add(weight, &fit.coefficients);
-        slopes[0].scaled_add(weight, &fit.objective.gradient);
-        slopes[1].scaled_add(weight, &fit.criterion.gradient);
-        gradient.scaled_add(-weight * excess, &fit.objective.gradient);
     }
-    gradient += &slopes[1];
-    let hessian = fits()
-        .map(|(weight, excess, fit)| {
-            Some((weight, excess, fit, fit.objective.hessian.as_ref()?, fit.criterion.hessian.as_ref()?))
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|parts| {
-            let mut total = Array2::zeros((searched, searched));
-            for (weight, excess, fit, objective, criterion) in parts {
-                total.scaled_add(weight, criterion);
-                total.scaled_add(-weight * excess, objective);
-                let away = &fit.objective.gradient - &slopes[0];
-                let turn = &away * (0.5 * (1.0 + excess)) - &(&fit.criterion.gradient - &slopes[1]);
-                for (at, mut row) in total.rows_mut().into_iter().enumerate() {
-                    row.scaled_add(weight * turn[at], &away);
-                    row.scaled_add(weight * away[at], &turn);
-                }
-            }
-            total
-        });
-    let cost = average.cost - 0.5 * (line.strength / std::f64::consts::TAU).ln() + determinants;
+    let cost = average.cost - 0.5 * (line.strength / std::f64::consts::TAU).ln();
     components[0] += cost - components.iter().sum::<f64>();
-    let error = average.cost_error + average.mean_error * average.variance[1].sqrt();
+    let (gradient, hessian) = derivatives_along(&average.nodes)
+        .unwrap_or_else(|| (Array1::zeros(first.criterion.gradient.len()), None));
     Ok(Averaged {
         criterion: Priced { cost, gradient, hessian },
         components,
         rank,
         coefficients,
-        error,
+        error: average.cost_error,
         fits: average
             .nodes
             .into_iter()
@@ -190,10 +191,91 @@ pub(crate) fn average_along<S>(
                 place: node.place,
                 weight: node.weight,
                 objective: node.point.cost,
-                start: node.point.carried.start,
+                start: node.point.carried.fit.start,
             })
             .collect(),
     })
+}
+
+/// The gradient of `T` and, where every fit has one, its Hessian; `None` where the fits are values
+/// alone. In the comments `p` is the density `e^{−f}` and `q` that of `T`.
+fn derivatives_along<S>(nodes: &[LineNode<Held<S>>]) -> Option<(Array1<f64>, Option<Array2<f64>>)> {
+    let held = || nodes.iter().map(|node| (node.weight_by_cost, &node.point.carried));
+    let shift = shift_of(held());
+    let mean_determinants: f64 = held().map(|(weight, held)| weight * held.determinants()).sum();
+    let width = nodes.first()?.point.carried.fit.along.as_ref()?.slopes.len();
+    let over_p = |part: &dyn Fn(&Held<S>) -> Option<Array1<f64>>| -> Option<Array1<f64>> {
+        let mut total = Array1::zeros(width);
+        for (weight, held) in held() {
+            total.scaled_add(weight, &part(held)?);
+        }
+        Some(total)
+    };
+    let mean_objective = over_p(&|held| Some(held.fit.objective.gradient.clone()))?;
+    let square: f64 = held().map(|(weight, held)| weight * held.slope.powi(2)).sum();
+    // The part of `L` that `b f′` leaves, about its mean, and the parts that every formula reads.
+    let rest = |held: &Held<S>| held.determinants() - mean_determinants - shift * held.slope;
+    let away = |held: &Held<S>| &held.fit.objective.gradient - &mean_objective;
+    // `∂/∂θ_i` of `X = f′(L − b f′)` with `b` held fixed. `E_p[X] = 0` defines `b`.
+    let moved = |held: &Held<S>| -> Option<Array1<f64>> {
+        let slopes = &held.fit.along.as_ref()?.slopes;
+        let determinants = &held.fit.criterion.gradient - &held.fit.objective.gradient;
+        Some(determinants * held.slope + slopes * (rest(held) - shift * held.slope))
+    };
+    let shifts = over_p(&|held| Some(moved(held)? - away(held) * (held.slope * rest(held))))? / square;
+
+    let mean_slope: f64 = nodes.iter().map(|node| node.weight * node.point.carried.slope).sum();
+    let mut gradient = &shifts * -mean_slope;
+    let mut mean_slopes = Array1::zeros(width);
+    for node in nodes {
+        let fit = &node.point.carried.fit;
+        let along = fit.along.as_ref()?;
+        gradient.scaled_add(node.weight, &fit.criterion.gradient);
+        gradient.scaled_add(-shift * node.weight, &along.slopes);
+        mean_slopes.scaled_add(node.weight, &along.slopes);
+    }
+
+    let hessian = || -> Option<Array2<f64>> {
+        // Adds `weight·(a bᵀ + b aᵀ)`.
+        let add_pair = |total: &mut Array2<f64>, weight: f64, a: &Array1<f64>, b: &Array1<f64>| {
+            for (at, mut row) in total.rows_mut().into_iter().enumerate() {
+                row.scaled_add(weight * a[at], b);
+                row.scaled_add(weight * b[at], a);
+            }
+        };
+        let squares = over_p(&|held| {
+            Some(&held.fit.along.as_ref()?.slopes * (2.0 * held.slope) - away(held) * held.slope.powi(2))
+        })?;
+        // `D·b_ij`, and what is left of `T_ij` without it.
+        let mut bends = Array2::zeros((width, width));
+        let mut total = Array2::zeros((width, width));
+        add_pair(&mut bends, -1.0, &shifts, &squares);
+        add_pair(&mut total, -1.0, &shifts, &mean_slopes);
+        for node in nodes {
+            let held = &node.point.carried;
+            let along = held.fit.along.as_ref()?;
+            let objective = held.fit.objective.hessian.as_ref()?;
+            let criterion = held.fit.criterion.hessian.as_ref()?;
+            let (p, q, slope) = (node.weight_by_cost, node.weight, held.slope);
+            // By parts, `E_p[(L − 2b f′) f′_ij] = E_p[(2b f″ − b f′² − L′ + X) f_ij]`, and
+            // `−Cov_p(X, f_ij)` takes the last of these away.
+            let bent = 2.0 * shift * along.curvature - shift * slope * slope - (along.slope - slope);
+            bends.scaled_add(p * slope, criterion);
+            bends.scaled_add(p * (bent - slope), objective);
+            let determinants = &held.fit.criterion.gradient - &held.fit.objective.gradient;
+            add_pair(&mut bends, p, &along.slopes, &(determinants - &along.slopes * shift));
+            let away = away(held);
+            add_pair(&mut bends, p, &away, &(&away * (0.5 * slope * rest(held)) - moved(held)?));
+            // By parts, `E_q[f′_ij] = E_q[U′ f_ij]`.
+            total.scaled_add(q, criterion);
+            total.scaled_add(-q * shift * (along.slope - shift * along.curvature), objective);
+            let turn = &held.fit.criterion.gradient - &(&along.slopes * shift) - &(&shifts * slope) - &gradient;
+            add_pair(&mut total, -0.5 * q, &turn, &turn);
+        }
+        total.scaled_add(-mean_slope / square, &bends);
+        Some(total)
+    };
+    Some((gradient, hessian()))
 }
 
 /// What a held fit hands to the next, and its evidence for the certificate.
@@ -288,6 +370,7 @@ pub(crate) fn average_evaluation<F: CustomFamily + Clone + Send + Sync + 'static
                 components: whole.criterion_components,
                 rank: whole.criterion_rank,
                 coefficients: flatten_state_betas(&whole.inner.block_states, specs),
+                along: whole.along,
                 start: Neighbour {
                     warm_start: ConstrainedWarmStart { cached_inner: None, ..whole.warm_start },
                     evidence: peek_certificate_evidence(),

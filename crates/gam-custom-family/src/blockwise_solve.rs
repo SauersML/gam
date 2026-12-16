@@ -162,6 +162,9 @@ pub(crate) fn pullback_labeled_outer_eval(
         let raw_len = result.gradient.len();
         let raw_head: Vec<f64> = result.gradient.iter().take(6).copied().collect();
         result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
+        if let Some(along) = result.along.as_mut() {
+            along.slopes = aggregate_labeled_gradient(&along.slopes, layout)?;
+        }
         gam_solve::estimate::outer_eval_capture::fold_certificate_parts(
             &layout.evaluator_to_outer(),
             layout.initial_rho.len(),

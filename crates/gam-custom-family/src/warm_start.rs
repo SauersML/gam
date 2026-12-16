@@ -1915,11 +1915,25 @@ pub struct CustomFamilyJointHyperOwnedResult {
     pub mode: CustomFamilyOwnedMode,
 }
 
+/// How a fit held at a place `c` of a line ([`gam_problem::HeldDirection`]) moves with the place.
+/// `f` is its penalized objective.
+#[derive(Clone, Debug)]
+pub(crate) struct AlongLine {
+    /// `d/dc` of the priced value.
+    pub(crate) slope: f64,
+    /// `∂f′/∂θ_i` for every coordinate `θ_i` of the gradient.
+    pub(crate) slopes: Array1<f64>,
+    /// `f″`.
+    pub(crate) curvature: f64,
+}
+
 pub(crate) struct OuterObjectiveEvalResult {
     pub(crate) objective: f64,
     pub(crate) criterion_components: [f64; 4],
     pub(crate) gradient: Array1<f64>,
     pub(crate) outer_hessian: gam_problem::HessianValue,
+    /// For the derivatives of a fit held on a line; `None` for any other.
+    pub(crate) along: Option<AlongLine>,
     pub(crate) warm_start: ConstrainedWarmStart,
     pub(crate) inner_converged: bool,
     pub(crate) hyper_values: Array1<f64>,

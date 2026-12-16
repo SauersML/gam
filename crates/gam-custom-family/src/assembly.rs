@@ -442,7 +442,8 @@ pub(crate) fn unified_joint_cost_gradient(
         Array1<f64>,
         gam_problem::HessianValue,
         [f64; 4],
-        Option<Array2<f64>>,
+        // The mode responses of the smoothing parameters, and of the bundle's coordinates.
+        [Option<Array2<f64>>; 2],
         Option<gam_solve::estimate::reml::reml_outer_engine::InnerModeFold>,
     ),
     CustomFamilyError,
@@ -529,7 +530,7 @@ pub(crate) fn unified_joint_cost_gradient(
     );
 
     let hessian = result.hessian;
-    let ext_mode_response_cols = result.ext_mode_response_cols;
+    let mode_responses = [result.rho_mode_response_cols, result.ext_mode_response_cols];
     let inner_mode_fold = result.inner_mode_fold;
 
     Ok((
@@ -537,7 +538,7 @@ pub(crate) fn unified_joint_cost_gradient(
         gradient,
         hessian,
         criterion_components,
-        ext_mode_response_cols,
+        mode_responses,
         inner_mode_fold,
     ))
 }
@@ -1115,6 +1116,16 @@ pub(crate) fn joint_outer_evaluate(
             }
         }
     }
+    // The place of a held fit, as the last coordinate until the results are taken apart below.
+    let held = options
+        .joint_penalties
+        .as_deref()
+        .and_then(|bundle| bundle.held())
+        .filter(|_| eval_mode != EvalMode::ValueOnly);
+    let psi_count = ext_bundle.as_ref().map_or(0, |bundle| bundle.coords.len());
+    if let Some(held) = held {
+        ext_bundle = Some(ExtCoordBundle::with_place(ext_bundle, held, beta_flat));
+    }
     let scaled_criterion_jeffreys: Option<Array2<f64>> =
         match (robust_jeffreys_hphi.as_ref(), robust_jeffreys_completion.as_ref()) {
             (Some(hphi), Some(completion)) if completion_priced => {
@@ -1393,18 +1404,18 @@ pub(crate) fn joint_outer_evaluate(
         });
     }
     let psi_scores = ext_bundle.as_ref().map(|bundle| {
-        let mut scores = Array2::<f64>::zeros((total, bundle.coords.len()));
-        for (column, coord) in bundle.coords.iter().enumerate() {
+        let mut scores = Array2::<f64>::zeros((total, psi_count));
+        for (column, coord) in bundle.coords.iter().take(psi_count).enumerate() {
             scores.column_mut(column).assign(&coord.g);
         }
         scores
     });
     let (
         objective,
-        grad,
-        outer_hessian,
+        mut grad,
+        mut outer_hessian,
         criterion_components,
-        ext_mode_response_cols,
+        [rho_responses, mut ext_mode_response_cols],
         inner_mode_fold,
     ) = unified_joint_cost_gradient(
             inner,
@@ -1498,6 +1509,37 @@ pub(crate) fn joint_outer_evaluate(
         }
         gam_problem::HessianValue::Unavailable => {}
     }
+    // A mode response is `v = −dβ̂/dθ`, and `f′ = τ(c − vᵀβ̂)` along the line.
+    let along = match held.zip(ext_mode_response_cols.take_if(|_| held.is_some())) {
+        Some((held, responses)) => {
+            let place = expected_theta_dim - 1;
+            let moved = |responses: &Array2<f64>| responses.t().dot(&held.direction) * held.strength;
+            let of_ext = moved(&responses);
+            let mut slopes = Array1::zeros(place);
+            // Without them the determinants are the same at every place, and the slopes drop out.
+            if let Some(responses) = rho_responses.as_ref() {
+                slopes.slice_mut(s![..place - psi_count]).assign(&moved(responses));
+            }
+            slopes.slice_mut(s![place - psi_count..]).assign(&of_ext.slice(s![..psi_count]));
+            let along = AlongLine { slope: grad[place], slopes, curvature: held.strength + of_ext[psi_count] };
+            grad = grad.slice(s![..place]).to_owned();
+            let whole = match &outer_hessian {
+                gam_problem::HessianValue::Dense(whole) => Some(whole.clone()),
+                gam_problem::HessianValue::Operator(operator) => {
+                    Some(operator.materialize_dense().map_err(|error| {
+                        CustomFamilyError::trial_point(format!("the Hessian of a held fit: {error}"))
+                    })?)
+                }
+                gam_problem::HessianValue::Unavailable => None,
+            };
+            if let Some(whole) = whole {
+                outer_hessian = gam_problem::HessianValue::Dense(whole.slice(s![..place, ..place]).to_owned());
+            }
+            ext_mode_response_cols = (psi_count > 0).then(|| responses.slice(s![.., ..psi_count]).to_owned());
+            Some(along)
+        }
+        None => None,
+    };
 
     let warm = ConstrainedWarmStart {
         rho: rho.clone(),
@@ -1515,6 +1557,7 @@ pub(crate) fn joint_outer_evaluate(
         criterion_components,
         gradient: grad,
         outer_hessian,
+        along,
         warm_start: warm,
         inner_converged: inner.converged,
         hyper_values: Array1::zeros(0),

@@ -3298,6 +3298,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     criterion_components: value_only.criterion_components,
                     gradient,
                     outer_hessian: gam_problem::HessianValue::Unavailable,
+                    along: None,
                     warm_start: value_only.warm_start,
                     inner_converged: inner.converged,
                     hyper_values: hyper_layout.values().clone(),
@@ -3807,6 +3808,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                         criterion_components: value_only.criterion_components,
                         gradient,
                         outer_hessian: gam_problem::HessianValue::Unavailable,
+                        along: None,
                         warm_start: value_only.warm_start,
                         inner_converged: inner.converged,
                         hyper_values: hyper_layout.values().clone(),
@@ -4908,6 +4910,7 @@ mod mode_selection_value_tests {
             criterion_components: [0.0; 4],
             gradient,
             outer_hessian,
+            along: None,
             warm_start: ConstrainedWarmStart {
                 rho: Array1::zeros(0),
                 block_beta: Vec::new(),

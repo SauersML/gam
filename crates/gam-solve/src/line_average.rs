@@ -6,6 +6,10 @@
 //!
 //! `T = −ln ∫ e^{−V} dx`, the mean `E[b]` and the variance `E[C] + Var(b)`.
 //!
+//! A density may have a factor beside `e^{−V}` that is known only once the average under `e^{−V}`
+//! is. The caller forms it from the weights by cost, and all of the above is then of the whole
+//! density.
+//!
 //! # Integration
 //! [`Line`] writes the line as `x(t)` with `t` on all of ℝ and a density that dies out at both
 //! ends. There a sum over equal steps converges faster than any power of the step for smooth `V`.
@@ -67,11 +71,13 @@ pub struct LinePoint<P> {
     pub carried: P,
 }
 
-/// A place with its share of the average. The shares add up to one.
+/// A place with its share of the average, and the share it would have by `e^{−V}` alone. Either
+/// kind adds up to one.
 #[derive(Clone, Debug)]
 pub struct LineNode<P> {
     pub place: f64,
     pub weight: f64,
+    pub weight_by_cost: f64,
     pub point: LinePoint<P>,
 }
 
@@ -132,24 +138,42 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for LineError<E> 
 
 struct Priced<P> {
     place: f64,
-    /// The log density per unit of `t`.
+    /// `−V` per unit of `t`.
     height: f64,
     point: LinePoint<P>,
 }
 
 struct Sums {
     log_integral: f64,
+    /// The log density per unit of `t`.
+    heights: Vec<f64>,
     weights: Vec<f64>,
+    weights_by_cost: Vec<f64>,
     mean: Array1<f64>,
     variance: Array1<f64>,
 }
 
+/// The log of the sum of `e^h`, and the share of each.
+fn shares_of(heights: &[f64]) -> (f64, Vec<f64>) {
+    let top = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let parts: Vec<f64> = heights.iter().map(|height| (height - top).exp()).collect();
+    let total: f64 = parts.iter().sum();
+    (top + total.ln(), parts.into_iter().map(|part| part / total).collect())
+}
+
 impl Sums {
-    fn over<'a, P: 'a>(points: impl Iterator<Item = &'a Priced<P>> + Clone, step: f64) -> Self {
-        let top = points.clone().map(|priced| priced.height).fold(f64::NEG_INFINITY, f64::max);
-        let mut weights: Vec<f64> = points.clone().map(|priced| (priced.height - top).exp()).collect();
-        let total: f64 = weights.iter().sum();
-        weights.iter_mut().for_each(|weight| *weight /= total);
+    fn over<'a, P: 'a>(
+        points: impl Iterator<Item = &'a Priced<P>> + Clone,
+        step: f64,
+        log_factor: &impl Fn(&[(f64, &LinePoint<P>)]) -> Vec<f64>,
+    ) -> Self {
+        let mut heights: Vec<f64> = points.clone().map(|priced| priced.height).collect();
+        let (_, weights_by_cost) = shares_of(&heights);
+        let by_cost: Vec<_> = weights_by_cost.iter().copied().zip(points.clone().map(|priced| &priced.point)).collect();
+        for (height, factor) in heights.iter_mut().zip(log_factor(&by_cost)) {
+            *height += factor;
+        }
+        let (log_sum, weights) = shares_of(&heights);
         let coefficients = points.clone().next().map_or(0, |priced| priced.point.mean.len());
         let mut mean = Array1::zeros(coefficients);
         for (priced, &weight) in points.clone().zip(&weights) {
@@ -160,8 +184,10 @@ impl Sums {
             variance.scaled_add(weight, &second_moment(&priced.point, &mean));
         }
         Self {
-            log_integral: top + (total * step).ln(),
+            log_integral: log_sum + step.ln(),
+            heights,
             weights,
+            weights_by_cost,
             mean,
             variance,
         }
@@ -178,13 +204,18 @@ impl Sums {
     }
 }
 
-/// What each point adds to the integral or to a variance, relative to it, whichever is more.
-fn shares<P>(points: &BTreeMap<i64, Priced<P>>, step: f64) -> Vec<f64> {
-    let sums = Sums::over(points.values(), step);
+/// What each point adds to the integral, with or without the factor, or to a variance, relative to
+/// it, whichever is most.
+fn shares<P>(
+    points: &BTreeMap<i64, Priced<P>>,
+    step: f64,
+    log_factor: &impl Fn(&[(f64, &LinePoint<P>)]) -> Vec<f64>,
+) -> Vec<f64> {
+    let sums = Sums::over(points.values(), step, log_factor);
     points
         .values()
-        .zip(&sums.weights)
-        .map(|(priced, weight)| weight * sums.largest_share(&second_moment(&priced.point, &sums.mean)).max(1.0))
+        .zip(sums.weights.iter().zip(&sums.weights_by_cost))
+        .map(|(priced, (weight, by_cost))| weight.max(*by_cost) * sums.largest_share(&second_moment(&priced.point, &sums.mean)).max(1.0))
         .collect()
 }
 
@@ -208,11 +239,13 @@ fn kink_error(heights: &[f64], weights: &[f64]) -> f64 {
 }
 
 /// The average over `line` with errors below `resolution`. `price` fits at a place and is given the
-/// neighbouring fit to start from; every place is asked for once.
+/// neighbouring fit to start from; every place is asked for once. `log_factor` gives the log of the
+/// density's factor beside `e^{−V}` at each point, from the points and their shares by cost.
 pub fn average_over_line<P, E>(
     line: Line,
     resolution: f64,
     mut price: impl FnMut(f64, Option<&LinePoint<P>>) -> Result<LinePoint<P>, E>,
+    log_factor: impl Fn(&[(f64, &LinePoint<P>)]) -> Vec<f64>,
 ) -> Result<LineAverage<P>, LineError<E>> {
     let negligible = resolution * resolution;
     let mut points: BTreeMap<i64, Priced<P>> = BTreeMap::new();
@@ -223,7 +256,7 @@ pub fn average_over_line<P, E>(
         // the resolution, but past every place to cover and every earlier point that counts.
         let counting: Vec<i64> = points
             .keys()
-            .zip(shares(&points, step))
+            .zip(shares(&points, step, &log_factor))
             .filter(|&(_, share)| share >= negligible)
             .map(|(&at, _)| at)
             .collect();
@@ -252,7 +285,7 @@ pub fn average_over_line<P, E>(
                     let height = stretch - point.cost;
                     points.insert(at, Priced { place, height, point });
                 }
-                let share = shares(&points, step)[points.range(..at).count()];
+                let share = shares(&points, step, &log_factor)[points.range(..at).count()];
                 light = if share < negligible && !line.must_pass(place, side) { light + 1 } else { 0 };
                 at += side;
             }
@@ -261,13 +294,12 @@ pub fn average_over_line<P, E>(
 
         let range = ends[1]..=ends[0];
         let summed = points.range(range.clone());
-        let sums = Sums::over(summed.clone().map(|(_, priced)| priced), step);
-        let every_second = summed.clone().filter(|(at, _)| **at % 2 == 0).map(|(_, priced)| priced);
-        let coarse = Sums::over(every_second, 2.0 * step);
-        let heights: Vec<f64> = summed.map(|(_, priced)| priced.height).collect();
+        let sums = Sums::over(summed.clone().map(|(_, priced)| priced), step, &log_factor);
+        let every_second = summed.filter(|(at, _)| **at % 2 == 0).map(|(_, priced)| priced);
+        let coarse = Sums::over(every_second, 2.0 * step, &log_factor);
         let cost_error = (sums.log_integral - coarse.log_integral)
             .abs()
-            .max(kink_error(&heights, &sums.weights));
+            .max(kink_error(&sums.heights, &sums.weights));
         let shift = &sums.mean - &coarse.mean;
         let mean_error = sums.largest_share(&(&shift * &shift)).sqrt();
         let variance_error = sums.largest_share(&(&sums.variance - &coarse.variance).mapv(f64::abs));
@@ -283,10 +315,11 @@ pub fn average_over_line<P, E>(
                 nodes: points
                     .into_iter()
                     .filter(|(at, _)| range.contains(at))
-                    .zip(sums.weights)
-                    .map(|((_, priced), weight)| LineNode {
+                    .zip(sums.weights.into_iter().zip(sums.weights_by_cost))
+                    .map(|((_, priced), (weight, weight_by_cost))| LineNode {
                         place: priced.place,
                         weight,
+                        weight_by_cost,
                         point: priced.point,
                     })
                     .collect(),

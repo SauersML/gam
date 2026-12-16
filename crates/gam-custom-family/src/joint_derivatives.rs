@@ -1097,6 +1097,71 @@ pub(crate) fn scale_drift_deriv_result(result: DriftDerivResult, scale: f64) -> 
 }
 
 impl ExtCoordBundle {
+    /// `bundle` with the place `c` of a held direction as its last coordinate. The objective depends
+    /// on it through `½τ(vᵀβ − c)²` alone.
+    pub(crate) fn with_place(
+        bundle: Option<Self>,
+        held: &gam_problem::HeldDirection,
+        coefficients: &Array1<f64>,
+    ) -> Self {
+        let width = coefficients.len();
+        let strength = held.strength;
+        let mut bundle = bundle.unwrap_or_else(|| Self {
+            completion_psi: None,
+            completion_psi_partial: None,
+            completion_psi_pair: None,
+            completion_beta_psi: None,
+            coords: Vec::new(),
+            ext_ext_fn: None,
+            rho_ext_fn: None,
+            drift_fn: None,
+            contracted_psi_fn: None,
+        });
+        let place = bundle.coords.len();
+        bundle.coords.push(HyperCoord {
+            a: strength * (held.place - held.direction.dot(coefficients)),
+            g: &held.direction * -strength,
+            drift: HyperCoordDrift::from_dense(Array2::zeros((width, width))),
+            ld_s: 0.0,
+            b_depends_on_beta: false,
+            is_penalty_like: false,
+            firth_g: None,
+            tk_eta_fixed: None,
+            tk_x_fixed: None,
+        });
+        let pair = move |second: f64| HyperCoordPair {
+            a: second,
+            g: Array1::zeros(width),
+            b_mat: Array2::zeros((width, width)),
+            b_operator: None,
+            ld_s: 0.0,
+        };
+        // Coordinates that come without their pairs are not asked for a Hessian.
+        let of_pairs = |inner: &Option<_>| place == 0 || Option::is_some(inner);
+        if of_pairs(&bundle.ext_ext_fn) {
+            let inner = bundle.ext_ext_fn.take();
+            bundle.ext_ext_fn = Some(Box::new(move |i: usize, j: usize| match inner.as_ref() {
+                Some(inner) if i < place && j < place => inner(i, j),
+                _ => Ok(pair(if i == j { strength } else { 0.0 })),
+            }));
+        }
+        if of_pairs(&bundle.rho_ext_fn) {
+            let inner = bundle.rho_ext_fn.take();
+            bundle.rho_ext_fn = Some(Box::new(move |i: usize, j: usize| match inner.as_ref() {
+                Some(inner) if j < place => inner(i, j),
+                _ => Ok(pair(0.0)),
+            }));
+        }
+        if let Some(inner) = bundle.completion_psi.take() {
+            bundle.completion_psi = Some(Arc::new(move |i: usize, v: &Array1<f64>| {
+                if i < place { inner(i, v) } else { Ok(Array1::zeros(width)) }
+            }));
+        }
+        // It serves the other coordinates alone; the pairs above serve all.
+        bundle.contracted_psi_fn = None;
+        bundle
+    }
+
     pub(crate) fn scaled(self, scale: f64) -> Self {
         if scale == 1.0 {
             return self;
