@@ -3893,7 +3893,7 @@ pub fn latent_survival_alo_row_geometry(
     .map_err(String::from)?;
     let (_, log_likelihood_score, negative_log_likelihood_hessian) =
         latent_survival_row_primary_gradient_hessian(
-            input.quadrature,
+            RowKernels::once(input.quadrature),
             &row,
             LatentSurvivalPrimaryPoint {
                 q_entry: input.q_entry,
@@ -3972,7 +3972,7 @@ pub fn latent_binary_alo_row_geometry(
     .map_err(String::from)?;
     let (log_survival, survival_score, survival_negative_hessian) =
         latent_survival_row_primary_gradient_hessian(
-            input.quadrature,
+            RowKernels::once(input.quadrature),
             &row,
             LatentSurvivalPrimaryPoint {
                 q_entry: input.q_entry,
