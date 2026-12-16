@@ -4,6 +4,7 @@ use super::decrement_bands::{
 use super::newton_polish::resolvable_decrease_evidence;
 use super::flat_tail::FlatTail;
 use super::*;
+use crate::estimate::outer_eval_capture::LikelierOptimum;
 use gam_problem::{DominanceRefusalKind, StationarityRung, StationarityStandard};
 
 use super::asymptote_certificate::{
@@ -1701,6 +1702,9 @@ pub struct OuterResult {
     /// The trials the objective refused a trust-region search after its last accepted step.
     /// Reported when the point is refused; no decision reads it.
     pub refused_trials: Option<RefusedTrials>,
+    /// The second optimum of the coefficients at the last trial that had a likelier one than the
+    /// one priced, since a trust-region search last accepted a step. Reported like the refusals.
+    pub likelier_optimum: Option<Arc<LikelierOptimum>>,
     /// Which lane produced this result. See [`OuterResultOrigin`].
     pub origin: OuterResultOrigin,
     /// The lowest certified optimum a plan attempt of this search declined because an
@@ -1777,6 +1781,7 @@ impl OuterResult {
             rank_boundary_stall: None,
             domain_wall_refusals: 0,
             refused_trials: None,
+            likelier_optimum: None,
             origin: OuterResultOrigin::Solver,
             dominated_plateau: None,
         }
@@ -2914,6 +2919,10 @@ pub(super) fn outer_nonconvergence_error(
             "{reason}, trials refused by the objective since the last accepted step: {count}, \
              the last one: {last_reason}"
         ),
+        None => reason,
+    };
+    let reason = match &result.likelier_optimum {
+        Some(optimum) => format!("{reason}; at a trial since the last accepted step: {optimum}"),
         None => reason,
     };
     let reason = match result.line_search_failure {

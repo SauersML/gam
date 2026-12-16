@@ -12,6 +12,9 @@
 // seed.
 
 use super::*;
+use crate::estimate::outer_eval_capture::{
+    CertificateEvidence, LikelierOptimum, OptimumSummary, record_likelier_optimum,
+};
 use ndarray::array;
 
 /// The criterion of #3017's fixture: `V(ρ) = c·e^ρ − (a − 1)·ρ`, the shape an
@@ -364,11 +367,9 @@ fn rejected_trust_region_trials_do_not_fill_the_stall_window_3017() {
     );
 }
 
-/// A search that cannot leave its start because the objective refuses every trial names the
-/// refusal. Its error used to say only that the radius reached its floor.
-#[test]
-fn a_search_stopped_by_refused_trials_names_the_refusal() {
-    const REFUSAL: &str = "the inner mode beyond the start is a saddle";
+/// The error of a search that cannot leave its start: `beyond` says what the objective does at a
+/// trial past it, a refusal or an amount added to the falling criterion.
+fn error_behind_a_wall_at_the_start(beyond: fn() -> Result<f64, EstimationError>) -> String {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Dense)
@@ -376,19 +377,17 @@ fn a_search_stopped_by_refused_trials_names_the_refusal() {
         .with_bounds(array![SEED_3017 - 1.0], array![30.0])
         .with_problem_size(N_OBS_3017, 1)
         .with_fallback_policy(FallbackPolicy::Disabled);
-    fn within(theta: &Array1<f64>) -> Result<f64, EstimationError> {
-        if theta[0] > SEED_3017 {
-            return Err(EstimationError::TrialPointRefused { reason: REFUSAL.to_string() });
-        }
-        Ok(theta[0])
-    }
+    let value = move |rho: f64| {
+        let added = if rho > SEED_3017 { beyond()? } else { 0.0 };
+        Ok::<f64, EstimationError>(value_3017(rho) + added)
+    };
     let mut obj = problem.build_objective(
         (),
-        |_: &mut (), theta: &Array1<f64>| within(theta).map(value_3017),
-        |_: &mut (), theta: &Array1<f64>| {
-            let rho = within(theta)?;
+        move |_: &mut (), theta: &Array1<f64>| value(theta[0]),
+        move |_: &mut (), theta: &Array1<f64>| {
+            let rho = theta[0];
             Ok(OuterEval {
-                cost: value_3017(rho),
+                cost: value(rho)?,
                 gradient: array![gradient_3017(rho)],
                 hessian: HessianValue::Dense(array![[hessian_3017(rho)]]),
                 inner_beta_hint: None,
@@ -398,17 +397,59 @@ fn a_search_stopped_by_refused_trials_names_the_refusal() {
         None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     assert_eq!(plan(&obj.capability()).solver, Solver::Arc, "the fixture must run dense ARC");
-    let error = problem
-        .run(&mut obj, "refused trials")
+    problem
+        .run(&mut obj, "a wall at the start")
         .expect_err("the criterion still falls at the wall, so no point there is stationary")
-        .to_string();
+        .to_string()
+}
+
+/// A search whose every trial is refused names the refusal. Its error used to say only that the
+/// radius reached its floor.
+#[test]
+fn a_search_stopped_by_refused_trials_names_the_refusal() {
+    const REFUSAL: &str = "the inner mode beyond the start is a saddle";
+    let error = error_behind_a_wall_at_the_start(|| {
+        Err(EstimationError::TrialPointRefused { reason: REFUSAL.to_string() })
+    });
     assert!(error.contains("refused by the objective"), "{error}");
     assert!(error.contains(REFUSAL), "{error}");
 }
 
+/// Every trial prices a lower optimum of the coefficients with a higher criterion than the one the
+/// search came along, so all are rejected. The error names both optima.
 #[test]
-fn an_accepted_step_forgets_the_refusals_before_it() {
+fn a_search_stopped_by_a_second_optimum_names_both() {
+    let error = error_behind_a_wall_at_the_start(|| {
+        record_likelier_optimum(second_optimum());
+        Ok(1e6)
+    });
+    assert!(error.contains(&second_optimum().to_string()), "{error}");
+}
+
+fn second_optimum() -> LikelierOptimum {
+    let optimum = |penalized_objective, criterion, at: f64| OptimumSummary {
+        penalized_objective,
+        criterion,
+        predictors: vec![[at - 1.0, at + 1.0]],
+    };
+    LikelierOptimum {
+        blocks: vec!["slope".to_string()],
+        priced: optimum(2071.0, 2092.5, -3.0),
+        likelier: optimum(2071.5, 2086.0, 2.0),
+    }
+}
+
+#[test]
+fn an_accepted_step_forgets_what_the_trials_before_it_met() {
     let ledger = AcceptedStepLedger::default();
+    let found = Arc::new(second_optimum());
+    ledger.note_likelier_optimum(&CertificateEvidence {
+        likelier_optimum: Some(Arc::clone(&found)),
+        ..Default::default()
+    });
+    // A later trial with one optimum leaves the finding.
+    ledger.note_likelier_optimum(&CertificateEvidence::default());
+    assert_eq!(ledger.likelier_optimum_since_accepted(), Some(found));
     assert_eq!(ledger.refused_since_accepted(), None);
     ledger.note_refusal("no mode");
     ledger.note_refusal("a saddle");
@@ -421,4 +462,5 @@ fn an_accepted_step_forgets_the_refusals_before_it() {
         predicted_decrease: 1.0,
     });
     assert_eq!(ledger.refused_since_accepted(), None);
+    assert_eq!(ledger.likelier_optimum_since_accepted(), None);
 }

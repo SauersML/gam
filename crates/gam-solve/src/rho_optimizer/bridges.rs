@@ -1,4 +1,5 @@
 use super::*;
+use crate::estimate::outer_eval_capture::{CertificateEvidence, LikelierOptimum};
 use opt::{BacktrackConfig, backtracking_line_search};
 
 pub(crate) struct OuterFirstOrderBridge<'a> {
@@ -2370,6 +2371,7 @@ impl SecondOrderObjective for OuterSecondOrderBridge<'_> {
             self.decrement_verdict_config.is_some() || self.cost_stall.is_some(),
             || self.obj.eval_with_order(x, OuterEvalOrder::ValueGradientHessian),
         );
+        self.accepted_trials.ledger.note_likelier_optimum(&evidence);
         // The reason is the whole content of a refused trial: without it a trust
         // region that raises its regularization on silent refusals leaves a trail
         // of eval starts with no end and names no domain (#3430), as the operator
@@ -2726,6 +2728,9 @@ pub(crate) struct AcceptedStepLedger {
     /// The refusals since the last accepted step. Unlike the two queues above it is not
     /// drained, so the runner can read it once the solver has returned.
     since_accepted: Mutex<Option<RefusedTrials>>,
+    /// The last trial since then at which the coefficients had a likelier optimum than the
+    /// priced one.
+    likelier_optimum: Mutex<Option<Arc<LikelierOptimum>>>,
 }
 
 impl AcceptedStepLedger {
@@ -2735,6 +2740,9 @@ impl AcceptedStepLedger {
         }
         if let Ok(mut refused) = self.since_accepted.lock() {
             *refused = None;
+        }
+        if let Ok(mut optimum) = self.likelier_optimum.lock() {
+            *optimum = None;
         }
     }
 
@@ -2748,6 +2756,18 @@ impl AcceptedStepLedger {
 
     pub(crate) fn refused_since_accepted(&self) -> Option<RefusedTrials> {
         self.since_accepted.lock().ok()?.clone()
+    }
+
+    pub(crate) fn note_likelier_optimum(&self, evidence: &CertificateEvidence) {
+        if let Some(found) = &evidence.likelier_optimum
+            && let Ok(mut optimum) = self.likelier_optimum.lock()
+        {
+            *optimum = Some(Arc::clone(found));
+        }
+    }
+
+    pub(crate) fn likelier_optimum_since_accepted(&self) -> Option<Arc<LikelierOptimum>> {
+        self.likelier_optimum.lock().ok()?.clone()
     }
 
     /// Take everything queued so far, oldest first.
@@ -3193,6 +3213,7 @@ impl OperatorObjective for OuterOperatorBridge<'_> {
             self.cost_stall.is_some(),
             || self.obj.eval_with_order(x, OuterEvalOrder::ValueGradientHessian),
         );
+        self.accepted_trials.ledger.note_likelier_optimum(&evidence);
         let eval = match evaluated
             .map_err(|err| into_objective_error("outer eval failed", err))
             .and_then(|eval| finite_outer_eval_or_error("outer eval failed", self.layout, eval))
