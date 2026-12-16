@@ -124,12 +124,12 @@ impl FitAtMode<'_, '_> {
                 Ok((gradient - root.t().dot(&root.dot(shift))) / self.covariance_scale)
             },
             |gradient| {
-                let solved = self.factor.certified_vector_solve(
+                let solved = self.factor.certified_solve(
                     &pirls.stabilizedhessian_transformed,
-                    gradient,
+                    &gradient.view().insert_axis(Axis(1)).to_owned(),
                     "posterior centre",
                 )?;
-                Ok(solved * self.covariance_scale)
+                Ok(solved.column(0).to_owned() * self.covariance_scale)
             },
         )?;
         Ok(qs.dot(&shift))

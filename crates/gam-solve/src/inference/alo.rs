@@ -12,8 +12,6 @@ use gam_linalg::utils::{
 };
 use gam_math::probability::signed_log_sum_exp;
 use ndarray::{Array1, Array2, ArrayView1, ShapeBuilder, s};
-use opt::{BacktrackConfig, backtracking_line_search};
-use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
 
@@ -102,246 +100,6 @@ fn alo_eta_updatewith_offset(
     let z_centered = z - offset;
     let score = score_weight * (eta_centered - z_centered);
     offset + eta_centered + x_hinv_x * score / denom
-}
-
-/// Per-row score and curvature of the penalized NLL contribution as functions
-/// of the row's linear predictor `eta`.
-///
-/// Returns `(ℓ_i'(eta), ℓ_i''(eta))` where `ℓ_i` is the (dispersion-scaled)
-/// negative log-likelihood of observation `i` viewed as a univariate function
-/// of `eta_i = x_i^T β`. This is the local family geometry that the ALO
-/// frozen-curvature fixed point `alo_eta_exact_frozen_curvature` iterates to
-/// convergence; supplying it upgrades the single-Newton-step ALO correction to
-/// the exact leave-`i`-out predictor under a frozen penalized Hessian.
-pub type AloScalarScoreCurvature<'a> =
-    dyn Fn(usize, f64) -> Result<(f64, f64), AloError> + Sync + 'a;
-
-/// Maximum scalar Newton iterations for the exact frozen-curvature ALO fixed
-/// point. The map `r(η) = η − η̂ − a_ii ℓ_i'(η)` is one-dimensional and
-/// strongly contractive for the well-leveraged majority of points, so this
-/// caps the rare high-leverage / near-separation rows where convergence is
-/// slow without ever exceeding O(1) work per observation.
-const ALO_EXACT_SCALAR_MAX_ITERS: usize = 64;
-
-/// Backward-error allowance for the three-term scalar residual
-/// `η - η̂ - a·ℓ'(η)`. It scales with the largest term and shrinks all the way
-/// to exact zero, so small predictors do not inherit an absolute error floor.
-#[inline]
-fn alo_scalar_residual_allowance(eta: f64, eta_hat: f64, score_step: f64) -> f64 {
-    32.0 * f64::EPSILON * eta.abs().max(eta_hat.abs()).max(score_step.abs())
-}
-
-/// Solve the frozen-curvature ALO leave-`i`-out fixed point exactly.
-///
-/// The leave-`i`-out optimum differs from the full fit only through the removed
-/// observation, whose gradient/Hessian depend on `β` solely via the scalar
-/// `η_i = x_i^T β`. Freezing the penalized Hessian `H` at its converged value
-/// reduces the exact leave-`i`-out condition to the scalar equation
-///
-///   η = η̂_i + a_ii · ℓ_i'(η),     a_ii = x_i^T H^{-1} x_i,
-///
-/// where `ℓ_i'(η)` is the row's NLL score (so that `∇F = ℓ_i'(η_i) x_i` at the
-/// leave-`i`-out point). The single-Newton-step ALO is exactly the first
-/// iterate of Newton's method on `r(η) = η − η̂_i − a_ii ℓ_i'(η)` started at
-/// `η̂_i`; iterating to convergence captures the change in the held-out point's
-/// likelihood curvature (the dominant first-order error on small-`n`, curved
-/// likelihoods such as binomial logistic regression near separation).
-///
-/// `score_curvature(eta)` returns `(ℓ_i'(eta), ℓ_i''(eta))`. The returned value
-/// is the corrected linear predictor `η̃_i`. Failure to reach the residual
-/// tolerance is reported to the caller; no one-step approximation is substituted
-/// for a failed exact solve.
-#[derive(Debug, Clone, PartialEq)]
-enum AloExactScalarError {
-    EvaluationFailed {
-        eta: f64,
-        reason: String,
-    },
-    NonFiniteScoreCurvature {
-        eta: f64,
-        ell_prime: f64,
-        ell_double: f64,
-    },
-    DegenerateJacobian {
-        eta: f64,
-        jacobian: f64,
-    },
-    NonFiniteStep {
-        eta: f64,
-        residual: f64,
-        jacobian: f64,
-        next: f64,
-    },
-    MaxIterations {
-        iterations: usize,
-        residual: f64,
-        tolerance: f64,
-        eta: f64,
-    },
-}
-
-impl fmt::Display for AloExactScalarError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            AloExactScalarError::EvaluationFailed { eta, ref reason } => {
-                write!(
-                    f,
-                    "score/curvature evaluation failed at eta={eta:.6e}: {reason}"
-                )
-            }
-            AloExactScalarError::NonFiniteScoreCurvature {
-                eta,
-                ell_prime,
-                ell_double,
-            } => write!(
-                f,
-                "non-finite score/curvature at eta={eta:.6e}: ell_prime={ell_prime:.6e}, ell_double={ell_double:.6e}"
-            ),
-            AloExactScalarError::DegenerateJacobian { eta, jacobian } => write!(
-                f,
-                "degenerate Newton Jacobian at eta={eta:.6e}: jacobian={jacobian:.6e}"
-            ),
-            AloExactScalarError::NonFiniteStep {
-                eta,
-                residual,
-                jacobian,
-                next,
-            } => write!(
-                f,
-                "non-finite Newton step from eta={eta:.6e}: residual={residual:.6e}, jacobian={jacobian:.6e}, next={next:.6e}"
-            ),
-            AloExactScalarError::MaxIterations {
-                iterations,
-                residual,
-                tolerance,
-                eta,
-            } => write!(
-                f,
-                "did not converge within {iterations} iterations: residual={residual:.6e}, eta={eta:.6e}, backward-error allowance={tolerance:.6e}"
-            ),
-        }
-    }
-}
-
-/// Maximum number of step halvings in the backtracking line search that
-/// globalizes the scalar Newton iteration. `2^{-40}` shrinks a unit step below
-/// one ulp relative to an ordinary finite η, so a row that cannot make progress
-/// within this budget is genuinely stalled rather than merely under-damped.
-const ALO_EXACT_SCALAR_BACKTRACKS: usize = 40;
-
-#[inline]
-fn alo_eta_exact_frozen_curvature(
-    eta_hat: f64,
-    a_ii: f64,
-    score_curvature: &dyn Fn(f64) -> Result<(f64, f64), AloError>,
-) -> Result<f64, AloExactScalarError> {
-    // Residual of the leave-i-out fixed point η = η̂ + a_ii ℓ'(η):
-    //   r(η) = η − η̂ − a_ii ℓ'(η),     r'(η) = 1 − a_ii ℓ''(η) = jac.
-    // For an exponential-family NLL score ℓ'(η) = c_i(μ(η) − y) on a non-linear
-    // (e.g. log) link the curvature ℓ''(η) = c_i μ'(η) grows without bound, so
-    // r(η) is concave with an interior maximum where the weighted leverage
-    // a_ii ℓ'' passes 1 (jac = 0): the leave-i-out root that limits to η̂ as
-    // a_ii → 0 sits on the jac > 0 branch anchored at η̂, while beyond the
-    // maximum r turns over and diverges as μ(η) explodes.
-    //
-    // Two safeguards make the scalar solve globally convergent to that root:
-    //
-    //   1. Anchor the iteration at η̂ itself, not at the classical one-step ALO
-    //      predictor. At η̂ the weighted leverage a_ii ℓ''(η̂) < 1, so jac ≈ 1
-    //      and we start strictly inside the correct basin; the brute-force
-    //      n-fold reference solves the identical fixed point anchored at η̂.
-    //      Seeding at the one-step predictor instead can land a high-leverage
-    //      row *past* the interior maximum on the runaway branch, from which no
-    //      Newton iteration returns (Poisson/log row 198: η ≈ 6.3, r ≈ −577).
-    //
-    //   2. Backtrack on the merit ½r(η)². The Newton direction d = −r/jac
-    //      satisfies (½r²)'·d = r·jac·(−r/jac) = −r² < 0 for any finite nonzero
-    //      jac, so halving the step until |r| strictly decreases never leaves
-    //      the basin even if a full step would overshoot the maximum.
-    let residual_and_jac = |eta: f64| -> Result<(f64, f64, f64), AloExactScalarError> {
-        let (ell_prime, ell_double) =
-            score_curvature(eta).map_err(|error| AloExactScalarError::EvaluationFailed {
-                eta,
-                reason: error.to_string(),
-            })?;
-        if !ell_prime.is_finite() || !ell_double.is_finite() {
-            return Err(AloExactScalarError::NonFiniteScoreCurvature {
-                eta,
-                ell_prime,
-                ell_double,
-            });
-        }
-        let score_step = a_ii * ell_prime;
-        let residual = eta - eta_hat - score_step;
-        let jacobian = 1.0 - a_ii * ell_double;
-        let tolerance = alo_scalar_residual_allowance(eta, eta_hat, score_step);
-        if !score_step.is_finite()
-            || !residual.is_finite()
-            || !jacobian.is_finite()
-            || !tolerance.is_finite()
-        {
-            return Err(AloExactScalarError::NonFiniteStep {
-                eta,
-                residual,
-                jacobian,
-                next: f64::NAN,
-            });
-        }
-        Ok((residual, jacobian, tolerance))
-    };
-
-    let mut eta = eta_hat;
-    let (mut residual, mut jac, mut tolerance) = residual_and_jac(eta)?;
-    for _ in 0..ALO_EXACT_SCALAR_MAX_ITERS {
-        if residual.abs() <= tolerance {
-            return Ok(eta);
-        }
-        if jac == 0.0 || !jac.is_finite() {
-            return Err(AloExactScalarError::DegenerateJacobian { eta, jacobian: jac });
-        }
-        let step = residual / jac;
-        if !step.is_finite() {
-            return Err(AloExactScalarError::NonFiniteStep {
-                eta,
-                residual,
-                jacobian: jac,
-                next: eta - step,
-            });
-        }
-        // Backtracking line search: take the longest damped Newton step
-        // 2^{-k} that strictly reduces the merit |r|. A trial whose
-        // score/curvature evaluation errors (the runaway branch) is INVALID
-        // (`Ok(None)`), so the search retreats toward η̂ without consulting
-        // the merit test.
-        let accepted = match backtracking_line_search::<_, Infallible>(
-            BacktrackConfig {
-                max_steps: ALO_EXACT_SCALAR_BACKTRACKS,
-                ..BacktrackConfig::default()
-            },
-            |t| {
-                let trial = eta - t * step;
-                Ok(residual_and_jac(trial)
-                    .ok()
-                    .map(|(r_trial, j_trial, tol_trial)| {
-                        (r_trial.abs(), (trial, r_trial, j_trial, tol_trial))
-                    }))
-            },
-            |_, merit| merit < residual.abs(),
-        ) {
-            Ok(result) => result,
-            Err(never) => match never {},
-        };
-        let Some(step) = accepted else {
-            break;
-        };
-        (eta, residual, jac, tolerance) = step.payload;
-    }
-    Err(AloExactScalarError::MaxIterations {
-        iterations: ALO_EXACT_SCALAR_MAX_ITERS,
-        residual,
-        tolerance,
-        eta,
-    })
 }
 
 /// Evaluate `rhs' solution` after a residual-certified SPD solve. Neumaier
@@ -634,19 +392,6 @@ pub struct AloInput<'a> {
     pub offset: &'a Array1<f64>,
     /// Dispersion parameter φ. For non-Gaussian families this is 1.0.
     pub phi: f64,
-    /// Optional per-row score/curvature evaluator `(i, η) → (ℓ_i'(η), ℓ_i''(η))`.
-    ///
-    /// When supplied, the leave-`i`-out predictor is obtained by solving the
-    /// frozen-curvature scalar fixed point `η = η̂_i + a_ii ℓ_i'(η)` to
-    /// convergence (see `alo_eta_exact_frozen_curvature`) instead of taking a
-    /// single Newton step. This eliminates the first-order linearization error
-    /// that the one-step ALO incurs on small-`n`, strongly curved likelihoods
-    /// (e.g. binomial logistic regression). Non-convergence or invalid scalar
-    /// Newton geometry is returned as an ALO error. When `None`, the classical
-    /// single-Newton-step ALO formula is used. The evaluator must be consistent
-    /// with `hessian_weights` at convergence: `ℓ_i''(η̂_i) = W_H[i]` and
-    /// `ℓ_i'(η̂_i) = W_S[i]·((η̂_i−o_i) − (z_i−o_i))`.
-    pub score_curvature: Option<&'a AloScalarScoreCurvature<'a>>,
 }
 
 impl<'a> AloInput<'a> {
@@ -687,7 +432,6 @@ impl<'a> AloInput<'a> {
             eta,
             offset,
             phi,
-            score_curvature: None,
         }
     }
 }
@@ -830,7 +574,7 @@ fn compute_alo_from_input_inner(input: &AloInput) -> Result<AloDiagnostics, AloE
                     ),
                 });
             }
-            let one_step = alo_eta_updatewith_offset(
+            let v = alo_eta_updatewith_offset(
                 eta_hat[i],
                 z[i],
                 offset[i],
@@ -838,27 +582,6 @@ fn compute_alo_from_input_inner(input: &AloInput) -> Result<AloDiagnostics, AloE
                 w_s[i],
                 denom_raw,
             );
-            // When the family score/curvature evaluator is supplied, solve the
-            // exact frozen-curvature leave-i-out fixed point (anchored at η̂_i,
-            // the basin that limits to the in-sample fit) instead of taking the
-            // single Newton step. a_ii here is the unweighted influence
-            // x_i^T H^{-1} x_i (= x_hinv_x_diag[i]); the per-row curvature
-            // W_H[i] = ℓ_i''(η̂_i) is folded into the scalar fixed point via
-            // score_curvature. Non-canonical links fall back to `one_step`.
-            let v = if let Some(score_curvature) = input.score_curvature {
-                alo_eta_exact_frozen_curvature(
-                    eta_hat[i],
-                    x_hinv_x_diag[i],
-                    &|eta| score_curvature(i, eta),
-                )
-                .map_err(|err| AloError::LooComputationFailed {
-                    reason: format!(
-                        "ALO exact frozen-curvature solve failed at row {i}: {err}"
-                    ),
-                })?
-            } else {
-                one_step
-            };
             if !v.is_finite() {
                 return Err(AloError::LooComputationFailed {
                     reason: format!("ALO eta_tilde is not finite at row {i}: eta_tilde={v}"),
@@ -1897,7 +1620,7 @@ fn solve_identity_minus_product_in_place(
 
 #[cfg(test)]
 mod tests {
-    use super::{ALO_EXACT_SCALAR_MAX_ITERS, AloExactScalarError, alo_eta_exact_frozen_curvature, alo_eta_updatewith_offset, finite_weighted_square_sum, spd_quadratic_after_certified_solve};
+    use super::{alo_eta_updatewith_offset, finite_weighted_square_sum, spd_quadratic_after_certified_solve};
 
     #[test]
     fn alo_offset_update_matches_centered_algebra() {
@@ -1972,29 +1695,6 @@ mod tests {
             1.0 - hessian_weight * x_hinv_x,
         );
         assert!((got - expected).abs() < 1e-12);
-    }
-
-    #[test]
-    fn alo_exact_frozen_curvature_converges_to_fixed_point() {
-        let eta_hat = 1.0;
-        let a_ii = 0.4;
-        let got =
-            alo_eta_exact_frozen_curvature(eta_hat, a_ii, &|eta| Ok((0.5 * (eta - 2.0), 0.5)))
-                .expect("linear scalar fixed point should converge in one Newton step");
-        assert!((got - 0.75).abs() < 1e-12);
-    }
-
-    #[test]
-    fn alo_exact_frozen_curvature_reports_nonconvergence() {
-        let err = alo_eta_exact_frozen_curvature(0.0, 1.0, &|eta| Ok((eta + 1.0, 0.0)))
-            .expect_err("constant residual should exhaust the scalar iteration budget");
-        let AloExactScalarError::MaxIterations { iterations, .. } = err else {
-            panic!("constant residual must report MaxIterations, got {err:?}");
-        };
-        assert_eq!(
-            iterations, ALO_EXACT_SCALAR_MAX_ITERS,
-            "non-convergence must report the full scalar iteration budget"
-        );
     }
 
     #[test]

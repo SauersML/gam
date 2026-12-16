@@ -1,16 +1,13 @@
 //! Multi-GPU device pool.
 //!
 //! The runtime probe (`super::device_runtime`) already discovers every usable CUDA
-//! device into `GpuRuntime::devices` (sorted by [`GpuDeviceInfo::score`] desc),
+//! device into `GpuRuntime::devices` (sorted by `GpuDeviceInfo::score` desc),
 //! but every dispatch path historically pinned its work to the single primary
 //! `GpuRuntime::device`. This module turns that pool into usable parallelism:
 //!
-//!   * [`GpuRuntime::device_ordinals`] / [`GpuRuntime::device_count`] expose the
-//!     full set of usable ordinals (highest-score first).
-//!   * [`GpuRuntime::memory_budget_for`] gives a per-device byte budget so each
-//!     tile can size its device buffers against the device it actually runs on.
+//!   * [`GpuRuntime::device_count`] is the number of usable devices.
 //!   * [`balanced_partition`] splits `n` independent work items across the pool
-//!     weighted by each device's [`GpuDeviceInfo::score`].
+//!     weighted by each device's `GpuDeviceInfo::score`.
 //!   * [`scatter_batched`] runs an independent-per-item closure across every
 //!     device concurrently, binding each ordinal's context on its own worker
 //!     thread.
@@ -29,16 +26,6 @@ use super::device::GpuDeviceInfo;
 use super::device_runtime::GpuRuntime;
 
 impl GpuRuntime {
-    /// Ordinals of all usable devices, highest-score first.
-    ///
-    /// `self.devices` is already score-sorted at probe time, so this simply
-    /// projects out the ordinals. Empty only if the probe somehow produced no
-    /// devices (the public `probe()` guarantees at least one on `Ok(Some(_))`).
-    #[must_use]
-    pub fn device_ordinals(&self) -> Vec<usize> {
-        self.devices.iter().map(|device| device.ordinal).collect()
-    }
-
     /// Number of usable devices in the pool.
     #[must_use]
     pub fn device_count(&self) -> usize {
@@ -60,7 +47,7 @@ impl GpuRuntime {
 }
 
 /// Partition `n_units` independent work items across all usable devices,
-/// weighted by [`GpuDeviceInfo::score`].
+/// weighted by `GpuDeviceInfo::score`.
 ///
 /// Returns `(ordinal, Range)` tiles that exactly cover `0..n_units` with no gaps
 /// or overlaps, largest-score device first. A single device yields one full-span
@@ -259,7 +246,6 @@ pub fn scatter_batched<T: Send>(
 mod tests {
     use super::*;
     use crate::device::{GpuCapability, GpuDeviceInfo};
-    use crate::policy::GpuDispatchPolicy;
 
     fn device_with(ordinal: usize, sm_count: i32, free_gib: f64) -> GpuDeviceInfo {
         GpuDeviceInfo {
@@ -286,7 +272,6 @@ mod tests {
         GpuRuntime {
             device,
             devices,
-            policy: GpuDispatchPolicy::default(),
             memory_budget_bytes,
         }
     }
@@ -391,24 +376,4 @@ mod tests {
         assert!(balanced_partition(&rt, 0).is_empty());
     }
 
-    #[test]
-    fn device_ordinals_and_count_track_pool() {
-        let rt = runtime_with(vec![
-            device_with(0, 80, 16.0),
-            device_with(3, 80, 16.0),
-            device_with(5, 80, 16.0),
-        ]);
-        assert_eq!(rt.device_count(), 3);
-        assert_eq!(rt.device_ordinals(), vec![0, 3, 5]);
-    }
-
-    #[test]
-    fn memory_budget_for_caps_free_at_half_total() {
-        // free = 8 GiB, total = 16 GiB → budget = min(8, 8) = 8 GiB.
-        let rt = runtime_with(vec![device_with(0, 80, 8.0)]);
-        let gib = 1_073_741_824usize;
-        assert_eq!(rt.memory_budget_for(0), 8 * gib);
-        // Unknown ordinal falls back to the primary budget rather than zero.
-        assert_eq!(rt.memory_budget_for(99), rt.memory_budget_bytes);
-    }
 }

@@ -1,0 +1,60 @@
+//! `gam fit-events --save-model` and `gam forecast-events` are two processes with one
+//! model between them: the second forecasts what the first did, bit for bit, whatever
+//! the order of the event rows, and refuses what is no such model.
+
+use gam::ErrorCategory;
+use serde_json::Value;
+use std::process::{Command, Output};
+
+fn gam(args: &[&str]) -> Output {
+    Command::new(gam_test_support::gam_binary!()).args(args).output().expect("spawn gam CLI")
+}
+
+#[test]
+fn a_saved_event_history_model_forecasts_in_another_process_what_it_did_in_its_own() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let path = |name: &str| scratch.path().join(name).to_str().expect("UTF-8 path").to_string();
+    // Sixty people under follow-up for four years, no covariates, and a second cause of
+    // death that nobody had.
+    let (mut subjects, mut events) = (String::from("id,entry,exit\n"), Vec::new());
+    for i in 0..60 {
+        let dies = i % 5 == 0;
+        subjects += &format!("p{i},0,{}\n", if dies { 2.5 } else { 4.0 });
+        if dies {
+            events.push(format!("p{i},2.5,cvd_death"));
+        }
+        if i % 3 == 0 {
+            events.push(format!("p{i},{},diagnosis", 0.5 + 0.03 * f64::from(i)));
+        }
+        events.push(format!("p{i},{},visit", 0.25 + 0.02 * f64::from(i)));
+    }
+    std::fs::write(path("subjects.csv"), subjects).expect("write subjects");
+    std::fs::write(path("events.csv"), format!("id,time,mark\n{}\n", events.join("\n"))).expect("write events");
+    events.reverse();
+    std::fs::write(path("reversed.csv"), format!("id,time,mark\n{}\n", events.join("\n"))).expect("write events");
+
+    let (subjects, model) = (path("subjects.csv"), path("model.json"));
+    let window = ["--subjects", &subjects, "--forecast-cutoff", "2", "--horizons-after-exit", "0.5,3"];
+    let marks = "diagnosis:once,cvd_death:terminal,other_death:terminal,visit:recurrent";
+    let forecasts = |command: &[&str], out: &str| -> Value {
+        let run = gam(&[command, &window, &["--out", &path(out)]].concat());
+        assert_eq!(run.status.code(), Some(0), "{}", String::from_utf8_lossy(&run.stderr));
+        let text = std::fs::read_to_string(path(out)).expect("read the document");
+        serde_json::from_str::<Value>(&text).expect("parse the document")["forecasts"].take()
+    };
+    let fit = ["fit-events", "--events", &path("events.csv"), "--marks", marks, "--formula", "1", "--save-model", &model];
+    let fitted = forecasts(&fit, "fit.json");
+    let first = &fitted[0];
+    assert_eq!((fitted.as_array().map(Vec::len), &first["id"]), (Some(60), &Value::from("p0")));
+    // Column 2 is the cause nobody died of: a small finite risk with a spread, not zero.
+    let unseen = [&first["expected_counts"][1][2], &first["expected_count_sd"][1][2]].map(|v| v.as_f64().expect("a number"));
+    assert!(unseen.iter().all(|&v| v > 0.0 && v < 0.05), "{unseen:?}");
+    for table in ["events.csv", "reversed.csv"] {
+        let reloaded = forecasts(&["forecast-events", "--events", &path(table), "--model", &model], "again.json");
+        assert_eq!(reloaded, fitted, "{table}");
+    }
+
+    std::fs::write(path("other.json"), "{\"kind\": \"gam\", \"version\": 1, \"model\": {}}").expect("write another kind");
+    let refused = gam(&[&["forecast-events", "--events", &path("events.csv"), "--model", &path("other.json")][..], &window].concat());
+    assert_eq!(refused.status.code(), Some(ErrorCategory::Data.exit_code()));
+}

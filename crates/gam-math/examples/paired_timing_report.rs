@@ -36,7 +36,7 @@ fn main() {
         batched(64, |nudge| first(0.7 + nudge)),
         batched(64, |nudge| second(0.7 + nudge)),
     );
-    println!("{}", timing.summary("first", "second"));
+    eprintln!("{}", timing.summary("first", "second"));
     let mut gate = SpeedGate::open("PAIRED-TIMING-REPORT");
     gate.not_slower("normal_cdf", &timing, "first", "second");
     gate.finish();

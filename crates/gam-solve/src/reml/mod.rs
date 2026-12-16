@@ -1522,9 +1522,19 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
         let before = solves();
+        let optimum = crate::rho_optimizer::OuterResult::new(
+            rho.clone(),
+            0.0,
+            0,
+            true,
+            crate::rho_optimizer::OuterPlan {
+                solver: crate::rho_optimizer::Solver::Arc,
+                hessian_source: crate::rho_optimizer::HessianSource::Analytic,
+            },
+        );
         assert!(
             !state
-                .decide_block_correction_admission(&rho, None)
+                .decide_block_correction_admission(&rho, &optimum)
                 .expect("decision"),
             "the correction never applies to a Gaussian-identity fit"
         );
@@ -1540,22 +1550,9 @@ mod tests {
 
     #[test]
     pub(crate) fn reset_outer_seed_state_preserves_frozen_negbin_theta_1448() {
-        // #1448 regression: the NB outer θ↔λ alternation loop
-        // (solver/estimate/optimizer.rs) re-runs the ρ search after each θ
-        // refresh by (a) re-freezing the λ-search θ at θ_final into
-        // `frozen_negbin_theta`, then (b) calling `reset_outer_seed_state()` to
-        // drop the caches keyed to the old θ. Step (b) MUST NOT clear the freeze
-        // set in step (a): the capture in `solve_for_unified_rho` only writes the
-        // frozen slot when it is 0, so if the reset zeroed it the next round would
-        // re-derive θ from the seed η and the loop would never reach the (ρ, θ)
-        // joint fixed point — silently regressing #1448 back to a single
-        // freeze→refresh pass.
-        //
-        // This pins the load-bearing distinction between `reset_outer_seed_state`
-        // (alternation-round reset, freeze SURVIVES) and the surface-refresh reset
-        // (new design, freeze re-zeroed). The end-to-end convergence on a real NB
-        // fit is exercised by the public-API path; here we lock the invariant the
-        // loop depends on, next to `reset_outer_seed_state_clears_pirls_cache`.
+        // The search over (ρ, ln θ) pins every inner solve at its θ and resets the
+        // seed state between searches. A reset that dropped the pin would let the
+        // next inner solve put its own θ in place of the searched one (#1448).
         use std::sync::atomic::Ordering;
 
         let y = array![0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
@@ -1572,28 +1569,10 @@ mod tests {
         let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
         let state = build_logit_state(&y, &w, &x, &s0, &cfg);
 
-        // Simulate the alternation loop's re-freeze step: pin θ_final.
-        let theta_final_bits = 2.5_f64.to_bits();
-        state
-            .frozen_negbin_theta
-            .store(theta_final_bits, Ordering::Relaxed);
-        assert_eq!(
-            state.frozen_negbin_theta.load(Ordering::Relaxed),
-            theta_final_bits,
-            "precondition: the re-freeze stores θ_final into the frozen slot"
-        );
-
-        // The alternation loop's per-round reset.
+        let theta = 2.5_f64.to_bits();
+        state.frozen_negbin_theta.store(theta, Ordering::Relaxed);
         state.reset_outer_seed_state();
-
-        assert_eq!(
-            state.frozen_negbin_theta.load(Ordering::Relaxed),
-            theta_final_bits,
-            "reset_outer_seed_state (alternation-round reset) must PRESERVE the \
-             re-frozen NB θ; clearing it would defeat the #1448 θ↔λ alternation \
-             (the next ρ search would re-derive θ from the seed and never reach \
-             the joint fixed point)"
-        );
+        assert_eq!(state.frozen_negbin_theta.load(Ordering::Relaxed), theta);
     }
 
     #[test]
@@ -6145,7 +6124,7 @@ impl RemlArena {
 /// 1246493). A search therefore prices the Laplace criterion, decides once at
 /// its certified optimum, and either declines there or latches and continues
 /// the corrected search from that optimum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlockCorrectionDecision {
     /// Decided at the first evaluation whose verdict engages (a fixed-ρ caller).
     AtFirstEngagedEvaluation,
@@ -6154,10 +6133,27 @@ pub(crate) enum BlockCorrectionDecision {
     DeferredToOptimum,
     /// The next evaluation, at the search's certified optimum, decides.
     DecidingAtOptimum,
-    /// The verdict declined at the certified optimum: zero for the fit.
+    /// The skewness did not engage at the certified optimum: zero for the fit.
     DeclinedAtOptimum,
+    /// The correction moves the curve negligibly from the certified optimum: no
+    /// evaluation carries it, and the published criterion adds it once.
+    NegligibleAtOptimum(NegligibleBlockCorrection),
     /// Admitted at the certified optimum and latched.
     AdmittedAtOptimum,
+}
+
+/// A block correction at the Laplace optimum of a search that did not have to
+/// follow it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NegligibleBlockCorrection {
+    /// `−Δ_b`, which the corrected criterion adds there.
+    pub(crate) cost: f64,
+    /// `δρᵀ V_ρρ δρ` for the first-order shift `δρ` of the optimum. Added to the
+    /// `λ̂²` the search left, it is at least how far the corrected criterion
+    /// falls to its own minimum: `½(x + y)² ≤ x² + y²`.
+    pub(crate) decrease_left: f64,
+    /// The certified error of the quadrature behind `cost`.
+    pub(crate) error: f64,
 }
 
 /// The #784 block quadrature latched beside the admission (#2623): whether the
@@ -6365,17 +6361,12 @@ pub(crate) struct RemlState<'a> {
     /// on failed solves.
     pub(crate) last_pirls_lm_lambda: Arc<AtomicU64>,
 
-    /// Negative-Binomial overdispersion `theta` frozen for the smoothing-
-    /// parameter (λ) search (#1082), bit-packed `f64` (`f64::to_bits`). `0`
-    /// (the default) signals "not yet frozen". On the first
-    /// λ-search inner solve of an estimated-θ NB fit, the maximum-likelihood θ
-    /// at the solve's converged η is computed once and stored here; every subsequent
-    /// λ-search evaluation pins the inner solve to this value via
-    /// `GlmLikelihoodSpec::with_negbin_theta_frozen_for_search`, so the REML
-    /// criterion `F(ρ) = REML(ρ, θ_frozen)` is a stationary function of ρ and
-    /// the outer optimizer converges instead of chasing the per-eval θ drift
-    /// that the estimated path injects. The single final reported fit still
-    /// ML-refreshes θ at the converged η. Reset on `reset_surface`.
+    /// The negative-binomial `θ` every inner solve holds, bit-packed `f64`
+    /// (`f64::to_bits`), `0` before it is set: the inner solve must not move a `θ`
+    /// the criterion is a function of (#1082). The standard fit's search over
+    /// `(ρ, ln θ)` sets it at each trial point; a caller that searches ρ alone
+    /// gets the maximum-likelihood `θ` at its first converged solve. Reset on
+    /// `reset_surface`.
     pub(crate) frozen_negbin_theta: Arc<AtomicU64>,
 
     /// Tweedie exponential-dispersion `phi` frozen for the smoothing-parameter
@@ -6554,24 +6545,6 @@ pub(crate) struct RemlState<'a> {
     /// joint pressure skips caching (the streamed path remains available).
     pub(crate) flat_glm_first_step_gram:
         RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
-    /// Stable disk-cache key for the current realized REML surface. Computed
-    /// lazily because it hashes the row-chunked design and data vectors.
-    pub(crate) persistent_warm_start_key: RwLock<Option<String>>,
-    /// Ensures the process attempts at most one disk restore per surface.
-    pub(crate) persistent_warm_start_loaded: AtomicBool,
-    /// Scoped counter disabling all disk persistence from canonical anchors and
-    /// cost-only posterior/probe evaluations. In-memory warm starts still
-    /// update; loads, writes, and eviction sweeps are suppressed together so a
-    /// probe cannot inherit cache history or mutate it.
-    pub(crate) persistent_warm_start_store_suppression: AtomicUsize,
-    /// Caller-configured cross-process warm-start capability.
-    ///
-    /// Empty by default: in-memory warm starts remain on, while no ambient
-    /// filesystem root is discovered. The estimate constructor attaches the
-    /// explicit capability at most once after nuisance anchoring; clones of the
-    /// capability share its lazy/opened store.
-    pub(crate) persistent_warm_start_store:
-        std::sync::OnceLock<gam_runtime::warm_start::ConfiguredWarmStartStore>,
     /// #1033: memoized fit-invariant O(n) response/weight scalars.
     ///
     /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),

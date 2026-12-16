@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gamfit version of a build, derived from the gam commit it is built from (gam#3157).
 
-The release line is ``pyproject.toml``'s ``version = "R"``, the line build.rs holds gam-pyffi's Cargo.toml
+The release line is ``pyproject.toml``'s ``version = "R"``, the line its tests hold gam-pyffi's Cargo.toml
 and uv.lock to. The commit that set it is that release's engine. Every other tree is a different engine,
 so it must not carry the same version string. Before this, every commit of main after 9c0e6b4845 built
 under one version string, across a removed public function (``set_log_level``) and saved-model payloads
@@ -22,7 +22,7 @@ in its PKG-INFO. A build from the sdist reads it back, after checking that it is
 version of ``R``. A shallow clone cannot see the commit that set ``R``, and a tree that is neither a gam
 checkout nor a gamfit sdist records no version. Both are refused rather than given a guessed version.
 
-maturin gives the unstamped version (gam-pyffi's Cargo.toml version, which build.rs holds to ``R``) and
+maturin gives the unstamped version (gam-pyffi's Cargo.toml version, which the tests hold to ``R``) and
 has no override (maturin#1283, maturin#2163). Nothing here edits a tracked file, which would also flip
 the dirty state the engine records. Instead, the derived version is written into what the build
 produced:
@@ -83,11 +83,7 @@ def _git(root: pathlib.Path, *args: str) -> str:
 
 
 def declared_version(text: bytes) -> str | None:
-    """The release line a pyproject.toml declares, read the way build.rs reads it; None when there is none.
-
-    build.rs's ``read_toml_version_line`` takes the first line that starts with ``version = "`` and holds
-    gam-pyffi's Cargo.toml and uv.lock to it, so this is the one definition of the release line.
-    """
+    """The release line a pyproject.toml declares: its first line that starts with ``version = "``, or None."""
     for line in text.decode("utf-8", "replace").splitlines():
         match = _VERSION_LINE.match(line.strip())
         if match:

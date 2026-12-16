@@ -575,7 +575,6 @@ fn iso_kappa_fd_variant_driver_on(
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -1285,7 +1284,6 @@ fn iso_kappa_matern_2d_psi_fd_step_sweep_diagnostic() {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -2379,7 +2377,6 @@ fn zz_measure_monotone_fixture_through_checkable_evaluator_2454() {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -2692,7 +2689,6 @@ fn rho_gradient_part_ladder_family_2454(
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,
@@ -3440,7 +3436,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
                 &frozen_design.design,
                 &frozen_design.penalties,
                 &frozen_design.nullspace_dims,
-                frozen_design.linear_constraints.clone(),
                 &theta,
                 rho_dim,
                 Vec::new(),
@@ -3818,15 +3813,13 @@ fn iso_kappa_gradient_is_certified_six_e_folds_past_the_box_2461() {
 /// stopped including it — `RhoPrior::default()` is now `Flat` — so the gate is
 /// turned around to pin the property that replaced it, rather than deleted.
 ///
-/// Why this direction is the one worth pinning. Every rail path in
+/// Why this direction is the one worth pinning. The measured rail certificate in
 /// `rho_optimizer::run` decides by asking whether `ĉ = −e^ρ·∂V/∂ρ` is CONSTANT
-/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1,
-/// `detect_wrong_rail_pullback` #2392). That law is a
+/// over a probe run (`try_certify_asymptote_rail` #2348 Inc 1). That law is a
 /// statement about a REML/LAML criterion, whose λ=∞ face gives
 /// `∂V/∂ρ = O(e^{−ρ})`. A ρ-prior whose gradient survives into the tail makes
 /// `ĉ` divergent and no coordinate can ever be certified at an asymptote — one
-/// `Default` disabled the face certificate AND the pullback that repairs a
-/// coordinate stuck on the wrong bound.
+/// `Default` disabled the face certificate.
 ///
 /// Measured under the fixed default (same fixture, same ladder, A10):
 ///
@@ -4076,7 +4069,6 @@ fn iso_kappa_duchon_psi_gradient_is_certified_at_a_saturated_rho_2461() {
                 &design.design,
                 &design.penalties,
                 &design.nullspace_dims,
-                design.linear_constraints.clone(),
                 theta,
                 rho_dim,
                 None,

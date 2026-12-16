@@ -1180,92 +1180,25 @@ impl<'a> RemlState<'a> {
                 .collect()
         };
         if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-            let transformed = &pirls_result.reparam_result.canonical_transformed;
-            let original = self.build_penalty_coords();
-            let quad = |coord: &super::reml_outer_engine::PenaltyCoordinate| {
-                if coord.dim() == beta.len() {
-                    coord.shifted_quadratic(&beta, 1.0)
-                } else {
-                    f64::NAN
-                }
-            };
-            let qs = &pirls_result.reparam_result.qs;
-            let qs_deviation = if qs.nrows() == qs.ncols() {
-                (0..qs.nrows())
-                    .flat_map(|i| (0..qs.ncols()).map(move |j| (i, j)))
-                    .map(|(i, j)| (qs[[i, j]] - if i == j { 1.0 } else { 0.0 }).abs())
-                    .fold(0.0_f64, f64::max)
-            } else {
-                f64::NAN
-            };
-            let st = &pirls_result.reparam_result.s_transformed;
-            let et = &pirls_result.reparam_result.e_transformed;
+            let reparam = &pirls_result.reparam_result;
+            let qs = &reparam.qs;
             let rotated = if qs.ncols() == beta.len() && qs.nrows() == beta.len() {
                 qs.t().dot(&beta)
             } else {
                 beta.clone()
             };
-            let sq = |m: &ndarray::Array2<f64>, v: &Array1<f64>| -> f64 {
-                if m.ncols() == v.len() {
-                    v.dot(&m.dot(v))
-                } else {
-                    f64::NAN
-                }
-            };
-            let esq = |m: &ndarray::Array2<f64>, v: &Array1<f64>| -> f64 {
-                if m.ncols() == v.len() {
-                    let mv = m.dot(v);
-                    mv.dot(&mv)
-                } else {
-                    f64::NAN
-                }
-            };
-            let u_perp = &pirls_result.reparam_result.u_truncated;
-            let (beta_null_energy, projected_beta) = if u_perp.nrows() == rotated.len() {
+            let u_perp = &reparam.u_truncated;
+            let beta_null_energy = if u_perp.nrows() == rotated.len() {
                 let coeffs = u_perp.t().dot(&rotated);
-                (coeffs.dot(&coeffs), &rotated - &u_perp.dot(&coeffs))
+                coeffs.dot(&coeffs)
             } else {
-                (f64::NAN, rotated.clone())
+                f64::NAN
             };
             crate::estimate::outer_eval_capture::record_rho_penalty_frame(
                 crate::estimate::outer_eval_capture::PenaltyFrameAudit {
-                    p: beta.len(),
-                    e_rows: et.nrows(),
+                    e_rows: reparam.e_transformed.nrows(),
                     null_dim: u_perp.ncols(),
                     beta_null_energy,
-                    coordinate_frame: match pirls_result.coordinate_frame {
-                        pirls::PirlsCoordinateFrame::OriginalSparseNative => "OriginalSparseNative",
-                        pirls::PirlsCoordinateFrame::TransformedQs => "TransformedQs",
-                    },
-                    s_transformed_quadratic: sq(st, &beta),
-                    s_transformed_quadratic_rotated: sq(st, &rotated),
-                    e_transformed_quadratic: esq(et, &beta),
-                    e_transformed_quadratic_rotated: esq(et, &rotated),
-                    stable_penalty_term: pirls_result.stable_penalty_term,
-                    original_frame_blocks: original.iter().map(quad).collect(),
-                    transformed_frame_blocks: transformed
-                        .iter()
-                        .map(|cp| {
-                            let coord = cp.to_penalty_coordinate();
-                            if coord.dim() == rotated.len() {
-                                coord.shifted_quadratic(&rotated, 1.0)
-                            } else {
-                                f64::NAN
-                            }
-                        })
-                        .collect(),
-                    projected_frame_blocks: transformed
-                        .iter()
-                        .map(|cp| {
-                            let coord = cp.to_penalty_coordinate();
-                            if coord.dim() == projected_beta.len() {
-                                coord.shifted_quadratic(&projected_beta, 1.0)
-                            } else {
-                                f64::NAN
-                            }
-                        })
-                        .collect(),
-                    qs_deviation_from_identity: qs_deviation,
                     // The rank the criterion's `log|S(λ)|₊` actually ranges over —
                     // the pseudo-logdet's own count — not `beta.len() − nullspace_dim`,
                     // which subtracted a null dimension measured on `H`'s frame from a
@@ -1369,7 +1302,7 @@ impl<'a> RemlState<'a> {
         // itself is built below, once the derivative context names the dispersion its posterior
         // is priced at.
         let prices_cone = self.prices_constrained_laplace(pirls_result);
-        let free_basis_opt = self.criterion_free_basis(pirls_result);
+        let free_basis_opt = self.criterion_free_basis(pirls_result)?;
         let (h_for_operator, e_for_logdet) = if let Some(z) = free_basis_opt.as_ref() {
             (
                 Cow::Owned(Self::projectwith_basis(bundle.h_total.as_ref(), z)),
@@ -2146,7 +2079,7 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
     ) -> Result<(EvalShared, Option<std::sync::Arc<super::CriterionRankDecision>>), EstimationError>
     {
-        let bundle = self.obtain_eval_bundle(rho)?;
+        let bundle = self.obtain_outer_eval_bundle(rho)?;
         if bundle.criterion_rank_decision().is_none()
             && bundle.backend_kind() != GeometryBackendKind::SparseExactSpd
         {
@@ -2187,7 +2120,7 @@ impl<'a> RemlState<'a> {
         let unconstrained_qs_frame = matches!(
             bundle.pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref());
+        ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?;
         if unconstrained_qs_frame {
             self.build_dense_original_assembly(
                 rho,
@@ -2662,7 +2595,7 @@ impl<'a> RemlState<'a> {
             } else if matches!(
                 bundle.pirls_result.coordinate_frame,
                 pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
             {
                 (
                     self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?,
@@ -2754,7 +2687,7 @@ impl<'a> RemlState<'a> {
             } else if matches!(
                 bundle.pirls_result.coordinate_frame,
                 pirls::PirlsCoordinateFrame::TransformedQs
-            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())
+            ) && !self.criterion_leaves_the_original_basis(bundle.pirls_result.as_ref())?
             {
                 self.build_tau_hyper_coords_original_basis(rho, &bundle, hyper_dirs, false)?
             } else {
@@ -3036,44 +2969,6 @@ impl<'a> RemlState<'a> {
     //  Unified REML evaluation with link-parameter ext_coords
     // ═══════════════════════════════════════════════════════════════════════════
 
-    /// Evaluate the unified REML/LAML objective with SAS or mixture link
-    /// parameters injected as ext_coords into the `InnerSolution`.
-    ///
-    /// This replaces the manual gradient computation in the outer optimizer's
-    /// eval_fn closure. The link parameter derivatives (du/dθ, dW/dθ, dℓ/dθ)
-    /// are wrapped as `HyperCoord` objects and passed through the same unified
-    /// evaluator that handles ρ coordinates, giving a single Newton/BFGS step
-    /// over `[ρ, θ_link]` jointly.
-    ///
-    /// # Parameters
-    ///
-    /// - `rho`: log-smoothing parameters (penalty coordinates only, length k)
-    /// - `mode`: evaluation mode (cost-only, cost+gradient, cost+gradient+Hessian)
-    ///
-    /// # Returns
-    ///
-    /// `RemlLamlResult` whose gradient (when requested) has length `k + aux_dim`,
-    /// with the link parameters appended after the ρ coordinates, in the
-    /// coordinates the outer optimizer searches.
-    /// Build link ext_coords from the current runtime link state.
-    pub(crate) fn build_link_ext_coords(
-        &self,
-        bundle: &EvalShared,
-    ) -> Result<Vec<super::reml_outer_engine::HyperCoord>, EstimationError> {
-        if let Some(sas_state) = &self.runtime_sas_link_state {
-            let is_beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
-            self.build_sas_link_ext_coords(bundle, sas_state, is_beta_logistic)
-        } else if let Some(mix_state) = &self.runtime_mixture_link_state {
-            self.build_mixture_link_ext_coords(bundle, mix_state)
-        } else {
-            // Student-t (ln σ, ln ν); empty for every other family.
-            self.build_student_t_ext_coords(bundle)
-        }
-    }
-
     /// Check that Firth/Jeffreys is not active (incompatible with link ext_coords).
     pub(crate) fn reject_firth_link_ext(&self) -> Result<(), EstimationError> {
         if reml_robust_jeffreys_link(&self.config).is_some() {
@@ -3090,8 +2985,7 @@ impl<'a> RemlState<'a> {
     /// into the original coefficient basis, gated on the same predicate
     /// `build_auto_assembly` uses to select `build_dense_original_assembly`.
     ///
-    /// The SAS / mixture / beta-logistic link-ext builders
-    /// (`build_sas_link_ext_coords`, `build_mixture_link_ext_coords`) form
+    /// The builder of the link parameters (`build_link_ext_coords`) forms
     /// `g_j = −X_tᵀ·du/dθ_j` and `B_j = X_tᵀ·diag(dW/dθ_j)·X_t` from
     /// `pirls_result.x_transformed`, i.e. in the transformed basis.  When
     /// PIRLS is in `TransformedQs` with no active constraints,
@@ -3140,7 +3034,7 @@ impl<'a> RemlState<'a> {
         let needs_rotation = matches!(
             pirls_result.coordinate_frame,
             pirls::PirlsCoordinateFrame::TransformedQs
-        ) && !self.criterion_leaves_the_original_basis(pirls_result);
+        ) && !self.criterion_leaves_the_original_basis(pirls_result)?;
         if !needs_rotation {
             return Ok(());
         }

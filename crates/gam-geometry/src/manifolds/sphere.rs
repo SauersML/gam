@@ -136,7 +136,7 @@ impl RiemannianManifold for SphereManifold {
         check_len("Sphere tangent", tangent_vec.len(), m)?;
         // `point` need not satisfy ‖p‖ = 1: this is the forward whose reverse
         // mode [`exp_map_vjp`](Self::exp_map_vjp) differentiates, and the
-        // finite-difference pins (`tests/sphere_exp_map_vjp_matches_finite_difference.rs`)
+        // finite-difference pins (`tests/manifolds/geometry.rs`)
         // step `point` off the unit sphere on purpose, so the map must stay
         // smooth in the raw ambient coordinates rather than reject them. With
         // `c = p·v` the tangent component is `ξ = v − c·p` (the orthogonal

@@ -834,10 +834,8 @@ fn certifying_verdict_2954() -> (
         "fixture precondition: the certificate accepts this point on its verdict: {:?}",
         decision.verdict
     );
-    assert!(
-        CERTIFIED_GRADIENT_2954 > CLAIM_BAND_2817,
-        "the stop must not come from the claim band"
-    );
+    // The stop must not come from the claim band.
+    const { assert!(CERTIFIED_GRADIENT_2954 > CLAIM_BAND_2817) };
     (config, evidence)
 }
 

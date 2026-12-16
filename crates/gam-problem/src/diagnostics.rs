@@ -435,44 +435,6 @@ pub(crate) fn expected_calibration_error_from_predictions(
         .sum())
 }
 
-/// Gaussian negative log predictive density, allowing either one shared
-/// standard deviation or one per observation.
-pub fn gaussian_log_loss_from_predictions(
-    observed: &[f64],
-    predicted_mean: &[f64],
-    sigma: &[f64],
-) -> Result<f64, String> {
-    validate_metric_inputs("gaussian_log_loss", observed, predicted_mean)?;
-    if sigma.len() != 1 && sigma.len() != observed.len() {
-        return Err(format!(
-            "gaussian_log_loss: sigma length must be 1 or {}; got {}",
-            observed.len(),
-            sigma.len()
-        ));
-    }
-    let shared_sigma = sigma.len() == 1;
-    let mut total = 0.0_f64;
-    for (index, (&y, &mean)) in observed.iter().zip(predicted_mean).enumerate() {
-        let scale = if shared_sigma { sigma[0] } else { sigma[index] };
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(format!(
-                "gaussian_log_loss: sigma[{}] must be finite and positive; got {scale}",
-                if shared_sigma { 0 } else { index }
-            ));
-        }
-        let standardized_residual = (y - mean) / scale;
-        total += 0.5 * std::f64::consts::TAU.ln()
-            + scale.ln()
-            + 0.5 * standardized_residual * standardized_residual;
-    }
-    let loss = total / observed.len() as f64;
-    if loss.is_finite() {
-        Ok(loss)
-    } else {
-        Err("gaussian_log_loss: result is not representable in f64".to_string())
-    }
-}
-
 /// The package's standard classification diagnostic panel. Nagelkerke's
 /// `R²` is taken against an intercept-only null model with mean `null_mean`;
 /// `None` uses the prevalence of the scored labels. Held-out scoring passes
@@ -748,11 +710,6 @@ mod tests {
             nagelkerke_r_squared_from_predictions(&[0.0, 1.0], &[1.0, 1.0], 0.5).unwrap(),
             None
         );
-        let tiny = 1.0e-13_f64;
-        assert_eq!(
-            gaussian_log_loss_from_predictions(&[2.0], &[2.0], &[tiny]).unwrap(),
-            0.5 * std::f64::consts::TAU.ln() + tiny.ln()
-        );
     }
 
     #[test]
@@ -787,17 +744,5 @@ mod tests {
             nagelkerke_r_squared_from_predictions(&observed, &predicted, 1.0).unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn gaussian_log_loss_matches_closed_form_and_rejects_invalid_sigma() {
-        let observed = [1.0, 2.0, 3.0, 4.0];
-        let predicted = observed;
-        let sigma = [1.5];
-        let got = gaussian_log_loss_from_predictions(&observed, &predicted, &sigma).unwrap();
-        let expected = 0.5 * (std::f64::consts::TAU * 1.5 * 1.5).ln();
-        assert!((got - expected).abs() < 1.0e-12);
-        assert!(gaussian_log_loss_from_predictions(&observed, &predicted, &[1.0, 2.0]).is_err());
-        assert!(gaussian_log_loss_from_predictions(&observed, &predicted, &[0.0]).is_err());
     }
 }

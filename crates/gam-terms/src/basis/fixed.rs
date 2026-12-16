@@ -159,7 +159,7 @@ impl FixedBasis {
                 domain.1 - domain.0,
                 *penalty_order,
             ),
-            Self::CubicRegression(basis) => Ok(basis.penalty()),
+            Self::CubicRegression(basis) => basis.penalty(),
             Self::Tensor(_) => crate::bail_invalid_basis!(
                 "a tensor product has one penalty for each axis; take the penalty of a margin"
             ),
@@ -228,7 +228,7 @@ impl FixedBasis {
                 periodic_bspline_derivative_nd(points, *domain, *degree, *functions, order)
             }
             Self::CubicRegression(basis) => {
-                Ok(basis.partials(points.column(0), order).insert_axis(Axis(2)))
+                Ok(basis.partials(points.column(0), order)?.insert_axis(Axis(2)))
             }
             Self::Tensor(margins) => {
                 let dim = margins.len();

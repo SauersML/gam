@@ -1,8 +1,6 @@
 //! End-to-end regression for #1765 at the real smooth-spline pipeline layer.
 //!
-//! The top-level `gam` crate cannot build in this environment (a `build.rs`
-//! author tripwire), so the issue's `fit_from_formula` path is exercised here
-//! in `gam-models`, which builds standalone. This drives a low-noise additive
+//! This drives a low-noise additive
 //! `smooth(x1)+smooth(x2)+smooth(x3)` Gaussian fit through REML and asserts the
 //! 95% OBSERVATION interval covers fresh held-out responses at the nominal rate.
 //!

@@ -45,8 +45,8 @@ pub(super) struct SurvivalFitSearch<'a> {
     kappa_options: &'a SpatialLengthScaleOptimizationOptions,
     /// Where the next solve starts each block.
     hints: RefCell<ThetaHints>,
-    /// Whether `hints` or the outer cache already hold a better start than the rigid
-    /// pilot at ρ = 0: a re-solve, a usable cached ρ, or a converged solve.
+    /// Whether `hints` already hold a better start than the rigid pilot at ρ = 0: a
+    /// re-solve or a converged solve.
     pilot_is_moot: Cell<bool>,
     /// What the last refused outer evaluation proves about arming.
     refusal_evidence: RefCell<Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>>,
@@ -61,19 +61,7 @@ impl<'a> SurvivalFitSearch<'a> {
         re_solve_hints: Option<ThetaHints>,
         start: [Array1<f64>; 3],
     ) -> Self {
-        // The outer optimizer's own validity rule: a cached entry it would refuse is
-        // no seed, and skipping the pilot for it would leave the search without one.
-        let cached = options
-            .cache_session
-            .as_ref()
-            .and_then(|session| session.load())
-            .is_some_and(|entry| {
-                gam_solve::rho_optimizer::cache_entry_would_help_outer(
-                    &entry,
-                    problem.setup.rho_dim(),
-                )
-            });
-        let pilot_is_moot = Cell::new(cached || re_solve_hints.is_some());
+        let pilot_is_moot = Cell::new(re_solve_hints.is_some());
         let mut hints = re_solve_hints.unwrap_or_default();
         let seeded = seed_uncarried_blocks(&mut hints, start);
         log::debug!(

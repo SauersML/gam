@@ -11,8 +11,8 @@ repository = "https://github.com/SauersML/gam"
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 serde_json = "1.0.149"
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [dependencies]
 faer = "0.24.4"

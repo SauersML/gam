@@ -13,7 +13,7 @@ fn tight_face(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
 ) -> Result<Option<ActiveLinearConstraintBlock>, CustomFamilyError> {
-    let face = gam_solve::active_set::ConstraintSetReducedFace::reduced_face(
+    let rows = gam_solve::active_set::independent_tight_rows(
         constraints,
         beta.view(),
         gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
@@ -21,7 +21,6 @@ fn tight_face(
     .map_err(|error| {
         CustomFamilyError::trial_point(format!("reducing the tight constraint face: {error}"))
     })?;
-    let rows: Vec<usize> = face.representatives.into_iter().map(|row| row.index()).collect();
     if rows.is_empty() {
         return Ok(None);
     }

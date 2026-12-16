@@ -851,54 +851,6 @@ pub fn spectral_solve_backward_band(
         + nu / theta * root_n * (UNIT_ROUNDOFF + 2.0 * accumulation_growth(rank))
 }
 
-/// η band of a positive semidefinite pseudo-inverse accumulated from `rank`
-/// eigenpairs, `X̂ = fl(Σ_a fl(fl(s_a·v_a)·v_aᵀ))` with every `s_a = fl(1/σ_a) > 0`,
-/// certified against the projector `P̂ = fl(Σ_a v_a·v_aᵀ)`, for eigenvectors
-/// with orthonormality defect `ω ≥ ‖VᵀV − I‖₂` and `eigen_residual_two_norm ≥
-/// ‖H·V − V·Σ̃‖₂`, `Σ̃ = diag(1/s_a)` exactly.
-///
-/// Exactly `H·V·S·Vᵀ − V·Vᵀ = (H·V − V·Σ̃)·S·Vᵀ`: column `c` of it is
-/// `R_e·y_c`, `y_c = S·Vᵀe_c`, and the exact `X = V·S·Vᵀ` has column
-/// `V·y_c`, so `‖y_c‖₂ ≤ ‖X e_c‖₂/√(1 − ω) ≤ √n‖X‖_max/√(1 − ω)`. The
-/// accumulation errors, by weighted Cauchy–Schwarz on the positive `s_a`, are
-/// `|F_X| ≤ γ_{rank+3}·√(X_rr X_cc) ≤ γ_{rank+3}·‖X‖_max` (so also
-/// `‖X‖_max ≤ ‖X̂‖_max/(1 − γ_{rank+3})`) and `|F_P| ≤ γ_rank·√(P_rr P_cc) ≤
-/// γ_rank·(1 + ω)`, and `‖P̂‖_max ≥ trace(P)/n − γ_rank(1 + ω) ≥
-/// rank·(1 − ω)/n − γ_rank(1 + ω)`. Against the certificate's denominator the
-/// three parts are at most `‖R_e‖₂/(√(1 − ω)·(1 − γ_{rank+3})·√n‖H‖_max)`,
-/// `γ_{rank+3}/(1 − γ_{rank+3})` and `γ_rank(1 + ω)/‖P̂‖_max`'s lower bound.
-/// The residual's formation adds `γ_{n+1}`.
-pub fn psd_pseudo_inverse_backward_band(
-    dimension: usize,
-    rank: usize,
-    matrix_max_abs: f64,
-    eigen_residual_two_norm: f64,
-    orthonormality_defect: f64,
-) -> f64 {
-    if rank == 0 {
-        // Nothing accumulated: `X̂ = P̂ = 0` exactly.
-        return residual_formation_band(dimension);
-    }
-    if !(matrix_max_abs > 0.0)
-        || !eigen_residual_two_norm.is_finite()
-        || !(orthonormality_defect >= 0.0 && orthonormality_defect < 1.0)
-    {
-        return f64::INFINITY;
-    }
-    let n = dimension as f64;
-    let accumulation = accumulation_growth(rank + 3);
-    let projector_error = accumulation_growth(rank) * (1.0 + orthonormality_defect);
-    let projector_floor = rank as f64 * (1.0 - orthonormality_defect) / n - projector_error;
-    if !(accumulation < 1.0) || !(projector_floor > 0.0) {
-        return f64::INFINITY;
-    }
-    residual_formation_band(dimension)
-        + eigen_residual_two_norm
-            / ((1.0 - orthonormality_defect).sqrt() * (1.0 - accumulation) * n.sqrt() * matrix_max_abs)
-        + accumulation / (1.0 - accumulation)
-        + projector_error / projector_floor
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,7 +942,7 @@ mod tests {
     /// zero eigen-residual, grow with a measured one, and refuse a basis that is
     /// not near-orthonormal.
     #[test]
-    fn spectral_and_pseudo_inverse_bands_charge_the_measured_residual_4038() {
+    fn the_spectral_band_charges_the_measured_residual_4038() {
         let (dimension, rank) = (30, 12);
         let omega = orthonormality_defect_bound(0.0, dimension, rank);
         let spectral = spectral_solve_backward_band(dimension, rank, 2.0, 0.0, omega);
@@ -999,15 +951,6 @@ mod tests {
         assert!(spectral_residual > spectral + 1.0e-6 / (2.0 * (dimension as f64).sqrt() * 2.0));
         assert!(spectral_solve_backward_band(dimension, rank, 2.0, 0.0, 1.0).is_infinite());
         assert!(spectral_solve_backward_band(dimension, rank, 0.0, 0.0, omega).is_infinite());
-
-        let pseudo = psd_pseudo_inverse_backward_band(dimension, rank, 2.0, 0.0, omega);
-        assert!(pseudo.is_finite() && pseudo < 1.0e-12);
-        assert!(psd_pseudo_inverse_backward_band(dimension, rank, 2.0, 1.0e-6, omega) > pseudo);
-        assert!(psd_pseudo_inverse_backward_band(dimension, rank, 2.0, 0.0, 1.0).is_infinite());
-        assert_eq!(
-            psd_pseudo_inverse_backward_band(dimension, 0, 2.0, f64::NAN, f64::NAN),
-            accumulation_growth(dimension + 1)
-        );
     }
 
     /// The composed trace is `λ·Σ r·x̂`, and its band covers the error of a
@@ -1162,7 +1105,7 @@ mod tests {
         assert_eq!(UNIT_ROUNDOFF * 2.0, f64::EPSILON);
         // 1.0 + u rounds to 1.0 (ties-to-even), 1.0 + 2u does not.
         assert_eq!(1.0_f64 + UNIT_ROUNDOFF, 1.0);
-        assert!(1.0_f64 + 2.0 * UNIT_ROUNDOFF > 1.0);
+        assert_ne!(1.0_f64 + 2.0 * UNIT_ROUNDOFF, 1.0);
     }
 
     #[test]

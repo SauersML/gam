@@ -56,7 +56,8 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
     /// Priming a cache the mode never reads is pure wasted O(n) work, so under-
     /// priming is always safe: every cache is a lazy `get_or_compute`, so a
     /// later consumer (if any) still builds it on demand — just without the
-    /// top-level-rayon fan-out this hook would have given it.
+    /// top-level-rayon fan-out this hook would have given it. The default is for a
+    /// workspace with no directional caches: it primes nothing in any mode.
     fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
         match eval_mode {
             EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {

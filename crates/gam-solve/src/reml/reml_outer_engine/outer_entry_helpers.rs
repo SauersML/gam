@@ -150,9 +150,10 @@ impl RemlLamlResult {
 /// motion of the stationarity operator's difference from it
 /// (`HessianDerivativeProvider::mode_response_rhs_correction`), which that hook's contract omits
 /// exactly when the difference is constant. Where the difference moves without its derivatives the
-/// record says so ([`CompletionShare::NotSupplied`]). The quartic share is not priced. Grading the
-/// softest eigenpair alone describes one direction: a stiffer direction with a much larger `t₃`,
-/// and mixed third derivatives coupling `v` to stiff directions, also enter the multivariate
+/// record says so ([`CompletionShare::NotSupplied`]). The quartic share is not priced: the verdict
+/// refuses on the cubic share and the rounding band, which is sufficient for invalidity. Grading
+/// the softest eigenpair alone describes one direction: a stiffer direction with a much larger
+/// `t₃`, and mixed third derivatives coupling `v` to stiff directions, also enter the multivariate
 /// correction. Every quantity is un-scaled by the operator's uniform curvature scale, and the share
 /// is invariant to rescaling `v`, so the record describes the objective.
 #[derive(Clone, Debug)]
@@ -171,8 +172,6 @@ pub struct InnerModeFold {
     pub third_derivative: Option<f64>,
     /// The cubic share `5t₃²/(24σ³)` of the Laplace series' leading correction, priced with `t₃`.
     pub cubic_correction: Option<f64>,
-    /// The quartic share `|t₄|/(8σ²)` of the leading correction.
-    pub quartic_correction: QuarticShare,
     /// Whether `t₃` carries the stationarity difference's motion, priced with `t₃`.
     pub completion: Option<CompletionShare>,
 }
@@ -186,15 +185,6 @@ pub enum CompletionShare {
     /// The difference moves but the provider supplies no derivative of it, so `t₃` is the
     /// log-determinant operator's share alone.
     NotSupplied,
-}
-
-/// Whether the quartic share of a fold verdict's leading correction was priced (gam#2765).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuarticShare {
-    /// Not priced by design: the verdict refuses on the cubic share and the rounding band, which is
-    /// sufficient for invalidity, and pricing `t₄` would add a second directional pass to every
-    /// healthy evaluation with no provider declaring that hook.
-    NotPriced,
 }
 
 impl InnerModeFold {
@@ -378,8 +368,6 @@ pub(crate) fn profiled_gaussian_residual_dof(
 /// its own rounding ([`crate::estimate::smooth_floor_dp`]), and `ν = n − M_p` is the
 /// residual degrees of freedom the scale is estimated from.
 pub(crate) struct ProfiledGaussianScale {
-    /// `D_p` before the floor, which the ρ audit reports beside the floored value.
-    pub(crate) raw_deviance: f64,
     /// The floored `D_p` and the floor's first and second derivatives in the raw deviance.
     pub(crate) deviance: f64,
     pub(crate) deviance_gradient: f64,
@@ -409,7 +397,6 @@ pub(crate) fn profiled_gaussian_scale(
         crate::estimate::smooth_floor_dp(raw_deviance, deviance_floor_scale);
     let residual_dof = profiled_gaussian_residual_dof(n_observations, nullspace_dim)?;
     Ok(ProfiledGaussianScale {
-        raw_deviance,
         deviance,
         deviance_gradient,
         deviance_curvature,
@@ -1440,9 +1427,6 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     }
     fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
         self.0.outer_hessian_derivative_kernel()
-    }
-    fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        self.0.family_outer_hessian_operator()
     }
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
         self.0.scalar_glm_ingredients()

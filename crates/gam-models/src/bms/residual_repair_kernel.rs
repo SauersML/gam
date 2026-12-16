@@ -1968,7 +1968,6 @@ mod row_covariance_cache_tests {
     //! and the cached kernel must agree with itself at every pool width.
 
     use super::super::conditional_score_covariance::{ConditionalScoreCovariance, ScoreCovarianceField};
-    use super::super::hessian_paths::{new_cell_moment_cache_stats, new_cell_moment_lru_cache};
     use super::super::residual_repair::ResidualRepairGeometry;
     use super::*;
     use crate::row_kernel::{build_row_kernel_cache, row_kernel_gradient};
@@ -2050,8 +2049,6 @@ mod row_covariance_cache_tests {
             score_warp: None,
             link_dev: None,
             policy: policy.clone(),
-            cell_moment_lru: new_cell_moment_lru_cache(&policy),
-            cell_moment_cache_stats: new_cell_moment_cache_stats(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };

@@ -77,6 +77,17 @@ fn stopped_run_checkpoint(
     }
 }
 
+/// Let a trust-region run's result carry the refusals after its last accepted step.
+fn with_refused_trials(
+    outcome: Result<OuterResult, EstimationError>,
+    ledger: &AcceptedStepLedger,
+) -> Result<OuterResult, EstimationError> {
+    outcome.map(|mut result| {
+        result.refused_trials = ledger.refused_since_accepted();
+        result
+    })
+}
+
 /// The domain-wall evidence the cost-stall guard published with its incumbent
 /// (#3400) when that incumbent is the point `at` a run stopped on, else zero: the
 /// evidence says the domain ends within an unresolvable step of the incumbent, and
@@ -348,10 +359,7 @@ pub(crate) fn reactive_arrival_postcondition(
 
 /// A transferred dense outer Hessian is eligible as a BFGS seed only when the
 /// current objective itself declares analytic second-order geometry. Shape and
-/// finiteness are necessary but cannot establish provenance: without this gate,
-/// a persistent checkpoint can inject curvature produced by an older objective
-/// implementation (including the deleted SAE finite-difference path) into a
-/// current Hessian-unavailable solve (#2253).
+/// finiteness are necessary but cannot establish provenance (#2253).
 pub(crate) fn eligible_transferred_outer_hessian<'a>(
     hessian: Option<&'a Array2<f64>>,
     declared: DeclaredHessianForm,
@@ -1162,7 +1170,7 @@ pub(crate) fn run_outer_with_plan(
                     // resumes from the geometry the previous attempt
                     // already learned instead of redoing the trust-radius
                     // adaptation from the configured initial radius.
-                    match report.status {
+                    let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
                             let mut result =
@@ -1272,7 +1280,8 @@ pub(crate) fn run_outer_with_plan(
                                 "matrix-free TR solver failed with status={:?}", report.status
                             )))
                         }
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 } else {
                     let hessian_source = the_plan.hessian_source;
                     let (lo, hi) = &bounds_template;
@@ -1430,7 +1439,7 @@ pub(crate) fn run_outer_with_plan(
                     if matches!(hessian_source, HessianSource::Analytic) {
                         optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                     }
-                    match optimizer.run() {
+                    let outcome = match optimizer.run() {
                         Ok(sol) => {
                             // #3279 — opt's ARC ends on a trial whose projected gradient
                             // clears its tolerance before that trial meets the ratio test,
@@ -1637,7 +1646,8 @@ pub(crate) fn run_outer_with_plan(
                         Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
                             "Arc solver failed: {e:?}"
                         ))),
-                    }
+                    };
+                    with_refused_trials(outcome, &accepted_steps)
                 }
             }
             Solver::Bfgs => {
@@ -1864,22 +1874,15 @@ pub(crate) fn run_outer_with_plan(
                         .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
                     let mut installed_initial_metric = false;
                     if is_warm_seed {
-                        // Prefer the converged outer curvature transferred from
-                        // the prior structurally-matching fit (`H(θ̂)_parent`):
-                        // its inverse is the ideal BFGS iter-0 metric, making the
-                        // first outer direction a quasi-Newton step `d = -H⁻¹g₀`
-                        // rather than the unscaled `-g₀`. Across LOSO folds the
-                        // curvature differs by one held-out row, so the parent's
-                        // anisotropic Hessian is a far better local model than the
-                        // single-magnitude scalar — it eliminates most of the
-                        // StrongWolfe bracketing whose every probe is a full inner
-                        // joint-Newton re-solve. Only an exact certified SPD
-                        // transferred Hessian can seed this metric; an indefinite
-                        // or singular parent curvature is rejected without
-                        // perturbing it and the scalar metric is selected. Either
-                        // way the converged
-                        // optimum is unchanged: BFGS reaches ∇V=0 under any SPD
-                        // initial metric, and the gradient/KKT tests are identical.
+                        // Prefer the outer curvature transferred from the
+                        // sampled pilot: its inverse makes the first outer
+                        // direction the quasi-Newton step `d = -H⁻¹g₀` rather
+                        // than the unscaled `-g₀`. Only an exact SPD Hessian
+                        // can seed the metric; an indefinite or singular one is
+                        // rejected without perturbing it and the scalar metric
+                        // is selected. Either way the converged optimum is
+                        // unchanged: BFGS reaches ∇V=0 under any SPD initial
+                        // metric, and the gradient/KKT tests are identical.
                         let dense_metric = eligible_transferred_outer_hessian(
                             config.warm_start_outer_hessian.as_ref(),
                             cap.hessian,

@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_sha }}
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
@@ -172,8 +172,8 @@ jobs:
             --manifest-path crates/gam-pyffi/Cargo.toml
             -i ${{ needs.gate.outputs.linux_interpreters }}
           manylinux: 2014
-          # The container mounts the workspace under another uid, so git refuses the
-          # root build.rs's `git log` unless the tree is marked safe.
+          # The container mounts the workspace under another uid, so git refuses to
+          # name the commit being built unless the tree is marked safe.
           before-script-linux: |
             git config --global --add safe.directory '*'
             source .github/scripts/release-cache.sh
@@ -209,7 +209,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_sha }}
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
@@ -271,7 +271,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_sha }}
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
@@ -350,7 +350,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_sha }}
-          fetch-depth: 0 # #1458: full history so build.rs author gate resolves real last editor, not HEAD
+          fetch-depth: 0 # gamfit's version counts commits
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'

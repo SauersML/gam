@@ -2987,10 +2987,14 @@ fn scadmcp_frozen_diag_and_log_det_are_the_psd_majorizer() {
         let mut expected = 0.0;
         for i in 0..n_eff {
             assert!(majorizer[i] >= 0.0, "{variant:?}: B must be PSD");
-            assert!(
-                majorizer[i] >= exact[i],
-                "{variant:?}: B must dominate the exact Hessian"
-            );
+            // It leaves out the concave constant of the taper and nothing else.
+            let radius = t[i].hypot(1.0e-4);
+            let (start, constant) = match variant {
+                PenaltyConcavity::Mcp => (0.0, 1.0 / gamma),
+                PenaltyConcavity::Scad => (0.5, 1.0 / (gamma - 1.0)),
+            };
+            let taper = if radius > start && radius <= 0.5 * gamma { constant } else { 0.0 };
+            assert_abs_diff_eq!(majorizer[i] - exact[i], taper, epsilon = 1e-12);
             e[i] = 1.0;
             op.matvec(e.view(), column.view_mut());
             e[i] = 0.0;

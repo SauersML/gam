@@ -1,7 +1,7 @@
 """``gamfit.compare_models`` reports the scores that each model's own summary reports.
 
 The REML score of a fit carries a normalizer for the null space of its penalty,
-``-0.5 * null_dim * ln(2*pi) + 0.5 * null_space_logdet``. The comparison table once added it
+``0.5 * null_dim * ln(2*pi) - 0.5 * null_space_logdet``. The comparison table once added it
 where the summary did not, so the two disagreed about the same fit.
 """
 from __future__ import annotations
@@ -41,18 +41,15 @@ def _compare_scores() -> dict[str, float]:
 
 def test_compare_models_precondition_normalizer_is_resolvable() -> None:
     # Establish the precondition that keeps the consistency test below non-vacuous.
-    # Each fit's comparable score carries the Tierney-Kadane normalizer
-    # -0.5 * null_dim * ln(2*pi) + 0.5 * null_space_logdet, and that normalizer lies
-    # outside the tolerance the paths must agree to, so a path that skipped it would
-    # disagree. This used to require different null dimensions (poly 0, smooth >= 1).
-    # Since 192b2c1ae1 both fits publish null_dim 1, and the normalizer itself, not a
-    # null-dimension gap, is what distinguishes the paths.
+    # Each fit's comparable score carries a normalizer over its penalty null space
+    # that lies outside the tolerance the paths must agree to, so a path that skipped
+    # it would disagree. Both fits leave one direction unpenalized, so the normalizer
+    # itself, not a null-dimension gap, is what distinguishes the paths. That
+    # direction is the intercept, whose curvature is the row count.
     for model in _fit_pair():
         summary = model.summary()
-        normalizer = (
-            -0.5 * summary.null_dim * math.log(2.0 * math.pi)
-            + 0.5 * summary.null_space_logdet
-        )
+        assert summary.null_dim == 1
+        normalizer = 0.5 * math.log(2.0 * math.pi * summary.scale)
         assert summary.reml_score - summary.raw_reml_score == pytest.approx(
             normalizer, rel=SCORE_REL
         )

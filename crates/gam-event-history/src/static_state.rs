@@ -13,9 +13,9 @@
 //!   integrals, each resolved on a grid placed from its own prefix, with the
 //!   prior's absolute mass intact.
 
-use crate::chain::{Grid, SplitDensity, log_standard_prior, log_sum_exp};
+use crate::chain::{Grid, SplitDensity, log_standard_prior, log_sum_exp, precision_factor};
 use crate::cohort::EventHistoryError;
-use crate::marginal::{ForwardPass, NodeLikelihood, Spell, SubjectInputs, centred_baseline, condition, node_likelihood};
+use crate::marginal::{FilteredNode, Spell, SubjectInputs, centred_baseline, condition};
 use crate::scalar::{add_real, div, exp, ln, sqrt};
 use gam_linalg::roundoff::accumulation_growth;
 use gam_math::nested_dual::{JET_ORDER_CAP, JetField};
@@ -37,48 +37,41 @@ pub(crate) fn is_static<S: JetField>(rates: &[S]) -> bool {
     !rates.is_empty() && rates.iter().all(|r| r.value() == 0.0)
 }
 
-pub(crate) fn filter<S: JetField>(inputs: &SubjectInputs<'_, S>, initial: Option<(&Grid<S>, &[S], &SplitDensity<S>)>,
-    compensated: &[bool]) -> Result<ForwardPass<S>, EventHistoryError> {
-    Ok(conditioned(inputs, initial, compensated, false)?.0)
-}
-
-/// [`filter`] together with the likelihood each node was conditioned on, every
-/// one on the pass's single grid; `derivatives` keeps their scores and
-/// curvatures too, for a caller that differentiates the pass.
-pub(crate) fn conditioned<S: JetField>(inputs: &SubjectInputs<'_, S>,
-    initial: Option<(&Grid<S>, &[S], &SplitDensity<S>)>, compensated: &[bool], derivatives: bool)
-    -> Result<(ForwardPass<S>, Vec<NodeLikelihood<S>>), EventHistoryError> {
-    let like = &inputs.eta0[0];
-    let marks = inputs.nodes.counts.ncols();
-    let atoms = inputs.rates.len();
-    let (grid, mut log_density) = match initial {
-        Some((grid, log_density, _)) => (grid.clone(), log_density.to_vec()),
+/// The static case of [`crate::marginal::forward_filter`]: every node is
+/// conditioned on the one grid the pass starts with.
+pub(crate) fn filter<S: JetField>(
+    inputs: &SubjectInputs<'_, S>,
+    initial: Option<&FilteredNode<S>>,
+    compensated: &[bool],
+    derivatives: bool,
+    visit: &mut dyn FnMut(&Arc<FilteredNode<S>>),
+) -> Result<(), EventHistoryError> {
+    let (grid, mut log_predicted) = match initial {
+        Some(from) => (Arc::clone(&from.grid), from.log_alpha.clone()),
         None => {
             let grid = posterior_grid(inputs, compensated)?;
-            let log_density = log_standard_prior(&grid, like);
-            (grid, log_density)
+            let log_prior = log_standard_prior(&grid, &inputs.eta0[0]);
+            (Arc::new(grid), log_prior)
         }
     };
-    let grid = Arc::new(grid);
-    let mut pass = ForwardPass { grids: Vec::new(), log_alpha: Vec::new(), log_predicted: Vec::new(),
-        log_normalisers: Vec::new(), densities: Vec::new() };
-    let mut likelihoods = Vec::with_capacity(inputs.nodes.len());
     for n in 0..inputs.nodes.len() {
-        let likelihood = node_likelihood(&grid, &inputs.eta0[n * marks..(n + 1) * marks],
-            inputs.loadings, &inputs.nodes.counts.row(n).to_vec(), &inputs.nodes.exposure_row(n),
-            Some(compensated), inputs.log_normaliser.map(|m| &m[n * marks..(n + 1) * marks]), marks, atoms,
-            derivatives);
-        let updated = condition(&grid, &log_density, &likelihood.ell, likelihood.shift, "static frailty")?;
-        pass.log_predicted.push(log_density);
-        pass.grids.push(Arc::clone(&grid));
-        pass.log_normalisers.push(add_real(&updated.log_normaliser, likelihood.shift));
-        pass.log_alpha.push(updated.log_alpha.clone());
-        // No gap moves a static frailty, so no kernel ever reads a split.
-        pass.densities.push(SplitDensity::whole(&updated.log_alpha));
-        likelihoods.push(likelihood);
-        log_density = updated.log_alpha;
+        let likelihood = inputs.node_likelihood(&grid, n, compensated, derivatives);
+        let state = condition(&grid, &log_predicted, &likelihood.ell, likelihood.shift, "static frailty")?;
+        let next = state.log_alpha.clone();
+        visit(&Arc::new(FilteredNode {
+            grid: Arc::clone(&grid),
+            transitions: Vec::new(),
+            log_predicted,
+            // No gap moves a static frailty, so no kernel ever reads a split.
+            density: SplitDensity::whole(&state.log_alpha),
+            log_alpha: state.log_alpha,
+            alpha: state.alpha,
+            log_normaliser: state.log_normaliser,
+            likelihood,
+        }));
+        log_predicted = next;
     }
-    Ok((pass, likelihoods))
+    Ok(())
 }
 
 /// The spells of a static factor's follow-up (see [`crate::marginal::spells`]).
@@ -103,7 +96,17 @@ pub(crate) fn spells(inputs: &SubjectInputs<'_, f64>, compensated: &[bool]) -> R
         log_survival_roundoff: before.1 + opened.1 + f64::EPSILON * (before.0.abs() + opened.0.abs()),
         intensities,
     };
+    // A reading's own density enters no survival: the spell's integrals close before
+    // it and open again after it.
+    let mut read = (0.0, 0.0);
     for n in 0..nodes.len() {
+        if nodes.only_reads(n) {
+            let before = statistics.log_integral(inputs)?;
+            statistics.push(inputs, compensated, n);
+            let after = statistics.log_integral(inputs)?;
+            read = (read.0 + after.0 - before.0, read.1 + after.1 + before.1);
+            continue;
+        }
         if !nodes.is_event(n) {
             statistics.push(inputs, compensated, n);
             open = true;
@@ -116,12 +119,14 @@ pub(crate) fn spells(inputs: &SubjectInputs<'_, f64>, compensated: &[bool]) -> R
                 inputs.log_normaliser.map(|m| &m[n * marks + d]));
             intensities.push((base + statistics.with_event(inputs, d).log_integral(inputs)?.0 - before.0).exp());
         }
-        spells.push(spell(n, before, opened, Some(intensities)));
+        spells.push(spell(n, before, (opened.0 + read.0, opened.1 + read.1), Some(intensities)));
         statistics.push(inputs, compensated, n);
         opened = statistics.log_integral(inputs)?;
+        read = (0.0, 0.0);
         open = false;
     }
     if open {
+        let opened = (opened.0 + read.0, opened.1 + read.1);
         spells.push(spell(nodes.len() - 1, statistics.log_integral(inputs)?, opened, None));
     }
     Ok(spells)
@@ -155,15 +160,19 @@ fn solve<S: JetField>(matrix: &[S], rhs: &[S]) -> Result<Vec<S>, EventHistoryErr
     Ok(out)
 }
 
-/// What a static factor's likelihood over a run of nodes depends on the state
-/// through. Up to a constant, `ln L(z) = linear · z − Σ_d exp(log_hazard_d +
-/// a_d · z)`, with `linear = Σ_n Σ_d y_{nd} a_d` and `log_hazard_d` the log of
+/// What a static factor's prior and likelihood over a run of nodes depend on the
+/// state through. Up to a constant, `ln φ L(z) = linear · z − ½ zᵀ precision z −
+/// Σ_d exp(log_hazard_d + a_d · z)`. An event of mark `d` adds `a_d` to `linear`, a
+/// reading `−½ (r − b · z)²` adds `r b` to it and `b bᵀ` to `precision`, which
+/// starts as the prior's identity, and `log_hazard_d` is the log of
 /// `Σ_n w_{nd} exp(η⁰_{nd} − log M_{nd})` over the nodes where mark `d` is
-/// compensated and exposed. The constant `Σ y (η⁰ − log M)` moves no grid and
-/// cancels from every ratio of integrals over the same events.
+/// compensated and exposed. The constant moves no grid and cancels from every ratio
+/// of integrals over the same events and readings.
 #[derive(Clone)]
 struct Statistics<S> {
     linear: Vec<S>,
+    /// Row-major, atoms by atoms.
+    precision: Vec<S>,
     log_hazards: Vec<Option<S>>,
 }
 
@@ -180,8 +189,27 @@ fn hazard_term<S: JetField>(inputs: &SubjectInputs<'_, S>, compensated: &[bool],
 impl<S: JetField> Statistics<S> {
     /// No nodes: the prior alone.
     fn empty(inputs: &SubjectInputs<'_, S>) -> Self {
-        let zero = inputs.eta0[0].constant_like(0.0);
-        Statistics { linear: vec![zero; inputs.rates.len()], log_hazards: vec![None; inputs.nodes.counts.ncols()] }
+        let atoms = inputs.rates.len();
+        let entry = |at: usize| inputs.eta0[0].constant_like(if at % (atoms + 1) == 0 { 1.0 } else { 0.0 });
+        Statistics {
+            linear: vec![inputs.eta0[0].constant_like(0.0); atoms],
+            precision: (0..atoms * atoms).map(entry).collect(),
+            log_hazards: vec![None; inputs.nodes.counts.ncols()],
+        }
+    }
+
+    /// Append the readings of node `n`.
+    fn read(&mut self, inputs: &SubjectInputs<'_, S>, n: usize) {
+        let atoms = inputs.rates.len();
+        let Some(readings) = inputs.readings_at(n) else { return };
+        for (residual, b) in readings.residuals.iter().zip(readings.loadings.chunks_exact(atoms)) {
+            for k in 0..atoms {
+                self.linear[k] = self.linear[k].add(&residual.mul(&b[k]));
+                for j in 0..atoms {
+                    self.precision[k * atoms + j] = self.precision[k * atoms + j].add(&b[k].mul(&b[j]));
+                }
+            }
+        }
     }
 
     /// Every node of the history at once.
@@ -201,12 +229,14 @@ impl<S: JetField> Statistics<S> {
                 statistics.log_hazards[d] = Some(log_sum_exp(&terms));
             }
         }
+        (0..inputs.nodes.len()).for_each(|n| statistics.read(inputs, n));
         statistics
     }
 
     /// Append node `n`.
     fn push(&mut self, inputs: &SubjectInputs<'_, S>, compensated: &[bool], n: usize) {
         let atoms = inputs.rates.len();
+        self.read(inputs, n);
         for d in 0..inputs.nodes.counts.ncols() {
             for k in 0..atoms {
                 self.linear[k] = self.linear[k].add(&inputs.loadings[d * atoms + k].scale(inputs.nodes.counts[[n, d]]));
@@ -230,18 +260,26 @@ impl<S: JetField> Statistics<S> {
         out
     }
 
+    /// `(precision z)_k`.
+    fn pull<'a>(&self, k: usize, z: impl Fn(usize) -> &'a S) -> S
+    where
+        S: 'a,
+    {
+        let row = &self.precision[k * self.linear.len()..(k + 1) * self.linear.len()];
+        row.iter().enumerate().fold(row[0].constant_like(0.0), |sum, (j, p)| sum.add(&p.mul(z(j))))
+    }
+
     /// `ln φ L` at `z` up to a constant, with its gradient and its negative
     /// Hessian in `z`, for the loadings `loadings`.
     fn objective(&self, loadings: &[S], z: &[S]) -> (S, Vec<S>, Vec<S>) {
         let atoms = z.len();
-        let zero = z[0].constant_like(0.0);
-        let mut value = zero.clone();
+        let mut value = z[0].constant_like(0.0);
         let mut gradient = self.linear.to_vec();
-        let mut precision = vec![zero; atoms * atoms];
+        let mut precision = self.precision.clone();
         for k in 0..atoms {
-            value = value.add(&self.linear[k].mul(&z[k])).sub(&z[k].mul(&z[k]).scale(0.5));
-            gradient[k] = gradient[k].sub(&z[k]);
-            precision[k * atoms + k] = z[0].constant_like(1.0);
+            let pull = self.pull(k, |j| &z[j]);
+            value = value.add(&self.linear[k].mul(&z[k])).sub(&z[k].mul(&pull).scale(0.5));
+            gradient[k] = gradient[k].sub(&pull);
         }
         for (d, log_hazard) in self.log_hazards.iter().enumerate() {
             if let Some(log_hazard) = log_hazard {
@@ -263,23 +301,25 @@ impl<S: JetField> Statistics<S> {
     /// The rounding floor of every score component at `z`, given the negative
     /// Hessian `precision` there.
     ///
-    /// Component `k` of the score is `linear_k − z_k − Σ_d rate_d a_dk`, a
-    /// product and `marks + 2` terms accumulated in turn, so one reading rounds
-    /// it by `γ_(marks+3)` of its terms' magnitudes. Each `rate_d` is `exp` of
+    /// Component `k` of the score is `linear_k − Σ_j precision_kj z_j − Σ_d rate_d
+    /// a_dk`, a product and `marks + atoms + 1` terms accumulated in turn, so one
+    /// evaluation rounds it by `γ_(marks+atoms+2)` of its terms' magnitudes. Each
+    /// `rate_d` is `exp` of
     /// `log_hazard_d + a_d · z`, `2·atoms` operations whose absolute rounding
     /// `exp` turns into a relative one, plus the `exp` itself. And the point is
     /// held to one representable step in each coordinate, which moves the score
     /// by the precision row times that step. A Newton step from a score read to
     /// this floor lands within it of the mode (the landing point's own rounding
     /// is one more such step), and the score there is read with the same floor
-    /// again, so a converged mode is held to twice one reading's floor.
+    /// again, so a converged mode is held to twice one evaluation's floor.
     fn score_floor(&self, loadings: &[S], z: &[S], precision: &[S]) -> Vec<f64> {
         let atoms = z.len();
-        let summation = accumulation_growth(self.log_hazards.len() + 3);
+        let summation = accumulation_growth(self.log_hazards.len() + atoms + 2);
         let exponent = accumulation_growth(2 * atoms + 1);
         (0..atoms)
             .map(|k| {
-                let mut magnitude = self.linear[k].value().abs() + z[k].value().abs();
+                let mut magnitude = self.linear[k].value().abs()
+                    + (0..atoms).map(|j| (self.precision[k * atoms + j].value() * z[j].value()).abs()).sum::<f64>();
                 let mut rate_rounding = 0.0;
                 for (d, log_hazard) in self.log_hazards.iter().enumerate() {
                     if let Some(log_hazard) = log_hazard {
@@ -324,8 +364,8 @@ impl<S: JetField> Statistics<S> {
 
     /// The mode of `ln φ L`, from `start`, to the score's rounding floor.
     ///
-    /// `ln φ L` is strictly concave (its negative Hessian is the identity plus
-    /// a positive semidefinite sum), so the Newton direction ascends. Each step
+    /// `ln φ L` is strictly concave (its negative Hessian is at least the prior's
+    /// identity), so the Newton direction ascends. Each step
     /// is halved until it strictly raises the objective; the objective takes
     /// finitely many values, so this damped ascent ends, at the latest where
     /// no halving raises it before the halved step stops moving the point:
@@ -379,7 +419,7 @@ impl<S: JetField> Statistics<S> {
         }
     }
 
-    /// The product grid at the mode of `φ L`, scaled by its curvature.
+    /// The product grid at the mode of `φ L`, on the axes of its curvature.
     ///
     /// The mode is searched on the values alone. The coefficient channels then
     /// follow it by the implicit function theorem: from the converged value,
@@ -391,6 +431,7 @@ impl<S: JetField> Statistics<S> {
         let like = &inputs.eta0[0];
         let values = Statistics {
             linear: self.linear.iter().map(JetField::value).collect(),
+            precision: self.precision.iter().map(JetField::value).collect(),
             log_hazards: self.log_hazards.iter().map(|h| h.as_ref().map(JetField::value)).collect(),
         };
         let loadings: Vec<f64> = inputs.loadings.iter().map(JetField::value).collect();
@@ -412,7 +453,7 @@ impl<S: JetField> Statistics<S> {
         Ok(means)
     }
 
-    /// The grid centred at `means`, which must be the mode, with the scales
+    /// The grid centred at `means`, which must be the mode, with the covariance
     /// its curvature gives. The mode is held to the score's rounding floor
     /// ([`Statistics::score_floor`]), the resolution the placement reaches.
     fn grid_at(&self, inputs: &SubjectInputs<'_, S>, means: Vec<S>) -> Result<Grid<S>, EventHistoryError> {
@@ -422,18 +463,11 @@ impl<S: JetField> Statistics<S> {
         if !value.value().is_finite() || self.score_excess(inputs.loadings, &means, &gradient, &precision) > 1.0 {
             return Err(failure("static posterior grid placement has an unresolved score"));
         }
-        let zero = like.constant_like(0.0);
-        let mut scales = Vec::with_capacity(atoms);
-        for k in 0..atoms {
-            let mut unit = vec![zero.clone(); atoms];
-            unit[k] = like.constant_like(1.0);
-            scales.push(sqrt(&solve(&precision, &unit)?[k]));
-        }
-        Ok(Grid::new(inputs.gh, &means, &scales, like))
+        Ok(Grid::new(inputs.gh, means, precision_factor(&precision, atoms), (0..atoms).collect(), like))
     }
 
-    /// `ln ∫ φ(z) exp(linear · z − Σ_d exp(log_hazard_d + a_d · z)) dz`, on the
-    /// grid placed from these statistics, and the roundoff bound of its value
+    /// `ln ∫ (2π)^{−K/2} exp(linear · z − ½ zᵀ precision z − Σ_d exp(log_hazard_d + a_d · z)) dz`
+    /// on the grid placed from these statistics, and the roundoff bound of its value
     /// (Higham, *Accuracy and Stability*, ch. 3), accumulated as it is formed:
     /// - A log term `t_i` is off by at most `ε m_i`, with `m_i` the summed
     ///   magnitudes of the operands and partial results it forms; a rate
@@ -452,9 +486,12 @@ impl<S: JetField> Statistics<S> {
             let mut magnitude = value.value().abs();
             for k in 0..atoms {
                 let z = grid.coordinate(i, k);
-                let (linear, square) = (self.linear[k].mul(z), z.mul(z).scale(0.5));
-                value = add_real(&value.add(&linear).sub(&square), -half_log_tau);
-                magnitude += linear.value().abs() + square.value() + half_log_tau + value.value().abs();
+                let (linear, quadratic) = (self.linear[k].mul(z), z.mul(&self.pull(k, |j| grid.coordinate(i, j))).scale(0.5));
+                value = add_real(&value.add(&linear).sub(&quadratic), -half_log_tau);
+                let pulled: f64 = (0..atoms)
+                    .map(|j| (self.precision[k * atoms + j].value() * grid.coordinate(i, j).value()).abs())
+                    .sum();
+                magnitude += linear.value().abs() + atoms as f64 * (z.value() * pulled).abs() + half_log_tau + value.value().abs();
             }
             for (d, log_hazard) in self.log_hazards.iter().enumerate() {
                 if let Some(log_hazard) = log_hazard {
@@ -521,6 +558,7 @@ mod tests {
     /// The fixture's first `events` events, all of mark 0, followed to `exit`.
     fn history(events: usize, exit: f64) -> SubjectHistory {
         SubjectHistory {
+            readings: Vec::new(),
             id: "2962".to_string(),
             entry: 0.0,
             exit,
@@ -548,6 +586,7 @@ mod tests {
         let loadings: Vec<f64> = marks.iter().map(|m| m.1).collect();
         let gh = GaussHermite::new(order).expect("rule");
         let inputs = SubjectInputs {
+            log_noise: &[],
             nodes: subject,
             eta0: &eta0,
             loadings: &loadings,
@@ -555,7 +594,6 @@ mod tests {
             time_scale: 1.0,
             gh: &gh,
             continuation_gap: 0.0,
-            designs: None,
             log_normaliser: None,
         };
         spells(&inputs, &vec![true; count])
@@ -856,18 +894,20 @@ mod tests {
             exposures: Array2::from_elem((n_nodes, 1), 0.2),
             counts: Array2::from_shape_fn((n_nodes, 1), |(n, _)| events[n]),
             covariate_rows: vec![0; n_nodes],
+            readings: vec![Vec::new(); n_nodes],
         };
         let gh = GaussHermite::new(9).unwrap();
         let eta0: Vec<Jet> = times.iter().map(|t| seed(-0.3 + 0.2 * t, 2)).collect();
         let loadings = [seed(0.8, 0), seed(0.5, 1)];
         let rates = [seed(0.0, 3), seed(0.0, 3)];
         let inputs = SubjectInputs {
+            log_noise: &[],
             nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0, gh: &gh,
-            continuation_gap: 0.0, designs: None, log_normaliser: None,
+            continuation_gap: 0.0, log_normaliser: None,
         };
         let statistics = Statistics::whole(&inputs, &[true]);
         let grid = statistics.place(&inputs).unwrap();
-        let means: Vec<Jet> = grid.axes.iter().map(|axis| axis.mu.clone()).collect();
+        let means = grid.centre.clone();
         let (_, gradient, _) = statistics.objective(inputs.loadings, &means);
         for (k, g) in gradient.iter().enumerate() {
             for (c, channel) in channels(g).iter().enumerate() {
@@ -885,6 +925,7 @@ mod tests {
         let today = statistics.ascend(inputs.loadings, vec![zero; 2]).unwrap();
         let values = Statistics {
             linear: statistics.linear.iter().map(JetField::value).collect(),
+            precision: statistics.precision.iter().map(JetField::value).collect(),
             log_hazards: statistics.log_hazards.iter().map(|h| h.as_ref().map(JetField::value)).collect(),
         };
         let loading_values: Vec<f64> = loadings.iter().map(JetField::value).collect();
@@ -928,7 +969,7 @@ mod tests {
         let mut cohort = EventHistoryCohort {
             mark_names: vec!["event".to_string()], mark_kinds: vec![MarkKind::Recurrent],
             covariate_names: Vec::new(), covariate_levels: Vec::new(), covariates: Array2::zeros((1, 0)),
-            subjects: vec![SubjectHistory { id: "one".to_string(), entry: 0.0, exit: 1.0,
+            subjects: vec![SubjectHistory { readings: Vec::new(), id: "one".to_string(), entry: 0.0, exit: 1.0,
                 events: vec![Event { time: 0.5, mark: 0 }],
                 segments: vec![CovariateSegment { start: 0.0, row: 0 }] }],
         };
@@ -940,11 +981,12 @@ mod tests {
         let loadings = [Bound::exact(1.2), Bound::exact(0.6)];
         let rates = [Bound::exact(0.0), Bound::exact(0.0)];
         let inputs = SubjectInputs {
+            log_noise: &[],
             nodes: subject, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0, gh: &gh,
-            continuation_gap: 0.0, designs: None, log_normaliser: None,
+            continuation_gap: 0.0, log_normaliser: None,
         };
-        let pass = filter(&inputs, None, &[true]).unwrap();
-        let smallest: Vec<f64> = pass.log_alpha.iter().map(|log_alpha| log_alpha.iter()
+        let filtered = crate::marginal::filter_nodes(&inputs, &[true], false).unwrap();
+        let smallest: Vec<f64> = filtered.iter().map(|node| node.log_alpha.iter()
             .map(Bound::rounding)
             .fold(f64::INFINITY, f64::min)).collect();
         eprintln!("{} nodes", smallest.len());

@@ -3,9 +3,7 @@
 //! Items here exist purely to pin production fast paths against a dense,
 //! single-source reference. They are exercised from more than one gamlss test
 //! module (the `dispersion_family` unit tests and the family-level behaviour
-//! tests in `tests.rs`), so they live at the common parent rather than as
-//! `#[cfg(test)]` items dangling off a production `src/` module — which is the
-//! shape `dead_code` cannot see and the build-time ban-scanner rejects.
+//! tests in `tests.rs`), so they live at the common parent.
 
 use gam_math::jet_scalar::JetScalar;
 use gam_problem::InverseLink;
@@ -182,14 +180,8 @@ pub(crate) fn order2_ln_gamma<const K: usize>(
 /// jet (#4252).
 #[inline]
 pub(crate) fn stirling_gap_jet_stack(x: f64) -> [f64; 5] {
-    let derivatives = gam_math::special::stirling_gap_derivative_stack(x, 4);
-    [
-        gam_math::special::stirling_gap(x),
-        derivatives[0],
-        derivatives[1],
-        derivatives[2],
-        derivatives[3],
-    ]
+    let (gap, [first, second, third, fourth, _]) = gam_math::special::stirling_gap_stack(x, 4);
+    [gap, first, second, third, fourth]
 }
 
 /// `[L₁, L₁′, L₁″, L₁‴, L₁⁗]` of `L₁(x) = ln(1 + x) − x` at `x`, with

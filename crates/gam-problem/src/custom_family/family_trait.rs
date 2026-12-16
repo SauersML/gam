@@ -272,7 +272,6 @@ pub trait IndependentOuterSearch<F> {
     fn additional_outer_start_levels(&self) -> Vec<f64>;
 }
 
-
 /// Why a fitted coefficient mode is refused as a mode of its posterior
 /// ([`CustomFamily::coefficient_mode_refusal`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,29 +287,6 @@ pub enum CoefficientModeRefusal {
 
 /// User-defined family contract for multi-block generalized models.
 pub trait CustomFamily {
-    /// Family-owned fingerprint for persistent coefficient warm-starts.
-    ///
-    /// The generic block specs contain design matrices, offsets, penalties,
-    /// and dimensions, but they deliberately do not know the family response
-    /// vector or likelihood-side data stored on `Self`. Reusing β across
-    /// different responses is mathematically unsafe, so persistent block-level
-    /// warm-starts are honoured only for families that provide a fingerprint of
-    /// the data that defines their likelihood. Returning `None` (the default)
-    /// means the family cannot key a record: a fit given a configured
-    /// `BlockwiseFitOptions::persistent_warm_start_store` then REFUSES it with
-    /// `CustomFamilyError::UnsupportedConfiguration` naming the family
-    /// (gam#3002), never a silent cold fit. Outer ρ cache remains available
-    /// independently through `BlockwiseFitOptions::cache_session`.
-    fn persistent_warm_start_fingerprint(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Option<String> {
-        assert_valid_blockspecs(specs, "persistent warm-start fingerprint");
-        assert_valid_options(options, "persistent warm-start fingerprint");
-        None
-    }
-
     /// Evaluate log-likelihood and per-block working quantities at current block predictors.
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String>;
 

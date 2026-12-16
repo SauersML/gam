@@ -1,6 +1,6 @@
 // Child module of `gamlss::tests` (see the `#[path]` declaration there):
 // wiggle-family FD gates, binomial location-scale expected-info and release
-// cells, NB dispersion convergence, and the zz2155 mode-geography probes.
+// cells, and NB dispersion convergence.
 // Split out of tests.rs for the source-file length budget only.
 #![cfg(test)]
 
@@ -595,10 +595,8 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
         y: array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
         weights: array![1.0, 0.8, 1.2, 1.0, 0.7, 1.1],
         link_kind: InverseLink::Standard(StandardLink::Logit),
-        wiggle_knots: knots,
-        wiggle_degree: degree,
+        warp: CentredWarp::new(&knots, degree).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        frozen_warp_design: None,
     };
     let basis = family.wiggle_design(eta.view()).expect("wiggle basis");
     let beta_w = Array1::from_iter((0..basis.ncols()).map(|j| 0.015 * (j as f64 + 1.0)));
@@ -1322,15 +1320,14 @@ pub(crate) fn binomial_mean_wiggle_hessian_operators_match_dense_derivatives() {
 #[test]
 pub(crate) fn binomial_mean_wiggle_planner_keeps_second_order_at_large_n() {
     let n = 50_001usize;
+    let knots = initializewiggle_knots_from_seed(Array1::linspace(-1.0, 1.0, 9).view(), 3, 4)
+        .expect("large-n knots");
     let family = BinomialMeanWiggleFamily {
         y: Array1::zeros(n),
         weights: Array1::ones(n),
         link_kind: InverseLink::Standard(StandardLink::Logit),
-        wiggle_knots: initializewiggle_knots_from_seed(Array1::linspace(-1.0, 1.0, 9).view(), 3, 4)
-            .expect("large-n knots"),
-        wiggle_degree: 3,
+        warp: CentredWarp::new(&knots, 3).expect("warp"),
         policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        frozen_warp_design: None,
     };
     let specs = vec![
         ParameterBlockSpec {
@@ -1466,9 +1463,7 @@ fn nb_dispersion_working_set_stays_bounded_above_optimum_1606() {
 // point (`fit_custom_family_fixed_log_lambdas`, which runs `inner_blockwise_fit`
 // and returns `Err` when the inner solve fails to converge — the same
 // non-convergence the profile-objective evaluator escalates), and must converge
-// and predict finite, strictly positive per-row means. The Python repro
-// (`bug_hunt_nb_location_scale_inner_solve_abort_test`) cannot run under the
-// build.rs author-guard deadlock, so this Rust-level fit stands in for it.
+// and predict finite, strictly positive per-row means.
 #[test]
 fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     use super::super::dispersion_family::{DispersionFamilyKind, DispersionGlmLocationScaleFamily};
@@ -3148,4 +3143,3 @@ pub(crate) fn gaussian_wiggle_joint_hessian_and_directional_derivatives_match_ex
         );
     }
 }
-

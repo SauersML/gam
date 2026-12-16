@@ -804,9 +804,8 @@ fn active_set_reduction_leaves_an_inward_railed_coordinate_free_2454() {
 /// `V(ρ) = A(-q + q²/2)`, `q = exp(ρ★ − ρ)`, has its unique minimum at
 /// `ρ★ = 12`. At the upper rail its clean exponential band has positive
 /// gradient, so descent points inward and the upper rail is provably wrong.
-/// The detector used to be accidentally nested under `Some(H)`, making this
-/// evidence unusable for gradient-only BFGS objectives even though neither the
-/// pencil-constant sign nor its drift band requires curvature.
+/// The evidence must not need a Hessian: a gradient-only BFGS objective can rail
+/// on the wrong side too.
 #[test]
 fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
     const AMPLITUDE: f64 = 1.0e4;
@@ -855,9 +854,10 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         .result
         .wrong_rail_reseed
         .expect("first-order clean-tail evidence must publish an inward pull-back");
+    // The reseed is the lowest state of the walk inward, which may lie past the minimum.
     assert!(
-        reseed[0] < 29.9 && reseed[0] > RHO_STAR,
-        "pull-back should leave the rail inside the informative descent band: {reseed:?}",
+        reseed[0] < 29.9 && cost(&reseed) < 0.1 * cost(&array![RHO_STAR]),
+        "the reseed must leave the rail for a state near the minimum: {reseed:?}",
     );
 
     // Exercise the actual outer optimizer from the published checkpoint. This
@@ -3339,7 +3339,6 @@ fn guard_sample(
         curvature_psd,
     }
 }
-
 
 #[test]
 fn finite_cost_stall_refuses_to_certify_strict_saddle_incumbent_2357() {
@@ -6503,13 +6502,11 @@ fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
     // so the verdict cannot turn on how close the step happened to land.
     const OFFSET: f64 = 0.5;
     const SCALE: f64 = 1.0e6;
-    let (_d, session) = tmp_cache_session("nonconverged-arc-cache");
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(DeclaredHessianForm::Either)
         .with_initial_rho(array![5.0])
-        .with_max_iter(1)
-        .with_cache_session(Arc::clone(&session));
+        .with_max_iter(1);
     let mut obj = problem.build_objective(
         (),
         |_: &mut (), theta: &Array1<f64>| Ok(SCALE * (theta[0] - OFFSET).powi(4)),
@@ -6557,27 +6554,10 @@ mod run_plan_dominated_plateau_2953_tests;
 #[path = "run_plan_ladder_continuation_2980_tests.rs"]
 mod run_plan_ladder_continuation_2980_tests;
 
-fn tmp_cache_session(label: &str) -> (tempfile::TempDir, Arc<CacheSession>) {
-    let dir = tempfile::tempdir().expect("the test environment provides a writable temp dir");
-    let store = gam_runtime::warm_start::WarmStartStore::open(
-        dir.path().to_path_buf(),
-        gam_runtime::warm_start::StoreOptions {
-            size_budget_bytes: 1024 * 1024,
-            ttl: std::time::Duration::from_secs(60),
-        },
-    )
-    .expect("a fresh temp dir opens as an empty warm-start store");
-    let mut fp = gam_runtime::warm_start::Fingerprinter::new();
-    fp.absorb_str(b"outer-test", label);
-    let key = fp.finalize();
-    (dir, Arc::new(CacheSession::open(store, key)))
-}
-
-// The warm-start cache lane: checkpointing objective, iterate payload
-// round-trips, cached-beta binding/seeding, cache-entry classification, and
-// cached-rho resume. Split out for the source-file length budget.
-#[path = "run_plan_warm_start_cache_tests.rs"]
-mod run_plan_warm_start_cache_tests;
+// Warm starts: which start the prior mode and curvature bind to, and when they are
+// installed.
+#[path = "run_plan_warm_start_tests.rs"]
+mod run_plan_warm_start_tests;
 
 // #2334 terminal-coefficient-mode reset, and the #2357/#2155 interior and
 // railed strict-saddle escape. Split out for the source-file length budget.

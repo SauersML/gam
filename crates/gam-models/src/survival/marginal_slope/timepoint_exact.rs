@@ -1,10 +1,11 @@
-//! Exact piecewise-cubic timepoint integrals of the flexible rows: the cached partition of cells,
-//! moment states and fixed partials ([`partition`]), the calibrated survival jets on it
-//! ([`flex_jet`]), and the row's contracted third, fourth and fifth derivatives ([`contracted`]).
+//! The flexible row at its two timepoints.
+//!
+//! - [`partition`]: a timepoint's cells with their moments and fixed partials, or a declared
+//!   law's nodes.
+//! - [`flex_jet`]: the row program over them, and its expansion in the primaries.
 
 use super::*;
 
-mod contracted;
 pub(crate) mod flex_jet;
 #[cfg(test)]
 mod law_node_tests;
