@@ -33,7 +33,6 @@ pub mod basis;
 pub mod chunked_kernel_design;
 pub mod construction;
 pub mod decoders;
-pub mod dictionary;
 pub mod fit_notes;
 pub mod grid_spline_2d;
 pub mod inference;
