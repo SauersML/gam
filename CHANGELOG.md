@@ -335,6 +335,22 @@
   In the tails their 95% intervals still cover the truth less often than stated, in simulations
   71% to 88% of the time. The summary says so, and `docs/families-and-links.md` has the numbers.
 
+- **A fit with a flexible link says where its link falls.** The learned link can turn downwards, so
+  that a larger linear predictor gives a smaller probability. The fit now looks for this, exactly
+  and over the whole link, and its notes name the ranges, those inside the data apart from those
+  beyond it. The cure, a link that cannot fall, is not in yet (#4630).
+- **A constrained fit's published mean no longer leaves its constraints** (gam#3228). Truncating
+  the posterior moves its mean, and could carry it across a constraint that was slack at the mode
+  and had therefore been left out of the truncation. Such rows are now judged again at the
+  truncated mean and join the truncation when it brings them to their wall. Means and intervals of
+  those fits change.
+- **A constrained survival location-scale fit predicts where rounding used to refuse it.** The
+  covariance left after removing the constrained directions was formed by subtraction, and came
+  out indefinite where those directions carried nearly all the variance. It is now formed as a
+  Gram matrix.
+- **A binomial location-scale fit refuses an intercept-only log-sigma again** (gam#3879), such as
+  `noise_formula="1"`. A constant sigma is only the scale of the threshold, so there is nothing to
+  fit. It is still accepted with a known log-sigma offset that varies by row.
 - **A binary marginal-slope fit is no longer certified with its surfaces nearly flat.** The family
   replaced the gradient of the smoothing search with one of its own, which did not belong to the
   value the search minimizes: at some points of a search the two were 1e8 and more apart, and the
