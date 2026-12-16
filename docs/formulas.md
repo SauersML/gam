@@ -176,7 +176,7 @@ and its slope meet at 0 and 24. `origin=` moves the start. See
 
 | Term | Use it for | Main options |
 | --- | --- | --- |
-| `s(x, y)`, `thinplate(x, y)` | Two or three coordinates in the same units. | `k` (number of centres) |
+| `s(x, y)` | Two or three coordinates in the same units. | `k` (number of centres) |
 | `te(x, z)` | Covariates in different units. One smoothness per direction. | `k=[12, 8]`, `bs=[cr, ps]`, `period=[2*pi, None]` |
 | `ti(x, z)` | Only the interaction, next to `s(x) + s(z)`. | as `te` |
 | `t2(x, z)` | As `te`, with separate smoothness for the main effects and the interaction. | as `te` |
