@@ -266,6 +266,11 @@ pub fn fit_nested_at_fitted_log_lambdas(
         RemlConfig::external(likelihood, inputs.tol, fit.artifacts.firth_bias_reduction)
             .as_pirls_config();
     config.link_kind = link_kind;
+    // The outer search owns `θ`. A reduced model with its own `θ` would be compared under
+    // another likelihood, and could fit better than the full model.
+    if let ResponseFamily::NegativeBinomial { theta, .. } = config.likelihood.spec.response {
+        config.likelihood = config.likelihood.with_negbin_theta_frozen_for_search(theta);
+    }
 
     let solved = pirls::fit_model_for_fixed_rho_configured(
         LogSmoothingParamsView::new(rho.view())?,
