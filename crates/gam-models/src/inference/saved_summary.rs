@@ -1292,7 +1292,7 @@ pub struct SummarySmoothTermRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edf_rank_bound: Option<String>,
     /// Why `p_value` is absent when the term has no valid reference law
-    /// (`"shape_constrained"`, `"unpenalized_direction"`, ...), or why a
+    /// (`"shape_constrained"`, `"not_identified"`, ...), or why a
     /// random-effect block's variance-component test could not be scored
     /// (`"random_effect_*"`), serialized as its label; see
     /// [`gam_solve::estimate::PValueUnavailable`].

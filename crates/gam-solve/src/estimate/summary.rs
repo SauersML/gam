@@ -90,14 +90,6 @@ pub enum PValueUnavailable {
     ///   REML-selected λ shrink every face together, and the mixture weights
     ///   move with them.
     ShapeConstrained,
-    /// The term has coefficient directions that none of its penalties shrink.
-    ///
-    /// The score test treats the smooth as the variance components
-    /// `β_j ~ N(0, Σ_l τ_l·S_l⁺)`, one per penalty, and tests `τ = 0`. A direction outside every
-    /// penalty's range is a fixed effect of the term, which `τ = 0` does not
-    /// remove, so "no effect" is not the variance-component null and the
-    /// score's reference law does not describe it.
-    UnpenalizedDirection,
     /// The fit carries no exact penalized Hessian `H` and weighted Gram
     /// `X'WX` in one coefficient layout (its inference block was not kept), or
     /// they are not one finite fit. The score and its covariance are read off
@@ -133,7 +125,6 @@ impl From<gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal>
         use gam_terms::inference::smooth_score_test::SmoothScoreTestRefusal as Refusal;
         match refusal {
             Refusal::InconsistentFit => Self::FitCurvatureUnavailable,
-            Refusal::UnpenalizedDirection => Self::UnpenalizedDirection,
             Refusal::NotIdentified => Self::NotIdentified,
             Refusal::IndefiniteCurvature => Self::IndefiniteCurvature,
             Refusal::ResidualDfUnavailable => Self::ResidualDfUnavailable,
@@ -146,7 +137,6 @@ impl PValueUnavailable {
     pub fn label(self) -> &'static str {
         match self {
             Self::ShapeConstrained => "shape_constrained",
-            Self::UnpenalizedDirection => "unpenalized_direction",
             Self::FitCurvatureUnavailable => "fit_curvature_unavailable",
             Self::DispersionUnavailable => "dispersion_unavailable",
             Self::NotIdentified => "not_identified",
@@ -162,11 +152,6 @@ impl PValueUnavailable {
                 "shape-constrained: the null f = 0 is the apex of the constraint cone, so no \
                  chi-square, spectral or chi-bar-square reference is valid for the truncated \
                  posterior mean; no p-value is reported"
-            }
-            Self::UnpenalizedDirection => {
-                "unpenalized direction: some coefficient direction of the term is shrunk by no \
-                 penalty, so f = 0 is not the variance-component null tau = 0; no p-value is \
-                 reported"
             }
             Self::FitCurvatureUnavailable => {
                 "fit curvature unavailable: the fit kept no exact penalized Hessian and weighted \

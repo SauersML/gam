@@ -116,11 +116,21 @@
 //! null-space effect is nearly invisible to the test. Any fixed `K` gives an
 //! exact null law, so the choice decides power, never size.
 //!
-//! The test needs the penalties' ranges to cover the block: a direction no
-//! penalty touches is a fixed effect, not part of the variance component, and
-//! `τ = 0` does not set it to zero. A component whose null mean `t_l` is lost
-//! in rounding against `tr(K_l G_jj)` lies inside the span of the other terms;
-//! it carries no score and is left out of `K`.
+//! "No effect" is the null of the whole term, also of the directions `N` that no
+//! penalty shrinks, such as the straight line of a smooth without its null-space
+//! penalty. They get a component of their own from the penalty
+//!
+//! ```text
+//! S_0 = G_jj N (NᵀG_jj N)⁻¹ NᵀG_jj,
+//! ```
+//!
+//! which moves with the chart as the others do. It alone charges `N`, so
+//! `K_0 = N(NᵀG_jj N)⁻¹Nᵀ` up to scale: `N` on the scale of the data. A term with no
+//! penalty at all is this one component.
+//!
+//! A component whose null mean `t_l` is lost in rounding against `tr(K_l G_jj)`
+//! lies inside the span of the other terms; it carries no score and is left out
+//! of `K`.
 
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, strict_symmetric_eigh};
@@ -168,7 +178,8 @@ pub struct SmoothScoreTestInput<'a> {
 pub enum EffectPrior<'a> {
     /// Independent and identically distributed: the levels of a factor, one slope.
     Independent,
-    /// One component per structural penalty `S_l`, each `m × m`, at any scale.
+    /// One component per structural penalty `S_l`, each `m × m`, at any scale, and one for the
+    /// directions that none of them shrinks.
     Penalties(&'a [Array2<f64>]),
 }
 
@@ -283,10 +294,6 @@ pub enum SmoothScoreTestRefusal {
     /// The inputs are not one finite fit in one layout: a dimension disagrees,
     /// an entry is not finite, or the covariance scale is not positive.
     InconsistentFit,
-    /// The penalties' ranges do not cover the block (or there is no penalty),
-    /// so the term has directions that no penalty shrinks and that `τ = 0` does
-    /// not remove.
-    UnpenalizedDirection,
     /// The term's score has no variance left once the other columns are
     /// projected out: the term is not identified apart from the rest of the model.
     NotIdentified,
@@ -435,9 +442,7 @@ fn kernel_root(
     score_cov: &Array2<f64>,
 ) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
     let m = g_jj.nrows();
-    // The sum runs over the components the other terms leave identified; the
-    // ranges of all S_l must cover the block.
-    let mut ranges = Vec::with_capacity(penalties.len());
+    let mut charges = Vec::with_capacity(penalties.len() + 1);
     let mut coverage = Array2::<f64>::zeros((m, m));
     for penalty in penalties {
         let range = PenaltyRange::of(penalty)?;
@@ -445,18 +450,20 @@ fn kernel_root(
             continue;
         }
         coverage += &range.vectors.dot(&range.vectors.t());
-        ranges.push(range);
+        charges.push(range.matrix);
     }
-    let (covered, _) = coverage
+    let (covered, directions) = coverage
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let coverage_tolerance = crate::basis::spectral_tolerance(&covered);
-    if ranges.is_empty() || covered.iter().any(|&e| !(e > coverage_tolerance)) {
-        return Err(SmoothScoreTestRefusal::UnpenalizedDirection);
+    let free: Vec<usize> = (0..m).filter(|&i| !(covered[i] > coverage_tolerance)).collect();
+    if !free.is_empty() {
+        charges.push(charge_on(&directions.select(ndarray::Axis(1), &free), g_jj)?);
     }
     let mut kernel = Array2::<f64>::zeros((m, m));
+    // The sum runs over the components the other terms leave identified.
     let mut identified = false;
-    for component in component_covariances(&ranges, g_jj)? {
+    for component in component_covariances(&charges, g_jj)? {
         let null_mean = (&component * score_cov).sum();
         let scale = (&component * g_jj).sum();
         if null_mean > crate::basis::spectral_tolerance_for_dim(m, &Array1::from_elem(1, scale)) {
@@ -478,6 +485,21 @@ fn kernel_root(
         column.mapv_inplace(|v| v * kernel_evals[i].sqrt());
     }
     Ok(root)
+}
+
+/// The penalty `S_0 = G N (NᵀGN)⁻¹ NᵀG` on directions `N`; see the module docs.
+fn charge_on(
+    directions: &Array2<f64>,
+    g_jj: &Array2<f64>,
+) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
+    let image = g_jj.dot(directions);
+    let gram = equilibrated_pseudo_inverse(&symmetrized(&directions.t().dot(&image)))
+        .ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
+    // Neither a penalty nor the data say anything about such a direction.
+    if gram.rank < directions.ncols() {
+        return Err(SmoothScoreTestRefusal::NotIdentified);
+    }
+    Ok(symmetrized(&image.dot(&gram.inverse.dot(&image.t()))))
 }
 
 /// One structural penalty `S = V·diag(d)·Vᵀ` with `V` the orthonormal
@@ -514,29 +536,29 @@ impl PenaltyRange {
 
 /// Each variance component's covariance direction `K_l = P⁻¹(a_l S_l)P⁻¹` at
 /// the base precision `P = Σ_l a_l S_l`, `a_l = 1/tr(G_jj⁺ S_l)`; see the
-/// module docs. `P` is positive definite because the ranges cover the block.
+/// module docs. `P` is positive definite because the charges cover the block.
 fn component_covariances(
-    ranges: &[PenaltyRange],
+    charges: &[Array2<f64>],
     g_jj: &Array2<f64>,
 ) -> Result<Vec<Array2<f64>>, SmoothScoreTestRefusal> {
     let m = g_jj.nrows();
     let data_covariance = PenaltyRange::of(g_jj)?.pseudo_inverse();
-    let mut scaled = Vec::with_capacity(ranges.len());
+    let mut scaled = Vec::with_capacity(charges.len());
     let mut precision = Array2::<f64>::zeros((m, m));
-    for range in ranges {
+    for charge in charges {
         // A penalty whose range the term's own data never sees has no data
         // scale, and its component no score.
-        let data_scale = (&data_covariance * &range.matrix).sum();
+        let data_scale = (&data_covariance * charge).sum();
         if !(data_scale.is_finite() && data_scale > 0.0) {
             return Err(SmoothScoreTestRefusal::NotIdentified);
         }
-        let component = &range.matrix / data_scale;
+        let component = charge / data_scale;
         precision += &component;
         scaled.push(component);
     }
     let base = PenaltyRange::of(&precision)?;
     if base.values.len() != m {
-        return Err(SmoothScoreTestRefusal::UnpenalizedDirection);
+        return Err(SmoothScoreTestRefusal::NotIdentified);
     }
     let prior = base.pseudo_inverse();
     Ok(scaled.iter().map(|component| symmetrized(&prior.dot(&component.dot(&prior)))).collect())
@@ -1037,6 +1059,13 @@ mod tests {
         let b = test(&second, &fit(&second, &y), Scale::Estimated);
         assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
         assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
+        // Without the second penalty the component of the free directions has to move with it.
+        let free = |design: &Design| {
+            test_with(design, &fit(design, &y), Scale::Estimated, &[design.wiggle.clone()])
+                .expect("a test")
+                .p_value
+        };
+        assert!((free(&first) - free(&second)).abs() <= 1e-9, "{} vs {}", free(&first), free(&second));
     }
 
     /// Penalties that share directions, as a tensor product's marginal
@@ -1121,18 +1150,34 @@ mod tests {
         assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
     }
 
-    /// A direction that no penalty shrinks is a fixed effect of the term, which
-    /// `τ = 0` does not remove: without the null-space penalty the test is
-    /// refused, not computed on the penalized part.
+    /// Without the null-space penalty, or without any, the directions that no penalty shrinks are
+    /// tested with the rest of the term: the null law stays exact, and a straight line, which lies
+    /// in them, is found.
     #[test]
-    fn a_direction_no_penalty_shrinks_is_refused() {
-        let design = design(60);
-        let mut rng = StdRng::seed_from_u64(3);
-        let fitted = fit(&design, &null_response(&design, &mut rng));
-        let refused = test_with(&design, &fitted, Scale::Estimated, &[design.wiggle.clone()]);
-        assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::UnpenalizedDirection);
-        let refused = test_with(&design, &fitted, Scale::Estimated, &[]);
-        assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::UnpenalizedDirection);
+    fn directions_no_penalty_shrinks_are_part_of_the_test() {
+        let mut design = design(120);
+        let term = design.term.clone();
+        let (_, slope) = null_space_basis(term.len());
+        let effect = design.x.slice(ndarray::s![.., term.clone()]).dot(&slope);
+        for penalties in [vec![design.wiggle.clone()], Vec::new()] {
+            let count = penalties.len();
+            let block = penalties.iter().fold(Array2::<f64>::zeros((term.len(), term.len())), |sum, s| sum + s * 20.0);
+            design.penalty.slice_mut(ndarray::s![term.clone(), term.clone()]).assign(&block);
+            let mut rng = StdRng::seed_from_u64(3);
+            let mut p_values = |size: f64, reps: usize| -> Vec<f64> {
+                (0..reps)
+                    .map(|_| {
+                        let y = null_response(&design, &mut rng) + &(&effect * size);
+                        test_with(&design, &fit(&design, &y), Scale::Estimated, &penalties)
+                            .expect("a test")
+                            .p_value
+                    })
+                    .collect()
+            };
+            assert_uniform(&format!("{count} penalties"), p_values(0.0, 2000));
+            let found = p_values(0.6, 200).iter().filter(|&&p| p <= 0.05).count();
+            assert!(found >= 160, "{count} penalties: a straight line is found in {found} of 200 fits");
+        }
     }
 
     /// An observed-information curvature need not be positive semi-definite —

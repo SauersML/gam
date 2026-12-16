@@ -37,7 +37,9 @@ s = b_j − G_jo G_oo⁻ b_o,        b = XᵀWz,
 ```
 
 with `z` the working response, `G = XᵀWX` and `o` every other coefficient. `K` is
-built from a smooth's structural penalties, each on its own null scale. For the
+built from a smooth's structural penalties, each on its own null scale. Directions
+that no penalty shrinks, such as the straight line of `s(x, double_penalty=false)`,
+enter it on the scale of the data. For the
 levels of a factor and for one slope it is the identity, which makes the test the
 analysis-of-variance `F` test of a balanced factor and the partial `t` test of the
 slope. Whitened, the score

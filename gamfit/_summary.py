@@ -244,9 +244,8 @@ class Summary:
         test. A term with no valid
         p-value has no ``chi_sq`` or ``p_value`` and carries a
         ``p_value_unavailable`` reason instead: ``"shape_constrained"`` (the
-        null is the apex of the constraint cone), ``"unpenalized_direction"``
-        (a direction no penalty shrinks is a fixed effect the variance-component
-        null does not remove), ``"fit_curvature_unavailable"`` (the model kept no
+        null is the apex of the constraint cone),
+        ``"fit_curvature_unavailable"`` (the model kept no
         exact penalized Hessian and weighted Gram), ``"dispersion_unavailable"``
         (the coefficient covariance scale cannot be resolved),
         ``"not_identified"``, ``"indefinite_curvature"`` (a custom family's

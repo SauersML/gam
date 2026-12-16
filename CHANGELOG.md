@@ -98,6 +98,10 @@
   likelihood-ratio refit answered the same question a second time, with four p-values per term, and
   took minutes on a model with a tensor smooth (gam#4563).
 
+- **A smooth without its second penalty has a p-value.** `s(x, double_penalty=false)` and a thin plate
+  smooth with one penalty had none in the summary (`unpenalized_direction`, which is gone). The
+  straight line that no penalty shrinks is now tested with the rest of the curve.
+
 - **Random effects, linear slopes and smooths share one test.** `group(g)` rows and ridged slopes had
   their own copy of the variance-component test, recorded at fit time. They now use the smooths'
   test: a balanced factor still gets the one-way ANOVA `F` test and a slope its partial `t`. A group

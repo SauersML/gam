@@ -280,8 +280,9 @@ impl<'a> ScoreTestFit<'a> {
 /// at; the test puts each on its own null scale. A term with a penalty of another
 /// size is refused rather than tested against part of its penalty.
 fn structural_penalties(term: &SmoothTerm, m: usize) -> Result<Vec<Array2<f64>>, PValueUnavailable> {
-    if term.active_penalties.is_empty() {
-        return Err(PValueUnavailable::UnpenalizedDirection);
+    if m == 0 {
+        // Other terms carry everything this one could.
+        return Err(PValueUnavailable::NotIdentified);
     }
     term.active_penalties
         .iter()
