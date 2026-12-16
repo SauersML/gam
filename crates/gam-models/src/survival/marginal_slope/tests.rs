@@ -9874,4 +9874,3 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         left_slope_est + right_slope_est
     );
 }
-

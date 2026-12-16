@@ -187,4 +187,3 @@ pub struct WorkingModelPirlsOptions {
     /// outer iterate.
     pub initial_lm_lambda: Option<f64>,
 }
-

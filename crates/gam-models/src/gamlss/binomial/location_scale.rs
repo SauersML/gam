@@ -2777,4 +2777,3 @@ impl CustomFamily for BinomialLocationScaleFamily {
         specs[Self::BLOCK_T].design.nrows() == n && specs[Self::BLOCK_LOG_SIGMA].design.nrows() == n
     }
 }
-

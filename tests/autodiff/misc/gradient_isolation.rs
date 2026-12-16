@@ -198,4 +198,3 @@ fn sas_helpercost_depends_on_link_state() {
         "SAS helper cost should change with SAS link state, got cost_a={cost_a} cost_b={cost_b}"
     );
 }
-

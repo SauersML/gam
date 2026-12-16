@@ -4540,4 +4540,3 @@ mod range_floor_psi_jet_tests {
 
 #[cfg(test)]
 mod sum_to_zero_sparse_projector_idempotence_tests;
-

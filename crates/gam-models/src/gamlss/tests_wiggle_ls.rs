@@ -3160,4 +3160,3 @@ pub(crate) fn gaussian_wiggle_joint_hessian_and_directional_derivatives_match_ex
         );
     }
 }
-

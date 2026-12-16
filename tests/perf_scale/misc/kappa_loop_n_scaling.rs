@@ -463,4 +463,3 @@ fn zzz_diag_n16000_reset_reasons() {
 // cost reverts to O(n·k²) and the per-callback ratio would track ~n_ratio² (way
 // past the design-realize O(n) floor); the tripwire catches exactly that
 // regression without pretending the GLM lane is n-free.
-

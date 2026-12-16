@@ -253,4 +253,3 @@ impl ExactNewtonJointHessianWorkspace for BinomialLocationScaleWiggleHessianWork
         )
     }
 }
-

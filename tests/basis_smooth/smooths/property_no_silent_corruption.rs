@@ -94,4 +94,3 @@ fn matern_basis_and_penalty_are_all_finite() {
         assert_all_finite(active.matrix.view(), &format!("matern penalty block #{k}"));
     }
 }
-

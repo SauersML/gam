@@ -2749,4 +2749,3 @@ impl ExactNewtonJointHessianWorkspace for GaussianLocationScaleWiggleHessianWork
         )
     }
 }
-

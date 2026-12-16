@@ -96,4 +96,3 @@ fn symmetric_gram_single_upload_matches_host_reference_or_declines() {
     // CPU-only host: try_fast_xt_diag_x returns None and the host fast path owns
     // the same reference; the decline is the documented fallback.
 }
-

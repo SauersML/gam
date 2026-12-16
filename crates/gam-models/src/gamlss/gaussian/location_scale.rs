@@ -1518,4 +1518,3 @@ impl CustomFamily for GaussianLocationScaleFamily {
             )
     }
 }
-

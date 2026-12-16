@@ -661,4 +661,3 @@ fn weak_tail_penalty_sharing_a_range_gradient_matches_finite_difference() {
         fd.to_vec(),
     );
 }
-

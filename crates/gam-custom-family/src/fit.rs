@@ -4768,4 +4768,3 @@ pub fn fit_custom_family_fixed_log_lambda_warm_start<
     }
     Ok((block_beta, inner.converged, inner.cycles))
 }
-

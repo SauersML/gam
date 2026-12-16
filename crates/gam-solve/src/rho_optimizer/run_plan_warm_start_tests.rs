@@ -209,4 +209,3 @@ fn a_warm_start_installs_its_mode_before_the_first_evaluation() {
         "the first exact evaluation after the per-seed reset must observe the prior mode",
     );
 }
-

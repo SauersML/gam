@@ -639,4 +639,3 @@ pub(crate) fn smooth_term_primary_column(term: &SmoothTermSpec) -> Option<usize>
         }
     }
 }
-
