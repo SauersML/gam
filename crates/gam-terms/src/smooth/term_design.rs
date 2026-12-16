@@ -176,7 +176,9 @@ fn build_planned_term_collection(
             gam_linalg::matrix::DenseDesignMatrix::from(lin_block),
         ));
     }
-    blocks.extend(random_blocks.iter().map(RandomEffectBlock::design));
+    for block in &random_blocks {
+        blocks.push(block.design()?);
+    }
     if p_smooth > 0 {
         blocks.extend(smooth.term_designs.iter().map(|design| match design {
             DesignMatrix::Dense(dense) => DesignBlock::Dense(dense.clone()),

@@ -865,7 +865,7 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             }
             let observed = term.observed_cells(self.ds.values.view());
             let cells: Vec<Vec<u64>> = observed.iter().cloned().collect();
-            let empty = term.coding(&cells).0.is_empty();
+            let empty = term.named_cells(&cells).is_empty();
             if at < written && empty {
                 self.notes.advise(format!(
                     "`{}` is left out: the other terms describe all of it on these data",
@@ -891,26 +891,36 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         observed: &BTreeSet<Vec<u64>>,
     ) {
         const NAMED: usize = 5;
-        let mut cells = vec![(Vec::<u64>::new(), Vec::<String>::new())];
-        for &col in &term.factor_cols {
-            let levels = encoded_levels_for_column(self.ds, col);
-            cells = cells
-                .iter()
-                .flat_map(|(cell, names)| {
-                    levels.iter().map(move |(bits, name)| {
-                        ([&cell[..], &[*bits]].concat(), [&names[..], &[name.clone()]].concat())
-                    })
-                })
-                .collect();
-        }
-        cells.retain(|(cell, _)| !observed.contains(cell));
-        if cells.is_empty() {
+        let levels: Vec<Vec<(u64, String)>> =
+            term.factor_cols.iter().map(|&col| encoded_levels_for_column(self.ds, col)).collect();
+        let cells = levels.iter().fold(1_usize, |cells, levels| cells.saturating_mul(levels.len()));
+        // The levels of the last factor move fastest.
+        let cell_at = |mut at: usize| {
+            let mut cell = Vec::with_capacity(levels.len());
+            for levels in levels.iter().rev() {
+                cell.push(&levels[at % levels.len()]);
+                at /= levels.len();
+            }
+            cell.reverse();
+            cell
+        };
+        let mut names: Vec<String> = (0..cells)
+            .map(cell_at)
+            .filter(|cell| {
+                !observed.contains(&cell.iter().map(|(bits, _)| *bits).collect::<Vec<u64>>())
+            })
+            .take(NAMED)
+            .map(|cell| {
+                let names: Vec<&str> = cell.iter().map(|(_, name)| name.as_str()).collect();
+                format!("`{}`", names.join(":"))
+            })
+            .collect();
+        if names.is_empty() {
             return;
         }
-        let mut names: Vec<String> =
-            cells.iter().take(NAMED).map(|(_, names)| format!("`{}`", names.join(":"))).collect();
-        if cells.len() > NAMED {
-            names.push(format!("{} more", cells.len() - NAMED));
+        let missing = cells - observed.len();
+        if missing > NAMED {
+            names.push(format!("{} more", missing - NAMED));
         }
         self.notes.advise(format!(
             "`{}` has no effect at {}: no row of the data could tell it. A prediction there uses \

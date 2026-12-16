@@ -4033,7 +4033,7 @@ fn build_term_collection_fixed_blocks(
     }
 
     for term in &spec.random_effect_terms {
-        blocks.push(build_random_effect_block(data, term)?.design());
+        blocks.push(build_random_effect_block(data, term)?.design()?);
     }
 
     Ok(blocks)

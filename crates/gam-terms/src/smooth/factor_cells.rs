@@ -2,7 +2,7 @@
 
 use super::term_design::linear_function_mass;
 use super::*;
-use gam_linalg::matrix::{DenseDesignMatrix, RandomEffectOperator};
+use gam_linalg::matrix::{DenseDesignMatrix, RandomEffectOperator, SparseDesignMatrix};
 
 /// One coefficient for each level of a factor, and one ridge for all of them: they are draws from
 /// one Gaussian.
@@ -131,57 +131,126 @@ impl RandomEffectTermSpec {
         observed
     }
 
-    /// The cell that each coefficient is named after, and the effect of every cell as a
-    /// combination of the coefficients. The latter is `None` when each cell has one of its own.
+    /// The levels of the parents that a cell belongs to.
+    fn parent_levels(&self, cell: &[u64]) -> impl Iterator<Item = ParentLevel> {
+        self.parents.iter().enumerate().map(move |(parent, places)| {
+            (parent, places.iter().map(|&place| cell[place]).collect())
+        })
+    }
+
+    /// The places in `cells` of those that a coefficient is named after.
     ///
     /// Parents can describe as many cells exactly as they have directions. The first such cells
     /// get no coefficient, and every other coefficient is its cell's difference from them: for
     /// `x:g` beside `x`, the slope of a level less that of the first level. What the design then
     /// has is only the part of that difference that the parents leave, which is the same
     /// whichever cells come first.
-    pub(crate) fn coding(&self, cells: &[Vec<u64>]) -> (Vec<usize>, Option<Array2<f64>>) {
+    pub(crate) fn named_cells(&self, cells: &[Vec<u64>]) -> Vec<usize> {
+        // A cell is a row with a one at each of its parents' levels, and gets a name if the rows
+        // before it span it. They are kept in echelon form, each at its first level and divided
+        // by its entry there, so that a row has few entries however many cells there are.
+        let mut echelon = BTreeMap::<ParentLevel, BTreeMap<ParentLevel, f64>>::new();
+        let spanned = |cell: &Vec<u64>| {
+            let mut row: BTreeMap<ParentLevel, f64> =
+                self.parent_levels(cell).map(|level| (level, 1.0)).collect();
+            while let Some((first, value)) = row.pop_first() {
+                let Some(earlier) = echelon.get(&first) else {
+                    row.values_mut().for_each(|entry| *entry /= value);
+                    echelon.insert(first, row);
+                    return false;
+                };
+                for (level, weight) in earlier {
+                    let entry = row.get(level).copied().unwrap_or(0.0) - value * weight;
+                    // The entries are ratios of small whole numbers, so this one is roundoff.
+                    if entry.abs() <= f64::EPSILON.sqrt() {
+                        row.remove(level);
+                    } else {
+                        row.insert(level.clone(), entry);
+                    }
+                }
+            }
+            true
+        };
+        let named: Vec<bool> = cells.iter().map(spanned).collect();
+        (0..cells.len()).filter(|&at| named[at]).collect()
+    }
+
+    /// The effect of every cell as a combination of the coefficients, given by their places in
+    /// `named` and their weights. `None` when each cell has a coefficient of its own.
+    ///
+    /// The effects are what the parents leave of the named cells, `I − P` with the projection `P`
+    /// onto the parents' levels. It connects two cells only where they share such a level,
+    /// directly or through other cells: for `school:class` beside `school`, the classes of one
+    /// school.
+    fn effects(&self, cells: &[Vec<u64>], named: &[usize]) -> Option<Vec<Vec<(usize, f64)>>> {
         if self.parents.is_empty() {
-            return ((0..cells.len()).collect(), None);
+            return None;
         }
-        // Where each combination of the levels of a parent's factors occurs.
-        let mut indicators = BTreeMap::<(usize, Vec<u64>), Array1<f64>>::new();
+        let mut members = BTreeMap::<ParentLevel, Vec<usize>>::new();
         for (at, cell) in cells.iter().enumerate() {
-            for (parent, places) in self.parents.iter().enumerate() {
-                let levels = places.iter().map(|&place| cell[place]).collect();
-                indicators
-                    .entry((parent, levels))
-                    .or_insert_with(|| Array1::zeros(cells.len()))[at] = 1.0;
+            for level in self.parent_levels(cell) {
+                members.entry(level).or_default().push(at);
             }
         }
-        let mut described = Vec::new();
-        for indicator in indicators.values() {
-            extend_orthonormal(&mut described, indicator.clone());
-        }
-        let mut references = Vec::new();
-        let named: Vec<usize> = (0..cells.len())
-            .filter(|&at| {
-                let parents_at = indicators.values().map(|indicator| indicator[at]).collect();
-                !extend_orthonormal(&mut references, parents_at)
-            })
-            .collect();
-        let mut effects = Array2::from_shape_fn((cells.len(), named.len()), |(at, coefficient)| {
-            f64::from(u8::from(at == named[coefficient]))
-        });
-        for direction in &described {
-            let along = direction.dot(&effects);
-            for (mut effect, &weight) in effects.outer_iter_mut().zip(direction) {
-                effect.scaled_add(-weight, &along);
+        let coefficient_at: BTreeMap<usize, usize> =
+            named.iter().enumerate().map(|(coefficient, &at)| (at, coefficient)).collect();
+        let mut effects = vec![Vec::new(); cells.len()];
+        let mut connected = vec![false; cells.len()];
+        for start in 0..cells.len() {
+            if std::mem::replace(&mut connected[start], true) {
+                continue;
+            }
+            let mut group = vec![start];
+            let mut levels = BTreeSet::new();
+            let mut next = 0;
+            while next < group.len() {
+                for level in self.parent_levels(&cells[group[next]]) {
+                    if !levels.contains(&level) {
+                        let new = members[&level].iter().copied();
+                        group.extend(new.filter(|&at| !std::mem::replace(&mut connected[at], true)));
+                        levels.insert(level);
+                    }
+                }
+                next += 1;
+            }
+            let mut described = Vec::new();
+            for level in &levels {
+                let of_level = |at: &usize| members[level].binary_search(at).is_ok();
+                let indicator = group.iter().map(|at| f64::from(u8::from(of_level(at)))).collect();
+                extend_orthonormal(&mut described, indicator);
+            }
+            let named: Vec<(usize, usize)> = (0..group.len())
+                .filter_map(|place| Some((place, *coefficient_at.get(&group[place])?)))
+                .collect();
+            let directions =
+                Array2::from_shape_fn((group.len(), described.len()), |(at, k)| described[k][at]);
+            let places: Vec<usize> = named.iter().map(|&(place, _)| place).collect();
+            let projection = gam_linalg::faer_ndarray::fast_abt(
+                &directions,
+                &directions.select(ndarray::Axis(0), &places),
+            );
+            for (row, &at) in group.iter().enumerate() {
+                effects[at] = named
+                    .iter()
+                    .zip(projection.row(row))
+                    .map(|(&(place, coefficient), &along)| {
+                        (coefficient, f64::from(u8::from(place == row)) - along)
+                    })
+                    .collect();
             }
         }
-        (named, Some(effects))
+        Some(effects)
     }
 
     /// The cell that each coefficient of the fitted term is named after.
     pub fn coefficient_cells(&self) -> Option<Vec<Vec<u64>>> {
         let cells = &self.frozen.as_ref()?.cells;
-        Some(self.coding(cells).0.into_iter().map(|at| cells[at].clone()).collect())
+        Some(self.named_cells(cells).into_iter().map(|at| cells[at].clone()).collect())
     }
 }
+
+/// A parent, as its place in [`RandomEffectTermSpec::parents`], and a level of each of its factors.
+type ParentLevel = (usize, Vec<u64>);
 
 /// Adds the part of `vector` that lies outside the span of an orthonormal `basis` to it. Returns
 /// whether there was one.
@@ -211,27 +280,56 @@ pub struct RandomEffectBlock {
     pub cell_of_row: Vec<Option<usize>>,
     /// The number of coefficients.
     pub width: usize,
+    /// The cell that each coefficient is named after ([`RandomEffectTermSpec::named_cells`]).
+    named: Vec<usize>,
     pub frozen: FrozenCells,
     /// The centred product of the numeric columns in each row, if there are any.
     product: Option<Array1<f64>>,
     /// The effect of every cell as a combination of the coefficients
-    /// ([`RandomEffectTermSpec::coding`]).
-    effects: Option<Array2<f64>>,
+    /// ([`RandomEffectTermSpec::effects`]).
+    effects: Option<Vec<Vec<(usize, f64)>>>,
 }
 
 impl RandomEffectBlock {
-    pub fn design(&self) -> DesignBlock {
-        match (&self.product, &self.effects) {
-            (None, None) => {
-                let levels = RandomEffectOperator::new(self.cell_of_row.clone(), self.width);
-                DesignBlock::RandomEffect(Arc::new(levels))
-            }
-            (Some(product), _) => {
-                DesignBlock::Dense(DenseDesignMatrix::from(self.columns(product.view())))
-            }
-            (None, Some(_)) => {
-                let ones = Array1::ones(self.cell_of_row.len());
-                DesignBlock::Dense(DenseDesignMatrix::from(self.columns(ones.view())))
+    pub fn design(&self) -> Result<DesignBlock, BasisError> {
+        if self.product.is_none() && self.effects.is_none() {
+            let levels = RandomEffectOperator::new(self.cell_of_row.clone(), self.width);
+            return Ok(DesignBlock::RandomEffect(Arc::new(levels)));
+        }
+        let rows = self.cell_of_row.len();
+        let product = self.product.clone().unwrap_or_else(|| Array1::ones(rows));
+        let entries_of = |cell: &Option<usize>| match (cell, &self.effects) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(cell), Some(effects)) => effects[*cell].len(),
+        };
+        let entries: usize = self.cell_of_row.iter().map(entries_of).sum();
+        if entries as f64 > BLOCK_SPARSE_MAX_DENSITY * (rows * self.width) as f64 {
+            return Ok(DesignBlock::Dense(DenseDesignMatrix::from(self.columns(product.view()))));
+        }
+        let mut triplets = Vec::with_capacity(entries);
+        self.for_each_entry(product.view(), |row, column, value| {
+            triplets.push(Triplet::new(row, column, value));
+        });
+        let sparse = SparseColMat::try_new_from_triplets(rows, self.width, &triplets)
+            .map_err(|error| BasisError::SparseCreation(format!("the cells: {error:?}")))?;
+        Ok(DesignBlock::Sparse(SparseDesignMatrix::new(sparse)))
+    }
+
+    fn for_each_entry(
+        &self,
+        product: ArrayView1<'_, f64>,
+        mut entry: impl FnMut(usize, usize, f64),
+    ) {
+        for (row, (&cell, &product)) in self.cell_of_row.iter().zip(product).enumerate() {
+            let Some(cell) = cell else { continue };
+            match &self.effects {
+                None => entry(row, cell, product),
+                Some(effects) => {
+                    for &(column, weight) in &effects[cell] {
+                        entry(row, column, product * weight);
+                    }
+                }
             }
         }
     }
@@ -240,14 +338,7 @@ impl RandomEffectBlock {
     /// of that product gives the derivative of the design.
     pub(super) fn columns(&self, product: ArrayView1<'_, f64>) -> Array2<f64> {
         let mut columns = Array2::zeros((self.cell_of_row.len(), self.width));
-        let rows = columns.outer_iter_mut().zip(&self.cell_of_row).zip(product);
-        for ((mut row, &cell), &product) in rows {
-            let Some(cell) = cell else { continue };
-            match &self.effects {
-                Some(effects) => row.scaled_add(product, &effects.row(cell)),
-                None => row[cell] = product,
-            }
-        }
+        self.for_each_entry(product, |row, column, value| columns[[row, column]] = value);
         columns
     }
 
@@ -256,8 +347,16 @@ impl RandomEffectBlock {
         match &self.effects {
             None => BlockwisePenalty::ridge(columns, self.frozen.function_mass),
             Some(effects) => {
-                let gram = gam_linalg::faer_ndarray::fast_ata(effects);
-                BlockwisePenalty::new(columns, gram * self.frozen.function_mass)
+                // With the effects `E = (I − P)N` of the named cells `N`, and `I − P` a
+                // projection, `EᵀE = NᵀE`: their rows of `E`.
+                let mut squares = Array2::zeros((self.width, self.width));
+                for (mut row, &cell) in squares.outer_iter_mut().zip(&self.named) {
+                    for &(coefficient, weight) in &effects[cell] {
+                        row[coefficient] = weight * self.frozen.function_mass;
+                    }
+                }
+                gam_linalg::matrix::symmetrize_in_place(&mut squares);
+                BlockwisePenalty::new(columns, squares)
             }
         }
     }
@@ -312,8 +411,9 @@ pub fn build_random_effect_block(
             spec.name
         );
     }
-    let (named, effects) = spec.coding(&frozen.cells);
-    Ok(RandomEffectBlock { cell_of_row, width: named.len(), frozen, product, effects })
+    let named = spec.named_cells(&frozen.cells);
+    let effects = spec.effects(&frozen.cells, &named);
+    Ok(RandomEffectBlock { cell_of_row, width: named.len(), named, frozen, product, effects })
 }
 
 #[cfg(test)]
@@ -376,15 +476,23 @@ mod tests {
         }
     }
 
+    fn effects_of(block: &RandomEffectBlock) -> Array2<f64> {
+        let mut effects = Array2::zeros((block.frozen.cells.len(), block.width));
+        for (at, entries) in block.effects.as_ref().expect("a parent").iter().enumerate() {
+            entries.iter().for_each(|&(column, weight)| effects[[at, column]] = weight);
+        }
+        effects
+    }
+
     /// Beside `x`, the slopes of `x:g` are deviations from their average. The penalty is their sum
     /// of squares, so it does not know which level came first.
     #[test]
     fn slopes_beside_their_average_are_deviations_from_it() {
         let data = incomplete_cross();
         let block = build_random_effect_block(data.view(), &cells_of(&[1], &[0], &[vec![]])).unwrap();
-        let effects = block.effects.as_ref().expect("a parent");
+        let effects = effects_of(&block);
         let wanted = array![[-1.0, -1.0], [2.0, -1.0], [-1.0, 2.0]] / 3.0;
-        assert!((effects - &wanted).iter().all(|gap| gap.abs() < 1e-14), "{effects}");
+        assert!((&effects - &wanted).iter().all(|gap| gap.abs() < 1e-14), "{effects}");
 
         let coefficients = array![0.7, -0.4];
         let penalty = block.penalty(0..2);
@@ -434,7 +542,10 @@ mod tests {
             let spec = cells_of(&[1, 2], &[], &parents);
             let block = build_random_effect_block(data.view(), &spec).unwrap();
             assert_eq!((block.frozen.cells.len(), block.width), (5, width), "{parents:?}");
-            let Some(effects) = &block.effects else { continue };
+            if parents.is_empty() {
+                continue;
+            }
+            let effects = effects_of(&block);
             for (at, places) in parents.iter().enumerate() {
                 let place = places[0];
                 for level in block.frozen.levels(place) {
@@ -446,11 +557,65 @@ mod tests {
                 }
             }
             // Every direction of the coefficients has a penalty.
-            let gram = gam_linalg::faer_ndarray::fast_ata(effects);
+            let gram = gam_linalg::faer_ndarray::fast_ata(&effects);
+            let gap = &gram - &block.penalty(0..width).local;
+            assert!(gap.iter().all(|gap| gap.abs() < 1e-14), "{parents:?}: {gap}");
             let mut independent = Vec::new();
             for row in gram.outer_iter() {
                 assert!(extend_orthonormal(&mut independent, row.to_owned()), "{parents:?}");
             }
+        }
+    }
+
+    /// Which cells get a name is what a dense orthogonalization of their rows says, for three
+    /// factors beside all pairs of them, with cells missing.
+    #[test]
+    fn a_cell_has_a_name_where_the_cells_before_it_describe_it() {
+        for skip in 2..9_u64 {
+            let cells: Vec<Vec<u64>> = (0..60_u64)
+                .filter(|at| at % skip != 1)
+                .map(|at| vec![at / 15, at / 5 % 3, at % 5])
+                .collect();
+            for parents in [vec![vec![0, 1], vec![0, 2], vec![1, 2]], vec![vec![0], vec![1, 2]]] {
+                let spec = cells_of(&[0, 1, 2], &[], &parents);
+                let levels: BTreeSet<ParentLevel> =
+                    cells.iter().flat_map(|cell| spec.parent_levels(cell)).collect();
+                let mut before = Vec::new();
+                let wanted: Vec<usize> = (0..cells.len())
+                    .filter(|&at| {
+                        let own: Vec<ParentLevel> = spec.parent_levels(&cells[at]).collect();
+                        let row = levels.iter().map(|level| f64::from(u8::from(own.contains(level))));
+                        !extend_orthonormal(&mut before, row.collect())
+                    })
+                    .collect();
+                assert!(!wanted.is_empty() && wanted.len() < cells.len(), "without 1 of {skip}");
+                assert_eq!(spec.named_cells(&cells), wanted, "{parents:?} without 1 of {skip}");
+            }
+        }
+    }
+
+    /// The classes of a school are connected with each other only, so that a row of the design has
+    /// as many entries as its school has classes with a name, and not one for each class of all.
+    #[test]
+    fn classes_within_schools_have_a_sparse_design() {
+        let (schools, classes) = (200, 5);
+        let data = Array2::from_shape_fn((2 * schools * classes, 2), |(row, column)| {
+            let class = row % (schools * classes);
+            (if column == 0 { class / classes } else { class }) as f64
+        });
+        let block = build_random_effect_block(data.view(), &cells_of(&[0, 1], &[], &[vec![0]])).unwrap();
+        assert_eq!((block.frozen.cells.len(), block.width), (schools * classes, schools * (classes - 1)));
+        let DesignBlock::Sparse(design) = block.design().unwrap() else {
+            panic!("a dense design");
+        };
+        assert_eq!(design.val().len(), data.nrows() * (classes - 1));
+        let columns = block.columns(Array1::ones(data.nrows()).view());
+        assert_eq!(*design.to_dense_arc(), columns);
+        for (row, &cell) in block.cell_of_row.iter().enumerate() {
+            let sum = columns.row(row).sum();
+            let named = block.named.contains(&cell.expect("a cell of the fit"));
+            let wanted = if named { 1.0 / classes as f64 } else { 1.0 / classes as f64 - 1.0 };
+            assert!((sum - wanted).abs() < 1e-14, "row {row}: {sum}");
         }
     }
 }
