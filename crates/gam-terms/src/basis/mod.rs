@@ -32,11 +32,11 @@ mod bspline_build;
 mod bspline_eval;
 mod bspline_rows;
 mod center_selection;
-pub mod closed_form_operator;
 mod cubic_regression;
 mod curve_penalties;
 mod derivative_penalty;
 pub(crate) mod duchon_kernel_math;
+mod duchon_pair_kernel;
 mod duchon_psi_derivatives;
 mod duchon_radial_profile;
 mod duchon_thinplate;
@@ -58,16 +58,6 @@ mod spline_eval_scalar;
 mod streaming_design;
 mod types;
 mod workspace_cache;
-
-/// Closed-form scalar building blocks for Riesz, Matérn, and isotropic
-/// hybrid Duchon kernels.
-///
-/// Fourier convention: f̂(ω) = ∫ e^{-iω·x} f(x) dx,
-/// f(x) = (2π)^{-d} ∫ e^{iω·x} f̂(ω) dω.
-///
-/// Riesz kernel:  R_j^d(r) = F^{-1}{|ρ|^{-2j}}(r).
-/// Matérn block:  M_ℓ^d(r; κ) = F^{-1}{(|ρ|² + κ²)^{-ℓ}}(r).
-pub mod closed_form_penalty;
 
 pub mod radial_profile;
 
@@ -120,12 +110,12 @@ pub(crate) use bspline_rows::{
     BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK, for_each_tensor_entry,
 };
 pub use center_selection::*;
-pub use closed_form_operator::ClosedFormPenaltyOperator;
 pub(crate) use cubic_regression::*;
 pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
 pub use derivative_penalty::*;
 pub use duchon_kernel_math::*;
 pub(crate) use duchon_radial_profile::*;
+pub(crate) use duchon_pair_kernel::DuchonPairKernel;
 pub use duchon_psi_derivatives::*;
 pub use duchon_thinplate::*;
 pub use implicit_psi_derivative::*;

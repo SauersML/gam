@@ -401,140 +401,6 @@ fn periodic_bspline_basis_wraps_and_forms_partition_of_unity() {
     }
 }
 
-#[test]
-fn stable_hybrid_duchon_radial_obeys_kernel_scaling_and_kappa_zero_limit() {
-    // The Schwinger Beta-form computes
-    //   f(R; κ) = (2π)^{-d} ∫ e^{i w·r} f̂(w) d^d w
-    //           with f̂(w) = 1/(|w|^{4m} (κ² + |w|²)^{2s}).
-    // Comparing against `isotropic_duchon_penalty` (the PF chart) at
-    // `d > 4m, χ > DUCHON_SMALL_CHI_SERIES_MAX` is not a sound
-    // correctness check: the PF direct sum has alternating Riesz/Matérn
-    // terms whose magnitudes scale with high powers of `1/r` against a
-    // moderate cumulative kernel, so its IEEE-754 precision is
-    // determined by `log10(max_term / |result|)` cancellation depth —
-    // typically 7–10 digits at the parameter ranges that matter here,
-    // far short of 12. Schwinger is the new ground truth; the PF
-    // reference would only validate Schwinger to PF's actual precision.
-    //
-    // Use two mathematically rigorous anchors instead:
-    //
-    // (1) Fourier scaling identity. Substituting `w = κ u` in the IFT
-    //     definition gives
-    //       f(R; κ) = κ^{d − 4(m+s)} · f(κR; 1).
-    //     Both sides are computed by `stable_hybrid_duchon_radial`, so
-    //     this test exercises the κ-dependence of the formula —
-    //     specifically the κ_t = √(1−t)·κ chain inside the Beta
-    //     integral and the κ^{d/2−n} prefactor inside the Matérn
-    //     building block. Any error in those scalings breaks the
-    //     identity. With analytic integrands at d > 4m, 64-point
-    //     Gauss-Legendre converges spectrally (>14 digits), so the
-    //     identity holds to relative ~1e-12 in floating point.
-    let scaling_cases: &[(usize, usize, usize)] = &[
-        (5, 1, 2),
-        (9, 1, 1),
-        (9, 1, 2),
-        (10, 1, 1),
-        (12, 2, 1),
-        (16, 2, 1),
-        (16, 1, 2),
-    ];
-    for &(d, m, s) in scaling_cases {
-        let exp = d as i32 - 4 * (m + s) as i32;
-        for &kappa in &[0.3_f64, 0.7, 1.5, 2.5] {
-            for &r in &[0.4_f64, 1.0, 2.5] {
-                let f_kappa =
-                    closed_form_penalty::stable_hybrid_duchon_radial(d, m, s, kappa, r, 0)[0];
-                let f_unit =
-                    closed_form_penalty::stable_hybrid_duchon_radial(d, m, s, 1.0, kappa * r, 0)[0];
-                let scaled = kappa.powi(exp) * f_unit;
-                let scale = f_kappa.abs().max(scaled.abs()).max(1e-300);
-                let rel = (f_kappa - scaled).abs() / scale;
-                assert!(
-                    rel < 1e-12,
-                    "Schwinger kernel scaling identity failed: d={d} m={m} s={s} κ={kappa} r={r}: \
-                         f(r;κ)={f_kappa:.6e} κ^{{d-4(m+s)}}·f(κr;1)={scaled:.6e} rel={rel:.3e}",
-                );
-            }
-        }
-    }
-
-    // (2) κ → 0 limit against the analytic Riesz finite-part. For
-    //     `2(m+s) < d/2`, equivalently `4(m+s) < d`, the Matérn block
-    //     `M_{2(m+s)}^d(κ, R)` is in the analytic-continuation regime
-    //     (Bessel order ν = (m+s) − d/2 < 0, K_ν is regular as κ→0),
-    //     so the Beta-form integrand has no κ-divergent branch and
-    //     Schwinger limits to the regular Riesz finite-part
-    //     `R_{2(m+s)}^d(R)`. Anchoring against `riesz_kernel_value`
-    //     gives an absolute-correctness check that no self-consistency
-    //     identity can provide.
-    let kappa_zero_cases: &[(usize, usize, usize)] =
-        &[(9, 1, 1), (10, 1, 1), (16, 2, 1), (16, 1, 2)];
-    for &(d, m, s) in kappa_zero_cases {
-        let n = 2 * (m + s);
-        // Need d > 2n so that ν = n − d/2 < 0 (analytic Matérn).
-        assert!(
-            d > 2 * n,
-            "test setup error: case ({d},{m},{s}) violates d > 2(m+s)·2"
-        );
-        for &r in &[0.4_f64, 1.0, 2.5] {
-            let kappa = 1e-12_f64;
-            let stable = closed_form_penalty::stable_hybrid_duchon_radial(d, m, s, kappa, r, 0)[0];
-            let riesz = riesz_kernel_value(d, (n) as f64, r);
-            let scale = riesz.abs().max(stable.abs()).max(1e-300);
-            let rel = (stable - riesz).abs() / scale;
-            // For ν = n − d/2 < 0 (d > 2n), the half-integer K_ν has an
-            // analytic expansion `K_ν(z) = √(π/(2z)) · e^{-z} · P(1/z)`
-            // whose `e^{-z}` factor produces an O(κr) — not O((κr)²) —
-            // leading correction to the Riesz limit. At κ = 1e-12 and
-            // r ≤ 2.5 that bounds the relative correction by 2.5e-12,
-            // well inside our tolerance with safety margin for the
-            // 64-point Gauss-Legendre roundoff.
-            assert!(
-                rel < 1e-10,
-                "Schwinger κ→0 limit must match R_{{2(m+s)}}^d: d={d} m={m} s={s} r={r}: \
-                     stable={stable:.6e} riesz={riesz:.6e} rel={rel:.3e}",
-            );
-        }
-    }
-}
-
-#[test]
-fn stable_hybrid_duchon_gram_is_psd_at_high_dimension() {
-    // The PF expansion at the bench's `d=16, m=2, s=8` parameters
-    // produces a Gram matrix dominated by f64 noise (sum_neg ≈ sum_pos).
-    // The stable Schwinger form must produce a PSD Gram by construction
-    // — Bochner's theorem applied to the Beta-weighted sum of strictly
-    // positive Matérn kernels.
-    let kappa = 1.0_f64;
-    let n_centers = 24;
-    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-    for &(d, m, s) in &[(10usize, 2usize, 5usize), (16, 2, 8)] {
-        let mut centers = Array2::<f64>::zeros((n_centers, d));
-        for i in 0..n_centers {
-            for j in 0..d {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                centers[[i, j]] = ((seed >> 33) as f64) / ((1u64 << 31) as f64);
-            }
-        }
-        let g = closed_form_anisotropic_pair_block(centers.view(), 0, m, s, kappa, None)
-            .expect("the fixture centres are separated");
-        let sym = symmetrize(&g);
-        let (_, evals, _) = spectral_summary(&sym).unwrap();
-        let max_ev = evals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let min_ev = evals.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(
-            max_ev > 0.0,
-            "max eigenvalue should be positive at d={d} m={m} s={s}; got {max_ev:.3e}",
-        );
-        let neg_ratio = (-min_ev) / max_ev;
-        assert!(
-            neg_ratio < 1e-6,
-            "Gram has substantial negative eigenvalues at d={d} m={m} s={s}: \
-                 max={max_ev:.3e} min={min_ev:.3e} ratio={neg_ratio:.3e}",
-        );
-    }
-}
-
 fn dense_orthogonality_relative_residual(
     basis_matrix: ArrayView2<'_, f64>,
     constraint_matrix: ArrayView2<'_, f64>,
@@ -3805,19 +3671,12 @@ fn test_scale_free_duchon_joint_null_space_is_only_the_constant_2d_fractional_s(
     assert_scale_free_joint_null_is_only_constant(data.view(), &spec);
 }
 
-/// Fractional `s = 3.5` in d=8, Linear null space. The pair-block
-/// closed-form `R_J^d` for `q ∈ {1, 2}` lands in the log case (since
-/// `2J − d ∈ {12, 10}` are non-negative even integers for `2s = 7`
-/// integer at d=8) with Wendland CPD order `(2J−d)/2 + 1 ∈ {7, 6}` —
-/// way above the spec's `p_order = 2`. Without the CPD-adequacy gate
-/// in `duchon_closed_form_operator_penalty_converges`, the closed-form
-/// matrix at centers was non-PSD (15 of 30 negative eigenvalues
-/// before the fix). The gate now forces the collocation fallback
-/// `D_qᵀ D_q` (PSD by construction) for any q whose Wendland CPD
-/// order exceeds the polynomial null space we built. This test pins
-/// that the d=8 × fractional-s high-`d` regime — the bench config
-/// the fractional refactor was designed to unlock — works end-to-end
-/// with the joint-null-space property intact.
+/// Fractional `s = 3.5` in d=8, Linear null space. The kernels of the exact
+/// tension and stiffness integrals would be conditionally positive definite only
+/// of order 7 and 6, far above the null space here (`p = 2`), and once gave a
+/// penalty with 15 of 30 eigenvalues negative. A smooth without a length scale
+/// therefore uses the collocation Grams, which are positive semidefinite by
+/// construction.
 #[test]
 fn test_scale_free_duchon_joint_null_space_is_only_the_constant_8d_fractional_s() {
     let mut rows = Vec::new();
@@ -3857,369 +3716,74 @@ fn test_scale_free_duchon_joint_null_space_is_only_the_constant_8d_fractional_s(
     assert_scale_free_joint_null_is_only_constant(data.view(), &spec);
 }
 
+/// Without a length scale, and at the orders `DuchonPairKernel` refuses, tension
+/// and stiffness are the Grams of the gradient and the Hessian at the collocation
+/// points. At (d, m, s) = (3, 2, 1) both integrals diverge at long distances
+/// (d + 2q ≤ 4m).
 #[test]
-fn test_pure_duchon_candidate_factory_falls_back_to_collocation_in_divergent_regime() {
-    // The pure-Duchon `operator_penalty_candidates_closed_form_pure`
-    // factory must keep all three active candidates (mass, tension,
-    // stiffness) finite and non-zero even when the closed-form
-    // Lebesgue penalty is in a divergent regime (UV or IR), by falling
-    // back to collocation `D_q^T D_q` for that q.
-    //
-    // Pure-Duchon Zero nullspace cannot satisfy {pure-Duchon CPD
-    // adequacy `2s < d`, D2 collocation `2(p+s) > d+2`, closed-form
-    // UV `4(m+s) > d+2q`, closed-form IR `d+2q > 4m`} for all
-    // q ∈ {0,1,2} simultaneously — the conditions are arithmetically
-    // incompatible. So we don't drive this test through
-    // `build_duchon_basis` (which validates everything up-front);
-    // instead we feed the factory hand-built D0/D1/D2 and confirm
-    // its per-q convergence-gating logic preserves the candidate
-    // count even when the closed-form Lebesgue penalty is zero.
-    //
-    // Picks (m=2, s=1, d=3): closed-form q=2 IR fails (d+2q = 7 < 4m
-    // = 8) so the factory must fall back to collocation `D_2^T D_2`
-    // for stiffness; q=1 UV/IR both hold, so closed-form is used.
-    //
-    // Exercising the q=2 stiffness fallback requires the stiffness dial
-    // to be active. `DuchonOperatorPenaltySpec::default()` deliberately
-    // disables stiffness (`Primary` is the exact, superior curvature), so
-    // this factory-level test of the divergent-regime fallback drives the
-    // factory with all three dials active.
-    use ndarray::Array2 as A2;
-    let k = 16usize;
-    let d = 3usize;
-    let mut state: u64 = 0xDEADBEEF;
-    let mut next_unit = || -> f64 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract()
+fn duchon_operator_penalties_without_an_integral_are_collocation_grams() {
+    let (k, d) = (16, 3);
+    let centers = Array2::from_shape_fn((k, d), |(i, axis)| {
+        ((i + 1) as f64 * [0.754_877_7, 0.569_840_3, 0.430_159_7][axis]).fract()
+    });
+    let active = || OperatorPenaltySpec::Active {
+        initial_log_lambda: 0.0,
+        prior: None,
     };
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for j in 0..d {
-            centers[[i, j]] = next_unit();
-        }
-    }
-    // Hand-built non-trivial operator matrices in K-dim (no kernel
-    // projection, no polynomial padding, no outer identifiability).
-    let p = k;
-    let mut d0 = A2::<f64>::zeros((p, p));
-    let mut d1 = A2::<f64>::zeros((p * d, p));
-    let mut d2 = A2::<f64>::zeros((p * d * d, p));
-    for i in 0..p {
-        d0[[i, i]] = 1.0;
-        for axis in 0..d {
-            d1[[i * d + axis, i]] = 1.0 + 0.1 * axis as f64;
-            d2[[(i * d + axis) * d + axis, i]] = 1.0;
-        }
-    }
-    let p_order = 2usize;
-    let s_order = 1usize;
-    let candidates = operator_penalty_candidates_closed_form_pure(
-        centers.view(),
-        &d0,
-        &d1,
-        &d2,
-        // Synthetic un-amplified blocks: identity chart (gam#979).
-        1.0,
-        &DuchonOperatorPenaltySpec {
-            mass: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-            tension: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-            stiffness: OperatorPenaltySpec::Active {
-                initial_log_lambda: 0.0,
-                prior: None,
-            },
-        },
-        p_order,
-        s_order as f64,
-        None,
-        None,
-        0,
-        None,
-    )
-    .expect("pure Duchon candidate construction");
-    assert_eq!(
-        candidates.len(),
-        3,
-        "factory must return all three candidates including divergent-regime fallback"
-    );
-    for (i, expected) in [
-        PenaltySource::OperatorMass,
-        PenaltySource::OperatorTension,
-        PenaltySource::OperatorStiffness,
-    ]
-    .iter()
-    .enumerate()
-    {
-        let m = &candidates[i].matrix;
-        let frob_sq: f64 = m.iter().map(|v| v * v).sum();
-        assert!(
-            frob_sq > 0.0,
-            "candidate {i} (source={expected:?}) is identically zero"
-        );
-        assert!(
-            m.iter().all(|v| v.is_finite()),
-            "candidate {i} has non-finite entries"
-        );
-    }
-}
-
-fn assert_matrix_close(lhs: &Array2<f64>, rhs: &Array2<f64>, tol: f64) {
-    assert_eq!(lhs.dim(), rhs.dim(), "matrix shape mismatch");
-    let max_abs = lhs
-        .iter()
-        .zip(rhs.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_abs <= tol,
-        "matrix mismatch: max_abs={max_abs:.3e}, tol={tol:.3e}"
-    );
-}
-
-#[test]
-fn test_hybrid_duchon_candidate_factory_admits_log_riesz_closed_form() {
-    // (d=4, m=1, s=2, q=1) is an even-dimensional log-Riesz case:
-    // d/2 <= 2m. It still satisfies UV/IR/precondition, so the canonical
-    // finite-part log-Riesz branch should be used analytically instead of
-    // silently routing the tension penalty to collocation.
-    use ndarray::Array2 as A2;
-    let k = 9usize;
-    let d = 4usize;
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for axis in 0..d {
-            centers[[i, axis]] = 0.13 * i as f64 + 0.07 * axis as f64 + 0.01 * (i * axis) as f64;
-        }
-    }
-    let d0 = A2::<f64>::zeros((k, k));
-    let d1 = A2::<f64>::zeros((k * d, k));
-    let d2 = A2::<f64>::zeros((k * d * d, k));
-    let eta = [0.11_f64, -0.03, 0.07, -0.05];
     let spec = DuchonOperatorPenaltySpec {
-        mass: OperatorPenaltySpec::Disabled,
-        tension: OperatorPenaltySpec::Active {
-            initial_log_lambda: 0.0,
-            prior: None,
-        },
-        stiffness: OperatorPenaltySpec::Disabled,
+        mass: active(),
+        tension: active(),
+        stiffness: active(),
     };
-    let candidates = operator_penalty_candidates_closed_form(
-        centers.view(),
-        &d0,
-        &d1,
-        &d2,
-        // Synthetic un-amplified blocks: identity chart (gam#979).
-        1.0,
-        &spec,
-        1,
-        2,
-        0.8,
-        Some(&eta),
-        None,
-        0,
-        None,
-    )
-    .expect("hybrid Duchon candidate construction");
-    assert_eq!(candidates.len(), 1);
-    assert!(matches!(
-        candidates[0].source,
-        PenaltySource::OperatorTension
-    ));
-
-    let reference = closed_form_operator_penalty_in_total_basis(
-        centers.view(),
-        1,
-        1,
-        2,
-        1.0 / 0.8,
-        Some(&eta),
-        None,
-        0,
-        None,
-        closed_form_diagonal_lag(centers.view(), 1, 1, 2, 1.0 / 0.8, Some(&eta))
-            .expect("the fixture centres are separated"),
-    );
-    let norm = reference.iter().map(|v| v * v).sum::<f64>().sqrt();
-    assert!(norm > 1e-12);
-    let reference_normalized = reference.mapv(|value| value / norm);
-    assert_matrix_close(&candidates[0].matrix, &reference_normalized, 1e-11);
-}
-
-#[test]
-fn test_pure_duchon_closed_form_pair_block_finite_in_converging_regime_q1() {
-    // Pure-Duchon (κ=0) closed-form pair-block should be finite,
-    // symmetric, and non-zero for (m, s, d, q) inside the Duchon
-    // convergence regime: 4(m+s) > d + 2q AND d + 2q > 4m.
-    //
-    // Closed-form (m=1) restricts q ≤ 2m-1 = 1 by the
-    // partial-fraction precondition `2m - q ≥ 1`. Stiffness (q=2)
-    // would require m≥2; for Linear+ nullspaces the closed-form path
-    // is now active (kernel-sub-block via Q^T G_raw Q), but q=2 still
-    // falls through to collocation when the per-q convergence
-    // predicate fails (covered by
-    // `test_pure_duchon_candidate_factory_falls_back_to_collocation_in_divergent_regime`).
-    //
-    // This test exercises q=1 (tension), the maximal closed-form q
-    // for m=1: d=4, m=1, s=2, q=1.
-    //   UV: 4(m+s) = 12 > d+2q = 6 ✓
-    //   IR: d+2q = 6 > 4m = 4 ✓
-    //   Partial fraction: 2m-q = 1 ✓
-    //   Pure-Duchon CPD adequacy: 2s = 4 < d = 4 fails by equality.
-    // The pair-block primitive doesn't enforce CPD adequacy itself
-    // (that's a separate `validate_duchon_kernel_orders` step), so
-    // we can still call it directly to verify the radial form is
-    // well-defined and produces a finite, symmetric, non-zero matrix.
-    use ndarray::Array2 as A2;
-    let k = 32usize;
-    let d = 4usize;
-    let mut state: u64 = 0xCAFEBABE;
-    let mut next_unit = || -> f64 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract()
-    };
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for j in 0..d {
-            centers[[i, j]] = next_unit();
-        }
-    }
-    let p_order = 1usize;
-    let s_order = 2.0;
-
-    let g = closed_form_anisotropic_pair_block_pure(centers.view(), 1, p_order, s_order, None);
-
-    assert_eq!(g.nrows(), k);
-    assert_eq!(g.ncols(), k);
-    // Finite everywhere (R=0 self-pair is ε-regularized internally).
-    assert!(g.iter().all(|v| v.is_finite()), "non-finite entry");
-    // Symmetric.
-    for i in 0..k {
-        for j in 0..i {
-            assert!(
-                (g[[i, j]] - g[[j, i]]).abs() < 1e-10 * g[[i, j]].abs().max(1.0),
-                "asymmetry at ({i},{j})"
-            );
-        }
-    }
-    // Non-zero (we're in the converging regime where the kernel
-    // doesn't differentiate to zero).
-    let frob_sq: f64 = g.iter().map(|v| v * v).sum();
-    assert!(
-        frob_sq > 0.0,
-        "closed-form pair block is identically zero in converging regime"
-    );
-}
-
-#[test]
-fn test_closed_form_linear_nullspace_kernel_subblock_finite_psd() {
-    // Task #8: with the outer gate flipped, closed-form is admitted at
-    // Linear nullspace order. The kernel sub-block of the resulting
-    // penalty (Q^T G_raw Q where Q spans null(P^T) for the polynomial
-    // block P = [1, x_1, ..., x_d] evaluated at centers) must be
-    // finite, symmetric, and positive semidefinite. The polynomial
-    // block remains zero-padded (Option A: faithful to L²-Lebesgue),
-    // so we verify finiteness/symmetry/PSD on the kernel sub-block
-    // only — that is the contract the team-lead specified for
-    // Linear+ closed-form.
-    use ndarray::Array2 as A2;
-    let k = 24usize;
-    let d = 3usize;
-    let mut state: u64 = 0xBADC0FFE;
-    let mut next_unit = || -> f64 {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-        ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract()
-    };
-    let mut centers = A2::<f64>::zeros((k, d));
-    for i in 0..k {
-        for j in 0..d {
-            centers[[i, j]] = next_unit();
-        }
-    }
-
-    let p_order = 2usize; // m = 2
-    let s_order = 1.0; // s = 1
-
-    // Linear polynomial block: [1, x_1, ..., x_d], (k, d+1).
-    let mut poly = A2::<f64>::zeros((k, d + 1));
-    poly.column_mut(0).fill(1.0);
-    for c in 0..d {
-        poly.column_mut(c + 1).assign(&centers.column(c));
-    }
-    let z = kernel_constraint_nullspace_from_matrix(poly.view())
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "Q construction", e));
-    // Z is (k, kernel_cols) with kernel_cols = k − rank(P) = k − (d+1).
-    let kernel_cols = z.ncols();
-    assert_eq!(kernel_cols, k - (d + 1));
-
-    // Closed-form pair block in raw kernel basis (κ=0, pure Duchon).
-    let g_raw = closed_form_anisotropic_pair_block_pure(
-        centers.view(),
-        1, // q = 1 (tension), maximal closed-form q for these orders
-        p_order,
-        s_order,
-        None,
-    );
-    // Q^T G_raw Q — the kernel sub-block.
-    let zt_g = fast_atb(&z, &g_raw);
-    let g_kernel = fast_ab(&zt_g, &z);
-
-    // Finite, symmetric.
-    assert_eq!(g_kernel.nrows(), kernel_cols);
-    assert_eq!(g_kernel.ncols(), kernel_cols);
-    assert!(g_kernel.iter().all(|v| v.is_finite()));
-    for i in 0..kernel_cols {
-        for j in 0..i {
-            let diff = (g_kernel[[i, j]] - g_kernel[[j, i]]).abs();
-            let scale = g_kernel[[i, j]].abs().max(1.0);
-            assert!(
-                diff < 1e-9 * scale,
-                "kernel sub-block asymmetry at ({i},{j}): {diff:.3e}"
-            );
-        }
-    }
-    // PSD (smallest eigenvalue ≥ -ε·trace via Rayleigh quotient on a
-    // few random unit vectors as a cheap sanity check).
-    let trace: f64 = (0..kernel_cols).map(|i| g_kernel[[i, i]]).sum();
-    for trial in 0..8 {
-        state = state
-            .wrapping_mul(2862933555777941757)
-            .wrapping_add(3037000493);
-        let mut v = vec![0.0_f64; kernel_cols];
-        let mut s2 = 0.0_f64;
-        for vi in v.iter_mut() {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            let u = ((state >> 8) as f64 / ((1u64 << 56) as f64)).fract() - 0.5;
-            *vi = u;
-            s2 += u * u;
-        }
-        let nrm = s2.sqrt().max(1e-300);
-        for vi in v.iter_mut() {
-            *vi /= nrm;
-        }
-        let mut q = 0.0_f64;
-        for i in 0..kernel_cols {
-            let mut row_dot = 0.0;
-            for j in 0..kernel_cols {
-                row_dot += g_kernel[[i, j]] * v[j];
+    for length_scale in [None, Some(0.8)] {
+        let order = DuchonNullspaceOrder::Linear;
+        let workspace = &mut BasisWorkspace::default();
+        let candidates = duchon_operator_penalty_candidates(
+            centers.view(),
+            centers.view(),
+            &spec,
+            length_scale,
+            1.0,
+            order,
+            false,
+            None,
+            None,
+            workspace,
+        )
+        .expect("operator penalties");
+        let ops = build_duchon_collocation_operator_matriceswithworkspace(
+            centers.view(),
+            centers.view(),
+            None,
+            length_scale,
+            1.0,
+            order,
+            None,
+            None,
+            2,
+            None,
+            workspace,
+        )
+        .expect("collocation operators");
+        let expected = [
+            (PenaltySource::OperatorMass, centered_design_gram(&ops.d0)),
+            (PenaltySource::OperatorTension, fast_ata(&ops.d1)),
+            (PenaltySource::OperatorStiffness, fast_ata(&ops.d2)),
+        ];
+        assert_eq!(candidates.len(), expected.len());
+        for (candidate, (source, gram)) in candidates.iter().zip(&expected) {
+            assert_eq!(&candidate.source, source);
+            // The candidate drops eigenvalues below 1e-10 k times the largest.
+            let (gram, norm) = normalize_penalty(gram);
+            assert!((candidate.normalization_scale / norm - 1.0).abs() < 1e-8);
+            for (value, expected) in candidate.matrix.dense().iter().zip(&gram) {
+                assert!(
+                    (value - expected).abs() < 1e-8,
+                    "{source:?} at length scale {length_scale:?}: {value:e}, expected {expected:e}"
+                );
             }
-            q += v[i] * row_dot;
         }
-        assert!(
-            q > -1e-9 * trace.abs().max(1.0),
-            "kernel sub-block not PSD (trial {trial}): v^T G_kernel v = {q:.3e}, trace = {trace:.3e}"
-        );
     }
-    // Non-zero (we're in the converging regime).
-    let frob_sq: f64 = g_kernel.iter().map(|v| v * v).sum();
-    assert!(
-        frob_sq > 0.0,
-        "kernel sub-block is identically zero in converging regime"
-    );
 }
 
 #[test]
