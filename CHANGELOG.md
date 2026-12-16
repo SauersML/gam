@@ -411,10 +411,13 @@
   held only the error of the population part, so more groups made it narrower and worse, and under
   a curved link the prediction was the value of an average group instead of the average over
   groups. The effect is now `N(0, σ_b²)` with the fitted variance between groups, the law
-  `extend_with_group` gives a level that is added by hand. Standard models only; docs/formulas.md
-  names the cases that still leave the variance out. The variance that measure-jet terms add away from their data now reaches the
-  mean under a curved link too, not only the interval. A fit with such a term and a shape
-  constraint refused every interval; it now gives one without that variance.
+  `extend_with_group` gives a level that is added by hand. In simulated Gaussian data a 95 %
+  interval covers the mean of 91 % of new groups after 20 groups of 10 rows, and of 94 to 95 %
+  with random slopes after 40 groups of 15 rows. Standard models only; docs/formulas.md names the
+  cases that still leave the variance out.
+  The variance that measure-jet terms add away from their data now reaches the mean under a curved
+  link too, not only the interval. A fit with such a term and a shape constraint refused every
+  interval; it now gives one without that variance.
 - **Predictions of a flexible-link fit use the right standard errors** (gam#2141). A fit with
   `link(type=flexible(...))` holds the index of its link basis fixed, but its standard errors
   let that index move with the mean coefficients, and so did posterior draws. The standard
@@ -877,15 +880,25 @@
   density has at the mode, so the centre moves with the width. The predictor, the summary and the
   survival location-scale response moments read the same law. Constrained custom-family fits with a design
   hyperparameter get a corrected covariance too. Their correction also reads the covariance before
-  the truncation now; it read the truncated one. Saved models have to be fitted again (payload
-  v42).
+  the truncation now; it read the truncated one. Saved models have to be fitted again.
 
   A projection's residual variance is floored at the rounding band of its two quadratic forms, not
   at `p·ε·max`. That floor had sent an exact half-normal law, whose lift rounded to `1 − ulp`,
   through the orthant cubature.
 
-  An increasing smooth with flat stretches covers too little: its 95 % band held the truth in 79 % of
-  cases, where the smooth without the constraint is at 95 %.
+  Without the average over the smoothing parameters described above, the narrower intervals cover
+  less. On 200 simulated tables of thirty weak groups beside a bound that was not active, the 95 %
+  intervals held the truth in 96.8 % of cases before and in 89.7 % with this change alone; those of
+  the fit without the bound did in 89.9 %. The gap was in the tables whose group variance is
+  estimated at zero, one in six, where they held it in 64 % of cases; in the others it was 95 %. The
+  extra width had hidden it. With the average, on 200 tables of this kind, they hold the truth in
+  95.0 % of cases, with the bound and without it. The tables with a group variance of zero were not
+  counted separately again.
+
+  An increasing smooth with flat stretches still covers too little (gam#4633): with this change alone
+  its 95 % band held the truth in 80 % of cases, where the smooth without the constraint is at 95 %;
+  it was 81 % before. This was not measured again with the average. Of 400 increasing smooths, 9 had
+  no corrected interval before; with this change all have one.
 
 - **`curv()` recovers the sign of κ on data from its own kernel family, reports its range on the
   distance-kernel face when the profile reaches it, and certifies a κ̂ resting on a derived chart
