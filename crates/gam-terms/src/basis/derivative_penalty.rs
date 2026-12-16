@@ -1218,7 +1218,6 @@ mod tests {
             // Re-accumulate with a deliberately excessive rule by treating the
             // integrand as if it were of much higher degree.
             let (nodes, weights) = gauss_legendre(2 * (degree - order + 1) + 5);
-            let mut row = vec![0.0_f64; num_basis];
             let rows = BsplineRows::new(knots.view(), degree, order).unwrap();
             for k in degree..num_basis {
                 let (a, b) = (knots[k], knots[k + 1]);
@@ -1227,11 +1226,11 @@ mod tests {
                 }
                 for (node, weight) in nodes.iter().zip(weights.iter()) {
                     let x = 0.5 * (a + b) + 0.5 * (b - a) * node;
-                    rows.full_row(x, &mut row).unwrap();
+                    let row = rows.dense(ndarray::aview1(&[x]));
                     let w = weight * 0.5 * (b - a);
                     for i in 0..num_basis {
                         for j in 0..num_basis {
-                            s_over[[i, j]] += w * row[i] * row[j];
+                            s_over[[i, j]] += w * row[[0, i]] * row[[0, j]];
                         }
                     }
                 }

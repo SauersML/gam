@@ -1,10 +1,10 @@
 //! gam#1348: outside the knots' domain the derivative of a B-spline basis is the
 //! derivative of its continued values, whichever evaluator computes it. Open
 //! knots keep the boundary value, so the derivative is zero there; clamped knots
-//! continue linearly, so it is the boundary slope. Sparse, dense and scalar
-//! evaluation must agree on both.
+//! continue linearly, so it is the boundary slope. Sparse and dense evaluation
+//! must agree on both.
 
-use gam::terms::basis::{BasisOptions, Dense, KnotSource, Sparse, create_basis, evaluate_bspline_derivative_scalar};
+use gam::terms::basis::{BasisOptions, Dense, KnotSource, Sparse, create_basis};
 use ndarray::{Array1, Array2};
 
 fn open_knots(a: f64, b: f64, m: usize) -> Array1<f64> {
@@ -134,15 +134,17 @@ fn clamped_knot_exterior_derivative_is_boundary_slope_not_zero() {
     let right = knots[num_basis];
     let left = knots[degree];
 
-    let mut at_boundary = vec![0.0; num_basis];
-    let mut at_exterior = vec![0.0; num_basis];
-
-    // Right boundary slope: derivative just inside vs. an exterior point both
-    // resolve to the boundary slope under linear extension.
-    evaluate_bspline_derivative_scalar(right, knots.view(), degree, &mut at_boundary)
-        .expect("d@right");
-    evaluate_bspline_derivative_scalar(right + 0.7, knots.view(), degree, &mut at_exterior)
-        .expect("d@exterior");
+    // Under linear extension a boundary knot and a point beyond it have the
+    // same slope.
+    let slopes_at = |x: f64, beyond: f64| {
+        let points = Array1::from(vec![x, beyond]);
+        let options = BasisOptions::first_derivative();
+        create_basis::<Dense>(points.view(), KnotSource::Provided(knots.view()), degree, options)
+            .expect("boundary slopes")
+            .0
+    };
+    let slopes = slopes_at(right, right + 0.7);
+    let (at_boundary, at_exterior) = (slopes.row(0), slopes.row(1));
 
     let boundary_norm: f64 = at_boundary.iter().map(|v| v.abs()).sum();
     assert!(
@@ -160,10 +162,8 @@ fn clamped_knot_exterior_derivative_is_boundary_slope_not_zero() {
     }
 
     // Same on the left side.
-    evaluate_bspline_derivative_scalar(left, knots.view(), degree, &mut at_boundary)
-        .expect("d@left");
-    evaluate_bspline_derivative_scalar(left - 0.7, knots.view(), degree, &mut at_exterior)
-        .expect("d@left-exterior");
+    let slopes = slopes_at(left, left - 0.7);
+    let (at_boundary, at_exterior) = (slopes.row(0), slopes.row(1));
     for i in 0..num_basis {
         assert!(
             (at_boundary[i] - at_exterior[i]).abs() < 1e-12,

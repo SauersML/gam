@@ -5,7 +5,7 @@
 //! These tests live in release mode and are individually short, so a single
 //! cargo test --test feature_correctness_sweep runs the whole sweep quickly.
 
-use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, cyclic_bspline_derivative_penalty_matrix, evaluate_bspline_derivative_scalar, periodic_bspline_first_derivative_nd};
+use gam::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition, BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, BasisOptions, CenterStrategy, Dense, KnotSource, OneDimensionalBoundary, PenaltySource, PeriodicBSplineBasisSpec, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_periodic_bspline_basis_1d, build_spherical_spline_basis, create_basis, cyclic_bspline_derivative_penalty_matrix, periodic_bspline_first_derivative_nd};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use std::f64::consts::{PI, TAU};
 
@@ -350,10 +350,11 @@ fn bc_bspline_clamped_at_right_has_zero_derivative_at_x_one() {
     else {
         panic!("clamped B-spline should expose its boundary transform");
     };
-    let mut raw = vec![0.0; transform.nrows()];
-    evaluate_bspline_derivative_scalar(1.0, knots.view(), spec.degree, &mut raw).unwrap();
-    let constrained = Array1::from_vec(raw).dot(&transform);
-    for (j, &slope) in constrained.iter().enumerate() {
+    let source = KnotSource::Provided(knots.view());
+    let (slopes, _) =
+        create_basis::<Dense>(xs.view(), source, spec.degree, BasisOptions::first_derivative())
+            .unwrap();
+    for (j, &slope) in slopes.dot(&transform).iter().enumerate() {
         assert!(
             slope.abs() < 1e-10,
             "clamped right: analytic column {j} slope at x=1 should be 0, got {slope}"
