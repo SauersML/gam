@@ -3268,7 +3268,7 @@
                     _ => (kernel(exit, 0, sigma).exp() - kernel(right, 0, sigma).exp()).ln(),
                 }
             };
-            let log_sigma = -0.7;
+            let log_sigma: f64 = -0.7;
             let [log_lik, score, information] =
                 latent_survival_row_frailty_score(&quadctx, &row, mu, log_sigma.exp())
                     .expect("row from masses");
