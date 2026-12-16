@@ -26,7 +26,7 @@ use gam::faer_ndarray::FaerEigh;
 use gam::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
-use gam::{FitResult, fit_from_formula, init_parallelism};
+use gam::{FitResult, fit_from_formula};
 use ndarray::Array2;
 use std::f64::consts::PI;
 
@@ -156,7 +156,6 @@ fn rmse_bar() -> f64 {
 /// does on the same data. The defect was worse on 7 of 8 seeds.
 #[test]
 fn tweedie_default_ps_smooth_recovers_unbiased_mean_no_boundary_blowup_1477() {
-    init_parallelism();
     let mut worse = 0;
     let (mut ps_all, mut cr_all) = (Vec::new(), Vec::new());
     for seed in 481001..=481006 {
@@ -177,7 +176,6 @@ fn tweedie_default_ps_smooth_recovers_unbiased_mean_no_boundary_blowup_1477() {
 /// with a supported linear trend they must recover the Tweedie mean alike.
 #[test]
 fn tweedie_default_double_penalty_matches_single_penalty_no_overshrink_1477() {
-    init_parallelism();
     let mut worse = 0;
     for seed in [481001, 481003, 481004, 481007, 481011] {
         let double = recover(TWEEDIE, DOUBLE, seed);
@@ -208,7 +206,6 @@ fn tweedie_default_double_penalty_matches_single_penalty_no_overshrink_1477() {
 /// charges the mean slope (#1561), which a curvature mode can carry.
 #[test]
 fn double_penalty_ridge_holds_across_family_and_penalty_1477_1476() {
-    init_parallelism();
     for family in ["gaussian", TWEEDIE] {
         for smooth in [SINGLE, DOUBLE] {
             let mut errors = Vec::new();

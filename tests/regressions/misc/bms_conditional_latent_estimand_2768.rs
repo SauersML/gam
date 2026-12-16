@@ -49,9 +49,7 @@
 
 use csv::StringRecord;
 use gam::test_support::rng::TestRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
 const N: usize = 6_000;
 /// `Corr(z, x)`, and the conditional-mean slope the gate has to find.
@@ -202,7 +200,6 @@ fn gaussian_raw_axis_marginal_x_slope() -> f64 {
 
 #[test]
 fn conditional_latent_gate_returns_the_marginal_index() {
-    init_parallelism();
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 

@@ -37,7 +37,7 @@
 //! anisotropic trust region.
 
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula};
 use std::time::Instant;
 
 const N: usize = 195_780;
@@ -46,7 +46,6 @@ const N_PCS: usize = 3;
 fn init() {
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
-    init_parallelism();
 }
 
 // ── Inline RNG (splitmix64 + Box-Muller, no external state) ───────────────

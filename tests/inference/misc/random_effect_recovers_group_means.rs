@@ -13,7 +13,7 @@ use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{encode_recordswith_inferred_schema, init_parallelism};
+use gam::encode_recordswith_inferred_schema;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -21,7 +21,6 @@ use rand_distr::{Distribution, Normal};
 
 #[test]
 fn group_random_effect_recovers_per_group_means() {
-    init_parallelism();
     let mut rng = StdRng::seed_from_u64(23);
     let noise = Normal::new(0.0, 0.20).expect("normal");
 

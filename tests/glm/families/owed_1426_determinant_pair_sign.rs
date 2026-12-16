@@ -29,7 +29,7 @@
 //! localizes the remaining defect to the PENALTY pseudo-logdet side.
 
 use crate::common::{dataset, fit_standard};
-use gam::{FitConfig, init_parallelism};
+use gam::FitConfig;
 use gam::test_support::capture_logs;
 use log::LevelFilter;
 
@@ -84,7 +84,6 @@ fn parse_lambda_max(line: &str) -> Option<f64> {
 
 #[test]
 fn gammalog_determinant_pair_has_correct_occam_sign() {
-    init_parallelism();
     let trace = capture_logs(LevelFilter::Debug, |line| line.contains("#1271-diag"));
 
     let data = build_data(7, 1500);

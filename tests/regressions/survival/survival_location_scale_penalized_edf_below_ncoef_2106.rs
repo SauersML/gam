@@ -17,9 +17,7 @@
 //! `edf_total == ncoef` exactly.
 
 use gam::estimate::BlockRole;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
 /// Numerical-Recipes 64-bit LCG → deterministic uniforms in [0,1).
 struct Lcg {
@@ -47,7 +45,6 @@ impl Lcg {
 #[test]
 fn survival_location_scale_penalized_edf_below_ncoef_2106() {
     gam_runtime::test_support::install_diagnostic_logger();
-    init_parallelism();
 
     // Clean Gaussian AFT on log-time with a FLAT truth in x: log T = 0 + 1·ε.
     // The covariate x is pure noise, so REML shrinks both the location and the

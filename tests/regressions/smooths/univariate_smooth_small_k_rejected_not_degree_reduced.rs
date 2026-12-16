@@ -20,7 +20,7 @@
 use crate::common::fit_standard;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{FitConfig, init_parallelism, load_csvwith_inferred_schema};
+use gam::{FitConfig, load_csvwith_inferred_schema};
 use ndarray::Array2;
 use std::io::Write;
 
@@ -66,8 +66,6 @@ fn fit_and_predict_on_grid(formula: &str, x: &[f64], y: &[f64], x_lo: f64, x_hi:
 
 #[test]
 fn univariate_small_k_smooth_degree_reduces_and_recovers_quadratic() {
-    init_parallelism();
-
     // y = (x - 1.5)^2 on x in [0, 3]: a clean U-shape with a trough at x = 1.5.
     // A k=3 B-spline is a quadratic basis — exactly enough to represent this.
     // Light noise via a self-contained SplitMix64 + Box-Muller (no RNG crate).
@@ -129,8 +127,6 @@ fn univariate_small_k_smooth_degree_reduces_and_recovers_quadratic() {
 
 #[test]
 fn univariate_k_equals_2_smooth_degree_reduces_to_linear_and_fits() {
-    init_parallelism();
-
     // k=2 -> linear basis (degree reduced to 1). Fit a clean increasing line and
     // assert the recovered smooth is monotone increasing end-to-end. The pre-fix
     // path rejected k=2 with "k too small for degree 3".

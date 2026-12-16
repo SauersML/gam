@@ -2,7 +2,7 @@ use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{encode_recordswith_inferred_schema, init_parallelism};
+use gam::encode_recordswith_inferred_schema;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -30,7 +30,6 @@ fn build_dataset(n: usize, sigma: f64, seed: u64) -> gam::data::EncodedDataset {
 
 #[test]
 fn matern_formula_fit_succeeds_on_ordinary_2d_data() {
-    init_parallelism();
     let data = build_dataset(150, 0.05, 7);
 
     let fit = fit_standard("y ~ matern(x1, x2)", &data, &config("gaussian"));

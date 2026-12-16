@@ -23,9 +23,7 @@
 use csv::StringRecord;
 use gam::terms::basis::{CenterStrategy, MaternLengthScale, MaternNu};
 use gam::terms::smooth::{SmoothBasisSpec, TermCollectionSpec};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use gam_math::probability::normal_cdf;
 use std::time::Instant;
 
@@ -126,8 +124,6 @@ fn resolved_auto_matern_scale(
 }
 
 fn fit_issue_case(centers: usize) {
-    init_parallelism();
-
     #[cfg(target_os = "macos")]
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 

@@ -5,7 +5,6 @@
 use crate::common::{config, dataset, fit_standard, term_spec};
 use gam::data::EncodedDataset;
 use gam::geometry::curvature_estimand::{CurvatureVerdict, KappaEstimateSupport};
-use gam::init_parallelism;
 use gam::smooth::{CurvatureInference, SmoothBasisSpec, curvature_inference_forspec};
 use gam::terms::basis::{
     build_constant_curvature_basis, constant_curvature_realized_centers,
@@ -64,7 +63,6 @@ fn draw(design: &Design, formula: &str, kappa: Option<f64>, seed: u64) -> Encode
 }
 
 fn infer(design: &Design, kappa: Option<f64>, seed: u64) -> CurvatureInference {
-    init_parallelism();
     let formula = format!("y ~ curv(x1, x2, {})", design.options);
     let data = draw(design, &formula, kappa, seed);
     let fit = fit_standard(&formula, &data, &config("gaussian"));

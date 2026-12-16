@@ -6,9 +6,7 @@ use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{pearson, rmse};
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use ndarray::Array2;
 
 fn next_unit(state: &mut u64) -> f64 {
@@ -110,8 +108,6 @@ fn fitted_channels(fit: &GaussianLocationScaleFitResult, x: &[f64]) -> (Vec<f64>
 
 #[test]
 fn gaussian_location_scale_recovers_sinusoidal_mean_and_scale() {
-    init_parallelism();
-
     let n = 200;
     let (x, y) = sinusoidal_location_scale_data(n);
     let fit = fit_sinusoidal_location_scale(&x, &y);

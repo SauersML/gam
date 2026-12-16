@@ -18,9 +18,7 @@ use gam::estimate::BlockRole;
 use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use ndarray::Array2;
 
 /// Deterministic uniform stream (64-bit LCG, top 53 bits).
@@ -93,7 +91,6 @@ fn fitted_noise_scale(x: &[f64], y: &[f64]) -> (f64, f64) {
 
 #[test]
 fn gaussian_location_scale_recovers_noise_far_below_one_percent_of_the_spread() {
-    init_parallelism();
     let n = 600;
     // sd(y) ≈ 10/√12 ≈ 2.9, so these are σ / sd(y) ≈ 7e-3, 7e-4 and 7e-5: all
     // below the former fixed floor of 1 % of the spread.

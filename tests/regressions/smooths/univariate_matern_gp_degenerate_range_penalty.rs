@@ -23,7 +23,7 @@
 
 use crate::common::config;
 use csv::StringRecord;
-use gam::{encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{encode_recordswith_inferred_schema, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -46,7 +46,6 @@ fn build_dataset(n: usize, seed: u64) -> gam::data::EncodedDataset {
 
 #[test]
 fn univariate_matern_smooth_fits_ordinary_1d_data_n200() {
-    init_parallelism();
     // Several seeds at n=200 — before the fix the κ optimizer drove a redundant
     // operator's λ to +∞ and the range-penalty eigensolve aborted on a subset of
     // these. They must all fit now.

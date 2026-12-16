@@ -8,9 +8,7 @@
 use csv::StringRecord;
 use gam::inference::formula_dsl::parse_surv_response;
 use gam::pirls::PirlsStatus;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Exp, Normal, Uniform, Weibull};
@@ -77,8 +75,6 @@ fn synth_right_censored_dataset(n: usize, seed: u64) -> gam::inference::data::En
 
 #[test]
 fn fit_surv_two_arg_shorthand_lowers_to_location_scale_with_zero_entry() {
-    init_parallelism();
-
     let data = synth_right_censored_dataset(200, 0);
     let config = FitConfig {
         survival_likelihood: Some("location-scale".to_string()),

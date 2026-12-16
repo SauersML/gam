@@ -37,9 +37,7 @@
 
 use gam::probability::{normal_cdf, standard_normal_quantile};
 use gam::test_support::synthetic::SplitMixNormalRng;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
 /// Sample size. Large enough that the rank baseline is a genuinely good
 /// estimator (so beating it is a statement), small enough that the fit is a
@@ -77,8 +75,6 @@ fn ks_distance_from_uniform(values: &[f64]) -> f64 {
 
 #[test]
 fn ctn_recovers_the_true_lognormal_transform_2600() {
-    init_parallelism();
-
     // ---- the law whose transformation is known in closed form ---------------
     let mut rng = SplitMixNormalRng::new(0x2600_C7Du64);
     let z: Vec<f64> = (0..N).map(|_| rng.standard_normal()).collect();

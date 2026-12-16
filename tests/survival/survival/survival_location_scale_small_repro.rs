@@ -1,8 +1,6 @@
 use csv::StringRecord;
 use gam::pirls::PirlsStatus;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
 fn small_right_censored_location_scale_dataset() -> gam::inference::data::EncodedDataset {
     let headers = ["entry", "exit", "event", "x"]
@@ -104,7 +102,6 @@ fn small_right_censored_location_scale_dataset() -> gam::inference::data::Encode
 
 #[test]
 fn fit_location_scale_survival_with_constant_noise_on_small_right_censored_data() {
-    init_parallelism();
     let data = small_right_censored_location_scale_dataset();
     let config = FitConfig {
         survival_likelihood: Some("location-scale".to_string()),

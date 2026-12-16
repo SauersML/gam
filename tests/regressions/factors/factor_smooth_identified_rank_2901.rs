@@ -15,7 +15,7 @@
 //! band of 1.7e-2 and refused the fit.
 
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula};
 
 const ROWS: &str = "\
 2.73850017014809488e-03,g1,3.25086566037587288e-01
@@ -142,7 +142,6 @@ const ROWS: &str = "\
 
 #[test]
 fn factor_smooth_fit_certifies_its_identified_rank_2901() {
-    init_parallelism();
     let headers = vec!["x".to_string(), "g".to_string(), "y".to_string()];
     let records: Vec<StringRecord> = ROWS
         .lines()

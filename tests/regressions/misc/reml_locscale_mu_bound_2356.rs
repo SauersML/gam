@@ -25,9 +25,7 @@ use gam::gamlss::GaussianLocationScaleFitResult;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::rmse;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use ndarray::Array2;
 use std::f64::consts::PI;
 
@@ -66,7 +64,6 @@ fn plain_arm() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
 
 #[test]
 fn locscale_mu_smooth_reaches_interior_reml_optimum_not_the_over_smoothing_rail() {
-    init_parallelism();
     let (xs, ys, grid_x, truth_mu_grid) = plain_arm();
     let n = xs.len();
 

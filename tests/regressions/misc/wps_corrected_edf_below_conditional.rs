@@ -39,7 +39,7 @@
 use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::inference::model_comparison::model_comparison_from_unified;
-use gam::{encode_recordswith_inferred_schema, init_parallelism};
+use gam::encode_recordswith_inferred_schema;
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -67,7 +67,6 @@ fn build_dataset(n: usize, seed: u64) -> (gam::data::EncodedDataset, Vec<f64>) {
 
 #[test]
 fn wps_corrected_edf_is_not_below_conditional_edf() {
-    init_parallelism();
     let (data, ys) = build_dataset(400, 7);
 
     let std_fit = fit_standard("y ~ s(x)", &data, &config("gaussian"));

@@ -3,7 +3,7 @@
 
 use crate::common::{config, dataset, eta_at, fit_standard, grid, noisy_curve, spectrum};
 use gam::test_support::rng::{Distributions, TestRng};
-use gam::{FitConfig, StandardFitResult, init_parallelism};
+use gam::{FitConfig, StandardFitResult};
 use std::f64::consts::PI;
 
 const SHAPES: [&str; 4] = ["monotone_increasing", "monotone_decreasing", "convex", "concave"];
@@ -15,7 +15,6 @@ fn fit(
     config: &FitConfig,
     points: usize,
 ) -> (StandardFitResult, Vec<f64>) {
-    init_parallelism();
     let formula = format!("y ~ s(x{options})");
     let fit = fit_standard(&formula, &dataset(&[("x", x), ("y", y)]), config);
     let curve = eta_at(&fit, 2, &[(0, &grid(points))]);

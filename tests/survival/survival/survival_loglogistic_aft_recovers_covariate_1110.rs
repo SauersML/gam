@@ -27,14 +27,10 @@
 
 use gam::test_support::rng::TestRng;
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
 #[test]
 fn loglogistic_aft_recovers_location_slope_not_pinned_to_zero() {
-    init_parallelism();
-
     // ---- known log-logistic AFT data-generating process ----
     //   log T = b0 + b_x * x_c + sigma * eps,   eps ~ standard Logistic.
     let n = 320usize;

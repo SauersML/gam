@@ -421,7 +421,6 @@ fn production_like_pc_confound_dataset() -> EncodedDataset {
 
 #[test]
 fn binary_outcome_shape_bms_matern_fit_is_not_refused_by_identifiability_audit() {
-    gam::init_parallelism();
     let data = binary_outcome_shape_dataset();
     let cfg = FitConfig {
         slope_formula: Some("matern(PC1, PC2, PC3, centers=4)".to_string()),
@@ -456,7 +455,6 @@ fn binary_outcome_shape_bms_matern_fit_is_not_refused_by_identifiability_audit()
 
 #[test]
 fn binary_outcome_shape_bms_matern_centers60_are_rank_reduced() {
-    gam::init_parallelism();
     let data = duplicate_pc_binary_outcome_shape_dataset();
     let cfg = FitConfig {
         slope_formula: Some("matern(PC1, PC2, PC3, centers=60, length_scale=1.0)".to_string()),
@@ -492,7 +490,6 @@ fn binary_outcome_shape_bms_matern_centers60_are_rank_reduced() {
 
 #[test]
 fn binary_outcome_shape_bms_shared_matern_prs_pc_confound_starts_outer_solver() {
-    gam::init_parallelism();
     let mut data = binary_outcome_shape_dataset();
     let prs_idx = data
         .headers
@@ -549,7 +546,6 @@ fn binary_outcome_shape_bms_shared_matern_prs_pc_confound_starts_outer_solver() 
 
 #[test]
 fn production_like_binary_outcome_shared_matern_centers10_confound_starts_outer_solver() {
-    gam::init_parallelism();
     let data = production_like_pc_confound_dataset();
     let cfg = FitConfig {
         slope_formula: Some("matern(PC1, PC2, PC3, centers=10, length_scale=1.0)".to_string()),
@@ -592,7 +588,6 @@ fn production_like_binary_outcome_shared_matern_centers10_confound_starts_outer_
 
 #[test]
 fn production_like_binary_outcome_shared_matern_learned_kappa_starts_outer_solver() {
-    gam::init_parallelism();
     let data = production_like_pc_confound_dataset();
     let cfg = FitConfig {
         slope_formula: Some("matern(PC1, PC2, PC3, centers=6)".to_string()),

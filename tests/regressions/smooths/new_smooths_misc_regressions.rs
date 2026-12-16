@@ -8,7 +8,7 @@ use crate::common::{config, dataset, eta_at, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{encode_recordswith_inferred_schema, init_parallelism};
+use gam::encode_recordswith_inferred_schema;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -18,7 +18,6 @@ const TAU: f64 = std::f64::consts::TAU;
 
 #[test]
 fn sphere_wahba_very_fine_k_stable() {
-    init_parallelism();
     let mut rng = StdRng::seed_from_u64(7);
     let u_lat = Uniform::new(-80.0_f64, 80.0).expect("uniform");
     let u_lon = Uniform::new(-179.0_f64, 179.0).expect("uniform");
@@ -51,7 +50,6 @@ fn sphere_wahba_very_fine_k_stable() {
 
 #[test]
 fn periodic_1d_very_fine_k_stable() {
-    init_parallelism();
     let mut rng = StdRng::seed_from_u64(7);
     let u = Uniform::new(0.0_f64, TAU).expect("uniform");
     let noise = Normal::new(0.0, 0.05).expect("normal");
@@ -86,7 +84,6 @@ fn periodic_1d_very_fine_k_stable() {
 
 #[test]
 fn sphere_rejects_nan_y_clearly_at_encode() {
-    init_parallelism();
     // NaN in the response column is caught by the encoder before any fit
     // attempt. Verify the encoder error names the row index and the
     // offending column so the user can locate the bad row.

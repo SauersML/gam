@@ -22,9 +22,7 @@
 
 use csv::StringRecord;
 use gam::solver::estimate::BlockRole;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -49,8 +47,6 @@ fn sigma_b(x: f64) -> f64 {
 
 #[test]
 fn gaulss_by_group_smooth_in_both_blocks_fits_without_hessian_shape_mismatch() {
-    init_parallelism();
-
     // Two groups, each with its own mean and σ function. Group A rows first, then
     // group B, so the inferred categorical levels are ["A", "B"]. A by-group tp
     // smooth in BOTH blocks is exactly the structure whose aliased per-group

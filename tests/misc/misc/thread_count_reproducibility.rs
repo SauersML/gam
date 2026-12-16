@@ -92,7 +92,6 @@ fn words(values: impl IntoIterator<Item = f64>) -> String {
 /// results. Each fixture is its own `#[test]` so the parent can address it by
 /// name with `--exact`; run directly, it is simply a fit that must converge.
 fn print_child_result(kind: &str) {
-    gam::init_parallelism();
     let mut config = FitConfig::default();
     let formula = match kind {
         "gaussian" => {

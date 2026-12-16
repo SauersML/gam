@@ -36,7 +36,7 @@
 //! quality so the fix cannot rot.
 
 use crate::common::{config, dataset, eta_at, fit_standard};
-use gam::{FitResult, fit_from_formula, init_parallelism};
+use gam::{FitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -75,7 +75,6 @@ fn rmse(pred: &[f64], eval_xs: &[f64]) -> f64 {
 
 #[test]
 fn clamped_zero_offset_sine_does_not_abort_startup_validation() {
-    init_parallelism();
     let data = make_data(300, 0.1, 7);
     let eval_xs: Vec<f64> = (0..101).map(|i| 0.10 + 0.80 * (i as f64) / 100.0).collect();
 

@@ -190,12 +190,10 @@ fn fit(nuisance: impl Fn(&str) -> SmoothTermSpec) {
 
 #[test]
 fn matern_nuisance_probit_marginal_slope_is_identifiable() {
-    gam::init_parallelism();
     fit(matern_pc3);
 }
 
 #[test]
 fn duchon_nuisance_probit_marginal_slope_is_identifiable() {
-    gam::init_parallelism();
     fit(duchon_pc3);
 }

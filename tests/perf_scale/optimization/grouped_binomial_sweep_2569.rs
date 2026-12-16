@@ -5,7 +5,7 @@
 //! cardinality 174, 14 and 5; one `s(x, k=6)`; one 5-level factor smooth
 //! (`bs='fs'`, `k=4`); eight linear terms.
 use csv::StringRecord;
-use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism};
+use gam::{FitConfig, encode_recordswith_inferred_schema, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -126,7 +126,6 @@ fn formula() -> String {
 }
 
 fn assert_fits(seed: u64) {
-    init_parallelism();
     let config = FitConfig {
         family: Some("binomial-logit".to_string()),
         weight_column: Some("w".to_string()),

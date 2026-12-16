@@ -8,13 +8,12 @@
 //! happen to stay within tolerance.
 use gam::estimate::BlockRole;
 use gam::gamlss::GaussianLocationScaleFitResult;
-use gam::{FitConfig, FitResult, fit_from_formula, init_parallelism, load_csvwith_inferred_schema};
+use gam::{FitConfig, FitResult, fit_from_formula, load_csvwith_inferred_schema};
 use std::path::Path;
 
 const GAGURINE_CSV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bench/datasets/gagurine.csv");
 
 fn fit_location_scale(noise_formula: &str) -> GaussianLocationScaleFitResult {
-    init_parallelism();
     let ds = load_csvwith_inferred_schema(Path::new(GAGURINE_CSV)).expect("load gagurine.csv");
     let cfg = FitConfig {
         family: Some("gaussian".to_string()),

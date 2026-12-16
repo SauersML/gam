@@ -9,7 +9,7 @@ use crate::common::{config, fit_standard};
 use csv::StringRecord;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
-use gam::{encode_recordswith_inferred_schema, init_parallelism};
+use gam::encode_recordswith_inferred_schema;
 use ndarray::Array2;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -17,8 +17,6 @@ use rand_distr::{Distribution, Normal, Uniform};
 
 #[test]
 fn te_x1_x2_formula_fits_separable_truth() {
-    init_parallelism();
-
     let n: usize = 300;
     let mut rng = StdRng::seed_from_u64(0);
     let ux = Uniform::new(-3.0_f64, 3.0_f64).expect("uniform domain");

@@ -42,9 +42,7 @@
 use std::time::Instant;
 
 use csv::StringRecord;
-use gam::{
-    FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
-};
+use gam::{FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula};
 
 /// A tiny deterministic LCG. This is a hang/finiteness regression, not a
 /// truth-recovery test, so we only need a reproducible, fixed data stream — not
@@ -73,8 +71,6 @@ impl Lcg {
 
 #[test]
 fn survival_location_scale_constant_scale_fit_terminates_1389() {
-    init_parallelism();
-
     // ---- constant-scale lognormal AFT data (the inert-qdot hang geometry) ----
     // log T = eta_location + sigma * eps, with a SINGLE constant sigma (no
     // time-varying scale → every row is qdot-inert → the velocity pass is
