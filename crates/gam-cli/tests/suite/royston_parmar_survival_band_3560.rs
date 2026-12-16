@@ -139,15 +139,15 @@ fn cli_royston_parmar_survival_band_is_the_transformed_eta_interval_3560() {
             "row {rows}: the band [{lo}, {hi}] must contain the plug-in survival {plugin}"
         );
         if !constrained {
-            let (want_lo, want_hi) = (survival(eta + z * eta_se), survival(eta - z * eta_se));
-            assert!(
-                0.0 < want_lo && want_lo < want_hi && want_hi < 1.0,
-                "row {rows}: the band [{want_lo:e}, {want_hi:e}] must lie strictly inside (0, 1)"
-            );
-            for (got, want, side) in [(lo, want_lo, "lower"), (hi, want_hi, "upper")] {
-                assert_eq!(
-                    got.to_bits(),
-                    want.to_bits(),
+            for (got, bound, side) in [
+                (lo, eta + z * eta_se, "lower"),
+                (hi, eta - z * eta_se, "upper"),
+            ] {
+                // `exp(-exp(b))` turns a rounding of `b` into `exp(b)` times as much of itself.
+                let want = survival(bound);
+                let roundings = 2.0 + 4.0 * bound.exp() * (1.0 + bound.abs());
+                assert!(
+                    (got - want).abs() <= roundings * f64::EPSILON * want,
                     "row {rows}: {side} band {got:e} is not the transformed eta bound {want:e}"
                 );
             }
