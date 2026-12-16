@@ -17,7 +17,7 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     SurvivalTimeBasisConfig, build_survival_time_basis, predict_survival,
 };
 use ndarray::{Array1, Array2};
@@ -154,7 +154,7 @@ fn predict_cumulative_hazard(model: &FittedModel, data: &gam_data::EncodedDatase
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        InferenceCovarianceMode::Conditional,
+        SurvivalPredictionCovarianceMode::Conditional,
     )
     .expect("predict the fitted cumulative hazard")
     .cumulative_hazard

@@ -37,8 +37,8 @@ use super::{
     // compute functions
     calculate_deviance_from_eta,
     // edf helpers
-    calculate_edf_with_penalty,
-    calculate_edfwithworkspace_with_penalty,
+    calculate_edf,
+    calculate_edf_from_factor,
     compute_constraint_kkt_diagnostics,
     computeworkingweight_derivatives_from_eta,
     constrained_stationarity_norm,
@@ -47,22 +47,20 @@ use super::{
     runworking_model_pirls,
     should_use_sparse_native_pirls,
     solve_penalized_least_squares_implicit,
-    standard_inverse_link_jet,
-    update_glmvectors,
 };
 use super::{
-    GamModelFinalState, WorkingLikelihood, WorkingModel, project_coefficients_to_lower_bounds,
+    GamModelFinalState, WorkingModel, project_coefficients_to_lower_bounds, start_coefficients,
 };
 use crate::active_set;
 use crate::estimate::EstimationError;
 use crate::gpu::pirls_host_dispatch::{try_gaussian_pls_gpu, try_pirls_loop_gpu};
 use faer::sparse::{SparseColMat, Triplet};
-use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator, SymmetricMatrix};
-use gam_math::probability::standard_normal_quantile;
+use gam_linalg::faer_ndarray::compensated_dot;
+use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
+use gam_linalg::utils::StableSolver;
 use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
-    LogSmoothingParamsView, MixtureLinkState, ResolvedLikelihoodScale, ResponseFamily,
-    SasLinkState, StandardLink,
+    LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
 };
 use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
@@ -219,106 +217,152 @@ fn install_certified_refresh(
     summary.state = state;
 }
 
-/// The progress record of a converged-η scale alternation
-/// `scale ← estimate(η̂(scale))`.
+/// The search for the scale that its own mean model gives back, `s = estimate(η̂(s))`.
 ///
-/// The loop it guards ends at its certificate, never at a pass count: a pass is
-/// run because the reported pair is not yet stationary at the installed scale,
-/// and stops being justified when the alternation can no longer reach a scale
-/// at which it would be. Two facts end it, both read off the sequence:
+/// Every pass solves the mean at one scale and estimates the scale from it, and that estimate is the
+/// next scale to try. It may move away for a while and still arrive: a Beta fit from a cold start
+/// climbed `φ: 1.1 → 6.4 → 50 → 1.6e3` before it settled. But once one estimate lay above its scale
+/// and one below, the fixed point is between those two scales, and jumping from one side to the
+/// other need never come closer. The next scale is then where the line through both gaps
+/// `ln(estimate/s)` crosses zero. The gap of an end that stays while the other moves twice in a row
+/// counts half, so that both ends close in (the Illinois rule).
 ///
-/// * **The scale stopped resolving.** A movement at or below `resolution` — the
-///   relative band the estimator's own `n`-term accumulation can hold — is one
-///   the estimator cannot see. The alternation has converged; if β̂ is still not
-///   stationary there, no further pass can change that, and the contradiction
-///   is the fact to report.
-/// * **The alternation oscillates without contracting.** A pass that neither
-///   contracts (`rel_k < rel_{k−1}`) nor continues in the direction the
-///   previous pass moved is neither approaching a fixed point nor leaving the
-///   region where one could exist.
-///
-/// A MONOTONE non-contracting run is deliberately left alone. Refusing on
-/// `r_k ≥ 1` alone would refuse fits that converge: the measured Beta cold
-/// start recorded at that refresh below climbs `φ: 1.1 → 6.4 → 50 → 1.6e3`
-/// with `r_k > 1` at every step, and the same fixture carrying dispersion
-/// climbed to `φ ≈ 1.5e5` through such passes before the next pass converged.
-/// A monotone run that does NOT converge leaves the representable range, and
-/// the estimator and the inner re-solve refuse it there — which is what that
-/// incident measured.
-///
-/// `net` is the caller's own budget for a fixed-point search at this site
-/// (`WorkingModelPirlsOptions::max_iterations`, the iterations it allotted the
-/// inner β fixed point). It is a net, not the criterion: the two rules above
-/// end every healthy and every recognisable unhealthy alternation far inside
-/// it, and reaching it means neither fired while the certificate never passed.
-struct ScaleAlternationProgress {
-    previous_relative_change: Option<f64>,
-    previous_direction: Option<f64>,
+/// The search ends without a scale when the estimate is its scale to the estimator's `resolution`,
+/// when the two sides have met, or after `net` passes, the caller's budget for the inner solve. The
+/// certificate of the reported pair is read before that, so each of the three is a failed fit.
+struct ScaleSearch {
+    /// `ln s` and `ln(estimate/s)` of the nearest scale whose estimate lies below it, and above it.
+    ends: [Option<(f64, f64)>; 2],
+    last_side: Option<usize>,
     passes: usize,
     net: usize,
 }
 
-impl ScaleAlternationProgress {
-    fn new(options: &WorkingModelPirlsOptions) -> Self {
+impl ScaleSearch {
+    fn new(net: usize) -> Self {
         Self {
-            previous_relative_change: None,
-            previous_direction: None,
+            ends: [None; 2],
+            last_side: None,
             passes: 0,
-            net: options.max_iterations,
+            net,
         }
     }
 
-    /// Record pass `k`'s relative scale movement and the direction it moved in,
-    /// and say whether another pass is justified.
-    fn justifies_another_pass(
-        &mut self,
-        relative_change: f64,
-        direction: f64,
-        resolution: f64,
-    ) -> bool {
+    /// The next scale to solve the mean at, after a solve at `scale` gave `estimate`.
+    fn next_scale(&mut self, scale: f64, estimate: f64, resolution: f64) -> Option<f64> {
         self.passes += 1;
-        let contracting = match self.previous_relative_change {
-            Some(previous) => relative_change < previous,
-            None => true,
+        let gap = (estimate / scale).ln();
+        if !(gap.abs() > resolution) || self.passes >= self.net {
+            return None;
+        }
+        let side = usize::from(gap > 0.0);
+        self.ends[side] = Some((scale.ln(), gap));
+        if self.last_side == Some(side)
+            && let Some((_, stayed)) = &mut self.ends[1 - side]
+        {
+            *stayed *= 0.5;
+        }
+        self.last_side = Some(side);
+        let [Some((above, down)), Some((below, up))] = self.ends else {
+            return Some(estimate);
         };
-        let monotone = match self.previous_direction {
-            Some(previous) => previous == direction,
-            None => true,
-        };
-        self.previous_relative_change = Some(relative_change);
-        self.previous_direction = Some(direction);
-        relative_change > resolution && (contracting || monotone) && self.passes < self.net
+        ((above - below).abs() > resolution)
+            .then(|| (below + (above - below) * up / (up - down)).exp())
     }
+}
 
-    /// The refusal a stalled alternation earns, naming both halves of the
-    /// verdict: the reported pair is not stationary at the scale it would be
-    /// reported with, and no further pass is implied by the passes already run.
-    fn refuse(
-        &self,
-        quantity: &str,
-        relative_change: f64,
-        resolution: f64,
-        residual: f64,
-        band: f64,
-    ) -> EstimationError {
-        let ended = if relative_change <= resolution {
-            "the scale has converged to the resolution of its own estimator"
-        } else if self.passes >= self.net {
-            "the inner solve's own fixed-point budget is spent"
+/// Bring an estimated scale and the mean to the pair where each is the estimate at the other.
+///
+/// The inner solve holds the scale that it estimated at its first linear predictor. From a cold
+/// start that is the spread of the response about one common mean, not about the fitted one: a
+/// Gamma shape comes out less than half as large, a Beta precision 3 instead of 20. So the scale is
+/// estimated again at the converged predictor and the coefficients are read at it. While they aren't
+/// stationary there, the mean is solved at the next scale. The reported scale is therefore the
+/// estimate at the reported predictor, and weights, Hessian, covariance and deviance are read at it.
+///
+/// Only the reported fit does this. Inside the search for the smoothing parameters the scale is
+/// fixed: one that followed the residuals of each trial would reward oversmoothing.
+fn settle_scale(
+    model: &mut GamWorkingModel<'_>,
+    summary: &mut WorkingModelPirlsResult,
+    penalty: &PirlsPenalty,
+    options: &WorkingModelPirlsOptions,
+    log: &mut dyn FnMut(&WorkingModelIterationInfo),
+) -> Result<(), EstimationError> {
+    let Some(mut held) = model
+        .likelihood
+        .estimated_scale()
+        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+    else {
+        return Ok(());
+    };
+    // A Beta precision and a negative-binomial θ are part of the mean score itself and are
+    // estimated without the degrees of freedom. The others multiply the whole data term.
+    let in_the_score = matches!(
+        model.likelihood.spec.response,
+        ResponseFamily::Beta { .. } | ResponseFamily::NegativeBinomial { .. }
+    );
+    let family = model.likelihood.spec.response.name();
+    let resolution = scale_estimator_resolution(model.y.len());
+    let mut search = ScaleSearch::new(options.max_iterations);
+    loop {
+        let edf = if in_the_score {
+            0.0
         } else {
-            "the alternation neither contracts nor keeps its direction"
+            calculate_edf(&summary.state.hessian, penalty)?
         };
-        let previous = match self.previous_relative_change {
-            Some(previous) => format!("{previous:e}"),
-            None => "none".to_string(),
+        let estimate = super::estimate_scale_from_eta(
+            &model.likelihood,
+            model.y,
+            summary.state.eta.as_ref(),
+            model.priorweights,
+            edf,
+        )?;
+        model.likelihood = model.likelihood.clone().with_estimated_scale(estimate);
+        let band = converged_eta_refresh_band(summary, options, resolution);
+        let reading = certify_converged_eta_scale(model, summary, options)?;
+        let residual = reading.relative_residual;
+        let certified = if in_the_score {
+            residual <= band
+        } else {
+            let relative_change = (estimate - held).abs() / held;
+            multiplier_refresh_certifies(residual, band, relative_change, resolution)
         };
-        EstimationError::InvalidInput(format!(
-            "{quantity} did not reach its converged-η fixed point: after {passes} pass(es) β̂ is \
-             not stationary at the refreshed value (relative stationarity residual {residual:e} \
-             > certificate band {band:e}) and {ended} (relative change {relative_change:e}, \
-             previous {previous}, estimator resolution {resolution:e})",
-            passes = self.passes
-        ))
+        if certified {
+            install_certified_refresh(summary, options, reading.state, reading.residual);
+            return Ok(());
+        }
+        let next = search.next_scale(held, estimate, resolution);
+        let refused = |to: f64, reason: String| EstimationError::ScaleDidNotSettle {
+            family,
+            passes: search.passes,
+            from: held,
+            to,
+            reason,
+        };
+        let Some(next) = next else {
+            let reason = format!(
+                "the coefficients are not stationary there (relative residual {residual:e}, \
+                 certificate {band:e})"
+            );
+            return Err(refused(estimate, reason));
+        };
+        // The next estimate is read off the residuals of this solve, so it has to end at a minimum.
+        // A response without dispersion around the fitted mean shows here: with a Beta precision of
+        // 1e12 the mean interpolates it and the step search is exhausted.
+        model.likelihood = model.likelihood.clone().with_estimated_scale(next);
+        let solved = runworking_model_pirls(model, summary.beta.clone(), options, Some(&mut *log));
+        let unsolved = |ended: &str| {
+            refused(next, format!("the mean solve there ended with '{ended}'"))
+        };
+        *summary = solved.map_err(|error| unsolved(&error.to_string()))?;
+        if !matches!(
+            summary.status,
+            PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum
+        ) {
+            return Err(unsolved(summary.status.label()));
+        }
+        held = next;
     }
 }
 
@@ -370,507 +414,8 @@ pub fn nfree_skip_row_element_touches() -> u64 {
     NFREE_SKIP_ROW_ELEMENT_TOUCHES.load(Ordering::Relaxed)
 }
 
-/// Contract two vectors with a compensated accumulator and an exact product
-/// split, so the result carries ~1 ulp of its own magnitude rather than ~n ulp.
-///
-/// This exists for one contraction: `qb^T (X^T W z)` in the Gaussian
-/// zero-iteration synthesis below, where the #1033 n-free kappa-trial path
-/// recovers the deviance as `z^T W z - 2 qb^T b + qb^T G qb`. The design is
-/// never realized at the trial psi on that path, so the row-wise
-/// `sum w (y - mu)^2` is unavailable and this cancellation is the only route to
-/// the deviance. It is a large one by construction: measured on the #2624
-/// fixture, `z^T W z = 3.13466938668704074e2` against a converged
-/// `D_p = 4.0e-5` -- 7.1 orders. The profiled-Gaussian REML criterion then
-/// multiplies the RELATIVE error of `D_p` by `(n - M_p)/2`, because its whole
-/// `D_p` dependence is the single term `((n-M_p)/2) * ln(2 pi D_p/(n-M_p))`, so
-/// at n = 600 an error in `D_p` reaches the outer surface 300x magnified.
-/// Resolving this contraction to 1 ulp is therefore cheap insurance on a
-/// quantity the outer surface is unusually sensitive to, and it costs less than
-/// the spelling it replaced (one fewer matvec).
-///
-/// WHAT IT IS NOT. It was landed claiming to be the #2624 fix. **That claim was
-/// measured and is false**, and the measurements are recorded here so the claim
-/// is not re-made:
-///
-/// * Printing BOTH spellings on the SAME calls of the spatial fast path, the
-///   compensation moves `D_p` by 1.8e-14 to 1.1e-13, while the call-to-call
-///   variation of `D_p` at essentially one theta is 5.1e-12. So it perturbs the
-///   value by ~1% of the noise it was supposed to remove; the dominant carrier
-///   is upstream of this contraction (both spellings share `z^T W z` and the
-///   tensor-served `gram_at(psi)` / `rhs_at(psi)`, so a common-mode error
-///   cancels out of their difference and is invisible in it).
-/// * Against the exact row deviance on the live-row lane, it improves the gap
-///   by 2.32x at one point, 1.006x at another of the same depth, and 1.00x
-///   elsewhere.
-/// * On the non-spatial Python witness (`audit_outer_value_agreement`), a wheel
-///   built from the landing commit reproduces `value-only`, `analytic-sample`
-///   and `disagreement = 1.805e-5` BIT-IDENTICALLY to the pre-commit run.
-///
-/// The 8/13 -> 10/13 change in certified #2624 arms that accompanied the
-/// landing is therefore NOT attributable to a quieter criterion. A perturbation
-/// of this size reshuffles the outer trajectory, and on a fixture whose residual
-/// failure mode is "the multistart certifies the wrong basin" that moves arms in
-/// both directions -- which is exactly what was observed, `length_scale` 1.2,
-/// 1.0 and 0.95 gaining and 0.7 regressing.
-///
-/// Neumaier compensation on the running sum, plus `mul_add` to recover the
-/// exact product error. Falls back to the ordinary contraction on a length
-/// mismatch so a shape bug surfaces where shapes are checked, not here.
-fn compensated_dot(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
-    if a.len() != b.len() {
-        return a.dot(b);
-    }
-    let mut sum = 0.0_f64;
-    let mut compensation = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let product = x * y;
-        // `x*y - product` exactly, when an FMA is available.
-        compensation += f64::mul_add(x, y, -product);
-        let next = sum + product;
-        compensation += if sum.abs() >= product.abs() {
-            (sum - next) + product
-        } else {
-            (product - next) + sum
-        };
-        sum = next;
-    }
-    sum + compensation
-}
-
 pub(crate) fn exact_lambdas_from_rho(rho: LogSmoothingParamsView<'_>) -> Array1<f64> {
     rho.exact_exp()
-}
-
-pub(super) fn default_beta_guess_external(
-    p: usize,
-    response: &ResponseFamily,
-    link_function: LinkFunction,
-    y: ArrayView1<f64>,
-    priorweights: ArrayView1<f64>,
-    mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
-) -> Array1<f64> {
-    let mut beta = Array1::<f64>::zeros(p);
-    let intercept_col = 0usize;
-    match link_function {
-        LinkFunction::Logit
-        | LinkFunction::Probit
-        | LinkFunction::CLogLog
-        | LinkFunction::LogLog
-        | LinkFunction::Cauchit
-        | LinkFunction::Sas
-        | LinkFunction::BetaLogistic => {
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                // The Jeffreys-smoothed prevalence `(Σwy + ½)/(Σw + 1)` lies strictly
-                // inside (0, 1) for any response in [0, 1] (until `Σw` nears 2⁵²), so
-                // the link transforms below need no clamp (#2469).
-                let prevalence = (weighted_sum + 0.5) / (totalweight + 1.0);
-                beta[intercept_col] = match link_function {
-                    LinkFunction::Logit => (prevalence / (1.0 - prevalence)).ln(),
-                    LinkFunction::Probit => {
-                        standard_normal_quantile(prevalence).unwrap_or_else(|err| {
-                            // `prevalence` lies inside (0, 1); this fallback is
-                            // only for defensive robustness under non-finite upstream inputs.
-                            log::trace!(
-                                "[PIRLS init] probit intercept seed: Φ⁻¹({prevalence:.6}) \
-                                 failed ({err}); using the logit transform instead"
-                            );
-                            (prevalence / (1.0 - prevalence)).ln()
-                        })
-                    }
-                    LinkFunction::CLogLog => (-(1.0 - prevalence).ln()).ln(),
-                    LinkFunction::LogLog => -(-prevalence.ln()).ln(),
-                    LinkFunction::Cauchit => (std::f64::consts::PI * (prevalence - 0.5)).tan(),
-                    LinkFunction::Sas => solve_intercept_for_prevalence(
-                        link_function,
-                        prevalence,
-                        mixture_link_state,
-                        sas_link_state,
-                    )
-                    .unwrap_or_else(|| {
-                        standard_normal_quantile(prevalence).unwrap_or_else(|err| {
-                            log::trace!(
-                                "[PIRLS init] intercept seed: Φ⁻¹({prevalence:.6}) failed \
-                                 ({err}); using the logit transform instead"
-                            );
-                            (prevalence / (1.0 - prevalence)).ln()
-                        })
-                    }),
-                    LinkFunction::BetaLogistic => solve_intercept_for_prevalence(
-                        link_function,
-                        prevalence,
-                        mixture_link_state,
-                        sas_link_state,
-                    )
-                    .unwrap_or_else(|| {
-                        standard_normal_quantile(prevalence).unwrap_or_else(|err| {
-                            log::trace!(
-                                "[PIRLS init] intercept seed: Φ⁻¹({prevalence:.6}) failed \
-                                 ({err}); using the logit transform instead"
-                            );
-                            (prevalence / (1.0 - prevalence)).ln()
-                        })
-                    }),
-                    // Outer arm guard already filtered out Log/Identity; fall
-                    // back to the canonical logit transform for defensive safety
-                    // if these are ever reached unexpectedly.
-                    LinkFunction::Log
-                    | LinkFunction::Identity
-                    | LinkFunction::Sqrt
-                    | LinkFunction::Inverse
-                    | LinkFunction::InverseSquared => (prevalence / (1.0 - prevalence)).ln(),
-                };
-                if mixture_link_state.is_some() {
-                    beta[intercept_col] = solve_intercept_for_prevalence(
-                        link_function,
-                        prevalence,
-                        mixture_link_state,
-                        sas_link_state,
-                    )
-                    .unwrap_or(beta[intercept_col]);
-                }
-            }
-        }
-        LinkFunction::Identity => {
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                beta[intercept_col] = weighted_sum / totalweight;
-            }
-        }
-        LinkFunction::Log if matches!(response, ResponseFamily::Binomial) => {
-            // Relative-risk regression: the intercept-only root of the
-            // Bernoulli score under `μ = exp(η)` is `η = ln p̂`. The
-            // Jeffreys-smoothed prevalence `(Σwy + ½)/(Σw + 1)` lies strictly
-            // inside (0, 1), so the seed lies strictly inside the feasible set
-            // `η < 0` even when every response is one.
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                beta[intercept_col] = ((weighted_sum + 0.5) / (totalweight + 1.0)).ln();
-            }
-        }
-        LinkFunction::Log => {
-            // For log link, intercept = ln(weighted mean of y)
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                let mean_y = weighted_sum / totalweight;
-                // A zero weighted mean (every response zero) has no finite
-                // log: the intercept keeps its zero seed and the solve judges
-                // the degenerate data itself, instead of starting at the log
-                // of an invented floor (#2469).
-                if mean_y > 0.0 {
-                    beta[intercept_col] = mean_y.ln();
-                }
-            }
-        }
-        LinkFunction::Sqrt => {
-            // The intercept-only root of every variance function's score under
-            // `μ = η²` is `μ = ȳ` (weighted), i.e. `η = √ȳ`, inside the link's
-            // branch `η > 0`. A non-positive mean has no such root; the
-            // intercept keeps its zero seed and the solve reports the domain
-            // violation itself.
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                let mean_y = weighted_sum / totalweight;
-                if mean_y > 0.0 {
-                    beta[intercept_col] = mean_y.sqrt();
-                }
-            }
-        }
-        LinkFunction::Inverse | LinkFunction::InverseSquared => {
-            // The intercept-only root of every power-variance score under
-            // `μ = η^(−a)` is `μ = ȳ` (weighted), i.e. `η = ȳ^(−1/a)`: `1/ȳ` for
-            // the inverse link and `1/ȳ²` for the inverse-squared link. That
-            // seed lies inside the link's domain `η > 0` on every row. A
-            // non-positive mean has no such root; the intercept keeps its zero
-            // seed and the solve reports the domain violation itself.
-            let mut weighted_sum = 0.0;
-            let mut totalweight = 0.0;
-            for (&yi, &wi) in y.iter().zip(priorweights.iter()) {
-                weighted_sum += wi * yi;
-                totalweight += wi;
-            }
-            if totalweight > 0.0 {
-                let mean_y = weighted_sum / totalweight;
-                if mean_y > 0.0 {
-                    beta[intercept_col] = match link_function {
-                        LinkFunction::Inverse => mean_y.recip(),
-                        _ => (mean_y * mean_y).recip(),
-                    };
-                }
-            }
-        }
-    }
-    beta
-}
-
-/// The Fisher working weights `w·(dμ/dη)²/V(μ)` at the cold P-IRLS start: the
-/// coefficient guess [`default_beta_guess_external`] that an inner solve with
-/// no warm start begins from, pushed through the same working update that
-/// solve's first iterate makes. It plays the part of the working weight at
-/// `mustart` in mgcv's `initial.sp`: it needs no solve, so it exists wherever
-/// an inner solve could refuse, and it follows the response's units exactly as
-/// the fitted working weight does, because the start mean is the weighted mean
-/// of `y`. The start is the unconstrained guess; shape constraints and coefficient
-/// bounds only move it inside their cone during the solve.
-pub(crate) fn start_working_weights(
-    x: &DesignMatrix,
-    y: ArrayView1<'_, f64>,
-    priorweights: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
-    config: &PirlsConfig,
-) -> Result<Array1<f64>, EstimationError> {
-    let beta = default_beta_guess_external(
-        x.ncols(),
-        &config.likelihood.spec.response,
-        config.link_function(),
-        y,
-        priorweights,
-        config.link_kind.mixture_state(),
-        config.link_kind.sas_state(),
-    );
-    let eta = x.matrixvectormultiply(&beta) + &offset;
-    fisher_working_weights(y, &eta, priorweights, &config.likelihood, &config.link_kind)
-}
-
-/// The Fisher working weights `w·(dμ/dη)²/V(μ)` at the linear predictor `eta`.
-pub(crate) fn fisher_working_weights(
-    y: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<'_, f64>,
-    likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
-) -> Result<Array1<f64>, EstimationError> {
-    Ok(working_rows(y, eta, priorweights, likelihood, inverse_link)?.0)
-}
-
-/// The Fisher working weights and the working response at the linear predictor `eta`. The score
-/// of a row is its weight times what its response differs from `eta`.
-pub(crate) fn working_rows(
-    y: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
-    priorweights: ArrayView1<'_, f64>,
-    likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
-) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-    let mut mu = Array1::<f64>::zeros(eta.len());
-    let mut weights = mu.clone();
-    let mut z = mu.clone();
-    match inverse_link {
-        InverseLink::Standard(_) => {
-            likelihood.irls_update(y, eta, priorweights, &mut mu, &mut weights, &mut z, None)?
-        }
-        link => {
-            update_glmvectors(y, eta, link, priorweights, &mut mu, &mut weights, &mut z, None)?
-        }
-    }
-    Ok((weights, z))
-}
-
-pub(super) fn solve_intercept_for_prevalence(
-    link_function: LinkFunction,
-    prevalence: f64,
-    mixture_link_state: Option<&MixtureLinkState>,
-    sas_link_state: Option<&SasLinkState>,
-) -> Option<f64> {
-    #[inline]
-    fn f_eta(
-        link_function: LinkFunction,
-        eta: f64,
-        prevalence: f64,
-        mixture_link_state: Option<&MixtureLinkState>,
-        sas_link_state: Option<&SasLinkState>,
-    ) -> f64 {
-        let inverse_link = if let Some(state) = mixture_link_state {
-            InverseLink::Mixture(state.clone())
-        } else if let Some(state) = sas_link_state {
-            match link_function {
-                LinkFunction::BetaLogistic => InverseLink::BetaLogistic(*state),
-                _ => InverseLink::Sas(*state),
-            }
-        } else {
-            // SAFETY: when `sas_link_state` is None, `solve_intercept_for_prevalence`
-            // is only invoked with the five legal `StandardLink` variants (the
-            // dispatch site at pirls.rs:4203 routes Sas/BetaLogistic into the
-            // Some branch above with state).
-            InverseLink::Standard(StandardLink::try_from(link_function).expect(
-                "state-bearing link reached state-less arm in solve_intercept_for_prevalence",
-            ))
-        };
-        standard_inverse_link_jet(&inverse_link, eta)
-            .map(|jet| jet.mu - prevalence)
-            .unwrap_or(f64::NAN)
-    }
-
-    let mut lo = -40.0;
-    let mut hi = 40.0;
-    let mut f_lo = f_eta(
-        link_function,
-        lo,
-        prevalence,
-        mixture_link_state,
-        sas_link_state,
-    );
-    let mut f_hi = f_eta(
-        link_function,
-        hi,
-        prevalence,
-        mixture_link_state,
-        sas_link_state,
-    );
-    if !(f_lo.is_finite() && f_hi.is_finite()) {
-        return None;
-    }
-    for _ in 0..8 {
-        if f_lo <= 0.0 && f_hi >= 0.0 {
-            break;
-        }
-        lo *= 2.0;
-        hi *= 2.0;
-        f_lo = f_eta(
-            link_function,
-            lo,
-            prevalence,
-            mixture_link_state,
-            sas_link_state,
-        );
-        f_hi = f_eta(
-            link_function,
-            hi,
-            prevalence,
-            mixture_link_state,
-            sas_link_state,
-        );
-        if !(f_lo.is_finite() && f_hi.is_finite()) {
-            return None;
-        }
-    }
-    if f_lo > 0.0 {
-        return Some(lo);
-    }
-    if f_hi < 0.0 {
-        return Some(hi);
-    }
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        let f_mid = f_eta(
-            link_function,
-            mid,
-            prevalence,
-            mixture_link_state,
-            sas_link_state,
-        );
-        if !f_mid.is_finite() {
-            return None;
-        }
-        if f_mid > 0.0 {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    Some(0.5 * (lo + hi))
-}
-
-pub(super) fn assemble_pirls_result(
-    working_summary: &WorkingModelPirlsResult,
-    likelihood: GlmLikelihoodSpec,
-    offset: ArrayView1<'_, f64>,
-    penalized_hessian_transformed: SymmetricMatrix,
-    stabilizedhessian_transformed: SymmetricMatrix,
-    edf: f64,
-    penalty_term: f64,
-    finalmu: &Array1<f64>,
-    finalweights: &Array1<f64>,
-    scoreweights: &Array1<f64>,
-    finalz: &Array1<f64>,
-    final_c: &Array1<f64>,
-    final_d: &Array1<f64>,
-    final_dmu_deta: &Array1<f64>,
-    final_d2mu_deta2: &Array1<f64>,
-    final_d3mu_deta3: &Array1<f64>,
-    status: PirlsStatus,
-    reparam_result: ReparamResult,
-    x_transformed: DesignMatrix,
-    coordinate_frame: PirlsCoordinateFrame,
-    linear_constraints_transformed: Option<LinearInequalityConstraints>,
-) -> Result<PirlsResult, EstimationError> {
-    // #1868: the full-assembly path is legitimately O(n) (this is the one-off
-    // final fit, not a per-callback n-free skip); wrap its freshly-realised row
-    // arrays in the shared `ArcArray1` representation (`.into_shared()` moves the
-    // owned buffer into an `Arc`, O(1)). `finalmu`/`solvemu` share one handle.
-    let final_eta_arr = working_summary.state.eta.as_ref().clone();
-    let finalmu_shared = finalmu.clone().into_shared();
-    Ok(PirlsResult {
-        likelihood,
-        beta_transformed: working_summary.beta.clone(),
-        penalized_hessian_transformed,
-        stabilizedhessian_transformed,
-        deviance: working_summary.state.deviance,
-        edf,
-        stable_penalty_term: penalty_term,
-        firth: working_summary.state.firth.clone(),
-        finalweights: finalweights.clone().into_shared(),
-        final_offset: offset.to_owned().into_shared(),
-        final_eta: final_eta_arr.into_shared(),
-        finalmu: finalmu_shared.clone(),
-        solveweights: scoreweights.clone().into_shared(),
-        solveworking_response: finalz.clone().into_shared(),
-        solvemu: finalmu_shared,
-        solve_dmu_deta: final_dmu_deta.clone().into_shared(),
-        solve_d2mu_deta2: final_d2mu_deta2.clone().into_shared(),
-        solve_d3mu_deta3: final_d3mu_deta3.clone().into_shared(),
-        solve_c_array: final_c.clone().into_shared(),
-        solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
-        solve_d_array: final_d.clone().into_shared(),
-        derivatives_unsupported: false,
-        status,
-        iteration: working_summary.iterations,
-        max_abs_eta: working_summary.max_abs_eta,
-        lastgradient_norm: working_summary.lastgradient_norm,
-        gradient_natural_scale: working_summary.state.gradient_natural_scale,
-        penalized_gradient_transformed: working_summary.state.gradient.clone(),
-        last_deviance_change: working_summary.last_deviance_change,
-        last_step_halving: working_summary.last_step_halving,
-        hessian_curvature: working_summary.state.hessian_curvature,
-        exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-        final_lm_lambda: working_summary.final_lm_lambda,
-        final_accept_rho: working_summary.final_accept_rho,
-        constraint_kkt: working_summary.constraint_kkt.clone(),
-        final_kkt_tolerance: working_summary.final_kkt_tolerance,
-        linear_constraints_transformed,
-        reparam_result,
-        x_transformed,
-        coordinate_frame,
-        used_device: false,
-        cache_compacted: false,
-        min_penalized_deviance: working_summary.min_penalized_deviance,
-    })
 }
 
 pub struct PirlsProblem<'a, X> {
@@ -1011,17 +556,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         stable_reparameterization_original_frame,
     };
 
-    // Build a cheap weighted penalty sum for the sparse-native decision
-    // WITHOUT running the expensive eigendecomposition engine.
-    // The full reparameterization is deferred until we know which path we need.
-    let mut cheap_s_lambda = Array2::<f64>::zeros((penalty.p, penalty.p));
-    for (k, cp) in penalty.canonical_penalties.iter().enumerate() {
-        let lam = lambdas_slice.get(k).copied().unwrap_or(0.0);
-        if lam != 0.0 {
-            cp.accumulate_weighted(&mut cheap_s_lambda, lam);
-        }
-    }
-
     let x_original: DesignMatrix = x.into();
     // Auto-detect sparse structure in dense designs so the sparse-native path
     // can engage for structurally sparse models that happen to be stored dense.
@@ -1039,17 +573,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             .and_then(|dense| sparse_from_denseview(dense.view()));
         auto_sparse.unwrap_or(x_original)
     };
-    // A value-only Gaussian probe is already represented completely by its
-    // coefficient-space sufficient statistics and shared frozen row carrier.
-    // It exits through the exact zero-iteration branch below, so constructing
-    // the general workspace with n rows would allocate five length-n scratch
-    // vectors that no consumer reads (#2435). Full gradients, final fits, and
-    // every iterative family retain the ordinary observation workspace.
-    let mut workspace = if cost_only_gaussian_rows.is_some() {
-        PirlsWorkspace::coefficient_only(x_original.ncols())
-    } else {
-        PirlsWorkspace::new(x_original.nrows(), x_original.ncols())
-    };
+    let mut workspace = PirlsWorkspace::default();
     // A value-only Gaussian probe on a sparse design whose cache carries the
     // sparse `XᵀWX` takes the same solve path as the full evaluations of that
     // fit: the sparse solve reads only coefficient-space statistics, and the
@@ -1064,15 +588,20 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             p: x_original.ncols(),
             nnz_x: None,
             nnz_xtwx_symbolic: None,
-            nnz_s_lambda: 0,
+            nnz_s_lambda: None,
             nnz_h_est: None,
             density_h_est: None,
         }
     } else {
         should_use_sparse_native_pirls(
-            &mut workspace,
             &x_original,
-            &cheap_s_lambda,
+            || {
+                let mut s_lambda = Array2::<f64>::zeros((penalty.p, penalty.p));
+                for (canonical, &lambda) in penalty.canonical_penalties.iter().zip(lambdas_slice) {
+                    canonical.accumulate_weighted(&mut s_lambda, lambda);
+                }
+                s_lambda
+            },
             penalty.coefficient_lower_bounds,
             penalty.linear_constraints_original,
         )
@@ -1257,7 +786,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         } else {
             None
         };
-        let (pls_result, _) = solve_penalized_least_squares_implicit(
+        let pls_result = solve_penalized_least_squares_implicit(
             &x_original,
             transform_active.as_ref(),
             y,
@@ -1345,15 +874,15 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // `G qb - b` is formed elementwise above and equals `-S beta` at the
             // inner mode, so the second contraction is over SMALL entries and
             // its absolute error is negligible -- which leaves exactly one
-            // contraction at the `z^T W z` magnitude for `compensated_dot` to
-            // resolve. It also drops a matvec, so it is cheaper than the
-            // spelling it replaces. See `compensated_dot` for the measured size
-            // of what this buys, which is much smaller than the claim it was
-            // landed under.
+            // contraction at the `z^T W z` magnitude, taken compensated.
             let residual_inner = qbeta.dot(&grad_orig);
             let gradient_data = to_active_basis(grad_orig);
+            let weighted_response = match (qbeta.as_slice(), cache.xtwy_orig.as_slice()) {
+                (Some(qbeta), Some(xtwy)) => compensated_dot(qbeta, xtwy),
+                _ => qbeta.dot(&cache.xtwy_orig),
+            };
             let weighted_rss = (cache.centered_weighted_y_sq
-                - compensated_dot(&qbeta, &cache.xtwy_orig)
+                - weighted_response
                 + residual_inner)
                 .max(0.0);
             match resolved_likelihood_scale {
@@ -1399,7 +928,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 let n_rows = offset.len();
                 record_nfree_skip_row_touches(11 * n_rows);
                 let final_eta = offset.to_owned();
-                let finalmu = final_eta.clone();
                 let priorweights_owned = priorweights.to_owned();
                 let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
                     computeworkingweight_derivatives_from_eta(
@@ -1417,11 +945,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     priorweights,
                     deviance,
                 )?;
-                let max_abs_eta = inf_norm(finalmu.iter().copied());
+                let max_abs_eta = inf_norm(final_eta.iter().copied());
+                let final_eta = final_eta.into_shared();
                 ZeroIterRows {
-                    final_offset: offset.to_owned().into_shared(),
-                    final_eta: final_eta.into_shared(),
-                    finalmu: finalmu.into_shared(),
+                    final_offset: final_eta.clone(),
+                    finalmu: final_eta.clone(),
+                    final_eta,
                     finalz: y.to_owned().into_shared(),
                     finalweights: priorweights_owned.into_shared(),
                     solve_dmu_deta: dmu_deta.into_shared(),
@@ -1442,21 +971,18 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // Legitimately O(n) — this is the one-off final assembly / a
             // non-tensor trial, not a per-callback n-free skip.
             let priorweights_owned = priorweights.to_owned();
-            let mut eta = offset.to_owned();
-            eta += &x_original.apply(&qbeta);
-            let final_eta = eta.clone();
-            let finalmu = eta;
+            let mut final_eta = x_original.apply(&qbeta);
+            final_eta += &offset;
 
-            let mut weighted_residual = finalmu.clone();
-            weighted_residual -= &y;
+            let mut weighted_residual = &final_eta - &y;
             weighted_residual *= &priorweights_owned;
             // gradient = Qs^T X^T (w * residual) (composed)
             let xt_wr = x_original.apply_transpose(&weighted_residual);
             let gradient_data = to_active_basis(xt_wr);
-            let score_operands = [
-                to_active_basis(x_original.apply_transpose(&(&finalmu * &priorweights_owned))),
-                to_active_basis(x_original.apply_transpose(&(&y * &priorweights_owned))),
-            ];
+            let xt_w_eta =
+                to_active_basis(x_original.apply_transpose(&(&final_eta * &priorweights_owned)));
+            let xt_w_y = &xt_w_eta - &gradient_data;
+            let score_operands = [xt_w_eta, xt_w_y];
             let deviance = calculate_deviance_from_eta(
                 y,
                 &final_eta,
@@ -1472,7 +998,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 priorweights,
                 deviance,
             )?;
-            let max_abs_eta = inf_norm(finalmu.iter().copied());
+            let max_abs_eta = inf_norm(final_eta.iter().copied());
             let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
                 computeworkingweight_derivatives_from_eta(
                     &config.likelihood,
@@ -1481,11 +1007,13 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     &final_eta,
                     priorweights_owned.view(),
                 )?;
+            let working_eta = LinearPredictor::new(final_eta.clone());
+            let final_eta = final_eta.into_shared();
             ZeroIterRows {
                 final_offset: offset.to_owned().into_shared(),
-                working_eta: LinearPredictor::new(finalmu.clone()),
-                final_eta: final_eta.into_shared(),
-                finalmu: finalmu.into_shared(),
+                working_eta,
+                finalmu: final_eta.clone(),
+                final_eta,
                 finalz: y.to_owned().into_shared(),
                 finalweights: priorweights_owned.into_shared(),
                 solve_dmu_deta: dmu_deta.into_shared(),
@@ -1641,7 +1169,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let x_original_for_result = x_original.clone();
     let mut working_model = GamWorkingModel::new(
-        None, // No pre-materialized x_transformed: use implicit Qs composition
         x_original.clone(),
         coordinate_frame,
         offset,
@@ -1680,14 +1207,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .filter(|beta| beta.len() == penalty.p)
         .map(|beta| beta.to_owned())
         .unwrap_or_else(|| {
-            Coefficients::new(default_beta_guess_external(
+            Coefficients::new(start_coefficients(
                 penalty.p,
                 &config.likelihood.spec.response,
-                link_function,
+                &config.link_kind,
                 y,
                 priorweights,
-                config.link_kind.mixture_state(),
-                config.link_kind.sas_state(),
             ))
         });
     if let Some(lb) = penalty.coefficient_lower_bounds {
@@ -1834,495 +1359,14 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         Some(&mut iteration_logger),
     )?;
 
-    // ── Gamma dispersion: re-estimate the shape at the *converged* η (#678) ──
-    //
-    // The inner LM solve estimates the Gamma shape ν = 1/φ **once** from the
-    // warm-start η and freezes it for the rest of the solve (see the
-    // `gamma_shape_locked` doc on `GamWorkingModel`): holding ν fixed keeps the
-    // product φ·λ — and hence the penalized argmin β̂ — a stationary LM target,
-    // so the gain ratio compares one objective. That lock is correct *within* a
-    // solve, but it pins ν to whatever η the solve started from. When the fit
-    // cold-starts (the final dedicated fit at the converged ρ passes
-    // `warm_start_beta = None`, and the first outer eval starts from a default guess),
-    // that warm-start η has not yet captured the mean structure; the leftover
-    // spread of μ inflates the Gamma deviance term `mean[y/μ − ln(y/μ) − 1]` and
-    // biases ν **down** (φ up) by >2× whenever μ varies appreciably. The mean
-    // surface still converges (β̂ is essentially scale-free here), but the frozen
-    // ν that survives into `UnifiedFitResult::dispersion_phi()` — and from there
-    // into every coefficient SE `Vb = H⁻¹·φ̂`, prediction interval, and
-    // observation-noise interval — is the early, mean-spread-contaminated value.
-    //
-    // Fix: after the solve converges, re-estimate ν at the converged η. If it
-    // moved, re-solve β (warm-started, ν held fixed at the refreshed value) and
-    // repeat, driving the pair (β, ν) to their joint fixed point at the current
-    // λ. At convergence the reported dispersion is the Gamma shape that makes
-    // the Laplace marginal likelihood stationary at the converged mean (the
-    // profile score less the edf/(2ν) charge of −½ log|H|, #4075), and the final
-    // working state — `finalweights`, the penalized Hessian, the deviance, μ —
-    // is rebuilt with that same ν, so `Vb = H⁻¹·φ̂` stays internally consistent.
-    // Warm-started solves (every REML cost eval) already sit near the converged
-    // η, so the first refresh check confirms ν and exits without a re-solve; the
-    // added cost there is a single O(n) shape evaluation plus the one
-    // working-state read that certifies β̂ at the reported ν.
-    let gamma_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            gamma_scale,
-            ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        // The alternation runs until the reported pair certifies or its own
-        // progress record ends it: `converged_eta_refresh_band` supplies the
-        // certificate, `ScaleAlternationProgress` the reason a further pass is
-        // justified. Neither is a pass count.
-        let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
-        loop {
-            // The shape is the stationary point of the Laplace marginal
-            // likelihood at fixed λ, whose −½ log|H| term charges the edf of
-            // the mean model (#4075); the edf is read off the current Hessian.
-            let mean_model_edf =
-                calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
-            let refreshed_shape = super::estimate_gamma_shape_from_eta(
-                &working_model.likelihood.spec.link,
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-                mean_model_edf,
-            )?;
-            let prior_shape = working_model
-                .likelihood
-                .resolved_gamma_shape()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_shape - prior_shape).abs() / prior_shape;
-            // Install the refreshed shape and hold it fixed for any re-solve so
-            // the LM objective stays stationary (the lock is *re-armed*, not
-            // released — the seed-from-warm-start branch in `update_with_curvature`
-            // must not overwrite this deliberately chosen value). Because this
-            // assignment evaluated the shape at the *current* converged η and no
-            // re-solve follows it on the exit paths below, the reported shape
-            // always equals `estimate_gamma_shape_from_eta(final_eta)` — the
-            // self-consistency invariant the in-module Gamma unit test checks.
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_gamma_shape(refreshed_shape);
-            working_model.gamma_shape_locked = true;
-            // Read the reported coefficients at the shape just installed. The
-            // shape rescales the data term of the penalized objective
-            // `k·D(β) + βᵀS_λβ`, so a shape that moved leaves β̂ off-stationary
-            // by `|k_new/k_old − 1|·‖S_λβ̂‖`; that residual is not predicted
-            // here, it is read off the rebuilt gradient.
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if multiplier_refresh_certifies(reading.relative_residual, band, relative_change, resolution)
-            {
-                // β̂ is stationary at the reported shape to the band this solve
-                // certified it at, and the state just read — weights, Hessian,
-                // deviance, and through them `Vb = H⁻¹` and the EDF — was built
-                // at that same shape. Report it.
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_shape - prior_shape).signum(),
-                resolution,
-            ) {
-                // Not a joint (β, shape) fixed point, and the alternation is no
-                // longer moving toward one, so this may not be reported as a fit
-                // (#3544) — exactly as the Gaussian φ refresh below refuses.
-                return Err(progress.refuse(
-                    "Gamma shape",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            }
-            // The shape moved: re-solve β at the corrected shape, warm-started
-            // at the converged β, so the final working state is rebuilt with the
-            // refreshed ν.
-            working_summary = runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            )?;
-        }
-    }
-
-    // ── Tweedie dispersion φ: re-estimate at the *converged* η (#771) ─────────
-    //
-    // Identical in spirit to the Gamma-shape refresh above: the inner LM solve
-    // estimates φ **once** from the warm-start η and freezes it (the
-    // `tweedie_phi_locked` lock), keeping the product φ·λ — and hence β̂ — a
-    // stationary LM target. φ enters only the working weight `prior·μ^{2−p}/φ`
-    // and not the working response, so (like the Gamma shape, and unlike the
-    // Beta precision which couples through the digamma mean score) the mean
-    // surface is essentially scale-free and β̂ barely moves when φ is corrected.
-    // But the frozen warm-start φ is the value that survives into
-    // `FitInference::dispersion` and the covariance `Vb = H⁻¹` (whose √φ scaling
-    // lives in the weight); at a cold-started η ≈ 0 the Pearson residuals carry
-    // the *marginal* spread of y, biasing the estimate. Re-estimating at the
-    // converged η — re-solving β only if φ moved materially — drives (β, φ) to
-    // their joint fixed point, so the reported φ is the converged-mean Pearson
-    // estimate and the final weights/Hessian/SE are internally consistent with
-    // it. Held OFF inside the REML λ search (the flag), φ is refreshed only at
-    // the reported fit, so it cannot couple to the smoothing parameter.
-    let tweedie_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            tweedie_scale,
-            ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        if let ResponseFamily::Tweedie { p } = working_model.likelihood.spec.response {
-            // Same rule as the Gamma shape above: the pass is bought by the
-            // certificate, not by a count.
-            let resolution = scale_estimator_resolution(y.len());
-            let mut progress = ScaleAlternationProgress::new(&options);
-            loop {
-                // Pearson moment on the residual degrees of freedom n₊ − edf
-                // (#4075), with the edf of the current converged mean model.
-                let mean_model_edf =
-                    calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
-                let refreshed_phi = super::estimate_tweedie_phi_from_eta(
-                    y,
-                    working_summary.state.eta.as_ref(),
-                    priorweights,
-                    p,
-                    mean_model_edf,
-                )?;
-                let prior_phi = working_model
-                    .likelihood
-                    .resolved_tweedie_phi()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                let relative_change = (refreshed_phi - prior_phi).abs() / prior_phi;
-                // Install the refreshed φ (the scale metadata the working weight
-                // reads via `fixed_phi()`) and re-arm the lock so a following
-                // re-solve does not overwrite this converged-η value. Because the
-                // exit paths below evaluate φ at the *current* η with no following
-                // re-solve, the reported φ always equals
-                // `estimate_tweedie_phi_from_eta(final_eta)`.
-                working_model.likelihood = working_model
-                    .likelihood
-                    .clone()
-                    .with_tweedie_phi(refreshed_phi);
-                working_model.tweedie_phi_locked = true;
-                // φ rescales the effective penalty, so a φ that moved leaves β̂
-                // off-stationary; read how far at the installed φ.
-                let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-                let reading =
-                    certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-                if multiplier_refresh_certifies(
-                    reading.relative_residual,
-                    band,
-                    relative_change,
-                    resolution,
-                ) {
-                    install_certified_refresh(
-                        &mut working_summary,
-                        &options,
-                        reading.state,
-                        reading.residual,
-                    );
-                    break;
-                }
-                if !progress.justifies_another_pass(
-                    relative_change,
-                    (refreshed_phi - prior_phi).signum(),
-                    resolution,
-                ) {
-                    // Not a joint (β, φ) fixed point, and no further pass is
-                    // implied by the ones already run, so not a fit (#3544).
-                    return Err(progress.refuse(
-                        "Tweedie dispersion φ",
-                        relative_change,
-                        resolution,
-                        reading.relative_residual,
-                        band,
-                    ));
-                }
-                // φ moved materially: re-solve β at the corrected φ, warm-started
-                // at the converged β, so the final working state is rebuilt with
-                // the refreshed φ.
-                working_summary = runworking_model_pirls(
-                    &mut working_model,
-                    working_summary.beta.clone(),
-                    &options,
-                    Some(&mut iteration_logger),
-                )?;
-            }
-        }
-    }
-
-    // ── Gaussian (non-identity link) / inverse Gaussian dispersion φ ─────────
-    //
-    // The same converged-η refresh as the Tweedie φ above, with the scale that
-    // makes the Laplace marginal likelihood stationary at fixed λ,
-    // `φ̂ = Σ wᵢ dᵢ / (n₊ − edf)` (#4075), in place of the Pearson moment. As in
-    // every converged-η refresh, a φ whose alternation has stopped contracting
-    // while β̂ is still off-stationary at it is a failed fit, not a reported one:
-    // the reported φ must be the estimate at the reported η, with β̂ stationary
-    // there.
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            working_model
-                .likelihood
-                .resolved_scale()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-            ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
-        loop {
-            let mean_model_edf =
-                calculate_edf_with_penalty(&working_summary.state.hessian, &penalty_active)?;
-            let refreshed_phi = super::estimate_dispersion_phi_from_eta(
-                &working_model.likelihood.spec.response,
-                &working_model.likelihood.spec.link,
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-                mean_model_edf,
-            )?;
-            let prior_phi = working_model
-                .likelihood
-                .resolved_dispersion_phi()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_phi - prior_phi).abs() / prior_phi;
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_dispersion_phi(refreshed_phi);
-            working_model.dispersion_phi_locked = true;
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if multiplier_refresh_certifies(reading.relative_residual, band, relative_change, resolution)
-            {
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_phi - prior_phi).signum(),
-                resolution,
-            ) {
-                return Err(progress.refuse(
-                    "dispersion φ",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            }
-            working_summary = runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            )?;
-        }
-    }
-
-    // ── Beta precision φ: re-estimate at the *converged* η and drive (β, φ) to
-    //    their joint fixed point (#769) ──────────────────────────────────────
-    //
-    // Like the Gamma shape above, the inner LM solve estimates φ **once** from
-    // the warm-start η and freezes it for the rest of the solve (the
-    // `beta_phi_locked` doc on `GamWorkingModel`): holding φ fixed keeps the
-    // penalized argmin β̂ a stationary LM target so the gain ratio compares one
-    // objective. But that lock pins φ to whatever η the solve started from, and
-    // for the final dedicated fit at the converged ρ the warm-start is the cold
-    // default guess (η ≈ 0, μ ≈ 0.5 everywhere). At the null predictor the
-    // Pearson residuals `(y−μ)²/(μ(1−μ))` capture the full *marginal* spread of
-    // y rather than its *conditional* spread, so the moment estimator
-    // `1+φ = Σw / Σ w·s` returns a precision far too small (≈3 when the truth is
-    // ≈20 here).
-    //
-    // Crucially — and unlike the Gamma shape — φ does **not** factor out of the
-    // Beta mean score. With the logit link the score for β is
-    //     ∂ℓ/∂β = φ · Σᵢ xᵢ (y*ᵢ − μ*ᵢ),   y*ᵢ = logit(yᵢ),
-    //     μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ),
-    // so the root β̂ depends on φ through the digamma terms. A φ that is too
-    // small shrinks every fitted coefficient toward zero. So this refresh is not
-    // cosmetic (as it is for Gamma): the re-solve is what *recovers the mean*.
-    //
-    // Fix: after the cold solve converges, re-estimate φ at the converged η,
-    // re-solve β at the corrected φ (warm-started), and repeat. This is the
-    // betareg alternating mean-fit ↔ φ-estimate scheme; the moment estimator is
-    // a strong contraction once the mean has any structure, so the pair settles
-    // once the climb out of the cold φ is over. Held OFF inside the REML λ search (see the flag
-    // doc), φ is refreshed only here at the reported fit, so it cannot couple to
-    // the smoothing parameter and reward over-smoothing. As with Gamma, every
-    // exit path installs φ evaluated at the *current* η with no following
-    // re-solve, so the reported φ (which flows into `EstimatedBetaPhi`, the
-    // embedded `Beta { phi }`, `dispersion`, and every SE) always equals
-    // `estimate_beta_phi_from_eta(final_eta)`.
-    let beta_scale = working_model
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    if refine_dispersion_at_converged_eta
-        && matches!(
-            beta_scale,
-            ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        )
-    {
-        // The mean moves between passes (φ feeds back through the digamma
-        // score), so this alternation climbs before it contracts; the progress
-        // record below allows a monotone climb for exactly that reason and
-        // never counts passes.
-        let resolution = scale_estimator_resolution(y.len());
-        let mut progress = ScaleAlternationProgress::new(&options);
-        let mut refresh_pass = 0_usize;
-        loop {
-            refresh_pass += 1;
-            let refreshed_phi = super::estimate_beta_phi_from_eta(
-                y,
-                working_summary.state.eta.as_ref(),
-                priorweights,
-            )?;
-            let prior_phi = working_model
-                .likelihood
-                .resolved_beta_precision()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            let relative_change = (refreshed_phi - prior_phi).abs() / prior_phi;
-            // Install the refreshed φ (updates BOTH the `Beta { phi }` family
-            // variant every weight/deviance expression reads and the
-            // `EstimatedBetaPhi` scale metadata) and re-arm the lock so a
-            // following re-solve's `update_with_curvature` does not overwrite
-            // this deliberately chosen value with a fresh cold estimate.
-            working_model.likelihood = working_model
-                .likelihood
-                .clone()
-                .with_beta_phi(refreshed_phi);
-            working_model.beta_phi_locked = true;
-            // φ enters the digamma mean score, so the residual it induces is not
-            // a rescaling of the penalty and cannot be predicted from the
-            // penalty gradient the way the Gamma and Tweedie ones can. It is
-            // READ: one working-state evaluation at the unchanged β̂ under the
-            // installed φ gives the exact β-score there, and the same KKT
-            // certificate decides.
-            let band = converged_eta_refresh_band(&working_summary, &options, resolution);
-            let reading =
-                certify_converged_eta_scale(&mut working_model, &working_summary, &options)?;
-            if reading.relative_residual <= band {
-                // β̂ is stationary at the reported φ to the band this solve
-                // certified it at, and the state just read — weights, Hessian,
-                // deviance, and through them `Vb = H⁻¹` and the EDF — was built
-                // at that same φ. Report it.
-                install_certified_refresh(
-                    &mut working_summary,
-                    &options,
-                    reading.state,
-                    reading.residual,
-                );
-                break;
-            }
-            if !progress.justifies_another_pass(
-                relative_change,
-                (refreshed_phi - prior_phi).signum(),
-                resolution,
-            ) {
-                // The mean was solved at a precision the installed one no longer
-                // matches, and φ feeds back through the digamma mean score, so β̂
-                // is not stationary at the reported φ. Not a joint (β, φ) fixed
-                // point, so not a fit (#3544).
-                return Err(progress.refuse(
-                    "Beta precision φ",
-                    relative_change,
-                    resolution,
-                    reading.relative_residual,
-                    band,
-                ));
-            }
-            // φ moved materially: re-solve β at the corrected φ, warm-started at
-            // the converged β, so the mean is refit under the better precision
-            // and the final working state is rebuilt consistently.
-            //
-            // Every pass of the alternation must land AT A MINIMUM of the mean
-            // objective. The moment estimate reads the Pearson residuals of
-            // whatever η the re-solve returned; continuing from a mean that
-            // exhausted its step search or its iteration budget feeds the next
-            // pass a precision that no minimum produced. Measured on a
-            // noise-free logistic response (`beta_regression_fits_clean_
-            // monotone_separation_prone` before its fixture carried
-            // dispersion): φ ran 1.1 → 6.4 → 50 → 1.6e3 → 1.4e6 → 1.0e12, the
-            // re-solve at 1.0e12 ended `LM step search exhausted`, the loop still
-            // refreshed φ from that η to 5.1e23, and the fit died inside the next
-            // P-IRLS with `did not converge within 300 iterations, gradient
-            // 9.5e12` — a message about the wrong object. A fixed λ rescales
-            // nothing when φ grows, so the effective penalty λ/φ vanishes, the
-            // mean interpolates, the residuals collapse and φ has no finite
-            // fixed point: that is the fact to report, at the pass where it
-            // became measurable.
-            //
-            // `StalledAtValidMinimum` continues the alternation: it is the
-            // objective-resolution exit of a mean that IS at its minimum (the
-            // deviance is ∝ φ, so at a large finite φ the strict certificate is
-            // routinely out of the objective's floating-point reach), and the
-            // same fixture with dispersion reached φ ≈ 1.5e5 through exactly
-            // such passes before its next pass converged. Whether the FINAL
-            // mean is certified is fit assembly's own gate, unchanged here.
-            let deviance_at_prior = working_summary.state.deviance;
-            let refused = |inner_status: String| {
-                EstimationError::BetaPrecisionRefinementDidNotConverge {
-                    passes: refresh_pass,
-                    prior_phi,
-                    refreshed_phi,
-                    deviance: deviance_at_prior,
-                    inner_status,
-                }
-            };
-            working_summary = match runworking_model_pirls(
-                &mut working_model,
-                working_summary.beta.clone(),
-                &options,
-                Some(&mut iteration_logger),
-            ) {
-                Ok(summary) => summary,
-                Err(inner) => return Err(refused(inner.to_string())),
-            };
-            if !matches!(
-                working_summary.status,
-                PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum
-            ) {
-                return Err(refused(working_summary.status.label().to_string()));
-            }
-        }
+    if refine_dispersion_at_converged_eta {
+        settle_scale(
+            &mut working_model,
+            &mut working_summary,
+            &penalty_active,
+            &options,
+            &mut iteration_logger,
+        )?;
     }
 
     // Candidate screens and a rejected post-loop polish are speculative
@@ -2336,15 +1380,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         "finalization",
     )?;
 
-    // Extract workspace before consuming working_model so we can reuse
-    // the pre-allocated buffers in calculate_edfwithworkspace_with_penalty.
-    // into_final_state() drops the workspace field anyway (it uses `..` in
-    // its destructure); we replace it with a zero-sized stub to satisfy the
-    // borrow checker, then keep the real workspace alive for the EDF call.
-    let mut saved_workspace = std::mem::replace(
-        &mut working_model.workspace,
-        PirlsWorkspace::new(0, 0),
-    );
     let final_state = working_model.into_final_state();
     let GamModelFinalState {
         likelihood: final_likelihood,
@@ -2367,22 +1402,22 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // H_eff = X'W_H X + S_λ, with no stabilization ridge (#2901 V22).
     let penalized_hessian_transformed = working_summary.state.hessian.clone();
     let stabilizedhessian_transformed = penalized_hessian_transformed.clone();
-    // Use the workspace-backed variant for the dense path to reuse the
-    // `final_aug_matrix` allocation; the sparse path still allocates
-    // internally because no pre-computed factor is available at this site.
-    let edf = if let Some(dense_h) = penalized_hessian_transformed.as_dense() {
-        calculate_edfwithworkspace_with_penalty(dense_h, &penalty_active, &mut saved_workspace)?
-    } else {
-        calculate_edf_with_penalty(&penalized_hessian_transformed, &penalty_active)?
+    let edf = match penalized_hessian_transformed.as_dense() {
+        Some(dense) => calculate_edf_from_factor(
+            &StableSolver::new().factorize(dense).map_err(|_| {
+                EstimationError::InnerSolveUnresolvedAtRho {
+                    context: "penalized Hessian stable factorization",
+                }
+            })?,
+            &penalty_active,
+        )?,
+        None => calculate_edf(&penalized_hessian_transformed, &penalty_active)?,
     };
 
-    // An exhausted iteration budget stays an exhausted budget. The loop's own
-    // post-loop soft acceptance (`pirls_soft_acceptance`) has already decided
-    // whether this state is a near-stationary plateau. There is no second rescue
-    // here that relabels a max-iteration stop as `StalledAtValidMinimum` because
-    // the step collapsed to a floor, which certifies nothing about stationarity
+    // An exhausted iteration budget stays an exhausted budget: the loop's own
+    // soft acceptance (`pirls_soft_acceptance`) has already decided whether this
+    // state is a near-stationary plateau, and nothing here relabels its status
     // (SPEC rule 21, #2902).
-    let status = working_summary.status;
 
     // Store a lazy ReparamOperator instead of materializing X·Qs.
     // Consumers that truly need dense access can call .to_dense() on demand.
@@ -2391,29 +1426,52 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let x_transformed_final =
         make_reparam_operator(&x_original_for_result, &qs_arc_final, use_sparse_native);
 
-    let pirls_result = assemble_pirls_result(
-        &working_summary,
-        final_likelihood,
-        offset,
+    let finalmu = finalmu.into_shared();
+    let pirls_result = PirlsResult {
+        likelihood: final_likelihood,
+        beta_transformed: working_summary.beta.clone(),
         penalized_hessian_transformed,
         stabilizedhessian_transformed,
+        deviance: working_summary.state.deviance,
         edf,
-        penalty_term,
-        &finalmu,
-        &finalweights,
-        &scoreweights,
-        &finalz,
-        &final_c,
-        &final_d,
-        &final_dmu_deta,
-        &final_d2mu_deta2,
-        &final_d3mu_deta3,
-        status,
-        reparam_result_final,
-        x_transformed_final,
+        stable_penalty_term: penalty_term,
+        firth: working_summary.state.firth.clone(),
+        finalweights: finalweights.into_shared(),
+        final_offset: offset.to_owned().into_shared(),
+        final_eta: working_summary.state.eta.as_ref().clone().into_shared(),
+        finalmu: finalmu.clone(),
+        solveweights: scoreweights.into_shared(),
+        solveworking_response: finalz.into_shared(),
+        solvemu: finalmu,
+        solve_dmu_deta: final_dmu_deta.into_shared(),
+        solve_d2mu_deta2: final_d2mu_deta2.into_shared(),
+        solve_d3mu_deta3: final_d3mu_deta3.into_shared(),
+        solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
+        solve_c_array: final_c.into_shared(),
+        solve_d_array: final_d.into_shared(),
+        derivatives_unsupported: false,
+        status: working_summary.status,
+        iteration: working_summary.iterations,
+        max_abs_eta: working_summary.max_abs_eta,
+        lastgradient_norm: working_summary.lastgradient_norm,
+        gradient_natural_scale: working_summary.state.gradient_natural_scale,
+        penalized_gradient_transformed: working_summary.state.gradient.clone(),
+        last_deviance_change: working_summary.last_deviance_change,
+        last_step_halving: working_summary.last_step_halving,
+        hessian_curvature: working_summary.state.hessian_curvature,
+        exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
+        final_lm_lambda: working_summary.final_lm_lambda,
+        final_accept_rho: working_summary.final_accept_rho,
+        constraint_kkt: working_summary.constraint_kkt.clone(),
+        final_kkt_tolerance: working_summary.final_kkt_tolerance,
+        linear_constraints_transformed: linear_constraints,
+        reparam_result: reparam_result_final,
+        x_transformed: x_transformed_final,
         coordinate_frame,
-        linear_constraints,
-    )?;
+        used_device: false,
+        cache_compacted: false,
+        min_penalized_deviance: working_summary.min_penalized_deviance,
+    };
 
     Ok((pirls_result, working_summary))
 }
@@ -2630,5 +1688,34 @@ mod multiplier_refresh_tests {
         assert!(!multiplier_refresh_certifies(residual, band, 10.0 * resolution, resolution));
         // Nor does a converged scale excuse a residual beyond what its resolution induces.
         assert!(!multiplier_refresh_certifies(band + 2.0 * resolution, band, change, resolution));
+    }
+}
+
+#[cfg(test)]
+mod scale_search_tests {
+    use super::ScaleSearch;
+
+    /// Each map gives back a scale whose logarithm lies on the other side of the fixed point, for
+    /// the last three at least as far away as before. Taking the estimate as the next scale never
+    /// arrives there. The first map comes closer from one side.
+    #[test]
+    fn a_scale_that_jumps_over_its_fixed_point_is_found_between_the_two_sides() {
+        for slope in [0.5, -0.5, -1.0, -1.5, -3.0] {
+            let estimate = |scale: f64| {
+                let log = scale.ln();
+                (0.7 + slope * log - 0.01 * log.powi(3)).exp()
+            };
+            let mut search = ScaleSearch::new(100);
+            let mut scale = 10.0;
+            while let Some(next) = search.next_scale(scale, estimate(scale), 1e-13) {
+                scale = next;
+            }
+            let gap = (estimate(scale) / scale).ln().abs();
+            assert!(
+                gap <= 1e-12 && search.passes < 60,
+                "slope {slope}: {gap:.1e} from the fixed point after {} passes",
+                search.passes
+            );
+        }
     }
 }

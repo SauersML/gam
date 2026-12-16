@@ -5,7 +5,7 @@
 
 use crate::fit_orchestration::descriptors::build_analytic_penalty_registry_from_descriptors;
 use crate::fit_orchestration::{CtnStage1Recipe, FitConfig};
-use crate::inference::model::GroupMetadata;
+use crate::inference::model::{FittedModel, GroupMetadata};
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
 use crate::survival::parse_survival_likelihood_mode;
 use crate::transformation_normal::TransformationNormalConfig;
@@ -15,7 +15,7 @@ mod document;
 pub use document::{
     AnalyticPenaltiesDocument, CtnStage1ConfigDocument, CtnStage1Document, FitRequestConfigDocument,
     FitRequestDocument, LatentCoordinateDocument, LatentCoordinatesDocument,
-    PrecisionHyperpriorDocument, SmoothDescriptorsDocument,
+    PrecisionHyperpriorDocument,
 };
 
 pub use crate::survival::{
@@ -144,11 +144,7 @@ pub(crate) fn resolve_fit_request_config(
     )?;
     fit_config.latents = latent_coordinates;
     fit_config.analytic_penalties = analytic_penalties;
-    fit_config.smooth_overrides = json_config
-        .smooth_descriptors
-        .as_ref()
-        .map(|descriptors| descriptors.to_json_value())
-        .transpose()?;
+    fit_config.smooths = json_config.smooths.unwrap_or_default();
     fit_config.family = json_config.family;
     fit_config.negative_binomial_theta = json_config.negative_binomial_theta;
     fit_config.expectile_tau = json_config.expectile_tau;
@@ -230,7 +226,7 @@ pub(crate) fn resolve_fit_request_config(
         // The frozen CTN is a saved model document (`kind`, `version`, then the
         // model; #3350), so it is decoded through the one saved-model reader,
         // which refuses a foreign envelope by name and runs the save checks.
-        let model = crate::inference::model::FittedModel::from_saved_bytes(text.as_bytes())
+        let model = FittedModel::from_saved_bytes(text.as_bytes())
             .map_err(|error| format!("invalid frozen CTN: {error}"))?;
         fit_config.frozen_ctn = Some(crate::inference::ctn::FrozenCtn(Box::new(model.payload().clone())));
     }

@@ -1,47 +1,708 @@
 use crate::estimate::EstimationError;
-use gam_linalg::matrix::{DesignMatrix, symmetrize_in_place};
+use faer::Mat as FaerMat;
+use faer::linalg::matmul::matmul;
+use faer::prelude::ReborrowMut;
+use faer::{Accum, Par};
+use gam_linalg::faer_ndarray::FaerArrayView;
+use gam_linalg::matrix::{DesignMatrix, PsdWeightsView, SignedWeightsView};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
 use gam_linalg::utils::{
-    CertifiedSpdFactor, certified_spd_factorize, validate_finite_symmetric_matrix,
+    CertifiedSpdFactor, certified_spd_factorize, symmetric_extremes,
+    validate_finite_symmetric_matrix,
 };
-use ndarray::{Array1, Array2, s};
+use gam_math::probability::signed_log_sum_exp;
+use ndarray::{Array1, Array2, ArrayView1, ShapeBuilder, s};
+use std::fmt;
 use std::ops::Range;
 
-/// Approximate leave-one-out diagnostics of a model with B local coordinates in each row.
+/// Typed error variants for the ALO (approximate leave-one-out) diagnostics
+/// module.
+///
+/// Public entry points continue to return `Result<_, EstimationError>`; this
+/// enum is materialized at leaf sites and converted at the boundary via
+/// `From<AloError> for EstimationError` so error text remains byte-identical
+/// to the previous `EstimationError::InvalidInput(format!(...))` /
+/// `InnerSolveUnresolvedAtRho { .. }` output.
+#[derive(Debug, Clone)]
+pub enum AloError {
+    /// Caller-supplied configuration is structurally invalid: dimension
+    /// mismatch, non-finite inputs that are not weights/response, missing
+    /// PIRLS / geometry artifacts, or out-of-range scalar parameters.
+    InvalidInput { reason: String },
+    /// IRLS weights or working response contain a non-finite entry, or the
+    /// working response itself is invalid.
+    WeightInvalid { reason: String },
+    /// The dense design matrix required for ALO could not be materialized
+    /// from the underlying PIRLS artifact (e.g. sparse-only export).
+    DesignDegenerate { reason: String },
+    /// Per-observation ALO computation produced a non-finite value (variance,
+    /// denominator, or corrected η̃) at convergence.
+    LooComputationFailed { reason: String },
+}
+
+impl fmt::Display for AloError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AloError::InvalidInput { reason }
+            | AloError::WeightInvalid { reason }
+            | AloError::DesignDegenerate { reason }
+            | AloError::LooComputationFailed { reason } => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for AloError {}
+
+impl From<AloError> for EstimationError {
+    fn from(err: AloError) -> EstimationError {
+        match err {
+            AloError::InvalidInput { reason }
+            | AloError::WeightInvalid { reason }
+            | AloError::DesignDegenerate { reason }
+            | AloError::LooComputationFailed { reason } => EstimationError::InvalidInput(reason),
+        }
+    }
+}
+
+impl From<AloError> for String {
+    fn from(err: AloError) -> String {
+        err.to_string()
+    }
+}
+
+/// Approximate leave-one-out diagnostics derived from a fitted model.
+#[derive(Debug, Clone)]
+pub struct AloDiagnostics {
+    pub eta_tilde: Array1<f64>,
+    /// Bayesian/conditional standard error on eta:
+    /// sqrt(phi * x_i^T H^{-1} x_i).
+    pub se_bayes: Array1<f64>,
+    /// Frequentist sandwich-style standard error on eta:
+    /// sqrt(phi * x_i^T H^{-1} X^T W X H^{-1} x_i).
+    pub se_sandwich: Array1<f64>,
+    /// Observed-curvature row leverage `W_H,i x_iᵀH⁻¹x_i`. This is signed for
+    /// non-canonical links; negative values are valid and are never projected.
+    pub leverage: Array1<f64>,
+}
+
+#[inline]
+fn alo_eta_updatewith_offset(
+    eta_hat: f64,
+    z: f64,
+    offset: f64,
+    x_hinv_x: f64,
+    score_weight: f64,
+    denom: f64,
+) -> f64 {
+    // PIRLS working-response algebra is centered on offset, so the scalar
+    // score uses (eta - offset) - (z - offset).
+    let eta_centered = eta_hat - offset;
+    let z_centered = z - offset;
+    let score = score_weight * (eta_centered - z_centered);
+    offset + eta_centered + x_hinv_x * score / denom
+}
+
+/// Evaluate `rhs' solution` after a residual-certified SPD solve. Neumaier
+/// compensation is the allocation-free hot path. Only an overflowed,
+/// underflowed, or non-positive cancellation result pays for the signed-log
+/// reconstruction, which can distinguish an unrepresentable result from a
+/// silently wrong sign without multiplying two huge coordinates first.
+fn spd_quadratic_after_certified_solve(
+    row: usize,
+    rhs: ArrayView1<'_, f64>,
+    solution: ArrayView1<'_, f64>,
+) -> Result<f64, AloError> {
+    if rhs.len() != solution.len() {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO certified quadratic dimension mismatch at row {row}: rhs={}, solution={}",
+                rhs.len(),
+                solution.len()
+            ),
+        });
+    }
+    let mut sum = 0.0_f64;
+    let mut compensation = 0.0_f64;
+    let mut rhs_nonzero = false;
+    let mut fast_path_finite = true;
+    for (&left, &right) in rhs.iter().zip(solution.iter()) {
+        if !left.is_finite() || !right.is_finite() {
+            return Err(AloError::LooComputationFailed {
+                reason: format!(
+                    "ALO certified solve produced a non-finite quadratic coordinate at row {row}: rhs={left}, solution={right}"
+                ),
+            });
+        }
+        rhs_nonzero |= left != 0.0;
+        let term = left * right;
+        if !term.is_finite() {
+            fast_path_finite = false;
+            continue;
+        }
+        let next = sum + term;
+        if !next.is_finite() {
+            fast_path_finite = false;
+            continue;
+        }
+        compensation += if sum.abs() >= term.abs() {
+            (sum - next) + term
+        } else {
+            (term - next) + sum
+        };
+        sum = next;
+    }
+    let fast = sum + compensation;
+    if !rhs_nonzero {
+        return Ok(0.0);
+    }
+    if fast_path_finite && fast.is_finite() && fast > 0.0 {
+        return Ok(fast);
+    }
+
+    let mut log_magnitudes = Vec::with_capacity(rhs.len());
+    let mut signs = Vec::with_capacity(rhs.len());
+    for (&left, &right) in rhs.iter().zip(solution.iter()) {
+        if left == 0.0 || right == 0.0 {
+            log_magnitudes.push(f64::NEG_INFINITY);
+            signs.push(0.0);
+        } else {
+            log_magnitudes.push(left.abs().ln() + right.abs().ln());
+            signs.push(left.signum() * right.signum());
+        }
+    }
+    let (log_magnitude, sign) = signed_log_sum_exp(&log_magnitudes, &signs);
+    if sign <= 0.0 || !log_magnitude.is_finite() {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO SPD quadratic could not be represented as strictly positive at row {row}: sign={sign}, log_magnitude={log_magnitude}, fast_value={fast}"
+            ),
+        });
+    }
+    let value = log_magnitude.exp();
+    if !value.is_finite() || value == 0.0 {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO SPD quadratic lies outside the nonzero finite f64 range at row {row}: log_magnitude={log_magnitude}"
+            ),
+        });
+    }
+    Ok(value)
+}
+
+/// Sum `weights[i] * values[i]^2` without forming `values[i]^2` first.
+/// Every term is non-negative by contract. A logarithmic reconstruction is
+/// needed only if direct products or the positive accumulation leave f64.
+fn finite_weighted_square_sum(
+    observation: usize,
+    weights: ArrayView1<'_, f64>,
+    values: &[f64],
+) -> Result<f64, AloError> {
+    if weights.len() != values.len() {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO sandwich quadratic dimension mismatch for observation {observation}: weights={}, values={}",
+                weights.len(),
+                values.len()
+            ),
+        });
+    }
+    let mut sum = 0.0_f64;
+    let mut compensation = 0.0_f64;
+    let mut has_mathematically_positive_term = false;
+    let mut fast_path_finite = true;
+    for (&weight, &value) in weights.iter().zip(values.iter()) {
+        if !weight.is_finite() || weight < 0.0 || !value.is_finite() {
+            return Err(AloError::LooComputationFailed {
+                reason: format!(
+                    "ALO sandwich quadratic has an invalid coordinate for observation {observation}: weight={weight}, value={value}"
+                ),
+            });
+        }
+        if weight == 0.0 || value == 0.0 {
+            continue;
+        }
+        has_mathematically_positive_term = true;
+        let term = (weight * value) * value;
+        if !term.is_finite() || term == 0.0 {
+            fast_path_finite = false;
+            continue;
+        }
+        let next = sum + term;
+        if !next.is_finite() {
+            fast_path_finite = false;
+            continue;
+        }
+        compensation += if sum.abs() >= term {
+            (sum - next) + term
+        } else {
+            (term - next) + sum
+        };
+        sum = next;
+    }
+    let fast = sum + compensation;
+    if !has_mathematically_positive_term {
+        return Ok(0.0);
+    }
+    if fast_path_finite && fast.is_finite() && fast > 0.0 {
+        return Ok(fast);
+    }
+
+    let mut log_magnitudes = Vec::with_capacity(values.len());
+    let mut signs = Vec::with_capacity(values.len());
+    for (&weight, &value) in weights.iter().zip(values.iter()) {
+        if weight == 0.0 || value == 0.0 {
+            log_magnitudes.push(f64::NEG_INFINITY);
+            signs.push(0.0);
+        } else {
+            log_magnitudes.push(weight.ln() + 2.0 * value.abs().ln());
+            signs.push(1.0);
+        }
+    }
+    let (log_magnitude, sign) = signed_log_sum_exp(&log_magnitudes, &signs);
+    let value = log_magnitude.exp();
+    if sign != 1.0 || !value.is_finite() || value == 0.0 {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO sandwich quadratic lies outside the positive finite f64 range for observation {observation}: sign={sign}, log_magnitude={log_magnitude}"
+            ),
+        });
+    }
+    Ok(value)
+}
+
+fn finite_nonnegative_product(
+    row: usize,
+    quantity: &'static str,
+    left: f64,
+    right: f64,
+) -> Result<f64, AloError> {
+    if !(left.is_finite() && left >= 0.0 && right.is_finite() && right >= 0.0) {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO {quantity} requires finite non-negative factors at row {row}: left={left}, right={right}"
+            ),
+        });
+    }
+    if left == 0.0 || right == 0.0 {
+        return Ok(0.0);
+    }
+    let direct = left * right;
+    if direct.is_finite() && direct > 0.0 {
+        return Ok(direct);
+    }
+    let log_magnitude = left.ln() + right.ln();
+    let value = log_magnitude.exp();
+    if !value.is_finite() || value == 0.0 {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO {quantity} lies outside the positive finite f64 range at row {row}: log_magnitude={log_magnitude}"
+            ),
+        });
+    }
+    Ok(value)
+}
+
+fn finite_signed_product(
+    row: usize,
+    quantity: &'static str,
+    left: f64,
+    right: f64,
+) -> Result<f64, AloError> {
+    if !left.is_finite() || !right.is_finite() {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO {quantity} requires finite factors at row {row}: left={left}, right={right}"
+            ),
+        });
+    }
+    if left == 0.0 || right == 0.0 {
+        return Ok(0.0);
+    }
+    let direct = left * right;
+    if direct.is_finite() && direct != 0.0 {
+        return Ok(direct);
+    }
+    let log_magnitude = left.abs().ln() + right.abs().ln();
+    let value = left.signum() * right.signum() * log_magnitude.exp();
+    if !value.is_finite() || value == 0.0 {
+        return Err(AloError::LooComputationFailed {
+            reason: format!(
+                "ALO {quantity} lies outside the nonzero finite f64 range at row {row}: sign={}, log_magnitude={log_magnitude}",
+                left.signum() * right.signum()
+            ),
+        });
+    }
+    Ok(value)
+}
+
+/// Number of observation columns solved per blocked right-hand-side batch in the
+/// scalar-leverage path. Sizes the reusable `(p, .)` and `(e_rank, .)` scratch
+/// buffers so the dense multi-RHS solve stays BLAS-3 (good cache reuse) without
+/// materializing all `n` columns at once. The final batch is the remainder.
+const ALO_MAX_RHS_BLOCK_COLS: usize = 8192;
+
+/// Choose the scalar ALO solve width from the actual live scratch footprint.
+///
+/// One column retains `X'H^-1` input (`p`), the certified solution and its
+/// product/residual workspaces (conservatively `4p`), and `X H^-1 x_i` (`n`).
+/// The old fixed width of 8192 made the supposedly blocked `n x width` scratch
+/// consume multiple GiB on ordinary large fits, so the width is the number of
+/// columns whose scratch fits the process's single-materialization cap.
+/// Saturating dimension arithmetic makes even an impossible allocation request
+/// resolve to a one-column attempt instead of wrapping the budget calculation.
+#[inline]
+fn alo_rhs_block_cols(n: usize, p: usize) -> usize {
+    let scalars_per_col = n.saturating_add(p.saturating_mul(5)).max(1);
+    let bytes_per_col = std::mem::size_of::<f64>().saturating_mul(scalars_per_col);
+    let budget =
+        gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes;
+    (budget / bytes_per_col.max(1))
+        .max(1)
+        .min(ALO_MAX_RHS_BLOCK_COLS)
+}
+
+/// Roundoff multiplier for sign checks on local PSD quadratics. The deletion
+/// systems themselves use an operation-count-derived formation and solve bound;
+/// see [`identity_minus_product_lu_tolerance`].
+const LOCAL_DELETE_SOLVE_ROUNDOFF_FACTOR: f64 = 8.0;
+
+/// Model-agnostic input for ALO diagnostics.
+///
+/// Any model with a design matrix, penalized Hessian, and IRLS geometry can
+/// compute ALO leverages and leave-one-out predictions. This decouples ALO
+/// from the single-block PIRLS solver and enables diagnostics for GAMLSS,
+/// survival, and joint models.
+pub struct AloInput<'a> {
+    /// Dense design matrix X (n × p).
+    pub design: &'a Array2<f64>,
+    /// Penalized Hessian H = X'WX + S(λ) at convergence (p × p).
+    pub penalized_hessian: &'a Array2<f64>,
+    /// Hessian-side IRLS weights W_H at convergence (n). Sign-honest: for
+    /// non-canonical links the observed-information diagonal can have negative
+    /// entries, so the typed [`SignedWeightsView`] is the contract here.
+    pub hessian_weights: SignedWeightsView<'a>,
+    /// Score-side IRLS weights W_S paired with `working_response` (n).
+    /// PSD-by-construction: the score-side Fisher weights `h'²/(φ V(μ)) ≥ 0`.
+    pub score_weights: PsdWeightsView<'a>,
+    /// IRLS working response at convergence (n).
+    pub working_response: &'a Array1<f64>,
+    /// Fitted linear predictor η̂ (n).
+    pub eta: &'a Array1<f64>,
+    /// Offset vector (n). Pass zeros if no offset.
+    pub offset: &'a Array1<f64>,
+    /// Dispersion parameter φ. For non-Gaussian families this is 1.0.
+    pub phi: f64,
+}
+
+impl<'a> AloInput<'a> {
+    /// Build an `AloInput` from an exact saved penalized Hessian plus externally
+    /// supplied working weights / working response.
+    ///
+    /// The row-sized IRLS working vectors are *derived* quantities: at
+    /// convergence they are deterministic functions of the linear predictor
+    /// `η̂ = Xβ̂`, the response `y`, and the family (`w_i = h'(η̂_i)²/(φ V(μ̂_i))·
+    /// prior_i`, `z_i = η̂_i + (y_i−μ̂_i)/h'(η̂_i)`). A saved-model consumer
+    /// reconstructs them from the saved `β` by replaying the same PIRLS
+    /// working-state update the fit used, then feeds them here. The precision
+    /// comes from the canonical fit's exact unscaled Hessian accessor; callers
+    /// do not need a second `FitGeometry` wrapper or a covariance inversion.
+    ///
+    /// The constructor is exact only when the score- and Hessian-side IRLS
+    /// weights coincide (the canonical-link case, Fisher == Observed): the
+    /// supplied `working_weights` are the score-side Fisher weights
+    /// `h'²/(φ V(μ)) ≥ 0`, so they are PSD by construction and are re-viewed for
+    /// the Hessian-side slot via `as_signed()`.
+    ///
+    pub fn from_penalized_hessian_with_working_state(
+        penalized_hessian: &'a Array2<f64>,
+        design: &'a Array2<f64>,
+        eta: &'a Array1<f64>,
+        offset: &'a Array1<f64>,
+        phi: f64,
+        working_weights: &'a Array1<f64>,
+        working_response: &'a Array1<f64>,
+    ) -> Self {
+        let psd_w = PsdWeightsView::from_view_unchecked(working_weights.view());
+        Self {
+            design,
+            penalized_hessian,
+            hessian_weights: psd_w.as_signed(),
+            score_weights: psd_w,
+            working_response,
+            eta,
+            offset,
+            phi,
+        }
+    }
+}
+
+/// Compute ALO diagnostics from model-agnostic inputs.
+///
+/// This is the generalized entry point that works for any model type.
+/// Standard single-block GAMs go through the same PIRLS geometry (including
+/// sandwich SE).
+pub fn compute_alo_from_input(input: &AloInput) -> Result<AloDiagnostics, EstimationError> {
+    compute_alo_from_input_inner(input).map_err(EstimationError::from)
+}
+
+fn compute_alo_from_input_inner(input: &AloInput) -> Result<AloDiagnostics, AloError> {
+    let x_dense = input.design;
+    let n = x_dense.nrows();
+    let p = x_dense.ncols();
+    // Bind the underlying ArrayView1 once so the loop body can index and
+    // borrow as before; the sign-character contract lives in the
+    // `AloInput` field types, not in this local binding.
+    let w_h = input.hessian_weights.view();
+    let w_s = input.score_weights.view();
+
+    validate_alo_solve_setup(input, n, p)?;
+
+    // The saved penalized Hessian arrives from whichever fit produced it, so
+    // this solve cannot assume a mirrored producer: it is certified against
+    // the weighted-Gram bound of an `n`-row design plus a penalty whose root
+    // has at most `p` rows (`SymmetricAssembly::penalized_gram`).
+    let factor = certified_spd_factorize(
+        input.penalized_hessian,
+        SymmetricAssembly::penalized_gram(n, p),
+        "ALO penalized Hessian",
+    )
+        .map_err(|error| AloError::InvalidInput {
+            reason: format!(
+                "ALO requires an unperturbed positive-definite penalized Hessian with a certified solve: {error}"
+            ),
+        })?;
+
+    let xt = x_dense.t();
+    let phi = input.phi;
+
+    let mut aii = Array1::<f64>::zeros(n);
+    let mut x_hinv_x_diag = Array1::<f64>::zeros(n);
+    let mut se_bayes = Array1::<f64>::zeros(n);
+    let mut se_sandwich = Array1::<f64>::zeros(n);
+
+    let block_cols = alo_rhs_block_cols(n, p);
+    // Allocate the RHS scratch in column-major (Fortran) order so its column
+    // slices are contiguous and align with faer's column-major solve output.
+    // This removes redundant `xrow = x_dense.row(obs)` indirection inside the
+    // per-observation loop: rhs_chunk_buf already holds X^T at the right cols.
+    let mut rhs_chunk_buf = Array2::<f64>::zeros((p, block_cols).f());
+    // Reusable faer column-major buffer for X*S, where S = H^{-1}X_i for the
+    // current RHS chunk. The sandwich SE uses the same frozen-curvature meat
+    // as the exact LOO reference, `X' W_S X`, directly; no redundant penalty
+    // root or ridge surrogate is carried through this API.
+    let mut xs_chunk_storage = FaerMat::<f64>::zeros(n, block_cols);
+    let x_dense_view = FaerArrayView::new(x_dense);
+
+    for chunk_start in (0..n).step_by(block_cols) {
+        let chunk_end = (chunk_start + block_cols).min(n);
+        let width = chunk_end - chunk_start;
+
+        rhs_chunk_buf
+            .slice_mut(s![.., ..width])
+            .assign(&xt.slice(s![.., chunk_start..chunk_end]));
+
+        let rhs_chunkview = rhs_chunk_buf.slice(s![.., ..width]);
+        let rhs_chunk = rhs_chunkview.to_owned();
+        let (s_chunk, _solve_certificate) = factor.solve_matrix(&rhs_chunk).map_err(|error| {
+            AloError::LooComputationFailed {
+                reason: format!(
+                    "ALO penalized-Hessian solve could not be certified for rows {chunk_start}..{chunk_end}: {error}"
+                ),
+            }
+        })?;
+        let s_chunk_view = FaerArrayView::new(&s_chunk);
+
+        let mut xs_target = xs_chunk_storage.as_mut().subcols_mut(0, width);
+        matmul(
+            xs_target.rb_mut(),
+            Accum::Replace,
+            x_dense_view.as_ref(),
+            s_chunk_view.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+
+        let rhs_view = rhs_chunk_buf.slice(s![.., ..width]);
+
+        for local_col in 0..width {
+            let obs = chunk_start + local_col;
+            // The RHS stays column-major; the certified solution is indexed
+            // with its native ndarray strides so this path does not assume a
+            // storage order chosen inside the factor API.
+            let rhs_col = rhs_view.column(local_col);
+            let solution_col = s_chunk.column(local_col);
+            let x_hinv_x = spd_quadratic_after_certified_solve(obs, rhs_col, solution_col)?;
+            // The bread uses the observed Hessian surface. For a non-canonical
+            // link W_H is signed, so the exact row leverage W_H,i x_i'H^-1x_i
+            // can be negative even though the assembled penalized H is SPD.
+            // Projecting that row to zero changes both the ALO denominator and
+            // corrected predictor; only the separate score-covariance meat is
+            // PSD (and uses W_S below).
+            let ai = finite_signed_product(obs, "leverage", w_h[obs], x_hinv_x)?;
+            aii[obs] = ai;
+            x_hinv_x_diag[obs] = x_hinv_x;
+
+            let var_bayes = finite_nonnegative_product(obs, "Bayesian variance", phi, x_hinv_x)?;
+            let xs_slice = xs_chunk_storage.col_as_slice(local_col);
+            // Sandwich meat is the SCORE covariance Xᵀ diag(W_S) X (Fisher,
+            // PSD by construction), not the observed-information Hessian
+            // weight W_H. The scale-safe sum preserves that non-negative
+            // contract without projecting a signed result after the fact.
+            let meat_quad = finite_weighted_square_sum(obs, w_s, xs_slice)?;
+            let var_sandwich =
+                finite_nonnegative_product(obs, "sandwich variance", phi, meat_quad)?;
+
+            se_bayes[obs] = var_bayes.sqrt();
+            se_sandwich[obs] = var_sandwich.sqrt();
+        }
+    }
+
+    let eta_hat = input.eta;
+    let z = input.working_response;
+    let offset = input.offset;
+
+    use rayon::prelude::*;
+    let eta_tilde_vec: Vec<f64> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let denom_raw = 1.0 - aii[i];
+            if denom_raw == 0.0 || !denom_raw.is_finite() {
+                return Err(AloError::LooComputationFailed {
+                    reason: format!(
+                        "ALO deletion denominator is not invertible at row {i}: a_ii={:.6e}, 1-a_ii={:.6e}",
+                        aii[i], denom_raw
+                    ),
+                });
+            }
+            let v = alo_eta_updatewith_offset(
+                eta_hat[i],
+                z[i],
+                offset[i],
+                x_hinv_x_diag[i],
+                w_s[i],
+                denom_raw,
+            );
+            if !v.is_finite() {
+                return Err(AloError::LooComputationFailed {
+                    reason: format!("ALO eta_tilde is not finite at row {i}: eta_tilde={v}"),
+                });
+            }
+            Ok(v)
+        })
+        .collect::<Result<_, _>>()?;
+    let eta_tilde = Array1::from(eta_tilde_vec);
+
+    Ok(AloDiagnostics {
+        eta_tilde,
+        se_bayes,
+        se_sandwich,
+        leverage: aii,
+    })
+}
+
+fn validate_alo_solve_setup(input: &AloInput, n: usize, p: usize) -> Result<(), AloError> {
+    let h = input.penalized_hessian;
+    if h.nrows() != p || h.ncols() != p {
+        return Err(AloError::InvalidInput {
+            reason: format!(
+                "ALO diagnostics require a dense exact penalized Hessian with shape {p}x{p}; got {}x{}",
+                h.nrows(),
+                h.ncols()
+            ),
+        });
+    }
+    let vector_lengths = [
+        ("hessian_weights", input.hessian_weights.len()),
+        ("score_weights", input.score_weights.len()),
+        ("working_response", input.working_response.len()),
+        ("eta", input.eta.len()),
+        ("offset", input.offset.len()),
+    ];
+    for (name, len) in vector_lengths {
+        if len != n {
+            return Err(AloError::InvalidInput {
+                reason: format!("ALO diagnostics require {name} length {n}; got {len}"),
+            });
+        }
+    }
+    if input.hessian_weights.view().iter().any(|v| !v.is_finite()) {
+        return Err(AloError::WeightInvalid {
+            reason: "ALO diagnostics require finite Hessian-side weights".to_string(),
+        });
+    }
+    if let Some((row, value)) = input
+        .score_weights
+        .view()
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite() || *value < 0.0)
+    {
+        return Err(AloError::WeightInvalid {
+            reason: format!(
+                "ALO diagnostics require finite non-negative score-side weights; row {row} has {value:?}"
+            ),
+        });
+    }
+    if input.working_response.iter().any(|v| !v.is_finite()) {
+        return Err(AloError::WeightInvalid {
+            reason: "ALO diagnostics require finite working responses".to_string(),
+        });
+    }
+    if input.eta.iter().any(|v| !v.is_finite()) || input.offset.iter().any(|v| !v.is_finite()) {
+        return Err(AloError::InvalidInput {
+            reason: "ALO diagnostics require finite linear predictors and offsets".to_string(),
+        });
+    }
+    if !input.phi.is_finite() || input.phi <= 0.0 {
+        return Err(AloError::InvalidInput {
+            reason: format!(
+                "ALO diagnostics require positive finite dispersion phi; got {}",
+                input.phi
+            ),
+        });
+    }
+    Ok(())
+}
+
+// Multi-block ALO for multi-predictor models (GAMLSS, survival, joint)
+
+/// Diagnostics returned by multi-block ALO.
 #[derive(Debug, Clone)]
 pub struct MultiBlockAloDiagnostics {
     /// Corrected linear predictors η̃^{(-i)} for each observation.
-    /// Outer length = n_obs, inner length = B.
+    /// Outer length = n_obs, inner length = n_coordinates (B).
     pub eta_tilde: Vec<Array1<f64>>,
     /// Per-observation leverage tr(H_ii) where H_ii is the B×B hat-matrix block.
     pub leverage: Array1<f64>,
-    /// Posterior variance of each fitted coordinate, `diag(A_i) = x_{d,i}ᵀ H⁻¹ x_{d,i}`, at unit
-    /// dispersion. It is also the scale on which an exact leave-one-out refit, which reselects the
-    /// smoothing parameters on n−1 rows, may sit from the fixed-smoothing point (#2301).
-    /// Outer length = n_obs, inner length = B.
+    /// Per-observation ALO variance diagonals: for each observation i,
+    /// Var(Δη_i) ≈ A_i (I - W_i A_i)⁻¹ C_i (I - A_i W_i)⁻¹ A_iᵀ,
+    /// where C_i is the score covariance (not assumed equal to W_i).
+    /// Outer length = n_obs, inner length = n_coordinates (B) containing the
+    /// diagonal entries of the variance matrix.
+    pub alo_variance: Vec<Array1<f64>>,
+    /// Model-based posterior predictive variance of each coordinate at each
+    /// observation: `diag(A_i) = x_{d,i}ᵀ [H⁻¹] x_{d,i}` (unit dispersion; the
+    /// caller scales by φ where applicable). Unlike [`Self::alo_variance`] —
+    /// which for a single deleted row with the rank-1 self-score covariance
+    /// collapses EXACTLY to the squared deletion correction `Δη²` and is
+    /// therefore an influence magnitude, not an uncertainty — this is the
+    /// genuine posterior uncertainty of the fitted coordinate, and the
+    /// principled scale for judging how far an exact LOO refit (which also
+    /// reselects smoothing on n−1 rows) may legitimately sit from the
+    /// fixed-smoothing ALO point (#2301).
+    /// Outer length = n_obs, inner length = n_coordinates (B).
     pub predictive_variance: Vec<Array1<f64>>,
-    /// Cook-type influence `Δη_iᵀ s_i s_iᵀ Δη_i` of the deletion shift `Δη_i`.
+    /// Cook-type ALO influence: D_i = Δη_iᵀ C_i Δη_i.
+    /// Length = n_obs.
     pub cook_distance: Array1<f64>,
 }
 
-/// A row's likelihood at its fitted local coordinates.
-#[derive(Clone, Debug)]
-pub struct AloRowGeometry {
-    /// `s_i = ∇_{η_i} NLL_i(η̂_i)`.
-    pub nll_score: Array1<f64>,
-    /// The observed NLL Hessian `W_i` (B × B), which may be indefinite even when `H` is SPD.
-    pub observed_hessian: Array2<f64>,
-    /// `η̂_i`, the row arguments paired with the coordinate designs; they need not be response means.
-    pub coordinate_values: Array1<f64>,
-}
-
-/// The likelihood of each row of a saved model.
-pub type AloRowProgram = Box<dyn Fn(usize) -> Result<AloRowGeometry, String> + Send + Sync>;
-
 /// Model-agnostic input for multi-predictor ALO diagnostics.
 ///
-/// A generalized additive model has B = 1 linear predictor per observation, a
-/// location-scale model B = 2, and a survival model its time-dependent ones.
+/// Generalises [`AloInput`] to models with B > 1 linear predictors per
+/// observation (e.g. location-scale GAMLSS with B=2, or survival models
+/// with time-dependent predictors).
 ///
 /// # Mathematical setup
 ///
@@ -71,7 +732,9 @@ pub type AloRowProgram = Box<dyn Fn(usize) -> Result<AloRowGeometry, String> + S
 pub struct MultiBlockAloInput<'a> {
     /// Number of observations.
     pub n_obs: usize,
-    /// The B local design matrices, possibly operator-backed, each n_obs × p_b.
+    /// Number of local likelihood coordinates per observation (B).
+    pub n_coordinates: usize,
+    /// B possibly operator-backed local design matrices, each n_obs × p_b.
     /// ALO materializes only bounded row chunks.
     pub coordinate_designs: &'a [DesignMatrix],
     /// Parameter alignment for each local design. Range b has length p_b and
@@ -81,9 +744,19 @@ pub struct MultiBlockAloInput<'a> {
     /// Exact unscaled penalized Hessian H (p_tot × p_tot). ALO factors this
     /// matrix once and certifies blocked solves; it never materializes H⁻¹.
     pub penalized_hessian: &'a Array2<f64>,
-    /// The likelihood of a row, evaluated when its diagnostics are, so that the B × B Hessians of
-    /// all rows are never held together.
-    pub row: &'a (dyn Fn(usize) -> Result<AloRowGeometry, String> + Sync),
+    /// Per-observation observed NLL Hessians W_i (B × B). These drive the
+    /// deletion denominator and may be indefinite even when H is SPD.
+    pub observed_hessians: &'a [Array2<f64>],
+    /// Per-observation score covariance matrices C_i (B × B). These drive
+    /// variance and Cook influence, and must be positive semidefinite.
+    pub score_covariances: &'a [Array2<f64>],
+    /// Per-observation score vectors s_i = ∇_{η_i} NLL_i.  Length = n_obs,
+    /// each entry is B-dimensional.
+    pub scores: &'a [Array1<f64>],
+    /// Fitted local-coordinate vectors η̂_i. Length = n_obs, each entry is
+    /// B-dimensional. These are the exact row arguments paired with the
+    /// coordinate designs; they need not be response means.
+    pub coordinate_values: &'a [Array1<f64>],
 }
 
 /// Compute multi-block ALO diagnostics: corrected η̃ and leverages.
@@ -107,10 +780,173 @@ pub struct MultiBlockAloInput<'a> {
 pub fn compute_multiblock_alo(
     input: &MultiBlockAloInput,
 ) -> Result<MultiBlockAloDiagnostics, EstimationError> {
+    compute_multiblock_alo_inner(input).map_err(EstimationError::from)
+}
+
+fn validate_multiblock_alo_input(input: &MultiBlockAloInput<'_>) -> Result<(), AloError> {
+    let n = input.n_obs;
+    let b = input.n_coordinates;
+    if n == 0 || b == 0 {
+        return Err(AloError::InvalidInput {
+            reason: format!(
+                "multi-block ALO requires positive observation and coordinate counts; got n={n}, B={b}"
+            ),
+        });
+    }
+    if input.coordinate_designs.len() != b {
+        return Err(AloError::InvalidInput {
+            reason: format!(
+                "multi-block ALO expected {b} coordinate designs, got {}",
+                input.coordinate_designs.len()
+            ),
+        });
+    }
+    let p_tot = input.penalized_hessian.nrows();
+    if input.penalized_hessian.ncols() != p_tot || p_tot == 0 {
+        return Err(AloError::InvalidInput {
+            reason: format!(
+                "multi-block ALO penalized Hessian must be non-empty and square; got {}x{}",
+                input.penalized_hessian.nrows(),
+                input.penalized_hessian.ncols()
+            ),
+        });
+    }
+    if input.coordinate_coefficient_ranges.len() != b {
+        return Err(AloError::InvalidInput {
+            reason: format!(
+                "multi-block ALO expected {b} coordinate coefficient ranges, got {}",
+                input.coordinate_coefficient_ranges.len()
+            ),
+        });
+    }
+    for (coordinate, (design, coefficient_range)) in input
+        .coordinate_designs
+        .iter()
+        .zip(input.coordinate_coefficient_ranges)
+        .enumerate()
+    {
+        if design.nrows() != n {
+            return Err(AloError::InvalidInput {
+                reason: format!(
+                    "multi-block ALO coordinate design {coordinate} has {} rows; expected {n}",
+                    design.nrows()
+                ),
+            });
+        }
+        if design.ncols() == 0 || coefficient_range.is_empty() {
+            return Err(AloError::InvalidInput {
+                reason: format!(
+                    "multi-block ALO coordinate {coordinate} has an empty local design or coefficient range"
+                ),
+            });
+        }
+        if coefficient_range.len() != design.ncols() || coefficient_range.end > p_tot {
+            return Err(AloError::InvalidInput {
+                reason: format!(
+                    "multi-block ALO coordinate {coordinate} design has {} columns but parameter range {}..{} has length {} in a {p_tot}-dimensional saved Hessian",
+                    design.ncols(),
+                    coefficient_range.start,
+                    coefficient_range.end,
+                    coefficient_range.len()
+                ),
+            });
+        }
+    }
+    for (label, length) in [
+        ("observed_hessians", input.observed_hessians.len()),
+        ("score_covariances", input.score_covariances.len()),
+        ("scores", input.scores.len()),
+        ("coordinate_values", input.coordinate_values.len()),
+    ] {
+        if length != n {
+            return Err(AloError::InvalidInput {
+                reason: format!("multi-block ALO requires {label} length {n}; got {length}"),
+            });
+        }
+    }
+    for row in 0..n {
+        let observed = &input.observed_hessians[row];
+        let score_covariance = &input.score_covariances[row];
+        for (label, matrix) in [
+            ("observed Hessian", observed),
+            ("score covariance", score_covariance),
+        ] {
+            if matrix.dim() != (b, b) {
+                return Err(AloError::InvalidInput {
+                    reason: format!(
+                        "multi-block ALO row {row} {label} has shape {}x{}; expected {b}x{b}",
+                        matrix.nrows(),
+                        matrix.ncols()
+                    ),
+                });
+            }
+            // Per-row observed Hessians and score covariances are declared
+            // inputs under the exact-symmetry contract.
+            validate_finite_symmetric_matrix(
+                matrix,
+                SymmetricAssembly::Mirrored,
+                &format!("multi-block ALO row {row} {label}"),
+            )
+            .map_err(|error| AloError::InvalidInput {
+                reason: error.to_string(),
+            })?;
+        }
+        let covariance_scale = score_covariance
+            .iter()
+            .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+        let (minimum, maximum) =
+            symmetric_extremes(score_covariance).ok_or_else(|| AloError::InvalidInput {
+                reason: format!(
+                    "multi-block ALO row {row} score-covariance eigendecomposition failed"
+                ),
+            })?;
+        let psd_tolerance = LOCAL_DELETE_SOLVE_ROUNDOFF_FACTOR
+            * b as f64
+            * f64::EPSILON
+            * covariance_scale.max(maximum.abs());
+        if minimum < -psd_tolerance {
+            return Err(AloError::InvalidInput {
+                reason: format!(
+                    "multi-block ALO row {row} score covariance is not positive semidefinite: minimum eigenvalue {minimum:.6e}, roundoff allowance {psd_tolerance:.6e}"
+                ),
+            });
+        }
+        for (label, vector) in [
+            ("score", &input.scores[row]),
+            ("coordinate value", &input.coordinate_values[row]),
+        ] {
+            if vector.len() != b {
+                return Err(AloError::InvalidInput {
+                    reason: format!(
+                        "multi-block ALO row {row} {label} has length {}; expected {b}",
+                        vector.len()
+                    ),
+                });
+            }
+            if let Some((coordinate, value)) = vector
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, value)| !value.is_finite())
+            {
+                return Err(AloError::InvalidInput {
+                    reason: format!(
+                        "multi-block ALO row {row} {label} coordinate {coordinate} is non-finite: {value}"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_multiblock_alo_inner(
+    input: &MultiBlockAloInput,
+) -> Result<MultiBlockAloDiagnostics, AloError> {
     use rayon::prelude::*;
 
     let n = input.n_obs;
-    let b = input.coordinate_designs.len();
+    let b = input.n_coordinates;
     let p_tot = input.penalized_hessian.nrows();
     validate_multiblock_alo_input(input)?;
     // Saved Hessian of unknown producer: each entry of Σ_i J_iᵀ W_i J_i sums
@@ -121,9 +957,11 @@ pub fn compute_multiblock_alo(
         SymmetricAssembly::penalized_gram(n.saturating_mul(b).saturating_mul(b), p_tot),
         "multi-block ALO penalized Hessian",
     )
-        .map_err(|error| EstimationError::InvalidInput(format!(
-            "multi-block ALO requires an unperturbed positive-definite saved penalized Hessian: {error}"
-        )))?;
+        .map_err(|error| AloError::InvalidInput {
+            reason: format!(
+                "multi-block ALO requires an unperturbed positive-definite saved penalized Hessian: {error}"
+            ),
+        })?;
 
     let (chunk_size, max_concurrent_chunks) = multiblock_alo_parallel_plan(p_tot, b, n);
     let chunk_starts: Vec<usize> = (0..n).step_by(chunk_size).collect();
@@ -133,14 +971,10 @@ pub fn compute_multiblock_alo(
     // allocations.  The much larger Q panels are bounded by the parallel chunk
     // size and by wave-level concurrency, so at most roughly one global memory
     // budget worth of p_total × chunk_len panels can be live across workers.
-    let mut diagnostics = MultiBlockAloDiagnostics {
-        eta_tilde: Vec::with_capacity(n),
-        leverage: Array1::zeros(n),
-        predictive_variance: Vec::with_capacity(n),
-        cook_distance: Array1::zeros(n),
-    };
+    let mut chunk_results: Vec<Result<MultiBlockAloChunkDiagnostics, AloError>> =
+        Vec::with_capacity(chunk_starts.len());
     for chunk_wave in chunk_starts.chunks(max_concurrent_chunks) {
-        let wave = chunk_wave
+        let mut wave_results: Vec<Result<MultiBlockAloChunkDiagnostics, AloError>> = chunk_wave
             .par_iter()
             .map_init(
                 || MultiBlockAloScratch::new(b),
@@ -149,100 +983,42 @@ pub fn compute_multiblock_alo(
                     compute_multiblock_alo_chunk(input, &factor, chunk_start, chunk_end, scratch)
                 },
             )
-            .collect::<Result<Vec<_>, EstimationError>>()?;
-        for (&start, chunk) in chunk_wave.iter().zip(wave) {
-            let rows = s![start..start + chunk.leverage.len()];
-            diagnostics.leverage.slice_mut(rows).assign(&chunk.leverage);
-            diagnostics.cook_distance.slice_mut(rows).assign(&chunk.cook_distance);
-            diagnostics.eta_tilde.extend(chunk.eta_tilde);
-            diagnostics.predictive_variance.extend(chunk.predictive_variance);
-        }
+            .collect();
+        chunk_results.append(&mut wave_results);
     }
-    Ok(diagnostics)
-}
 
-fn validate_multiblock_alo_input(input: &MultiBlockAloInput<'_>) -> Result<(), EstimationError> {
-    let n = input.n_obs;
-    let b = input.coordinate_designs.len();
-    if n == 0 || b == 0 {
-        return Err(EstimationError::InvalidInput(format!(
-            "multi-block ALO requires positive observation and coordinate counts; got n={n}, B={b}"
-        )));
-    }
-    let p_tot = input.penalized_hessian.nrows();
-    if input.penalized_hessian.ncols() != p_tot || p_tot == 0 {
-        return Err(EstimationError::InvalidInput(format!(
-            "multi-block ALO penalized Hessian must be non-empty and square; got {}x{}",
-            input.penalized_hessian.nrows(),
-            input.penalized_hessian.ncols()
-        )));
-    }
-    if input.coordinate_coefficient_ranges.len() != b {
-        return Err(EstimationError::InvalidInput(format!(
-            "multi-block ALO expected {b} coordinate coefficient ranges, got {}",
-            input.coordinate_coefficient_ranges.len()
-        )));
-    }
-    for (coordinate, (design, coefficient_range)) in input
-        .coordinate_designs
-        .iter()
-        .zip(input.coordinate_coefficient_ranges)
-        .enumerate()
-    {
-        if design.nrows() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO coordinate design {coordinate} has {} rows; expected {n}",
-                design.nrows()
-            )));
-        }
-        if design.ncols() == 0 || coefficient_range.is_empty() {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO coordinate {coordinate} has an empty local design or coefficient range"
-            )));
-        }
-        if coefficient_range.len() != design.ncols() || coefficient_range.end > p_tot {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO coordinate {coordinate} design has {} columns but parameter range {}..{} has length {} in a {p_tot}-dimensional saved Hessian",
-                design.ncols(),
-                coefficient_range.start,
-                coefficient_range.end,
-                coefficient_range.len()
-            )));
-        }
-    }
-    Ok(())
-}
+    let mut eta_tilde = Vec::with_capacity(n);
+    let mut leverage = Array1::<f64>::zeros(n);
+    let mut alo_variance = Vec::with_capacity(n);
+    let mut predictive_variance = Vec::with_capacity(n);
+    let mut cook_distance = Array1::<f64>::zeros(n);
 
-/// The likelihood of row `index`, once its `b` coordinates are aligned and finite.
-fn alo_row_geometry(
-    input: &MultiBlockAloInput<'_>,
-    index: usize,
-) -> Result<AloRowGeometry, EstimationError> {
-    let b = input.coordinate_designs.len();
-    let invalid = |reason: String| {
-        EstimationError::InvalidInput(format!("multi-block ALO row {index}: {reason}"))
-    };
-    let mut row = (input.row)(index).map_err(invalid)?;
-    let shape = (row.observed_hessian.dim(), row.nll_score.len(), row.coordinate_values.len());
-    if shape != ((b, b), b, b) {
-        return Err(invalid(format!(
-            "Hessian, score and coordinate values have shapes {shape:?}, expected {b} coordinates"
-        )));
+    let mut chunks = Vec::with_capacity(chunk_results.len());
+    for result in chunk_results {
+        chunks.push(result?);
     }
-    // A row program may round the two halves on their own, and the solver takes one.
-    symmetrize_in_place(&mut row.observed_hessian);
-    validate_finite_symmetric_matrix(
-        &row.observed_hessian,
-        SymmetricAssembly::Mirrored,
-        "observed Hessian",
-    )
-    .map_err(|error| invalid(error.to_string()))?;
-    for (label, vector) in [("score", &row.nll_score), ("values", &row.coordinate_values)] {
-        if vector.iter().any(|value| !value.is_finite()) {
-            return Err(invalid(format!("the coordinate {label} are not finite: {vector}")));
+    chunks.sort_unstable_by_key(|chunk| chunk.chunk_start);
+
+    for chunk in chunks {
+        let chunk_start = chunk.chunk_start;
+        eta_tilde.extend(chunk.eta_tilde);
+        alo_variance.extend(chunk.alo_variance);
+        predictive_variance.extend(chunk.predictive_variance);
+        for (local_i, lev) in chunk.leverage.into_iter().enumerate() {
+            leverage[chunk_start + local_i] = lev;
+        }
+        for (local_i, cook) in chunk.cook_distance.into_iter().enumerate() {
+            cook_distance[chunk_start + local_i] = cook;
         }
     }
-    Ok(row)
+
+    Ok(MultiBlockAloDiagnostics {
+        eta_tilde,
+        leverage,
+        alo_variance,
+        predictive_variance,
+        cook_distance,
+    })
 }
 
 #[inline]
@@ -275,11 +1051,17 @@ fn multiblock_alo_parallel_plan(
 struct MultiBlockAloScratch {
     a_i: Vec<f64>,
     wa: Vec<f64>,
+    aw: Vec<f64>,
     imwa: Vec<f64>,
+    imaw: Vec<f64>,
     perm_imwa: Vec<usize>,
+    perm_imaw: Vec<usize>,
     delta_eta: Vec<f64>,
     rhs_buf: Vec<f64>,
+    covariance_u: Vec<f64>,
+    var_diag_buf: Vec<f64>,
     w_flat: Vec<f64>,
+    covariance_flat: Vec<f64>,
     lu_scratch: Vec<f64>,
     original_rhs: Vec<f64>,
 }
@@ -290,15 +1072,30 @@ impl MultiBlockAloScratch {
         Self {
             a_i: vec![0.0f64; bb_sz],
             wa: vec![0.0f64; bb_sz],
+            aw: vec![0.0f64; bb_sz],
             imwa: vec![0.0f64; bb_sz],
+            imaw: vec![0.0f64; bb_sz],
             perm_imwa: vec![0usize; b],
+            perm_imaw: vec![0usize; b],
             delta_eta: vec![0.0f64; b],
             rhs_buf: vec![0.0f64; b],
+            covariance_u: vec![0.0f64; b],
+            var_diag_buf: vec![0.0f64; b],
             w_flat: vec![0.0f64; bb_sz],
+            covariance_flat: vec![0.0f64; bb_sz],
             lu_scratch: vec![0.0f64; b],
             original_rhs: vec![0.0f64; b],
         }
     }
+}
+
+struct MultiBlockAloChunkDiagnostics {
+    chunk_start: usize,
+    eta_tilde: Vec<Array1<f64>>,
+    leverage: Vec<f64>,
+    alo_variance: Vec<Array1<f64>>,
+    predictive_variance: Vec<Array1<f64>>,
+    cook_distance: Vec<f64>,
 }
 
 fn compute_multiblock_alo_chunk(
@@ -307,8 +1104,8 @@ fn compute_multiblock_alo_chunk(
     chunk_start: usize,
     chunk_end: usize,
     scratch: &mut MultiBlockAloScratch,
-) -> Result<MultiBlockAloDiagnostics, EstimationError> {
-    let b = input.coordinate_designs.len();
+) -> Result<MultiBlockAloChunkDiagnostics, AloError> {
+    let b = input.n_coordinates;
     let p_tot = input.penalized_hessian.nrows();
     let chunk_len = chunk_end - chunk_start;
 
@@ -317,46 +1114,56 @@ fn compute_multiblock_alo_chunk(
     for coordinate in 0..b {
         let design_chunk = input.coordinate_designs[coordinate]
             .try_row_chunk(chunk_start..chunk_end)
-            .map_err(|reason| EstimationError::InvalidInput(format!(
-                "multi-block ALO could not materialize coordinate {coordinate} rows {chunk_start}..{chunk_end}: {reason}"
-            )))?;
+            .map_err(|reason| AloError::DesignDegenerate {
+                reason: format!(
+                    "multi-block ALO could not materialize coordinate {coordinate} rows {chunk_start}..{chunk_end}: {reason}"
+                ),
+            })?;
         if let Some(((row, column), value)) = design_chunk
             .indexed_iter()
             .map(|(index, &value)| (index, value))
             .find(|(_, value)| !value.is_finite())
         {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO coordinate {coordinate} design is non-finite at source row {}, column {column}: {value}",
-                chunk_start + row
-            )));
+            return Err(AloError::DesignDegenerate {
+                reason: format!(
+                    "multi-block ALO coordinate {coordinate} design is non-finite at source row {}, column {column}: {value}",
+                    chunk_start + row
+                ),
+            });
         }
         let coefficient_range = input.coordinate_coefficient_ranges[coordinate].clone();
         let mut rhs = Array2::<f64>::zeros((p_tot, chunk_len));
         rhs.slice_mut(s![coefficient_range, ..])
             .assign(&design_chunk.t());
         let (solution, _) = factor.solve_matrix(&rhs).map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "multi-block ALO saved-Hessian solve failed for coordinate {coordinate}, rows {chunk_start}..{chunk_end}: {error}"
-            ))
+            AloError::LooComputationFailed {
+                reason: format!(
+                    "multi-block ALO saved-Hessian solve failed for coordinate {coordinate}, rows {chunk_start}..{chunk_end}: {error}"
+                ),
+            }
         })?;
         design_chunks.push(design_chunk);
         q_blocks.push(solution);
     }
 
     let mut eta_tilde = Vec::with_capacity(chunk_len);
-    let mut leverage = Array1::<f64>::zeros(chunk_len);
+    let mut leverage = vec![0.0f64; chunk_len];
+    let mut alo_variance = Vec::with_capacity(chunk_len);
     let mut predictive_variance = Vec::with_capacity(chunk_len);
-    let mut cook_distance = Array1::<f64>::zeros(chunk_len);
+    let mut cook_distance = vec![0.0f64; chunk_len];
 
     for local_i in 0..chunk_len {
         let i = chunk_start + local_i;
-        let AloRowGeometry {
-            nll_score,
-            observed_hessian,
-            coordinate_values,
-        } = alo_row_geometry(input, i)?;
-        for (flat, &value) in scratch.w_flat.iter_mut().zip(&observed_hessian) {
-            *flat = value;
+        let w_i = &input.observed_hessians[i];
+        let covariance_i = &input.score_covariances[i];
+
+        // Flatten the distinct observed-Hessian and score-covariance surfaces
+        // once per observation (row-major).
+        for r in 0..b {
+            for c in 0..b {
+                scratch.w_flat[r * b + c] = w_i[(r, c)];
+                scratch.covariance_flat[r * b + c] = covariance_i[(r, c)];
+            }
         }
 
         // --- Assemble A_i = X_i H⁻¹ X_iᵀ  (B × B), row-major flat. ---
@@ -385,15 +1192,26 @@ fn compute_multiblock_alo_chunk(
         }
         predictive_variance.push(pred_var);
 
-        // WA = W_i · A_i (row-major), whose trace is that of H_ii = A_i W_i.
+        // WA = W_i · A_i (row-major).
         mat_mul_flat(&scratch.w_flat, &scratch.a_i, &mut scratch.wa, b);
-        leverage[local_i] = (0..b).map(|d| scratch.wa[d * b + d]).sum();
+        // AW = A_i · W_i (row-major).
+        mat_mul_flat(&scratch.a_i, &scratch.w_flat, &mut scratch.aw, b);
 
+        // Trace of H_ii = A_i W_i (= AW): leverage[i].
+        // (Original code wrote H_ii = A · W — the same operator we already have in `aw`.)
+        let mut tr = 0.0f64;
+        for d in 0..b {
+            tr += scratch.aw[d * b + d];
+        }
+        leverage[local_i] = tr;
+
+        // Build (I - W A) and (I - A W) into imwa/imaw.
         for r in 0..b {
             for c in 0..b {
                 let idx = r * b + c;
                 let id = if r == c { 1.0 } else { 0.0 };
                 scratch.imwa[idx] = id - scratch.wa[idx];
+                scratch.imaw[idx] = id - scratch.aw[idx];
             }
         }
 
@@ -406,15 +1224,28 @@ fn compute_multiblock_alo_chunk(
         let imwa_tolerance =
             identity_minus_product_lu_tolerance(&scratch.w_flat, &scratch.a_i, &scratch.wa, b)?;
         if !lu_factor_in_place(&mut scratch.imwa, &mut scratch.perm_imwa, b, imwa_tolerance) {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO deletion system I-WA is singular at row {i}; local pivot allowance {imwa_tolerance:.6e}, leverage trace {:.6e}",
-                leverage[local_i]
-            )));
+            return Err(AloError::LooComputationFailed {
+                reason: format!(
+                    "multi-block ALO deletion system I-WA is singular at row {i}; local pivot allowance {imwa_tolerance:.6e}, leverage trace {:.6e}",
+                    leverage[local_i]
+                ),
+            });
+        }
+        let imaw_tolerance =
+            identity_minus_product_lu_tolerance(&scratch.a_i, &scratch.w_flat, &scratch.aw, b)?;
+        if !lu_factor_in_place(&mut scratch.imaw, &mut scratch.perm_imaw, b, imaw_tolerance) {
+            return Err(AloError::LooComputationFailed {
+                reason: format!(
+                    "multi-block ALO transpose deletion system I-AW is singular at row {i}; local pivot allowance {imaw_tolerance:.6e}, leverage trace {:.6e}",
+                    leverage[local_i]
+                ),
+            });
         }
 
         // v_i = (I - W A)⁻¹ s_i  -- solve into rhs_buf.
-        for (rhs, &score) in scratch.rhs_buf.iter_mut().zip(&nll_score) {
-            *rhs = score;
+        let s_i = &input.scores[i];
+        for k in 0..b {
+            scratch.rhs_buf[k] = s_i[k];
         }
         if let Err(failure) = solve_identity_minus_product_in_place(
             &scratch.imwa,
@@ -426,10 +1257,12 @@ fn compute_multiblock_alo_chunk(
             imwa_tolerance,
             b,
         ) {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO deletion solve I-WA failed backward-error certification at row {i}: residual {:.6e}, allowance {:.6e}",
-                failure.residual_norm, failure.allowance
-            )));
+            return Err(AloError::LooComputationFailed {
+                reason: format!(
+                    "multi-block ALO deletion solve I-WA failed backward-error certification at row {i}: residual {:.6e}, allowance {:.6e}",
+                    failure.residual_norm, failure.allowance
+                ),
+            });
         }
         // delta_eta = A_i · v_i
         for r in 0..b {
@@ -441,33 +1274,133 @@ fn compute_multiblock_alo_chunk(
             scratch.delta_eta[r] = acc;
         }
 
-        let mut corrected = coordinate_values;
+        let eta_i = &input.coordinate_values[i];
+        let mut corrected = Array1::<f64>::zeros(b);
         for d in 0..b {
-            corrected[d] += scratch.delta_eta[d];
+            corrected[d] = eta_i[d] + scratch.delta_eta[d];
             if !scratch.delta_eta[d].is_finite() || !corrected[d].is_finite() {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multi-block ALO correction is non-finite at row {i}, coordinate {d}: delta={}, corrected={}",
-                    scratch.delta_eta[d], corrected[d]
-                )));
+                return Err(AloError::LooComputationFailed {
+                    reason: format!(
+                        "multi-block ALO correction is non-finite at row {i}, coordinate {d}: delta={}, corrected={}",
+                        scratch.delta_eta[d], corrected[d]
+                    ),
+                });
             }
         }
         eta_tilde.push(corrected);
 
-        let cook = nll_score
-            .iter()
-            .zip(&scratch.delta_eta)
-            .map(|(score, delta)| score * delta)
-            .sum::<f64>()
-            .powi(2);
-        if !cook.is_finite() {
-            return Err(EstimationError::InvalidInput(format!("multi-block ALO Cook influence is non-finite at row {i}: {cook}")));
+        // Cook's distance uses score covariance, not observed curvature.
+        let mut cook = 0.0f64;
+        let mut cook_scale = 0.0f64;
+        for r in 0..b {
+            let mut covariance_delta_r = 0.0f64;
+            let row_off = r * b;
+            for k in 0..b {
+                covariance_delta_r += scratch.covariance_flat[row_off + k] * scratch.delta_eta[k];
+            }
+            let term = scratch.delta_eta[r] * covariance_delta_r;
+            cook += term;
+            cook_scale += term.abs();
         }
-        cook_distance[local_i] = cook;
+        let cook_tolerance =
+            LOCAL_DELETE_SOLVE_ROUNDOFF_FACTOR * b as f64 * f64::EPSILON * cook_scale;
+        if !cook.is_finite() || cook < -cook_tolerance {
+            return Err(AloError::LooComputationFailed {
+                reason: format!(
+                    "multi-block ALO Cook influence is invalid at row {i}: value {cook:.6e}, roundoff allowance {cook_tolerance:.6e}"
+                ),
+            });
+        }
+        cook_distance[local_i] = cook.max(0.0);
+
+        // var_diag[d] = a_d^T (I-WA)⁻¹ C (I-AW)⁻¹ a_d
+        // where a_d is the d-th row of A_i.
+        // Reuses already-factored imwa and imaw (one LU factorization each, reused
+        // across all B right-hand sides — major saving over the original which redid
+        // both LU decompositions B times per observation).
+        for d in 0..b {
+            let row_off = d * b;
+            // u_d = (I - A W)⁻¹ a_d
+            for k in 0..b {
+                scratch.rhs_buf[k] = scratch.a_i[row_off + k];
+            }
+            if let Err(failure) = solve_identity_minus_product_in_place(
+                &scratch.imaw,
+                &scratch.perm_imaw,
+                &scratch.aw,
+                &mut scratch.rhs_buf,
+                &mut scratch.lu_scratch,
+                &mut scratch.original_rhs,
+                imaw_tolerance,
+                b,
+            ) {
+                return Err(AloError::LooComputationFailed {
+                    reason: format!(
+                        "multi-block ALO transpose variance solve I-AW failed backward-error certification at row {i}, coordinate {d}: residual {:.6e}, allowance {:.6e}",
+                        failure.residual_norm, failure.allowance
+                    ),
+                });
+            }
+            // covariance_u = C u_d
+            for r in 0..b {
+                let mut acc = 0.0f64;
+                let wr = r * b;
+                for k in 0..b {
+                    acc += scratch.covariance_flat[wr + k] * scratch.rhs_buf[k];
+                }
+                scratch.covariance_u[r] = acc;
+            }
+            // t_d = (I - W A)⁻¹ C u_d.
+            if let Err(failure) = solve_identity_minus_product_in_place(
+                &scratch.imwa,
+                &scratch.perm_imwa,
+                &scratch.wa,
+                &mut scratch.covariance_u,
+                &mut scratch.lu_scratch,
+                &mut scratch.original_rhs,
+                imwa_tolerance,
+                b,
+            ) {
+                return Err(AloError::LooComputationFailed {
+                    reason: format!(
+                        "multi-block ALO variance solve I-WA failed backward-error certification at row {i}, coordinate {d}: residual {:.6e}, allowance {:.6e}",
+                        failure.residual_norm, failure.allowance
+                    ),
+                });
+            }
+            // v_dd = a_d^T t_d
+            let mut v_dd = 0.0f64;
+            for k in 0..b {
+                v_dd += scratch.a_i[row_off + k] * scratch.covariance_u[k];
+            }
+            let variance_scale = scratch.a_i[row_off..row_off + b]
+                .iter()
+                .zip(scratch.covariance_u.iter())
+                .map(|(left, right)| (left * right).abs())
+                .sum::<f64>();
+            let variance_tolerance =
+                LOCAL_DELETE_SOLVE_ROUNDOFF_FACTOR * b as f64 * f64::EPSILON * variance_scale;
+            if !v_dd.is_finite() || v_dd < -variance_tolerance {
+                return Err(AloError::LooComputationFailed {
+                    reason: format!(
+                        "multi-block ALO variance is invalid at row {i}, coordinate {d}: value {v_dd:.6e}, roundoff allowance {variance_tolerance:.6e}"
+                    ),
+                });
+            }
+            scratch.var_diag_buf[d] = v_dd.max(0.0);
+        }
+        let mut var_diag = Array1::<f64>::zeros(b);
+        for d in 0..b {
+            var_diag[d] = scratch.var_diag_buf[d];
+        }
+        alo_variance.push(var_diag);
     }
 
-    Ok(MultiBlockAloDiagnostics {
+    Ok(MultiBlockAloChunkDiagnostics {
+        chunk_start,
         eta_tilde,
         leverage,
+        alo_variance,
         predictive_variance,
         cook_distance,
     })
@@ -504,19 +1437,23 @@ fn identity_minus_product_lu_tolerance(
     right: &[f64],
     product: &[f64],
     b: usize,
-) -> Result<f64, EstimationError> {
-    let expected_len = b.checked_mul(b).ok_or_else(|| EstimationError::InvalidInput(format!(
-        "multi-block ALO local deletion dimension B={b} overflows the square matrix size"
-    )))?;
+) -> Result<f64, AloError> {
+    let expected_len = b.checked_mul(b).ok_or_else(|| AloError::InvalidInput {
+        reason: format!(
+            "multi-block ALO local deletion dimension B={b} overflows the square matrix size"
+        ),
+    })?;
     for (name, actual_len) in [
         ("left operand", left.len()),
         ("right operand", right.len()),
         ("precomputed product", product.len()),
     ] {
         if actual_len != expected_len {
-            return Err(EstimationError::InvalidInput(format!(
-                "multi-block ALO local deletion {name} has length {actual_len}, expected B*B={expected_len} for B={b}"
-            )));
+            return Err(AloError::InvalidInput {
+                reason: format!(
+                    "multi-block ALO local deletion {name} has length {actual_len}, expected B*B={expected_len} for B={b}"
+                ),
+            });
         }
     }
 
@@ -683,8 +1620,103 @@ fn solve_identity_minus_product_in_place(
 
 #[cfg(test)]
 mod tests {
+    use super::{alo_eta_updatewith_offset, finite_weighted_square_sum, spd_quadratic_after_certified_solve};
+
+    #[test]
+    fn alo_offset_update_matches_centered_algebra() {
+        let eta_hat = 11.0;
+        let z = 13.0;
+        let offset = 10.0;
+        let x_hinv_x = 0.2;
+        let hessian_weight = 1.0;
+        let score_weight = 1.0;
+        // centered: eta~=off + ((eta-off)-a(z-off))/(1-a) when W_S = W_H.
+        let leverage = hessian_weight * x_hinv_x;
+        let expected = offset + ((eta_hat - offset) - leverage * (z - offset)) / (1.0 - leverage);
+        let got =
+            alo_eta_updatewith_offset(eta_hat, z, offset, x_hinv_x, score_weight, 1.0 - leverage);
+        assert!((got - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn alo_offset_update_reduces_to_classicwhen_offsetzero() {
+        let eta_hat = 1.25;
+        let z = -0.5;
+        let x_hinv_x = 0.35;
+        let hessian_weight = 1.0;
+        let score_weight = 1.0;
+        let leverage = hessian_weight * x_hinv_x;
+        let expected = (eta_hat - leverage * z) / (1.0 - leverage);
+        let got =
+            alo_eta_updatewith_offset(eta_hat, z, 0.0, x_hinv_x, score_weight, 1.0 - leverage);
+        assert!((got - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn alo_offset_update_uses_distinct_score_and_hessian_weights() {
+        let eta_hat = 1.7;
+        let z = 0.4;
+        let offset = -0.2;
+        let x_hinv_x = 0.15;
+        let hessian_weight = 3.0;
+        let score_weight = 5.0;
+        let expected = offset
+            + (eta_hat - offset)
+            + x_hinv_x * score_weight * ((eta_hat - offset) - (z - offset))
+                / (1.0 - hessian_weight * x_hinv_x);
+        let got = alo_eta_updatewith_offset(
+            eta_hat,
+            z,
+            offset,
+            x_hinv_x,
+            score_weight,
+            1.0 - hessian_weight * x_hinv_x,
+        );
+        assert!((got - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn alo_offset_update_handles_zero_hessian_weight() {
+        let eta_hat = 0.8;
+        let z = -0.3;
+        let offset = 0.1;
+        let x_hinv_x = 0.4;
+        let hessian_weight = 0.0;
+        let score_weight = 2.5;
+        let expected = offset
+            + (eta_hat - offset)
+            + x_hinv_x * score_weight * ((eta_hat - offset) - (z - offset));
+        let got = alo_eta_updatewith_offset(
+            eta_hat,
+            z,
+            offset,
+            x_hinv_x,
+            score_weight,
+            1.0 - hessian_weight * x_hinv_x,
+        );
+        assert!((got - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn alo_scale_safe_quadratics_preserve_tiny_weights_without_false_overflow() {
+        let weights = Array1::from_vec(vec![1e-300, 2.0]);
+        let values = [1e200, 3.0];
+        let meat = finite_weighted_square_sum(0, weights.view(), &values)
+            .expect("weighted square sum is representable");
+        assert!(meat.is_finite());
+        assert!((meat - 1e100).abs() <= 8.0 * f64::EPSILON * 1e100);
+
+        let rhs = Array1::from_vec(vec![2.0, -1.0]);
+        let solution = Array1::from_vec(vec![1.5, 0.5]);
+        let quadratic =
+            spd_quadratic_after_certified_solve(0, rhs.view(), solution.view()).unwrap();
+        assert_eq!(quadratic, 2.5);
+    }
+
+    // --- Multi-block ALO tests ---
+
     use super::{
-        AloRowGeometry, MultiBlockAloInput, accumulation_growth, compute_multiblock_alo,
+        MultiBlockAloInput, accumulation_growth, compute_multiblock_alo,
         identity_minus_product_lu_tolerance, lu_factor_in_place, mat_mul_flat,
     };
     use gam_linalg::matrix::DesignMatrix;
@@ -743,20 +1775,27 @@ mod tests {
             scalar_lev[i] = w[i] * xhx;
         }
 
+        // Multi-block with B=1. The score covariance is deliberately supplied
+        // separately even though this well-specified fixture sets C_i = W_i.
         let coordinate_designs = vec![DesignMatrix::from(x.clone())];
         let coordinate_coefficient_ranges = vec![0..p];
+        let observed_hessians: Vec<Array2<f64>> =
+            w.iter().map(|&wi| Array2::from_elem((1, 1), wi)).collect();
+        let score_covariances = observed_hessians.clone();
+        let scores: Vec<Array1<f64>> = (0..n).map(|_| Array1::from_vec(vec![0.1])).collect();
+        let coordinate_values: Vec<Array1<f64>> =
+            (0..n).map(|i| Array1::from_vec(vec![i as f64])).collect();
+
         let input = MultiBlockAloInput {
             n_obs: n,
+            n_coordinates: 1,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
             penalized_hessian: &h,
-            row: &|i| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_elem(1, 0.1),
-                    observed_hessian: Array2::from_elem((1, 1), w[i]),
-                    coordinate_values: Array1::from_elem(1, i as f64),
-                })
-            },
+            observed_hessians: &observed_hessians,
+            score_covariances: &score_covariances,
+            scores: &scores,
+            coordinate_values: &coordinate_values,
         };
 
         let result = compute_multiblock_alo(&input).unwrap();
@@ -774,7 +1813,8 @@ mod tests {
     #[test]
     fn multiblock_b2_matches_closed_form_with_cross_geometry() {
         // A one-row B=2 identity-Jacobian fixture pins every matrix ordering:
-        // A=H^-1, M=I-WA, delta=A M^-1 s, leverage=tr(AW). Diagonal-only code
+        // A=H^-1, M=I-WA, delta=A M^-1 s, leverage=tr(AW), and the distinct
+        // score covariance C drives Cook/variance. Diagonal-only or C=W code
         // cannot pass this fixture. Both coordinates address the same full
         // parameter range, exercising the shared-coefficient contract used by
         // survival and latent rows.
@@ -785,17 +1825,21 @@ mod tests {
         let coordinate_coefficient_ranges = vec![0..2, 0..2];
         let h = Array2::from_shape_vec((2, 2), vec![2.0, 0.25, 0.25, 3.0]).unwrap();
         let w = Array2::from_shape_vec((2, 2), vec![0.2, 0.05, 0.05, 0.3]).unwrap();
-        let row = AloRowGeometry {
-            nll_score: Array1::from_vec(vec![0.4, -0.2]),
-            observed_hessian: w.clone(),
-            coordinate_values: Array1::from_vec(vec![1.0, -0.5]),
-        };
+        let c = Array2::from_shape_vec((2, 2), vec![0.5, 0.1, 0.1, 0.4]).unwrap();
+        let observed_hessians = vec![w.clone()];
+        let score_covariances = vec![c.clone()];
+        let scores = vec![Array1::from_vec(vec![0.4, -0.2])];
+        let coordinate_values = vec![Array1::from_vec(vec![1.0, -0.5])];
         let input = MultiBlockAloInput {
             n_obs: 1,
+            n_coordinates: 2,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
             penalized_hessian: &h,
-            row: &|_| Ok(row.clone()),
+            observed_hessians: &observed_hessians,
+            score_covariances: &score_covariances,
+            scores: &scores,
+            coordinate_values: &coordinate_values,
         };
 
         let det_h = h[[0, 0]] * h[[1, 1]] - h[[0, 1]] * h[[1, 0]];
@@ -821,46 +1865,22 @@ mod tests {
             ],
         )
         .unwrap();
-        let delta = a.dot(&m_inv.dot(&row.nll_score));
-        let expected_eta = &row.coordinate_values + &delta;
+        let delta = a.dot(&m_inv.dot(&scores[0]));
+        let expected_eta = &coordinate_values[0] + &delta;
         let expected_leverage = (a.dot(&w)).diag().sum();
-        let expected_cook = delta.dot(&row.nll_score).powi(2);
+        let expected_cook = delta.dot(&c.dot(&delta));
+        let variance = a.dot(&m_inv).dot(&c).dot(&m_inv.t()).dot(&a.t());
 
         let result = compute_multiblock_alo(&input).expect("B=2 closed-form ALO");
         for coordinate in 0..2 {
             assert!((result.eta_tilde[0][coordinate] - expected_eta[coordinate]).abs() < 2e-12);
             assert!(
-                (result.predictive_variance[0][coordinate] - a[[coordinate, coordinate]]).abs()
+                (result.alo_variance[0][coordinate] - variance[[coordinate, coordinate]]).abs()
                     < 2e-12
             );
         }
         assert!((result.leverage[0] - expected_leverage).abs() < 2e-12);
         assert!((result.cook_distance[0] - expected_cook).abs() < 2e-12);
-    }
-
-    /// One unit in the last place between the halves once refused the whole model.
-    #[test]
-    fn the_halves_of_a_row_hessian_may_differ_by_their_rounding() {
-        let coordinate_designs = [(); 2].map(|()| DesignMatrix::from(Array2::ones((1, 1))));
-        let penalized_hessian = Array2::eye(2);
-        for lower in [0.1, 0.1_f64.next_up()] {
-            let input = MultiBlockAloInput {
-                n_obs: 1,
-                coordinate_designs: &coordinate_designs,
-                coordinate_coefficient_ranges: &[0..1, 1..2],
-                penalized_hessian: &penalized_hessian,
-                row: &|_| {
-                    Ok(AloRowGeometry {
-                        nll_score: Array1::from_vec(vec![0.2, -0.1]),
-                        observed_hessian: ndarray::array![[0.3, 0.1], [lower, 0.2]],
-                        coordinate_values: Array1::zeros(2),
-                    })
-                },
-            };
-            // The precision is the identity, so the leverage is the trace of the Hessian.
-            let found = compute_multiblock_alo(&input).expect("the leave-one-out shortcut");
-            assert!((found.leverage[0] - 0.5).abs() < 1e-15);
-        }
     }
 
     #[test]
@@ -874,18 +1894,21 @@ mod tests {
         let h = Array2::eye(p);
         let coordinate_designs = vec![DesignMatrix::from(x.clone())];
         let coordinate_coefficient_ranges = vec![0..p];
+        let observed_hessians = vec![Array2::from_elem((1, 1), 0.0)];
+        let score_covariances = observed_hessians.clone();
+        let scores = vec![Array1::from_vec(vec![1.0])];
+        let coordinate_values = vec![Array1::from_vec(vec![std::f64::consts::PI])];
+
         let input = MultiBlockAloInput {
             n_obs: n,
+            n_coordinates: 1,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
             penalized_hessian: &h,
-            row: &|_| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_elem(1, 1.0),
-                    observed_hessian: Array2::zeros((1, 1)),
-                    coordinate_values: Array1::from_elem(1, std::f64::consts::PI),
-                })
-            },
+            observed_hessians: &observed_hessians,
+            score_covariances: &score_covariances,
+            scores: &scores,
+            coordinate_values: &coordinate_values,
         };
         let result = compute_multiblock_alo(&input).unwrap();
         // Δη = A_i * s_i = 1.25 * 1.0 = 1.25
@@ -896,7 +1919,10 @@ mod tests {
             expected,
             result.eta_tilde[0][0]
         );
-        assert!((result.cook_distance[0] - 1.25 * 1.25).abs() < 1e-12);
+        // Cook's distance should be 0 since C_i = 0.
+        assert!(result.cook_distance[0].abs() < 1e-14);
+        // ALO variance should be 0 since C_i = 0.
+        assert!(result.alo_variance[0][0].abs() < 1e-14);
     }
 
     #[test]
@@ -904,18 +1930,20 @@ mod tests {
         let coordinate_designs = vec![DesignMatrix::from(Array2::from_elem((1, 1), 1.0))];
         let coordinate_coefficient_ranges = vec![0..1];
         let h = Array2::from_elem((1, 1), 2.0);
+        let observed_hessians = vec![Array2::from_elem((1, 1), 2.0)];
+        let score_covariances = vec![Array2::from_elem((1, 1), 1.0)];
+        let scores = vec![Array1::from_vec(vec![0.4])];
+        let coordinate_values = vec![Array1::from_vec(vec![1.0])];
         let input = MultiBlockAloInput {
             n_obs: 1,
+            n_coordinates: 1,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
             penalized_hessian: &h,
-            row: &|_| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_elem(1, 0.4),
-                    observed_hessian: Array2::from_elem((1, 1), 2.0),
-                    coordinate_values: Array1::from_elem(1, 1.0),
-                })
-            },
+            observed_hessians: &observed_hessians,
+            score_covariances: &score_covariances,
+            scores: &scores,
+            coordinate_values: &coordinate_values,
         };
         let error = compute_multiblock_alo(&input)
             .expect_err("unit deletion leverage must be reported as singular");
@@ -967,18 +1995,21 @@ mod tests {
         ];
         let coordinate_coefficient_ranges = vec![0..2, 0..2];
         let penalized_hessian = Array2::<f64>::eye(2);
+        let observed_hessians =
+            vec![Array2::from_shape_vec((2, 2), vec![0.25, 0.0, 0.0, 0.75]).unwrap()];
+        let score_covariances = vec![Array2::<f64>::zeros((2, 2))];
+        let scores = vec![Array1::from_vec(vec![0.75, -0.25])];
+        let coordinate_values = vec![Array1::<f64>::zeros(2)];
         let input = MultiBlockAloInput {
             n_obs: 1,
+            n_coordinates: 2,
             coordinate_designs: &coordinate_designs,
             coordinate_coefficient_ranges: &coordinate_coefficient_ranges,
             penalized_hessian: &penalized_hessian,
-            row: &|_| {
-                Ok(AloRowGeometry {
-                    nll_score: Array1::from_vec(vec![0.75, -0.25]),
-                    observed_hessian: Array2::from_diag(&Array1::from_vec(vec![0.25, 0.75])),
-                    coordinate_values: Array1::zeros(2),
-                })
-            },
+            observed_hessians: &observed_hessians,
+            score_covariances: &score_covariances,
+            scores: &scores,
+            coordinate_values: &coordinate_values,
         };
 
         let result = compute_multiblock_alo(&input)

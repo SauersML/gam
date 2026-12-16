@@ -12,7 +12,6 @@ use crate::inference::model::{
     SchemaColumn,
 };
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
-use gam_solve::model_types::PosteriorCenter;
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -450,9 +449,6 @@ fn insert_coefficient_into_saved_fit(
         ));
     }
     fit.beta = insert_array1(&fit.beta, index, value);
-    if let PosteriorCenter::Shifted(shift) = &mut fit.artifacts.posterior_center {
-        *shift = insert_array1(shift, index, 0.0);
-    }
     let block_idx = fit
         .blocks
         .iter()
@@ -495,7 +491,7 @@ fn insert_coefficient_into_saved_fit(
                 // posterior whose truncation refers to a coordinate system that
                 // no longer exists, so refuse instead.
                 return Err(
-                    "extend_with_group cannot extend a fit carrying a constrained \
+                    "extend_with_group cannot extend a fit carrying an inequality-truncated \
                      posterior geometry: the truncation identity is stated in the pre-extension \
                      active coordinates. Refit with the new level present."
                         .to_string(),
@@ -570,7 +566,13 @@ fn insert_coefficient_into_saved_fit(
         if let Some(influence) = inference.coefficient_influence.as_mut() {
             *influence = insert_symmetric_array2(influence, index, 0.0)?;
         }
-        if let Some(correction) = inference.smoothing_correction.as_mut() {
+        for correction in [
+            inference.smoothing_correction.as_mut(),
+            inference.smoothing_correction_first_order.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             *correction = insert_symmetric_array2(correction, index, 0.0)?;
         }
         if let Some(qs) = inference.reparam_qs.as_mut() {
@@ -698,7 +700,6 @@ mod unseen_level_prior_scale_tests {
             constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
-                posterior_center: Default::default(),
                 null_space_logdet: None,
                 null_space_dim: None,
                 survival_link_wiggle_knots: None,

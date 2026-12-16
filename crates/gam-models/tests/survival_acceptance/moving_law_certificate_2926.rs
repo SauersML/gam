@@ -27,7 +27,7 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
 use ndarray::Array1;
@@ -186,7 +186,7 @@ fn fit(fixture: &Fixture, latent_measure: Option<&str>) -> Fitted {
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        InferenceCovarianceMode::Conditional,
+        SurvivalPredictionCovarianceMode::Conditional,
     )
     .expect("survival marginal-slope prediction at the training rows");
     let errors = (0..fixture.truth.len())

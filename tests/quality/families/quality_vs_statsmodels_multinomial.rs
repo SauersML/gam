@@ -41,7 +41,7 @@
 use csv::StringRecord;
 use gam::families::multinomial::{
     MultinomialFitInputs, MultinomialFitRequest, fit_penalized_multinomial,
-    fit_penalized_multinomial_formula, predict_multinomial_formula_with_intervals,
+    fit_penalized_multinomial_formula, predict_multinomial_formula_with_se,
 };
 use gam::test_support::reference::{Column, relative_l2, run_python};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
@@ -670,7 +670,7 @@ emit("probs", probs_gam.reshape(-1))        # row-major flat
 // The two arms above pin gam's *point* predictive quality (held-out log-loss /
 // accuracy match-or-beat statsmodels) but do NOT exercise the #1101 UNCERTAINTY
 // machinery — the delta-method per-class probability standard errors carried on
-// `MultinomialSavedModel` and surfaced through `predict_*_with_intervals`. This arm
+// `MultinomialSavedModel` and surfaced through `predict_*_with_se`. This arm
 // closes that gap with TWO statistically-valid checks of that machinery.
 //
 // WHY TWO CHECKS (and what the original single check got wrong). The first
@@ -1070,13 +1070,17 @@ fn multinomial_per_class_probability_se_intervals_are_calibrated_over_refits() {
             tol: 1e-9,
         })
         .expect("multinomial refit");
-        let predicted = predict_multinomial_formula_with_intervals(&rmodel, &pt_data, 0.95)
-            .expect("predict probs + SE");
-        let (pp, pse) = (&predicted.mean, &predicted.standard_error);
+        let (pp, pse_rows) =
+            predict_multinomial_formula_with_se(&rmodel, &pt_data).expect("predict probs + SE");
         assert_eq!(pp.dim(), (fixed_pts.len(), 3), "predicted prob shape");
-        for (pi, decline) in predicted.declined.iter().enumerate() {
-            assert!(decline.is_none(), "pt {pi} published no prob-SE: {decline:?}");
-        }
+        assert_eq!(pse_rows.len(), fixed_pts.len(), "one prob-SE row per point");
+        let pse: Vec<ndarray::Array1<f64>> = pse_rows
+            .into_iter()
+            .enumerate()
+            .map(|(pi, spread)| {
+                spread.unwrap_or_else(|decline| panic!("pt {pi} published no prob-SE: {decline}"))
+            })
+            .collect();
 
         let rcol: Vec<usize> = (0..3)
             .map(|c| {
@@ -1094,7 +1098,7 @@ fn multinomial_per_class_probability_se_intervals_are_calibrated_over_refits() {
             for c_true in 0..3 {
                 let col = rcol[c_true];
                 let phat = pp[[pi, col]];
-                let se = pse[[pi, col]];
+                let se = pse[pi][col];
                 assert!(
                     se.is_finite() && se >= 0.0,
                     "prob-SE must be finite & non-negative (pt {pi} class {c_true} = {se})"

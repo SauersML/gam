@@ -1,5 +1,5 @@
 use crate::bms::{
-    LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
+    LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration, LatentZRankIntCalibration,
 };
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalTimeBasisConfig, parse_survival_baseline_config,
@@ -8,7 +8,6 @@ use crate::survival::location_scale::{
     ResidualDistribution, SurvivalCovariateTimeBasis, SurvivalLocationScaleTimeParameterization,
 };
 use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
-use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
     WigglePenaltyMetadata, canonical_wiggle_function_penalties,
     monotone_wiggle_basis_with_derivative_order, validate_monotone_wiggle_beta_nonnegative,
@@ -56,10 +55,166 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread.
-pub const MODEL_PAYLOAD_VERSION: u32 = 44;
+// v34 records the closed-form certificate's null law (gam#2926):
+// `ClosedFormAnchorResidual::{null_p_value, null_p_value_relative_error, null_modes}`,
+// whose decision is now the null tail against its design rate instead of the sign of
+// `D̂`.
+// v35 carries the constant variance stage in the latent-Z calibration's first-stage
+// covariance (`theta1_cov`, gam#3030): a fit whose variance stage does not fire now
+// records the `(p+2)²` joint covariance, with the variance row and column, where v34
+// recorded `(p+1)²`.
+// v36 freezes a gauged smooth's term-local chart and its joint-null rotation `Q` apart, and
+// records the collection chart `T` on the term's parametric residualization chart
+// (`ParametricResidualizationChart::coefficient_transform`, #3001), so the replay forms
+// `((B·z_local)·Q)·T − C·R` in the fit's own order instead of `B·(z_local·Q·T) − C·R`, which
+// moved μ by up to 2 ulp.
+// v37 moves the version out of the payload and into the shared `{kind, version, model}`
+// envelope, stores the fit once (the `unified` copy of `fit_result` is gone) and reads the
+// file in one streaming pass (#3350).
+// v38 fits the latent-Z calibration's conditional variance log-linearly,
+// `log v(C) = γ·[1 | a(C)]` (gam#4019), stored as `log_var_coeffs`, and deletes the
+// linear fit's `var_coeffs` and `var_floor`; the variance stage of `theta1_cov` is in
+// log units. A v37 document carries the linear pair and no `log_var_coeffs`, so it is a
+// different wire shape at the same field names and must not be read as this one.
+// v39 deletes the flat coefficient copies a fit already stores in its blocks (#4507):
+// `beta_link_wiggle` and the location-scale survival trio `survival_beta_time`,
+// `survival_beta_threshold` and `survival_beta_log_sigma`. The point predictor read the
+// copy while the covariance was indexed by `fit_result`'s blocks, so a file whose copy had
+// drifted from its fit predicted as a silent mix of two models. A v38 document carries the
+// four keys and is a different wire shape at the same field names, so it must not be read
+// as this one; link-wiggle metadata without a `fit_result` or without the block is now a
+// refusal rather than a fallback to the copy.
+// v40 carries the conformal penalty's COMPONENTS beside their sum (#4103):
+// `ExactFullConformalPenalty` gains `components`, the per-penalty blocks in the fit's
+// own basis, and `log_strengths`, their fitted `ln λ_k`. The honest full-conformal map
+// re-selects the smoothing strength from the augmented rows, and the criterion it
+// re-selects against carries `log|Σ_k e^{ρ_k}S_k|₊`, which is not a function of
+// `Σ_k λ_k S_k` -- an assembled sum has already lost it (#2644). At ONE penalty the term
+// is `rank(S)·ρ` plus a constant that drops out of every comparison, which is why the
+// single-penalty arm worked off the sum alone and why it stopped at two. A v39 document
+// carries `s_lambda` and `penalty_count` with no components, so its multi-penalty rows
+// read as `Refused(MultiPenalty)` exactly as they did; it is a different wire shape at
+// the same field names and must not be read as this one.
+// v41 stored a constrained fit's smoothing-corrected posterior as a mixture of truncated laws at
+// several smoothing strengths (#3229).
+// v42 stores no such mixture. A constrained fit's smoothing-corrected law is one Gaussian of
+// covariance `Σ + C` truncated to the fit's constraints, which the stored centre, penalized Hessian
+// and correction `C` define. The corrected covariance in a v41 document is another law's.
+// v43 stores every constraint row that a truncated law reaches: the rows beside the retained ones
+// are walls `c·u ≥ t` on their coordinates. A v42 document has upper limits only, and its moments
+// are those of a law without the other rows.
+pub const MODEL_PAYLOAD_VERSION: u32 = 43;
+
+/// Coefficient parameterization of a saved transformation-normal (CTN) fit.
+///
+/// The direct-α cutover (gam#2306) made the transform
+/// `h(y, x) = α_0(x) + Σ_k α_k(x)·I_k(y)` LINEAR in the coefficient matrix,
+/// with per-covariate-row monotonicity enforced by the factored Khatri-Rao
+/// positivity cone rather than the pre-cutover squared-γ latent chart. The
+/// marker exists so a reader can reject coefficients written under any other
+/// chart as a typed mismatch instead of silently reinterpreting them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransformationNormalParameterization {
+    /// Direct-α chart: `h` linear in the coefficient matrix `A`, monotonicity
+    /// certified by the factored Khatri-Rao cone `α_k(x_i) = ψ_iᵀ A[k,:] ≥ 0`.
+    DirectAlpha,
+}
+
+/// Direct-α SCOP-CTN transformation geometry required to replay a saved
+/// transformation-normal fit (gam#2306).
+///
+/// Beyond the response knots/degree/median/transform snapshot, direct-α replay
+/// — and in particular the certified-domain refusal that
+/// [`crate::transformation_normal::transformation_normal_pit_score`] raises for
+/// out-of-support prediction — needs the coefficient parameterization marker,
+/// the response value-basis spec, the shape-coordinate count, the cone-carrier
+/// (Khatri-Rao factor) shape, and the response support the positivity cone was
+/// certified over. This is a REQUIRED v13 field for a transformation-normal
+/// model: loading a CTN payload that lacks it (a v12-or-older squared-γ model)
+/// is a typed rejection in `FittedModelPayload::validate_for_persistence`,
+/// never a heuristic conversion.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTransformationNormalGeometry {
+    /// Coefficient chart. Only `DirectAlpha` is written by a v13+ CTN writer.
+    pub parameterization: TransformationNormalParameterization,
+    /// I-spline response value-basis degree (`response_degree`).
+    pub response_degree: usize,
+    /// Number of response knots persisted in `transformation_response_knots`
+    /// (a provenance cross-check: replay rebuilds the value basis from those
+    /// knots and this count must agree).
+    pub response_knot_count: usize,
+    /// Number of shape coordinates `p_resp − 1`: the non-negativity-constrained
+    /// I-spline columns. Response column 0 is the unconstrained location field.
+    pub shape_coordinate_count: usize,
+    /// Covariate-side design width `p_cov`. The Khatri-Rao cone carrier factor
+    /// is `n × p_cov`, so the coefficient block is `p_resp × p_cov`.
+    pub cone_carrier_covariate_width: usize,
+    /// Number of covariate rows the positivity cone was certified over (the
+    /// fitted observation count `n`).
+    pub cone_carrier_row_count: usize,
+    /// Response support `[y_lo, y_hi]` (the clamped-knot span) the transform and
+    /// positivity cone were certified over — the certified domain the
+    /// out-of-support prediction refusal is defined against.
+    pub certified_response_support: (f64, f64),
+    /// Response median anchoring the per-row monotonicity floor `ε·(y − median)`.
+    pub response_median: f64,
+}
+
+impl SavedTransformationNormalGeometry {
+    /// Self-contained structural validation. Cross-checks against the sibling
+    /// response-basis payload fields (knot count, degree) are done by the
+    /// caller in `validate_for_persistence`.
+    pub fn validate(&self, context: &str) -> Result<(), FittedModelError> {
+        // Direct-alpha is the only parameterization the certified geometry is
+        // defined against. This binding is irrefutable only while that is the
+        // whole enum, so a second variant fails to compile here rather than
+        // silently reaching validation written for the first.
+        let TransformationNormalParameterization::DirectAlpha = self.parameterization;
+        if self.response_degree < 1 {
+            return Err(FittedModelError::PayloadCorrupt {
+                reason: format!(
+                    "{context} CTN geometry response_degree must be >= 1, got {}",
+                    self.response_degree
+                ),
+            });
+        }
+        if self.shape_coordinate_count == 0 {
+            return Err(FittedModelError::PayloadCorrupt {
+                reason: format!("{context} CTN geometry needs at least one shape coordinate"),
+            });
+        }
+        if self.cone_carrier_covariate_width == 0 || self.cone_carrier_row_count == 0 {
+            return Err(FittedModelError::PayloadCorrupt {
+                reason: format!(
+                    "{context} CTN geometry cone carrier must be non-empty: {} rows x {} covariate columns",
+                    self.cone_carrier_row_count, self.cone_carrier_covariate_width
+                ),
+            });
+        }
+        let (lo, hi) = self.certified_response_support;
+        if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+            return Err(FittedModelError::PayloadCorrupt {
+                reason: format!(
+                    "{context} CTN geometry certified response support must be finite and ordered lo < hi, got [{lo}, {hi}]"
+                ),
+            });
+        }
+        if !self.response_median.is_finite() {
+            return Err(FittedModelError::PayloadCorrupt {
+                reason: format!(
+                    "{context} CTN geometry response_median must be finite, got {}",
+                    self.response_median
+                ),
+            });
+        }
+        Ok::<(), _>(())
+    }
+}
 
 /// Exact topology required to replay a saved survival location-scale fit.
-/// `None` for every other family; location-scale persistence requires `Some`.
+/// This is a required v11 payload field: `None` is explicit for every other
+/// family, while location-scale persistence requires `Some`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedSurvivalLocationScaleStructure {
     pub time_parameterization: SurvivalLocationScaleTimeParameterization,
@@ -70,7 +225,9 @@ pub struct SavedSurvivalLocationScaleStructure {
 /// Schema-free saved-model metadata keyed by stable group id.
 ///
 /// The values are JSON rather than a typed enum because group provenance is
-/// supplied by caller-owned catalogs.
+/// supplied by caller-owned catalogs. `FittedModelPayload::group_metadata`
+/// wraps this in `Option` with `#[serde(default)]`, so model files written
+/// before the field existed deserialize as `None`.
 pub type GroupMetadata = BTreeMap<String, GroupMetadataValue>;
 
 /// One group's metadata entry in [`GroupMetadata`].
@@ -260,23 +417,70 @@ impl SavedLatentZNormalization {
     }
 }
 
-/// Everything a saved model holds. Every field is written, `None` as `null`, and
-/// a field this version does not know is refused.
+pub const TRANSFORMATION_SCORE_PIT_CLIP_EPS: f64 = 1.0e-12;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Default)]
+pub enum TransformationScoreKind {
+    #[default]
+    FiniteSupportPit,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct TransformationScoreCalibration {
+    #[serde(default)]
+    pub score_kind: TransformationScoreKind,
+    #[serde(default = "default_transformation_score_pit_clip_eps")]
+    pub clip_eps: f64,
+}
+
+const fn default_transformation_score_pit_clip_eps() -> f64 {
+    TRANSFORMATION_SCORE_PIT_CLIP_EPS
+}
+
+impl TransformationScoreCalibration {
+    pub(crate) fn finite_support_pit() -> Self {
+        Self {
+            score_kind: TransformationScoreKind::FiniteSupportPit,
+            clip_eps: TRANSFORMATION_SCORE_PIT_CLIP_EPS,
+        }
+    }
+
+    pub fn validate(&self, context: &str) -> Result<(), FittedModelError> {
+        if self.score_kind != TransformationScoreKind::FiniteSupportPit {
+            return Err(FittedModelError::IncompatibleConfig {
+                reason: format!("{context} supports only finite-support CTN PIT score semantics"),
+            });
+        }
+        if !(self.clip_eps.is_finite() && self.clip_eps > 0.0 && self.clip_eps < 0.5) {
+            return Err(FittedModelError::IncompatibleConfig {
+                reason: format!(
+                    "{context} requires PIT clip_eps in (0, 0.5), got {}",
+                    self.clip_eps
+                ),
+            });
+        }
+        Ok::<(), _>(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FittedModelPayload {
     /// Frozen CTN replayed on the observed raw score before outcome prediction.
     pub score_transform: Option<Box<FittedModelPayload>>,
     /// Row-aligned nuisance folds, absent for an externally fitted transform.
     pub score_crossfit_folds: Option<Vec<usize>>,
     pub formula: String,
+    pub model_kind: ModelKind,
     pub family_state: FittedFamily,
     pub family: String,
     /// Statistical criterion that produced the saved response surface.
     ///
-    /// An expectile fit uses a Gaussian-identity inner solver but does not
-    /// thereby acquire a Gaussian observation law, so the estimator is saved
-    /// beside the family.
+    /// This is a required v12 field. In particular, an expectile fit uses a
+    /// Gaussian-identity inner solver but does not thereby acquire a Gaussian
+    /// observation law. Persisting the estimator separately prevents
+    /// generative consumers from manufacturing one after save/load.
     pub estimator: FittedEstimator,
     /// Human-readable advisories produced while materializing this model —
     /// e.g. an mgcv-style "k was reduced to the data support" note when a
@@ -285,17 +489,23 @@ pub struct FittedModelPayload {
     /// are surfaced to CLI users via `print_inference_summary`; persisting them
     /// here lets the Python (gamfit) interface surface the SAME advisories as
     /// warnings / `model.notes` instead of silently dropping them at the FFI
-    /// boundary (#1543).
+    /// boundary (#1543). `#[serde(default)]` keeps older payloads (which had no
+    /// such field) deserializing cleanly as "no notes".
+    #[serde(default)]
     pub inference_notes: Vec<String>,
     /// Defaults the engine chose on the user's behalf while building the
     /// model — the internal-knot count of a default B-spline, per-margin
     /// tensor sizes, how an interaction was wired. Part of the fit's record
     /// (`model.notes`, the summary) but, unlike [`Self::inference_notes`],
-    /// not an advisory: front ends do not warn about them.
+    /// not an advisory: front ends do not warn about them. `#[serde(default)]`
+    /// keeps payloads written before the split loading as "none".
+    #[serde(default)]
     pub informational_notes: Vec<String>,
     /// Scalar terms the training rows could not identify and materialization
     /// removed before the fit, each with the formula it came from and the residual
-    /// norm and rank tolerance that decided it (#2627).
+    /// norm and rank tolerance that decided it (#2627). `#[serde(default)]` keeps
+    /// payloads written before this field existed loading as "none removed".
+    #[serde(default)]
     pub unidentified_scalar_terms: Vec<crate::fit_orchestration::UnidentifiedScalarTerm>,
     /// Per-smooth basis-adequacy evidence measured at fit time (#2774): for each
     /// smooth term, the residual lack-of-fit verdict against a higher-resolution
@@ -308,42 +518,77 @@ pub struct FittedModelPayload {
     /// carries none of those. `Model.basis_check(data)` recomputes it from the
     /// training rows; this field is what `summary()` can report with no data at
     /// all, which is the difference between a user seeing the warning and not.
+    ///
+    /// `#[serde(default)]` keeps payloads written before this field existed
+    /// deserializing as "not measured" — which is exactly what they are.
+    #[serde(default)]
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
+    #[serde(default)]
+    pub used_device: bool,
+    #[serde(default)]
     pub fit_result: Option<UnifiedFitResult>,
     /// Exact O(n) spline-scan fit representation (#1030/#1034): the
     /// state-space smoothing-spline posterior of a single 1-D Gaussian
     /// smooth. When `Some`, this standard Gaussian model's predictions
     /// replay the Gaussian bridge from this state and the model carries no
     /// dense `fit_result` (the representations are mutually exclusive —
-    /// enforced by `validate_for_persistence`).
+    /// enforced by `validate_for_persistence`). `#[serde(default)]` so older
+    /// payloads read as: not a scan model.
+    #[serde(default)]
     pub spline_scan: Option<SavedSplineScan>,
     /// O(n log n) multiresolution residual-cascade fit (#1032): the persisted
     /// multilevel Wendland-frame state for a single scattered 2–3D Gaussian
     /// smooth past the dense-kernel cliff. When `Some`, predictions replay the
     /// cascade posterior; mutually exclusive with `spline_scan`/`fit_result`.
+    /// `#[serde(default)]` keeps forward-compatibility with older payloads.
+    #[serde(default)]
     pub residual_cascade: Option<SavedResidualCascade>,
+    #[serde(default)]
     pub data_schema: Option<DataSchema>,
     pub link: Option<InverseLink>,
+    #[serde(default)]
     pub formula_noise: Option<String>,
+    #[serde(default)]
     pub slope_formula: Option<String>,
+    #[serde(default)]
     pub offset_column: Option<String>,
+    #[serde(default)]
     pub noise_offset_column: Option<String>,
     /// Name of the analytic prior-weights column used at fit time (`weights=`),
     /// persisted so replicate/generative sampling can re-resolve the per-row
     /// weights and draw heteroskedastic Gaussian observation noise
     /// `sigma_i = sigma_hat / sqrt(w_i)` (#2025). `None` for an unweighted fit.
+    #[serde(default)]
     pub weight_column: Option<String>,
+    #[serde(default)]
+    pub noise_projection: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    pub noise_center: Option<Vec<f64>>,
+    #[serde(default)]
+    pub noise_scale: Option<Vec<f64>>,
+    #[serde(default)]
+    pub noise_non_intercept_start: Option<usize>,
+    /// The squared SVD cutoff a saved `noise_projection` was fitted with, by the
+    /// transform-fitting route #3015 retired. Persisted so a saved model's replay
+    /// reads exactly what it wrote.
+    #[serde(default)]
+    pub noise_projection_ridge_alpha: Option<f64>,
+    #[serde(default)]
     pub gaussian_response_scale: Option<f64>,
     /// Gaussian location-scale σ floor `b` of σ = b + exp(η) in standardized response
     /// units (`sigma_link::gaussian_resolution_sigma_floor`); the raw-unit floor is
     /// `gaussian_response_scale · gaussian_sigma_floor`. Required for that family.
+    #[serde(default)]
     pub gaussian_sigma_floor: Option<f64>,
+    #[serde(default)]
     pub linkwiggle_knots: Option<Vec<f64>>,
+    #[serde(default)]
     pub linkwiggle_degree: Option<usize>,
     /// Exact fit-time I-spline function-penalty semantics and ordered block
     /// topology for a standard link-wiggle. Required for posterior sampling;
     /// the sampler rebuilds these blocks through the canonical function-space
     /// constructor and rejects any topology or lambda-count mismatch.
+    #[serde(default)]
     pub linkwiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     /// Frozen-index mean-coordinate shift `s` for the standard binomial-mean
     /// link-warp predict runtime (#2141). Predict evaluates the warp basis at
@@ -351,65 +596,103 @@ pub struct FittedModelPayload {
     /// at the de-aliased base predictor `X·β_saved` — reproducing the fitted `q`
     /// (and thus the fitted deviance) at predict time. `None` for models whose
     /// warp path never de-aliased (location-scale / dynamic-basis), where the
-    /// base predictor already is the warp index.
+    /// base predictor already is the warp index (back-compatible serde default).
+    #[serde(default)]
     pub link_wiggle_index_shift: Option<Vec<f64>>,
+    #[serde(default)]
     pub baseline_timewiggle_knots: Option<Vec<f64>>,
+    #[serde(default)]
     pub baseline_timewiggle_degree: Option<usize>,
+    #[serde(default)]
     pub baseline_timewiggle_penalty_orders: Option<Vec<usize>>,
+    #[serde(default)]
     pub baseline_timewiggle_double_penalty: Option<bool>,
+    #[serde(default)]
     pub beta_baseline_timewiggle: Option<Vec<f64>>,
+    #[serde(default)]
     pub beta_baseline_timewiggle_by_cause: Option<Vec<Vec<f64>>>,
-    /// The score columns of a marginal-slope model, one per score; empty for every
-    /// other family.
-    pub z_columns: Vec<String>,
+    #[serde(default)]
+    pub z_column: Option<String>,
+    #[serde(default)]
+    pub z_columns: Option<Vec<String>>,
+    #[serde(default)]
     pub latent_z_normalization: Option<SavedLatentZNormalization>,
+    #[serde(default)]
     pub latent_measure: Option<LatentMeasureKind>,
     /// The declared atoms of a survival marginal-slope fit anchored on the
     /// certified compression of its declared law (gam#2928). `latent_measure`
     /// is then the compressed law prediction replays, and this the law it was
-    /// certified against. `None` for a law anchored as declared.
+    /// certified against. `None` (and absent from the file) for a law anchored
+    /// as declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_latent_law: Option<crate::bms::EmpiricalZGrid>,
     /// The compression's ledger beside [`Self::declared_latent_law`]
-    /// (gam#2928); `None` otherwise.
+    /// (gam#2928); `None` and absent from the file otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_latent_law_compression: Option<SavedDeclaredLawCompression>,
+    /// Optional rank-INT calibration for the latent score (BMS family).
+    /// When `Some`, the marginal-slope predictor routes the input `z`
+    /// through [`LatentZRankIntCalibration::apply_at_predict`] before the
+    /// closed-form standard-normal kernel, matching fit-time semantics.
+    /// `#[serde(default)]` so models persisted before this field existed
+    /// continue to deserialize cleanly (interpreted as: no calibration).
+    #[serde(default)]
+    pub latent_z_rank_int_calibration: Option<LatentZRankIntCalibration>,
     /// Optional conditional location-scale calibration of the latent score
     /// (#905, BMS family). When `Some`, the marginal-slope predictor replaces
     /// the (normalized) input `z` by `ζ = (z − m(C))/√v(C)` — rebuilding the
     /// conditioning span `a(C)` from the marginal prediction design — before
     /// the closed-form standard-normal kernel, matching fit-time semantics.
+    /// Mutually exclusive with `latent_z_rank_int_calibration`. `#[serde(default)]`
+    /// so pre-existing models deserialize cleanly (interpreted as: no
+    /// conditional calibration).
+    #[serde(default)]
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
     /// The residual genetic repair block (gam#2924, Bernoulli marginal-slope):
     /// column names, the pooled joint `(z, r)` covariance, the conditional
     /// model when the pairwise gate escalated, and the centring p-values. The
-    /// coefficients are block 2 of the unified fit.
+    /// coefficients are block 2 of the unified fit. `#[serde(default)]` so
+    /// models saved before the block existed load as "no residual block".
+    #[serde(default)]
     pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
     /// Which latent law the marginal-slope fit consumed (gam#2926): an estimate,
     /// a declaration, or the Gaussian closed form. The law itself is
-    /// `latent_measure`. `None` for other families.
+    /// `latent_measure`. `None` for other families and for models saved before
+    /// the field existed, whose law the pre-gam#2926 automatic gate chose.
+    #[serde(default)]
     pub latent_law_consumed: Option<LatentLawConsumed>,
+    #[serde(default)]
     pub marginal_baseline: Option<f64>,
+    #[serde(default)]
     pub baseline_slope: Option<f64>,
     /// Resolved follow-up time margin of the survival marginal-slope slope
-    /// block (gam#2765, gam#2767). `None` is the time-constant slope.
+    /// block (gam#2765, gam#2767). `None` is the time-constant slope every model
+    /// saved before this existed carries.
     ///
     /// With a margin present the fitted block's design is `X_cov ⊗ᵣ B(log t)`
     /// while `resolved_slopespec` still names only the covariate factor,
     /// so prediction MUST rebuild the tensor product against these knots. They
     /// are fit-time values, never prediction-time estimates — the same contract
     /// `threshold_time_basis` / `log_sigma_time_basis` hold for location-scale.
+    #[serde(default)]
     pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
+    #[serde(default)]
     pub score_warp_runtime: Option<SavedCompiledFlexBlock>,
+    #[serde(default)]
     pub link_deviation_runtime: Option<SavedCompiledFlexBlock>,
     /// Width `p₁` of the survival marginal-slope absorbed Stage-1 influence block
     /// (#461) when present (the dedicated trailing absorber block). Predict drops
     /// its `γ`; this records the column count so the predictor can account for
     /// the extra block and slice `γ` out of the joint covariance.
+    #[serde(default)]
     pub influence_absorber_width: Option<usize>,
     /// Exact residualized training-row design paired with the trailing
-    /// survival marginal-slope influence block; `None` without an absorber.
+    /// survival marginal-slope influence block. Mandatory in the v11 schema:
+    /// `None` is the explicit no-absorber state, while an absent JSON field is
+    /// rejected rather than interpreted as an old-model fallback.
     pub influence_absorber_design: Option<Vec<Vec<f64>>>,
     /// Exact latent-score covariance used by the fitted survival
-    /// marginal-slope preservation map.
+    /// marginal-slope preservation map. Mandatory in the current schema.
     pub survival_marginal_slope_score_covariance: Option<Vec<Vec<f64>>>,
     /// The joint latent law a `K ≥ 2` per-score survival marginal-slope fit
     /// anchored its index on (gam#2929). When present the model's latent object
@@ -417,42 +700,72 @@ pub struct FittedModelPayload {
     /// `resolved_slopespecs` one slope surface per coordinate — and prediction
     /// replays its anchor; `latent_measure` then describes the primary score
     /// alone and no single-score predictor may serve the model.
+    #[serde(default)]
     pub survival_marginal_slope_joint_latent_law:
         Option<crate::survival::marginal_slope::SurvivalJointLatentLaw>,
+    #[serde(default)]
     pub survival_entry: Option<String>,
+    #[serde(default)]
     pub survival_exit: Option<String>,
+    #[serde(default)]
     pub survival_event: Option<String>,
+    #[serde(default)]
     pub survivalspec: Option<String>,
+    #[serde(default)]
     pub survival_cause_count: Option<usize>,
+    #[serde(default)]
     pub survival_endpoint_names: Option<Vec<String>>,
+    #[serde(default)]
     pub survival_baseline_target: Option<String>,
+    #[serde(default)]
     pub survival_baseline_scale: Option<f64>,
+    #[serde(default)]
     pub survival_baseline_shape: Option<f64>,
+    #[serde(default)]
     pub survival_baseline_rate: Option<f64>,
+    #[serde(default)]
     pub survival_baseline_makeham: Option<f64>,
+    #[serde(default)]
     pub survival_time_basis: Option<String>,
+    #[serde(default)]
     pub survival_time_degree: Option<usize>,
+    #[serde(default)]
     pub survival_time_knots: Option<Vec<f64>>,
+    #[serde(default)]
     pub survival_time_keep_cols: Option<Vec<usize>>,
+    #[serde(default)]
     pub survival_time_anchor: Option<f64>,
-    /// Exact location-scale topology; `None` for every other family.
+    #[serde(default)]
+    pub survival_likelihood: Option<String>,
+    /// Exact location-scale topology. This field intentionally has no serde
+    /// default: every v11 artifact must state `null` for non-location-scale
+    /// families or carry the complete structure for location-scale replay.
     pub survival_location_scale_structure: Option<SavedSurvivalLocationScaleStructure>,
+    #[serde(default)]
+    pub survival_distribution: Option<ResidualDistribution>,
+    #[serde(default)]
     pub training_headers: Option<Vec<String>>,
     /// Container type of the table the model was fitted on, as detected by the
     /// active frontend (`"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`, or
-    /// `"unknown"` outside a typed table frontend): an ambiguous predict input
-    /// is answered in this container.
+    /// `"unknown"` outside a typed table frontend). This presentation provenance
+    /// is required in the current schema so save/load cannot silently change an
+    /// ambiguous predict input's output container.
     pub training_table_kind: String,
     /// Per-column (min, max) of the training input matrix, parallel to
     /// `training_headers`. At predict time, inputs are axis-clipped to these
     /// ranges so that out-of-distribution points evaluate at the nearest face
     /// of the training bounding box rather than extrapolating polynomial
-    /// trends from polyharmonic / spline bases beyond the data envelope.
+    /// trends from polyharmonic / spline bases beyond the data envelope. Old
+    /// model JSONs that pre-date this field load with `None`, in which case
+    /// the predict path falls through unchanged (no clipping).
+    #[serde(default)]
     pub training_feature_ranges: Option<Vec<(f64, f64)>>,
     /// User-supplied per-group metadata, keyed by stable group identifier.
     ///
     /// This is intentionally schema-free JSON so provenance maps can carry
-    /// mixed scalar/list/object values.
+    /// mixed scalar/list/object values. Missing in older payloads means no
+    /// group metadata was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_metadata: Option<GroupMetadata>,
     /// Deployment-time no-refit group extensions applied after fitting.
     ///
@@ -460,14 +773,39 @@ pub struct FittedModelPayload {
     /// prior used to initialize the inserted coefficient. The active
     /// prediction contract lives in `data_schema` + `resolved_termspec`; this
     /// ledger preserves provenance without requiring a refit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployment_extensions: Vec<SavedDeploymentExtension>,
-    /// The response chart of a transformation-normal model; `None` for every
-    /// other family.
-    pub transformation_chart: Option<CtnResponseChart>,
+    /// Transformation-normal: B-spline knots for the response-direction basis.
+    #[serde(default)]
+    pub transformation_response_knots: Option<Vec<f64>>,
+    /// Transformation-normal: deviation nullspace transform matrix (row-major).
+    #[serde(default)]
+    pub transformation_response_transform: Option<Vec<Vec<f64>>>,
+    /// Transformation-normal: B-spline degree for the response basis.
+    #[serde(default)]
+    pub transformation_response_degree: Option<usize>,
+    /// Transformation-normal: median of the response used for anchoring.
+    #[serde(default)]
+    pub transformation_response_median: Option<f64>,
+    /// Transformation-normal: direct-α geometry record (gam#2306). REQUIRED for
+    /// a transformation-normal model at v13+; `None` for every other family and
+    /// for pre-cutover CTN payloads, whose load `validate_for_persistence`
+    /// refuses (typed) rather than heuristically converting.
+    #[serde(default)]
+    pub transformation_geometry: Option<SavedTransformationNormalGeometry>,
+    /// Transformation-normal saved score contract. The score is the exact
+    /// finite-support PIT:
+    /// z = Phi^{-1}((Phi(h) - Phi(h_L)) / (Phi(h_U) - Phi(h_L))).
+    #[serde(default)]
+    pub transformation_score_calibration: Option<TransformationScoreCalibration>,
+    #[serde(default)]
     pub resolved_termspec: Option<TermCollectionSpec>,
+    #[serde(default)]
     pub resolved_termspec_noise: Option<TermCollectionSpec>,
-    /// The slope surface of each of [`Self::z_columns`].
-    pub resolved_slopespecs: Vec<TermCollectionSpec>,
+    #[serde(default)]
+    pub resolved_slopespec: Option<TermCollectionSpec>,
+    #[serde(default)]
+    pub resolved_slopespecs: Option<Vec<TermCollectionSpec>>,
     /// Frozen penalty `Sλ` for the EXACT Gaussian-identity full-conformal set
     /// (#942 Layer 1 + the frozen-ρ self-diagnostic).
     ///
@@ -484,6 +822,9 @@ pub struct FittedModelPayload {
     /// accepts (under the global-ρ grid-Lipschitz assumption). `None` for any
     /// ineligible model, in which case the exact-set predict path errors with a
     /// clear message and the caller uses split conformal or the posterior band.
+    /// Payloads through version 28 stored the training `x` and `y` beside
+    /// `s_lambda` here; only `s_lambda` is read back.
+    #[serde(default)]
     pub full_conformal: Option<crate::inference::full_conformal::ExactFullConformalPenalty>,
 }
 
@@ -497,7 +838,9 @@ pub struct SavedDeploymentExtension {
     pub coefficient_index: usize,
     pub coefficient_mean: f64,
     pub coefficient_variance: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<JsonValue>,
 }
 
@@ -610,11 +953,13 @@ pub fn append_deployment_extension_columns(
 impl FittedModelPayload {
     pub fn new(
         formula: String,
+        model_kind: ModelKind,
         family_state: FittedFamily,
         family: String,
     ) -> Self {
         Self {
             formula,
+            model_kind,
             family_state,
             family,
             estimator: FittedEstimator::Likelihood,
@@ -622,6 +967,7 @@ impl FittedModelPayload {
             informational_notes: Vec::new(),
             unidentified_scalar_terms: Vec::new(),
             basis_adequacy: Vec::new(),
+            used_device: false,
             fit_result: None,
             spline_scan: None,
             residual_cascade: None,
@@ -632,6 +978,11 @@ impl FittedModelPayload {
             offset_column: None,
             noise_offset_column: None,
             weight_column: None,
+            noise_projection: None,
+            noise_center: None,
+            noise_scale: None,
+            noise_non_intercept_start: None,
+            noise_projection_ridge_alpha: None,
             gaussian_response_scale: None,
             gaussian_sigma_floor: None,
             linkwiggle_knots: None,
@@ -644,11 +995,13 @@ impl FittedModelPayload {
             baseline_timewiggle_double_penalty: None,
             beta_baseline_timewiggle: None,
             beta_baseline_timewiggle_by_cause: None,
-            z_columns: Vec::new(),
+            z_column: None,
+            z_columns: None,
             latent_z_normalization: None,
             latent_measure: None,
             declared_latent_law: None,
             declared_latent_law_compression: None,
+            latent_z_rank_int_calibration: None,
             latent_z_conditional_calibration: None,
             residual_repair: None,
             latent_law_consumed: None,
@@ -677,48 +1030,28 @@ impl FittedModelPayload {
             survival_time_knots: None,
             survival_time_keep_cols: None,
             survival_time_anchor: None,
+            survival_likelihood: None,
             survival_location_scale_structure: None,
+            survival_distribution: None,
             training_headers: None,
             training_table_kind: "unknown".to_string(),
             training_feature_ranges: None,
             group_metadata: None,
             deployment_extensions: Vec::new(),
-            transformation_chart: None,
+            transformation_response_knots: None,
+            transformation_response_transform: None,
+            transformation_response_degree: None,
+            transformation_response_median: None,
+            transformation_geometry: None,
+            transformation_score_calibration: None,
             score_transform: None,
             score_crossfit_folds: None,
             resolved_termspec: None,
             resolved_termspec_noise: None,
-            resolved_slopespecs: Vec::new(),
+            resolved_slopespec: None,
+            resolved_slopespecs: None,
             full_conformal: None,
         }
-    }
-
-    /// Which survival likelihood was fitted; `None` for every other family.
-    pub fn survival_likelihood(&self) -> Option<&str> {
-        match &self.family_state {
-            FittedFamily::Survival {
-                survival_likelihood,
-                ..
-            } => survival_likelihood.as_deref(),
-            FittedFamily::LatentSurvival { .. } => Some("latent"),
-            FittedFamily::LatentBinary { .. } => Some("latent-binary"),
-            _ => None,
-        }
-    }
-
-    /// Whether the fit ran on a GPU.
-    pub fn used_device(&self) -> bool {
-        self.fit_result.as_ref().is_some_and(|fit| fit.used_device)
-    }
-
-    /// The score a single-score marginal-slope model reads.
-    pub fn z_column(&self) -> Option<&String> {
-        self.z_columns.first()
-    }
-
-    /// The slope surface of [`Self::z_column`].
-    pub fn resolved_slopespec(&self) -> Option<&TermCollectionSpec> {
-        self.resolved_slopespecs.first()
     }
 
     pub fn set_training_feature_metadata(
@@ -813,16 +1146,39 @@ fn saved_model_error(error: SavedModelError) -> FittedModelError {
     }
 }
 
-/// A fitted model: its payload, with the state derived from it in step. The wire
-/// form is the payload alone; [`Self::predict_model_class`] classifies it.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(from = "FittedModelPayload")]
-pub struct FittedModel(FittedModelPayload);
+/// A fitted model. Its variant is a function of the payload's `model_kind`
+/// and likelihood (`FittedModel::from_payload`), so the wire form is the
+/// payload alone: it serializes as its payload and deserializes by decoding
+/// the payload once and classifying it, with no tag to buffer or keep in step.
+#[derive(Clone)]
+pub enum FittedModel {
+    Standard { payload: FittedModelPayload },
+    LocationScale { payload: FittedModelPayload },
+    MarginalSlope { payload: FittedModelPayload },
+    Survival { payload: FittedModelPayload },
+    TransformationNormal { payload: FittedModelPayload },
+}
 
-impl From<FittedModelPayload> for FittedModel {
-    fn from(payload: FittedModelPayload) -> Self {
-        Self::from_payload(payload)
+impl Serialize for FittedModel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.payload().serialize(serializer)
     }
+}
+
+impl<'de> Deserialize<'de> for FittedModel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        FittedModelPayload::deserialize(deserializer).map(FittedModel::from_payload)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelKind {
+    Standard,
+    LocationScale,
+    MarginalSlope,
+    Survival,
+    TransformationNormal,
 }
 
 /// Saved-family tag of a joint multi-level expectile location-scale fit.
@@ -866,13 +1222,18 @@ pub fn expectile_display_name(tau: f64) -> String {
 pub enum FittedFamily {
     Standard {
         likelihood: LikelihoodSpec,
+        #[serde(default)]
         link: Option<StandardLink>,
+        #[serde(default)]
         latent_cloglog_state: Option<LatentCLogLogState>,
+        #[serde(default)]
         mixture_state: Option<MixtureLinkState>,
+        #[serde(default)]
         sas_state: Option<SasLinkState>,
     },
     LocationScale {
         likelihood: LikelihoodSpec,
+        #[serde(default)]
         base_link: Option<InverseLink>,
     },
     MarginalSlope {
@@ -882,7 +1243,9 @@ pub enum FittedFamily {
     },
     Survival {
         likelihood: LikelihoodSpec,
+        #[serde(default)]
         survival_likelihood: Option<String>,
+        #[serde(default)]
         survival_distribution: Option<ResidualDistribution>,
         frailty: FrailtySpec,
     },
@@ -915,10 +1278,7 @@ pub enum PredictModelClass {
 impl PredictModelClass {
     /// Whether this class publishes the estimand-explicit prediction schema
     /// (`linear_predictor_plugin`, `mean_plugin`, `posterior_mean`, and the
-    /// `posterior_mean_*` uncertainty columns; #2785). It is the single owner
-    /// of that decision: the Python predict FFI builds its columns from it,
-    /// `predict_array` reads its point column from [`Self::point_column`], and
-    /// the Python shaper's "standard GAM / GLM" branch is exactly this set.
+    /// `posterior_mean_*` uncertainty columns; #2785).
     ///
     /// The three location-scale classes are GLM-mean models with a second
     /// (scale) predictor, so their mean-side estimands are the same objects as
@@ -967,6 +1327,10 @@ impl PredictModelClass {
 pub struct SavedLinkWiggleRuntime {
     pub knots: Vec<f64>,
     pub degree: usize,
+    /// Canonical penalty metadata is mandatory for standard fitted
+    /// link-wiggles, whose posterior sampler consumes it. Other model classes
+    /// do not expose the standard joint-wiggle sampling target.
+    pub penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta: Vec<f64>,
     /// Coefficients of the warp index the fit held fixed (#2141): the basis is
     /// evaluated at `X·frozen_index_beta + offset`. This is data, not a function
@@ -1005,10 +1369,12 @@ pub struct SavedCompiledFlexBlock {
     /// `n_row · M` from each cubic-span row (where `n_row` stacks the
     /// per-row parametric anchor values in the order given by
     /// `anchor_components`).
+    #[serde(default)]
     pub anchor_correction: Option<Vec<Vec<f64>>>,
     /// Ordered list of parametric anchor components whose stacked row
     /// values combine into `n_row`. Empty unless
     /// `anchor_correction` is `Some`.
+    #[serde(default)]
     pub anchor_components: Vec<SavedAnchorComponent>,
 }
 
@@ -1039,6 +1405,10 @@ pub struct SavedPredictionRuntime {
     pub baseline_time_wiggle: Option<SavedBaselineTimeWiggleRuntime>,
     pub score_warp: Option<SavedCompiledFlexBlock>,
     pub link_deviation: Option<SavedCompiledFlexBlock>,
+    /// Rank-INT latent-z calibration carried into the predictor build.
+    /// `None` for non-BMS models and for BMS fits whose latent measure
+    /// did not require rank-INT calibration.
+    pub latent_z_rank_int_calibration: Option<LatentZRankIntCalibration>,
     /// Conditional location-scale latent-z calibration (#905) carried into the
     /// predictor build. `None` for non-BMS models and for BMS fits whose Auto
     /// path did not detect a conditional `E[z|C]`/`Var(z|C)` shift. When
@@ -1079,7 +1449,7 @@ pub fn location_scale_noise_beta(fit: &UnifiedFitResult) -> Option<Array1<f64>> 
         .map(|block| block.beta.clone())
 }
 
-/// Whether a location-scale likelihood's response is one of the
+/// Whether a `ModelKind::LocationScale` likelihood's response is one of the
 /// genuine-dispersion mean families (#913) — NegativeBinomial, Gamma, Beta or
 /// Tweedie. These carry a `noise_formula` overdispersion channel and must be
 /// predicted through the GLM mean inverse link (the
@@ -1087,7 +1457,8 @@ pub fn location_scale_noise_beta(fit: &UnifiedFitResult) -> Option<Array1<f64>> 
 /// threshold-scale predictor. The binomial location-scale (BMS ordinal) path is
 /// the only other non-Gaussian location-scale family, with a `Binomial`
 /// response.
-fn is_dispersion_location_scale_response(response: &ResponseFamily) -> bool {
+fn is_dispersion_location_scale_response(response: &gam_problem::types::ResponseFamily) -> bool {
+    use gam_problem::types::ResponseFamily;
     matches!(
         response,
         ResponseFamily::NegativeBinomial { .. }
@@ -1163,7 +1534,9 @@ fn validate_location_scale_saved_fit(
 }
 
 /// The saved σ floor of a Gaussian location-scale model, in standardized response
-/// units.
+/// units. A payload without one was fitted before the floor became a property of
+/// the data (payload version 28) and predicts through a link this binary no longer
+/// has, so it is refused by name rather than read under any substitute floor.
 pub fn gaussian_location_scale_saved_sigma_floor(
     payload: &FittedModelPayload,
 ) -> Result<f64, FittedModelError> {
@@ -1175,8 +1548,9 @@ pub fn gaussian_location_scale_saved_sigma_floor(
             ),
         }),
         None => Err(FittedModelError::MissingField {
-            reason: "gaussian-location-scale model is missing gaussian_sigma_floor, the floor b \
-                     of σ = b + exp(η)"
+            reason: "gaussian-location-scale model is missing gaussian_sigma_floor: it was saved \
+                     before payload version 30, when σ = b + exp(η) used a fixed floor b instead \
+                     of the response's recording-grid bound. Refit with the current version."
                 .to_string(),
         }),
     }
@@ -1546,8 +1920,8 @@ fn validate_survival_marginal_slope_replay_state(
         law.validate(&format!("survival marginal-slope saved {fit_label} joint latent law"))
             .map_err(|reason| FittedModelError::SchemaMismatch { reason })?;
         let k = law.score_dim;
-        let names = payload.z_columns.len();
-        let surfaces = payload.resolved_slopespecs.len();
+        let names = payload.z_columns.as_ref().map_or(0, Vec::len);
+        let surfaces = payload.resolved_slopespecs.as_ref().map_or(0, Vec::len);
         if names != k || surfaces != k {
             return Err(FittedModelError::SchemaMismatch {
                 reason: format!(
@@ -2956,11 +3330,18 @@ impl FittedModel {
     }
 
     fn saved_term_specs(&self) -> Vec<&TermCollectionSpec> {
-        self.resolved_termspec
-            .iter()
-            .chain(&self.resolved_termspec_noise)
-            .chain(&self.resolved_slopespecs)
-            .collect()
+        let mut specs: Vec<&TermCollectionSpec> = [
+            self.resolved_termspec.as_ref(),
+            self.resolved_termspec_noise.as_ref(),
+            self.resolved_slopespec.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(slopes) = self.resolved_slopespecs.as_ref() {
+            specs.extend(slopes.iter());
+        }
+        specs
     }
 
     /// Collect the set of training-column indices that are periodic axes —
@@ -3047,7 +3428,7 @@ impl FittedModel {
     /// Only bases with a *bounded* out-of-hull contract are listed, so removing
     /// the clip cannot reintroduce the wild basis blow-up the clip guards against:
     ///   - B-spline 1D / tensor margins: first-order linear extension off the
-    ///     boundary slope — grows
+    ///     boundary slope (`apply_linear_extension_from_first_derivative`) — grows
     ///     at most linearly.
     ///   - Duchon / thin-plate: the natural-spline boundary conditions make the
     ///     fit linear outside the data span — also at most linear growth.
@@ -3129,12 +3510,70 @@ impl FittedModel {
         out
     }
 
-    pub fn from_payload(payload: FittedModelPayload) -> Self {
-        Self(payload).with_synchronized_stateful_link_metadata()
+    pub fn from_payload(mut payload: FittedModelPayload) -> Self {
+        let likelihood = payload.family_state.likelihood();
+        let class = match payload.model_kind {
+            ModelKind::Survival => PredictModelClass::Survival,
+            ModelKind::MarginalSlope => PredictModelClass::BernoulliMarginalSlope,
+            ModelKind::TransformationNormal => PredictModelClass::TransformationNormal,
+            ModelKind::LocationScale => {
+                if likelihood == LikelihoodSpec::gaussian_identity() {
+                    PredictModelClass::GaussianLocationScale
+                } else if is_dispersion_location_scale_response(&likelihood.response) {
+                    PredictModelClass::DispersionLocationScale
+                } else {
+                    PredictModelClass::BinomialLocationScale
+                }
+            }
+            ModelKind::Standard => PredictModelClass::Standard,
+        };
+        match class {
+            PredictModelClass::Survival => {
+                payload.model_kind = ModelKind::Survival;
+                Self::Survival { payload }
+            }
+            PredictModelClass::BernoulliMarginalSlope => {
+                payload.model_kind = ModelKind::MarginalSlope;
+                Self::MarginalSlope { payload }
+            }
+            PredictModelClass::TransformationNormal => {
+                payload.model_kind = ModelKind::TransformationNormal;
+                Self::TransformationNormal { payload }
+            }
+            PredictModelClass::GaussianLocationScale
+            | PredictModelClass::BinomialLocationScale
+            | PredictModelClass::DispersionLocationScale => {
+                payload.model_kind = ModelKind::LocationScale;
+                Self::LocationScale { payload }
+            }
+            PredictModelClass::Standard => {
+                payload.model_kind = ModelKind::Standard;
+                Self::Standard { payload }
+            }
+        }
+        .with_synchronized_stateful_link_metadata()
     }
 
+    #[inline]
     pub fn payload(&self) -> &FittedModelPayload {
-        &self.0
+        match self {
+            Self::Standard { payload }
+            | Self::LocationScale { payload }
+            | Self::MarginalSlope { payload }
+            | Self::Survival { payload }
+            | Self::TransformationNormal { payload } => payload,
+        }
+    }
+
+    #[inline]
+    fn payload_mut(&mut self) -> &mut FittedModelPayload {
+        match self {
+            Self::Standard { payload }
+            | Self::LocationScale { payload }
+            | Self::MarginalSlope { payload }
+            | Self::Survival { payload }
+            | Self::TransformationNormal { payload } => payload,
+        }
     }
 
     fn with_synchronized_stateful_link_metadata(mut self) -> Self {
@@ -3143,7 +3582,11 @@ impl FittedModel {
     }
 
     fn synchronize_stateful_link_metadata(&mut self) {
-        let payload = &mut self.0;
+        let payload = self.payload_mut();
+        payload.used_device = payload
+            .fit_result
+            .as_ref()
+            .is_some_and(|fit| fit.used_device);
         payload.synchronize_empty_feature_contract();
         payload.synchronize_role_column_kinds();
         let Some(fit) = payload.fit_result.as_ref() else {
@@ -3266,15 +3709,6 @@ impl FittedModel {
         &self.payload().estimator
     }
 
-    /// The column of this model's prediction table that holds its point: the class's, or the
-    /// survival of each row's own window under a latent survival model.
-    pub fn prediction_point_column(&self) -> &'static str {
-        match self.payload().family_state {
-            FittedFamily::LatentSurvival { .. } => "survival_prob",
-            _ => self.predict_model_class().point_column(),
-        }
-    }
-
     /// Point columns of a joint expectile fit, one per level in increasing
     /// level order; `None` for every other estimator.
     pub fn expectile_curve_columns(&self) -> Option<Vec<String>> {
@@ -3344,9 +3778,9 @@ impl FittedModel {
             self.predict_model_class(),
             PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival
         ) {
-            if !payload.z_columns.is_empty() {
+            if let Some(z_column) = payload.z_column.as_ref() {
                 required.remove("z");
-                required.extend(payload.z_columns.iter().cloned());
+                required.insert(z_column.clone());
             }
             // gam#2924: the residual repair block's features are read by name
             // at predict, so a projected load must carry them.
@@ -3371,7 +3805,7 @@ impl FittedModel {
             }
         }
         if let Some(transform) = payload.score_transform.as_ref() {
-            if let Some(z) = payload.z_column() {
+            if let Some(z) = payload.z_column.as_ref() {
                 required.remove(z);
             }
             let transform = FittedModel::from_payload((**transform).clone());
@@ -3608,7 +4042,8 @@ impl FittedModel {
             frozen_index_beta = Some(source.collect());
         }
         let beta = block.beta.to_vec();
-        if let Some(metadata) = payload.linkwiggle_penalty_metadata.as_ref() {
+        let penalty_metadata = payload.linkwiggle_penalty_metadata.clone();
+        if let Some(metadata) = penalty_metadata.as_ref() {
             let canonical = canonical_wiggle_function_penalties(
                 &Array1::from_vec(knots.clone()),
                 degree,
@@ -3646,6 +4081,7 @@ impl FittedModel {
         Ok(Some(SavedLinkWiggleRuntime {
             knots,
             degree,
+            penalty_metadata,
             beta,
             frozen_index_beta,
         }))
@@ -3719,6 +4155,68 @@ impl FittedModel {
             .unwrap_or(false)
     }
 
+    /// Whether the default point prediction must integrate the inverse link
+    /// over the coefficient posterior — reporting the posterior mean
+    /// `E[g⁻¹(Xβ)]` — rather than plugging in the posterior mode `g⁻¹(Xβ̂)`.
+    ///
+    /// SPEC (issue #960): the posterior mean is *always* the default point
+    /// estimate (never MAP). It is observably distinct from the plug-in exactly
+    /// when the inverse link is *curved* over the posterior's uncertainty, so
+    /// `E[g⁻¹(η)] ≠ g⁻¹(E[η])` by Jensen. The curvature-based classification is:
+    ///   * all log-link families (Poisson / Gamma / Tweedie / NegativeBinomial):
+    ///     `E[exp η] = exp(η + se²/2) ≠ exp(η)` (log-normal MGF);
+    ///   * the reciprocal links (`1/η` for Gaussian / Gamma, `η^{-1/2}` for
+    ///     Inverse-Gaussian) and Inverse-Gaussian's log link;
+    ///   * all Binomial links (logit / probit / cloglog / SAS / BetaLogistic /
+    ///     Mixture / LatentCLogLog): bounded sigmoidal inverse links;
+    ///   * Beta (logit link): `E[σ(η)] ≠ σ(E[η])`;
+    ///   * Royston–Parmar (curved survival-probability inverse link).
+    /// The integral collapses to the plug-in (so the cheaper plug-in path is
+    /// exact and taken instead) only for the linear identity-link Gaussian. Any model carrying a link wiggle or baseline-time wiggle is
+    /// curved regardless of family. This curvature partition mirrors
+    /// `families::family_runtime::posterior_mean`, the compute path that produces the
+    /// corrected mean for each of these families.
+    ///
+    /// This is the single source of truth shared by the CLI (`gam predict`)
+    /// and the Python FFI prediction path so the two can never drift on which
+    /// models receive the posterior-mean correction.
+    #[inline]
+    pub fn prediction_uses_posterior_mean(&self) -> bool {
+        let family = self.likelihood();
+        let curved_family = match &family.response {
+            // Identity-link Gaussian: inverse link is linear, so the posterior
+            // mean equals the plug-in and the cheaper exact path is taken. The
+            // inverse link `1/η` is curved. Student-t is identity-only.
+            ResponseFamily::StudentT { .. } => false,
+            ResponseFamily::Gaussian => {
+                !matches!(&family.link, InverseLink::Standard(StandardLink::Identity))
+            }
+            // Log-link families: E[exp η] = exp(η + se²/2) ≠ exp(η). Gamma's
+            // inverse link and both Inverse-Gaussian links (`η^{-1/2}`, `exp`)
+            // are curved as well.
+            ResponseFamily::Poisson
+            | ResponseFamily::Gamma
+            | ResponseFamily::InverseGaussian
+            | ResponseFamily::Tweedie { .. }
+            | ResponseFamily::NegativeBinomial { .. } => true,
+            // Beta (logit link): E[σ(η)] ≠ σ(E[η]).
+            ResponseFamily::Beta { .. } => true,
+            // Royston–Parmar: curved survival-probability inverse link.
+            ResponseFamily::RoystonParmar => true,
+            // Binomial: every link variant (logit / probit / cloglog / SAS /
+            // BetaLogistic / Mixture / LatentCLogLog) is a curved sigmoid.
+            ResponseFamily::Binomial => matches!(
+                &family.link,
+                InverseLink::Standard(_)
+                    | InverseLink::Sas(_)
+                    | InverseLink::BetaLogistic(_)
+                    | InverseLink::Mixture(_)
+                    | InverseLink::LatentCLogLog(_)
+            ),
+        };
+        curved_family || self.has_link_wiggle() || self.has_baseline_time_wiggle()
+    }
+
     pub fn saved_prediction_runtime(&self) -> Result<SavedPredictionRuntime, FittedModelError> {
         if matches!(
             self.predict_model_class(),
@@ -3747,6 +4245,7 @@ impl FittedModel {
             baseline_time_wiggle: self.saved_baseline_time_wiggle()?,
             score_warp: self.payload().score_warp_runtime.clone(),
             link_deviation: self.payload().link_deviation_runtime.clone(),
+            latent_z_rank_int_calibration: self.payload().latent_z_rank_int_calibration.clone(),
             latent_z_conditional_calibration: self
                 .payload()
                 .latent_z_conditional_calibration
@@ -3778,7 +4277,8 @@ impl FittedModel {
         } else if matches!(runtime.model_class, PredictModelClass::Survival)
             && self
                 .payload()
-                .survival_likelihood()
+                .survival_likelihood
+                .as_deref()
                 .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"))
         {
             validate_survival_location_scale_saved_fit(
@@ -3807,7 +4307,8 @@ impl FittedModel {
         } else if matches!(runtime.model_class, PredictModelClass::Survival)
             && self
                 .payload()
-                .survival_likelihood()
+                .survival_likelihood
+                .as_deref()
                 .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
         {
             let fit = self.payload().fit_result.as_ref().ok_or_else(|| {
@@ -4003,8 +4504,10 @@ impl FittedModel {
     /// distance signal at the hull and defeat the honesty contract — and
     /// `col_map` the prediction header → column map (the same map handed to
     /// the design builder). `gam predict` and the Python `predict` call this
-    /// when an interval is requested, and the band's variance of `η` is
-    /// `Var_Vp + Var_extrap`.
+    /// when an interval is requested and hand the result to
+    /// `gam_predict::interval_policy::PredictionRequest`; the fusion in
+    /// `predict_gamwith_uncertainty` adds the array AFTER its multiplicative
+    /// inflations: `Var_total = Var_Vp·inflation + Var_extrap`.
     pub fn measure_jet_extrapolation_variance(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -4026,8 +4529,9 @@ impl FittedModel {
         {
             return Ok(None);
         }
-        // Only a standard model without a link wiggle adds this term to its band;
-        // the others refuse it.
+        // Only `predict_gamwith_uncertainty` adds this term to a band. Every other
+        // predictor goes through the generic interval drivers, which refuse it, so
+        // pricing it here would turn such a model's interval into an error.
         if self.predict_model_class() != PredictModelClass::Standard || self.has_link_wiggle() {
             log::debug!(
                 "measure-jet extrapolation variance is fused only by the standard, \
@@ -4069,6 +4573,7 @@ impl FittedModel {
         })?;
         let lambdas = &fit.lambdas;
         saved_lambdas_index_rebuilt_layout(
+            &spec,
             design.penalties.len(),
             fit,
             "measure-jet extrapolation variance",
@@ -4582,7 +5087,7 @@ impl FittedModel {
         }
         if let Some(payload) = self.score_transform.as_ref() {
             if !matches!(self.predict_model_class(), PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival)
-                || self.z_columns != ["__gamfit_ctn_score"] {
+                || self.z_column.as_deref() != Some("__gamfit_ctn_score") {
                 return Err(FittedModelError::SchemaMismatch { reason: "saved CTN requires its marginal-slope outcome score input".into() });
             }
             let transform = FittedModel::from_payload((**payload).clone());
@@ -4617,7 +5122,7 @@ impl FittedModel {
                         ),
                     });
                 }
-                let gaussian_identity_standard = matches!(self.family_state, FittedFamily::Standard { .. })
+                let gaussian_identity_standard = self.model_kind == ModelKind::Standard
                     && matches!(
                         &self.family_state,
                         FittedFamily::Standard { likelihood, .. }
@@ -4627,8 +5132,8 @@ impl FittedModel {
                     return Err(FittedModelError::SchemaMismatch {
                         reason: format!(
                             "saved expectile estimator requires an expectile-tagged standard \
-                             Gaussian-identity fit; got a {:?} model, family={:?}, likelihood={:?}",
-                            self.predict_model_class(),
+                             Gaussian-identity fit; got model_kind={:?}, family={:?}, likelihood={:?}",
+                            self.model_kind,
                             self.family,
                             self.family_state.likelihood(),
                         ),
@@ -4639,7 +5144,7 @@ impl FittedModel {
                 levels,
                 standardized_expectiles,
             } => {
-                let gaussian_identity_location_scale = matches!(self.family_state, FittedFamily::LocationScale { .. })
+                let gaussian_identity_location_scale = self.model_kind == ModelKind::LocationScale
                     && matches!(
                         &self.family_state,
                         FittedFamily::LocationScale { likelihood, .. }
@@ -4650,8 +5155,8 @@ impl FittedModel {
                         reason: format!(
                             "saved joint expectile estimator requires a \
                              `{JOINT_EXPECTILE_FAMILY_TAG}`-tagged Gaussian location-scale fit; \
-                             got a {:?} model, family={:?}, likelihood={:?}",
-                            self.predict_model_class(),
+                             got model_kind={:?}, family={:?}, likelihood={:?}",
+                            self.model_kind,
                             self.family,
                             self.family_state.likelihood(),
                         ),
@@ -4709,14 +5214,14 @@ impl FittedModel {
                         .to_string(),
                 });
             }
-            if !matches!(self.family_state, FittedFamily::Standard { .. })
+            if self.model_kind != ModelKind::Standard
                 || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
             {
                 return Err(FittedModelError::SchemaMismatch {
                     reason: format!(
                         "spline-scan representation requires a standard Gaussian-identity model; \
-                         got a {:?} model, likelihood={:?}",
-                        self.predict_model_class(),
+                         got model_kind={:?}, likelihood={:?}",
+                        self.model_kind,
                         self.family_state.likelihood()
                     ),
                 });
@@ -4757,14 +5262,14 @@ impl FittedModel {
                         .to_string(),
                 });
             }
-            if !matches!(self.family_state, FittedFamily::Standard { .. })
+            if self.model_kind != ModelKind::Standard
                 || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
             {
                 return Err(FittedModelError::SchemaMismatch {
                     reason: format!(
                         "residual-cascade representation requires a standard Gaussian-identity \
-                         model; got a {:?} model, likelihood={:?}",
-                        self.predict_model_class(),
+                         model; got model_kind={:?}, likelihood={:?}",
+                        self.model_kind,
                         self.family_state.likelihood()
                     ),
                 });
@@ -4826,21 +5331,117 @@ impl FittedModel {
             validate_frozen_term_collectionspec(spec_noise, "resolved_termspec_noise")?;
         }
         if matches!(self.family_state, FittedFamily::TransformationNormal { .. }) {
-            self.transformation_chart
-                .as_ref()
-                .ok_or_else(|| FittedModelError::MissingField {
-                    reason: "transformation-normal model is missing transformation_chart; refit"
+            let score = self.transformation_score_calibration.ok_or_else(|| {
+                FittedModelError::MissingField {
+                    reason: "transformation-normal model is missing transformation_score_calibration; refit"
                         .to_string(),
-                })?
-                .validate()
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
+                }
+            })?;
+            score.validate("transformation-normal model")?;
+            // Direct-α cutover (gam#2306): the geometry record is REQUIRED. A
+            // CTN payload without it is a pre-cutover (v12-or-older) squared-γ
+            // model whose coefficients cannot be replayed under the direct-α
+            // contract — refuse it (typed) rather than heuristically convert.
+            let geometry = self.transformation_geometry.as_ref().ok_or_else(|| {
+                FittedModelError::MissingField {
+                    reason: "transformation-normal model is missing the direct-α geometry record \
+                             (transformation_geometry); this is a pre-cutover (v12-or-older) CTN \
+                             model whose squared-γ chart is not replayable under the direct-α \
+                             cutover (gam#2306) — refit"
+                        .to_string(),
+                }
+            })?;
+            geometry.validate("transformation-normal model")?;
+            // Cross-check the geometry against the sibling response-basis fields
+            // so a mismatched (hand-edited / partially-migrated) payload cannot
+            // slip through: replay rebuilds the value basis from these.
+            if let Some(knots) = self.transformation_response_knots.as_ref() {
+                if geometry.response_knot_count != knots.len() {
+                    return Err(FittedModelError::SchemaMismatch {
+                        reason: format!(
+                            "transformation-normal geometry response_knot_count {} disagrees with \
+                             transformation_response_knots length {}",
+                            geometry.response_knot_count,
+                            knots.len()
+                        ),
+                    });
+                }
+            }
+            if let Some(degree) = self.transformation_response_degree {
+                if geometry.response_degree != degree {
+                    return Err(FittedModelError::SchemaMismatch {
+                        reason: format!(
+                            "transformation-normal geometry response_degree {} disagrees with \
+                             transformation_response_degree {degree}",
+                            geometry.response_degree
+                        ),
+                    });
+                }
+            }
         }
-        if let FittedFamily::MarginalSlope { frailty, .. } = &self.family_state {
-            self.validate_marginal_slope_state("marginal-slope model", frailty)?;
-            if self.marginal_baseline.is_none() {
+        if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
+            if self.slope_formula.is_none() {
                 return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing marginal_baseline; refit".to_string(),
+                    reason: "marginal-slope model is missing slope_formula; refit".to_string(),
                 });
+            }
+            if self.z_column.is_none() {
+                return Err(FittedModelError::MissingField {
+                    reason: "marginal-slope model is missing z_column; refit".to_string(),
+                });
+            }
+            let z_normalization =
+                self.latent_z_normalization
+                    .ok_or_else(|| FittedModelError::MissingField {
+                        reason: "marginal-slope model is missing latent_z_normalization; refit"
+                            .to_string(),
+                    })?;
+            z_normalization.validate("marginal-slope model")?;
+            let latent_measure =
+                self.latent_measure
+                    .as_ref()
+                    .ok_or_else(|| FittedModelError::MissingField {
+                        reason: "marginal-slope model is missing latent_measure; refit".to_string(),
+                    })?;
+            latent_measure
+                .validate("marginal-slope model latent_measure")
+                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
+            if self.marginal_baseline.is_none() || self.baseline_slope.is_none() {
+                return Err(FittedModelError::MissingField {
+                    reason: "marginal-slope model is missing baseline offsets; refit".to_string(),
+                });
+            }
+            if self.resolved_slopespec.as_ref().is_none() {
+                return Err(FittedModelError::MissingField {
+                    reason: "marginal-slope model is missing resolved_slopespec for the slope surface"
+                        .to_string(),
+                });
+            }
+            match self.family_state.frailty() {
+                Some(FrailtySpec::None)
+                | Some(FrailtySpec::GaussianShift {
+                    scale: FrailtyScale::Fixed { .. },
+                }) => {}
+                Some(FrailtySpec::GaussianShift {
+                    scale: FrailtyScale::Learned { .. },
+                }) => {
+                    return Err(FittedModelError::IncompatibleConfig {
+                        reason: "marginal-slope model requires a fixed GaussianShift sigma in family_state.frailty"
+                            .to_string(),
+                    });
+                }
+                Some(FrailtySpec::HazardMultiplier { .. }) => {
+                    return Err(FittedModelError::IncompatibleConfig {
+                        reason: "marginal-slope model does not support HazardMultiplier frailty"
+                            .to_string(),
+                    });
+                }
+                None => {
+                    return Err(FittedModelError::MissingField {
+                        reason: "marginal-slope model is missing family_state.frailty; refit"
+                            .to_string(),
+                    });
+                }
             }
         }
 
@@ -4860,7 +5461,71 @@ impl FittedModel {
                 });
             }
             if survival_likelihood.as_deref() == Some("marginal-slope") {
-                self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
+                if self.slope_formula.is_none() {
+                    return Err(FittedModelError::MissingField {
+                        reason: "survival marginal-slope model is missing slope_formula; refit"
+                            .to_string(),
+                    });
+                }
+                if self.z_column.is_none() {
+                    return Err(FittedModelError::MissingField {
+                        reason: "survival marginal-slope model is missing z_column; refit"
+                            .to_string(),
+                    });
+                }
+                let z_normalization =
+                    self.latent_z_normalization
+                        .ok_or_else(|| {
+                            FittedModelError::MissingField {
+                        reason:
+                            "survival marginal-slope model is missing latent_z_normalization; refit"
+                                .to_string(),
+                    }
+                        })?;
+                z_normalization.validate("survival marginal-slope model")?;
+                let latent_measure =
+                    self.latent_measure
+                        .as_ref()
+                        .ok_or_else(|| FittedModelError::MissingField {
+                            reason:
+                                "survival marginal-slope model is missing latent_measure; refit"
+                                    .to_string(),
+                        })?;
+                latent_measure
+                    .validate("survival marginal-slope model latent_measure")
+                    .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
+                if self.baseline_slope.is_none() {
+                    return Err(FittedModelError::MissingField {
+                        reason: "survival marginal-slope model is missing baseline_slope; refit"
+                            .to_string(),
+                    });
+                }
+                if self.resolved_slopespec.as_ref().is_none() {
+                    return Err(FittedModelError::MissingField {
+                        reason: "survival marginal-slope model is missing resolved_slopespec for the slope surface"
+                            .to_string(),
+                    });
+                }
+                match frailty {
+                    FrailtySpec::None
+                    | FrailtySpec::GaussianShift {
+                        scale: FrailtyScale::Fixed { .. },
+                    } => {}
+                    FrailtySpec::GaussianShift {
+                        scale: FrailtyScale::Learned { .. },
+                    } => {
+                        return Err(FittedModelError::IncompatibleConfig {
+                            reason: "survival marginal-slope model requires a fixed GaussianShift sigma in family_state.frailty"
+                                .to_string(),
+                        });
+                    }
+                    FrailtySpec::HazardMultiplier { .. } => {
+                        return Err(FittedModelError::IncompatibleConfig {
+                            reason: "survival marginal-slope model does not support HazardMultiplier frailty"
+                                .to_string(),
+                        });
+                    }
+                }
             } else if !matches!(frailty, FrailtySpec::None) {
                 return Err(FittedModelError::IncompatibleConfig {
                     reason:
@@ -4908,6 +5573,12 @@ impl FittedModel {
                     });
                 }
             }
+            if self.survival_likelihood.as_deref() != Some("latent") {
+                return Err(FittedModelError::SchemaMismatch {
+                    reason: "latent survival model must persist survival_likelihood=latent"
+                        .to_string(),
+                });
+            }
         }
         if let FittedFamily::LatentBinary { frailty } = &self.family_state {
             match frailty {
@@ -4930,6 +5601,12 @@ impl FittedModel {
                             .to_string(),
                     });
                 }
+            }
+            if self.survival_likelihood.as_deref() != Some("latent-binary") {
+                return Err(FittedModelError::SchemaMismatch {
+                    reason: "latent binary model must persist survival_likelihood=latent-binary"
+                        .to_string(),
+                });
             }
         }
 
@@ -4974,7 +5651,7 @@ impl FittedModel {
             });
         }
         if matches!(self.family_state, FittedFamily::Survival { .. })
-            && self.survival_likelihood().is_none()
+            && self.survival_likelihood.is_none()
         {
             return Err(FittedModelError::MissingField {
                 reason: "saved survival model is missing survival_likelihood metadata; refit"
@@ -4983,7 +5660,8 @@ impl FittedModel {
         }
         let is_survival_location_scale = matches!(self.family_state, FittedFamily::Survival { .. })
             && self
-                .survival_likelihood()
+                .survival_likelihood
+                .as_deref()
                 .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"));
         if !is_survival_location_scale && self.survival_location_scale_structure.is_some() {
             return Err(FittedModelError::SchemaMismatch {
@@ -5082,7 +5760,8 @@ impl FittedModel {
             )?;
         }
         if self
-            .survival_likelihood()
+            .survival_likelihood
+            .as_deref()
             .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
         {
             validate_survival_marginal_slope_saved_fit(
@@ -5095,59 +5774,17 @@ impl FittedModel {
         Ok(())
     }
 
-    /// The saved state both marginal-slope families replay.
-    fn validate_marginal_slope_state(
-        &self,
-        model: &str,
-        frailty: &FrailtySpec,
-    ) -> Result<(), FittedModelError> {
-        let missing = |field: &str| FittedModelError::MissingField {
-            reason: format!("{model} is missing {field}; refit"),
-        };
-        for (field, absent) in [
-            ("slope_formula", self.slope_formula.is_none()),
-            ("z_columns", self.z_columns.is_empty()),
-            ("baseline_slope", self.baseline_slope.is_none()),
-            ("resolved_slopespecs", self.resolved_slopespecs.is_empty()),
-        ] {
-            if absent {
-                return Err(missing(field));
-            }
-        }
-        self.latent_z_normalization
-            .ok_or_else(|| missing("latent_z_normalization"))?
-            .validate(model)?;
-        self.latent_measure
-            .as_ref()
-            .ok_or_else(|| missing("latent_measure"))?
-            .validate(&format!("{model} latent_measure"))
-            .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-        let reason = match frailty {
-            FrailtySpec::None
-            | FrailtySpec::GaussianShift { scale: FrailtyScale::Fixed { .. } } => return Ok(()),
-            FrailtySpec::GaussianShift { scale: FrailtyScale::Learned { .. } } => {
-                format!("{model} requires a fixed GaussianShift sigma in family_state.frailty")
-            }
-            FrailtySpec::HazardMultiplier { .. } => {
-                format!("{model} does not support HazardMultiplier frailty")
-            }
-        };
-        Err(FittedModelError::IncompatibleConfig { reason })
-    }
-
     /// Certify that a saved curved-link model can serve its default estimand.
     ///
     /// SPEC makes `E[g⁻¹(η)]` the default point estimate, never the plug-in
     /// value `g⁻¹(η̂)`. A coefficient mode alone is therefore not a complete
     /// saved model whenever the response map is curved. Persist either the
     /// joint conditional covariance in the saved coefficient frame, or a
-    /// strictly-SPD penalized precision from which prediction can reconstruct
-    /// it: on the saved coefficients, or on the active coordinates `θ` of
-    /// `β = T·θ + a`, whose inverse prediction lifts by `T` (#1561). Anything
-    /// else is rejected at save/load time rather than failing on the first
-    /// prediction or silently changing the estimand.
+    /// same-frame strictly-SPD penalized precision from which prediction can
+    /// reconstruct it. Anything else is rejected at save/load time rather than
+    /// failing on the first prediction or silently changing the estimand.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
-        if !self.likelihood().has_curved_mean() {
+        if !self.prediction_uses_posterior_mean() {
             return Ok(());
         }
         let fit = self
@@ -5184,13 +5821,31 @@ impl FittedModel {
             return Ok(());
         }
 
-        let (precision, _) =
-            fit.coefficient_precision(p)
-                .map_err(|reason| FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "curved-link model must persist the joint conditional covariance or penalized precision of its {p} coefficients to compute the required posterior mean: {reason}"
-                    ),
-                })?;
+        if fit
+            .geometry
+            .as_ref()
+            .is_some_and(|geometry| !geometry.coefficient_gauge.is_identity())
+        {
+            return Err(FittedModelError::SchemaMismatch {
+                reason: format!(
+                    "curved-link model has no saved/raw-frame covariance and its penalized precision lives in an active gauge; persist the lifted {p}x{p} covariance required for posterior-mean prediction"
+                ),
+            });
+        }
+        let precision = fit.penalized_hessian().ok_or_else(|| FittedModelError::MissingField {
+            reason: format!(
+                "curved-link model must persist a {p}x{p} joint conditional covariance or penalized precision to compute the required posterior mean"
+            ),
+        })?;
+        if precision.dim() != (p, p) {
+            return Err(FittedModelError::SchemaMismatch {
+                reason: format!(
+                    "curved-link model penalized precision has shape {}x{}, expected {p}x{p} in the saved coefficient frame",
+                    precision.nrows(),
+                    precision.ncols(),
+                ),
+            });
+        }
         precision
             .cholesky(faer::Side::Lower)
             .map_err(|error| FittedModelError::PayloadCorrupt {
@@ -5226,6 +5881,31 @@ impl FittedModel {
             }
         }
 
+        if let Some(v) = self.noise_projection.as_ref() {
+            validate_all_finite("noise_projection", v.iter().flatten().copied())
+                .map_err(corrupt)?;
+            if self.noise_projection_ridge_alpha.is_none() {
+                return Err(FittedModelError::MissingField {
+                    reason:
+                        "model has noise_projection but is missing noise_projection_ridge_alpha; refit"
+                            .to_string(),
+                });
+            }
+        }
+        if let Some(v) = self.noise_center.as_ref() {
+            validate_all_finite("noise_center", v.iter().copied()).map_err(corrupt)?;
+        }
+        if let Some(v) = self.noise_scale.as_ref() {
+            validate_all_finite("noise_scale", v.iter().copied()).map_err(corrupt)?;
+        }
+        if let Some(v) = self.noise_projection_ridge_alpha {
+            ensure_finite_scalar("noise_projection_ridge_alpha", v).map_err(corrupt)?;
+            if v < 0.0 {
+                return Err(FittedModelError::InvalidInput {
+                    reason: format!("noise_projection_ridge_alpha must be non-negative, got {v}"),
+                });
+            }
+        }
         if let Some(v) = self.gaussian_response_scale {
             ensure_finite_scalar("gaussian_response_scale", v).map_err(corrupt)?;
         }
@@ -5268,13 +5948,24 @@ fn validate_frozen_term_collectionspec(
 /// Refuse a rebuilt penalty layout that the saved smoothing parameters don't
 /// index.
 ///
-/// Every replay reads the λ of the mean predictor's terms by global index, from
-/// zero, through the design rebuilt from its frozen spec. A rebuild with another
-/// number of penalty blocks would silently read another block's λ. That spec
-/// builds the Mean block, or the Location block of a location-scale fit, so the
-/// block must lead the fit and only its λ are counted; a fit with neither role
-/// counts all of its λ.
+/// A saved fit carries one λ per penalty block of the layout it was fitted in,
+/// and every replay reads them by global index through the design rebuilt from
+/// `spec`. A rebuild that emits a different number of blocks shifts every later
+/// index while staying in bounds, so the read silently takes another block's λ.
+/// The known cause is #2953: an anisotropic ν ≥ 5/2 Matérn term now carries the
+/// third-order operator penalty, as the isotropic one always did, so a model
+/// saved before that has one λ fewer for each such term. The refusal names those
+/// terms when the spec has any.
+///
+/// `spec` is the mean predictor's spec, so the saved count is the λ of the
+/// block that spec builds: the Mean block of a single-predictor fit, or the
+/// Location block of a location-scale fit, whose trailing Scale block carries
+/// the noise predictor's own λ. Counting every λ of a location-scale fit against
+/// the location spec refused every such summary as a stale layout. The walk
+/// reads λ from global index 0, so that block must lead the fit; a fit with
+/// neither role counts all of its λ.
 pub fn saved_lambdas_index_rebuilt_layout(
+    spec: &TermCollectionSpec,
     rebuilt_penalties: usize,
     fit: &UnifiedFitResult,
     context: &str,
@@ -5301,10 +5992,31 @@ pub fn saved_lambdas_index_rebuilt_layout(
     if rebuilt_penalties == saved_lambdas {
         return Ok(());
     }
+    let third_order_terms: Vec<&str> = spec
+        .smooth_terms
+        .iter()
+        .filter(|term| {
+            matches!(
+                &term.basis,
+                gam_terms::smooth::SmoothBasisSpec::Matern { spec, .. }
+                    if spec.aniso_log_scales.is_some() && spec.nu.admits_third_order_operator()
+            )
+        })
+        .map(|term| term.name.as_str())
+        .collect();
+    let cause = if third_order_terms.is_empty() {
+        "the saved smoothing parameters index a different penalty layout".to_string()
+    } else {
+        format!(
+            "the anisotropic ν ≥ 5/2 Matérn term(s) {third_order_terms:?} carry the third-order \
+             operator penalty since #2953, and a model saved before it was added has one λ fewer \
+             for each"
+        )
+    };
     Err(FittedModelError::SchemaMismatch {
         reason: format!(
             "{context}: the rebuilt design has {rebuilt_penalties} penalty blocks but the saved \
-             fit has {saved_lambdas} smoothing parameters. Refit the model."
+             fit has {saved_lambdas} smoothing parameters; {cause}. Refit the model."
         ),
     })
 }
@@ -5313,13 +6025,13 @@ impl Deref for FittedModel {
     type Target = FittedModelPayload;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.payload()
     }
 }
 
 impl DerefMut for FittedModel {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        self.payload_mut()
     }
 }
 
@@ -5442,6 +6154,7 @@ mod tests {
     fn gaussian_response_scale_is_required_and_positive() {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
+            ModelKind::LocationScale,
             FittedFamily::LocationScale {
                 likelihood: LikelihoodSpec::gaussian_identity(),
                 base_link: None,
@@ -5467,10 +6180,14 @@ mod tests {
         );
     }
 
-    /// A minimal transformation-normal payload that validates.
+    /// Minimal transformation-normal payload that reaches (and passes, when the
+    /// geometry record is present) the CTN branch of `validate_for_persistence`.
+    /// The response-basis snapshot fields are made consistent with the geometry
+    /// record so the cross-checks accept.
     fn transformation_normal_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "y ~ s(x)".to_string(),
+            ModelKind::TransformationNormal,
             FittedFamily::TransformationNormal {
                 likelihood: LikelihoodSpec::gaussian_identity(),
             },
@@ -5493,9 +6210,23 @@ mod tests {
         });
         payload.set_training_feature_metadata(vec!["x".to_string()], vec![(0.0, 1.0)]);
         payload.resolved_termspec = Some(empty_termspec());
-        let knots = Array1::from_vec(vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
-        payload.transformation_chart =
-            Some(CtnResponseChart::new(knots, 2, 0.5).expect("response chart"));
+        let knots = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        payload.transformation_response_knots = Some(knots.clone());
+        payload.transformation_response_transform = Some(vec![vec![1.0]]);
+        payload.transformation_response_degree = Some(2);
+        payload.transformation_response_median = Some(0.5);
+        payload.transformation_score_calibration =
+            Some(TransformationScoreCalibration::finite_support_pit());
+        payload.transformation_geometry = Some(SavedTransformationNormalGeometry {
+            parameterization: TransformationNormalParameterization::DirectAlpha,
+            response_degree: 2,
+            response_knot_count: knots.len(),
+            shape_coordinate_count: 3,
+            cone_carrier_covariate_width: 2,
+            cone_carrier_row_count: 16,
+            certified_response_support: (0.0, 1.0),
+            response_median: 0.5,
+        });
         payload
     }
 
@@ -5508,32 +6239,74 @@ mod tests {
         }])
     }
 
+    /// gam#2306 v13: the direct-α geometry record must survive a JSON
+    /// round-trip and keep validating, with every field preserved.
     #[test]
-    fn a_transformation_chart_round_trips_and_is_required() {
+    fn transformation_normal_geometry_round_trips_and_validates() {
         let payload = transformation_normal_payload(transformation_normal_fit());
-        let model = FittedModel::from_payload(payload.clone());
-        let bytes = model.to_saved_bytes().expect("save");
-        let restored = FittedModel::from_saved_bytes(&bytes).expect("load");
+        let model = FittedModel::from_payload(payload);
+        model
+            .validate_for_persistence()
+            .expect("CTN model carrying the direct-α geometry record validates");
+
+        let json = serde_json::to_string(&model).expect("serialize CTN model");
+        let restored: FittedModel = serde_json::from_str(&json).expect("parse CTN model");
+        restored
+            .validate_for_persistence()
+            .expect("restored CTN model validates");
+        let geometry = restored
+            .payload()
+            .transformation_geometry
+            .as_ref()
+            .expect("restored payload carries the direct-α geometry record");
         assert_eq!(
-            restored.transformation_chart, payload.transformation_chart,
-            "the chart changed on the way through the file"
+            geometry.parameterization,
+            TransformationNormalParameterization::DirectAlpha
+        );
+        assert_eq!(geometry.response_degree, 2);
+        assert_eq!(geometry.response_knot_count, 7);
+        assert_eq!(geometry.shape_coordinate_count, 3);
+        assert_eq!(geometry.cone_carrier_covariate_width, 2);
+        assert_eq!(geometry.cone_carrier_row_count, 16);
+        assert_eq!(geometry.certified_response_support, (0.0, 1.0));
+        assert_eq!(geometry.response_median, 0.5);
+    }
+
+    /// gam#2306 v13: a CTN payload lacking the geometry record — a pre-cutover
+    /// (v12-or-older) squared-γ model, whose geometry slot deserializes to
+    /// `None` — must be a typed rejection, never a heuristic conversion.
+    #[test]
+    fn validate_for_persistence_rejects_ctn_without_geometry_record() {
+        let mut payload =
+            transformation_normal_payload(transformation_normal_fit());
+        payload.transformation_geometry = None;
+        let err = FittedModel::from_payload(payload)
+            .validate_for_persistence()
+            .expect_err("CTN model without the direct-α geometry record must be rejected");
+        assert!(
+            err.to_string().contains("transformation_geometry"),
+            "message names the field: {err}"
+        );
+        assert!(
+            err.to_string().contains("pre-cutover"),
+            "message explains the pre-cutover rejection: {err}"
         );
 
-        let mut without = payload.clone();
-        without.transformation_chart = None;
-        let error = FittedModel::from_payload(without)
+        // A geometry record that disagrees with the persisted response basis is
+        // also rejected (cross-check), so a partially-migrated payload cannot
+        // slip through.
+        let mut mismatched =
+            transformation_normal_payload(transformation_normal_fit());
+        if let Some(geometry) = mismatched.transformation_geometry.as_mut() {
+            geometry.response_knot_count += 1;
+        }
+        let err = FittedModel::from_payload(mismatched)
             .validate_for_persistence()
-            .expect_err("a transformation-normal model needs its chart");
-        assert!(error.to_string().contains("transformation_chart"), "{error}");
-
-        // A chart read from a file has not been through its constructor.
-        let text = String::from_utf8(bytes).expect("UTF-8");
-        assert_eq!(text.matches("\"median\":0.5").count(), 1);
-        let text = text.replace("\"median\":0.5", "\"median\":null");
-        let error = FittedModel::from_saved_bytes(text.as_bytes())
-            .err()
-            .expect("a chart without a median must be refused");
-        assert!(error.to_string().contains("null"), "{error}");
+            .expect_err("geometry disagreeing with the persisted knots must be rejected");
+        assert!(
+            err.to_string().contains("response_knot_count"),
+            "message names the mismatch: {err}"
+        );
     }
 
     /// #1030/#1034: a scan-bearing payload must round-trip through JSON +
@@ -5630,6 +6403,7 @@ mod tests {
     fn standard_gaussian_payload() -> FittedModelPayload {
         FittedModelPayload::new(
             "y ~ 1".to_string(),
+            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::gaussian_identity(),
                 link: Some(StandardLink::Identity),
@@ -5642,7 +6416,8 @@ mod tests {
     }
 
     /// #2627: a scalar term materialization removed as unidentified is published on
-    /// the saved model with its formula, name and deciding residual.
+    /// the saved model with its formula, name and deciding residual, and a payload
+    /// written before the field existed loads with none removed.
     #[test]
     fn unidentified_scalar_terms_persist_on_the_saved_payload_2627() {
         let mut payload = standard_gaussian_payload();
@@ -5654,11 +6429,21 @@ mod tests {
         }];
         let encoded = serde_json::to_value(&payload).expect("serialize payload");
         let decoded: FittedModelPayload =
-            serde_json::from_value(encoded).expect("reload payload");
+            serde_json::from_value(encoded.clone()).expect("reload payload");
         assert_eq!(
             decoded.unidentified_scalar_terms,
             payload.unidentified_scalar_terms
         );
+
+        let mut legacy = encoded;
+        let removed = legacy
+            .as_object_mut()
+            .expect("the payload serializes as an object")
+            .remove("unidentified_scalar_terms");
+        assert!(removed.is_some(), "the field is serialized under its own name");
+        let legacy: FittedModelPayload =
+            serde_json::from_value(legacy).expect("reload a payload written without the field");
+        assert!(legacy.unidentified_scalar_terms.is_empty());
     }
 
     fn anchored_runtime(basis_dim: usize) -> SavedCompiledFlexBlock {
@@ -5713,7 +6498,30 @@ mod tests {
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
             constraint_kkt: None,
-            artifacts: FitArtifacts::default(),
+            artifacts: FitArtifacts {
+                pirls: None,
+                null_space_logdet: None,
+                null_space_dim: None,
+                survival_link_wiggle_knots: None,
+                survival_link_wiggle_degree: None,
+                criterion_certificate: None,
+                lower_face_probe: None,
+                rho_posterior: Default::default(),
+                rho_posterior_escalation: None,
+                rho_covariance: None,
+                joint_log_lambdas: None,
+                firth_bias_reduction: false,
+                covariance_declined: None,
+                jeffreys_arming_evidence: None,
+                improper_penalty_null_posterior: None,
+                outer_warm_start: None,
+                null_deviance: None,
+                binomial_trial_counts: false,
+                coefficient_mode_selection:
+                    gam_solve::model_types::CoefficientModeSelection::NotRecorded,
+                random_effect_tests: Vec::new(),
+                linear_term_tests: Vec::new(),
+            },
             inner_cycles: 0,
         })
         .expect("test fixture fit must assemble")
@@ -5722,6 +6530,7 @@ mod tests {
     fn standard_binomial_model(fit: UnifiedFitResult) -> FittedModel {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
+            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::binomial_probit(),
                 link: Some(StandardLink::Probit),
@@ -5853,7 +6662,7 @@ mod tests {
     }
 
     #[test]
-    fn curved_link_persistence_takes_a_precision_its_gauge_lifts_to_the_saved_coefficients() {
+    fn curved_link_persistence_rejects_active_frame_precision_without_lifted_covariance() {
         let mut fit = saved_fit(vec![FittedBlock {
             beta: array![0.25],
             role: BlockRole::Mean,
@@ -5868,16 +6677,11 @@ mod tests {
             working: None,
         });
 
-        standard_binomial_model(fit.clone())
-            .validate_required_posterior_mean_state()
-            .expect("prediction lifts the inverse of an active-coordinate precision");
-
-        fit.geometry.as_mut().expect("set above").coefficient_gauge =
-            gam_problem::gauge::Gauge::from_block_transforms(&[array![[2.0], [1.0]]]);
         let error = standard_binomial_model(fit)
             .validate_required_posterior_mean_state()
-            .expect_err("a gauge onto other coefficients cannot serve this model");
-        assert!(error.to_string().contains("lifts to 2 coefficients instead of 1"));
+            .expect_err("active-frame precision cannot be paired with raw prediction rows");
+        assert!(error.to_string().contains("active gauge"));
+        assert!(error.to_string().contains("lifted"));
     }
 
     /// gam#3008: a curved-link fit that converged on a constraint boundary and
@@ -5939,6 +6743,7 @@ mod tests {
     fn marginal_slope_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
+            ModelKind::MarginalSlope,
             FittedFamily::MarginalSlope {
                 likelihood: LikelihoodSpec::binomial_probit(),
                 base_link: InverseLink::Standard(StandardLink::Probit),
@@ -5956,9 +6761,9 @@ mod tests {
         });
         payload.set_training_feature_metadata(vec!["z".to_string()], vec![(0.0, 0.0)]);
         payload.resolved_termspec = Some(empty_termspec());
-        payload.resolved_slopespecs = vec![empty_termspec()];
+        payload.resolved_slopespec = Some(empty_termspec());
         payload.slope_formula = Some("1".to_string());
-        payload.z_columns = vec!["z".to_string()];
+        payload.z_column = Some("z".to_string());
         payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
         payload.latent_measure = Some(LatentMeasureKind::StandardNormal);
         payload.marginal_baseline = Some(0.0);
@@ -5967,9 +6772,35 @@ mod tests {
         payload
     }
 
+    #[test]
+    fn from_payload_synchronizes_used_device_from_saved_fit() {
+        let mut fit = saved_fit(vec![
+            FittedBlock {
+                beta: Array1::from_vec(vec![0.25]),
+                role: BlockRole::Mean,
+                edf: 1.0,
+                lambdas: Array1::zeros(0),
+            },
+            FittedBlock {
+                beta: Array1::from_vec(vec![0.5]),
+                role: BlockRole::Scale,
+                edf: 1.0,
+                lambdas: Array1::zeros(0),
+            },
+        ]);
+        fit.used_device = true;
+        let mut payload = marginal_slope_payload(fit);
+        payload.used_device = false;
+
+        let model = FittedModel::from_payload(payload);
+
+        assert!(model.payload().used_device);
+    }
+
     fn survival_marginal_slope_payload(fit: UnifiedFitResult) -> FittedModelPayload {
         let mut payload = FittedModelPayload::new(
             "Surv(entry, exit, event) ~ 1".to_string(),
+            ModelKind::Survival,
             FittedFamily::Survival {
                 likelihood: LikelihoodSpec::royston_parmar(),
                 survival_likelihood: Some("marginal-slope".to_string()),
@@ -5979,6 +6810,8 @@ mod tests {
             "survival".to_string(),
         );
         payload.fit_result = Some(fit);
+        payload.survival_likelihood = Some("marginal-slope".to_string());
+        payload.survival_distribution = Some(ResidualDistribution::Gaussian);
         payload.latent_measure = Some(LatentMeasureKind::StandardNormal);
         payload.data_schema = Some(DataSchema {
             columns: vec![SchemaColumn {
@@ -5989,9 +6822,9 @@ mod tests {
         });
         payload.set_training_feature_metadata(vec!["z".to_string()], vec![(0.0, 0.0)]);
         payload.resolved_termspec = Some(empty_termspec());
-        payload.resolved_slopespecs = vec![empty_termspec()];
+        payload.resolved_slopespec = Some(empty_termspec());
         payload.slope_formula = Some("1".to_string());
-        payload.z_columns = vec!["z".to_string()];
+        payload.z_column = Some("z".to_string());
         payload.latent_z_normalization = Some(SavedLatentZNormalization { mean: 0.0, sd: 1.0 });
         payload.survival_marginal_slope_score_covariance = Some(vec![vec![1.0]]);
         payload.baseline_slope = Some(0.0);
@@ -6007,6 +6840,7 @@ mod tests {
         // class (issue #1064).
         let mut payload = FittedModelPayload::new(
             "y ~ x".to_string(),
+            ModelKind::LocationScale,
             FittedFamily::LocationScale {
                 likelihood: LikelihoodSpec::gamma_log(),
                 base_link: Some(InverseLink::Standard(StandardLink::Log)),
@@ -6751,7 +7585,7 @@ mod tests {
         assert!(!saved.contains_key("version"));
         assert!(!saved.contains_key("model_type"));
         let restored: FittedModel = serde_json::from_str(&text).expect("restore model");
-        assert_eq!(restored.predict_model_class(), model.predict_model_class());
+        assert_eq!(restored.model_kind, model.model_kind);
         assert_eq!(
             serde_json::to_string(&restored).expect("reserialize"),
             text,
@@ -6759,7 +7593,7 @@ mod tests {
         );
     }
 
-    /// #2902 row 34: a binomial beta-logistic model round-trips through the
+    /// #2902 row 34: a v17 binomial beta-logistic model round-trips through the
     /// saved-model wire format with its link state and coefficients bit for bit,
     /// and the restored link evaluates identically, so a restored model predicts
     /// through the same standardized link it was fitted with.
@@ -6778,6 +7612,7 @@ mod tests {
         }]);
         let mut payload = FittedModelPayload::new(
             "y ~ 1".to_string(),
+            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::new(
                     ResponseFamily::Binomial,
@@ -6837,6 +7672,7 @@ mod tests {
         let mut runtime = SavedLinkWiggleRuntime {
             knots: vec![],
             degree: 0,
+            penalty_metadata: None,
             beta: vec![],
             frozen_index_beta: Some(vec![0.25, -0.5]),
         };
@@ -6852,6 +7688,77 @@ mod tests {
         assert!(error.to_string().contains("2x2"), "{error}");
     }
 
+    /// A Matérn term over `(x, z)` on five fixed centers, anisotropic when `aniso`.
+    fn matern_termspec_2953(aniso: Option<Vec<f64>>) -> TermCollectionSpec {
+        use gam_terms::basis::{
+            CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternLengthScale, MaternNu,
+        };
+        use gam_terms::smooth::{ShapeConstraint, SmoothBasisSpec, SmoothTermSpec};
+        TermCollectionSpec {
+            linear_terms: vec![],
+            random_effect_terms: vec![],
+            smooth_terms: vec![SmoothTermSpec {
+                frozen_parametric_residualization: None,
+                name: "matern(x, z)".to_string(),
+                basis: SmoothBasisSpec::Matern {
+                    feature_cols: vec![0, 1],
+                    spec: MaternBasisSpec {
+                        periodic: None,
+                        center_strategy: CenterStrategy::UserProvided(array![
+                            [0.0, 0.0],
+                            [0.7, 0.1],
+                            [0.2, 0.9],
+                            [1.1, 0.8],
+                            [0.5, 0.45]
+                        ]),
+                        length_scale: MaternLengthScale::fixed(0.8),
+                        nu: MaternNu::FiveHalves,
+                        include_intercept: false,
+                        double_penalty: false,
+                        identifiability: MaternIdentifiability::CenterSumToZero,
+                        aniso_log_scales: aniso,
+                    },
+                    input_scale: None,
+                },
+                shape: ShapeConstraint::None.into(),
+                joint_null_rotation: None,
+            }],
+            level: Default::default(),
+        }
+    }
+
+    fn mean_block_fit_2953(width: usize, saved_lambdas: usize) -> UnifiedFitResult {
+        saved_fit(vec![FittedBlock {
+            beta: Array1::zeros(width),
+            role: BlockRole::Mean,
+            edf: 1.0,
+            lambdas: Array1::ones(saved_lambdas),
+        }])
+    }
+
+    /// #2953: saved smoothing parameters are read by global index through a
+    /// rebuilt penalty layout, so a count mismatch refuses. It names the
+    /// anisotropic ν ≥ 5/2 Matérn terms that gained the third-order block, and
+    /// gives the generic cause for any other mismatch.
+    #[test]
+    fn a_rebuilt_layout_the_saved_lambdas_do_not_index_refuses_2953() {
+        let fit = mean_block_fit_2953(1, 3);
+        let anisotropic = matern_termspec_2953(Some(vec![0.0, 0.0]));
+        assert!(saved_lambdas_index_rebuilt_layout(&anisotropic, 3, &fit, "replay").is_ok());
+        let named = saved_lambdas_index_rebuilt_layout(&anisotropic, 4, &fit, "replay")
+            .expect_err("a rebuild with one block more than the saved lambdas must refuse")
+            .to_string();
+        for needle in ["matern(x, z)", "third-order", "4 penalty blocks", "3 smoothing parameters"] {
+            assert!(named.contains(needle), "missing {needle:?} in {named}");
+        }
+        let generic =
+            saved_lambdas_index_rebuilt_layout(&matern_termspec_2953(None), 4, &fit, "replay")
+                .expect_err("an isotropic layout mismatch must refuse too")
+                .to_string();
+        assert!(generic.contains("different penalty layout"), "{generic}");
+        assert!(!generic.contains("third-order"), "{generic}");
+    }
+
     /// A location-scale fit's resolved spec is the location predictor's, so the
     /// rebuilt layout is checked against the Location block's λ alone; the
     /// trailing Scale block's λ belong to the noise predictor. Counting both
@@ -6864,12 +7771,13 @@ mod tests {
             edf: 1.0,
             lambdas: Array1::ones(lambdas),
         };
+        let spec = matern_termspec_2953(None);
         let fit = saved_fit(vec![
             block(BlockRole::Location, 3, 4),
             block(BlockRole::Scale, 2, 2),
         ]);
-        assert!(saved_lambdas_index_rebuilt_layout(4, &fit, "replay").is_ok());
-        let stale = saved_lambdas_index_rebuilt_layout(6, &fit, "replay")
+        assert!(saved_lambdas_index_rebuilt_layout(&spec, 4, &fit, "replay").is_ok());
+        let stale = saved_lambdas_index_rebuilt_layout(&spec, 6, &fit, "replay")
             .expect_err("a rebuild that disagrees with the Location block must refuse")
             .to_string();
         assert!(stale.contains("4 smoothing parameters"), "{stale}");
@@ -6878,10 +7786,76 @@ mod tests {
             block(BlockRole::Scale, 2, 2),
             block(BlockRole::Location, 3, 4),
         ]);
-        let shifted = saved_lambdas_index_rebuilt_layout(4, &scale_first, "replay")
+        let shifted = saved_lambdas_index_rebuilt_layout(&spec, 4, &scale_first, "replay")
             .expect_err("a Location block that does not lead the fit must refuse")
             .to_string();
         assert!(shifted.contains("not the fit's leading block"), "{shifted}");
+    }
+
+    /// #2953, through a real replay: the saved per-smooth summary rebuilds the
+    /// frozen design and walks the fit's per-penalty record by its global
+    /// index. A fit saved with one λ fewer than an anisotropic ν = 5/2 Matérn now
+    /// carries must refuse by name instead of producing a table.
+    #[test]
+    fn the_per_smooth_summary_refuses_a_fit_saved_before_the_third_order_block_2953() {
+        let data = array![
+            [0.0, 0.0],
+            [0.7, 0.1],
+            [0.2, 0.9],
+            [1.1, 0.8],
+            [0.5, 0.45],
+            [0.9, 0.3],
+            [0.3, 0.6],
+            [0.8, 0.7]
+        ];
+        let spec = matern_termspec_2953(Some(vec![0.0, 0.0]));
+        let design = gam_terms::smooth::build_term_collection_design(data.view(), &spec)
+            .expect("Matérn design");
+        let frozen = gam_terms::smooth::freeze_term_collection_from_design(&spec, &design)
+            .expect("frozen spec");
+        let blocks = design.penalties.len();
+        assert_eq!(blocks, 4, "an anisotropic ν = 5/2 Matérn carries four operator blocks");
+        let width = design.design.ncols();
+        let summary_with = |saved_lambdas: usize| {
+            let fit = mean_block_fit_2953(width, saved_lambdas);
+            let mut payload = FittedModelPayload::new(
+                "y ~ matern(x, z)".to_string(),
+                ModelKind::Standard,
+                FittedFamily::Standard {
+                    likelihood: LikelihoodSpec::binomial_probit(),
+                    link: Some(StandardLink::Probit),
+                    latent_cloglog_state: None,
+                    mixture_state: None,
+                    sas_state: None,
+                },
+                "binomial".to_string(),
+            );
+            payload.fit_result = Some(fit);
+            payload.resolved_termspec = Some(frozen.clone());
+            payload.set_training_feature_metadata(
+                vec!["x".to_string(), "z".to_string()],
+                vec![(0.0, 1.1), (0.0, 0.9)],
+            );
+            crate::inference::saved_summary::saved_model_summary(&FittedModel::from_payload(payload))
+                .expect("the summary itself succeeds")
+        };
+        let old_shape = summary_with(blocks - 1);
+        let reason = old_shape
+            .smooth_terms_unavailable
+            .expect("a fit saved with one λ fewer must not produce a per-smooth table");
+        assert!(
+            reason.contains("matern(x, z)") && reason.contains("third-order"),
+            "the refusal must name the term and the cause: {reason}"
+        );
+        let current = summary_with(blocks);
+        assert!(
+            current
+                .smooth_terms_unavailable
+                .as_deref()
+                .is_none_or(|reason| !reason.contains("smoothing parameters")),
+            "a fit whose λ index the rebuilt layout must pass the check: {:?}",
+            current.smooth_terms_unavailable
+        );
     }
 
     /// A summary refusal keeps the category of the step that refused
@@ -6894,6 +7868,7 @@ mod tests {
     fn a_summary_refusal_keeps_its_engine_category_4471() {
         let payload = FittedModelPayload::new(
             "y ~ x".to_string(),
+            ModelKind::Standard,
             FittedFamily::Standard {
                 likelihood: LikelihoodSpec::binomial_probit(),
                 link: Some(StandardLink::Probit),

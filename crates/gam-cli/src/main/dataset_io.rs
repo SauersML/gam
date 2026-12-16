@@ -2,8 +2,7 @@ use super::*;
 
 /// Collect the columns a parsed formula uses in a *factor-by-construction*
 /// role, so the untyped CSV/TSV/parquet-numeric loader can force them to a
-/// categorical encoding (the role-based analogue of the typed-frame
-/// categorical sentinel).
+/// categorical encoding, which a data frame declares by its column types.
 ///
 /// Only roles that are factors *regardless of the data's values* are included:
 ///
@@ -63,6 +62,10 @@ pub(crate) fn load_fit_dataset_with_roles(
     }
     let role_refs: std::collections::HashSet<&str> = roles.iter().map(String::as_str).collect();
     load_dataset_auto_projected_with_categorical_roles(path, requested_columns, &role_refs)
+}
+
+pub(crate) fn load_datasetwith_model_schema(path: &Path, model: &SavedModel) -> CliResult<Dataset> {
+    load_datasetwith_model_schema_extra(path, model, &[])
 }
 
 /// Load a dataset for a *post-fit diagnostic* command (diagnose / sample /

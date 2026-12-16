@@ -44,7 +44,10 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{BandRequest, InferenceCovarianceMode, IntervalReference, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, IntervalReference, PredictUncertaintyOptions,
+    predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -222,7 +225,7 @@ fn fit_tweedie(x: &[f64], y: &[f64], eval: &[f64]) -> TweedieFit {
         .fixed_phi()
         .expect("Tweedie fit must carry the dispersion its predictive band reads");
 
-    // The band's tail masses, read the way `predict_gam_posterior` reads
+    // The band's tail masses, read the way `predict_gamwith_uncertainty` reads
     // them: the fit's own reference law (Student-t on n − edf for an estimated
     // scale) at its central multiplier.
     let reference = IntervalReference::of_fit(&fit.fit).expect("interval reference of the fit");
@@ -245,20 +248,20 @@ fn fit_tweedie(x: &[f64], y: &[f64], eval: &[f64]) -> TweedieFit {
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gam_posterior(
+    let pred = predict_gamwith_uncertainty(
         dense,
+        fit.fit.beta.view(),
         offset.view(),
-        &tweedie_log,
+        tweedie_log,
         &fit.fit,
-        Some(&BandRequest {
-            level: CONFIDENCE_LEVEL,
-            covariance: InferenceCovarianceMode::Conditional,
-            observation: true,
-        }),
-        RowTerms::default(),
+        &PredictUncertaintyOptions {
+            confidence_level: CONFIDENCE_LEVEL,
+            covariance_mode: InferenceCovarianceMode::Conditional,
+            includeobservation_interval: true,
+            ..PredictUncertaintyOptions::default()
+        },
     )
     .expect("tweedie predict with observation interval");
-    let band = pred.observation.expect("observation interval requested");
 
     TweedieFit {
         phi_hat,
@@ -266,13 +269,15 @@ fn fit_tweedie(x: &[f64], y: &[f64], eval: &[f64]) -> TweedieFit {
         tail_lo,
         tail_hi,
         eta: pred.eta.to_vec(),
-        eta_se: pred
-            .credible
-            .expect("credible band requested")
-            .eta_standard_error
+        eta_se: pred.eta_standard_error.to_vec(),
+        lower: pred
+            .observation_lower
+            .expect("observation interval requested")
             .to_vec(),
-        lower: band.lower.to_vec(),
-        upper: band.upper.to_vec(),
+        upper: pred
+            .observation_upper
+            .expect("observation interval requested")
+            .to_vec(),
     }
 }
 

@@ -3,8 +3,43 @@
 //! `domain=[a, b]` spline option, and strict option parsing. Each case goes
 //! through `gam fit` / `gam predict` exactly as a user would.
 
-use crate::support::Scratch;
-use gam::ErrorCategory::Formula;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn gam(args: &[&str]) -> Output {
+    Command::new(gam_test_support::gam_binary!())
+        .args(args)
+        .output()
+        .expect("spawn gam CLI")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("UTF-8 path")
+}
+
+fn posterior_mean(csv: &str) -> Vec<f64> {
+    let mut lines = csv.lines();
+    let header = lines.next().expect("prediction CSV has a header row");
+    let column = header
+        .split(',')
+        .position(|name| name.trim() == "posterior_mean")
+        .expect("prediction CSV has a `posterior_mean` column");
+    lines
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.split(',')
+                .nth(column)
+                .expect("row has the posterior_mean field")
+                .trim()
+                .parse::<f64>()
+                .expect("posterior_mean parses as f64")
+        })
+        .collect()
+}
 
 /// Deterministic design: x on (0, 2], response with a nonzero intercept so an
 /// origin fit and an intercept fit genuinely disagree.
@@ -19,23 +54,35 @@ fn linear_rows() -> (Vec<f64>, Vec<f64>) {
     (x, y)
 }
 
-fn table(x: &[f64], y: &[f64]) -> String {
-    let rows = x.iter().zip(y).map(|(x, y)| format!("{y},{x}\n"));
-    std::iter::once("y,x\n".to_string()).chain(rows).collect()
-}
-
-/// The posterior means of a fit to `train.csv` at its own rows.
-fn fit_and_predict(scratch: &Scratch, csv: &str, formula: &str) -> Vec<f64> {
-    scratch.write("train.csv", csv);
-    scratch.gam(&["fit", "train.csv", formula, "--out", "model.gam"]);
-    scratch.gam(&["predict", "model.gam", "train.csv", "--out", "predicted.csv"]);
-    scratch.column("predicted.csv", "posterior_mean")
+fn fit_and_predict(dir: &Path, csv_body: &str, formula: &str) -> Vec<f64> {
+    let data = dir.join("train.csv");
+    let model = dir.join("model.gam");
+    let pred = dir.join("pred.csv");
+    std::fs::write(&data, csv_body).expect("write training CSV");
+    let fit = gam(&["fit", path_str(&data), formula, "--out", path_str(&model)]);
+    assert!(fit.status.success(), "fit `{formula}` failed: {}", stderr(&fit));
+    let predict = gam(&[
+        "predict",
+        path_str(&model),
+        path_str(&data),
+        "--out",
+        path_str(&pred),
+    ]);
+    assert!(
+        predict.status.success(),
+        "predict `{formula}` failed: {}",
+        stderr(&predict)
+    );
+    posterior_mean(&std::fs::read_to_string(&pred).expect("read predictions"))
 }
 
 #[test]
 fn zero_plus_x_is_least_squares_through_the_origin() {
     let (x, y) = linear_rows();
-    let csv = table(&x, &y);
+    let mut csv = String::from("y,x\n");
+    for (xi, yi) in x.iter().zip(&y) {
+        csv.push_str(&format!("{yi},{xi}\n"));
+    }
     let slope = x.iter().zip(&y).map(|(a, b)| a * b).sum::<f64>() / x.iter().map(|a| a * a).sum::<f64>();
 
     // An unpenalized slope with the intercept removed is exactly OLS through
@@ -44,7 +91,8 @@ fn zero_plus_x_is_least_squares_through_the_origin() {
         "y ~ 0 + linear(x, double_penalty=false)",
         "y ~ linear(x, double_penalty=false) - 1",
     ] {
-        let fitted = fit_and_predict(&Scratch::new(), &csv, formula);
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let fitted = fit_and_predict(scratch.path(), &csv, formula);
         assert_eq!(fitted.len(), x.len());
         for (xi, fi) in x.iter().zip(&fitted) {
             let ols = slope * xi;
@@ -57,7 +105,8 @@ fn zero_plus_x_is_least_squares_through_the_origin() {
 
     // The default penalized slope keeps its REML shrinkage ridge, but the
     // fit still has no constant: every fitted value is one slope times x.
-    let fitted = fit_and_predict(&Scratch::new(), &csv, "y ~ 0 + x");
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let fitted = fit_and_predict(scratch.path(), &csv, "y ~ 0 + x");
     let ratio = fitted[0] / x[0];
     for (xi, fi) in x.iter().zip(&fitted) {
         assert!(
@@ -77,29 +126,96 @@ fn backtick_column_names_fit_and_c_is_refused_through_the_cli() {
         let shift = [0.0, 0.5, -0.5][i % 3];
         csv.push_str(&format!("{},{xi},{site}\n", yi + shift));
     }
-    let scratch = Scratch::new();
-    let fitted = fit_and_predict(&scratch, &csv, "y ~ `dose (mg)` + factor(`site-id`)");
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let fitted = fit_and_predict(scratch.path(), &csv, "y ~ `dose (mg)` + factor(`site-id`)");
     assert_eq!(fitted.len(), x.len());
     assert!(fitted.iter().all(|v| v.is_finite()));
 
-    let formula = "y ~ `dose (mg)` + C(`site-id`)";
-    let error = scratch.refusal(&["fit", "train.csv", formula, "--out", "refused.gam"], Formula);
+    let data = scratch.path().join("train.csv");
+    let model = scratch.path().join("refused.gam");
+    let out = gam(&[
+        "fit",
+        path_str(&data),
+        "y ~ `dose (mg)` + C(`site-id`)",
+        "--out",
+        path_str(&model),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(gam::ErrorCategory::Formula.exit_code()),
+        "{}",
+        stderr(&out)
+    );
+    let error = stderr(&out);
     assert!(error.contains("`C()` is not a term function"), "{error}");
     assert!(error.contains("factor(`site-id`)"), "{error}");
 }
 
 #[test]
-fn a_bad_option_value_is_refused_by_term_and_option() {
+fn domain_that_excludes_training_data_is_rejected_by_name() {
     let (x, y) = linear_rows();
-    let scratch = Scratch::new();
-    scratch.write("train.csv", &table(&x, &y));
-    for (formula, option) in [
-        ("y ~ s(x, domain=[0.5, 1.0])", "domain"),
-        ("y ~ s(x, k=ten)", "k=ten"),
-        ("y ~ s(x, degree=2, penalty_order=3)", "penalty_order=3"),
-    ] {
-        let error = scratch.refusal(&["fit", "train.csv", formula, "--out", "model.gam"], Formula);
-        assert!(error.contains("s(x") && error.contains(option), "{formula}: {error}");
+    let mut csv = String::from("y,x\n");
+    for (xi, yi) in x.iter().zip(&y) {
+        csv.push_str(&format!("{yi},{xi}\n"));
     }
-    scratch.gam(&["fit", "train.csv", "y ~ s(x, domain=[0, 3])", "--out", "model.gam"]);
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let data = scratch.path().join("train.csv");
+    let model = scratch.path().join("model.gam");
+    std::fs::write(&data, &csv).expect("write training CSV");
+
+    let out = gam(&[
+        "fit",
+        path_str(&data),
+        "y ~ s(x, domain=[0.5, 1.0])",
+        "--out",
+        path_str(&model),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(gam::ErrorCategory::Formula.exit_code()),
+        "{}",
+        stderr(&out)
+    );
+    let error = stderr(&out);
+    assert!(error.contains("domain"), "{error}");
+    assert!(error.contains("s(x"), "{error}");
+
+    let widened = gam(&[
+        "fit",
+        path_str(&data),
+        "y ~ s(x, domain=[0, 3])",
+        "--out",
+        path_str(&model),
+    ]);
+    assert!(widened.status.success(), "{}", stderr(&widened));
+}
+
+#[test]
+fn malformed_option_values_fail_naming_term_and_option() {
+    let (x, y) = linear_rows();
+    let mut csv = String::from("y,x\n");
+    for (xi, yi) in x.iter().zip(&y) {
+        csv.push_str(&format!("{yi},{xi}\n"));
+    }
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let data = scratch.path().join("train.csv");
+    let model = scratch.path().join("model.gam");
+    std::fs::write(&data, &csv).expect("write training CSV");
+
+    for (formula, needles) in [
+        ("y ~ s(x, k=ten)", &["s(x", "k=ten"][..]),
+        ("y ~ s(x, degree=2, penalty_order=3)", &["s(x", "penalty_order=3"][..]),
+    ] {
+        let out = gam(&["fit", path_str(&data), formula, "--out", path_str(&model)]);
+        assert_eq!(
+            out.status.code(),
+            Some(gam::ErrorCategory::Formula.exit_code()),
+            "`{formula}`: {}",
+            stderr(&out)
+        );
+        let error = stderr(&out);
+        for needle in needles {
+            assert!(error.contains(needle), "`{formula}` error lacks `{needle}`: {error}");
+        }
+    }
 }

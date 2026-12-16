@@ -5820,7 +5820,7 @@ impl CustomFamily for OneBlockConstrainedExactFamily {
 }
 
 #[test]
-pub(crate) fn fixed_constrained_fit_reports_the_posterior_mean_and_retains_boundary_mode() {
+pub(crate) fn fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_mode() {
     let family = OneBlockConstrainedExactFamily {
         target: -1.0,
         lower: 0.0,
@@ -5876,7 +5876,7 @@ pub(crate) fn fixed_constrained_fit_reports_the_posterior_mean_and_retains_bound
     let variance = fit
         .covariance_conditional
         .as_ref()
-        .expect("requested covariance")[[0, 0]];
+        .expect("requested truncated covariance")[[0, 0]];
     assert!(
         variance > 0.0 && variance < 1.0,
         "an inequality cannot become either a zero-variance equality or an ignored ambient \
@@ -5885,7 +5885,7 @@ pub(crate) fn fixed_constrained_fit_reports_the_posterior_mean_and_retains_bound
     assert_published_mean_log_likelihood_identity(&family, &fit, "fixed-smoothing constrained fit");
 }
 
-/// gam#2921: a constrained fit publishes its posterior mean as the
+/// gam#2921: a constrained fit publishes its truncated posterior mean as the
 /// coefficients, so the reported log-likelihood must be the family's
 /// log-likelihood at the returned states, and the mode's log-likelihood must be
 /// kept beside the mode on the constrained-posterior geometry.

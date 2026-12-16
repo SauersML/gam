@@ -12,10 +12,9 @@ use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{
-    Array1, Array2, ArrayView1, ArrayView2, ArrayView3, Axis, s,
+    Array1, Array2, ArrayView1, ArrayView2, Axis, s,
 };
 use opt::{DecrementBands, ObjectiveEvalError, SecondOrderSample};
-use rayon::prelude::*;
 
 mod affine_face;
 pub(crate) use affine_face::AffineFaceReml;
@@ -957,17 +956,6 @@ pub struct GaussianRemlMultiResult {
 }
 
 #[derive(Clone, Debug)]
-pub struct GaussianRemlFreeBScore {
-    pub reml_score: f64,
-    pub grad_coefficients: Array2<f64>,
-    pub grad_penalty: Array2<f64>,
-    pub grad_log_lambda: f64,
-    pub fitted: Array2<f64>,
-    pub sigma2: Array1<f64>,
-    pub edf: f64,
-}
-
-#[derive(Clone, Debug)]
 pub struct GaussianRemlBackwardResult {
     pub grad_x: Array2<f64>,
     pub grad_y: Array2<f64>,
@@ -976,19 +964,6 @@ pub struct GaussianRemlBackwardResult {
     /// have zero cotangent; activating one changes the likelihood's dimension
     /// and is not a differentiable weight perturbation.
     pub grad_weights: Array1<f64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct GaussianRemlMultiBackwardProblem<'a> {
-    pub x: ArrayView2<'a, f64>,
-    pub y: ArrayView2<'a, f64>,
-    pub weights: Option<ArrayView1<'a, f64>>,
-    pub fit: &'a GaussianRemlMultiResult,
-    pub grad_lambda: f64,
-    pub grad_coefficients: Option<ArrayView2<'a, f64>>,
-    pub grad_fitted: Option<ArrayView2<'a, f64>>,
-    pub grad_reml_score: f64,
-    pub grad_edf: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -2036,131 +2011,6 @@ pub fn gaussian_reml_multi_closed_form_with_cache(
     })
 }
 
-pub fn gaussian_reml_free_b_score(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    coefficients: ArrayView2<'_, f64>,
-    log_lambda: f64,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<GaussianRemlFreeBScore, EstimationError> {
-    let lambda = gam_problem::checked_exp_log_strength(log_lambda)
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let n = x.nrows();
-    let p = x.ncols();
-    let d = y.ncols();
-    validate_gaussian_reml_design(x, penalty, weights)?;
-    if y.nrows() != n {
-        crate::bail_invalid_estim!(
-            "Gaussian REML row mismatch: X has {n} rows but Y has {}",
-            y.nrows()
-        );
-    }
-    if coefficients.dim() != (p, d) {
-        crate::bail_invalid_estim!(
-            "Gaussian REML coefficient shape mismatch: expected {p}x{d}, got {}x{}",
-            coefficients.nrows(),
-            coefficients.ncols()
-        );
-    }
-    if y.iter().chain(coefficients.iter()).any(|v| !v.is_finite()) {
-        crate::bail_invalid_estim!("Gaussian REML inputs must be finite");
-    }
-
-    let weight = gaussian_reml_weights(n, weights)?;
-    let n_effective = weighted_row_count(weight.view());
-    let cache =
-        build_gaussian_reml_eigen_cache(x, penalty, Some(weight.view()))?;
-    let nu = residual_degrees_of_freedom(n_effective, cache.nullity)?;
-    let fitted = dense_ab(x, coefficients);
-    let residual = y.to_owned() - &fitted;
-    let xtw_residual = dense_xt_diag_y(x, weight.view(), residual.view());
-    let s_beta = dense_ab(penalty, coefficients);
-
-    let mut logdet_h = cache.logdet_xtwx;
-    let mut trace_h = 0.0;
-    let mut edf = 0.0;
-    // ONE predicate, as in `gaussian_reml_logdet_term` (#2740): the directions
-    // summed into `trace_h` are the `penalty_rank` directions subtracted from it.
-    for delta in PenaltyRangeSpectrum::of(&cache).iter() {
-        let t = lambda * delta;
-        logdet_h += (1.0 + t).ln();
-        if delta > 0.0 {
-            trace_h += t / (1.0 + t);
-        }
-        edf += 1.0 / (1.0 + t);
-    }
-    let logdet_s = cache.logdet_penalty_positive + (cache.penalty_rank as f64) * log_lambda;
-    let mut reml_score = 0.5 * (d as f64) * (logdet_h - logdet_s)
-        + gaussian_reml_observation_measure(weight.view(), d).value;
-    let mut grad_log_lambda = 0.5 * (d as f64) * (trace_h - cache.penalty_rank as f64);
-    let mut grad_coefficients = Array2::<f64>::zeros((p, d));
-    let inverse_hessian = {
-        let xtwx = dense_xt_diag_x(x, weight.view());
-        let mut hessian = xtwx;
-        hessian += &(penalty.to_owned() * lambda);
-        hessian
-            .cholesky(Side::Lower)
-            .map_err(EstimationError::LinearSystemSolveFailed)?
-            .solve_mat(&Array2::<f64>::eye(p))
-    };
-    let penalty_pinv = gaussian_reml_penalty_pseudoinverse_from_cache(&cache)?;
-    let mut grad_penalty = Array2::<f64>::zeros((p, p));
-    for row in 0..p {
-        for col in 0..p {
-            grad_penalty[[row, col]] += 0.5
-                * (d as f64)
-                * (lambda * inverse_hessian[[col, row]] - penalty_pinv[[col, row]]);
-        }
-    }
-    let mut sigma2 = Array1::<f64>::zeros(d);
-
-    for output in 0..d {
-        let mut weighted_rss = 0.0;
-        for row in 0..n {
-            let r = residual[[row, output]];
-            weighted_rss += weight[row] * r * r;
-        }
-        let beta_col = coefficients.column(output);
-        let s_beta_col = s_beta.column(output);
-        let penalty_quadratic = beta_col.dot(&s_beta_col);
-        let dp = weighted_rss + lambda * penalty_quadratic;
-        if !dp.is_finite() || dp <= 0.0 {
-            crate::bail_invalid_estim!(
-                "Gaussian REML output {output} has non-positive or non-finite penalized deviance {dp}; the profiled scale is not identifiable"
-            );
-        }
-        sigma2[output] = dp / nu;
-        reml_score += 0.5 * nu * (1.0 + (2.0 * std::f64::consts::PI * dp / nu).ln());
-        grad_log_lambda += 0.5 * nu * lambda * penalty_quadratic / dp;
-        let scale = nu / dp;
-        for coeff in 0..p {
-            grad_coefficients[[coeff, output]] =
-                scale * (-xtw_residual[[coeff, output]] + lambda * s_beta[[coeff, output]]);
-        }
-        add_rank_one_penalty_vjp(0.5 * scale * lambda, beta_col, &mut grad_penalty);
-    }
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let avg = 0.5 * (grad_penalty[[i, j]] + grad_penalty[[j, i]]);
-            grad_penalty[[i, j]] = avg;
-            grad_penalty[[j, i]] = avg;
-        }
-    }
-
-    Ok(GaussianRemlFreeBScore {
-        reml_score,
-        grad_coefficients,
-        grad_penalty,
-        grad_log_lambda,
-        fitted,
-        sigma2,
-        edf,
-    })
-}
-
 pub fn gaussian_reml_multi_closed_form_backward(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
@@ -2361,29 +2211,6 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
         grad_penalty,
         grad_weights,
     })
-}
-
-pub fn gaussian_reml_multi_closed_form_backward_batch<'a>(
-    problems: &[GaussianRemlMultiBackwardProblem<'a>],
-    penalty: ArrayView2<'a, f64>,
-) -> Vec<Result<GaussianRemlBackwardResult, EstimationError>> {
-    problems
-        .par_iter()
-        .map(|problem| {
-            gaussian_reml_multi_closed_form_backward_from_fit(
-                problem.x,
-                problem.y,
-                penalty,
-                problem.weights,
-                problem.fit,
-                problem.grad_lambda,
-                problem.grad_coefficients,
-                problem.grad_fitted,
-                problem.grad_reml_score,
-                problem.grad_edf,
-            )
-        })
-        .collect()
 }
 
 fn rho_derivatives_to_lambda(lambda: f64, grad_rho: f64, hess_rho: f64) -> (f64, f64) {
@@ -3089,33 +2916,6 @@ fn dense_atb(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Array2<f64> {
 
 fn dense_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Array2<f64> {
     fast_xt_diag_x(&x, &w)
-}
-
-fn dense_xt_diag_y(
-    x: ArrayView2<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-) -> Array2<f64> {
-    fast_xt_diag_y(&x, &w, &y)
-}
-
-pub(crate) fn build_gaussian_reml_eigen_cache(
-    x: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<GaussianRemlEigenCache, EstimationError> {
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let n = x.nrows();
-    validate_gaussian_reml_design(x, penalty, weights)?;
-    let weight = gaussian_reml_weights(n, weights)?;
-
-    let xtwx = dense_xt_diag_x(x, weight.view());
-    // The Gram matrix remains the cache identity, never the factorization input.
-    let range = weighted_design_range(x, weight.view())?;
-    gaussian_reml_eigen_cache_from_design_range(
-        &range, penalty, array2_bits_fingerprint(&xtwx),
-    )
 }
 
 /// Householder QR `W½X = Q·R` of the weighted design, with the row signs `D` that give
@@ -4877,12 +4677,16 @@ mod tests {
         ];
         let y = array![[0.2], [1.4], [-0.3], [2.2], [0.9], [-1.0]];
         let penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.3], [0.0, 0.3, 1.0]];
-        let cache = build_gaussian_reml_eigen_cache(
+        let cache = gaussian_reml_multi_closed_form_with_cache(
             x.view(),
+            y.view(),
             penalty.view(),
             None,
+            None,
+            None,
         )
-        .expect("the design is full rank");
+        .expect("the design is full rank")
+        .cache;
         gaussian_reml_multi_closed_form_with_cache(
             x.view(),
             y.view(),
@@ -6318,7 +6122,7 @@ mod tests {
             let mut explained = 0.0_f64;
             for design in &designs {
                 let gram = dense_xt_diag_x(design.view(), weight.view());
-                let rhs = dense_xt_diag_y(design.view(), weight.view(), y.view());
+                let rhs = fast_xt_diag_y(design, &weight, &y);
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
                 let lower = hessian
@@ -7620,27 +7424,6 @@ mod tests {
             assert!(v.is_finite(), "grad_weights must be finite, got {v}");
         }
         assert!(result.grad_y.iter().any(|value| value.abs() > 1e-6));
-        let problem = GaussianRemlMultiBackwardProblem {
-            x: x.view(),
-            y: y.view(),
-            weights: None,
-            fit: &fit,
-            grad_lambda: 1.0,
-            grad_coefficients: None,
-            grad_fitted: None,
-            grad_reml_score: 1.0,
-            grad_edf: 1.0,
-        };
-        let batch = gaussian_reml_multi_closed_form_backward_batch(&[problem], penalty.view());
-        let batch = batch[0]
-            .as_ref()
-            .expect("batch derivative must remain available");
-        for (single, batched) in result.grad_y.iter().zip(batch.grad_y.iter()) {
-            assert!((single - batched).abs() < 1e-12);
-        }
-        for (single, batched) in result.grad_x.iter().zip(batch.grad_x.iter()) {
-            assert!((single - batched).abs() < 1e-12);
-        }
     }
 }
 
@@ -8115,117 +7898,6 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     })
 }
 
-/// Fixed-λ multi-output Gaussian fit under a per-row dense Fisher–Rao precision
-/// metric: coefficients, fitted values, per-output residual scale, and the
-/// penalized Fisher-weighted objective.
-pub struct DenseFisherGaussianFit {
-    pub coefficients: Array2<f64>,
-    pub fitted: Array2<f64>,
-    pub sigma2: Array1<f64>,
-    pub objective: f64,
-}
-
-/// Add a block-diagonal `λ·S` penalty (one `S` block per output) into a stacked
-/// `(k·n_outputs)` Hessian in place, symmetrizing `S`.
-pub(crate) fn add_block_diagonal_penalty(
-    hessian: &mut Array2<f64>,
-    penalty: ArrayView2<'_, f64>,
-    lambda: f64,
-    n_outputs: usize,
-) -> Result<(), EstimationError> {
-    let k = penalty.ncols();
-    if penalty.nrows() != k {
-        return Err(EstimationError::InvalidInput(format!(
-            "penalty must be square for dense Fisher fit; got {}x{}",
-            penalty.nrows(),
-            penalty.ncols()
-        )));
-    }
-    if hessian.dim() != (k * n_outputs, k * n_outputs) {
-        return Err(EstimationError::InvalidInput(
-            "dense Fisher Hessian shape mismatch while adding penalty".to_string(),
-        ));
-    }
-    for output in 0..n_outputs {
-        let offset = output * k;
-        for row in 0..k {
-            for col in 0..k {
-                let s_sym = 0.5 * (penalty[[row, col]] + penalty[[col, row]]);
-                hessian[[offset + row, offset + col]] += lambda * s_sym;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Closed-form fixed-λ multi-output Gaussian fit with a per-row dense Fisher–Rao
-/// precision metric. Assembles the block `XᵀWX` (+ block-diagonal `λS`) and
-/// `XᵀWY` via the dense Fisher block kernels, solves, then forms fitted values,
-/// per-output residual scale `sigma2`, and the penalized Fisher-weighted
-/// objective seeded by `latent_prior_score`. `row_weights` are the (already
-/// resolved) per-observation likelihood weights.
-pub fn dense_fisher_gaussian_fit(
-    design: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    row_weights: ArrayView1<'_, f64>,
-    fisher_w: ArrayView3<'_, f64>,
-    lambda: f64,
-    latent_prior_score: f64,
-) -> Result<DenseFisherGaussianFit, EstimationError> {
-    let n_obs = design.nrows();
-    let k = design.ncols();
-    let n_outputs = y.ncols();
-    let mut hessian = crate::pirls::dense_block_xtwx(design, fisher_w, Some(row_weights))?;
-    add_block_diagonal_penalty(&mut hessian, penalty, lambda, n_outputs)?;
-    let rhs = crate::pirls::dense_block_xtwy(design, fisher_w, y, Some(row_weights))?;
-    let beta_vec =
-        // `dense_block_xtwx` writes each Gram entry into both mirrored
-        // positions and `add_block_diagonal_penalty` adds the symmetrized
-        // `λ (S + Sᵀ)/2` to both, so the system is exactly mirrored.
-        gam_linalg::utils::solve_dense_block_system(
-            &hessian,
-            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-            &rhs,
-            "dense Fisher Gaussian",
-        )
-            .map_err(EstimationError::InvalidInput)?;
-    let mut coefficients = Array2::<f64>::zeros((k, n_outputs));
-    for output in 0..n_outputs {
-        for col in 0..k {
-            coefficients[[col, output]] = beta_vec[output * k + col];
-        }
-    }
-    let fitted = design.dot(&coefficients);
-    let mut sigma2 = Array1::<f64>::zeros(n_outputs);
-    let mut objective = latent_prior_score;
-    for row in 0..n_obs {
-        for a in 0..n_outputs {
-            let ra = y[[row, a]] - fitted[[row, a]];
-            sigma2[a] += row_weights[row] * ra * ra;
-            for b in 0..n_outputs {
-                objective += 0.5
-                    * row_weights[row]
-                    * ra
-                    * fisher_w[[row, a, b]]
-                    * (y[[row, b]] - fitted[[row, b]]);
-            }
-        }
-    }
-    for output in 0..n_outputs {
-        sigma2[output] /= (n_obs.saturating_sub(k).max(1)) as f64;
-        let beta_col = coefficients.column(output);
-        let s_beta = penalty.dot(&beta_col);
-        objective += 0.5 * lambda * beta_col.dot(&s_beta);
-    }
-    Ok(DenseFisherGaussianFit {
-        coefficients,
-        fitted,
-        sigma2,
-        objective,
-    })
-}
-
 /// #2723: the perfect-fit refusal is a property of the DESIGN, not of the sign of the last
 /// rounding. With the bare bar `residual > 0.0` design A below would be accepted, at a residual
 /// of `1.8e-15` against a resolution of `4.2e-13`.
@@ -8570,7 +8242,7 @@ mod perfect_fit_refusal_tests {
         let weight = Array1::<f64>::ones(n);
         let semi_normal = dense_atb(
             prepared.cache.coefficient_basis.view(),
-            dense_xt_diag_y(x.view(), weight.view(), y.view()).view(),
+            fast_xt_diag_y(&x, &weight, &y).view(),
         );
         let semi_normal_residual =
             prepared.ywy[0] - semi_normal.iter().map(|value| value * value).sum::<f64>();
@@ -8632,10 +8304,11 @@ mod eigenvalue_range_predicate_agreement_2740_tests {
             let t = 0.1 + 0.8 * row as f64 / 11.0;
             t.powi(col as i32) * 10.0_f64.powi(-(col as i32))
         });
+        let range = weighted_design_range(x.view(), Array1::ones(12).view()).unwrap();
         for scale in [1e-8, 1.0, 1e8] {
             let penalty = Array2::eye(5) * scale;
-            let cache = build_gaussian_reml_eigen_cache(
-                x.view(), penalty.view(), None,
+            let cache = gaussian_reml_eigen_cache_from_design_range(
+                &range, penalty.view(), array2_bits_fingerprint(&x.t().dot(&x)),
             ).expect("data conditioning cannot change the identity penalty's rank");
             assert_eq!(cache.penalty_rank, 5);
             assert_eq!(cache.nullity, 0);

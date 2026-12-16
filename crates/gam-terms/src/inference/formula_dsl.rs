@@ -757,22 +757,6 @@ fn unquote_column(raw: &str) -> String {
     }
 }
 
-/// The reference a formula names the column `name` by: the bare name where it is
-/// an identifier, the backtick-quoted name otherwise. The inverse of
-/// [`unquote_column`]; a name no reference can denote (empty, or holding a
-/// backtick) is an error.
-pub fn column_reference(name: &str) -> Result<String, String> {
-    if is_exact_ident(name) {
-        return Ok(name.to_string());
-    }
-    let quoted = format!("`{name}`");
-    if is_backtick_ident(&quoted) {
-        Ok(quoted)
-    } else {
-        Err(format!("no formula can reference a column named {name:?}"))
-    }
-}
-
 /// Split `a:b:c` on the `:` separators that sit outside backtick quotes.
 fn split_outside_backticks(raw: &str, sep: char) -> Vec<&str> {
     let mut pieces = Vec::new();
@@ -1014,7 +998,7 @@ mod tests {
 
     /// `bounded(prior=uniform)` is flat on the coefficient over the box: the
     /// same posterior as the unpenalised boxed `linear()` term, so it must be
-    /// that term and publish its posterior mean (#3479), not a
+    /// that term and publish its truncated posterior mean (#3479), not a
     /// separate latent-logit route whose mode differs from it.
     #[test]
     fn bounded_uniform_prior_is_the_unpenalised_boxed_linear_term() {
@@ -1772,22 +1756,6 @@ mod tests {
             (entry.as_deref(), exit.as_str(), event.as_str()),
             (Some("entry t"), "exit t", "event flag")
         );
-    }
-
-    #[test]
-    fn a_column_reference_parses_back_to_its_name() {
-        use super::{column_reference, unquote_column};
-        for name in ["x", "x.1", "my col", "a, b", "f (x)", "2020", "h\u{f6}he"] {
-            let reference = column_reference(name).expect("a referable name");
-            assert_eq!(unquote_column(&reference), name);
-            let parsed = parse_formula(&format!("y ~ s({reference})")).expect("parses");
-            let mut columns = std::collections::BTreeSet::new();
-            parsed_term_column_names(&parsed.terms, &mut columns);
-            assert_eq!(columns.into_iter().collect::<Vec<_>>(), [name]);
-        }
-        assert_eq!(column_reference("x.1").unwrap(), "x.1");
-        assert!(column_reference("").is_err());
-        assert!(column_reference("a`b").is_err());
     }
 
     #[test]
@@ -2713,7 +2681,7 @@ enum BoundedPriorChoice {
     /// `prior=uniform`: flat on the coefficient over `[min, max]`. That is the
     /// box-constrained, unpenalised linear coefficient, so the term lowers to
     /// `linear(x, min, max, double_penalty=false)` and publishes that route's
-    /// posterior mean (#2705) instead of a logit-chart mode (#3479).
+    /// truncated posterior mean (#2705) instead of a logit-chart mode (#3479).
     FlatOnBox,
 }
 

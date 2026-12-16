@@ -7,7 +7,7 @@ use crate::cli_args::{
     JointEventsAction, JointEventsArgs, JointEventsFitArgs, JointEventsForecastArgs,
 };
 use crate::cli_errors::CliResult;
-use crate::text_table::{TextTable, declared_marks, write_json};
+use gam::event_history::MarkKind;
 use gam::event_history::joint::{
     EventTable, JointEventModel, JointTables, SubjectTable, fit_joint_event_model,
 };
@@ -15,24 +15,64 @@ use ndarray::Array2;
 use serde_json::json;
 use std::path::Path;
 
+/// The named columns of a CSV table, in the order named.
+fn read_columns(path: &Path, names: &[&str]) -> Result<Vec<Vec<String>>, String> {
+    let mut reader = csv::Reader::from_path(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let headers: Vec<String> = reader
+        .headers()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    let indices = names
+        .iter()
+        .map(|name| {
+            headers
+                .iter()
+                .position(|h| h == name)
+                .ok_or_else(|| format!("{} has no column {name:?}", path.display()))
+        })
+        .collect::<Result<Vec<usize>, String>>()?;
+    let mut columns = vec![Vec::new(); names.len()];
+    for record in reader.records() {
+        let record = record.map_err(|error| format!("{}: {error}", path.display()))?;
+        for (column, &index) in columns.iter_mut().zip(&indices) {
+            let value = record
+                .get(index)
+                .ok_or_else(|| format!("{}: a row is shorter than its header", path.display()))?;
+            column.push(value.trim().to_string());
+        }
+    }
+    Ok(columns)
+}
+
+fn numbers(cells: &[String], what: &str) -> Result<Vec<f64>, String> {
+    cells
+        .iter()
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .map_err(|_| format!("{what}: {value:?} is not a number"))
+        })
+        .collect()
+}
+
 /// The subjects table `(id, entry, exit)` and the events table `(id, time,
 /// mark)` as the model's tables.
 fn read_tables(subjects: &Path, events: &Path) -> Result<JointTables, String> {
-    let subjects = TextTable::read(subjects)?;
-    let events = TextTable::read(events)?;
-    let text = |table: &TextTable<'_>, name: &str| -> Result<Vec<String>, String> {
-        Ok(table.column(name)?.into_iter().map(str::to_string).collect())
-    };
+    let subject_columns = read_columns(subjects, &["id", "entry", "exit"])?;
+    let event_columns = read_columns(events, &["id", "time", "mark"])?;
     Ok(JointTables {
         subjects: SubjectTable {
-            id: text(&subjects, "id")?,
-            entry: subjects.numbers("entry")?,
-            exit: subjects.numbers("exit")?,
+            id: subject_columns[0].clone(),
+            entry: numbers(&subject_columns[1], "entry")?,
+            exit: numbers(&subject_columns[2], "exit")?,
         },
         events: EventTable {
-            id: text(&events, "id")?,
-            time: events.numbers("time")?,
-            mark: text(&events, "mark")?,
+            id: event_columns[0].clone(),
+            time: numbers(&event_columns[1], "event time")?,
+            mark: event_columns[2].clone(),
         },
         ..JointTables::default()
     })
@@ -40,7 +80,19 @@ fn read_tables(subjects: &Path, events: &Path) -> Result<JointTables, String> {
 
 fn fit(args: JointEventsFitArgs) -> CliResult<()> {
     let tables = read_tables(&args.subjects, &args.events)?;
-    let model = fit_joint_event_model(declared_marks(&args.marks)?, &tables).map_err(|e| e.to_string())?;
+    let marks = if args.marks.is_empty() {
+        None
+    } else {
+        let mut pairs = Vec::with_capacity(args.marks.len());
+        for spec in &args.marks {
+            let (name, kind) = spec
+                .split_once(':')
+                .ok_or_else(|| format!("--marks entry {spec:?} is not name:kind"))?;
+            pairs.push((name.trim().to_string(), MarkKind::parse(kind).map_err(|e| e.to_string())?));
+        }
+        Some(pairs)
+    };
+    let model = fit_joint_event_model(marks, &tables).map_err(|e| e.to_string())?;
     model.save(&args.out)?;
     Ok(())
 }
@@ -72,7 +124,20 @@ fn forecast(args: JointEventsForecastArgs) -> CliResult<()> {
         "mark_kinds": model.mark_kinds().iter().map(|k| k.name()).collect::<Vec<_>>(),
         "forecasts": forecasts,
     });
-    write_json(args.out.as_deref(), &summary)?;
+    let text = serde_json::to_string_pretty(&summary)
+        .map_err(|error| format!("serialising the forecasts: {error}"))?;
+    match &args.out {
+        Some(path) => std::fs::write(path, text)
+            .map_err(|error| format!("writing {}: {error}", path.display()))?,
+        None => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.write_all(b"\n"))
+                .map_err(|error| format!("writing the forecasts to stdout: {error}"))?;
+        }
+    }
     Ok(())
 }
 

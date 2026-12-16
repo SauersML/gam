@@ -4,13 +4,10 @@ Each test pins a behaviour that used to be decided in ``gamfit/*.py`` and is
 now decided by one Rust function shared with the CLI and the formula front
 door:
 
-* ``bspline_basis`` / ``duchon_basis`` with no size used a Python ``K = 10``,
-  so ``bspline_basis(x)`` had 14 columns where ``s(x)`` builds 12 (or fewer
-  on sparse data). They now take the formula default from Rust.
 * The multinomial alias set lived in a Python ``set`` literal next to a second
-  copy in Rust, and the Python branch dropped ``fisher_rao_w`` silently. The
-  single Rust predicate now routes every spelling and refuses what the
-  multinomial driver cannot honour.
+  copy in Rust. The single Rust predicate now routes every spelling and refuses
+  what the multinomial driver cannot honour. ``fisher_rao_w``, which the Python
+  branch dropped silently, is refused without a ``response_geometry``.
 * Python computed the classification panel's null prevalence and clipped
   ``predict_proba``; the Rust panel owns the null model and the posterior mean
   is returned as fitted.
@@ -29,55 +26,6 @@ pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
 import gamfit
 from gamfit import _api
 from gamfit._binding import rust_module
-
-
-def _formula_default_open_dim(t: typing.Any) -> int:
-    """``s(x)``'s pilot cubic basis dimension: ``clamp(unique/4, 4, 8) + 4``.
-
-    The formula fit may grow this pilot through its adaptive resolution loop;
-    a bare basis constructor has no fit to refine from and keeps it.
-    """
-    unique = len(np.unique(np.asarray(t, dtype=float)))
-    return min(max(unique // 4, 4), 8) + 4
-
-
-@pytest.mark.parametrize("n", [20, 40, 400])
-def test_bspline_basis_default_has_the_formula_dimension(n: int) -> None:
-    t = np.linspace(0.0, 1.0, n)
-    basis = gamfit.basis.bspline_basis(t)
-    assert basis.shape == (n, _formula_default_open_dim(t))
-    derivative = gamfit.basis.bspline_basis_derivative(t)
-    assert derivative.shape == basis.shape
-
-
-def test_periodic_bspline_basis_default_has_the_cyclic_formula_dimension() -> None:
-    t = np.linspace(0.0, 1.0, 400)
-    # cyclic(x) default: min(internal + degree + 1, 12).
-    assert gamfit.basis.bspline_basis(t, periodic=True).shape == (400, 12)
-    # An explicit K still names K + degree + 1 cyclic controls.
-    assert gamfit.basis.bspline_basis(t, 5, periodic=True).shape == (400, 5 + 3 + 1)
-
-
-def test_duchon_default_centers_are_not_coarser_than_the_default_spline() -> None:
-    t = np.linspace(-1.0, 1.0, 400)
-    centers = _api._resolve_centers(None, t)
-    assert centers.ndim == 1
-    assert len(centers) >= _formula_default_open_dim(t)
-    assert len(_api._resolve_centers(7, t)) == 7
-
-
-def test_duchon_basis_size_without_centers_is_data_dependent() -> None:
-    with pytest.raises(ValueError, match="depends on the data"):
-        gamfit.smooth.Duchon().basis_size
-
-
-def test_python_owns_no_basis_defaults_or_multinomial_entry() -> None:
-    for name in ("_DEFAULT_BASIS_K", "_periodic_uniform_grid"):
-        assert not hasattr(_api, name), name
-    rust = rust_module()
-    for name in ("fit_multinomial_formula_pyfunc", "auto_knots_1d", "auto_centers_1d"):
-        assert not hasattr(rust, name), name
-    assert hasattr(rust, "resolve_basis_locations_1d")
 
 
 @pytest.mark.parametrize(
@@ -123,10 +71,12 @@ def test_every_multinomial_spelling_reaches_the_vector_driver(family: str) -> No
     np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-9)
 
 
-def test_multinomial_refuses_fisher_rao_weights_instead_of_dropping_them() -> None:
+@pytest.mark.parametrize("family", ["softmax", "gaussian"])
+def test_fisher_rao_w_needs_a_response_geometry(family: str) -> None:
     data = _three_class_table()
-    with pytest.raises(Exception, match="fisher_rao_w"):
-        gamfit.fit(data, "y ~ x", family="softmax", fisher_rao_w=np.ones(len(data["x"])))
+    formula = "y ~ x" if family == "softmax" else "x ~ 1"
+    with pytest.raises(gamfit.errors.FormulaError, match="fisher_rao_w needs response_geometry"):
+        gamfit.fit(data, formula, family=family, fisher_rao_w=np.eye(2))
 
 
 def test_multinomial_refuses_warm_start_from() -> None:
@@ -170,7 +120,6 @@ def test_predict_proba_returns_the_posterior_mean_as_fitted() -> None:
     ("entry", "arguments"),
     [
         (gamfit.fit, ({"x": [0.0], "y": [0.0]}, "y ~ x")),
-        (gamfit.fit_array, ([[0.0]], [0.0], "y ~ x0")),
         (gamfit.validate_formula, ({"x": [0.0], "y": [0.0]}, "y ~ x")),
     ],
 )

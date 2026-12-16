@@ -48,13 +48,11 @@ def test_cross_fit_shared_precision_groups_accept_per_model_labels() -> None:
 
     pooled = gamfit.inference.cross_fit_shared_precision_groups(
         {"disease_a": model},
-        {
-            "publication_level": {
-                "shape": 2.0,
-                "rate": 1.0,
-                "labels": {"disease_a": "g"},
-            }
-        },
+        [
+            gamfit.inference.SharedPrecisionGroup(
+                "publication_level", shape=2.0, rate=1.0, labels={"disease_a": "g"}
+            )
+        ],
     )
 
     update = pooled["publication_level"]
@@ -69,7 +67,7 @@ def test_cross_fit_shared_precision_groups_skip_fits_where_group_is_absent() -> 
 
     pooled = gamfit.inference.cross_fit_shared_precision_groups(
         [grouped, ungrouped],
-        [{"name": "g", "shape": 1.5, "rate": 0.25}],
+        [gamfit.inference.SharedPrecisionGroup("g", shape=1.5, rate=0.25)],
     )
 
     assert pooled["g"]["n_fits"] == 1
@@ -80,8 +78,8 @@ def test_cross_fit_shared_precision_groups_reject_bad_hyperpriors() -> None:
     model = gamfit.fit(_table(1.0), "y ~ x + group(g)", family="gaussian")
 
     for group in (
-        {"name": "g", "shape": 0.0, "rate": 1.0},
-        {"name": "g", "shape": 1.0, "rate": -0.1},
+        gamfit.inference.SharedPrecisionGroup("g", shape=0.0, rate=1.0),
+        gamfit.inference.SharedPrecisionGroup("g", shape=1.0, rate=-0.1),
     ):
         try:
             gamfit.inference.cross_fit_shared_precision_groups([model], [group])

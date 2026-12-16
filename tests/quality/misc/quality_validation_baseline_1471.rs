@@ -72,7 +72,10 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions,
+    predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -930,22 +933,25 @@ fn poisson_response_ci_is_calibrated_and_matches_mgcv() {
             .expect("rebuild poisson design at training points");
         let dense = design.design.to_dense();
         let offset = Array1::<f64>::zeros(n);
-        let pred = predict_gam_posterior(
+        let pred = predict_gamwith_uncertainty(
             dense,
+            fit.fit.beta.view(),
             offset.view(),
-            &poisson_log,
+            poisson_log.clone(),
             &fit.fit,
-            Some(&BandRequest {
-                level: nominal,
-                covariance: InferenceCovarianceMode::SmoothingCorrected,
-                observation: false,
-            }),
-            RowTerms::default(),
+            &PredictUncertaintyOptions {
+                confidence_level: nominal,
+                covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
+                includeobservation_interval: false,
+                ..PredictUncertaintyOptions::default()
+            },
         )
-        .expect("gam poisson response-scale uncertainty")
-        .credible
-        .expect("a credible band");
-        gam_cov += covered(&pred.lower.to_vec(), &pred.upper.to_vec(), &mu_true);
+        .expect("gam poisson response-scale uncertainty");
+        gam_cov += covered(
+            &pred.mean_lower.to_vec(),
+            &pred.mean_upper.to_vec(),
+            &mu_true,
+        );
 
         let r = run_r(
             &[Column::new("x", &x), Column::new("y", &y)],

@@ -10,7 +10,9 @@
 //! Before the fix, `model.sample()` drew a plain Gaussian on the raw spline
 //! coefficients with no awareness of the shape inequalities, so ~30% of drawn
 //! curves decreased while the sampler still reported `rhat ≈ 1` /
-//! `converged = true`. Every draw now moves to its nearest point with `A·β ≥ b`.
+//! `converged = true`. The sampler now routes shape constraints (and box
+//! constraints, #1507) through a truncated-Gaussian Gibbs sampler whose every
+//! draw satisfies `A·β ≥ b` by construction.
 //!
 //! The constraint rows `A` are exactly the first-derivative B-spline control
 //! differences, independent of observed covariate locations or an evaluation
@@ -22,7 +24,7 @@
 
 use gam::hmc::NutsConfig;
 use gam::inference::model::{
-    FittedFamily, FittedModel, FittedModelPayload,
+    FittedFamily, FittedModel, FittedModelPayload, ModelKind,
 };
 use gam::sample::sample_saved_model;
 use gam::smooth::{
@@ -81,6 +83,7 @@ fn saved_monotone_model(
 
     let mut payload = FittedModelPayload::new(
         formula.to_string(),
+        ModelKind::Standard,
         FittedFamily::Standard {
             likelihood: LikelihoodSpec::gaussian_identity(),
             link: Some(StandardLink::Identity),

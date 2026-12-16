@@ -12,17 +12,16 @@
 //!
 //! Inequality constraints on the coefficients enter at the third stage. The search and
 //! the dispersion are those of the fit without them, and the reported posterior is a
-//! Gaussian moved to its nearest feasible point ([`crate::constrained_posterior`]). For a
-//! Gaussian response it is the one of that fit. The curvature of any other likelihood
-//! moves with the coefficients, so there it is the one the score and the Hessian give at
-//! the constrained mode. The coefficients are the mean, and the likelihood is read there.
+//! Gaussian conditioned on them ([`crate::constrained_posterior`]). For a Gaussian
+//! response it is the one of that fit. The curvature of any other likelihood moves with
+//! the coefficients, so there it is the one the score and the Hessian give at the
+//! constrained mode. The coefficients are the mean, and the likelihood is read there.
 
 use super::*;
 use crate::estimate::prefit::{
     arm_jeffreys_on_prefit_binomial_separation, reject_prefit_unidentifiable_unpenalized_space,
     reject_prefit_unpenalized_rank_deficiency,
 };
-use crate::model_types::PosteriorCenter;
 use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
 use gam_linalg::utils::inf_norm;
 use gam_problem::rho_posterior::{RhoPosteriorNotComputed, RhoPosteriorOutcome};
@@ -32,7 +31,6 @@ use std::sync::atomic::Ordering;
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
-mod posterior_center;
 mod response_units;
 mod search;
 
@@ -276,10 +274,6 @@ pub(crate) fn optimize_external_design_with_specs(
         })
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
-    let nearest = constraints
-        .as_ref()
-        .map(|constraints| NearestFeasible::to(accepted, constraints))
-        .transpose()?;
     let rows = crate::model_types::weighted_row_count(w);
     // The Gaussian deviance is the weighted residual sum of squares, so both are
     // exactly zero together.
@@ -294,12 +288,16 @@ pub(crate) fn optimize_external_design_with_specs(
     };
 
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
-    let needs_factors = opts.compute_inference || constraints.is_some();
-    let penalized_hessian = if needs_factors {
+    let keeps_geometry = opts.compute_inference || constraints.is_some();
+    let penalized_hessian = if keeps_geometry {
         map_hessian_to_original_basis(accepted)?
     } else {
         Array2::zeros((0, 0))
     };
+    let nearest = constraints
+        .as_ref()
+        .map(|constraints| NearestFeasible::to(accepted, &penalized_hessian, constraints))
+        .transpose()?;
     let (dense, memory) = if opts.compute_inference {
         reserve_inference_memory(p)
     } else {
@@ -330,12 +328,8 @@ pub(crate) fn optimize_external_design_with_specs(
         hessian: &penalized_hessian,
         railed: &railed,
     };
-    let factors = needs_factors
-        .then(|| ModeFactors::at(&fit, y.len(), dense))
-        .transpose()?;
-    // Without inference or constraints no EDF is formed, and `σ̂²` is the
-    // maximum-likelihood `RSS/n`.
-    let edf = factors.as_ref().map_or(0.0, |factors| factors.edf.edf_total);
+    let factors = ModeFactors::at(&fit, y.len(), dense)?;
+    let edf = factors.edf.edf_total;
     // What the constraints take out of the fit is not noise, so a profiled `σ̂²` is
     // that of the fit without them.
     let free_edf = if gaussian && nearest.is_some() {
@@ -349,8 +343,8 @@ pub(crate) fn optimize_external_design_with_specs(
         accepted_deviance,
         rows as f64 - free_edf,
     )?;
-    let constrained_posterior = match (&constraints, &nearest, &factors) {
-        (Some(constraints), Some(nearest), Some(factors)) => {
+    let constrained_posterior = match (&constraints, &nearest) {
+        (Some(constraints), Some(nearest)) => {
             Some(inference::constrained_posterior(
                 accepted,
                 nearest,
@@ -396,26 +390,13 @@ pub(crate) fn optimize_external_design_with_specs(
     let identified_subspace = identified_rank::identified_subspace(&fit, &search.domain)?;
 
     let mut covariance = CoefficientCovariance::default();
-    let mut posterior_center = PosteriorCenter::default();
     let mut rho_posterior =
         RhoPosteriorOutcome::NotComputed(RhoPosteriorNotComputed::InferenceNotRequested);
     let mut rho_posterior_escalation = None;
     let mut inference = None;
-    if let Some(factors) = factors.filter(|_| opts.compute_inference) {
+    if opts.compute_inference {
         covariance =
             CoefficientCovariance::of(&fit, &factors, &dispersion, constrained_posterior.as_ref())?;
-        if constrained_posterior.is_none()
-            && cfg.likelihood.spec.has_curved_mean()
-            && !cfg.firth_bias_reduction
-            && !dispersion.is_zero
-        {
-            posterior_center = posterior_center::posterior_center(
-                &fit,
-                &factors,
-                covariance.conditional.as_ref(),
-                dispersion.covariance_scale,
-            );
-        }
         // The PSIS grade of the plug-in ρ and the tier it escalates to (#938)
         // cost thousands of inner solves, so they run only on request, uncharged
         // to the search (#3010). A draw past a saturated face takes the
@@ -446,6 +427,7 @@ pub(crate) fn optimize_external_design_with_specs(
             edf_total: edf,
             smoothing_correction: covariance.correction,
             smoothing_correction_method: covariance.correction_method,
+            smoothing_correction_first_order: covariance.first_order_correction,
             smoothing_correction_absence: covariance.correction_absence,
             penalized_hessian: penalized_hessian.clone().into(),
             reparam_qs: Some(accepted.reparam_result.qs.clone()),
@@ -462,7 +444,10 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    let likelihood = &accepted.likelihood;
+    // The shape of a blended, SAS or beta-logistic link is fitted too, and the likelihood belongs
+    // to the fitted one.
+    let mut likelihood = accepted.likelihood.clone();
+    likelihood.spec.link = cfg.link_kind.clone();
     // At `σ̂² = 0` there is no normalized density, and the profiled criterion's
     // `½ν·log(D_p/ν)` diverges: the fit declines both, and so does everything
     // that ranks fits by them (#2595).
@@ -506,7 +491,7 @@ pub(crate) fn optimize_external_design_with_specs(
         lambdas,
         // The accepted fit's own family, which carries the fitted `θ`, `φ` or
         // `(σ, ν)` where its kernel reads them (#802, #1608).
-        likelihood_family: likelihood.spec.clone(),
+        likelihood_family: likelihood.spec,
         likelihood_scale: likelihood.scale,
         log_likelihood_normalization,
         log_likelihood,
@@ -521,7 +506,7 @@ pub(crate) fn optimize_external_design_with_specs(
         stable_penalty_term: penalty,
         used_device: accepted.used_device,
         max_abs_eta: inf_norm(eta.iter().copied()),
-        geometry: needs_factors.then(|| FitGeometry {
+        geometry: keeps_geometry.then(|| FitGeometry {
             coefficient_gauge: gam_problem::Gauge::identity(&[beta.len()]),
             penalized_hessian: penalized_hessian.into(),
             constrained_posterior,
@@ -546,7 +531,6 @@ pub(crate) fn optimize_external_design_with_specs(
             // A saved model samples the posterior it was fitted to (#2245).
             firth_bias_reduction: cfg.firth_bias_reduction,
             jeffreys_arming_evidence,
-            posterior_center,
             ..Default::default()
         },
         outer_cost_evals: usize::try_from(

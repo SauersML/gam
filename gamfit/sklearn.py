@@ -7,7 +7,7 @@ import numpy as np
 from scipy.sparse import issparse
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.exceptions import NotFittedError as SklearnNotFittedError
-from sklearn.utils.multiclass import check_classification_targets, type_of_target
+from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     check_array,
     check_consistent_length,
@@ -16,14 +16,15 @@ from sklearn.utils.validation import (
 
 from ._binding import rust_module
 if TYPE_CHECKING:
-    # The stub declares the class; `_exceptions` binds it from the loaded
+    # The stub declares the class; `errors` binds it from the loaded
     # extension module, which mypy reads as a variable and so not as a base.
     from ._rust import NotFittedError
 else:
-    from ._exceptions import NotFittedError
+    from .errors import NotFittedError
 from ._api import fit as fit_model
 from ._api import is_multinomial_family
-from ._model import Model, MultinomialModel
+from ._model import Model
+from ._multinomial import MultinomialModel
 from ._tables import (
     _table_column_views,
     drop_columns,
@@ -234,21 +235,19 @@ class _BaseGAMEstimator(BaseEstimator):
         _require_fitted(self)
         return self.model_.summary()
 
-    def report(self, path: str | None = None, *, data: Any = None) -> str:
+    def report(self, path: str) -> Any:
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "report() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a report() method"
+                "report() needs a model with one response; this one is multinomial"
             )
-        return self.model_.report(path, data=data)
+        return self.model_.report(path)
 
     def check(self, X: Any) -> Any:
         _require_fitted(self)
         if not isinstance(self.model_, Model):
             raise TypeError(
-                "check() is only supported for scalar GAM models; "
-                "response-geometry models do not expose a check() method"
+                "check() needs a model with one response; this one is multinomial"
             )
         return self.model_.check(X)
 

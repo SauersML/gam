@@ -3,17 +3,59 @@
 
 use crate::cli_args::FitEventsArgs;
 use crate::model_build::print_inference_summary;
-use crate::text_table::{TextTable, declared_marks, write_json};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
     CovariateCells, CovariateSegment, Event, EventHistoryCohort, ForecastRequest, FutureSegment,
-    PopulationForecastRequest, ReferenceStrata, SubjectHistory,
+    MarkKind, PopulationForecastRequest, ReferenceStrata, SubjectHistory,
     fit_event_history_formulas, forecast, latent_state, pit_uniform_distance, population_forecast,
     predictive_pit, resolve_mark_vocabulary,
 };
 use ndarray::Array2;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::path::Path;
+
+fn read_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let mut reader = csv::Reader::from_path(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let headers: Vec<String> = reader
+        .headers()
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    let mut rows = Vec::new();
+    for record in reader.records() {
+        let record = record.map_err(|error| format!("{}: {error}", path.display()))?;
+        rows.push(record.iter().map(|v| v.trim().to_string()).collect());
+    }
+    Ok((headers, rows))
+}
+
+fn column<'a>(
+    headers: &[String],
+    rows: &'a [Vec<String>],
+    name: &str,
+    path: &Path,
+) -> Result<Vec<&'a str>, String> {
+    let index = headers
+        .iter()
+        .position(|h| h == name)
+        .ok_or_else(|| format!("{} has no column {name:?}", path.display()))?;
+    rows.iter()
+        .map(|row| {
+            row.get(index)
+                .map(|v| v.as_str())
+                .ok_or_else(|| format!("{}: a row is shorter than its header", path.display()))
+        })
+        .collect()
+}
+
+fn parse_f64(value: &str, what: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .map_err(|_| format!("{what}: {value:?} is not a number"))
+}
 
 fn forecast_json(f: &gam::event_history::Forecast) -> Value {
     json!({
@@ -24,31 +66,31 @@ fn forecast_json(f: &gam::event_history::Forecast) -> Value {
 }
 
 pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
-    let subject_table = TextTable::read(&args.subjects)?;
-    let ids = subject_table.column("id")?;
-    let entries = subject_table.numbers("entry")?;
-    let exits = subject_table.numbers("exit")?;
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    let (subject_headers, subject_rows) = read_csv(&args.subjects)?;
+    let ids = column(&subject_headers, &subject_rows, "id", &args.subjects)?;
+    let entries = column(&subject_headers, &subject_rows, "entry", &args.subjects)?;
+    let exits = column(&subject_headers, &subject_rows, "exit", &args.subjects)?;
+    let mut index: HashMap<String, usize> = HashMap::new();
     let mut subjects: Vec<SubjectHistory> = Vec::with_capacity(ids.len());
-    for (i, &id) in ids.iter().enumerate() {
-        if index.insert(id, i).is_some() {
+    for (i, ((id, entry), exit)) in ids.iter().zip(entries.iter()).zip(exits.iter()).enumerate() {
+        if index.insert((*id).to_string(), i).is_some() {
             return Err(format!(
                 "duplicate subject id {id:?} in {}",
                 args.subjects.display()
             ));
         }
         subjects.push(SubjectHistory {
-            id: id.to_string(),
-            entry: entries[i],
-            exit: exits[i],
+            id: (*id).to_string(),
+            entry: parse_f64(entry, "entry")?,
+            exit: parse_f64(exit, "exit")?,
             events: Vec::new(),
             segments: Vec::new(),
         });
     }
-    let event_table = TextTable::read(&args.events)?;
-    let event_ids = event_table.column("id")?;
-    let event_times = event_table.numbers("time")?;
-    let event_marks = event_table.column("mark")?;
+    let (event_headers, event_rows) = read_csv(&args.events)?;
+    let event_ids = column(&event_headers, &event_rows, "id", &args.events)?;
+    let event_times = column(&event_headers, &event_rows, "time", &args.events)?;
+    let event_marks = column(&event_headers, &event_rows, "mark", &args.events)?;
     // The mark vocabulary: declared with kinds, or the observed marks, all
     // recurrent; the cohort resolver also indexes every event's mark.
     if args.marks.is_empty() && event_marks.is_empty() {
@@ -57,39 +99,59 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
                 .to_string(),
         );
     }
+    let declared = if args.marks.is_empty() {
+        None
+    } else {
+        let mut pairs = Vec::with_capacity(args.marks.len());
+        for spec in &args.marks {
+            let (name, kind) = spec
+                .split_once(':')
+                .ok_or_else(|| format!("--marks entry {spec:?} is not name:kind"))?;
+            pairs.push((name.trim().to_string(), MarkKind::parse(kind).map_err(|e| e.to_string())?));
+        }
+        Some(pairs)
+    };
     let (mark_names, mark_kinds, event_mark_indices) =
-        resolve_mark_vocabulary(declared_marks(&args.marks)?, &event_marks)
-            .map_err(|e| e.to_string())?;
-    for ((id, &time), &mark) in event_ids.iter().zip(&event_times).zip(&event_mark_indices) {
+        resolve_mark_vocabulary(declared, &event_marks).map_err(|e| e.to_string())?;
+    for ((id, time), mark_index) in event_ids
+        .iter()
+        .zip(event_times.iter())
+        .zip(event_mark_indices.iter())
+    {
         let subject = *index
-            .get(id)
+            .get(*id)
             .ok_or_else(|| format!("event subject {id:?} is not in the subjects table"))?;
-        subjects[subject].events.push(Event { time, mark });
+        subjects[subject].events.push(Event {
+            time: parse_f64(time, "event time")?,
+            mark: *mark_index,
+        });
     }
-    let covariate_table = TextTable::read(&args.covariates)?;
-    let cov_ids = covariate_table.column("id")?;
-    let cov_starts = covariate_table.numbers("start")?;
-    let covariate_names: Vec<String> = covariate_table
-        .headers
+    let (cov_headers, cov_rows) = read_csv(&args.covariates)?;
+    let cov_ids = column(&cov_headers, &cov_rows, "id", &args.covariates)?;
+    let cov_starts = column(&cov_headers, &cov_rows, "start", &args.covariates)?;
+    let covariate_names: Vec<String> = cov_headers
         .iter()
         .filter(|h| h.as_str() != "id" && h.as_str() != "start")
         .cloned()
         .collect();
-    let mut table = Array2::<f64>::zeros((cov_ids.len(), covariate_names.len()));
+    let mut table = Array2::<f64>::zeros((cov_rows.len(), covariate_names.len()));
     let mut covariate_levels = Vec::with_capacity(covariate_names.len());
     for (j, name) in covariate_names.iter().enumerate() {
-        let values = covariate_table.column(name)?;
+        let values = column(&cov_headers, &cov_rows, name, &args.covariates)?;
         let (codes, levels) = CovariateCells::from_text(&values).encode();
         for (i, code) in codes.iter().enumerate() {
             table[[i, j]] = *code;
         }
         covariate_levels.push(levels);
     }
-    for (row, (id, &start)) in cov_ids.iter().zip(&cov_starts).enumerate() {
+    for (row, (id, start)) in cov_ids.iter().zip(cov_starts.iter()).enumerate() {
         let subject = *index
-            .get(id)
+            .get(*id)
             .ok_or_else(|| format!("covariate subject {id:?} is not in the subjects table"))?;
-        subjects[subject].segments.push(CovariateSegment { start, row });
+        subjects[subject].segments.push(CovariateSegment {
+            start: parse_f64(start, "segment start")?,
+            row,
+        });
     }
     let mut cohort = EventHistoryCohort {
         mark_names: mark_names.clone(),
@@ -169,7 +231,7 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
                 vec![0usize; cohort.subjects.len()]
             }
             Some(name) => {
-                let values = subject_table.column(name)?;
+                let values = column(&subject_headers, &subject_rows, name, &args.subjects)?;
                 values
                     .iter()
                     .map(|v| {
@@ -446,5 +508,18 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> Result<(), String> {
             summary.insert("forecast_skipped".to_string(), json!(skipped));
         }
     }
-    write_json(args.out.as_deref(), &Value::Object(summary))
+    let text = serde_json::to_string_pretty(&Value::Object(summary))
+        .map_err(|error| format!("serialising the summary: {error}"))?;
+    match &args.out {
+        Some(path) => std::fs::write(path, text)
+            .map_err(|error| format!("writing {}: {error}", path.display())),
+        None => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.write_all(b"\n"))
+                .map_err(|error| format!("writing the summary to stdout: {error}"))
+        }
+    }
 }

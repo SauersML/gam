@@ -90,11 +90,10 @@ gam predict model.gam new.csv --out predictions.csv --conformal --calibration he
 | Option | Meaning |
 | --- | --- |
 | `--uncertainty` | Include uncertainty columns where the model supports them. |
-| `--observation-interval` | With `--uncertainty`: also write `observation_lower` and `observation_upper`, the band of a fresh response. A prior-weighted fit reads its weight column from the new data. |
 | `--level VALUE` | Coverage for uncertainty or conformal intervals; default `0.95`. |
 | `--conformal` | Standard models: replace the posterior band with a distribution-free conformal band. Needs exactly one of `--training-data` or `--calibration`. |
-| `--training-data FILE` | With `--conformal`: the full-conformal set, which refits the model on these labeled rows plus the candidate test row and re-selects its smoothing strength (normally the training table; must include the response column). Gaussian-identity, Bernoulli-logit, Poisson-log, negative-binomial-log and Gamma-log fits without prior weights. Adds a per-row `conformal_certificate` column; see [predictions](predictions.md) for its codes. |
-| `--calibration FILE` | With `--conformal`: the split-conformal band calibrated on this held-out labeled table, which must include the response column; any standard family. A prior-weighted fit reads its weight column from both tables. |
+| `--training-data FILE` | With `--conformal`: the full-conformal set of a Gaussian-identity fit that re-selects its smoothing strength by REML on these labeled rows plus the candidate test row (normally the training table; must include the response column). The saved model keeps only the `p x p` frozen penalty and its smoothing-parameter count, never per-row training data. Adds a per-row `conformal_certificate` column: the finite-sample coverage theorem holds where it is `0` (exact_frozen) or `1` (honest_refit); a negative code is a typed refusal carrying the frozen-smoothing set. |
+| `--calibration FILE` | With `--conformal`: the split-conformal band calibrated on this held-out labeled table, which must include the response column; any standard family. |
 | `--covariance-mode conditional|corrected` | Conditional covariance or smoothing-corrected covariance. Absent, the definition the saved fit publishes (the one `gam summary` prices its standard errors from) is used and labeled; naming one is a requirement that refuses when the fit cannot supply it. |
 | `--id-column COLUMN` | Carry an identifier column into the prediction CSV. |
 | `--offset-column COLUMN`, `--noise-offset-column COLUMN` | Prediction-time offsets matching the fitted model. |
@@ -109,24 +108,12 @@ location-scale models that expose a fitted response-side scale add
 `posterior_mean_standard_error` (posterior SD of the response),
 `posterior_mean_lower`, and `posterior_mean_upper`. Survival predictions write `eta`,
 `survival_prob_plugin` (the plug-in `S(η̂)`), `survival_prob` (the posterior
-mean `E[S(η)]`), and `failure_prob`, all at each row's own exit time. With
-`--uncertainty` they add `eta_std_error` (posterior SD of η), `std_error`
-(posterior SD of `survival_prob`), `mean_lower`, and `mean_upper`. A latent
-survival model predicts the survival of each row's own window; its law spans η
-and the window's baseline and has no single η SD, so it omits `eta_std_error`.
-Multinomial predictions write `prob_<class>`, the posterior mean of each class
-probability. With `--uncertainty` they add `prob_se_<class>`, the interval
-`prob_lower_<class>` and `prob_upper_<class>`, and `prob_decline`, which names why
-a row has no interval and is empty elsewhere.
-
-Competing-risks predictions write `eta_<cause>` and `failure_prob_<cause>` (the
-cumulative incidence) per cause and `overall_survival`; with `--uncertainty`,
-each is followed by its `_std_error`, `_lower` and `_upper`.
-Transformation-normal, Bernoulli marginal-slope and latent binary predictions
-write `linear_predictor`, `mean_plugin` and `mean`; with `--uncertainty` they add
-`eta_std_error` (not latent binary), `std_error`, `mean_lower` and `mean_upper`.
-`Model.predict` returns the same columns in the same order, except that a
-survival model other than the latent ones returns its surfaces over a time grid.
+mean `E[S(η)]`), `failure_prob`, and `risk_score`. With `--uncertainty` they
+add `eta_std_error` (posterior SD of η), `std_error` (posterior SD of
+`survival_prob`), `mean_lower`, and `mean_upper`; the latent-window survival
+table integrates over the joint posterior of η and the window's baseline and
+has no single η SD, so it omits `eta_std_error`. Transformation-normal and
+marginal-slope predictions retain their model-specific schemas.
 
 ## Sample and Generate
 

@@ -11,9 +11,9 @@ the linear optimal-transport map `T = Vb^{-1/2}(Vb^{1/2} V_c Vb^{1/2})^{1/2}
 Vb^{-1/2}` that carries the conditional `Vb` onto the published
 smoothing-corrected `V_c` (`T Vb T = V_c`), so the draws integrate the
 smoothing uncertainty for every family while keeping the exact likelihood's
-shape. `V_c` may be wider or narrower than `Vb` in a given direction (the
-sigma-point cubature correction averages the curvature over `ρ`); the map
-reaches it either way. The Laplace route draws from the covariance the
+shape. `V_c` may be wider or narrower than `Vb` in a given direction (it
+averages the curvature over each smoothing parameter); the map reaches it
+either way. The Laplace route draws from the covariance the
 fit *publishes* — the smoothing-corrected `Vp` whenever the fit carries one —
 so its draw spread agrees with `summary().std_error` and with the default
 `predict(interval=...)` band on the same object. Every draw set reports
@@ -116,9 +116,8 @@ is bit-for-bit identical to the allocating call for the same data, draw count,
 and seed. Both forms are useful for simulation, posterior-predictive checks,
 and calibration probes.
 
-Multinomial models expose the categorical analogue, `posterior_predict`, which
-draws replicate class labels with the probabilities `predict` returns. You can
-feed them into your own posterior-predictive check:
+A multinomial model has `sample_replicates` too. It draws class labels with the
+probabilities that `predict` returns, for your own posterior-predictive check:
 
 ```python
 import numpy as np
@@ -130,7 +129,7 @@ site = np.array(["A", "B", "C"])[np.digitize(x + rng.normal(0, 1, 300), [-1, 1])
 train_df = {"x": x, "site": site}
 
 model = gamfit.fit(train_df, "site ~ s(x)", family="multinomial")
-reps = model.posterior_predict(train_df, n_draws=200, seed=42)
+reps = model.sample_replicates(train_df, n_draws=200, seed=42)
 # shape: (200, n_rows); object array of class labels
 ```
 
@@ -177,7 +176,8 @@ model class, so it is always one of:
 | `"nuts"` | No-U-Turn HMC on the exact posterior | `True` |
 | `"polya-gamma"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior | `True` |
 | `"polya-gamma-jeffreys"` | Polya-Gamma Gibbs on the exact Bernoulli-logit posterior under the Jeffreys prior `det I(β)^½` (a Firth fit): each Gibbs coefficient draw is an independence proposal accepted with probability `min(1, det I(β')^½ / det I(β)^½)`; `acceptance_rate` is reported | `True` |
-| `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, and the draws of a fit under inequality constraints (each moved to its nearest point that satisfies them) | `False` |
+| `"laplace"` | Independent draws from the Gaussian (Laplace) approximation, including the Gaussian-identity closed form, the bounded latent-chart draws, and the transformation-normal rejection draws | `False` |
+| `"truncated-laplace"` | Reflective HMC on the inequality-truncated Gaussian approximation (shape-constrained standard fits); `rhat` / `ess` are measured | `False` |
 
 `is_exact` therefore means "the draws target the model's exact posterior
 rather than a Gaussian approximation of it". A Gaussian-identity standard
@@ -197,8 +197,7 @@ Fields:
 | `seed` | `int` |
 
 `n_warmup` is the warmup the run spent per chain (`0` for independent
-draws), and `n_chains` is always `2`. `posterior.config.to_dict()` returns
-the same fields as a plain dict.
+draws), and `n_chains` is always `2`.
 
 ## PosteriorSamples
 
@@ -214,7 +213,7 @@ Frozen dataclass holding the draws and convergence diagnostics.
 | `rhat` | `float` | Maximum split-Rhat. `1.0` exactly for Laplace draws. |
 | `ess` | `float` | Minimum effective sample size across coefficients. For Laplace draws this is `2 * samples`. |
 | `converged` | `bool` | Sampler convergence flag. Laplace draws set this to `True`; NUTS and Gibbs paths require `rhat < 1.1` and `ess > 100`. |
-| `method` | `str` | `"nuts"`, `"polya-gamma"`, `"polya-gamma-jeffreys"`, or `"laplace"` — the sampler that ran (table above). |
+| `method` | `str` | `"nuts"`, `"polya-gamma"`, `"polya-gamma-jeffreys"`, `"laplace"`, or `"truncated-laplace"` — the sampler that ran (table above). |
 | `acceptance_rate` | `float \| None` | Fraction of Metropolis proposals accepted over the kept draws, for a sampler with an accept/reject step (`"polya-gamma-jeffreys"`); `None` otherwise. |
 | `exact` | `bool` | Whether `method` targets the exact posterior; the value behind `is_exact`. |
 | `covariance_source` | `str` | `"smoothing-corrected"` (standard-GLM NUTS / Pólya-Gamma draws transported onto `V_c`, and Laplace draws from the published `Vp`) or `"conditional"` (the other MCMC routes, and any fit without a smoothing correction). Same vocabulary as `predict()`. |
@@ -259,8 +258,7 @@ model = gamfit.fit(train_df, "y ~ s(x)")
 posterior = model.sample(train_df, samples=200, seed=42)
 
 ci = posterior.interval(level=0.95)        # (n_coeffs, 2)
-summary = posterior.summary(level=0.95)    # Summary object
-print(summary)                             # text repr; HTML in notebooks
+print(posterior.summary(level=0.95))       # mean, std, lower, upper; requires pandas
 ```
 
 `interval` and `summary` reject `level` outside `(0, 1)`.
@@ -300,14 +298,15 @@ bands = posterior.predict(test_df, level=0.95)
 #  "posterior_mean",   "posterior_mean_lower",   "posterior_mean_upper"}
 ```
 
-Each draw takes the place of the fitted coefficients in the model's own
-predictor, so offsets, location-scale, flexible-link, marginal-slope and
-transformation-normal models are predicted as `Model.predict` predicts them. The
-rows are read in blocks: memory does not grow with `n_rows`.
+`predict` builds the saved model's standard design matrix, computes
+`samples @ X.T`, and collapses the resulting link-scale draws to per-row
+mean and quantiles inside Rust. The link-scale columns are keyed
+`linear_predictor*`; no engine-internal `eta` key is exposed.
 
-`predict` raises if the `PosteriorSamples` was loaded from disk without bundled
-model bytes, and for a survival model, whose surfaces and their bands come from
-`Model.predict(..., interval=...)`.
+`predict` raises `RuntimeError` if the `PosteriorSamples` was loaded
+from disk without bundled model bytes. Model classes lacking a
+closed-form design matrix (link-wiggle, survival, others) raise from
+the FFI; use `Model.predict(...)` for those.
 
 ### Full draws
 
@@ -332,6 +331,9 @@ pp.summary(level=0.95)   # same dict as posterior.predict
 `predict_draws` materializes the full `(n_draws, n_rows)` matrix. For
 large prediction sets prefer `posterior.predict(...)`.
 
+The response-scale inverse link supports `identity`, `logit`, `probit`,
+`cloglog`, and `log`; other tags raise a `gamfit.errors.GamfitError`.
+
 ### Trace plots
 
 ```python
@@ -351,6 +353,12 @@ fig = posterior.plot_trace(coefficients=["beta_0", "beta_1"], max_panels=4)
 Each row has two panels: the trace (draws vs iteration index) on the
 left, a marginal density histogram on the right. With `coefficients=None`
 the first `min(max_panels, n_coeffs)` coefficients are plotted.
+
+`posterior.predict(...)` works for models with a closed-form design
+matrix. Model classes that require the full saved-model predict path
+(link-wiggle, survival, Bernoulli marginal-slope, transformation-normal,
+and any model with a custom `predict` pipeline) raise from the FFI;
+use `Model.predict(...)` for those.
 
 ## Convergence
 

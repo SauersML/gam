@@ -36,7 +36,9 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -119,20 +121,21 @@ fn negbin_log_coefficient_se_matches_statsmodels_no_theta_inflation() {
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(n);
-    let pred = predict_gam_posterior(
+    let pred = predict_gamwith_uncertainty(
         dense.clone(),
+        fit.fit.beta.view(),
         offset.view(),
-        &nb_log,
+        nb_log,
         &fit.fit,
-        Some(&BandRequest {
-            level: 0.95,
-            covariance: InferenceCovarianceMode::Conditional,
-            observation: false,
-        }),
-        RowTerms::default(),
+        &PredictUncertaintyOptions {
+            confidence_level: 0.95,
+            covariance_mode: InferenceCovarianceMode::Conditional,
+            includeobservation_interval: false,
+            ..PredictUncertaintyOptions::default()
+        },
     )
     .expect("gam negbin eta-SE prediction");
-    let gam_eta_se = pred.credible.expect("a credible band").eta_standard_error.to_vec();
+    let gam_eta_se = pred.eta_standard_error.to_vec();
     assert_eq!(gam_eta_se.len(), n, "one eta SE per training point");
 
     // ---- statsmodels GLM(NegativeBinomial(alpha=1/theta), log) on the SAME basis ----

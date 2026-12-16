@@ -32,9 +32,14 @@ fn a_bound_beside_a_free_term_fits_at_every_size_of_the_response() {
         let fit = result.fit;
         let geometry = fit.geometry.as_ref().expect("a coefficient geometry");
         let posterior = geometry.constrained_posterior.as_ref().expect("a constrained posterior");
-        for (name, slope) in [("mode", posterior.mode[1]), ("reported slope", fit.beta[1])] {
-            assert!(slope.abs() <= 1e-8 * size, "{rows} rows: the {name} is {slope}, not 0");
-        }
+        let mode = posterior.mode[1];
+        assert!(mode.abs() <= 1e-8 * size, "{rows} rows: the mode is {mode}, not 0");
+        // The mean of what the bound leaves of the posterior lies inside it.
+        assert!(
+            fit.beta[1] > 0.0 && fit.beta[1] < 0.05 * size,
+            "{rows} rows: the reported slope is {}",
+            fit.beta[1]
+        );
         assert!(
             (fit.beta[2] - 0.5 * size).abs() < 0.05 * size,
             "{rows} rows: the free slope is {}, not about {}",

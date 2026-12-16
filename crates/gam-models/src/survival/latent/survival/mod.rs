@@ -49,7 +49,6 @@ use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
 // `value`/`compose_unary`/… now live on the shared `JetField` base (JetScalar: JetField);
 // the concrete `row_jet.base.value()` reads below need it in scope.
 use gam_math::nested_dual::JetField;
-use gam_solve::inference::alo::AloRowGeometry;
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
@@ -5620,6 +5619,13 @@ pub struct LatentBinaryAloRowInput<'a> {
     pub unloaded_mass_exit: f64,
 }
 
+/// Exact NLL row geometry returned by the saved latent-window replay seam.
+pub struct LatentWindowAloRowGeometry {
+    pub nll_score: Array1<f64>,
+    pub observed_hessian: Array2<f64>,
+    pub coordinate_values: Array1<f64>,
+}
+
 fn validate_saved_alo_weight(weight: f64, context: &str) -> Result<(), String> {
     if weight.is_finite() && weight >= 0.0 {
         Ok(())
@@ -5675,7 +5681,7 @@ fn checked_saved_alo_scale_matrix(
 /// applies the row weight and flips only the score to the NLL convention.
 pub fn latent_survival_alo_row_geometry(
     input: LatentSurvivalAloRowInput<'_>,
-) -> Result<AloRowGeometry, String> {
+) -> Result<LatentWindowAloRowGeometry, String> {
     validate_saved_alo_weight(input.prior_weight, "latent-survival ALO")?;
     let mut coordinate_values = vec![
         input.q_entry,
@@ -5694,7 +5700,7 @@ pub fn latent_survival_alo_row_geometry(
     let coordinate_values = Array1::from_vec(coordinate_values);
     let dimension = coordinate_values.len();
     if input.prior_weight == 0.0 {
-        return Ok(AloRowGeometry {
+        return Ok(LatentWindowAloRowGeometry {
             nll_score: Array1::zeros(dimension),
             observed_hessian: Array2::zeros((dimension, dimension)),
             coordinate_values,
@@ -5758,7 +5764,7 @@ pub fn latent_survival_alo_row_geometry(
         input.prior_weight,
         "latent-survival ALO observed Hessian",
     )?;
-    Ok(AloRowGeometry {
+    Ok(LatentWindowAloRowGeometry {
         nll_score,
         observed_hessian,
         coordinate_values,
@@ -5771,12 +5777,12 @@ pub fn latent_survival_alo_row_geometry(
 /// separate downstream ALO covariance channel.
 pub fn latent_binary_alo_row_geometry(
     input: LatentBinaryAloRowInput<'_>,
-) -> Result<AloRowGeometry, String> {
+) -> Result<LatentWindowAloRowGeometry, String> {
     validate_saved_alo_weight(input.prior_weight, "latent-binary ALO")?;
     let coordinate_values = Array1::from_vec(vec![input.q_entry, input.q_exit, input.mu]);
     const DIMENSION: usize = 3;
     if input.prior_weight == 0.0 {
-        return Ok(AloRowGeometry {
+        return Ok(LatentWindowAloRowGeometry {
             nll_score: Array1::zeros(DIMENSION),
             observed_hessian: Array2::zeros((DIMENSION, DIMENSION)),
             coordinate_values,
@@ -5851,7 +5857,7 @@ pub fn latent_binary_alo_row_geometry(
         input.prior_weight,
         "latent-binary ALO observed Hessian",
     )?;
-    Ok(AloRowGeometry {
+    Ok(LatentWindowAloRowGeometry {
         nll_score,
         observed_hessian,
         coordinate_values,

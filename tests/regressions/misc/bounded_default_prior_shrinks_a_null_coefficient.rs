@@ -68,9 +68,15 @@ fn fixture() -> (Vec<f64>, Vec<f64>) {
 }
 
 fn dataset(x: &[f64], y: &[f64]) -> EncodedDataset {
-    let mut csv = String::from("x,y\n");
-    for i in 0..x.len() {
-        csv.push_str(&format!("{:.17e},{:.17e}\n", x[i], y[i]));
+    dataset_of("x,y", &[x, y])
+}
+
+fn dataset_of(names: &str, columns: &[&[f64]]) -> EncodedDataset {
+    let mut csv = format!("{names}\n");
+    for i in 0..columns[0].len() {
+        let row: Vec<String> = columns.iter().map(|column| format!("{:.17e}", column[i])).collect();
+        csv.push_str(&row.join(","));
+        csv.push('\n');
     }
     static FIXTURE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = FIXTURE_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -97,8 +103,12 @@ fn ols_slope(x: &[f64], y: &[f64]) -> f64 {
 }
 
 fn bounded_slope(formula: &str, data: &EncodedDataset) -> f64 {
+    coefficients(formula, data)[1]
+}
+
+fn coefficients(formula: &str, data: &EncodedDataset) -> Vec<f64> {
     match fit_from_formula(formula, data, &FitConfig::default()) {
-        Ok(FitResult::Standard(fit)) => fit.fit.beta[1],
+        Ok(FitResult::Standard(fit)) => fit.fit.beta.to_vec(),
         Ok(_) => panic!("`{formula}` is a Standard GAM fit"),
         Err(error) => panic!("`{formula}` must fit: {error}"),
     }
@@ -156,6 +166,29 @@ fn bounded_shrinkage_prior_centres_at_the_midpoint_when_zero_is_outside_the_box(
     );
 }
 
+/// The fit centred every column and took the means out of the intercept again. Without an
+/// intercept it missed `0.5·mean(x)` here and took it out of the first coefficient, that of `z`.
+/// The slopes have standard errors of 0.024 (`z`) and 0.007 (`x`).
+#[test]
+fn a_bounded_fit_without_an_intercept_finds_both_slopes() {
+    init_parallelism();
+    let noise = standard_normals(N, 0x5EED_2027);
+    let x: Vec<f64> = (0..N).map(|i| 5.0 + i as f64 / N as f64).collect();
+    let z: Vec<f64> = (0..N).map(|i| 1.0 + (37 * i % N) as f64 / N as f64).collect();
+    let y: Vec<f64> = (0..N).map(|i| z[i] + 0.5 * x[i] + 0.1 * noise[i]).collect();
+    let data = dataset_of("x,z,y", &[&x, &z, &y]);
+    for term in ["linear(x)", "bounded(x, min=0, max=2)"] {
+        let formula = format!("y ~ 0 + z + {term}");
+        let slopes = coefficients(&formula, &data);
+        println!("{formula}: {slopes:?}");
+        assert_eq!(slopes.len(), 2, "{formula}: {slopes:?}");
+        assert!(
+            (slopes[0] - 1.0).abs() < 0.12 && (slopes[1] - 0.5).abs() < 0.035,
+            "{formula} has the slopes 1 and 0.5, got {slopes:?}"
+        );
+    }
+}
+
 /// The shrinkage strength is chosen against the residual variance, so the
 /// default fit is equivariant in the units of `y`: rescaling the response and
 /// the box together by `c` rescales the fitted slope by exactly `c`. The
@@ -205,9 +238,11 @@ fn bounded_shrinkage_is_equivariant_in_the_units_of_the_response() {
 ///
 /// Both were the same prior, flat on the box, so there is one spelling,
 /// `prior=uniform` (`none` is refused with a pointer to it), and it is the
-/// box-constrained linear term. Its mode is the constrained MLE, and what it
-/// publishes is the mean of the posterior without the box, moved to the nearest
-/// point of the box. Inside a box that does not bind it is the
+/// box-constrained linear term: flat on the box of the coefficient itself, a
+/// proper posterior because the box is bounded. Its mode is the constrained
+/// MLE, and what it publishes is that truncated posterior's mean (SPEC:
+/// "Posterior mean must always be the default (never MAP)"), which sits
+/// strictly inside the box. Inside a box that does not bind it is the
 /// unconstrained unpenalised fit, the same numbers as `linear(x, min, max,
 /// double_penalty=false)` there too.
 #[test]
@@ -245,8 +280,9 @@ fn bounded_unpenalised_fit_is_the_box_constrained_linear_posterior() {
 
     let reported = bounded.fit.beta[1];
     assert!(
-        (1.0 - 1e-12..3.0).contains(&reported),
-        "the published coefficient must lie in the box; got {reported:.17}"
+        reported > 1.0 && reported < 3.0,
+        "the published coefficient is the truncated posterior's mean, strictly inside the \
+         box; got {reported:.17}"
     );
     assert!(
         reported == linear.fit.beta[1],

@@ -26,7 +26,7 @@
 //!
 //! It is published only under a certificate, and every entry of the certificate is held
 //! to the accuracy the module reports its moments to
-//! ([`super::MOMENT_RELATIVE_TOLERANCE`]). With `e = diag(μ)·w`, `e_i ~ Exp(1)`
+//! ([`super::ORTHANT_MOMENT_RELATIVE_TOLERANCE`]). With `e = diag(μ)·w`, `e_i ~ Exp(1)`
 //! independently and the dropped term is `½eᵀKe`, `K = diag(μ)⁻¹ S diag(μ)⁻¹`.
 //!
 //! * **Overturn tail.** The dropped curvature overturns the multiplier term only where
@@ -55,7 +55,7 @@ use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView2};
 use serde::{Deserialize, Serialize};
 
-use super::MOMENT_RELATIVE_TOLERANCE;
+use super::ORTHANT_MOMENT_RELATIVE_TOLERANCE;
 
 /// The measured evidence a boundary-mode approximation is published under.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -320,7 +320,7 @@ impl BoundaryModeApproximation {
             overturn_tail_mass,
             first_order_moment_bound,
             tangent_shift,
-            tolerance: MOMENT_RELATIVE_TOLERANCE,
+            tolerance: ORTHANT_MOMENT_RELATIVE_TOLERANCE,
         };
         if let Some((name, value)) = certificate
             .measured()

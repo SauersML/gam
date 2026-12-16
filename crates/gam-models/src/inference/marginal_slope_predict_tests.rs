@@ -80,6 +80,7 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
         latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.0,
         baseline_slope: 0.0,
+        covariance: None,
         score_warp_runtime: Some(SavedCompiledFlexBlock {
             kernel: "OldQuadrature".to_string(),
             ..production_runtime.clone()
@@ -87,6 +88,7 @@ fn bernoulli_marginal_slope_predictor_rejects_structurally_invalid_or_unknown_ru
         // existing field-init order (link_deviation_runtime is the next).
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -214,9 +216,11 @@ fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {
         latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.1,
         baseline_slope: -0.2,
+        covariance: None,
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
+        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -286,9 +290,11 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         },
         baseline_marginal: 0.0,
         baseline_slope: 0.0,
+        covariance: None,
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -306,16 +312,16 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
     let (eta, _) = predictor
         .final_eta_and_gradient_from_theta(&input, &predictor.theta(), true)
         .expect("local empirical prediction");
-    let kernels = predictor.anchored_row_kernels(&input).expect("local empirical row kernels");
+    let (chain_eta, eta_q) = predictor
+        .predict_eta_and_time_tangent(&input, &Array1::ones(2), &Array1::zeros(2))
+        .expect("local empirical q tangent");
 
     for (row, grid) in grids.iter().enumerate() {
         let expected_intercept = empirical_intercept(0.2, 0.9, 1.0, &grid.nodes, &grid.weights)
             .expect("expected empirical intercept");
         assert!((eta[row] - expected_intercept).abs() <= 1e-10);
-        let (chain_eta, eta_q, _) =
-            kernels[row].eta_and_partials(0.2, 0.9).expect("local empirical q tangent");
-        assert!((chain_eta - eta[row]).abs() <= 1e-12);
-        assert!(eta_q.is_finite() && eta_q > 0.0);
+        assert!((chain_eta[row] - eta[row]).abs() <= 1e-12);
+        assert!(eta_q[row].is_finite() && eta_q[row] > 0.0);
     }
 }
 
@@ -332,9 +338,11 @@ fn bernoulli_marginal_slope_predictor_rejects_nonprobit_base_link_scale() {
         latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.1,
         baseline_slope: -0.2,
+        covariance: None,
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
+        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -402,20 +410,30 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
         latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.0,
         baseline_slope: 0.0,
+        covariance: None,
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        latent_z_calibration: None,
         latent_conditioning_span: span,
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: Some(calibration.clone()),
     };
+    let input_from = |design: Array2<f64>| PredictInput {
+        design: DesignMatrix::from(design),
+        offset: Array1::<f64>::zeros(3),
+        design_noise: None,
+        offset_noise: None,
+        auxiliary_scalar: None,
+        auxiliary_matrix: None,
+    };
+
     // Bernoulli host: the primary design IS `a(C)`.
     let mut marginal_only = Array2::<f64>::zeros((3, 1));
     marginal_only.column_mut(0).assign(&x);
     let bernoulli = predictor_with(LatentConditioningSpan::PrimaryDesign)
-        .latent_score_map()
-        .apply(&z, &DesignMatrix::from(marginal_only.clone()), "conditioning span")
+        .apply_latent_z_conditional_calibration(&z, &input_from(marginal_only.clone()))
         .expect("bernoulli conditioning span");
 
     // Survival host: the same `a(C)`, behind two leading time columns whose
@@ -426,8 +444,7 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
     q_design.column_mut(1).assign(&array![-9.0, 6.0, 3.0]);
     q_design.column_mut(2).assign(&x);
     let survival = predictor_with(LatentConditioningSpan::PrimaryDesignTail { ncols: 1 })
-        .latent_score_map()
-        .apply(&z, &DesignMatrix::from(q_design.clone()), "conditioning span")
+        .apply_latent_z_conditional_calibration(&z, &input_from(q_design.clone()))
         .expect("survival conditioning span");
 
     for row in 0..3 {
@@ -449,8 +466,7 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
     // Naming the wrong block is refused, not silently mis-conditioned: the
     // calibration's own `basis_ncols` is the cross-check.
     let wrong = predictor_with(LatentConditioningSpan::PrimaryDesign)
-        .latent_score_map()
-        .apply(&z, &DesignMatrix::from(q_design.clone()), "conditioning span")
+        .apply_latent_z_conditional_calibration(&z, &input_from(q_design))
         .expect_err("a 3-column span against a 1-column calibration must be refused");
     assert!(
         wrong.to_string().contains("basis columns"),
@@ -466,8 +482,8 @@ fn conditional_latent_calibration_conditions_on_the_named_design_block() {
 /// although the root was correct to every representable digit (gam#2932). Both
 /// production kernels must accept them: `final_eta_and_gradient_from_theta`,
 /// which `final_eta_from_theta` and the #1049 Laplace-draw path map every draw
-/// through, and `AnchoredRowKernel::eta_and_partials`, which the survival
-/// marginal-slope prediction evaluates. Every row is predicted on its own so that
+/// through, and `predict_eta_and_time_tangent`, which the survival
+/// marginal-slope prediction replays. Every row is predicted on its own so that
 /// every refusal is reported; each accepted root is checked against an
 /// independent bisection of `Σ wᵢ Φ(a + s·b·zᵢ) = μ★` in linear space; and
 /// wherever the fit's own tolerance is attainable the production row must carry
@@ -505,9 +521,11 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
         latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
         baseline_marginal: 0.0,
         baseline_slope: 0.0,
+        covariance: None,
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        latent_z_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
@@ -532,11 +550,10 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
                 .expect("probit link map");
             let target_mu = marginal.mu;
             let production = predictor.final_eta_and_gradient_from_theta(&input, &theta, false);
-            let replay = predictor
-                .anchored_row_kernels(&input)
-                .and_then(|kernels| kernels[0].eta_and_partials(q, b));
+            let replay =
+                predictor.predict_eta_and_time_tangent(&input, &Array1::ones(1), &Array1::zeros(1));
             let (eta, chain_eta) = match (production, replay) {
-                (Ok((eta, _)), Ok((chain_eta, _, _))) => (eta[0], chain_eta),
+                (Ok((eta, _)), Ok((chain_eta, _))) => (eta[0], chain_eta[0]),
                 (production, replay) => {
                     let reason = [production.err(), replay.err()]
                         .into_iter()

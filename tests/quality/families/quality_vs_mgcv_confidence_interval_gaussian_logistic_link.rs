@@ -67,7 +67,9 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
 use ndarray::Array1;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
@@ -125,47 +127,44 @@ fn confidence_intervals_cover_truth_under_logistic_link() {
             };
             let design = build_term_collection_design(ds.values.view(), &fit.resolvedspec)
                 .expect("prediction design");
-            let options = BandRequest {
-                level: 0.95,
-                covariance: InferenceCovarianceMode::SmoothingCorrected,
-                observation: false,
+            let options = PredictUncertaintyOptions {
+                confidence_level: 0.95,
+                covariance_mode: InferenceCovarianceMode::SmoothingCorrected,
+                includeobservation_interval: false,
+                ..PredictUncertaintyOptions::default()
             };
             let offset = Array1::zeros(N);
-            let prediction = predict_gam_posterior(
+            let prediction = predict_gamwith_uncertainty(
                 design.design.clone(),
+                fit.fit.beta.view(),
                 offset.view(),
-                &family,
+                family.clone(),
                 &fit.fit,
-                Some(&options),
-                RowTerms::default(),
+                &options,
             )
-            .expect("production confidence intervals")
-            .credible
-            .expect("a credible band");
+            .expect("production confidence intervals");
             let eta_hits = (0..N)
                 .filter(|&i| prediction.eta_lower[i] <= eta[i] && eta[i] <= prediction.eta_upper[i])
                 .count();
             let mean_hits = (0..N)
                 .filter(|&i| {
-                    prediction.lower[i] <= truth[i] && truth[i] <= prediction.upper[i]
+                    prediction.mean_lower[i] <= truth[i] && truth[i] <= prediction.mean_upper[i]
                 })
                 .count();
             let conditional_se = if replicate == 0 {
                 Some(
-                    predict_gam_posterior(
+                    predict_gamwith_uncertainty(
                         design.design,
+                        fit.fit.beta.view(),
                         offset.view(),
-                        &family,
+                        family.clone(),
                         &fit.fit,
-                        Some(&BandRequest {
-                            covariance: InferenceCovarianceMode::Conditional,
+                        &PredictUncertaintyOptions {
+                            covariance_mode: InferenceCovarianceMode::Conditional,
                             ..options
-                        }),
-                        RowTerms::default(),
+                        },
                     )
                     .expect("conditional confidence intervals")
-                    .credible
-                    .expect("a credible band")
                     .eta_standard_error
                     .to_vec(),
                 )

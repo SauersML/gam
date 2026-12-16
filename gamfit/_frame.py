@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from .errors import FormulaError
+
 
 def library(*arrays: Any) -> str:
     """``"torch"`` or ``"jax"`` if any of the arrays is theirs, otherwise ``"numpy"``."""
@@ -42,7 +44,7 @@ def columns(arrays: tuple[Any, ...]) -> Any:
     parts = _torch_tensors(arrays) if name == "torch" else [module.asarray(a) for a in arrays]
     if any(part.ndim != 1 for part in parts):
         shapes = [tuple(part.shape) for part in parts]
-        raise ValueError(f"each coordinate must be a one-dimensional array, not {shapes}")
+        raise FormulaError(f"each coordinate must be a one-dimensional array, not {shapes}")
     return module.stack(parts, 1)
 
 
@@ -120,10 +122,11 @@ def _jax_call(function: Any, vjp: Any, shape: Any, arrays: tuple[Any, ...]) -> A
             return tuple(np.asarray(array, dtype=dtype) for array in result)
         return np.asarray(result, dtype=dtype)
 
+    struct: Any = jax.ShapeDtypeStruct
     if isinstance(shape, list):
-        spec: Any = tuple(jax.ShapeDtypeStruct(one, dtype) for one in shape)
+        spec: Any = tuple(struct(one, dtype) for one in shape)
     else:
-        spec = jax.ShapeDtypeStruct(shape, dtype)
+        spec = struct(shape, dtype)
 
     @jax.custom_vjp
     def run(*inputs: Any) -> Any:

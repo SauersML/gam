@@ -4,18 +4,18 @@
 
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
 use super::*;
-use crate::constrained_posterior::ConstrainedPosteriorGeometry;
+use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
 use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
-use crate::estimate::reml::eval::SmoothingCorrectionOutcome;
 use crate::estimate::smoothing_correction::{
-    smoothing_correction_gram, unavailable_correction_refuses_fit,
+    averaged_smoothing_correction, eigenpair_residual_bounds, first_order_correction,
+    smoothing_correction_gram,
 };
 use crate::model_types::{
-    FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
-    SmoothingCorrectionMethod,
+    FactorizedSmoothingCorrection, OuterCriterionCertificate, OuterHessianAbsence,
+    SmoothingCorrectionAbsence, SmoothingCorrectionMethod,
 };
 use crate::rho_optimizer::OuterResult;
 use gam_linalg::curvature_resolution::MeasuredHessianError;
@@ -39,7 +39,7 @@ const SMOOTHING_WORKSPACES: usize = 8;
 ///
 /// The whole peak is charged at once: matrices that fit one at a time may not fit
 /// together. Ten can survive into the fit, six are factorization and product
-/// workspaces, and four belong to a constrained covariance assembled as a sum of
+/// workspaces, and four belong to a truncated covariance assembled as a sum of
 /// Grams (#2705, #2724).
 pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservation>) {
     const DENSE_BUNDLE: usize = 10 + 6 + 4 + SMOOTHING_WORKSPACES;
@@ -86,34 +86,57 @@ pub(super) struct AcceptedFit<'a, 'data> {
 }
 
 /// The feasible point nearest to `β − H⁻¹g`, with `g` the penalized score of a fit at its
-/// `β` and `H` its penalized Hessian the metric, and the constraints, in the transformed
-/// basis. It is the mode of a fit that solved under them.
+/// `β` and `H` its penalized Hessian the metric. It is the mode of a fit that solved under
+/// the constraints.
 pub(super) struct NearestFeasible {
+    /// In the conditioned original basis.
     mode: Array1<f64>,
-    constraints: pirls::LinearInequalityConstraints,
+    /// The constraint rows that hold it, each of norm one, in the transformed basis.
+    active: Array2<f64>,
 }
 
 impl NearestFeasible {
+    /// `hessian` is `H` in the conditioned original basis, as the constraints are.
     pub(super) fn to(
         fit: &PirlsResult,
+        hessian: &Array2<f64>,
         constraints: &pirls::LinearInequalityConstraints,
     ) -> Result<Self, EstimationError> {
-        let constraints = pirls::LinearInequalityConstraints::new(
-            constraints.a.dot(&fit.reparam_result.qs),
-            constraints.b.clone(),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        let hessian = fit.stabilizedhessian_transformed.to_dense();
+        let qs = &fit.reparam_result.qs;
+        let units = coefficient_units(fit, hessian);
+        let scaled = Array2::from_shape_fn(hessian.dim(), |(row, column)| {
+            units[row] * hessian[[row, column]] * units[column]
+        });
         let start: &Array1<f64> = fit.beta_transformed.as_ref();
-        let (mode, _) = crate::active_set::solve_quadratic_with_linear_constraints(
-            &hessian,
-            &(hessian.dot(start) - &fit.penalized_gradient_transformed),
-            start,
-            &constraints,
+        let start = qs.dot(start) / &units;
+        let gradient = qs.dot(&fit.penalized_gradient_transformed) * &units;
+        let (mode, rows) = crate::active_set::solve_quadratic_with_linear_constraints(
+            &scaled,
+            &(scaled.dot(&start) - gradient),
+            &start,
+            &pirls::LinearInequalityConstraints::new(&constraints.a * &units, constraints.b.clone())
+                .map_err(EstimationError::InvalidInput)?,
             None,
         )?;
-        Ok(Self { mode, constraints })
+        let mut active = constraints.a.select(Axis(0), &rows).dot(qs);
+        for mut row in active.rows_mut() {
+            let norm = row.dot(&row).sqrt();
+            row /= norm;
+        }
+        Ok(Self { mode: mode * units, active })
     }
+}
+
+/// The change of each coefficient that moves the linear predictor by a root mean square of one,
+/// and at most one. The solver's tolerance is absolute, and the coefficient of a base-pair
+/// position may lie many standard errors from its bound at a distance of 1e-9.
+fn coefficient_units(fit: &PirlsResult, hessian: &Array2<f64>) -> Array1<f64> {
+    let qs = &fit.reparam_result.qs;
+    let penalty = (qs.dot(&fit.reparam_result.s_transformed) * qs).sum_axis(Axis(1));
+    let weight = fit.finalweights.sum();
+    Array1::from_shape_fn(penalty.len(), |j| {
+        ((hessian[[j, j]] - penalty[j]) / weight).max(1.0).sqrt().recip()
+    })
 }
 
 /// The factors of the accepted Hessian and the degrees of freedom read off them.
@@ -162,13 +185,9 @@ impl<'h> ModeFactors<'h> {
             None
         };
         let face = match fit.nearest {
-            Some(nearest) => ActiveFace::at_mode(
-                &nearest.mode,
-                &nearest.constraints,
-                h,
-                joint_root.nrows(),
-                observations,
-            )?,
+            Some(nearest) => crate::active_set::free_basis_of_rows(&nearest.active)?
+                .map(|free| ActiveFace::along(free, h, joint_root.nrows(), observations))
+                .transpose()?,
             None => None,
         };
         let edf = if let Some(face) = &face {
@@ -333,10 +352,10 @@ impl FittedDispersion {
 }
 
 /// The posterior of a fit under inequality constraints: the Gaussian its score and its
-/// Hessian give, moved to its nearest feasible point.
+/// Hessian give, conditioned on them.
 ///
 /// Its moments are taken in the original basis, from one solve a row and no dense
-/// inverse. Where the dispersion is zero, the moved mode is the whole law.
+/// inverse. Where the dispersion is zero, the constrained mode is the whole law.
 pub(super) fn constrained_posterior(
     pirls: &PirlsResult,
     nearest: &NearestFeasible,
@@ -345,7 +364,7 @@ pub(super) fn constrained_posterior(
     constraints: &pirls::LinearInequalityConstraints,
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
     let qs = &pirls.reparam_result.qs;
-    let mode = qs.dot(&nearest.mode);
+    let mode = nearest.mode.clone();
     let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
     let center = if dispersion.is_zero {
         mode.clone()
@@ -359,8 +378,9 @@ pub(super) fn constrained_posterior(
         )?;
         qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
     };
-    ConstrainedPosteriorGeometry::new(constraints.clone(), mode, center, normals)
-        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))
+    let correction = constrained_posterior_correction(normals.view(), &center, constraints)
+        .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
+    Ok(ConstrainedPosteriorGeometry::with_moments(constraints.clone(), mode, center, correction))
 }
 
 /// `Vb·Aᵀ` in the original basis.
@@ -384,7 +404,7 @@ fn constraint_normals(
 pub(super) struct CoefficientCovariance {
     /// `Vb = s·H⁻¹`, or that of the law the constraints leave of it.
     pub(super) conditional: Option<Array2<f64>>,
-    /// `Vp = Vb + J·V_ρ·Jᵀ`, or that of the law the constraints leave of it.
+    /// `Vp = Vb + C`, truncated to the feasible set under constraints.
     pub(super) corrected: Option<Array2<f64>>,
     pub(super) frequentist: Option<Array2<f64>>,
     pub(super) influence: Option<Array2<f64>>,
@@ -393,6 +413,7 @@ pub(super) struct CoefficientCovariance {
     pub(super) standard_errors: Option<Array1<f64>>,
     pub(super) correction: Option<Array2<f64>>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
+    pub(super) first_order_correction: Option<Array2<f64>>,
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
     pub(super) correction_absence: Option<SmoothingCorrectionAbsence>,
     pub(super) rho_covariance: Option<Array2<f64>>,
@@ -411,7 +432,12 @@ impl CoefficientCovariance {
                 covariance.form_conditional(fit, factors, factor, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
-            covariance.form_corrected(posterior.zip(untruncated.as_ref()))?;
+            covariance.average_over_strengths(fit, dispersion, untruncated.as_ref())?;
+            let slope = posterior
+                .map(|law| law.slope_at_mode(fit.hessian, dispersion.covariance_scale))
+                .transpose()
+                .map_err(failed)?;
+            covariance.form_corrected(posterior.zip(untruncated.as_ref()).zip(slope))?;
             return Ok(covariance);
         }
         let workspace = MemoryGovernor::global().try_reserve_dense_f64_copies(
@@ -512,6 +538,9 @@ impl CoefficientCovariance {
         &mut self,
         fit: &AcceptedFit<'_, '_>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
+        if fit.rho.is_empty() {
+            return Ok(None);
+        }
         let outer = fit.outer;
         let certificate = outer.criterion_certificate.as_ref();
         // The correction judges the same ρ-Hessian at the same point as the
@@ -540,7 +569,8 @@ impl CoefficientCovariance {
         .filter_map(|(source, value)| Some(MeasuredHessianError::new(source, value?)))
         .collect();
         let no_gradient = Array1::<f64>::zeros(0);
-        let outcome = fit.state.compute_smoothing_correction_outcome(
+        let correction = first_order_correction(
+            fit.state,
             fit.rho,
             fit.lambdas,
             fit.free,
@@ -549,41 +579,77 @@ impl CoefficientCovariance {
             &measured_error,
             // `∂β̂/∂ρ_k = 0` at a rail, so those axes carry no variance.
             fit.railed,
-        );
-        if let SmoothingCorrectionOutcome::Unavailable { reason, .. } = &outcome {
-            if unavailable_correction_refuses_fit(reason) {
-                crate::bail_invalid_estim!(
-                    "exact smoothing-corrected covariance unavailable: {reason:?}"
-                );
-            }
-            // The criterion declares no ρ-Hessian, so nothing is missing
-            // (gam#3234).
+        )
+        .map_err(|reason| {
+            EstimationError::InvalidInput(format!(
+                "exact smoothing-corrected covariance unavailable: {reason}"
+            ))
+        })?;
+        let Some(correction) = correction else {
+            self.correction_absence = Some(SmoothingCorrectionAbsence::OuterHessianUndeclared {
+                reason: OuterHessianAbsence::NotPublished,
+            });
             return Ok(None);
-        }
-        self.rho_covariance = outcome.rho_covariance().cloned();
-        let (factor, method) = outcome.into_correction_with_method();
-        self.correction_method = method;
-        Ok(factor)
+        };
+        self.rho_covariance = Some(correction.rho_covariance);
+        self.correction_method = Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
+            active_rank: correction.factor.ncols(),
+            rho_dimension: fit.rho.len(),
+        });
+        Ok(Some(correction.factor))
+    }
+
+    /// Exchanges each smoothing parameter's own part of the correction for the average over it
+    /// ([`crate::strength_average`]). `untruncated` is `s·H⁻¹` where constraints truncate `Vb`.
+    /// A fit without noise has no density to average with and keeps the first-order correction.
+    fn average_over_strengths(
+        &mut self,
+        fit: &AcceptedFit<'_, '_>,
+        dispersion: &FittedDispersion,
+        untruncated: Option<&Array2<f64>>,
+    ) -> Result<(), EstimationError> {
+        let (Some(ambient), Some(rho_covariance), false) = (
+            untruncated.or(self.conditional.as_ref()),
+            &self.rho_covariance,
+            dispersion.is_zero,
+        ) else {
+            return Ok(());
+        };
+        let averaged = averaged_smoothing_correction(
+            fit.state,
+            fit.pirls,
+            fit.lambdas,
+            dispersion.covariance_scale,
+            fit.hessian,
+            &(ambient / dispersion.covariance_scale),
+            rho_covariance,
+        )?;
+        self.first_order_correction = self.correction.replace(averaged);
+        self.correction_method = Some(SmoothingCorrectionMethod::AveragedOverStrengths {
+            rho_dimension: fit.rho.len(),
+        });
+        Ok(())
     }
 
     /// `Vp` where `Vb` is a matrix.
     ///
-    /// `J` and `V_ρ` already carry the response's units, so `J·V_ρ·Jᵀ` is on the
-    /// variance scale as `Vb` is and takes no `φ` (#582).
+    /// The correction already carries the response's units, so it is on the variance
+    /// scale as `Vb` is and takes no `φ` (#582).
     ///
-    /// `constrained` is the conditional posterior with its `s·H⁻¹`. Its corrected law moves
-    /// the draws of the Gaussian with covariance `s·H⁻¹ + J·V_ρ·Jᵀ`: the correction does not
-    /// add to what the constraints leave of `Vb`.
+    /// `constrained` is the conditional posterior with its `s·H⁻¹` and the slope at the
+    /// mode. Its corrected law is the Gaussian of covariance `s·H⁻¹ + C` and
+    /// that slope, truncated once: adding the correction to the truncated `Vb` can
+    /// leave a variance negative (#2705).
     fn form_corrected(
         &mut self,
-        constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
+        constrained: Option<((&ConstrainedPosteriorGeometry, &Array2<f64>), Array1<f64>)>,
     ) -> Result<(), EstimationError> {
         let (Some(conditional), Some(correction)) = (&self.conditional, &self.correction) else {
             return Ok(());
         };
-        let corrected = if let Some((posterior, untruncated)) = constrained {
+        let corrected = if let Some(((posterior, untruncated), slope)) = constrained {
             let law = posterior
-                .smoothing_corrected(untruncated, correction)
+                .smoothing_corrected(untruncated, correction, &slope)
                 .and_then(|(ambient, law)| law.covariance(&ambient));
             match law {
                 Ok(covariance) => covariance,
@@ -665,7 +731,8 @@ impl CoefficientCovariance {
                     "smoothing-corrected constrained posterior normal geometry",
                 )?;
                 let widened = qs.dot(&solved) * scale + factor.dot(&factor.t().dot(&normals));
-                Ok(posterior.under(widened.view()))
+                let slope = posterior.slope_at_mode(fit.hessian, scale).map_err(failed)?;
+                Ok(posterior.under(widened.view(), &factor.dot(&factor.t().dot(&slope))))
             })
             .transpose()?
             .transpose();
@@ -738,7 +805,8 @@ pub(crate) fn certificate_curvature_verdict_resolution(
 /// the point ships. Along `v` the matrix predicted a decrease the criterion does
 /// not have, so the matrix is wrong there by at least `|λ_min|`. That is a
 /// MEASURED lower bound on `‖δH‖₂`, the currency the smoothing correction's
-/// definiteness gate spends.
+/// definiteness gate spends. The eigenpair's own residual is added, so that the
+/// value is not below the exact `|λ_min|`.
 ///
 /// `hessian` is the matrix the certificate judged and `invariance` the
 /// criterion's exact invariance at the same ρ. The block is taken by the owners
@@ -767,9 +835,11 @@ pub(crate) fn certificate_contradicted_curvature_error(
     let deflate = invariance.filter(|basis| basis.nrows() == n && basis.ncols() > 0);
     let judged = crate::penalty_invariance::judged_subspace_basis(n, &railed, deflate)?;
     let block = crate::penalty_invariance::compress_to_judged_subspace(hessian, &judged);
-    let (eigenvalues, _) = block.eigh(faer::Side::Lower).ok()?;
-    let lambda_min = eigenvalues
+    let (eigenvalues, vectors) = block.eigh(faer::Side::Lower).ok()?;
+    let residuals = eigenpair_residual_bounds(&block, &eigenvalues, &vectors).ok()?;
+    let (&lambda_min, residual) = eigenvalues
         .iter()
-        .fold(f64::INFINITY, |smallest, value| smallest.min(*value));
-    (lambda_min.is_finite() && lambda_min < 0.0).then_some(-lambda_min)
+        .zip(&residuals)
+        .min_by(|left, right| left.0.total_cmp(right.0))?;
+    (lambda_min < 0.0).then_some(residual - lambda_min)
 }

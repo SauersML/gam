@@ -494,8 +494,8 @@ pub enum EstimationError {
 
     #[error(
         "{context} has no certified smoothing optimum: {reason}. \
-         A fit is only minted from a converged optimization; resume from the \
-         checkpoint by passing `init_rhos` = {rho_checkpoint:?}."
+         A fit is only minted from a converged optimization; resume the search \
+         from the log smoothing parameters {rho_checkpoint:?}."
     )]
     BlockRemlDidNotConverge {
         /// Which block Gaussian REML route refused: block-orthogonal or exact
@@ -504,30 +504,26 @@ pub enum EstimationError {
         /// Why the certified Newton trust region on the scale-profiled
         /// objective returned no stationary point.
         reason: String,
-        /// Last iterate of the smoothing search, resumable through `init_rhos`.
+        /// Last iterate of the smoothing search, where a new one can start.
         rho_checkpoint: Vec<f64>,
     },
 
     #[error(
-        "Beta precision refinement did not converge: after {passes} alternation pass(es) at the \
-         selected smoothing the moment estimate moved from phi={prior_phi:.6e} to \
-         phi={refreshed_phi:.6e} and the mean re-solve at the refreshed precision ended \
-         '{inner_status}' (deviance {deviance:.6e}). The (beta, phi) alternation is only minted at \
-         a fixed point where both the mean and the precision are stationary; a precision that \
-         keeps growing means the response carries no dispersion around the fitted mean at this \
-         smoothing, so no finite beta precision exists to certify."
+        "the estimated scale of the {family} family did not settle: after {passes} pass(es) at the \
+         selected smoothing it moved from {from:.6e} to {to:.6e}, and {reason}. A fit is reported \
+         only where the scale is the estimate at the fitted mean and the mean is stationary at that \
+         scale. A Beta precision or Gamma shape that keeps growing means that the response has no \
+         dispersion around the fitted mean."
     )]
-    BetaPrecisionRefinementDidNotConverge {
-        /// Alternation passes executed, counting the one whose re-solve failed.
+    ScaleDidNotSettle {
+        family: &'static str,
+        /// Times the scale was estimated at a solved mean.
         passes: usize,
-        /// Precision the failed re-solve was warm-started from.
-        prior_phi: f64,
-        /// Precision the failed re-solve was asked to fit at.
-        refreshed_phi: f64,
-        /// Deviance of the last certified mean, at `prior_phi`.
-        deviance: f64,
-        /// Terminal status (or error) of the re-solve at `refreshed_phi`.
-        inner_status: String,
+        /// Scale of the last solved mean.
+        from: f64,
+        /// Scale that failed.
+        to: f64,
+        reason: String,
     },
 
     #[error(
@@ -1254,7 +1250,7 @@ impl EstimationError {
             | Self::PenaltySpectrumIndefinite { .. }
             | Self::ParameterConstraintViolation { .. }
             | Self::BlockRemlDidNotConverge { .. }
-            | Self::BetaPrecisionRefinementDidNotConverge { .. }
+            | Self::ScaleDidNotSettle { .. }
             | Self::PrefitPerfectSeparationDetected { .. }
             | Self::PrefitLinearSeparationDetected { .. }
             | Self::PrefitLatentScoreSeparationDetected { .. }
@@ -1439,7 +1435,7 @@ impl EstimationError {
             Self::PirlsDidNotConverge { .. }
             | Self::FixedLambdaNewtonDidNotConverge { .. }
             | Self::BlockRemlDidNotConverge { .. }
-            | Self::BetaPrecisionRefinementDidNotConverge { .. }
+            | Self::ScaleDidNotSettle { .. }
             | Self::IdentifiedRankNotLocallyConstant { .. }
             | Self::RemlOptimizationFailed(_)
             | Self::TrialPointRefused { .. }
@@ -1534,8 +1530,8 @@ impl EstimationError {
             Self::BlockRemlDidNotConverge { .. } => {
                 "EstimationError::BlockRemlDidNotConverge"
             }
-            Self::BetaPrecisionRefinementDidNotConverge { .. } => {
-                "EstimationError::BetaPrecisionRefinementDidNotConverge"
+            Self::ScaleDidNotSettle { .. } => {
+                "EstimationError::ScaleDidNotSettle"
             }
             Self::PerfectSeparationDetected { .. } => "EstimationError::PerfectSeparationDetected",
             Self::PrefitPerfectSeparationDetected { .. } => {

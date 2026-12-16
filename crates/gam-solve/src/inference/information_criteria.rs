@@ -303,8 +303,10 @@ pub fn information_criteria_from_parts(
 /// Conditional and WPS-corrected AIC of a converged fit at the supplied
 /// normalized log-likelihood.
 ///
-/// The correction is the first-order one on the identified subspace of the outer Hessian
-/// ([`UnifiedFitResult::smoothing_correction`]).
+/// The correction is read from the RETAINED first-order pair
+/// ([`UnifiedFitResult::smoothing_correction_first_order`]), the one the
+/// corrected degrees of freedom are derived for, and not from an average over
+/// the smoothing parameters (#946).
 pub fn information_criteria(
     fit: &UnifiedFitResult,
     log_likelihood: f64,
@@ -342,7 +344,7 @@ pub fn information_criteria(
     // lift from them, so it has a form there even where the Gram has none in the saved
     // coefficients.
     let correction = fit
-        .smoothing_correction()
+        .smoothing_correction_first_order()
         .map(|correction| match fit.geometry.as_ref() {
             Some(geometry) => reduced_covariance(&geometry.coefficient_gauge, correction),
             None => Ok(correction.clone()),

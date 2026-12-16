@@ -4,8 +4,7 @@
 //! the inner-loop Newton solver for a multi-class GAM at fixed smoothing
 //! parameters λ, using the canonical multinomial-logit likelihood
 //! ([`MultinomialLogitLikelihood`]) and the existing dense block-Fisher
-//! assembly in [`gam_solve::pirls::dense_block_xtwx`] /
-//! `gam_solve::pirls::dense_block_xtwy`.
+//! assembly in [`gam_solve::pirls::dense_block_xtwx`].
 //!
 //! # What this module does
 //!
@@ -78,8 +77,7 @@ use crate::fit_orchestration::{
 };
 use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor_levels};
 use crate::model_types::EstimationError;
-use crate::multinomial_posterior::softmax_with_reference;
-use crate::multinomial_reml::MultinomialFamily;
+use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
 use crate::penalized_vector_glm::{
     PenalizedVectorGlmInputs, VectorGlmResume, VectorGlmSolve, fit_penalized_vector_glm,
 };
@@ -730,9 +728,6 @@ pub struct MultinomialFitOutputs {
     /// covariance `(XᵀWX + A(λ)⊗S)⁻¹`. For the Firth-penalized objective it is
     /// `(I(β̂) + A(λ)⊗S)⁻¹`, the inverse of the scoring matrix that objective's
     /// Newton iteration uses; it leaves out the curvature of the Jeffreys term.
-    /// The logistic-normal moment integrator
-    /// (`crate::multinomial_posterior::integrate_multinomial_design_moments`)
-    /// contracts it on the fixed-λ inner-solve path.
     pub coefficient_covariance: Array2<f64>,
 }
 
@@ -2392,6 +2387,65 @@ impl MultinomialSavedModel {
         Array2::from_shape_vec((d, d), flat.clone()).ok()
     }
 
+    /// Default posterior-mean class probabilities `E[softmax(η)]`, as the ratio of
+    /// Laplace normalising constants `multinomial_predictive` computes. It neither
+    /// evaluates softmax at the coefficient mode nor integrates it over the
+    /// Gaussian `N(β̂, H⁻¹)`, which that module shows is not an approximation of
+    /// this estimand on a separated fit.
+    pub(crate) fn predict_probabilities(
+        &self,
+        x_new: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, EstimationError> {
+        // Second moments cost `K(K+1)/2` extra augmented solves per row and
+        // nothing here reads them, so the mean-only caller does not pay for
+        // them.
+        self.predictive_moments(x_new, false)
+            .map(|moments| moments.class_mean)
+    }
+
+    /// Posterior-mean class probabilities and integrated marginal standard
+    /// deviations at fresh design rows, under the covariance definition this
+    /// model can support — [`Self::predict_probabilities_with_se_in_mode`] with
+    /// `SmoothingCorrected` when the correction is present and `Conditional`
+    /// when it is not.
+    ///
+    /// The DEFAULT is the corrected definition, matching
+    /// `PredictUncertaintyOptions::default()` for every other family
+    /// (`gam-predict`), because `λ̂` is an estimate and a band that conditions on
+    /// it being exact is answering a narrower question than the caller asked.
+    pub fn predict_probabilities_with_se(
+        &self,
+        x_new: ArrayView2<'_, f64>,
+    ) -> Result<(Array2<f64>, Vec<Result<Array1<f64>, MultinomialSpreadDecline>>), EstimationError>
+    {
+        let (mean, standard_error, _) = self.predict_probabilities_with_se_and_source(x_new)?;
+        Ok((mean, standard_error))
+    }
+
+    /// The same pair, plus the covariance definition it was actually built
+    /// from. A caller that cannot tell a conditional band from an unconditional
+    /// one cannot reason about the interval it was handed, so the provenance is
+    /// returned rather than inferred.
+    pub fn predict_probabilities_with_se_and_source(
+        &self,
+        x_new: ArrayView2<'_, f64>,
+    ) -> Result<
+        (
+            Array2<f64>,
+            Vec<Result<Array1<f64>, MultinomialSpreadDecline>>,
+            InferenceCovarianceMode,
+        ),
+        EstimationError,
+    > {
+        let source = if self.smoothing_correction_flat.is_some() {
+            InferenceCovarianceMode::SmoothingCorrected
+        } else {
+            InferenceCovarianceMode::Conditional
+        };
+        let (mean, standard_error) = self.predict_probabilities_with_se_in_mode(x_new, source)?;
+        Ok((mean, standard_error, source))
+    }
+
     /// Posterior-mean class probabilities and their marginal standard
     /// deviations under an explicitly named covariance definition.
     ///
@@ -2536,6 +2590,7 @@ impl MultinomialSavedModel {
         let mut gram = Array2::<f64>::zeros((m, m));
         // `C x_b` for each active block `b`, reused across `a` and across classes.
         let mut correction_times_x = Array2::<f64>::zeros((m, d));
+        let mut probabilities = vec![0.0_f64; k];
         for row in 0..rows {
             let x = x_new.row(row);
             for b in 0..m {
@@ -2559,7 +2614,7 @@ impl MultinomialSavedModel {
             let eta: Vec<f64> = (0..m)
                 .map(|a| (0..p).map(|i| x[i] * coefficients[[i, a]]).sum::<f64>())
                 .collect();
-            let probabilities = softmax_with_reference(&eta)?;
+            multinomial_logit_probabilities_into(&eta, &mut probabilities);
             for class in 0..k {
                 let jacobian: Vec<f64> = (0..m)
                     .map(|a| {
@@ -2735,6 +2790,9 @@ impl MultinomialSavedModel {
                     weighted_gram: information,
                     coeff_range,
                     structural_penalties,
+                    // The saved model does not record which spans are random effects,
+                    // so a term one of them spans is refused, not misjudged.
+                    random_effects: &[],
                     scale: ScoreTestScale::Known { covariance_scale: 1.0 },
                 },
                 working_score,
@@ -2801,6 +2859,47 @@ impl MultinomialSavedModel {
                     &joint_structural,
                 ),
             });
+        }
+        Ok(out)
+    }
+
+    /// Draw `n_draws` posterior-predictive replicate class assignments at fresh
+    /// rows (#1101). Each draw independently samples every row's class from
+    /// `Categorical(p_row)` with `p = E[softmax(eta) | data]`, so coefficient
+    /// uncertainty is integrated before adding categorical observation noise.
+    /// The returned `(n_draws, N)` matrix holds class
+    /// INDICES `0..K`, aligned to [`Self::class_levels`]. The draw stream is a
+    /// `StdRng` seeded by `seed`, so `(x_new, n_draws, seed)` reproduce
+    /// bit-identically — the engine for posterior-predictive checks and
+    /// simulation-based calibration. `x_new` must have `self.p_per_class`
+    /// columns (built from the same `resolved_termspec` as fit time).
+    pub fn sample_replicate_classes(
+        &self,
+        x_new: ArrayView2<'_, f64>,
+        n_draws: usize,
+        seed: u64,
+    ) -> Result<Array2<u32>, EstimationError> {
+        use rand::{RngExt, SeedableRng};
+        let probs = self.predict_probabilities(x_new)?;
+        let n = probs.nrows();
+        let k = probs.ncols();
+        let mut out = Array2::<u32>::zeros((n_draws, n));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        for d in 0..n_draws {
+            for row in 0..n {
+                let u: f64 = rng.random::<f64>();
+                // Inverse-CDF categorical draw over the K simplex weights.
+                let mut acc = 0.0_f64;
+                let mut chosen = k - 1; // numerical fallback = reference class
+                for c in 0..k {
+                    acc += probs[[row, c]];
+                    if u < acc {
+                        chosen = c;
+                        break;
+                    }
+                }
+                out[[d, row]] = chosen as u32;
+            }
         }
         Ok(out)
     }
@@ -2941,8 +3040,10 @@ fn format_g(value: f64, significant: usize) -> String {
     }
 }
 
-/// On-disk `model_class` discriminator for a persisted multinomial model.
-const MULTINOMIAL_MODEL_CLASS: &str = "multinomial";
+/// On-disk `model_class` discriminator for a persisted multinomial model. Kept
+/// as a single constant so every producer / consumer of the envelope agrees on
+/// the tag without a scattered string literal.
+pub const MULTINOMIAL_MODEL_CLASS: &str = "multinomial";
 /// Exact multinomial persistence schema. Version 2 requires the canonical
 /// per-component lambda labels and training-table provenance; version 3 adds
 /// each smooth term's structural penalties, which the score test of
@@ -2966,16 +3067,6 @@ pub struct MultinomialModelEnvelope {
     pub model_class: String,
     pub format_version: u32,
     pub saved: MultinomialSavedModel,
-}
-
-/// Whether `bytes` are a saved multinomial model, by the document's class tag.
-pub fn is_saved_multinomial(bytes: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct Tag {
-        model_class: Option<String>,
-    }
-    serde_json::from_slice::<Tag>(bytes)
-        .is_ok_and(|tag| tag.model_class.as_deref() == Some(MULTINOMIAL_MODEL_CLASS))
 }
 
 impl MultinomialModelEnvelope {
@@ -3196,6 +3287,8 @@ fn build_formula_design_for_multinomial(
              fixed and has no deviation to fit"
         );
     }
+    crate::fit_orchestration::check_smooths(&parsed, config)
+        .map_err(|err| EstimationError::InvalidInput(String::from(err)))?;
     let col_map = data.column_map();
     let y_col = resolve_role_col(&col_map, &parsed.response, "response")
         .map_err(|err| EstimationError::InvalidInput(format!("multinomial fit: {err}")))?;
@@ -3207,7 +3300,7 @@ fn build_formula_design_for_multinomial(
         &col_map,
         &mut inference_notes,
         config.scale_dimensions,
-        config.smooth_overrides.as_ref(),
+        &config.smooths,
         None,
     )
     .map_err(|err| {
@@ -3386,7 +3479,7 @@ fn resolve_multinomial_row_weights(
 /// The categorical response column is recognised via the dataset schema
 /// (`ColumnKindTag::Categorical`); reference class = last level. Returns a
 /// [`MultinomialSavedModel`] that can be serialised to bytes for the Python
-/// wrapper or used in-process for prediction.
+/// wrapper or used in-process for `predict_probabilities`.
 /// Everything [`fit_penalized_multinomial_formula`] constructs BEFORE the REML
 /// solve: the family (unbiased criterion, Jeffreys disarmed), the per-class
 /// block specs with seeded `initial_log_lambdas`, the calibrated solver
@@ -4631,17 +4724,17 @@ pub fn fit_penalized_multinomial_formula(
     })
 }
 
-/// Visits the predict-time design of `data` in blocks of rows, so a long table holds one block of
-/// it at a time. Every multinomial predict path reads its rows here.
-///
-/// Columns are matched **by name** and factor levels **by label**, so the predict frame need not
-/// reproduce the training column order, carry the response column, or hold every training level. A
-/// level the fit has not seen is refused, except in a `group()` term, where it has no deviation.
-fn for_each_predict_design_block(
+/// Replay the saved termspec to build the predict-time dense design `X` on a
+/// fresh dataset. Columns are matched **by name** and factor levels **by label**,
+/// so the predict frame need not reproduce the training column order, carry the
+/// response column, or hold every training level. A level the fit has not seen is
+/// refused, except in a `group()` term, where it has no deviation.
+/// Shared by every multinomial predict path (probabilities, SE bands, and the
+/// posterior-predictive replicate draws).
+fn build_multinomial_predict_design(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
-    mut visit: impl FnMut(std::ops::Range<usize>, ArrayView2<'_, f64>) -> Result<(), EstimationError>,
-) -> Result<(), EstimationError> {
+) -> Result<Array2<f64>, EstimationError> {
     // Only the columns a term reads are taken and encoded: the response and any
     // other column of the new table may be absent or hold anything (issue #803).
     let schema = &model.training_schema;
@@ -4694,40 +4787,29 @@ fn for_each_predict_design_block(
     {
         return Err(refuse(unseen));
     }
-    let rows = frame.values.nrows();
-    let block_rows = gam_runtime::resource::prediction_chunk_rows(
-        model.p_per_class * model.n_active_classes,
-        model.n_active_classes,
-        rows,
-    );
-    for start in (0..rows).step_by(block_rows) {
-        let block = start..(start + block_rows).min(rows);
-        let values = frame.values.slice(ndarray::s![block.clone(), ..]);
-        let design = build_term_collection_design(values, &realigned).map_err(|err| {
-            EstimationError::InvalidInput(format!(
-                "multinomial predict: rebuild design from saved termspec: {err}"
-            ))
-        })?;
-        if design.affine_offset.iter().any(|value| *value != 0.0) {
-            crate::bail_invalid_estim!(
-                "multinomial predict does not support non-zero smooth anchors: the saved \
-                 reference-coded softmax has no per-class affine offset channel"
-            );
-        }
-        let x_dense = design
-            .design
-            .try_to_dense_by_chunks("multinomial predict design")
-            .map_err(EstimationError::InvalidInput)?;
-        if x_dense.ncols() != model.p_per_class {
-            crate::bail_invalid_estim!(
-                "multinomial predict: predict design has {} cols, saved model expects {}",
-                x_dense.ncols(),
-                model.p_per_class
-            );
-        }
-        visit(block, x_dense.view())?;
+    let design = build_term_collection_design(frame.values.view(), &realigned).map_err(|err| {
+        EstimationError::InvalidInput(format!(
+            "multinomial predict: rebuild design from saved termspec: {err}"
+        ))
+    })?;
+    if design.affine_offset.iter().any(|value| *value != 0.0) {
+        crate::bail_invalid_estim!(
+            "multinomial predict does not support non-zero smooth anchors: the saved \
+             reference-coded softmax has no per-class affine offset channel"
+        );
     }
-    Ok(())
+    let x_dense = design
+        .design
+        .try_to_dense_by_chunks("multinomial predict design")
+        .map_err(EstimationError::InvalidInput)?;
+    if x_dense.ncols() != model.p_per_class {
+        crate::bail_invalid_estim!(
+            "multinomial predict: predict design has {} cols, saved model expects {}",
+            x_dense.ncols(),
+            model.p_per_class
+        );
+    }
+    Ok(x_dense)
 }
 
 /// Replay the saved termspec to build the predict-time design on a fresh
@@ -4746,20 +4828,17 @@ pub fn predict_multinomial_formula(
     data: &EncodedDataset,
 ) -> Result<Array2<f64>, EstimationError> {
     model.validate()?;
-    let mut mean = Array2::<f64>::zeros((data.values.nrows(), model.class_levels.len()));
-    for_each_predict_design_block(model, data, |block, design| {
-        // The mean alone skips the `K(K+1)/2` augmented solves per row of the second moments.
-        let moments = model.predictive_moments(design, false)?;
-        mean.slice_mut(ndarray::s![block, ..]).assign(&moments.class_mean);
-        Ok(())
-    })?;
-    Ok(mean)
+    let x_dense = build_multinomial_predict_design(model, data)?;
+    model.predict_probabilities(x_dense.view())
 }
 
-/// Draw `n_draws` posterior-predictive class assignments for every row of `data` (#1101): each from
-/// `Categorical(E[softmax(η) | data])`, so coefficient uncertainty is integrated before the
-/// categorical noise is added. Returns an `(n_draws, N)` matrix of indices into
-/// `model.class_levels`, deterministic in `seed`.
+/// Draw `n_draws` posterior-predictive replicate class-label assignments for a
+/// saved multinomial model on fresh data (#1101). Rebuilds the predict design
+/// exactly as [`predict_multinomial_formula`], then samples each row's class
+/// from `Categorical(E[softmax(η) | data])` (see
+/// [`MultinomialSavedModel::sample_replicate_classes`]). Returns an
+/// `(n_draws, N)` matrix of class INDICES `0..K` aligned to `model.class_levels`,
+/// deterministic in `seed`.
 pub fn posterior_predict_multinomial_formula(
     model: &MultinomialSavedModel,
     data: &EncodedDataset,
@@ -4767,26 +4846,25 @@ pub fn posterior_predict_multinomial_formula(
     seed: u64,
 ) -> Result<Array2<u32>, EstimationError> {
     if n_draws == 0 {
-        crate::bail_invalid_estim!("multinomial posterior_predict: n_draws must be >= 1");
+        crate::bail_invalid_estim!("multinomial replicates: n_draws must be >= 1");
     }
-    use rand::{RngExt, SeedableRng};
-    let probabilities = predict_multinomial_formula(model, data)?;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let mut draws = Array2::<u32>::zeros((n_draws, probabilities.nrows()));
-    for mut draw in draws.rows_mut() {
-        for (chosen, row) in draw.iter_mut().zip(probabilities.rows()) {
-            // The first class whose cumulative probability passes the draw; the reference class
-            // takes what rounding leaves over.
-            let uniform: f64 = rng.random();
-            let mut cumulative = 0.0;
-            let passed = row.iter().position(|&probability| {
-                cumulative += probability;
-                uniform < cumulative
-            });
-            *chosen = passed.unwrap_or(row.len() - 1) as u32;
-        }
-    }
-    Ok(draws)
+    model.validate()?;
+    let x_dense = build_multinomial_predict_design(model, data)?;
+    model.sample_replicate_classes(x_dense.view(), n_draws, seed)
+}
+
+/// Predict posterior-mean class probabilities and integrated marginal
+/// standard deviations for a saved multinomial model on fresh data, under the
+/// best covariance definition the model can support (see
+/// [`MultinomialSavedModel::predict_probabilities_with_se`]). Each row's standard
+/// errors are `Ok`, or `Err` carrying why that row has none (#1082).
+pub fn predict_multinomial_formula_with_se(
+    model: &MultinomialSavedModel,
+    data: &EncodedDataset,
+) -> Result<(Array2<f64>, Vec<Result<Array1<f64>, MultinomialSpreadDecline>>), EstimationError> {
+    model.validate()?;
+    let x_dense = build_multinomial_predict_design(model, data)?;
+    model.predict_probabilities_with_se(x_dense.view())
 }
 
 /// Why one prediction row has no publishable posterior standard deviation (#1082).
@@ -4856,7 +4934,8 @@ pub struct MultinomialPredictionIntervals {
     pub mean_upper: Array2<f64>,
     pub level: f64,
     /// Exactly which posterior covariance definition the spread — and therefore
-    /// the band — was built from; see
+    /// the band — was built from. The multinomial's counterpart of
+    /// `PredictUncertaintyResult::covariance_source`; see
     /// [`MultinomialSavedModel::predict_probabilities_with_se_in_mode`].
     pub covariance_source: InferenceCovarianceMode,
     /// Per-row `|Σ_c E[p_c(x)] − 1|` before renormalisation, the predictive's
@@ -4869,10 +4948,9 @@ pub struct MultinomialPredictionIntervals {
     pub declined: Vec<Option<MultinomialIntervalDecline>>,
 }
 
-/// Build a central posterior interval around the integrated logistic-normal
-/// posterior mean class probability. Both centre and spread come from the same
-/// deterministic posterior integral; no plug-in/delta quantity enters the
-/// centre.
+/// Build a central posterior interval around the posterior mean class
+/// probability. Centre and spread come from the same posterior
+/// ([`crate::multinomial_predictive`]); no plug-in quantity enters the centre.
 ///
 /// # The band is built on the log-odds scale, not on the probability scale
 ///
@@ -4921,49 +4999,49 @@ pub fn predict_multinomial_formula_with_intervals_in_mode(
         );
     }
     model.validate()?;
+    let x_dense = build_multinomial_predict_design(model, data)?;
+    let spread = model.predictive_spread_in_mode(x_dense.view(), covariance_source)?;
     let z = gam_math::probability::standard_normal_quantile(0.5 + 0.5 * level)
         .map_err(EstimationError::InvalidInput)?;
     // A `(1 − α)` interval cannot be certified on a row whose missing predictive
     // mass exceeds `α`; that row declines alone, and every other row publishes.
     let alpha = 1.0 - level;
-    let rows = data.values.nrows();
-    let unpublished = Array2::<f64>::from_elem((rows, model.class_levels.len()), f64::NAN);
-    let mut out = MultinomialPredictionIntervals {
-        mean: unpublished.clone(),
-        standard_error: unpublished.clone(),
-        mean_lower: unpublished.clone(),
-        mean_upper: unpublished,
-        level,
-        covariance_source,
-        mass_defect: Array1::zeros(rows),
-        declined: Vec::with_capacity(rows),
-    };
-    for_each_predict_design_block(model, data, |block, design| {
-        let spread = model.predictive_spread_in_mode(design, covariance_source)?;
-        out.mean.slice_mut(ndarray::s![block.clone(), ..]).assign(&spread.mean);
-        out.mass_defect.slice_mut(ndarray::s![block.clone()]).assign(&spread.mass_defect);
-        for (row, deviations) in block.zip(&spread.standard_error) {
-            let mass_defect = out.mass_defect[row];
-            out.declined.push(match deviations {
-                Err(decline) => Some(MultinomialIntervalDecline::SpreadDeclined(*decline)),
-                Ok(_) if mass_defect > alpha => {
+    let (rows, k) = spread.mean.dim();
+    let mut standard_error = Array2::<f64>::from_elem((rows, k), f64::NAN);
+    let mut mean_lower = Array2::<f64>::from_elem((rows, k), f64::NAN);
+    let mut mean_upper = Array2::<f64>::from_elem((rows, k), f64::NAN);
+    let mut declined = Vec::with_capacity(rows);
+    for (row, spread_row) in spread.standard_error.iter().enumerate() {
+        let mass_defect = spread.mass_defect[row];
+        let decline = match spread_row {
+            Err(spread_decline) => Some(MultinomialIntervalDecline::SpreadDeclined(*spread_decline)),
+            Ok(deviation) => {
+                if mass_defect > alpha {
                     Some(MultinomialIntervalDecline::MassDefectExceedsAlpha { mass_defect, alpha })
-                }
-                Ok(deviations) => {
-                    for (class, &deviation) in deviations.iter().enumerate() {
+                } else {
+                    for class in 0..k {
+                        standard_error[[row, class]] = deviation[class];
                         let (lower, upper) =
-                            log_odds_interval(out.mean[[row, class]], deviation, z);
-                        out.standard_error[[row, class]] = deviation;
-                        out.mean_lower[[row, class]] = lower;
-                        out.mean_upper[[row, class]] = upper;
+                            log_odds_interval(spread.mean[[row, class]], deviation[class], z);
+                        mean_lower[[row, class]] = lower;
+                        mean_upper[[row, class]] = upper;
                     }
                     None
                 }
-            });
-        }
-        Ok(())
-    })?;
-    Ok(out)
+            }
+        };
+        declined.push(decline);
+    }
+    Ok(MultinomialPredictionIntervals {
+        mean: spread.mean,
+        standard_error,
+        mean_lower,
+        mean_upper,
+        level,
+        covariance_source,
+        mass_defect: spread.mass_defect,
+        declined,
+    })
 }
 
 /// `expit(logit(m) ± z·sd/(m(1−m)))`, the monotone-transform central interval
@@ -5702,20 +5780,11 @@ mod fisher_override_tests {
         assert!(differs, "scaled curvature must change the first step");
     }
 
-    /// #1101 regression: the fixed-λ inner solve now surfaces the joint Laplace
-    /// coefficient covariance `H⁻¹`, and the multinomial predictor derives
-    /// finite delta-method per-class probability standard errors from it. Before
-    /// this change `MultinomialFitOutputs` carried NO covariance at all, so the
-    /// covariance-dimension / predictor assertions below could not even compile
-    /// (fail-before). Asserts, with un-weakened bounds:
-    ///   1. covariance is `(P·(K−1))²`, all-finite, symmetric, and PSD (every
-    ///      diagonal ≥ 0 and `vᵀΣv ≥ 0` on probe vectors);
-    ///   2. the delta-method per-class probability SEs are finite and within
-    ///      `[0, 1]` (a probability SE can never exceed the unit interval);
-    ///   3. predicted probabilities are finite, in `[0, 1]`, and each row sums
-    ///      to 1 (simplex).
+    /// #1101: the fixed-λ fit publishes the joint Laplace coefficient covariance
+    /// `H⁻¹`. It is `(P·(K−1))²`, all-finite, symmetric, and PSD (every diagonal
+    /// ≥ 0 and `vᵀΣv ≥ 0` on probe vectors).
     #[test]
-    fn covariance_and_delta_method_se_are_finite_and_wellformed_1101() {
+    fn coefficient_covariance_is_finite_symmetric_and_psd_1101() {
         let (design, y, penalty, lambdas) = toy();
         let p = design.ncols();
         let k = y.ncols();
@@ -5734,7 +5803,6 @@ mod fisher_override_tests {
             resume_from: None,
         })
         .expect("fit must succeed");
-        // (1) Covariance shape, finiteness, symmetry.
         let cov = &fit.coefficient_covariance;
         assert_eq!(
             cov.dim(),
@@ -5779,44 +5847,6 @@ mod fisher_override_tests {
                 }
             }
             assert!(q >= -1e-9, "covariance must be PSD: vᵀΣv = {q:.3e} < 0");
-        }
-
-        // (2) & (3) Delta-method SEs and simplex probabilities on the training
-        // design (any P-column matrix in the fitted basis works).
-        let moments = crate::multinomial_posterior::integrate_multinomial_design_moments(
-            fit.coefficients_active.view(),
-            fit.coefficient_covariance.view(),
-            design.view(),
-            &crate::multinomial_posterior::MultinomialPosteriorIntegrationControl::default(),
-        )
-        .expect("logistic-normal softmax moments must succeed");
-        let (probs, prob_se) = (moments.class_mean, moments.class_standard_deviation);
-        let n = design.nrows();
-        assert_eq!(probs.dim(), (n, k));
-        assert_eq!(prob_se.dim(), (n, k));
-        for row in 0..n {
-            let mut rowsum = 0.0_f64;
-            for c in 0..k {
-                let pc = probs[[row, c]];
-                assert!(
-                    pc.is_finite() && (0.0..=1.0).contains(&pc),
-                    "prob[{row},{c}]={pc}"
-                );
-                rowsum += pc;
-                let se = prob_se[[row, c]];
-                assert!(
-                    se.is_finite(),
-                    "prob_se[{row},{c}] must be finite (got {se})"
-                );
-                assert!(
-                    (0.0..=1.0).contains(&se),
-                    "prob_se[{row},{c}] must be in [0,1] (got {se})"
-                );
-            }
-            assert!(
-                (rowsum - 1.0).abs() < 1e-9,
-                "row {row} probabilities must sum to 1 (got {rowsum})"
-            );
         }
     }
 }

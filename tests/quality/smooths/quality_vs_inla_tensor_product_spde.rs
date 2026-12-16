@@ -56,7 +56,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{RowTerms, predict_gam_posterior};
+use gam_predict::{PredictUncertaintyOptions, predict_gamwith_uncertainty};
 use ndarray::{Array1, Array2};
 use std::path::Path;
 
@@ -190,16 +190,16 @@ fn gam_tensor_product_predicts_held_out_pc1_better_than_inla_spde() {
     let design = build_term_collection_design(grid.view(), &fit.resolvedspec)
         .expect("rebuild te design at held-out test sites");
     let offset = Array1::zeros(n_test);
-    let gam_pred = predict_gam_posterior(
+    let gam_pred = predict_gamwith_uncertainty(
         design.design,
+        fit.fit.beta.view(),
         offset.view(),
-        &LikelihoodSpec::new(
+        LikelihoodSpec::new(
             ResponseFamily::Gaussian,
             InverseLink::Standard(StandardLink::Identity),
         ),
         &fit.fit,
-        None,
-        RowTerms::default(),
+        &PredictUncertaintyOptions::default(),
     )
     .expect("posterior-mean spatial predictions")
     .mean

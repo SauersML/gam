@@ -1,5 +1,4 @@
 use super::*;
-use crate::model_types::PosteriorCenter;
 
 const KAHAN_SWITCH_ELEMS: usize = 10_000;
 
@@ -143,12 +142,16 @@ impl ParametricColumnConditioning {
     /// Wraps `x` in a `ConditionedDesign` operator that applies per-column
     /// centering and scaling through matvec algebra, avoiding densification.
     pub(crate) fn apply_to_design(&self, x: &DesignMatrix) -> DesignMatrix {
-        if !self.is_active() {
-            return x.clone();
-        }
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
-            gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
-        )))
+        let conditioned = if self.is_active() {
+            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(
+                gam_linalg::matrix::ConditionedDesign::new(x.clone(), self.columns.clone()),
+            )))
+        } else {
+            x.clone()
+        };
+        // Every row pass of the solve reads this design, so it is held in the
+        // form whose weighted Gram is cheapest.
+        conditioned.with_sparse_factor()
     }
 
     /// Map a constraint matrix from original (user-scale) coefficients to the
@@ -421,9 +424,6 @@ impl ParametricColumnConditioning {
             return Ok(result);
         }
         result.beta = self.backtransform_beta(&result.beta);
-        if let PosteriorCenter::Shifted(shift) = &mut result.artifacts.posterior_center {
-            *shift = self.backtransform_beta(shift);
-        }
         result.covariance_conditional = result
             .covariance_conditional
             .take()
@@ -515,10 +515,11 @@ impl ParametricColumnConditioning {
                 .weighted_gram
                 .take()
                 .map(|g| self.backtransform_penalized_hessian(&g));
-            inf.smoothing_correction = inf
-                .smoothing_correction
-                .take()
-                .map(|cov| self.backtransform_covariance(&cov));
+            for slot in
+                [&mut inf.smoothing_correction, &mut inf.smoothing_correction_first_order]
+            {
+                *slot = slot.take().map(|cov| self.backtransform_covariance(&cov));
+            }
             // The unidentified directions are coefficient displacements, so they
             // map like β, `β_orig = M·β_int`: a direction `v` with `X_int·v = 0`
             // becomes `M·v`, and `X_orig·M·v = X_int·v = 0` (#2901 V22).
@@ -674,10 +675,11 @@ pub(crate) fn factorized_published_inverse_diagonal(
 ///
 /// The published variance of coefficient `i` is `s·r_iᵀ·H_t⁻¹·r_i`, plus the
 /// smoothing correction's `‖(M·B)_i‖²` when `smoothing_factor` carries its
-/// square-root factor `B` (`C = B·Bᵀ`, #3283). On a constrained fit it loses
-/// `‖(M·D)_i‖²` and gains the squared row of the moved draws. `B` and the correction are in
-/// the internal coordinates, as `Σ` is, and `correction` must be that of the covariance
-/// the standard errors describe: `Σ` for the conditional ones, `Vp` for the corrected ones.
+/// square-root factor `B` (`C = B·Bᵀ`, #3283), minus the truncation's
+/// `g_iᵀ·Δ·g_i` on a constrained fit. `B` and the correction's lift `G` are in
+/// the internal coordinates, as `Σ` is, and `correction` must be the
+/// truncation of the covariance the standard errors describe: the lift at `Σ`
+/// for the conditional ones, and the lift at `Vp` for the corrected ones.
 ///
 /// `zero_covariance_boundary` is the conditional law's zero-dispersion
 /// Gaussian boundary, where `Σ = 0` exactly; it asserts nothing about a
@@ -691,13 +693,13 @@ pub(crate) fn factorized_standard_errors(
     zero_covariance_boundary: bool,
 ) -> Result<Array1<f64>, EstimationError> {
     let p_cov = inverse_diagonal.len();
-    let row_squares = |factor: &Array2<f64>| {
-        let mapped = conditioning.left_multiply_by_m(factor);
-        (&mapped * &mapped).sum_axis(Axis(1))
-    };
-    let (drawn, moved) = match correction {
-        Some(correction) => (row_squares(&correction.drawn()), row_squares(&correction.moved)),
-        None => (Array1::zeros(p_cov), Array1::zeros(p_cov)),
+    let removed_variance = match correction {
+        Some(correction) => {
+            let mut mapped = correction.clone();
+            mapped.lift = conditioning.left_multiply_by_m(&mapped.lift);
+            mapped.removed_variance_diagonal()
+        }
+        None => Array1::<f64>::zeros(p_cov),
     };
     let smoothing_variance = match smoothing_factor {
         Some(factor) => {
@@ -708,22 +710,38 @@ pub(crate) fn factorized_standard_errors(
                     factor.nrows()
                 )));
             }
-            row_squares(factor)
+            let mapped = conditioning.left_multiply_by_m(factor);
+            Array1::from_iter(mapped.rows().into_iter().map(|row| row.dot(&row)))
         }
-        None => Array1::zeros(p_cov),
+        None => Array1::<f64>::zeros(p_cov),
     };
     let mut se = Array1::<f64>::zeros(p_cov);
     for (index, &variance_unscaled) in inverse_diagonal.iter().enumerate() {
         let base = cov_scale * variance_unscaled + smoothing_variance[index];
-        // The part no constraint moves. Where they move all of it the difference is rounding,
-        // and the correction is known to its accuracy where constraints nearly coincide.
-        let mut untouched = base - drawn[index];
-        if untouched < 0.0
-            && -untouched <= crate::constrained_posterior::MOMENT_RELATIVE_TOLERANCE * base
-        {
-            untouched = 0.0;
-        }
-        let variance = untouched + moved[index];
+        let removed = removed_variance[index];
+        let variance = base - removed;
+        // #2705 group A. The dense branch assembles this quantity as a
+        // sum of squares and cannot produce a negative variance; here
+        // there is no dense `Σ` to factor, so the subtraction stands —
+        // and on a coordinate the constraint pins, `removed` cancels
+        // `base` to the last digit and the residue carries a sign.
+        //
+        // The resolution of that residue is a MEASURED quantity, not a
+        // chosen one: `base` and `removed` are each accurate to a
+        // relative rounding error, so their difference is accurate to
+        // `~ε·max(base, removed)` in ABSOLUTE terms — which is the whole
+        // of the answer once the removal is complete. A residue inside
+        // that band is the zero it is approximating (the λ → ∞ limit of
+        // the truncation, the only value it can be). A residue outside
+        // it is a real negative variance and is refused, with the
+        // decomposition attached so the next reader does not have to
+        // re-derive which producer overran.
+        let subtraction_resolution = 16.0 * f64::EPSILON * base.abs().max(removed.abs());
+        let variance = if variance < 0.0 && -variance <= subtraction_resolution {
+            0.0
+        } else {
+            variance
+        };
         let valid = if zero_covariance_boundary {
             variance == 0.0
         } else {
@@ -732,8 +750,9 @@ pub(crate) fn factorized_standard_errors(
         if !valid {
             return Err(EstimationError::RemlOptimizationFailed(format!(
                 "factorized posterior variance {index} is not positive and \
-                 representable: {variance:?} from {base:.6e} less {:.6e} plus {:.6e}",
-                drawn[index], moved[index]
+                 representable: {variance:?} [#2705 attribution: base={base:.6e} \
+                 removed_variance_diag={removed:.6e} \
+                 subtraction_resolution={subtraction_resolution:.6e}]"
             )));
         }
         se[index] = variance.sqrt();
@@ -759,7 +778,7 @@ mod factorized_standard_errors_2960_tests {
         q
     }
 
-    /// `sqrt(diag(M·Σ·Mᵀ))` from the dense `Σ = s·Qs·H_t⁻¹·Qsᵀ + B·Bᵀ`, corrected
+    /// `sqrt(diag(M·Σ·Mᵀ))` from the dense `Σ = s·Qs·H_t⁻¹·Qsᵀ + B·Bᵀ − G·Δ·Gᵀ`
     /// (`B` absent for the conditional law).
     fn dense_standard_errors(
         conditioning: &ParametricColumnConditioning,
@@ -774,7 +793,10 @@ mod factorized_standard_errors_2960_tests {
             internal += &factor.dot(&factor.t());
         }
         if let Some(correction) = correction {
-            correction.correct_product(&Array2::eye(qs.nrows()), &mut internal);
+            internal -= &correction
+                .lift
+                .dot(&correction.removed_normal_variance)
+                .dot(&correction.lift.t());
         }
         conditioning
             .backtransform_covariance(&internal)
@@ -807,11 +829,10 @@ mod factorized_standard_errors_2960_tests {
         let cov_scale = 1.3;
         let correction = crate::constrained_posterior::ConstrainedPosteriorCorrection {
             lift: array![[0.2], [-0.1], [0.3], [0.05], [0.1]],
-            shift: array![0.02, -0.01, 0.03, 0.005, 0.01],
-            moved: array![[0.1], [-0.05], [0.15], [0.025], [0.05]],
+            removed_normal_variance: array![[0.2]],
+            normal_mean_shift: array![0.1],
             rows: vec![0],
-            spread: None,
-            nodes_per_replicate: 0,
+            walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
         };
 
         // The fixture moves the intercept row: its internal-coordinate

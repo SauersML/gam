@@ -643,7 +643,6 @@ pub struct TopologyCandidateEvidence {
 pub struct TopologyCandidateFailure {
     pub name: String,
     pub stage: TopologyCandidateFailureStage,
-    pub error_type: String,
     pub message: String,
     pub evidence_at_failure: Option<f64>,
 }
@@ -1171,8 +1170,6 @@ pub fn select_topology_candidate_lifecycle(
                     Err(message) => failed.push(TopologyCandidateFailure {
                         name: evidence.name,
                         stage: TopologyCandidateFailureStage::Evidence,
-                        error_type: "gam_solve::topology_selector::EvidenceValidationError"
-                            .to_string(),
                         message,
                         evidence_at_failure: evidence
                             .raw_reml
@@ -2453,7 +2450,6 @@ mod tests {
                 TopologyCandidateOutcome::Failed(TopologyCandidateFailure {
                     name: "assembly_bad".to_string(),
                     stage: TopologyCandidateFailureStage::Assembly,
-                    error_type: "ValueError".to_string(),
                     message: "dimension mismatch".to_string(),
                     evidence_at_failure: None,
                 }),

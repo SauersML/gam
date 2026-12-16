@@ -78,7 +78,7 @@ use gam_math::probability::standard_normal_quantile;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
 use ndarray::{Array1, Array2};
@@ -443,7 +443,7 @@ fn fitted_warp_slope_on_log_time(
             with_uncertainty: false,
             estimand: SurvivalPredictEstimand::Plugin,
         },
-        InferenceCovarianceMode::Conditional,
+        SurvivalPredictionCovarianceMode::Conditional,
     )
     .expect("gam survival location-scale prediction at the training rows");
     let warp: Vec<f64> = (0..n)

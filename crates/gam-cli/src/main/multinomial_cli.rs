@@ -1,16 +1,24 @@
 use super::*;
 
 use gam::families::multinomial::{
-    MultinomialFitRequest, MultinomialModelEnvelope, MultinomialPredictionIntervals,
-    MultinomialSavedModel, fit_penalized_multinomial_formula, is_saved_multinomial,
-    predict_multinomial_formula, predict_multinomial_formula_with_intervals,
-    predict_multinomial_formula_with_intervals_in_mode,
+    MULTINOMIAL_MODEL_CLASS, MultinomialFitRequest, MultinomialModelEnvelope,
+    MultinomialSavedModel, MultinomialSpreadDecline, fit_penalized_multinomial_formula,
+    predict_multinomial_formula, predict_multinomial_formula_with_se,
 };
 
-/// Whether the file at `path` holds a multinomial model, read from its `model_class` alone. A file
-/// that cannot be read or parsed answers `false`: the caller's own load reports the real error.
+/// Peek a model file's JSON discriminator to detect a persisted multinomial
+/// envelope before committing to a full `SavedModel` deserialize. Returns
+/// `false` for a standard `SavedModel` file (no matching discriminator) and for
+/// an unreadable / non-JSON file — in the latter case the caller's own
+/// `SavedModel::load_from_path` surfaces the real error.
 pub(crate) fn is_multinomial_model_file(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| is_saved_multinomial(&bytes))
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    value.get("model_class").and_then(|v| v.as_str()) == Some(MULTINOMIAL_MODEL_CLASS)
 }
 
 /// Reject a multinomial model at the entry of a post-fit command that has no
@@ -103,6 +111,38 @@ pub(crate) fn run_fit_multinomial(
     formula_text: &str,
     fit_config: &FitConfig,
 ) -> Result<(), String> {
+    // Refusals of settings the softmax family cannot use. They read the resolved
+    // configuration, so a `--request` document meets the same refusals as the flags.
+    // The softmax link is fixed and the fit runs
+    // a single joint softmax likelihood, so the location-scale / marginal-slope
+    // / link-deviation controls have no meaning here; reject rather than
+    // silently ignore.
+    if fit_config.noise_formula.is_some() {
+        return Err("--predict-noise is not supported for --family multinomial".to_string());
+    }
+    if fit_config.slope_formula.is_some() || fit_config.z_column.is_some() {
+        return Err(
+            "--slope-formula/--z-column is not supported for --family multinomial".to_string(),
+        );
+    }
+    if fit_config.transformation_normal {
+        return Err("--transformation-normal conflicts with --family multinomial".to_string());
+    }
+    if fit_config.firth {
+        return Err(
+            "--firth is not accepted for --family multinomial: the Firth/Jeffreys separation \
+             stabilizer is armed automatically when the fit detects complete separation"
+                .to_string(),
+        );
+    }
+    if fit_config.frailty != gam::families::survival::lognormal_kernel::FrailtySpec::None {
+        return Err("frailty options are not supported for --family multinomial".to_string());
+    }
+    // Case weights (`--weights-column` → `fit_config.weight_column`) are
+    // honored by the shared driver; offsets, every link spelling and the other
+    // config fields the softmax family cannot consume are rejected with a typed
+    // error inside `fit_penalized_multinomial_formula`, shared with the Python
+    // surface.
     let Some(out) = args.out.as_ref() else {
         return Err(
             "fit requires --out; refusing to run a training job that writes no model".to_string(),
@@ -117,7 +157,7 @@ pub(crate) fn run_fit_multinomial(
     // along in the projected dataset for the driver to resolve it by name.
     requested_columns.extend(fit_config.weight_column.iter().cloned());
     // Force the categorical response to a factor encoding. An untyped CSV cannot
-    // carry the typed-frame categorical sentinel the Python path uses, so this
+    // declare a column's type as a data frame does, so this
     // is exactly the `response_is_categorical` role the dataset loader already
     // plumbs (`load_fit_dataset_with_roles`).
     let ds = load_fit_dataset_with_roles(&args.data, &requested_columns, parsed, true)?;
@@ -140,10 +180,14 @@ pub(crate) fn run_fit_multinomial(
     write_multinomial_model(out, saved)
 }
 
-/// `gam predict` on a multinomial model: one `prob_<class>` column per class, the posterior mean of
-/// its probability, then with `--uncertainty` the standard errors `prob_se_<class>` and the central
-/// interval `prob_lower_<class>`, `prob_upper_<class>` at `--level`. A row that can publish no
-/// interval leaves those cells empty and names why in `prob_decline` (#1082).
+/// Predict per-class softmax probabilities for a persisted multinomial model.
+/// Dispatched from `run_predict` on the multinomial file discriminator. Emits a
+/// CSV with one `prob_<class>` column per training class (columns aligned to the
+/// saved `class_levels` order); with `--uncertainty`, appends per-class
+/// delta-method standard-error columns `prob_se_<class>` when the saved model
+/// carries the joint coefficient covariance, and a `prob_se_decline` column. A
+/// row with no publishable standard error leaves its `prob_se_<class>` cells
+/// empty and names why in `prob_se_decline`; every other row publishes (#1082).
 pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> {
     let saved = load_multinomial_model(&args.model)?;
     let parsed = parse_formula(&saved.formula)?;
@@ -160,121 +204,147 @@ pub(crate) fn run_predict_multinomial(args: &PredictArgs) -> Result<(), String> 
     let ds = load_fit_dataset_with_roles(&args.new_data, &requested_columns, &parsed, false)?;
     require_dataset_rows("predict", &args.new_data, ds.values.nrows())?;
 
-    let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;
+    let id_values = args
+        .id_column
+        .as_ref()
+        .map(|id_column| {
+            load_prediction_id_values(&args.new_data, id_column, ds.values.nrows())
+                .map(|values| (id_column.clone(), values))
+        })
+        .transpose()?;
 
-    let failed = |error| format!("multinomial predict failed: {error}");
-    let write = |mean: &Array2<f64>, bands: Option<&MultinomialPredictionIntervals>| {
-        write_multinomial_prediction_csv(&args.out, ids.as_ref(), &saved.class_levels, mean, bands)
-    };
-    let covariance_source = if args.uncertainty {
-        let bands = match args.covariance_mode {
-            Some(mode) => {
-                predict_multinomial_formula_with_intervals_in_mode(&saved, &ds, args.level, mode)
-            }
-            None => predict_multinomial_formula_with_intervals(&saved, &ds, args.level),
+    let (probs, prob_se) = if args.uncertainty {
+        // #2296: multinomial fits persist only the conditional joint-Laplace
+        // coefficient covariance. A smoothing-corrected request (the global
+        // default) must refuse rather than silently deliver the narrower
+        // conditional band under a corrected label.
+        if args.covariance_mode == Some(InferenceCovarianceMode::SmoothingCorrected) {
+            return Err(
+                "multinomial uncertainty carries only the conditional-on-\u{3bb}\u{302} \
+                 joint-Laplace covariance; a smoothing-corrected (Vp) band is not \
+                 persisted for multinomial fits (#2296). Pass --covariance-mode \
+                 conditional to accept conditional standard errors."
+                    .to_string(),
+            );
         }
-        .map_err(failed)?;
-        write(&bands.mean, Some(&bands))?;
-        Some(bands.covariance_source)
+        let (probs, prob_se) = predict_multinomial_formula_with_se(&saved, &ds)
+            .map_err(|e| format!("multinomial predict failed: {e}"))?;
+        (probs, Some(prob_se))
     } else {
-        write(&predict_multinomial_formula(&saved, &ds).map_err(failed)?, None)?;
-        None
+        // The published probability is the posterior MEAN `E[softmax(η)]` over
+        // the Laplace posterior, the one point estimand every prediction
+        // surface reports (SPEC: never MAP). The plug-in softmax at the
+        // posterior mode stays a library function for its callers, but it is
+        // not a CLI estimand.
+        let probs = predict_multinomial_formula(&saved, &ds)
+            .map_err(|e| format!("multinomial predict failed: {e}"))?;
+        (probs, None)
     };
+
+    write_multinomial_prediction_csv(&args.out, &saved.class_levels, &probs, prob_se.as_deref())?;
+    if let Some((id_column, values)) = id_values.as_ref() {
+        prepend_id_column_to_prediction_csv(&args.out, id_column, values)?;
+    }
     cli_out!(
         "wrote predictions: {} (rows={}, classes={}){}",
         args.out.display(),
-        ds.values.nrows(),
+        probs.nrows(),
         saved.class_levels.len(),
-        covariance_provenance_note(None, covariance_source)
+        covariance_provenance_note(
+            None,
+            args.uncertainty
+                .then_some(InferenceCovarianceMode::Conditional),
+        )
     );
     Ok(())
 }
 
 fn write_multinomial_prediction_csv(
     path: &Path,
-    ids: Option<&IdColumn>,
     class_levels: &[String],
     probs: &Array2<f64>,
-    bands: Option<&MultinomialPredictionIntervals>,
-) -> CliResult<()> {
-    let named = |prefix: &str| -> Vec<String> {
-        class_levels
-            .iter()
-            .map(|level| format!("{prefix}{level}"))
-            .collect()
-    };
-    let mut header = named("prob_");
-    if bands.is_some() {
-        for prefix in ["prob_se_", "prob_lower_", "prob_upper_"] {
-            header.extend(named(prefix));
-        }
-        header.push("prob_decline".to_string());
+    prob_se: Option<&[Result<Array1<f64>, MultinomialSpreadDecline>]>,
+) -> Result<(), String> {
+    let mut wtr = WriterBuilder::new()
+        .has_headers(true)
+        .from_path(path)
+        .map_err(|e| format!("failed to create output csv '{}': {e}", path.display()))?;
+    let mut headers: Vec<String> = class_levels
+        .iter()
+        .map(|level| format!("prob_{level}"))
+        .collect();
+    if prob_se.is_some() {
+        headers.extend(class_levels.iter().map(|level| format!("prob_se_{level}")));
+        headers.push("prob_se_decline".to_string());
     }
-    let header: Vec<&str> = header.iter().map(String::as_str).collect();
-    write_csv_table(path, ids, &header, probs.nrows(), |row, record| {
-        let columns = [
-            Some(probs),
-            bands.map(|bands| &bands.standard_error),
-            bands.map(|bands| &bands.mean_lower),
-            bands.map(|bands| &bands.mean_upper),
-        ];
-        let decline = bands.and_then(|bands| bands.declined[row].as_ref());
-        for (block, values) in columns.into_iter().flatten().enumerate() {
-            for &value in values.row(row) {
-                if block > 0 && decline.is_some() {
-                    record.push_field(b"");
-                } else {
-                    record.push_field(csv_float(value).as_bytes());
+    wtr.write_record(&headers)
+        .map_err(|e| format!("failed to write csv header: {e}"))?;
+    for i in 0..probs.nrows() {
+        let mut row: Vec<String> = (0..probs.ncols())
+            .map(|j| csv_float(probs[[i, j]]))
+            .collect();
+        if let Some(se) = prob_se {
+            match &se[i] {
+                Ok(values) => {
+                    row.extend(values.iter().map(|&value| csv_float(value)));
+                    row.push(String::new());
+                }
+                Err(decline) => {
+                    row.extend(std::iter::repeat_n(String::new(), probs.ncols()));
+                    row.push(decline.to_string());
                 }
             }
         }
-        if bands.is_some() {
-            let reason = decline.map(|decline| decline.to_string()).unwrap_or_default();
-            record.push_field(reason.as_bytes());
-        }
-    })
+        wtr.write_record(&row)
+            .map_err(|e| format!("failed to write csv row {i}: {e}"))?;
+    }
+    wtr.flush()
+        .map_err(|e| format!("failed to flush csv writer: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam::families::multinomial::MultinomialIntervalDecline;
 
-    /// #1082: a row with no publishable interval blanks only its own cells and names why.
+    /// #1082: one row with no publishable standard error leaves the other rows'
+    /// standard errors in place, blanks only its own cells, and names why.
     #[test]
-    fn a_declined_row_blanks_only_its_own_interval_1082() {
+    fn a_declined_row_blanks_only_its_own_standard_errors_1082() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("predictions.csv");
         let class_levels = vec!["a".to_string(), "b".to_string()];
-        let none = f64::NAN;
-        let bands = MultinomialPredictionIntervals {
-            mean: ndarray::array![[0.3, 0.7], [0.5, 0.5]],
-            standard_error: ndarray::array![[0.1, 0.1], [none, none]],
-            mean_lower: ndarray::array![[0.15, 0.5], [none, none]],
-            mean_upper: ndarray::array![[0.5, 0.85], [none, none]],
-            level: 0.95,
-            covariance_source: InferenceCovarianceMode::Conditional,
-            mass_defect: ndarray::array![0.0, 0.2],
-            declined: vec![
-                None,
-                Some(MultinomialIntervalDecline::MassDefectExceedsAlpha {
-                    mass_defect: 0.2,
-                    alpha: 0.05,
-                }),
-            ],
-        };
-        write_multinomial_prediction_csv(&path, None, &class_levels, &bands.mean, Some(&bands))
+        let probs = ndarray::array![[0.3, 0.7], [0.5, 0.5], [0.9, 0.1]];
+        let prob_se = vec![
+            Ok(ndarray::array![0.1, 0.1]),
+            Err(MultinomialSpreadDecline {
+                class: 0,
+                variance: -0.02,
+                envelope: 2.5e-4,
+            }),
+            Ok(ndarray::array![0.02, 0.02]),
+        ];
+        write_multinomial_prediction_csv(&path, &class_levels, &probs, Some(prob_se.as_slice()))
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(lines[0], "prob_a,prob_b,prob_se_a,prob_se_b,prob_se_decline");
         assert_eq!(
-            lines[0],
-            "prob_a,prob_b,prob_se_a,prob_se_b,prob_lower_a,prob_lower_b,prob_upper_a,prob_upper_b,\
-             prob_decline"
+            lines[1],
+            "0.3,0.7,0.1,0.1,"
         );
-        assert_eq!(lines[1], "0.3,0.7,0.1,0.1,0.15,0.5,0.5,0.85,");
-        assert!(lines[2].starts_with("0.5,0.5,,,,,,,"), "{}", lines[2]);
-        assert!(lines[2].contains("missing predictive mass"), "{}", lines[2]);
+        let declined: Vec<&str> = lines[2].split(',').collect();
+        assert_eq!(declined.len(), 5, "{}", lines[2]);
+        assert_eq!(&declined[..4], &["0.5", "0.5", "", ""]);
+        assert!(
+            declined[4].contains("negative probability variance"),
+            "{}",
+            lines[2]
+        );
+        assert_eq!(
+            lines[3],
+            "0.9,0.1,0.02,0.02,"
+        );
     }
 }

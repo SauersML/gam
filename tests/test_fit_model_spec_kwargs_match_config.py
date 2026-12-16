@@ -59,7 +59,7 @@ def test_expectile_level_sequence_rides_the_request_as_a_list() -> None:
         ("weights", "weights"),
         ("latent_coordinates", "latents"),
         ("analytic_penalties", "penalties"),
-        ("smooth_descriptors", "smooths"),
+        ("smooths", "smooths"),
         ("ctn_stage1", "transformation_normal_stage1"),
         ("response_geometry", "response_geometry"),
     ],
@@ -84,16 +84,9 @@ def test_fit_lists_every_request_option_once() -> None:
     assert sorted(keywords) == sorted([*FitOptions.__annotations__, *OUTSIDE_THE_REQUEST])
 
 
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda **options: gamfit.validate_formula({"x": [0.0], "y": [0.0]}, "y ~ x", **options),
-        lambda **options: gamfit.fit_array([[0.0]], [0.0], "y ~ x0", **options),
-    ],
-)
-def test_an_unknown_option_is_refused_by_name(call: typing.Any) -> None:
+def test_an_unknown_option_is_refused_by_name() -> None:
     with pytest.raises(TypeError, match=r"unexpected keyword argument 'wieghts'"):
-        call(wieghts="w")
+        gamfit.validate_formula({"x": [0.0], "y": [0.0]}, "y ~ x", wieghts="w")
 
 
 def test_fit_takes_no_on_disk_warm_start_root() -> None:

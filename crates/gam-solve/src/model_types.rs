@@ -146,8 +146,6 @@ pub use gam_terms::penalty_spec::PenaltySpec;
 mod constrained_law;
 pub(crate) mod result_types;
 
-pub use constrained_law::reduced_factor;
-
 pub(crate) use result_types::CERTIFICATE_RAIL_MARGIN;
 pub(crate) use constrained_law::reduced_covariance;
 pub use constrained_law::reduced_factor;
@@ -159,14 +157,12 @@ pub use result_types::{
     FitOptions, FittedBlock,
     FittedLinkState, IdentifiedCoefficientSubspace, IdentifiedRankConstancy,
     InferenceCovarianceMode, FaceProbe, FaceSearch, FaceValue,
-    NO_CRITERION_AT_EXACT_FIT,
     NewtonPolishRail, NewtonPolishRecord,
     CriterionErrorBound, OuterCriterionCertificate,
     FacePositivityRoute, RailFaceKind,
     OuterHessianAbsence, OuterStationarityCertificate, OuterWarmStartRecord, RailCoordinate,
     RailTailEvidence,
-    PosteriorCenter, RailedCoordinateFact, RankConstancyNotEvaluated,
-    SmoothingCorrectionAbsence,
+    RailedCoordinateFact, RankConstancyNotEvaluated, SmoothingCorrectionAbsence,
     SmoothingCorrectionMethod, UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry,
     ensure_finite_scalar, is_zero_dispersion_boundary,
     saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,

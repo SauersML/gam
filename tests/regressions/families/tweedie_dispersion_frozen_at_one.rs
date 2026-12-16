@@ -61,7 +61,9 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_predict::{
+    InferenceCovarianceMode, PredictUncertaintyOptions, predict_gamwith_uncertainty,
+};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -191,21 +193,20 @@ fn fit_tweedie(x: &[f64], y: &[f64], eval: &[f64]) -> Result<TweedieFit, String>
         InverseLink::Standard(StandardLink::Log),
     );
     let offset = Array1::<f64>::zeros(m);
-    let pred = predict_gam_posterior(
+    let pred = predict_gamwith_uncertainty(
         dense.clone(),
+        fit.fit.beta.view(),
         offset.view(),
-        &tweedie_log,
+        tweedie_log,
         &fit.fit,
-        Some(&BandRequest {
-            level: 0.95,
-            covariance: InferenceCovarianceMode::Conditional,
-            observation: false,
-        }),
-        RowTerms::default(),
+        &PredictUncertaintyOptions {
+            confidence_level: 0.95,
+            covariance_mode: InferenceCovarianceMode::Conditional,
+            includeobservation_interval: false,
+            ..PredictUncertaintyOptions::default()
+        },
     )
-    .map_err(|e| format!("predict: {e}"))?
-    .credible
-    .ok_or("the prediction carries no credible band")?;
+    .map_err(|e| format!("predict: {e}"))?;
 
     let phi = fit
         .fit

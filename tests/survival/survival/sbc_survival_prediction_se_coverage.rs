@@ -1,20 +1,35 @@
-//! Standing coverage gate (issue #1891) of the uncertainty `SurvivalPredictResult` publishes beside its
-//! posterior mean: the standard error `survival_se` and the central posterior band.
+//! Standing coverage gate (issue #1891): `SurvivalPredictResult::survival_se` /
+//! `eta_se`, across BOTH mechanisms that populate them.
 //!
-//! 1. [`survival_posterior_mean_se_covers_true_survival_probability_at_nominal`] on a Weibull fit:
-//!    draw a smooth covariate effect on the Weibull log-scale from a prior, simulate right-censored
-//!    survival times with a KNOWN survival function S(t | x) = exp(-(t/λ(x))^k), fit via the real CLI
-//!    (`gam fit "Surv(entry, exit, event) ~ s(x)" --survival-likelihood weibull`). The drawn effect is
-//!    a sine on the log scale, so the fitted model must be a smooth: a straight line in `x` cannot
-//!    represent it, and its interval would be graded on misspecification bias instead of on
-//!    `survival_se`.
-//! 2. [`survival_location_scale_band_covers_true_survival_probability_at_nominal`] on a
-//!    location-scale (AFT) fit of a known lognormal AFT, log T = μ(x) + σZ, fitted via `gam fit
-//!    "Surv(t, d) ~ x" --survival-likelihood location-scale`. The interval is the central posterior
-//!    band of `S`, the one `gam predict --uncertainty` writes (gam#3560).
+//! A completeness sweep of the library's public payload structs (the #1891
+//! follow-up) found `SurvivalPredictResult` unregistered and ungated. It is
+//! populated by two genuinely different code paths, and this file gates both:
 //!
-//! Both are in the `survival_posterior_mean_se` registry target's `audited_by` list. In each, the
-//! reported interval must contain the true S(t⋆ | x⋆) at the nominal rate, audited by the shared
+//! 1. [`survival_posterior_mean_se_covers_true_survival_probability_at_nominal`]
+//!    — the default `estimand = PosteriorMean` spherical-radial
+//!    posterior-quadrature pipeline (`predict_survival_posterior_mean`), driven
+//!    here on a Weibull fit. Coverage experiment: draw a smooth covariate
+//!    effect on the Weibull log-scale from a prior, simulate right-censored
+//!    survival times with a KNOWN survival function
+//!    S(t | x) = exp(-(t/λ(x))^k), fit via the real CLI (`gam fit
+//!    "Surv(entry, exit, event) ~ s(x)" --survival-likelihood weibull`). The
+//!    drawn effect is a sine on the log scale, so the fitted model must be a
+//!    smooth: a straight line in `x` cannot represent it, and its interval
+//!    would be graded on misspecification bias instead of on `survival_se`.
+//! 2. [`survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal`]
+//!    — the `estimand = Plugin` delta-method path for the location-scale
+//!    (AFT) family (`predict_survival_location_scalewith_uncertainty`, via
+//!    `SurvivalLocationScalePredictUncertaintyResult`), which the posterior-mean
+//!    gate above never reaches (its per-quadrature-node calls always force
+//!    `estimand = Plugin, with_uncertainty = false`). Coverage experiment: a
+//!    known lognormal AFT (log T = μ(x) + σZ), fit via `gam fit "Surv(t, d) ~ x"
+//!    --survival-likelihood location-scale`, `estimand = Plugin` with
+//!    `with_uncertainty = true`.
+//!
+//! Both write into the SAME `survival_se`/`eta_se` fields, so both gates are
+//! the `survival_posterior_mean_se` registry target's `audited_by` list. In
+//! each, the reported Wald interval `survival_mean ± z(level)·survival_se`
+//! must contain the true S(t⋆ | x⋆) at the nominal rate, audited by the shared
 //! Wilson verdict over the 80/90/95 sweep; both tails gate (#3534).
 
 use std::path::Path;
@@ -23,8 +38,8 @@ use std::process::Command;
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, InferenceCovarianceMode,
-    predict_survival, predict_survival_with_band,
+    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
+    predict_survival,
 };
 use gam::inference::model::FittedModel;
 use gam::test_support::cli_harness::run_or_panic;
@@ -176,7 +191,7 @@ fn survival_posterior_mean_se_covers_true_survival_probability_at_nominal() {
             with_uncertainty: true,
             estimand: SurvivalPredictEstimand::PosteriorMean,
         };
-        let result = predict_survival(request, InferenceCovarianceMode::Conditional)
+        let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
             .unwrap_or_else(|e| {
                 panic!("posterior-mean survival predict failed (rep {rep}): {e:?}")
             });
@@ -222,7 +237,8 @@ fn survival_posterior_mean_se_covers_true_survival_probability_at_nominal() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 2: the central posterior band of a location-scale (AFT) fit.
+// Gate 2: the location-scale (AFT) delta-method SE path (`estimand = Plugin`),
+// which the posterior-mean gate above never reaches.
 // ---------------------------------------------------------------------------
 
 const LS_INTERCEPT: f64 = 1.0;
@@ -256,7 +272,7 @@ fn write_location_scale_training_csv(path: &Path, x: &[f64], exit: &[f64], event
 }
 
 #[test]
-fn survival_location_scale_band_covers_true_survival_probability_at_nominal() {
+fn survival_location_scale_delta_method_se_covers_true_survival_probability_at_nominal() {
     let mut rng = CalibrationRng::new(LS_SEED);
     let mut hits = [0usize; NOMINAL_LEVELS.len()];
     let mut positive_width_seen = false;
@@ -265,7 +281,7 @@ fn survival_location_scale_band_covers_true_survival_probability_at_nominal() {
         // A prior over the AFT dispersion; the location coefficients are held
         // fixed (LS_INTERCEPT/LS_SLOPE) since the reduced parametric-AFT regime
         // needs a genuinely non-degenerate covariate effect to be identified —
-        // sigma is the free draw.
+        // sigma is the free draw that stresses the delta-method Jacobian.
         let sigma_true = 0.35 + 0.3 * rng.uniform_open01();
 
         let mut x = Vec::with_capacity(LS_N_TRAIN);
@@ -343,28 +359,37 @@ fn survival_location_scale_band_covers_true_survival_probability_at_nominal() {
             noise_offset: &noise_offset,
             time_grid: None,
             with_uncertainty: true,
-            estimand: SurvivalPredictEstimand::PosteriorMean,
+            estimand: SurvivalPredictEstimand::Plugin,
         };
+        let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
+            .unwrap_or_else(|e| {
+                panic!("location-scale delta-method survival predict failed (rep {rep}): {e:?}")
+            });
+        let s_hat = result.survival[[0, 0]];
+        let se = result.survival_se.unwrap_or_else(|| {
+            panic!("with_uncertainty=true but survival_se was None (location-scale, rep {rep})")
+        })[[0, 0]];
+        assert!(
+            s_hat.is_finite() && se.is_finite() && se >= 0.0,
+            "rep {rep}: degenerate location-scale survival/SE: mean={s_hat}, se={se}"
+        );
+        if se > 0.0 {
+            positive_width_seen = true;
+        }
+
         for (level_idx, &level) in NOMINAL_LEVELS.iter().enumerate() {
-            let result =
-                predict_survival_with_band(request, InferenceCovarianceMode::Conditional, level)
-                    .unwrap_or_else(|e| {
-                        panic!("location-scale survival band failed (rep {rep}): {e:?}")
-                    });
-            let [lower, upper] = [result.survival_lower, result.survival_upper]
-                .map(|end| end.expect("a band request publishes both ends")[[0, 0]]);
-            assert!(
-                0.0 <= lower && lower <= upper && upper <= 1.0,
-                "rep {rep}: the band [{lower}, {upper}] is not an interval of probabilities"
-            );
-            positive_width_seen |= lower < upper;
-            hits[level_idx] += usize::from(lower <= s_true && s_true <= upper);
+            let z = standard_normal_quantile(0.5 + 0.5 * level);
+            let lower = (s_hat - z * se).clamp(0.0, 1.0);
+            let upper = (s_hat + z * se).clamp(0.0, 1.0);
+            if lower <= s_true && s_true <= upper {
+                hits[level_idx] += 1;
+            }
         }
     }
 
     assert!(
         positive_width_seen,
-        "every location-scale survival band had zero width — not a real uncertainty surface"
+        "every location-scale survival delta-method SE was exactly zero — not a real uncertainty surface"
     );
 
     let mut failures = Vec::new();
@@ -376,7 +401,7 @@ fn survival_location_scale_band_covers_true_survival_probability_at_nominal() {
     }
     assert!(
         failures.is_empty(),
-        "the location-scale survival band is miscalibrated for the true \
+        "location-scale survival delta-method survival_se is miscalibrated for the true \
          survival probability:\n{}",
         failures.join("\n")
     );

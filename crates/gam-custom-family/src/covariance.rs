@@ -1567,7 +1567,7 @@ fn terminal_likelihood_score(
 /// prediction, sampling, EDF, and saved-model replay.
 ///
 /// The accepted Hessian, Jeffreys augmentation, likelihood score, penalty
-/// score, inequality system, ambient centre, constrained moments, and optional
+/// score, inequality system, ambient centre, truncated moments, and optional
 /// dense covariance are computed once in the same active coefficient frame.
 /// This prevents the former split path from certifying one operator for
 /// geometry while inverting a different active-face operator for covariance.
@@ -1707,7 +1707,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         }
         Some(constraints) => {
             let constraints = constraints.to_dense()?;
-            // #2442: this route reaches the constrained posterior only through
+            // #2442: this route reaches the truncated posterior only through
             // `Σ = (H + S_λ + H_Φ + H_completion)⁻¹`, so it needs a PROPER
             // ambient Gaussian.
             // A constrained mode is not obliged to supply one. Constrained
@@ -1715,9 +1715,9 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             // copositivity — and the Gaussian location-scale observed
             // information is structurally indefinite off it (its per-row
             // block `[[κ, 2rκ],[2rκ, 2r²κ]]` has determinant `−2r²κ² < 0`,
-            // the case #2387 documents). There the quadratic approximation can
-            // still be proper on the cone, but no Gaussian has it, so there are
-            // no draws to move into the cone.
+            // the case #2387 documents). There the cone-truncated posterior
+            // still EXISTS and is proper; this decomposition simply cannot
+            // reach its moments.
             //
             // So decline the COVARIANCE CHANNEL, not the fit. The
             // optimization converged and its coefficients are honest; a
@@ -1773,8 +1773,9 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     //
                     // Only a PROVED-improper quadratic is approximated. A proper
                     // cone posterior (#2635: indefinite ambient, copositive cone)
-                    // has moments of its own, and an undecided certificate is no
-                    // proof that it has none.
+                    // is a truncated Gaussian whose moments exist and are this
+                    // route's to reach, and an undecided certificate is no proof
+                    // that they do not exist.
                     let approximation = if decline.properness.is_proper() == Some(false) {
                         terminal_likelihood_score(
                             preferred_workspace,
@@ -1800,8 +1801,8 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                         })
                     } else {
                         Err(gam_solve::constrained_posterior::BoundaryModeRefusal::from(
-                            "the quadratic approximation is not proved improper on the cone, \
-                             so its own moments are the estimand"
+                            "the cone-truncated posterior is not proved improper, so its \
+                             truncated Gaussian is the estimand"
                                 .to_string(),
                         ))
                     };
@@ -1883,19 +1884,31 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             )?;
             let penalized_gradient = &penalty_score - &likelihood_score - &jeffreys_gradient;
             let unconstrained_center = &mode - &ambient.dot(&penalized_gradient);
-            let normals = ambient.dot(&constraints.a.t());
-            let constrained = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::new(
-                constraints,
-                mode,
-                unconstrained_center,
-                normals,
-            )?;
+            let correction =
+                gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
+                    &ambient,
+                    &unconstrained_center,
+                    &constraints,
+                )?;
+            let constrained =
+                gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
+                    constraints,
+                    mode,
+                    unconstrained_center,
+                    correction,
+                );
             constrained.validate_for_dimension(p)?;
             let reported = constrained.posterior_mean()?;
-            let covariance = options
-                .compute_covariance
-                .then(|| constrained.covariance(&ambient))
-                .transpose()?;
+            let covariance = if options.compute_covariance {
+                Some(
+                    constrained
+                        .correction()?
+                        .map(|value| value.apply_to_covariance(&ambient))
+                        .unwrap_or(ambient),
+                )
+            } else {
+                None
+            };
             (covariance, Some(constrained), Some(reported))
         }
     };
@@ -1916,7 +1929,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
 /// Publish the constrained posterior mean as the returned coefficients, and
 /// re-evaluate the log-likelihood at them (gam#2921).
 ///
-/// The posterior mean is not the mode the inner solve returned, so
+/// The truncated posterior's mean is not the mode the inner solve returned, so
 /// the log-likelihood the inner solve recorded belongs to different
 /// coefficients than the ones installed here. The fit's deviance is already
 /// read at the installed states; leaving the log-likelihood at the mode made a
@@ -2377,7 +2390,7 @@ pub(crate) fn owned_mode_smoothing_correction(
 pub struct SmoothingCorrected {
     /// `C = J·V_θ·Jᵀ`.
     pub correction: Array2<f64>,
-    /// The covariance of the law with `Σ + C`: a constrained fit moves its draws.
+    /// `Σ + C`, truncated to the constraints of a constrained fit.
     pub covariance: Array2<f64>,
     pub method: gam_solve::model_types::SmoothingCorrectionMethod,
 }
@@ -2386,8 +2399,8 @@ pub struct SmoothingCorrected {
 ///
 /// `mint` forms the correction `C` and its identified rank from the covariance `Σ` it is given.
 /// `Σ` is always the inverse of the penalized Hessian, which a constrained fit's reported
-/// covariance is not: both the coefficients' response `−Σ·U` and the corrected law are those
-/// of the Gaussian before its draws move to the feasible set.
+/// covariance is not: that one is already truncated, and both the coefficients' response
+/// `−Σ·U` and the corrected law are those of the Gaussian before the truncation.
 pub(crate) fn smoothing_corrected(
     geometry: &FitGeometry,
     covariance_conditional: &Array2<f64>,
@@ -2421,13 +2434,14 @@ pub(crate) fn smoothing_corrected(
         Ok(minted) => minted,
         Err(absence) => return Ok(Err(absence)),
     };
-    let corrected = match posterior {
+    let truncated = match posterior {
         Some(posterior) => posterior
-            .smoothing_corrected(&ambient, &correction)
+            .slope_at_mode(geometry.penalized_hessian.as_array(), 1.0)
+            .and_then(|slope| posterior.smoothing_corrected(&ambient, &correction, &slope))
             .and_then(|(ambient, law)| law.covariance(&ambient)),
         None => Ok(ambient + &correction),
     };
-    Ok(corrected
+    Ok(truncated
         .map(|covariance| SmoothingCorrected {
             correction,
             covariance,
@@ -2467,12 +2481,6 @@ pub fn first_order_smoothing_correction(
 ) -> Result<Result<(Array2<f64>, usize), gam_solve::model_types::SmoothingCorrectionAbsence>, String>
 {
     let (p_total, k_outer) = u_mat.dim();
-    if !outer_gradient.is_empty() && outer_gradient.len() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer gradient has {} coordinate(s) for {k_outer}",
-            outer_gradient.len()
-        ));
-    }
     if v_cond.dim() != (p_total, p_total) {
         return Err(format!(
             "smoothing correction: V_cond shape {:?} ≠ ({p_total}, {p_total})",
@@ -2485,134 +2493,27 @@ pub fn first_order_smoothing_correction(
             outer_hessian.dim()
         ));
     }
-    let identified = match identified_rho_covariance(outer_hessian, outer_gradient, excluded_outer)?
-    {
-        Ok(identified) => identified,
-        Err(absence) => return Ok(Err(absence)),
-    };
-    let Some(inverted) = identified.inverted.as_ref() else {
-        // Every outer coordinate is railed: no free rho direction survives, so
-        // Var(rho) is the zero-dimensional zero matrix and the inflation
-        // C = A Var(rho) A^T is EXACTLY the p x p zero matrix at identified
-        // interior rank 0. This is an exact value, not a missing one — the same
-        // identity `gam-predict/src/lib.rs:325-336` relies on when `lambdas` is
-        // empty ("Vp = Vb exactly ... an identity, not a fallback to a weaker
-        // uncertainty definition"). Returning `Ok(None)` here made it
-        // indistinguishable from the genuinely-undefined non-PD-interior case
-        // below and left the fit reporting no corrected covariance at all.
-        return Ok(Ok((Array2::<f64>::zeros((p_total, p_total)), 0)));
-    };
-    let included = &identified.included;
-    let ki = included.len();
-
-    // C = (V·U_inc) · V_ρ · (V·U_inc)ᵀ — symmetric PSD by construction.
-    let mut u_inc = Array2::<f64>::zeros((p_total, ki));
-    for (col, &o) in included.iter().enumerate() {
-        u_inc.column_mut(col).assign(&u_mat.column(o));
-    }
-    let a_mat = v_cond.dot(&u_inc);
-    let mut correction = a_mat.dot(&inverted.inverse).dot(&a_mat.t());
-
-    symmetrize_dense_in_place(&mut correction);
-    Ok(Ok((correction, inverted.active_rank)))
-}
-
-/// `V_ρ` on the identified subspace of the non-excluded outer coordinates.
-///
-/// Outer coordinates in `excluded_outer` (box rails and typed AsymptoteRail
-/// coordinates) have no finite ρ-variance and are left out; with every
-/// coordinate excluded `included` is empty and nothing is inverted. A curvature
-/// the certificate could not have passed is the typed absence
-/// `SmoothingCorrectionAbsence::InteriorRhoHessianRefused`.
-pub(crate) struct IdentifiedRhoCovariance {
-    /// The outer coordinates `V_ρ` is defined over, in outer order.
-    pub(crate) included: Vec<usize>,
-    /// The identified-subspace inverse over `included`; `None` exactly when
-    /// `included` is empty, where there is nothing to invert.
-    pub(crate) inverted: Option<gam_solve::estimate::InvertedRhoHessian>,
-}
-
-pub(crate) fn identified_rho_covariance(
-    outer_hessian: &Array2<f64>,
-    outer_gradient: &Array1<f64>,
-    excluded_outer: &[usize],
-) -> Result<
-    Result<IdentifiedRhoCovariance, gam_solve::model_types::SmoothingCorrectionAbsence>,
-    String,
-> {
-    let k_outer = outer_hessian.nrows();
-    if outer_hessian.ncols() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer Hessian shape {:?} is not square",
-            outer_hessian.dim()
-        ));
-    }
-    if !outer_gradient.is_empty() && outer_gradient.len() != k_outer {
-        return Err(format!(
-            "smoothing correction: outer gradient has {} coordinate(s) for {k_outer}",
-            outer_gradient.len()
-        ));
-    }
-    // Interior V_ρ: strict SPD inverse of the non-excluded outer sub-block.
-    let included: Vec<usize> = (0..k_outer)
-        .filter(|o| !excluded_outer.contains(o))
-        .collect();
-    let ki = included.len();
-    if ki == 0 {
-        return Ok(Ok(IdentifiedRhoCovariance {
-            included,
-            inverted: None,
-        }));
-    }
-    let mut h_sub = Array2::<f64>::zeros((ki, ki));
-    for (i, &oi) in included.iter().enumerate() {
-        for (j, &oj) in included.iter().enumerate() {
-            h_sub[[i, j]] = outer_hessian[[oi, oj]];
-        }
-    }
-    let g_sub = if outer_gradient.is_empty() {
-        Array1::<f64>::zeros(0)
-    } else {
-        included
-            .iter()
-            .map(|&o| outer_gradient[o])
-            .collect::<Array1<f64>>()
-    };
-    // The ρ-Hessian's triangles are separate accumulations of the same mixed
-    // partial (Clairaut), so their skew part is assembly error, not rounding:
-    // symmetrize it and forward that measured defect as a `‖δH‖₂` component,
-    // exactly as the standard lane does (#2748), since the inverter takes an
-    // exactly mirrored ρ-Hessian.
-    let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&h_sub);
-    gam_linalg::matrix::symmetrize_in_place(&mut h_sub);
-    let measured_hessian_error = [gam_linalg::curvature_resolution::MeasuredHessianError::new(
-        "outer rho-Hessian symmetrization defect |(H - H')/2|_2",
-        symmetrization_defect,
-    )];
-    match gam_solve::estimate::invert_identified_rho_hessian(
-        &h_sub,
+    let inverted = match gam_solve::estimate::invert_identified_rho_hessian(
+        outer_hessian,
         0,
-        &g_sub,
+        outer_gradient,
         None,
-        &measured_hessian_error,
+        excluded_outer,
+        &[],
     ) {
-        Ok(inverted) => Ok(Ok(IdentifiedRhoCovariance {
-            included,
-            inverted: Some(inverted),
-        })),
+        Ok(inverted) => inverted,
         Err(refusal) => {
-            log::debug!(
-                "[smoothing-correction] branch=unavailable reason=interior-rho-hessian-refused \
-                     rho_dimension={k_outer} railed={}: {refusal}",
-                k_outer - ki,
-            );
-            Ok(Err(
+            return Ok(Err(
                 gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
                     refusal,
                 },
-            ))
+            ));
         }
-    }
+    };
+    let factor = v_cond.dot(u_mat).dot(&inverted.root);
+    let mut correction = factor.dot(&factor.t());
+    symmetrize_dense_in_place(&mut correction);
+    Ok(Ok((correction, factor.ncols())))
 }
 
 #[cfg(test)]
@@ -3552,7 +3453,7 @@ mod required_covariance_tests {
             None,
             None,
         )
-        .expect("a proper bounded posterior");
+        .expect("proper lower-truncated Gaussian posterior");
         let constrained = posterior
             .geometry
             .constrained_posterior
@@ -3573,7 +3474,7 @@ mod required_covariance_tests {
         );
         let variance = posterior
             .covariance_conditional
-            .expect("requested covariance")[[0, 0]];
+            .expect("requested truncated covariance")[[0, 0]];
         assert!(
             variance > 0.0 && variance < 1.0,
             "finite inequality multiplier must leave variance strictly between the active-face \
@@ -3651,7 +3552,7 @@ mod required_covariance_tests {
             score: array![-1.0],
         };
         let from_score = lower_bounded_posterior(spec, &states, None, Some(&retained))
-            .expect("the retained joint score is sufficient evidence for the constrained posterior");
+            .expect("the retained joint score is sufficient evidence for the truncated posterior");
 
         let center_ws = from_working_sets
             .geometry
@@ -3701,7 +3602,9 @@ mod required_covariance_tests {
 #[cfg(test)]
 mod smoothing_corrected_tests {
     use super::*;
-    use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
+    use gam_solve::constrained_posterior::{
+        ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
+    };
     use ndarray::array;
 
     /// Precision 2 and centre `center` on `β ≥ 0`, corrected by `C = (Σ·u)²·V_ρ` with `u = 1`
@@ -3710,13 +3613,18 @@ mod smoothing_corrected_tests {
         let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
             .expect("one nonnegativity row");
         let ambient = array![[0.5]];
-        let posterior = ConstrainedPosteriorGeometry::new(
+        let truncation = constrained_posterior_correction_from_covariance(
+            &ambient,
+            &array![center],
+            &constraints,
+        )
+        .expect("the truncation at the mode");
+        let posterior = ConstrainedPosteriorGeometry::with_moments(
             constraints,
             array![center.max(0.0)],
             array![center],
-            ambient.clone(),
-        )
-        .expect("the moments");
+            truncation,
+        );
         let reported = posterior
             .covariance(&ambient)
             .expect("the reported covariance");
@@ -3741,30 +3649,41 @@ mod smoothing_corrected_tests {
         (reported, corrected)
     }
 
-    /// The correction reads the covariance of the free Gaussian, `C = ½²·½`, on both sides of
-    /// the bound, and the corrected law moves the draws of `N(center, Σ + C)`. A bound forty
-    /// standard deviations away changes nothing.
+    /// The correction reads the covariance before the truncation, `C = ½²·½`, on both sides of
+    /// the bound, and the corrected law is truncated once, at `Σ + C` and with the slope the
+    /// density had at the mode. A bound forty standard deviations away changes nothing.
     #[test]
-    fn a_constrained_fit_is_corrected_before_its_draws_move() {
+    fn a_constrained_fit_is_corrected_before_it_is_truncated() {
+        let is = |matrix: &Array2<f64>, value: f64| {
+            assert!((matrix[[0, 0]] - value).abs() <= 1e-15, "{} is not {value}", matrix[[0, 0]]);
+        };
         let (reported, slack) = corrected(40.0);
-        assert_eq!(reported, array![[0.5]]);
-        assert!((slack.correction[[0, 0]] - 0.125).abs() <= 1e-15);
-        assert!((slack.covariance[[0, 0]] - 0.625).abs() <= 1e-15);
+        is(&reported, 0.5);
+        is(&slack.correction, 0.125);
+        is(&slack.covariance, 0.625);
 
-        // `max(β, 0)` of a normal about the bound has variance `(1 − 1/π)/2` of it.
-        let share = 0.5 * (1.0 - std::f64::consts::FRAC_1_PI);
+        // At the wall the law is a half-normal, of variance `(1 − 2/π)·(Σ + C)`.
         let (reported, active) = corrected(0.0);
-        assert!((reported[[0, 0]] - share * 0.5).abs() <= 1e-3 * 0.5);
-        assert!((active.correction[[0, 0]] - 0.125).abs() <= 1e-15);
-        assert!((active.covariance[[0, 0]] - share * 0.625).abs() <= 1e-3 * 0.625);
+        let half_normal = 1.0 - 2.0 / std::f64::consts::PI;
+        is(&reported, half_normal * 0.5);
+        is(&active.correction, 0.125);
+        is(&active.covariance, half_normal * 0.625);
 
-        // Past the bound the wider Gaussian keeps the centre and reaches further across it.
+        // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
         let (_, past) = corrected(-1.0);
-        let sd = 0.625_f64.sqrt();
-        let (above, density) =
-            (gam_math::probability::normal_cdf(-1.0 / sd), gam_math::probability::normal_pdf(1.0 / sd));
-        let mean = sd * density - above;
-        let expected = 1.625 * above - sd * density - mean * mean;
-        assert!((past.covariance[[0, 0]] - expected).abs() <= 1e-3 * 0.625);
+        let constraints = gam_problem::LinearInequalityConstraints::new(array![[1.0]], array![0.0])
+            .expect("one nonnegativity row");
+        let ambient = array![[0.625]];
+        let law = constrained_posterior_correction_from_covariance(
+            &ambient,
+            &array![-1.25],
+            &constraints,
+        )
+        .expect("the truncation of the corrected law")
+        .expect("a bound two standard deviations past the centre is visible");
+        let expected = law
+            .truncated_covariance_psd(&ambient, &constraints)
+            .expect("a truncated variance");
+        is(&past.covariance, expected[[0, 0]]);
     }
 }

@@ -191,6 +191,7 @@ mod per_term_edf_tests {
                 edf_total,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
+                smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -257,6 +258,7 @@ mod per_term_edf_tests {
                 edf_total: p as f64,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
+                smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(eye(p)),
                 reparam_qs: None,
@@ -2041,28 +2043,12 @@ pub enum FaceSearch {
     NotCertified { reason: String },
 }
 
-/// Where the posterior of the coefficients is centred. The published coefficients are the mode of a
-/// fit without inequality constraints, and under a curved link the mode of a skewed posterior is
-/// not its mean.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum PosteriorCenter {
-    /// At the published coefficients.
-    #[default]
-    AtCoefficients,
-    /// This far from the published coefficients.
-    Shifted(Array1<f64>),
-    /// Nowhere that could be found, for this reason: the data say too little for a posterior mean.
-    NotFound(String),
-}
-
 /// Post-fit artifacts needed by downstream diagnostics/inference without
 /// re-running PIRLS.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct FitArtifacts {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub pirls: Option<crate::pirls::PirlsResult>,
-    /// Read through [`UnifiedFitResult::posterior_shift`].
-    pub posterior_center: PosteriorCenter,
     #[serde(default)]
     pub null_space_logdet: Option<f64>,
     #[serde(default)]
@@ -2425,7 +2411,6 @@ impl std::fmt::Debug for FitArtifacts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FitArtifacts")
             .field("pirls", &self.pirls.as_ref().map(|_| "..."))
-            .field("posterior_center", &self.posterior_center)
             .field("null_space_logdet", &self.null_space_logdet)
             .field("null_space_dim", &self.null_space_dim)
             .field("null_deviance", &self.null_deviance)
@@ -2527,6 +2512,9 @@ pub enum SmoothingCorrectionMethod {
         active_rank: usize,
         rho_dimension: usize,
     },
+    /// The first-order correction with each parameter's own part exchanged for the average over it
+    /// ([`crate::strength_average`]).
+    AveragedOverStrengths { rho_dimension: usize },
 }
 
 /// Why a fit that selected smoothing parameters retains no smoothing-uncertainty correction.
@@ -2539,7 +2527,7 @@ pub enum SmoothingCorrectionAbsence {
     OuterHessianUndeclared { reason: OuterHessianAbsence },
     /// The interior ρ-Hessian was formed but refused inversion on its identified subspace.
     InteriorRhoHessianRefused { refusal: String },
-    /// The constraints' effect on the corrected covariance could not be found.
+    /// The corrected covariance could not be truncated to the constrained feasible set.
     ConstrainedTruncationRefused { detail: String },
     /// A fit whose inference stayed factorized (the dense covariance bundle was not reserved)
     /// could not reserve the workspace the first-order correction is assembled in (#3283).
@@ -2550,7 +2538,7 @@ pub enum SmoothingCorrectionAbsence {
     FamilyHyperScoresUnrecorded { psi_dimension: usize },
 }
 
-/// Why a custom-family outer search declares no analytic ρ-Hessian.
+/// Why an outer search has no analytic ρ-Hessian.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
@@ -2561,7 +2549,8 @@ pub enum OuterHessianAbsence {
     FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
     ArmedJeffreysWithoutThirdInformationDerivative,
-    /// The smoothing selector published no analytic ρ-Hessian at its terminal point.
+    /// The smoothing selector published no analytic ρ-Hessian at its terminal point, or its
+    /// criterion has none.
     NotPublished,
 }
 
@@ -2592,7 +2581,7 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
             }
             Self::ConstrainedTruncationRefused { detail } => write!(
                 f,
-                "the constraints' effect on the corrected covariance could not be found: {detail}"
+                "the corrected covariance could not be truncated to the feasible set: {detail}"
             ),
             Self::CorrectionWorkspaceRefused { detail } => write!(
                 f,
@@ -2613,14 +2602,13 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
 /// publishes standard errors without a covariance (#2960). The correction `C = J·V_ρ·Jᵀ` is then
 /// kept as the square-root factor it is assembled from, `C = B·Bᵀ` with `B` of shape `p × r`
 /// (`r` the identified rank of `V_ρ`), so no `p × p` matrix is formed. A consumer applies
-/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law
-/// moves the draws of the Gaussian with this covariance, and reads it as
-/// `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`.
+/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law is the
+/// truncation at `Vp`'s own lift, `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the dense branch builds it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactorizedSmoothingCorrection {
     /// `B` in the frame of the published coefficients, `C = B·Bᵀ`.
     pub factor: Array2<f64>,
-    /// `sqrt(diag(Vp))` of the published coefficients, under the constraints of a
+    /// `sqrt(diag(Vp))` of the published coefficients, truncated to the feasible set on a
     /// constrained fit, solved beside [`FitInference::factorized_standard_errors`].
     pub standard_errors: Array1<f64>,
 }
@@ -2649,6 +2637,8 @@ pub struct FitInference {
     /// `smoothing_correction_factorized`. Required whenever either is present;
     /// `None` means no correction was retained.
     pub smoothing_correction_method: Option<SmoothingCorrectionMethod>,
+    /// `J·V_ρ·Jᵀ` beside an averaged `smoothing_correction`, for the corrected degrees of freedom.
+    pub smoothing_correction_first_order: Option<Array2<f64>>,
     /// The typed reason a fit that selected smoothing parameters publishes no
     /// `beta_covariance_corrected`. `None` whenever the corrected covariance is published, in
     /// full or as the factorized branch's `smoothing_correction_factorized` (#3283), or the fit
@@ -3324,6 +3314,7 @@ mod assembly_inner_status_gate_tests {
                 edf_total: 1.0,
                 smoothing_correction: None,
                 smoothing_correction_method: None,
+                smoothing_correction_first_order: None,
                 smoothing_correction_absence: None,
                 penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(hessian),
                 reparam_qs: None,
@@ -4117,6 +4108,7 @@ mod assembly_inner_status_gate_tests {
                 weighted_gram: &gram,
                 coeff_range: 0..2,
                 structural_penalties: &[Array2::eye(2)],
+                random_effects: &[],
                 scale: gam_terms::inference::smooth_score_test::ScoreTestScale::Known {
                     covariance_scale: 1.0,
                 },
@@ -4616,6 +4608,12 @@ impl FitInference {
         if let Some(v) = self.smoothing_correction.as_ref() {
             validate_all_finite_estimation("fit_result.smoothing_correction", v.iter().copied())?;
         }
+        if let Some(v) = self.smoothing_correction_first_order.as_ref() {
+            validate_all_finite_estimation(
+                "fit_result.smoothing_correction_first_order",
+                v.iter().copied(),
+            )?;
+        }
         if let Some(v) = self.reparam_qs.as_ref() {
             validate_all_finite_estimation("fit_result.reparam_qs", v.iter().copied())?;
         }
@@ -4729,12 +4727,8 @@ fn flatten_block_lambdas(blocks: &[FittedBlock]) -> Array1<f64> {
     flatten_blocks_field(blocks, |b| &b.lambdas)
 }
 
-/// The one explanation every ranking surface gives for an absent criterion.
-///
-/// Kept as a single constant so the summary, `evidence`, `compare_models` and
-/// the Bayes-factor path cannot drift into describing the same state three
-/// different ways (#2595).
-pub const NO_CRITERION_AT_EXACT_FIT: &str = "this fit has no REML/LAML criterion value: the fitted mean reproduces the response to \
+/// Why a fit at the zero-dispersion boundary has no criterion at all (#2595).
+const NO_CRITERION_AT_EXACT_FIT: &str = "this fit has no REML/LAML criterion value: the fitted mean reproduces the response to \
      floating-point resolution, so the profiled Gaussian scale is exactly zero and the \
      restricted likelihood is unbounded. Evidence, Bayes factors and cross-model comparison \
      are undefined for an exactly-interpolating fit; compare it on predictive accuracy \
@@ -4748,6 +4742,14 @@ pub const NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE: &str = "this fit reports i
      penalty null-space dimension and log-determinant, and this fit family does not produce \
      them. Compare its raw criterion only against fits of the same family and penalty \
      structure, or compare on predictive accuracy";
+
+/// Why a fit under inequality constraints has no comparable criterion. A standard fit takes
+/// its criterion from the fit without them, and a custom family integrates over what they
+/// leave of the posterior; neither divides by what they leave of the prior.
+const NO_COMPARABLE_CRITERION_UNDER_CONSTRAINTS: &str = "this fit obeys inequality constraints (a shape, a bound on a coefficient or an increasing \
+     link), and its raw REML/LAML criterion (raw_reml_score) leaves out what they rule out, so \
+     it can't be compared with the criterion of another model. Compare on corrected AIC or on \
+     predictive accuracy";
 
 /// The exact-fit Gaussian boundary, from the three quantities that define it.
 ///
@@ -4837,9 +4839,8 @@ impl UnifiedFitResult {
     /// The fit's REML/LAML criterion, or `None` when no finite criterion exists at this fit.
     ///
     /// Callers that rank, compare, or normalize must propagate the absence, not substitute a
-    /// number for it; [`NO_CRITERION_AT_EXACT_FIT`] is the one explanation to refuse with. The
-    /// answer is decided by [`Self::at_zero_dispersion_boundary`] and not by the stored number
-    /// alone.
+    /// number for it; [`Self::no_comparable_criterion`] explains it. The answer is decided by
+    /// [`Self::at_zero_dispersion_boundary`] and not by the stored number alone.
     pub fn reml_score(&self) -> Option<f64> {
         self.reml_score
             .filter(|_| !self.at_zero_dispersion_boundary())
@@ -4855,16 +4856,41 @@ impl UnifiedFitResult {
     /// `½·q·log 2π − ½·log|H₀/(nφ)|`, which cancels those units and leaves the
     /// `½·q·log n` of BIC.
     ///
-    /// `Ok(None)` when [`Self::reml_score`] is `None`, since the normalizer is a
-    /// correction to a criterion and a fit without one has no comparable score,
-    /// and when the fit carries no null-space metadata
-    /// ([`NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE`]).
+    /// `Ok(None)` exactly when [`Self::no_comparable_criterion`] gives a reason.
     pub fn comparable_reml_score(&self) -> Result<Option<f64>, String> {
+        match self.no_comparable_criterion() {
+            Some(_) => Ok(None),
+            None => self.normalized_reml_score(),
+        }
+    }
+
+    /// [`Self::comparable_reml_score`] whether or not the fit is constrained. It ranks only
+    /// fits under the same constraints, such as the candidates of one topology choice.
+    pub fn normalized_reml_score(&self) -> Result<Option<f64>, String> {
         match (self.artifacts.null_space_dim, self.artifacts.null_space_logdet) {
             (Some(null_dim), Some(hessian_logdet)) => {
                 self.comparable_reml_score_over(null_dim, hessian_logdet)
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Why this fit has no criterion that ranks it against another model, if it has none.
+    pub fn no_comparable_criterion(&self) -> Option<&'static str> {
+        let constrained = self
+            .geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.constrained_posterior.is_some());
+        let normalized =
+            self.artifacts.null_space_dim.is_some() && self.artifacts.null_space_logdet.is_some();
+        if self.reml_score().is_none() {
+            Some(NO_CRITERION_AT_EXACT_FIT)
+        } else if constrained {
+            Some(NO_COMPARABLE_CRITERION_UNDER_CONSTRAINTS)
+        } else if !normalized {
+            Some(NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE)
+        } else {
+            None
         }
     }
 
@@ -4915,7 +4941,7 @@ impl UnifiedFitResult {
 
     /// The log-likelihood at the fitted coefficient mode (gam#2921).
     ///
-    /// A constrained custom-family fit publishes its posterior mean as
+    /// A constrained custom-family fit publishes its truncated posterior mean as
     /// the coefficients, and [`Self::log_likelihood`] is evaluated there, so the
     /// returned model reproduces it. The mode's value is kept on the
     /// constrained-posterior geometry for statistics that belong to the mode.
@@ -4976,18 +5002,6 @@ impl UnifiedFitResult {
             )));
         }
         Ok(())
-    }
-
-    /// The centre of the posterior less the published coefficients, `None` where they are the
-    /// centre. A fit whose posterior has no centre refuses, with the reason.
-    pub fn posterior_shift(&self) -> Result<Option<&Array1<f64>>, EstimationError> {
-        match &self.artifacts.posterior_center {
-            PosteriorCenter::AtCoefficients => Ok(None),
-            PosteriorCenter::Shifted(shift) => Ok(Some(shift)),
-            PosteriorCenter::NotFound(reason) => {
-                Err(EstimationError::InvalidInput(reason.clone()))
-            }
-        }
     }
 
     pub fn try_from_parts(parts: UnifiedFitResultParts) -> Result<Self, EstimationError> {
@@ -5068,16 +5082,6 @@ impl UnifiedFitResult {
             )?;
         }
         let beta = flatten_block_betas(&blocks);
-        if let PosteriorCenter::Shifted(shift) = &artifacts.posterior_center {
-            validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
-            if shift.len() != beta.len() {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
-                    shift.len(),
-                    beta.len()
-                );
-            }
-        }
         let block_lambdas = flatten_block_lambdas(&blocks);
         if block_lambdas != lambdas {
             bail_fit_result_invariant!("UnifiedFitResult top-level lambdas must match block lambdas concatenated in block order"
@@ -5606,7 +5610,7 @@ impl UnifiedFitResult {
     /// gauge's shift as [`Self::beta_from_gauge_shift`] is.
     ///
     /// Both are that vector on a free fit. Under inequality constraints `beta` is
-    /// the constrained posterior's mean, `H` times the mode misses `XᵀWz` by the
+    /// the truncated posterior's mean, `H` times the mode misses `XᵀWz` by the
     /// multipliers, and `c` is the posterior's ambient centre.
     pub fn mode_and_working_solution(
         &self,
@@ -5964,9 +5968,6 @@ impl UnifiedFitResult {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
-        if let PosteriorCenter::Shifted(shift) = &mut lifted.artifacts.posterior_center {
-            *shift = frame.t_full.dot(shift);
-        }
         lifted.covariance_conditional = self
             .covariance_conditional
             .as_ref()
@@ -6001,6 +6002,10 @@ impl UnifiedFitResult {
                     "frequentist covariance",
                 ),
                 (&mut inference.smoothing_correction, "smoothing correction"),
+                (
+                    &mut inference.smoothing_correction_first_order,
+                    "first-order smoothing correction",
+                ),
             ] {
                 if let Some(matrix) = slot.take() {
                     *slot = Some(push_forward(&matrix, label)?);
@@ -6076,57 +6081,22 @@ impl UnifiedFitResult {
             })
     }
 
-    /// The saved penalized precision of `coefficients` coefficients and, when it lives on the active
-    /// coordinates of `β = T·θ + a` (`FitGeometry`), the section `T` that lifts it: the covariance
-    /// of the coefficients is then `T·Cov(θ)·Tᵀ` (gam#1561).
-    pub fn coefficient_precision(
-        &self,
-        coefficients: usize,
-    ) -> Result<(&Array2<f64>, Option<&Array2<f64>>), String> {
-        let precision = self
-            .penalized_hessian()
-            .ok_or_else(|| "the fit saved no penalized precision".to_string())?;
-        let gauge = self
-            .geometry
-            .as_ref()
-            .map(|geometry| &geometry.coefficient_gauge)
-            .filter(|gauge| !gauge.is_identity());
-        let (active, lift) = match gauge {
-            Some(gauge) => {
-                gauge.validate()?;
-                if gauge.raw_total() != coefficients {
-                    return Err(format!(
-                        "the coefficient gauge lifts to {} coefficients instead of {coefficients}",
-                        gauge.raw_total()
-                    ));
-                }
-                (gauge.reduced_total(), Some(&gauge.t_full))
-            }
-            None => (coefficients, None),
-        };
-        if precision.dim() != (active, active) {
-            return Err(format!(
-                "the saved penalized precision is {}x{} for {active} active coefficients",
-                precision.nrows(),
-                precision.ncols()
-            ));
-        }
-        if precision.iter().all(|&value| value == 0.0) {
-            return Err("the saved penalized precision is zero".to_string());
-        }
-        Ok((precision, lift))
-    }
-
-    /// Smoothing-parameter uncertainty covariance contribution `J·Var(ρ)·Jᵀ`
-    /// in coefficient space, on the same dispersion scale as the conditional
-    /// covariance `Vb = φ·H⁻¹`. This is the exact ρ-uncertainty term assembled
-    /// from the IFT `dβ̂/dρ` and the outer Hessian at the fit optimum; the
-    /// model-comparison machinery divides it by `φ` to recover the H⁻¹-scale
-    /// ρ-covariance needed for the Wood–Pya–Säfken corrected EDF.
+    /// What the uncertainty of the smoothing parameters adds to the conditional covariance
+    /// `Vb = φ·H⁻¹`, on the same scale. [`Self::smoothing_correction_method`] says how.
     pub fn smoothing_correction(&self) -> Option<&Array2<f64>> {
         self.inference
             .as_ref()
             .and_then(|inf| inf.smoothing_correction.as_ref())
+    }
+
+    /// `J·V_ρ·Jᵀ`, `J = ∂β̂/∂ρ`, which divided by `φ` gives the corrected degrees of freedom of
+    /// Wood, Pya and Säfken: kept beside an averaged correction, and else the published one.
+    pub fn smoothing_correction_first_order(&self) -> Option<&Array2<f64>> {
+        let inference = self.inference.as_ref()?;
+        inference
+            .smoothing_correction_first_order
+            .as_ref()
+            .or(inference.smoothing_correction.as_ref())
     }
 
     pub fn smoothing_correction_method(&self) -> Option<SmoothingCorrectionMethod> {

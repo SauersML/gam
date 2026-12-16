@@ -136,6 +136,13 @@ fn fit_standard_base(
 ) -> Result<StandardBaseFit, gam_solve::estimate::EstimationError> {
     let family = &request.family;
     let options = &request.options;
+    if request.wiggle.is_some() && !request.penalty_block_gamma_priors.is_empty() {
+        return Err(gam_solve::estimate::EstimationError::InvalidInput(
+            "precision_hyperpriors is not supported with a flexible link, whose joint fit does not \
+             read them"
+                .to_string(),
+        ));
+    }
     if let Some(latent_coord) = request.latent_coord.as_ref() {
         if !request.coefficient_groups.is_empty() || !request.penalty_block_gamma_priors.is_empty()
         {
@@ -155,9 +162,7 @@ fn fit_standard_base(
             family.clone(),
             options,
         )
-    } else if !request.coefficient_groups.is_empty()
-        || !request.penalty_block_gamma_priors.is_empty()
-    {
+    } else if !request.coefficient_groups.is_empty() {
         let fitted = fit_term_collection_with_coefficient_groups_and_penalty_block_gamma_priors(
             request.data.view(),
             request.y.view(),
@@ -182,6 +187,25 @@ fn fit_standard_base(
             },
         )
     } else {
+        let mut options = options.clone();
+        let mut realized_design = realized_design;
+        if !request.penalty_block_gamma_priors.is_empty() {
+            // The labels of the priors name the penalties of the design.
+            let design = match realized_design {
+                Some(design) => design,
+                None => gam_terms::smooth::build_term_collection_design_with_policy(
+                    request.data.view(),
+                    &request.spec,
+                    &options.resource_policy,
+                )?,
+            };
+            options.rho_prior =
+                gam_terms::smooth::penalty_priors::realize_keyed_penalty_block_gamma_priors(
+                    &design,
+                    &request.penalty_block_gamma_priors,
+                )?;
+            realized_design = Some(design);
+        }
         fit_term_collectionwith_spatial_length_scale_optimization_on_design(
             request.data.view(),
             request.y.as_ref().clone(),
@@ -189,7 +213,7 @@ fn fit_standard_base(
             request.offset.as_ref().clone(),
             &request.spec,
             family.clone(),
-            options,
+            &options,
             &request.kappa_options,
             realized_design,
         )
@@ -1347,7 +1371,13 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         if let Some(cov) = inference.beta_covariance_frequentist.as_mut() {
             rescale_covariance_coordinates(cov, &row_factors);
         }
-        if let Some(correction) = inference.smoothing_correction.as_mut() {
+        for correction in [
+            inference.smoothing_correction.as_mut(),
+            inference.smoothing_correction_first_order.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             rescale_covariance_coordinates(correction, &row_factors);
         }
         if let Some(se) = inference.factorized_standard_errors.as_mut() {
@@ -1489,6 +1519,7 @@ fn publish_raw_gaussian_location_scale_predictors(
             let runtime = SavedLinkWiggleRuntime {
                 knots: knots.to_vec(),
                 degree,
+                penalty_metadata: None,
                 beta: beta.clone(),
                 frozen_index_beta: None,
             };
@@ -2006,11 +2037,12 @@ struct SurvivalSmoothingSelection {
     outer_gradient: Option<Array1<f64>>,
 }
 
-/// The start of the smoothing selector's first inner solve (#4589).
+/// The log-strengths the smoothing selector starts at and the start of its first
+/// inner solve (#4589).
 ///
 /// Without delayed entry the inner penalized objective is convex on the
 /// monotonicity cone, every certified solve has one objective value, and the
-/// cold structural start `beta0` is returned as is.
+/// seed `ρ` and the cold structural start `beta0` are returned as they are.
 ///
 /// A delayed-entry row subtracts `exp(η_entry)` curvature, and the objective
 /// can then hold more than one certified mode at one ρ. The cold start has
@@ -2026,22 +2058,33 @@ struct SurvivalSmoothingSelection {
 /// approximation exists, so the start is the candidate with the lowest
 /// penalized objective among those where the LAML gives a value and a
 /// ρ-gradient. On a small cohort the collapsed branch can hold the lower mode
-/// of the two, and the start is then not the lowest certified mode. When the
-/// LAML evaluates at no candidate, the start is the lowest certified mode.
-/// With no candidate at all it is the cold start. In both cases the selector's
-/// first evaluation decides through its typed path.
+/// of the two, and the start is then not the lowest certified mode.
+///
+/// The LAML can have no value at either start. The time penalty at the seed ρ is
+/// then too weak to hold the curvature the entry term removes, and both solves
+/// end on the collapsed branch or do not certify. The outer search retreats from
+/// such a ρ only once it has a value to retreat to, so every λ is raised by one
+/// e-fold at a time until the LAML evaluates. The first ρ where it does is the
+/// start, not a heavier one: far above it the criterion is flat in ρ, the time
+/// block has collapsed to its penalty's null space, and a search started there
+/// stays there.
+///
+/// When the LAML evaluates nowhere up to `upper_rho`, the start is the seed ρ
+/// and its lowest certified mode, or the cold start without one. The selector's
+/// first evaluation then decides through its typed path.
 fn survival_first_inner_start(
     model: &crate::survival::WorkingModelSurvival,
     beta0: &Array1<f64>,
     intercept_column: Option<usize>,
     structural_lower_bounds: Option<&Array1<f64>>,
     seed_rho: &Array1<f64>,
-) -> Array1<f64> {
+    upper_rho: &Array1<f64>,
+) -> (Array1<f64>, Array1<f64>) {
     let Some(exponential_start) = intercept_column
         .filter(|_| model.has_delayed_entry())
         .and_then(|column| model.exponential_baseline_start(column))
     else {
-        return beta0.clone();
+        return (seed_rho.clone(), beta0.clone());
     };
     struct SeedSolve {
         end_point: Array1<f64>,
@@ -2052,10 +2095,12 @@ fn survival_first_inner_start(
         /// point; `None` without one.
         laml: Option<Result<(), gam_solve::estimate::EstimationError>>,
     }
-    let solve_at_seed =
-        |start: &Array1<f64>| -> Result<SeedSolve, gam_solve::estimate::EstimationError> {
+    let solve_at =
+        |rho: &Array1<f64>,
+         start: &Array1<f64>|
+         -> Result<SeedSolve, gam_solve::estimate::EstimationError> {
             let mut candidate = model.clone();
-            let lambdas = gam_problem::checked_exp_log_strengths(seed_rho.iter().copied())?;
+            let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
             candidate.set_penalty_lambdas(&lambdas)?;
             let opts = gam_solve::pirls::WorkingModelPirlsOptions {
                 max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
@@ -2079,7 +2124,7 @@ fn survival_first_inner_start(
                     .unified_lamlobjective_and_rhogradient(
                         &end_point,
                         &state,
-                        seed_rho,
+                        rho,
                         gam_problem::EvalMode::ValueAndGradient,
                     )
                     .map(|_| ())
@@ -2092,47 +2137,55 @@ fn survival_first_inner_start(
                 laml,
             })
         };
-    let solves = [
-        ("cold", solve_at_seed(beta0)),
-        ("exponential baseline", solve_at_seed(&exponential_start)),
-    ];
-    // Candidates where the LAML evaluates come first, then the lower objective.
-    // `min_by` keeps the first of equal candidates, which is the cold start.
-    let selected = solves
-        .iter()
-        .filter_map(|(name, solved)| match solved {
-            Ok(solve) => solve
-                .laml
-                .as_ref()
-                .map(|laml| (*name, solve, laml.is_err())),
-            Err(_) => None,
-        })
-        .min_by(|a, b| {
-            a.2.cmp(&b.2)
-                .then(a.1.penalized_objective.total_cmp(&b.1.penalized_objective))
-        });
-    for (name, solved) in &solves {
-        match solved {
-            Ok(solve) => log::debug!(
-                "[SURV-TRANS first inner start] {name}: status={:?} penalized objective={} \
-                 (penalty term {}) LAML: {}",
-                solve.status,
-                solve.penalized_objective,
-                solve.penalty,
-                match &solve.laml {
-                    None => "not evaluated".to_string(),
-                    Some(Ok(())) => "evaluates".to_string(),
-                    Some(Err(refusal)) => refusal.to_string(),
+    let mut rho = seed_rho.clone();
+    let mut at_seed = None;
+    loop {
+        let solves = [
+            ("cold", solve_at(&rho, beta0)),
+            ("exponential baseline", solve_at(&rho, &exponential_start)),
+        ];
+        for (name, solved) in &solves {
+            match solved {
+                Ok(solve) => log::debug!(
+                    "[SURV-TRANS first inner start] {name} at rho={rho}: status={:?} penalized \
+                     objective={} (penalty term {}) LAML: {}",
+                    solve.status,
+                    solve.penalized_objective,
+                    solve.penalty,
+                    match &solve.laml {
+                        None => "not evaluated".to_string(),
+                        Some(Ok(())) => "evaluates".to_string(),
+                        Some(Err(refusal)) => refusal.to_string(),
+                    }
+                ),
+                Err(error) => {
+                    log::debug!("[SURV-TRANS first inner start] {name} at rho={rho}: {error}")
                 }
-            ),
-            Err(error) => log::debug!("[SURV-TRANS first inner start] {name}: {error}"),
+            }
         }
+        // `min_by` keeps the first of equal candidates, which is the cold start.
+        let lowest = |evaluates: bool| {
+            solves
+                .iter()
+                .filter_map(|(_, solved)| solved.as_ref().ok())
+                .filter(|solve| solve.laml.as_ref().is_some_and(|laml| laml.is_ok() == evaluates))
+                .min_by(|a, b| a.penalized_objective.total_cmp(&b.penalized_objective))
+                .map(|solve| solve.end_point.clone())
+        };
+        if let Some(start) = lowest(true) {
+            return (rho, start);
+        }
+        let fallback = at_seed
+            .get_or_insert_with(|| lowest(false).unwrap_or_else(|| beta0.clone()))
+            .clone();
+        let raised = Array1::from_shape_fn(rho.len(), |k| {
+            (rho[k] + 1.0).min(upper_rho[k].max(rho[k]))
+        });
+        if raised == rho {
+            return (seed_rho.clone(), fallback);
+        }
+        rho = raised;
     }
-    log::debug!(
-        "[SURV-TRANS first inner start] selected={}",
-        selected.map_or("none", |(name, ..)| name)
-    );
-    selected.map_or_else(|| beta0.clone(), |(_, solve, _)| solve.end_point.clone())
 }
 
 fn optimize_survival_transformation_smoothing(
@@ -2164,6 +2217,26 @@ fn optimize_survival_transformation_smoothing(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let seed_rho = Array1::from_vec(seed_log_lambdas);
+
+    // The ρ domain is not a private `seed ± 12` box: that box was measured
+    // binding on every survival fit (#2670) — the time block's λ sat at exactly
+    // `seed·e¹²` with the search reporting convergence at the wall, because on
+    // a log-linear baseline the second-difference penalty's honest optimum is
+    // `λ → ∞` (the block collapsing to its null space). It is derived per block
+    // from the exit design and the block's penalty (#2812): a search reaching
+    // an edge has found a block that is unpenalized or collapsed to its null
+    // space to working precision.
+    let (lower, upper) = model.resolvability_rho_domain();
+    if lower.len() != num_smoothing {
+        return Err(FitFailure::raised(
+            gam_problem::FailureCategory::Invariant,
+            format!(
+                "survival smoothing domain has {} coordinates for {num_smoothing} smoothing \
+                 coordinates",
+                lower.len()
+            ),
+        ));
+    }
 
     // Memoize the most recent (ρ, cost, gradient) triple. The outer BFGS bridge
     // queries this objective through TWO separate closures — a value-only probe
@@ -2207,17 +2280,19 @@ fn optimize_survival_transformation_smoothing(
     // the inner convergence at drifted ρ. With delayed entry it need not be
     // convex: it can hold more than one certified mode at one ρ, and the seed
     // decides which one a solve reaches (#4589). The chain then follows the
-    // branch of its first mode, which `survival_first_inner_start` selects. A
-    // non-converged probe never advances the seed (see below). A converged probe
-    // advances it even when the LAML then refuses its mode.
-    let warm_beta: std::cell::RefCell<Array1<f64>> =
-        std::cell::RefCell::new(survival_first_inner_start(
-            model,
-            beta0,
-            intercept_column,
-            structural_lower_bounds,
-            &seed_rho,
-        ));
+    // branch of its first mode, which `survival_first_inner_start` selects. Only
+    // a mode the LAML values advances the seed (see below), so a refused probe
+    // cannot move the chain, or the published refit that starts from it, onto a
+    // branch where the criterion does not exist.
+    let (start_rho, first_inner_start) = survival_first_inner_start(
+        model,
+        beta0,
+        intercept_column,
+        structural_lower_bounds,
+        &seed_rho,
+        &upper,
+    );
+    let warm_beta: std::cell::RefCell<Array1<f64>> = std::cell::RefCell::new(first_inner_start);
     // Evaluate the LAML objective at a ρ proposal, its ρ-gradient when the order
     // asks for one, and its analytic ρ-Hessian when it asks for curvature: set the
     // λ, re-run the constrained inner PIRLS, and evaluate the unified survival
@@ -2354,11 +2429,6 @@ fn optimize_survival_transformation_smoothing(
                 summary.beta.as_ref().to_owned()
             }
         };
-        // Advance the warm start: a CERTIFIED inner mode at this ρ (the
-        // convergence gate above already rejected non-certified states) is the
-        // best available seed for the next, adjacent probe. Reached only after
-        // certification, so a refused probe leaves the previous good β̂ in place.
-        *warm_beta.borrow_mut() = beta.clone();
         let state = candidate.update_state(&beta).map_err(|error| {
             // Same rule as the LAML wrapper below: keep the source's
             // classification, add only context (#2531).
@@ -2431,29 +2501,13 @@ fn optimize_survival_transformation_smoothing(
                 reason: "survival smoothing LAML gradient was non-finite".to_string(),
             });
         }
+        // Advance the warm start: a certified inner mode the criterion has a value
+        // at is the best available seed for the next, adjacent probe.
+        *warm_beta.borrow_mut() = beta.clone();
         *eval_cache.borrow_mut() = Some((rho_smooth.to_owned(), cost, grad.clone(), beta));
         Ok((cost, grad, hessian))
     };
 
-    // The ρ domain is not a private `seed ± 12` box: that box was measured
-    // binding on every survival fit (#2670) — the time block's λ sat at exactly
-    // `seed·e¹²` with the search reporting convergence at the wall, because on
-    // a log-linear baseline the second-difference penalty's honest optimum is
-    // `λ → ∞` (the block collapsing to its null space). It is derived per block
-    // from the exit design and the block's penalty (#2812): a search reaching
-    // an edge has found a block that is unpenalized or collapsed to its null
-    // space to working precision.
-    let (lower, upper) = model.resolvability_rho_domain();
-    if lower.len() != num_smoothing {
-        return Err(FitFailure::raised(
-            gam_problem::FailureCategory::Invariant,
-            format!(
-                "survival smoothing domain has {} coordinates for {num_smoothing} smoothing \
-                 coordinates",
-                lower.len()
-            ),
-        ));
-    }
     let context =
         format!("survival transformation smoothing-parameter selection (dim={num_smoothing})");
     // `OuterProblem::run` returns `Ok` only after its analytic projected-KKT
@@ -2484,7 +2538,7 @@ fn optimize_survival_transformation_smoothing(
         // curvature the certificate judges. The exact Hessian is.
         .with_hessian(gam_problem::DeclaredHessianForm::Dense)
         .with_bounds(lower.clone(), upper.clone())
-        .with_initial_rho(seed_rho.clone());
+        .with_initial_rho(start_rho);
     let mut obj = problem.build_objective_with_eval_order(
         (),
         |_: &mut (), rho: &Array1<f64>| {
@@ -2595,7 +2649,7 @@ fn survival_conditional_covariance_from_penalized_hessian(
     Some(symm)
 }
 
-/// The constrained posterior of a bound-constrained survival transformation
+/// The cone-truncated posterior of a bound-constrained survival transformation
 /// fit (gam#3575).
 ///
 /// The inner solve minimizes `F(β) = −ℓ(β) + ½βᵀSβ` over `{β : β_j ≥ lb_j}`.
@@ -2609,8 +2663,9 @@ fn survival_conditional_covariance_from_penalized_hessian(
 /// publish. Each finite bound is one row `e_jᵀβ ≥ lb_j`.
 ///
 /// `None` when nothing is bounded or when no bound is within reach of the
-/// ambient law, where the Gaussian is the posterior.
-fn survival_bounded_posterior(
+/// ambient law at f64 resolution, where the truncation is invisible and the
+/// Gaussian IS the posterior.
+fn survival_bound_truncated_posterior(
     ambient: &Array2<f64>,
     mode: &Array1<f64>,
     penalized_gradient: &Array1<f64>,
@@ -2620,7 +2675,7 @@ fn survival_bounded_posterior(
     let p = mode.len();
     if ambient.dim() != (p, p) || penalized_gradient.len() != p || lower_bounds.len() != p {
         return Err(format!(
-            "survival posterior under bounds: a length-{p} mode against a {:?} covariance, a \
+            "survival truncated posterior: a length-{p} mode against a {:?} covariance, a \
              length-{} gradient and {} lower bounds",
             ambient.dim(),
             penalized_gradient.len(),
@@ -2639,19 +2694,65 @@ fn survival_bounded_posterior(
     }
     let constraints = gam_problem::LinearInequalityConstraints::new(a, b)?;
     let center = mode - &ambient.dot(penalized_gradient);
-    let normals = ambient.dot(&constraints.a.t());
-    let mut geometry = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::new(
+    let Some(correction) =
+        gam_solve::constrained_posterior::constrained_posterior_correction_from_covariance(
+            ambient,
+            &center,
+            &constraints,
+        )?
+    else {
+        return Ok(None);
+    };
+    let mut geometry = gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
         constraints,
         mode.clone(),
         center,
-        normals,
-    )?;
-    if geometry.correction()?.is_none() {
-        return Ok(None);
-    }
+        Some(correction),
+    );
     geometry.mode_log_likelihood = Some(mode_log_likelihood);
     geometry.validate_for_dimension(p)?;
     Ok(Some(geometry))
+}
+
+/// The penalties of a survival fit in the form the average over their strengths reads. One that
+/// restrains nothing keeps its place among the strengths.
+fn survival_canonical_penalties(
+    penalty_blocks: &[PenaltyBlock],
+    p: usize,
+) -> Result<Vec<gam_terms::construction::CanonicalPenalty>, String> {
+    penalty_blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let width = block.range.len();
+            let canonical = if width == 0 {
+                None
+            } else {
+                gam_terms::construction::canonicalize_penalty_spec_declared(
+                    &gam_terms::PenaltySpec::Block {
+                        local: block.matrix.clone(),
+                        col_range: block.range.clone(),
+                        structure_hint: None,
+                        op: None,
+                    },
+                    p,
+                    index,
+                    block.nullspace_dim,
+                    "survival smoothing correction",
+                )
+                .map_err(|error| error.to_string())?
+            };
+            Ok(canonical.unwrap_or_else(|| gam_terms::construction::CanonicalPenalty {
+                root: Array2::zeros((0, width)).into_shared(),
+                col_range: block.range.clone(),
+                total_dim: p,
+                nullity: width,
+                local: Array2::zeros((width, width)).into_shared(),
+                positive_eigenvalues: Vec::new(),
+                op: None,
+            }))
+        })
+        .collect()
 }
 
 fn survival_unified_fit_result(
@@ -2659,6 +2760,8 @@ fn survival_unified_fit_result(
     lambdas: Array1<f64>,
     summary: &gam_solve::pirls::WorkingModelPirlsResult,
     state: &gam_solve::pirls::WorkingState,
+    // The same coefficients without the penalties.
+    likelihood: &gam_solve::pirls::WorkingState,
     training_sample_size: usize,
     // Value identity of the rows this fit read — its entry times, exit times,
     // event codes and weights (Refs #4556). It travels beside the row count
@@ -2673,6 +2776,8 @@ fn survival_unified_fit_result(
     // gradient norm are inner quantities and must NOT be used for the outer.
     outer_iterations: usize,
     criterion_certificate: Option<gam_solve::estimate::OuterCriterionCertificate>,
+    // The smoothing criterion at the published ρ and mode.
+    reml_score: f64,
     // The analytic LAML ρ-Hessian at the selected ρ: the curvature the
     // smoothing correction inverts (#2912). `None` on the fixed-outer path.
     outer_hessian: Option<Array2<f64>>,
@@ -2726,12 +2831,16 @@ fn survival_unified_fit_result(
         log_lambdas.as_slice().unwrap_or(&[]),
         None,
     )?;
-    let reml_score = state.penalized_objective();
+    let penalized_objective = state.penalized_objective();
     gam_solve::estimate::validate_all_finite("survival fit beta", beta.iter().copied())?;
     gam_solve::estimate::validate_all_finite("survival fit lambdas", lambdas.iter().copied())?;
     gam_solve::estimate::ensure_finite_scalar("survival fit log_likelihood", state.log_likelihood)?;
     gam_solve::estimate::ensure_finite_scalar("survival fit deviance", state.deviance)?;
     gam_solve::estimate::ensure_finite_scalar("survival fit penalty", state.penalty_term)?;
+    gam_solve::estimate::ensure_finite_scalar(
+        "survival fit penalized objective",
+        penalized_objective,
+    )?;
     gam_solve::estimate::ensure_finite_scalar("survival fit reml_score", reml_score)?;
     gam_solve::estimate::ensure_finite_scalar(
         "survival fit gradient_norm",
@@ -2747,20 +2856,9 @@ fn survival_unified_fit_result(
         survival_transformation_edf(state, penalty_blocks)?;
     assert_eq!(edf_by_block.len(), lambdas.len());
     assert_eq!(penalty_block_trace.len(), lambdas.len());
-    // The data curvature beside `H` (gam#3346): the penalized Hessian is the
-    // observed information plus `S(λ) = Σ_k λ_k S_k` with no ridge (#2901), in
-    // the identity gauge's raw block coordinates, so `X'W_H X = H − S(λ)`. The
-    // smooth-term score test reads it; without it every survival smooth row was
-    // published with no p-value (gam#3568).
-    let mut weighted_gram = penalized_hessian.clone();
-    for block in penalty_blocks {
-        if block.lambda > 0.0 && !block.range.is_empty() {
-            let range = block.range.clone();
-            weighted_gram
-                .slice_mut(ndarray::s![range.clone(), range])
-                .scaled_add(-block.lambda, &block.matrix);
-        }
-    }
+    // The data curvature beside `H` (gam#3346), from its own rows: `H − S(λ)` loses its digits
+    // under a strength near its limit. The smooth-term score test reads it.
+    let weighted_gram = likelihood.hessian.to_dense();
 
     // #2373 defect C: a converged single-cause transformation/weibull survival
     // fit carries the full observed-information penalized Hessian
@@ -2771,18 +2869,17 @@ fn survival_unified_fit_result(
     // conditional covariance" (survival/predict.rs). The coefficient gauge here
     // is the identity (`Gauge::identity(&[beta.len()])` below), so `H⁻¹` is
     // already in the raw block coordinates β lives in — no gauge lift is needed
-    // (unlike the location-scale path's `lift_conditional_covariance`). Mirror
-    // that path's PD-failure semantics (survival/location_scale/fit.rs): an SPD
-    // Hessian yields the symmetrized inverse; a non-SPD one mints the fit with a
-    // typed-absent covariance so predict refuses honestly rather than consuming
-    // a fabricated nearby matrix.
+    // (unlike the location-scale path's `lift_conditional_covariance`). The
+    // caller's `reml_score` has already refused a mode whose Hessian is not SPD.
     let ambient_conditional =
         survival_conditional_covariance_from_penalized_hessian(&penalized_hessian);
     // gam#3575: the inner solve enforced the baseline cone `β_j ≥ lb_j`, so the
-    // posterior is that of the nearest point of the cone to a draw of `N(β_unc, H⁻¹)`.
-    // Its mean, not the mode, is what the fit publishes, with its covariance.
+    // posterior is `N(β_unc, H⁻¹)` restricted to the cone, not the Gaussian
+    // itself. Its mean — not the mode — is what the fit publishes, and its
+    // covariance is the truncated one. With no cone row within reach of the
+    // ambient law the truncation is invisible and nothing changes.
     let constrained_posterior = match (ambient_conditional.as_ref(), coefficient_lower_bounds) {
-        (Some(ambient), Some(lower_bounds)) => survival_bounded_posterior(
+        (Some(ambient), Some(lower_bounds)) => survival_bound_truncated_posterior(
             ambient,
             &beta,
             &state.gradient,
@@ -2821,7 +2918,7 @@ fn survival_unified_fit_result(
     // over, so the smoothing correction `J*V_rho*J'` is the zero matrix and
     // `Vp = Vb + 0 = Vb`. This is an identity of the definition, not a fallback
     // to a weaker uncertainty object -- it is the same one `gam-predict`'s
-    // `reported_covariance` applies when `lambdas.is_empty()`, stated on
+    // `select_uncertainty_backend` applies when `lambdas.is_empty()`, stated on
     // the ESTIMATOR instead of on the coordinate count, which is what this path
     // needs: it carries penalty blocks (so `lambdas` is non-empty) whose lambdas
     // were never selected.
@@ -2834,21 +2931,23 @@ fn survival_unified_fit_result(
     // compute. The sibling conditional covariance right above was persisted for
     // the same reason under #2373; this is the other half of that fix.
     //
-    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the first-order
-    // rho-uncertainty correction `C = A·V_ρ·Aᵀ`, `A = Vb·U`, from the analytic
-    // LAML rho-Hessian the certificate judged (#2912). Column k of `U` is
-    // `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's range, in the identity-gauge
-    // coordinates `Vb` lives in, and railed coordinates carry no finite
-    // rho-variance (#2337 Thm 2.3); the custom-family mint goes through the same
-    // helper, which drops directions under the certificate's gradient floor. A
+    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the correction
+    // averaged over every lambda (`gam_solve::strength_average`), with `V_ρ` from
+    // the analytic LAML rho-Hessian the certificate judged (#2912). A lambda at
+    // its limit has no finite rho-variance (#2337 Thm 2.3), but the data still
+    // allow it smaller values, and the average carries those. The first-order
+    // correction `A·V_ρ·Aᵀ`, `A = Vb·U`, stays beside it for the corrected degrees
+    // of freedom. Column k of `U` is `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's
+    // range, in the identity-gauge coordinates `Vb` lives in. A
     // refused interior keeps the typed absence: handing back `Vb` under a
     // corrected request would silently under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
     let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
         (None, None)
     } else {
-        // `A = Vb·U` is the sensitivity of the centre of the Gaussian whose draws the
-        // constraints move, so the correction is built from its covariance `Vb`.
+        // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
+        // correction is built from the ambient `Vb`, and the corrected law is
+        // truncated afterwards at its own `Vp`.
         match (
             ambient_conditional.as_ref(),
             outer_hessian.as_ref(),
@@ -2869,27 +2968,41 @@ fn survival_unified_fit_result(
                         .scaled_add(lambdas[coordinate], &s_beta);
                 }
                 let no_gradient = Array1::<f64>::zeros(0);
-                match gam_custom_family::first_order_smoothing_correction(
-                    v_cond,
-                    &u_mat,
+                let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
+                let failed =
+                    |reason: String| format!("survival transformation smoothing correction: {reason}");
+                match gam_solve::estimate::invert_identified_rho_hessian(
                     outer_hessian,
-                    outer_gradient.as_ref().unwrap_or(&no_gradient),
+                    0,
+                    gradient,
+                    None,
                     &excluded,
-                )
-                .map_err(|reason| {
-                    format!("survival transformation smoothing correction: {reason}")
-                })? {
-                    Ok((correction, active_rank)) => (
-                        Some((
-                            correction,
-                            gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                active_rank,
-                                rho_dimension: lambdas.len(),
-                            },
-                        )),
+                    &[],
+                ) {
+                    Ok(inverted) => {
+                        let factor = v_cond.dot(&u_mat).dot(&inverted.root);
+                        let mut first_order = factor.dot(&factor.t());
+                        gam_linalg::matrix::symmetrize_in_place(&mut first_order);
+                        let averaged = gam_solve::strength_average::QuadraticFit {
+                            gram: &weighted_gram,
+                            response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
+                            penalties: &survival_canonical_penalties(penalty_blocks, beta.len())
+                                .map_err(failed)?,
+                            strengths: &lambdas,
+                            noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
+                        }
+                        .smoothing_correction(v_cond, &inverted.inverse())
+                        .map_err(failed)?;
+                        (Some((averaged, first_order)), None)
+                    }
+                    Err(refusal) => (
                         None,
+                        Some(
+                            gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
+                                refusal,
+                            },
+                        ),
                     ),
-                    Err(absence) => (None, Some(absence)),
                 }
             }
             (Some(_), None, _) => {
@@ -2908,19 +3021,20 @@ fn survival_unified_fit_result(
             _ => (None, None),
         }
     };
-    // A constrained posterior's corrected law moves the draws of the Gaussian of covariance
-    // `Vb + C`.
+    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
+    // same slope at the mode, truncated once.
     let covariance_corrected = if lambda_is_fixed {
         covariance_conditional.clone()
     } else {
         let terms = smoothing_corrected.as_ref().zip(ambient_conditional.as_ref());
         match (terms, constrained_posterior.as_ref()) {
             (Some(((correction, _), conditional)), Some(geometry)) => {
-                let corrected = geometry
-                    .smoothing_corrected(conditional, correction)
+                let truncated = geometry
+                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
+                    .and_then(|slope| geometry.smoothing_corrected(conditional, correction, &slope))
                     .and_then(|(ambient, law)| law.covariance(&ambient));
-                match corrected {
-                    Ok(covariance) => Some(covariance),
+                match truncated {
+                    Ok(truncated) => Some(truncated),
                     Err(detail) => {
                         smoothing_correction_absence = Some(
                             gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
@@ -2941,16 +3055,20 @@ fn survival_unified_fit_result(
         .map_err(|reason| {
             format!("survival transformation corrected standard errors are invalid: {reason}")
         })?;
+    let (smoothing_correction, smoothing_correction_first_order) = smoothing_corrected.unzip();
 
     let inference = gam_solve::estimate::FitInference {
         edf_by_block: edf_by_block.clone(),
         penalty_block_trace,
         edf_rank_bound,
         edf_total,
-        smoothing_correction: smoothing_corrected
-            .as_ref()
-            .map(|(correction, _)| correction.clone()),
-        smoothing_correction_method: smoothing_corrected.as_ref().map(|(_, method)| *method),
+        smoothing_correction_method: smoothing_correction.as_ref().map(|_| {
+            gam_solve::model_types::SmoothingCorrectionMethod::AveragedOverStrengths {
+                rho_dimension: lambdas.len(),
+            }
+        }),
+        smoothing_correction,
+        smoothing_correction_first_order,
         smoothing_correction_absence,
         penalized_hessian: penalized_hessian.clone(),
         reparam_qs: None,
@@ -3004,7 +3122,7 @@ fn survival_unified_fit_result(
         deviance,
         reml_score: Some(reml_score),
         stable_penalty_term: state.penalty_term,
-        penalized_objective: Some(reml_score),
+        penalized_objective: Some(penalized_objective),
         used_device: false,
         // The OUTER counts come from the smoothing selection, NOT the inner PIRLS
         // `summary` (#2301 defect D). When a certificate is present its projected
@@ -3676,7 +3794,7 @@ pub(crate) fn fit_survival_transformation_model(
 
     let SurvivalTransformationFitRequest {
         data,
-        spec,
+        mut spec,
         persistent_warm_start_store,
     } = request;
     let mut baseline_cfg = spec.baseline_cfg.clone();
@@ -3693,6 +3811,10 @@ pub(crate) fn fit_survival_transformation_model(
         &covariate_design,
     )
     .map_err(FitFailure::from)?;
+    // An anchored smooth has a fixed part. It enters the predictor at entry and at
+    // exit, as the offset does, and not the time derivative.
+    spec.covariate_offset = covariate_design
+        .compose_offset(spec.covariate_offset.view(), "survival covariate block")?;
     // Densified once, on the governor's ledger, and shared by every working model
     // the baseline search builds rather than copied into each one (#2900).
     let dense_cov_design = std::sync::Arc::new(
@@ -3728,11 +3850,6 @@ pub(crate) fn fit_survival_transformation_model(
             let mut eta_offset_exit = prepared.eta_offset_exit.clone();
             eta_offset_entry += &spec.covariate_offset;
             eta_offset_exit += &spec.covariate_offset;
-            // Covariates enter both cumulative-hazard evaluations and are
-            // constant with respect to survival time. Their fixed affine lift
-            // therefore belongs in entry and exit, but not the time derivative.
-            eta_offset_entry += &covariate_design.affine_offset;
-            eta_offset_exit += &covariate_design.affine_offset;
             let p_time_total = prepared.time_design_exit.ncols();
             let p = p_time_total + p_cov;
             let mut penalty_blocks = Vec::<PenaltyBlock>::new();
@@ -4215,10 +4332,29 @@ pub(crate) fn fit_survival_transformation_model(
         checkpoint_persisted.then_some(persistent_warm_start_key.as_str()),
     )
     .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Convergence, reason))?;
-    let state = model
-        .update_state(&beta)
-        .map_err(|err| FitFailure::from(err).context("failed to evaluate survival optimum"))?;
+    let failed = |error: gam_solve::estimate::EstimationError| {
+        FitFailure::from(error).context("failed to evaluate survival optimum")
+    };
+    let state = model.update_state(&beta).map_err(failed)?;
     let lambdas = Array1::from_iter(penalty_blocks.iter().map(|block| block.lambda));
+    // The fit reports the criterion the smoothing selection minimizes, read at the
+    // published mode, so fits of the same rows can be compared by their marginal
+    // likelihood. A fit with no smoothing coordinate has the same criterion. A
+    // stationary point where it has no value is a saddle, or leaves a coefficient
+    // direction unidentified, and is not a fit.
+    let (reml_score, _, _, _) = model
+        .unified_lamlobjective_and_rhogradient(
+            &beta,
+            &state,
+            &Array1::from_vec(rho_for_cache.clone()),
+            gam_problem::EvalMode::ValueOnly,
+        )
+        .map_err(|error| {
+            FitFailure::from(error).context("survival criterion at the fitted mode")
+        })?;
+    model.set_penalty_lambdas(&vec![0.0; lambdas.len()]).map_err(failed)?;
+    let likelihood = model.update_state(&beta).map_err(failed)?;
+    model.set_penalty_lambdas(&lambdas.to_vec()).map_err(failed)?;
     let fitted_baseline_cfg =
         if spec.likelihood_mode == SurvivalLikelihoodMode::Weibull && spec.timewiggle.is_none() {
             let time_beta = beta
@@ -4252,11 +4388,13 @@ pub(crate) fn fit_survival_transformation_model(
         lambdas,
         &summary,
         &state,
+        &likelihood,
         gam_solve::model_types::weighted_row_count(spec.weights.view()),
         survival_identity,
         &penalty_blocks,
         survival_outer_iterations,
         survival_outer_certificate,
+        reml_score,
         survival_outer_hessian,
         survival_outer_gradient,
         opts.coefficient_lower_bounds.as_ref(),

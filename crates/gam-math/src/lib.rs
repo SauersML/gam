@@ -1,4 +1,5 @@
 pub mod bivariate_normal;
+pub mod branch_free;
 pub mod categorical;
 pub mod constrained_partition;
 // The generic variance-function × inverse-link exponential-dispersion row
@@ -9,7 +10,6 @@ pub mod fractional_rank;
 pub mod gaussian_activation;
 pub mod gaussian_reciprocal;
 pub mod graph;
-pub mod half_line_normal;
 mod jet_algebra;
 pub mod jet_partitions;
 pub mod jet_scalar;

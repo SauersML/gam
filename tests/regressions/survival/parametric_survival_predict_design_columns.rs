@@ -19,7 +19,7 @@ use std::process::Command;
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::predict::{
-    SurvivalPredictRequest, InferenceCovarianceMode, predict_survival,
+    SurvivalPredictRequest, SurvivalPredictionCovarianceMode, predict_survival,
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
@@ -121,7 +121,7 @@ fn predict_surface(model: &FittedModel, dataset: &EncodedDataset, grid: &[f64]) 
         with_uncertainty: false,
         estimand: gam::families::survival::predict::SurvivalPredictEstimand::Plugin,
     };
-    let result = predict_survival(request, InferenceCovarianceMode::Conditional)
+    let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
         .expect("parametric Surv(...) ~ x must build a survival prediction design and predict");
     result.survival.row(0).to_vec()
 }

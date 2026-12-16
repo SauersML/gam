@@ -148,9 +148,8 @@ bounded(x, min=0, max=1, target=0.5, strength=3)
   box of the coefficient. It is exactly
   `linear(x, min=, max=, double_penalty=false)`. The bounds are linear
   inequality constraints, so the posterior mode is the constrained
-  maximum-likelihood fit and sits on the bound when the box binds. The
-  published coefficient is the mean of the posterior without the box,
-  each draw moved to its nearest point in the box. It
+  maximum-likelihood fit and sits on the bound when the box binds; the
+  published coefficient is the mean of that truncated posterior. It
   cannot take `double_penalty=true`. (A flat prior on the logit chart
   would be improper: the likelihood tends to a positive constant as the
   chart runs to either rail. Flat on the box pulled back to the chart is
@@ -231,7 +230,13 @@ y ~ group(subject) + s(subject, time, bs="re")  # random intercept + slope
 `group(g)` and `s(g, bs="re")` add a random intercept per level of the
 grouping column. The column may be string- or integer-valued. Random slopes are
 supported with `s(x, group, bs="re")`, usually paired with `group(group)` for
-random intercepts.
+random intercepts. Where both columns are numbers, `group(group)` also says which
+one is the group; without it the term is refused.
+
+A population effect beside random curves, as in `y ~ x + s(x, g, bs="re")` or
+`y ~ s(x) + fs(x, g)`, has the standard error for the population that the groups were drawn
+from: it includes how much the groups differ. For the groups in the data alone, use
+`sz(g, x)`.
 
 ### How categorical terms are estimated {#factor-terms}
 
@@ -247,8 +252,8 @@ They differ in two ways only:
 
 | Spelling | Numeric column | Level unseen in training |
 | --- | --- | --- |
-| `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
-| `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.PredictionError` (a `DataError`); `check()` reports it |
+| `+ site` | used as a numeric slope | `predict` raises `gamfit.errors.DataError`; `check()` reports it |
+| `factor(site)` | forced to categorical levels | `predict` raises `gamfit.errors.DataError`; `check()` reports it |
 | `group(site)` | forced to categorical levels | predicted at the population level (the level effect is 0) |
 
 So `factor(year)` treats `year` as levels rather than as a slope, and a
@@ -413,12 +418,15 @@ is needed.
 The basis dimension is `k = internal_knots + degree + 1`. Setting `k=` or
 `knots=` fixes the size: an explicit `k` is honoured exactly, down to
 `k = degree + 1` (zero interior knots), and never grows. Passing both `k`
-and `knots` is an error. A declared `domain=` also fixes the size, and a
-Python smooth override (`smooths=`) keeps its size. The cyclic default
+and `knots` is an error. A declared `domain=` also fixes the size. The cyclic default
 (`b` functions become `2b` on the same period), the factor-smooth marginal
-(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, each
-knot interval split once, unless a `domain=` or `knot_placement=` is given)
-and the harmonic `sphere` degree grow by the same loop. Thin-plate, Duchon,
+(`fs`, `sz`; not `re`), the tensor-product margins (`te`, `ti`, `t2`, unless a
+`domain=` or `knot_placement=` is given) and the harmonic `sphere` degree grow
+by the same loop. A tensor product splits the knot intervals of one margin at
+a time, so a surface that is rough along `z` only gets a fine basis along `z`
+only. It tries all margins together when no margin helps alone and the
+[basis check](diagnostics.md#basis_check-is-the-basis-big-enough) still finds
+structure in the residuals, as it does for a ridge across both covariates. Thin-plate, Duchon,
 `curv`, `mjs` and Wahba `sphere` smooths with automatic centers in at most
 three dimensions (farthest-point placement) grow their center count, also
 inside `by=`. These do not grow: an explicit `k`/`knots`, a `by=` smooth of
@@ -513,9 +521,15 @@ the constant stays in the chart as an unbounded level coordinate. `linear`
 is refused because removing a linear trend is not compatible with the cone.
 
 **Posterior.** The reported posterior is that of the fit without the shape,
-each draw moved to the nearest curve that has it, and the fitted curve is its
-mean. Where the true curve is flat, the intervals of a shape-constrained smooth
-are shorter than those of the free fit and cover less than their nominal level.
+restricted to the curves that have it, and the fitted curve is its mean. Where
+the true curve is flat in places, that mean lies too far from the bound, and
+the intervals cover less than they state. For simulated monotone curves with a
+step or a bend after a flat stretch (Gaussian noise, 200 and 1,000 rows, 12 and
+25 coefficients, 200 data sets each), the 95 % intervals covered 53 to 73 % of
+the curve, and those of the same smooth without a shape 92 to 95 %. For a curve
+flat everywhere it was 90 to 93 %, and for a straight rising line 94 to 95 %
+with and without the shape. Where the interval matters more than the shape,
+leave the shape out.
 
 **Lists.** `shape=[a, b]` imposes every listed shape. A single shape keeps
 the `δ ≥ 0` chart above; a list enters the solver as the merged inequality

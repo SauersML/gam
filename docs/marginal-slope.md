@@ -103,8 +103,10 @@ Because `q` and `b` are affine in the coefficients, the integral is taken
 exactly over their bivariate Gaussian law with the anchor re-solved at every
 quadrature node — not by inserting posterior-mean coefficients into `Φ`, and
 not by the Gaussian shortcut `Φ(η̂/√(1 + v))`, which is exact only when `η`
-itself is Gaussian. With a score-warp or link-deviation runtime the anchor
-depends on those coefficient vectors as well and the point is the first-order
+itself is Gaussian. The shortcuts remain reachable by name in Rust
+(`gam_predict::bernoulli_marginal_slope::AnchoredPosteriorIntegration`) for
+comparison; with a score-warp or link-deviation runtime the anchor depends on
+those coefficient vectors as well and the point is the first-order
 (linearised-anchor) integration. Passing `return_type=` asks for a table.
 Passing `interval=0.95` asks for the interval table with `linear_predictor`,
 `mean`, `std_error`, `mean_lower`, and `mean_upper`. `std_error` is the probability-scale
@@ -631,9 +633,15 @@ Two limits are worth stating plainly:
   above. When some score departs from the standard normal without moving on
   the span, the fit anchors on the joint law, and the scores the screen
   passed are recorded as `estimated-global`, the law they are anchored on.
-  When some score's law moves, the transport `μ + L(a)ε` follows a moving
-  covariance but not a moving mean or shape, so every score keeps the closed
-  form, recorded as `gaussian-uncertified` naming the moving score (gam#2949).
+  When some score's law moves, the fit starts on the scores calibrated to
+  `ζ = (z − m(a))/√v(a)` where their mean or variance moves, and the converged
+  fit certifies that law of the score vector against the others: the closed form
+  on the scores as given, the closed form on the calibrated scores, and the joint
+  law of the calibrated scores. Each is one law of the drive `rᵀz` per row, scored
+  by the cross-fitted rule one score uses. The choice is recorded as
+  `estimated-moving-law` with its certificate, and the fit re-solves on another
+  arm where the rule prefers it (gam#2949). No arm follows a joint law whose
+  shape moves with the covariates.
   When every score passes the screen, the closed form at `Σ(a)` is
   provisional, and the converged fit certifies it by `D̂` under the joint
   law, each row's residual `Σ_m w_m Φ(−(q·√(1 + rᵀΣ(a)r) + rᵀu_m)) − Φ(−q)`

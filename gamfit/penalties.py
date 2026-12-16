@@ -26,6 +26,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from ._binding import rust_module
+from .errors import FormulaError
 from ._fit_request import jsonable
 from ._frame import call, library, to_numpy
 
@@ -35,7 +36,6 @@ __all__ = [
     "BlockOrthogonalityPenalty",
     "BlockSparsityPenalty",
     "HarmonicRoughnessPenalty",
-    "IsometryPenalty",
     "IvaeRidgeMeanGauge",
     "MechanismSparsityPenalty",
     "MonotonicityPenalty",
@@ -59,12 +59,13 @@ __all__ = [
 class Penalty:
     """What every penalty can do. ``p(t)`` is ``p.value(t)``."""
 
-    parts: tuple[_BlockPenalty, ...]
+    def _parts(self) -> tuple[_BlockPenalty, ...]:
+        raise NotImplementedError
 
     def __add__(self, other: Any) -> Penalty:
         if not isinstance(other, Penalty):
             return NotImplemented
-        return PenaltySum(self.parts + other.parts)
+        return PenaltySum(self._parts() + other._parts())
 
     def __radd__(self, other: Any) -> Penalty:
         # The built-in ``sum`` starts from 0.
@@ -97,14 +98,14 @@ class Penalty:
         )
 
     def _value_grad(self, t: np.ndarray) -> tuple[float, np.ndarray]:
-        value, grad, *_ = rust_module().analytic_penalty_value_grad(
+        value, grad = rust_module().analytic_penalty_value_grad(
             *self._documents_on(t.shape), t.ravel()
         )
         return value, grad.reshape(t.shape)
 
     def _hvp(self, t: np.ndarray, v: np.ndarray) -> np.ndarray:
         if v.shape != t.shape:
-            raise ValueError(f"v has shape {v.shape}, but t has shape {t.shape}")
+            raise FormulaError(f"v has shape {v.shape}, but t has shape {t.shape}")
         product = rust_module().analytic_penalty_hvp(
             *self._documents_on(t.shape), t.ravel(), v.ravel()
         )
@@ -114,7 +115,7 @@ class Penalty:
         """The latent blocks and the penalties as JSON, each part on a block of ``shape``."""
         blocks = {}
         documents = []
-        for index, part in enumerate(self.parts):
+        for index, part in enumerate(self._parts()):
             n, d = part._block(shape)
             blocks[str(index)] = {"n": n, "d": d}
             documents.append({**part.to_rust_descriptor(), "target": str(index)})
@@ -127,6 +128,9 @@ class PenaltySum(Penalty):
 
     parts: tuple[_BlockPenalty, ...]
 
+    def _parts(self) -> tuple[_BlockPenalty, ...]:
+        return self.parts
+
 
 @dataclass(frozen=True, eq=False)
 class _BlockPenalty(Penalty):
@@ -134,8 +138,7 @@ class _BlockPenalty(Penalty):
 
     target: str | None = field(default=None, kw_only=True)
 
-    @property
-    def parts(self) -> tuple[_BlockPenalty, ...]:
+    def _parts(self) -> tuple[_BlockPenalty, ...]:
         return (self,)
 
     def to_rust_descriptor(self) -> dict[str, Any]:
@@ -149,7 +152,7 @@ class _BlockPenalty(Penalty):
             return shape[0], 1
         if len(shape) == 2:
             return shape[0], shape[1]
-        raise ValueError(f"a penalty is evaluated on an array of shape (n, d) or (n,), not {shape}")
+        raise FormulaError(f"a penalty is evaluated on an array of shape (n, d) or (n,), not {shape}")
 
 
 @dataclass(frozen=True, eq=False)
@@ -189,20 +192,6 @@ class BlockOrthogonalityPenalty(_BlockPenalty):
     groups: Sequence[Sequence[int]]
     weight: float = 1.0
     learnable: bool = False
-
-
-@dataclass(frozen=True, eq=False)
-class IsometryPenalty(_BlockPenalty):
-    """Keeps distances: a unit step in ``t`` should move the decoder's output by one unit.
-
-    ``weight / 2`` times the squared difference between ``J'J`` and the identity, summed over
-    the rows, for the Jacobian ``J`` of the decoder. It has no value without a decoder, so it
-    works in a fit but ``value_grad`` refuses it.
-    """
-
-    kind = "isometry"
-
-    weight: float = 1.0
 
 
 @dataclass(frozen=True, eq=False)
@@ -273,7 +262,7 @@ class MechanismSparsityPenalty(_BlockPenalty):
 
     def _block(self, shape: tuple[int, ...]) -> tuple[int, int]:
         if len(shape) != 2:
-            raise ValueError(f"decoder weights have shape (axes, features), not {shape}")
+            raise FormulaError(f"decoder weights have shape (axes, features), not {shape}")
         return 1, shape[0]
 
 

@@ -58,7 +58,8 @@
 //! binomial/logit.
 
 use gam_linalg::matrix::{DesignMatrix, LinearOperator};
-use crate::{RowTerms, predict_gam_posterior};
+use crate::standard::StandardPredictor;
+use crate::{PosteriorMeanOptions, PredictInput, PredictableModel};
 use gam_terms::smooth::build_term_collection_design;
 use gam_test_support::reference::{
     Column, PairedFoldComparison, QualityPair, assert_paired_match_or_beat, auc_no_skill_floor,
@@ -83,7 +84,7 @@ fn invlogit(eta: f64) -> f64 {
 
 /// gam's production probability estimate at `rows` design rows: the posterior
 /// mean `E[logit⁻¹(η)]` under the fit's conditional Laplace posterior, through
-/// the same prediction path as the CLI and FFI. The default point
+/// the same `StandardPredictor` the CLI and FFI dispatch to. The default point
 /// estimate is the posterior mean, never the plug-in `logit⁻¹(Xβ̂)` (SPEC 3), so
 /// that is what is scored against the truth and against INLA's posterior mean.
 fn gam_posterior_mean_probability(
@@ -91,19 +92,25 @@ fn gam_posterior_mean_probability(
     design: DesignMatrix,
     rows: usize,
 ) -> Vec<f64> {
-    let family = LikelihoodSpec::new(
-        ResponseFamily::Binomial,
-        InverseLink::Standard(StandardLink::Logit),
-    );
-    let prediction = predict_gam_posterior(
+    let link = InverseLink::Standard(StandardLink::Logit);
+    let predictor = StandardPredictor {
+        beta: fit.fit.beta.clone(),
+        family: LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()),
+        link_kind: Some(link),
+        covariance: fit.fit.beta_covariance().cloned(),
+        link_wiggle: None,
+    };
+    let input = PredictInput {
         design,
-        Array1::zeros(rows).view(),
-        &family,
-        &fit.fit,
-        None,
-        RowTerms::default(),
-    )
-    .expect("gam posterior-mean probability prediction");
+        offset: Array1::zeros(rows),
+        design_noise: None,
+        offset_noise: None,
+        auxiliary_scalar: None,
+        auxiliary_matrix: None,
+    };
+    let prediction = predictor
+        .predict_posterior_mean(&input, &fit.fit, &PosteriorMeanOptions::point_only())
+        .expect("gam posterior-mean probability prediction");
     assert_eq!(prediction.mean.len(), rows, "posterior-mean row count mismatch");
     prediction.mean.to_vec()
 }

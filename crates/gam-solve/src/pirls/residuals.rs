@@ -74,15 +74,43 @@ impl std::str::FromStr for ResidualKind {
     }
 }
 
-/// Family variance function `V(μ)` without the dispersion factor.
-///
-/// Beta's variance jet carries its `1/(1+φ)` precision scale, which is exactly
-/// the dispersion the Pearson residual must leave out, so Beta takes the bare
-/// Bernoulli variance `μ(1−μ)`.
-fn unit_variance(family: WeightFamily, mu: f64, one_minus_mu: f64) -> f64 {
-    match family {
-        WeightFamily::Beta { .. } => mu * one_minus_mu,
-        other => variance_jet_for_weight_family(other, mu, one_minus_mu).v,
+/// Family variance function `V(μ)` without the dispersion factor. The
+/// complement is the link's own: `1 − μ` is zero once `μ` rounds to one (#2273).
+fn unit_variance(
+    likelihood: &GlmLikelihoodSpec,
+    mu: f64,
+    one_minus_mu: f64,
+) -> Result<f64, EstimationError> {
+    let response = &likelihood.spec.response;
+    Ok(match *response {
+        ResponseFamily::Gaussian => 1.0,
+        ResponseFamily::Binomial | ResponseFamily::Beta { .. } => mu * one_minus_mu,
+        ResponseFamily::Poisson => mu,
+        ResponseFamily::Tweedie { p } => mu.powf(p),
+        ResponseFamily::NegativeBinomial { .. } => {
+            let theta = likelihood
+                .resolved_negbin_theta()
+                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+            mu + mu * mu / theta
+        }
+        ResponseFamily::Gamma => mu * mu,
+        ResponseFamily::InverseGaussian => mu * mu * mu,
+        ResponseFamily::StudentT { .. } | ResponseFamily::RoystonParmar => {
+            crate::bail_invalid_estim!(
+                "residuals need an exponential-dispersion family; {} is not one",
+                response.name()
+            )
+        }
+    })
+}
+
+/// `y − μ`. A two-point response takes it from the `(μ, 1−μ)` pair, because the
+/// difference is zero once `μ` rounds to one (#2273).
+fn raw_residual(response: &ResponseFamily, y: f64, mu: f64, one_minus_mu: f64) -> f64 {
+    match response {
+        ResponseFamily::Binomial if y == 1.0 => one_minus_mu,
+        ResponseFamily::Binomial if y == 0.0 => -mu,
+        _ => y - mu,
     }
 }
 
@@ -103,12 +131,16 @@ pub fn glm_residuals(
             prior_weights.len()
         );
     }
-    let family = weight_family_for_glm_likelihood(likelihood)?;
+    likelihood
+        .resolved_scale()
+        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+    let response = &likelihood.spec.response;
     let mut out = Array1::<f64>::zeros(eta.len());
     for i in 0..eta.len() {
         let (mu, dmu_deta) = inverse_link_mu_d1_for_inverse_link(inverse_link, eta[i])?;
         let one_minus_mu = inverse_link_complement_for_inverse_link(inverse_link, eta[i], mu);
-        let raw = bernoulli_pair_residual(family, y[i], mu, one_minus_mu);
+        let raw = raw_residual(response, y[i], mu, one_minus_mu);
+        let variance = unit_variance(likelihood, mu, one_minus_mu)?;
         let value = match kind {
             ResidualKind::Response => raw,
             ResidualKind::Working => raw / dmu_deta,
@@ -126,9 +158,7 @@ pub fn glm_residuals(
                 // a negative value would surface as NaN and be refused below.
                 raw.signum() * (2.0 * row.half_deviance).sqrt()
             }
-            ResidualKind::Pearson => {
-                raw * (prior_weights[i] / unit_variance(family, mu, one_minus_mu)).sqrt()
-            }
+            ResidualKind::Pearson => raw * (prior_weights[i] / variance).sqrt(),
         };
         if !value.is_finite() {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(

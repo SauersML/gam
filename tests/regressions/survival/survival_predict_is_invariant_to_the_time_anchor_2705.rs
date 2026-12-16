@@ -42,7 +42,7 @@ use std::process::Command;
 use csv::StringRecord;
 use gam::encode_recordswith_inferred_schema;
 use gam::families::survival::predict::{
-    SurvivalPredictRequest, InferenceCovarianceMode, predict_survival,
+    SurvivalPredictRequest, SurvivalPredictionCovarianceMode, predict_survival,
 };
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
@@ -226,7 +226,7 @@ fn fit_at_anchor(
         with_uncertainty: false,
         estimand: gam::families::survival::predict::SurvivalPredictEstimand::Plugin,
     };
-    let result = predict_survival(request, InferenceCovarianceMode::Conditional)
+    let result = predict_survival(request, SurvivalPredictionCovarianceMode::Conditional)
         .expect("library survival predict");
 
     // Exercise the independent CLI replay. Before the second #2705 repair the

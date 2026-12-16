@@ -116,17 +116,22 @@ pub struct BasisAdequacyRow {
     /// of saturation when they are evidence of nothing (#2774).
     ///
     /// `None` when the term owns no penalty block whose EDF could be traced.
+    #[serde(default)]
     pub edf: Option<f64>,
     /// Realized column width of the higher-resolution alternative the residuals
     /// were tested against (equal to its center count — the spec-chart builder's
     /// width is a function of the centers alone, so the reference d.f. of the
     /// test cannot depend on which rows the basis was evaluated at).
+    #[serde(default)]
     pub enrichment_dim: Option<usize>,
     /// Estimable enrichment directions left after the design was projected out
     /// — the reference d.f. of the test, and a direct measure of how much NEW
     /// resolution the alternative carried.
+    #[serde(default)]
     pub enrichment_rank: Option<usize>,
+    #[serde(default)]
     pub statistic: Option<f64>,
+    #[serde(default)]
     pub p_value: Option<f64>,
     pub provenance: BasisAdequacyProvenance,
 }
@@ -386,42 +391,25 @@ fn standardized_covariates(
 /// the same null, instead of by a per-kind rebuild whose calibration would have
 /// to be established separately for each.
 ///
-/// The spec-chart entry point is used rather than `build_duchon_basis` because
-/// its realized width is a function of the centers alone: a data-metric chart
-/// would make the enrichment's dimension depend on the rows it is evaluated at,
-/// and the reference d.f. of a test may not depend on that.
+/// The basis depends on its centers alone: a data-metric chart would make the
+/// enrichment's dimension depend on the rows it is evaluated at, and the
+/// reference d.f. of a test may not depend on that.
 fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<Array2<f64>> {
     let dimension = covariates.ncols();
     if dimension == 0 || centers < 2 {
         return None;
     }
-    let (nullspace_order, power) = gam_terms::basis::duchon_cubic_default(dimension);
-    let spec = gam_terms::basis::DuchonBasisSpec {
-        center_strategy: CenterStrategy::EqualMass {
-            num_centers: centers,
-        },
-        periodic: None,
-        length_scale: None,
-        power,
-        nullspace_order,
-        identifiability: SpatialIdentifiability::None,
-        aniso_log_scales: None,
-        operator_penalties: Default::default(),
-        boundary: gam_terms::basis::OneDimensionalBoundary::Open,
-        radial_reparam: None,
+    let strategy = CenterStrategy::EqualMass {
+        num_centers: centers,
     };
-    let built = gam_terms::basis::build_duchon_basis_spec_chart(covariates, &spec).ok()?;
-    // `as_dense_cow` PANICS on an operator-backed design; a diagnostic on the
-    // ordinary fit path may not take the process down over its own scratch
-    // basis, so take the fallible route and treat a refusal as "no enrichment".
-    let dense = match built.design.as_dense_ref() {
-        Some(matrix) => matrix.clone(),
-        None => built
-            .design
-            .try_to_dense_by_chunks("basis_adequacy enrichment")
-            .ok()?,
-    };
-    (dense.ncols() > 0 && dense.iter().all(|value| value.is_finite())).then_some(dense)
+    let design = gam_terms::basis::select_centers_by_strategy(covariates, &strategy)
+        .and_then(|centers| {
+            let open = vec![None; dimension];
+            gam_terms::basis::FixedDuchonBasis::new(centers.view(), 2, &open, None, None)?
+                .design(covariates)
+        })
+        .ok()?;
+    design.iter().all(|value| value.is_finite()).then_some(design)
 }
 
 /// The continuous covariates a term's alternative is drawn over, and the
@@ -502,9 +490,8 @@ fn score_row_state(fit: &UnifiedFitResult, n_rows: usize) -> Option<ScoreRowStat
     {
         return None;
     }
-    // The working score `s = W_F ⊙ (z − η̂)`: the same object the outer
-    // REML/LAML gradient calls its working residual (`reml/hyper.rs`), so the
-    // score this test differentiates is the score the fit itself solved to zero.
+    // The working score `s = W_F ⊙ (z − η̂)`, which the fit itself solved to zero. For a Firth
+    // fit it carries the Jeffreys score, unlike `PirlsResult::likelihood_score`.
     let score = &pirls.solveweights * &(&pirls.solveworking_response - &pirls.final_eta);
     let hessian_weights = pirls.finalweights.to_owned();
     let score_weights = pirls.solveweights.to_owned();

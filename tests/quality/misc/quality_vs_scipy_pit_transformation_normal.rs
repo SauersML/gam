@@ -45,15 +45,16 @@
 //! bugs, never a loosened bound.
 
 use gam::smooth::build_term_collection_design;
-use gam::test_support::reference::{Column, run_python};
-use gam::transformation_normal::{
-    TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult, ctn_row_geometry,
+use gam::terms::basis::{
+    BasisOptions, Dense, KnotSource, create_basis, create_ispline_derivative_dense,
 };
+use gam::test_support::reference::{Column, run_python};
+use gam::transformation_normal::{TRANSFORMATION_MONOTONICITY_EPS, TransformationNormalFitResult};
 use gam::{
     FitConfig, FitRequest, FitResult, encode_recordswith_inferred_schema, fit_model,
     init_parallelism, materialize,
 };
-use ndarray::{Array2, ArrayView1};
+use ndarray::{Array1, Array2};
 
 /// Tiny deterministic PRNG (SplitMix64) so the synthetic data is identical on
 /// every platform without pulling in an RNG crate; fed once with seed = 2828.
@@ -107,30 +108,108 @@ impl SplitMix64 {
     }
 }
 
-/// gam's fitted transform `(h, h')` at paired covariate rows (`n × p_cov`) and
-/// responses, evaluated on the fit's own response chart.
-fn fitted_transform(
+/// Reconstruct gam's fitted transform `(h, h', lower, upper)` at the given
+/// `(x_row, y)` covariate-row / response pairs, using exactly the SCOP-CTN
+/// identity that `build_predict_input_for_model` applies. `cov_rows` are dense
+/// rows of the *covariate* design (`n × p_cov`); each `y` is paired with the
+/// covariate row at the same index.
+struct ReconstructedTransform {
+    h: Vec<f64>,
+    h_prime: Vec<f64>,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
+fn reconstruct_transform(
     tn: &TransformationNormalFitResult,
     cov_rows: &Array2<f64>,
     y: &[f64],
-) -> (Vec<f64>, Vec<f64>) {
-    let chart = tn.family.response_chart();
-    let (value, slope) = chart
-        .bases_at(ArrayView1::from(y))
-        .expect("response bases at the requested responses");
-    let coefficients = tn.fit.blocks[0]
-        .beta
+) -> ReconstructedTransform {
+    let family = &tn.family;
+    let resp_knots = family.response_knots().clone();
+    let resp_transform = family.response_transform();
+    let degree = family.response_degree();
+    let median = family.response_median();
+    let eps = TRANSFORMATION_MONOTONICITY_EPS;
+
+    let n = y.len();
+    let p_cov = cov_rows.ncols();
+    assert_eq!(cov_rows.nrows(), n, "cov_rows / y length mismatch");
+
+    // β is vec(γ) with γ a p_resp × p_cov matrix; p_resp = 1 + p_shape. The CTN
+    // family fits as a single coefficient block (see `fit_transformation_normal`
+    // → `vec![family.block_spec()]`), and the predict path reads the same
+    // `blocks[0].beta`, so we mirror that exact source here.
+    let beta = &tn.fit.blocks[0].beta;
+    let p_shape = resp_transform.ncols();
+    let p_resp = 1 + p_shape;
+    assert_eq!(
+        beta.len(),
+        p_resp * p_cov,
+        "beta length {} != p_resp({p_resp}) * p_cov({p_cov})",
+        beta.len()
+    );
+    let gamma = beta
         .view()
-        .into_shape_with_order((chart.p_resp(), cov_rows.ncols()))
-        .expect("coefficients are p_resp × p_cov");
-    let alpha = cov_rows.dot(&coefficients.t());
-    y.iter()
-        .enumerate()
-        .map(|(i, &y)| {
-            let row = ctn_row_geometry(alpha.row(i), value.row(i), slope.row(i), chart.floor(y));
-            (row.h, row.h_prime)
-        })
-        .unzip()
+        .into_shape_with_order((p_resp, p_cov))
+        .expect("reshape beta into (p_resp, p_cov)");
+
+    // Response value basis: [1, I_1(y)·T, ...].
+    let y_arr = Array1::from_vec(y.to_vec());
+    let (raw_val_arc, _) = create_basis::<Dense>(
+        y_arr.view(),
+        KnotSource::Provided(resp_knots.view()),
+        degree,
+        BasisOptions::i_spline(),
+    )
+    .expect("I-spline value basis at response points");
+    let shape_val = raw_val_arc.as_ref().dot(resp_transform);
+
+    // Response derivative basis: [0, M_1(y)·T, ...].
+    let raw_deriv = create_ispline_derivative_dense(y_arr.view(), &resp_knots, degree, 1)
+        .expect("M-spline basis");
+    let shape_deriv = raw_deriv.dot(resp_transform);
+
+    // Finite-support endpoint bases (constant column = 1; shape part is 0 at the
+    // lower endpoint and the per-column transform sum at the upper endpoint —
+    // I-splines run 0→1 across the support).
+    let mut upper_shape = vec![0.0; p_shape];
+    for c in 0..p_shape {
+        upper_shape[c] = resp_transform.column(c).sum();
+    }
+    let lower_floor = eps * (resp_knots[0] - median);
+    let upper_floor = eps * (resp_knots[resp_knots.len() - 1] - median);
+
+    let mut h = vec![0.0; n];
+    let mut h_prime = vec![0.0; n];
+    let mut lower = vec![0.0; n];
+    let mut upper = vec![0.0; n];
+    for i in 0..n {
+        let cov_row = cov_rows.row(i);
+        let alpha0 = gamma.row(0).dot(&cov_row);
+        let mut val = alpha0; // resp_val column 0 == 1
+        let mut up = alpha0;
+        let mut hp = 0.0; // resp_deriv column 0 == 0
+        for r in 1..p_resp {
+            // Direct-α chart (gam#2306): the transform is AFFINE in the
+            // coefficient matrix, with `α_r ≥ 0` supplied by the Khatri-Rao
+            // monotonicity cone rather than by squaring a latent coordinate.
+            let alpha = gamma.row(r).dot(&cov_row);
+            val += shape_val[[i, r - 1]] * alpha;
+            up += upper_shape[r - 1] * alpha;
+            hp += shape_deriv[[i, r - 1]] * alpha;
+        }
+        h[i] = val + eps * (y[i] - median);
+        h_prime[i] = hp + eps;
+        lower[i] = alpha0 + lower_floor;
+        upper[i] = up + upper_floor;
+    }
+    ReconstructedTransform {
+        h,
+        h_prime,
+        lower,
+        upper,
+    }
 }
 
 #[test]
@@ -233,7 +312,8 @@ fn transformation_normal_held_out_pit_is_uniform() {
     );
     let p_cov = test_rows.ncols();
 
-    let (resp_lo, resp_hi) = tn.family.response_chart().support().expect("response support");
+    let resp_lo = tn.family.response_knots()[0];
+    let resp_hi = tn.family.response_knots()[tn.family.response_knots().len() - 1];
     let span = resp_hi - resp_lo;
 
     // ---- (1) PRIMARY: held-out PIT uniformity via scipy normal CDF --------
@@ -253,14 +333,12 @@ fn transformation_normal_held_out_pit_is_uniform() {
     // saturate against, so the whole log-space reconstruction goes with it, and
     // the assertion gets STRICTER: a per-row renormalizer can absorb misfit that
     // a single global CDF cannot.
-    let (held_h, held_h_prime) = fitted_transform(&tn, &test_rows, &y_test);
-    let (held_lower, _) = fitted_transform(&tn, &test_rows, &vec![resp_lo; n_test]);
-    let (held_upper, _) = fitted_transform(&tn, &test_rows, &vec![resp_hi; n_test]);
+    let held = reconstruct_transform(&tn, &test_rows, &y_test);
     let r = run_python(
         &[
-            Column::new("h", &held_h),
-            Column::new("lower", &held_lower),
-            Column::new("upper", &held_upper),
+            Column::new("h", &held.h),
+            Column::new("lower", &held.lower),
+            Column::new("upper", &held.upper),
         ],
         r#"
 from scipy.stats import norm, kstest
@@ -314,8 +392,8 @@ emit("u_mean", [float(u.mean())])
         let yy = resp_lo + (0.02 + 0.96 * rng.next_uniform()) * span;
         probe_y.push(yy);
     }
-    let (_, probe_h_prime) = fitted_transform(&tn, &probe_rows, &probe_y);
-    let min_h_prime = probe_h_prime.iter().copied().fold(f64::INFINITY, f64::min);
+    let probe = reconstruct_transform(&tn, &probe_rows, &probe_y);
+    let min_h_prime = probe.h_prime.iter().copied().fold(f64::INFINITY, f64::min);
 
     // ---- (3) derivative self-consistency: analytic h' vs central difference -
     // Evaluate at the held-out rows with a small step in y; compare gam's
@@ -329,12 +407,12 @@ emit("u_mean", [float(u.mean())])
         .iter()
         .map(|&v| (v - delta).max(resp_lo + 1e-9))
         .collect();
-    let (h_plus, _) = fitted_transform(&tn, &test_rows, &y_plus);
-    let (h_minus, _) = fitted_transform(&tn, &test_rows, &y_minus);
+    let hp = reconstruct_transform(&tn, &test_rows, &y_plus);
+    let hm = reconstruct_transform(&tn, &test_rows, &y_minus);
     let mut max_rel_deriv_err = 0.0f64;
     for i in 0..n_test {
-        let fd = (h_plus[i] - h_minus[i]) / (y_plus[i] - y_minus[i]);
-        let analytic = held_h_prime[i];
+        let fd = (hp.h[i] - hm.h[i]) / (y_plus[i] - y_minus[i]);
+        let analytic = held.h_prime[i];
         let rel = (fd - analytic).abs() / analytic.abs().max(1e-8);
         max_rel_deriv_err = max_rel_deriv_err.max(rel);
     }

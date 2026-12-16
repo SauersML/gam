@@ -22,13 +22,6 @@
 //! — the MLE for `phi ~= 3.5`, the value `estimate_beta_phi_from_eta` returns
 //! when evaluated at the null predictor `mu = 0.5`.
 //!
-//! Root cause pointer: `src/solver/pirls/mod.rs`
-//!   * `estimate_beta_phi_from_eta` (the textbook moment estimator, itself
-//!     correct: it returns `~phi` when given the *fitted* `eta`), and
-//!   * the freeze at lines ~1861-1866 (`beta_phi_is_estimated() && !beta_phi_locked`)
-//!     which seeds `phi` from `self.workspace.eta_buf` at the very start of the
-//!     inner solve — before the mean has been fit — and locks it.
-//!
 //! This test is RNG-free and self-contained: it draws genuine Beta variates with
 //! a fixed-seed splitmix64 -> Box-Muller -> Marsaglia-Tsang gamma sampler, so the
 //! data (and therefore the assertion) is fully deterministic. When the precision

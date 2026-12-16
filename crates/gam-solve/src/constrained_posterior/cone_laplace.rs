@@ -33,8 +33,9 @@
 //! `P(u ≥ 0)` has no closed form beyond two rows. It is estimated by expectation propagation on
 //! the rows' indicators (Cunningham, Hennig and Lacoste-Julien, 2011): deterministic, smooth in
 //! its inputs, and exact for one row and for rows whose normals are `M⁻¹`-orthogonal. The Gaussian
-//! part is in the coefficient space's natural parameters. The sites are `(τ̃, ν̃)` over `u = Aβ − b`, the posterior precision is
-//! `Λ = M + AᵀT̃A`, and `h = −g + Aᵀ(ν̃ − T̃d)` at the mode's slack `d = Aβ̂ − b`. With `δ̄ = Λ⁻¹h`,
+//! part is in the coefficient space's natural parameters. The sites are `(τ̃, ν̃)` over
+//! `u = Aβ − b`, the posterior precision is `Λ = M + AᵀT̃A`, and `h = −g + Aᵀ(ν̃ − T̃d)` at the
+//! mode's slack `d = Aβ̂ − b`. With `δ̄ = Λ⁻¹h`,
 //!
 //! ```text
 //! L = ½ln|M| + C = ½ln|Λ| − ½hᵀδ̄ − Σ_i (ν̃_i d_i − ½τ̃_i d_i²) − Σ_i ln c_i,
@@ -1786,24 +1787,20 @@ mod tests {
         }
     }
 
-    /// gam#3257, gam#4573: on the incident's own pricing EP reaches its fixed point, and `L` lands
-    /// within the band it reports of that fixed point's `L`, under either damping rule.
+    /// EP reaches its fixed point on a hard pricing, and `L` lands within the band it reports
+    /// of that point's `L`, under either damping rule (gam#3257, gam#4573).
     ///
-    /// The instance is the incident itself: the first cone-Laplace pricing whose EP reached 100 000
-    /// sweeps in the binomial `flexible(probit)` fit of the issue's (3014, 2000) sample, captured at
-    /// `7e3646325d`. Eleven rows `β_w ≥ 0` on a 13-coefficient mode, one at the wall, and a warp
-    /// block penalized at `λ ≈ 1.4·10⁷`. Its EP map has spectral radius 1.8 at the fixed point, so
-    /// undamped sweeps diverge and damped ones crawl (156 746 sweeps under the halve-only rule, and
-    /// past an hour inside one fit under the recovering one).
+    /// The instance is a cone-Laplace pricing of the binomial `flexible(probit)` fit: eleven
+    /// rows `β_w ≥ 0` on a 13-coefficient mode, one at the wall, and a warp block penalized at
+    /// `λ ≈ 1.4·10⁷`. Its EP map has spectral radius 1.8 at the fixed point, so undamped sweeps
+    /// diverge and damped ones crawl.
     ///
-    /// `EXACT` is the fixed point's `L` from the same `(M, g, β̂, A, b)`, computed independently of
-    /// this module in 40-digit arithmetic (Newton on the EP fixed point to a residual of 3e-33; `L`
-    /// is second-order flat in the sites there). Before this change the two rules priced `L` at
-    /// 78.0981974 and 78.0981932, 8e-6 and 4e-6 from it, against reported bands near 7e-12: the band
-    /// carried neither `Λ`'s conditioning nor the sites' distance from their fixed point. Each is
-    /// now carried, so each run's `L` must be within its own band of `EXACT`.
+    /// `EXACT` is the fixed point's `L` from the same `(M, g, β̂, A, b)` in 40-digit
+    /// arithmetic, by Newton on the EP fixed point to a residual of 3e-33. A band that carries
+    /// neither `Λ`'s conditioning nor the sites' distance from their fixed point is near 7e-12,
+    /// and the two rules' `L` were 8e-6 and 4e-6 off.
     ///
-    /// No sweep count is asserted: that number belongs to the EP map and the damping, not to the
+    /// No sweep count is asserted: it belongs to the EP map and the damping, not to the
     /// contract.
     #[test]
     fn ep_prices_the_3257_capture_within_its_band_of_the_exact_fixed_point_4573() {

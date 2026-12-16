@@ -1,4 +1,5 @@
 use super::*;
+use gam_linalg::matrix::DenseDesignOperator;
 
 pub(crate) fn as_implicit(op: &dyn HyperOperator) -> Option<&ImplicitHyperOperator> {
     op.as_any().downcast_ref::<ImplicitHyperOperator>()
@@ -1386,19 +1387,12 @@ impl HyperOperator for SparseDirectionalHyperOperator {
         let c_opt = self.c_x_tau_beta.as_ref();
         let mut design_total = 0.0_f64;
         let mut correction_total = 0.0_f64;
-        let mut start = 0usize;
-        while start < n_obs {
-            let end = (start + chunk_rows).min(n_obs);
-            let Some(x_tau_f_chunk) = self.x_tau.dense_rows_times(start..end, factor) else {
-                // A latent-coordinate `X_τ` has no row chunks: keep the per-column
-                // products its matvec streams.
-                let op_factor = self.mul_mat(factor);
-                return factor
-                    .iter()
-                    .zip(op_factor.iter())
-                    .map(|(&f, &bf)| f * bf)
-                    .sum();
-            };
+        // `X_τ β̂`, and so the correction, is zero where the rows of `X_τ` are.
+        let support = self.x_tau.row_support();
+        let mut start = support.start;
+        while start < support.end {
+            let end = (start + chunk_rows).min(support.end);
+            let x_tau_f_chunk = self.x_tau.dense_rows_times(start..end, factor);
             let rows = self
                 .x_design
                 .try_row_chunk(start..end)
@@ -1571,6 +1565,9 @@ impl GlmCurvatureCorrectionOperator {
     /// Row energies `e_i = ‖(X F)_i‖²`.
     fn projected_row_energy(&self, factor: &Array2<f64>) -> Array1<f64> {
         assert_eq!(factor.nrows(), self.p);
+        if let Some(energy) = self.x_design.structured_row_energy(factor.view()) {
+            return energy;
+        }
         let mut energy = Array1::<f64>::zeros(self.x_design.nrows());
         self.for_each_projected_row_chunk(factor, |_, xf, start| {
             for (local, row) in xf.rows().into_iter().enumerate() {

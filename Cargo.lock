@@ -3548,6 +3548,7 @@ dependencies = [
  "rayon",
  "ryu",
  "serde_json",
+ "statrs 0.19.0",
  "tempfile",
  "thiserror 2.0.19",
 ]
@@ -3624,6 +3625,7 @@ dependencies = [
  "libm",
  "ndarray 0.17.2",
  "opt",
+ "serde",
  "serde_json",
 ]
 
@@ -3808,7 +3810,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "statrs 0.19.0",
 ]
 
 [[package]]
@@ -3816,7 +3817,6 @@ name = "gam-problem"
 version = "0.3.157"
 dependencies = [
  "faer",
- "gam-geometry",
  "gam-linalg",
  "gam-runtime",
  "gam-workspace-hack",
@@ -3833,7 +3833,6 @@ name = "gam-pyffi"
 version = "0.1.276"
 dependencies = [
  "arrow",
- "csv",
  "faer",
  "gam",
  "gam-build-identity",
@@ -3887,7 +3886,6 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "cudarc",
- "dyn-stack",
  "faer",
  "gam-geometry",
  "gam-gpu",

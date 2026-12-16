@@ -2960,14 +2960,30 @@ pub(crate) fn exact_newton_block_enforces_linear_constraints() {
     let fit = fit_custom_family(&family, &[spec], &BlockwiseFitOptions::default())
         .expect("constrained exact-newton fit");
 
-    // The reported coefficient is the posterior mean, not the mode. The likelihood is
-    // `−½β²` without a penalty, so the free posterior is `N(0, 1)`, a draw below the bound
-    // moves to it, and `E[max(Z, 1)] = Φ(1) + φ(1)`.
-    const MEAN_ABOVE_ONE: f64 = 1.083_315_470_587_686_3;
+    // The reported coefficient is the TRUNCATED POSTERIOR MEAN, not the mode.
+    // SPEC: "Posterior mean must always be the default (never MAP)", and
+    // `fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_mode`
+    // is named for exactly this pair. This test used to assert the mode and
+    // read the mean, so it was red on main against a fit that was right.
+    //
+    // Here the closed form is available and pins the value far harder than the
+    // old assertion did. The likelihood is `-1/2 (beta - 0)^2` with unit exact
+    // curvature and no penalty, so the unconstrained posterior is N(0, 1); the
+    // constraint `beta >= 1` truncates it at one standard deviation. The mean of
+    // a standard normal truncated to `z >= a` is the inverse Mills ratio
+    // `phi(a) / (1 - Phi(a))`, which at `a = 1` is
+    //
+    //     phi(1) = 0.24197072451914337
+    //     1 - Phi(1) = 0.15865525393145707
+    //     phi(1) / (1 - Phi(1)) = 1.5251352761609812
+    //
+    // and that is the value the solver returns, to the last bit.
+    const TRUNCATED_MEAN_AT_ONE_SIGMA: f64 = 1.525_135_276_160_981_2;
     let beta = fit.block_states[0].beta[0];
     assert!(
-        (beta - MEAN_ABOVE_ONE).abs() < 1e-3,
-        "the reported coefficient must be the posterior mean {MEAN_ABOVE_ONE}, got {beta}"
+        (beta - TRUNCATED_MEAN_AT_ONE_SIGMA).abs() < 1e-9,
+        "reported coefficient must be the truncated posterior mean \
+         phi(1)/(1-Phi(1))={TRUNCATED_MEAN_AT_ONE_SIGMA}, got {beta}"
     );
 
     // What "enforces linear constraints" actually claims, kept and stated
@@ -3004,7 +3020,7 @@ pub(crate) fn exact_newton_block_enforces_linear_constraints() {
     );
     assert!(
         beta > constrained.mode[0],
-        "the posterior mean of a bounded coefficient must lie above its boundary mode",
+        "a lower-truncated posterior mean must lie strictly above its boundary mode",
     );
 }
 
@@ -5098,6 +5114,42 @@ pub(crate) fn zero_psi_derivative_operator_resolves_to_zero_design_map() {
         .expect("forward_mul second");
     assert_eq!(fwd_second.len(), n);
     assert!(fwd_second.iter().all(|x| *x == 0.0));
+}
+
+/// A smooth with one length scale carries no group and numbers its axis 0. Two of them in one
+/// block are still two coordinates: each has its own second derivative and none across the pair.
+#[test]
+fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
+    let (n, p) = (3, 4);
+    let policy = gam_runtime::resource::ResourcePolicy::default_library();
+    let empty = || Array2::<f64>::zeros((0, 0));
+    let smooth = |second: &Array2<f64>, columns: std::ops::Range<usize>| {
+        let mut deriv =
+            CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
+        deriv.implicit_operator = Some(
+            build_embedded_dense_psi_operator(&(second * 2.0), second, None, columns, p, 0)
+                .expect("dense operator"),
+        );
+        deriv
+    };
+    let second_a = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
+    let second_b = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
+    let block = [smooth(&second_a, 0..2), smooth(&second_b, 2..4)];
+    let second = |i: usize, j: usize| {
+        resolve_custom_family_x_psi_psi_map(&block[i], &block[j], j, n, p, 0..n, "pair", &policy)
+            .and_then(|map| map.row_chunk(0..n))
+            .expect("second design derivative")
+    };
+
+    assert_eq!(second(0, 0).slice(ndarray::s![.., 0..2]), second_a);
+    assert_eq!(second(1, 1).slice(ndarray::s![.., 2..4]), second_b);
+    assert_eq!(second(0, 1), Array2::<f64>::zeros((n, p)));
+    assert_eq!(second(1, 0), Array2::<f64>::zeros((n, p)));
+
+    let narrow = resolve_custom_family_x_psi_psi_map(
+        &block[0], &block[0], 0, n, p + 1, 0..n, "narrow", &policy,
+    );
+    assert!(narrow.is_err(), "an operator of another width is not a design that stands still");
 }
 
 #[test]

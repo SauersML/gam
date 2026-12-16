@@ -90,6 +90,8 @@ pub fn smooth_term_summary_rows(
         (offset.coefficients + range.start)..(offset.coefficients + range.end)
     };
 
+    let random_effects: Vec<_> = design.exchangeable_ranges.iter().map(shift).collect();
+
     let mut rows = Vec::<SmoothTermSummary>::new();
 
     // The fit's GLOBAL penalty layout opens with one block PER linear term carrying
@@ -187,7 +189,7 @@ pub fn smooth_term_summary_rows(
         let smooth_test = match (smooth_pvalue_unavailable(&term.shape), &score_fit) {
             (Some(reason), _) => Err(reason),
             (None, Err(reason)) => Err(*reason),
-            (None, Ok(score_fit)) => score_fit.test_term(term, global_range.clone()),
+            (None, Ok(score_fit)) => score_fit.test_term(term, global_range.clone(), &random_effects),
         };
         let (smooth_test, pvalue_unavailable) = match smooth_test {
             Ok(test) => (Some(test), None),
@@ -286,6 +288,7 @@ impl<'a> ScoreTestFit<'a> {
         &self,
         term: &SmoothTerm,
         coeff_range: std::ops::Range<usize>,
+        random_effects: &[std::ops::Range<usize>],
     ) -> Result<SmoothTestResult, SmoothPValueUnavailable> {
         let m = coeff_range.len();
         if term.active_penalties.is_empty() {
@@ -313,6 +316,7 @@ impl<'a> ScoreTestFit<'a> {
                 weighted_gram: &self.weighted_gram,
                 coeff_range,
                 structural_penalties: &structural_penalties,
+                random_effects,
                 scale: self.scale,
             },
             self.working_score.view(),

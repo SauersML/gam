@@ -300,15 +300,11 @@ fn a_requested_correction_a_model_does_not_carry_is_an_error_2612() {
     );
 
     // ... and the conditional definition still works, and announces itself.
-    let data = encode_recordswith_inferred_schema(
-        vec!["x".to_string(), "y".to_string()],
-        smooth_three_class(11),
-    )
-    .expect("encode three-class dataset");
-    let published = predict_multinomial_formula_with_intervals(&model, &data, 0.95)
+    let (_, _, source) = model
+        .predict_probabilities_with_se_and_source(x.view())
         .expect("the conditional band is still publishable");
     assert_eq!(
-        published.covariance_source,
+        source,
         InferenceCovarianceMode::Conditional,
         "a model without a correction must report the definition it actually used"
     );
