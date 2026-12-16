@@ -2798,7 +2798,8 @@ fn test_prediction_consistency_on_and_off_grid() {
     .unwrap();
 
     let main_basis_unc = basis_unc.slice(s![.., 1..]);
-    let (main_basis_con, z_transform) = apply_sum_to_zero_constraint(main_basis_unc, None).unwrap();
+    let z_transform = sum_to_zero_transform(&main_basis_unc.sum_axis(Axis(0))).unwrap();
+    let main_basis_con = main_basis_unc.dot(&z_transform);
 
     let intercept_coeff = 0.5;
     let num_con_coeffs = main_basis_con.ncols();
