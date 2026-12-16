@@ -305,6 +305,20 @@ impl SmoothBasisSpec {
         )
     }
 
+    /// Whether the smooth is a random curve for every level, with a prior on all of it: `fs`
+    /// unless its null space is left free. The average over the levels is a part of the draw.
+    /// `x` or `s(x)` beside it must not take that part over: they would get the standard error
+    /// for these levels, not the one for the levels they were drawn from.
+    pub(crate) fn is_random_curve(&self) -> bool {
+        match self {
+            Self::ByVariable { inner, .. } => inner.is_random_curve(),
+            Self::FactorSmooth { spec } => {
+                matches!(spec.flavour, FactorSmoothFlavour::Fs) && spec.marginal.double_penalty
+            }
+            _ => false,
+        }
+    }
+
     /// The covariate columns of the smooth, without its `by=` or grouping
     /// column (see [`smooth_term_feature_cols`] for all of them).
     pub fn structural_feature_cols(&self) -> Vec<usize> {

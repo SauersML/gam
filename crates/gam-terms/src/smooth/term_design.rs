@@ -159,7 +159,7 @@ fn build_planned_term_collection(
         col_cursor = end;
     }
     for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
-        if smooth_levels_are_exchangeable(&spec.basis) {
+        if spec.basis.is_random_curve() {
             let range = &term.coeff_range;
             exchangeable_ranges.push(col_cursor + range.start..col_cursor + range.end);
         }
@@ -275,17 +275,6 @@ pub fn term_collection_has_nonzero_anchor(spec: &TermCollectionSpec) -> bool {
     spec.smooth_terms
         .iter()
         .any(|term| any_boundary_conditions(&term.basis, &|ends| ends.has_nonzero_anchor()))
-}
-
-/// Whether the coefficients of each level are a draw from the fitted prior, as
-/// the curves of `fs` are. The deviations of `sz` sum to zero over the levels
-/// and are fixed.
-fn smooth_levels_are_exchangeable(basis: &SmoothBasisSpec) -> bool {
-    match basis {
-        SmoothBasisSpec::ByVariable { inner, .. } => smooth_levels_are_exchangeable(inner),
-        SmoothBasisSpec::FactorSmooth { spec } => matches!(spec.flavour, FactorSmoothFlavour::Fs),
-        _ => false,
-    }
 }
 
 /// Whether the conditions at the ends of some B-spline of `basis` satisfy `holds`.
@@ -1628,12 +1617,17 @@ fn design_cross_relative_residual(
 /// A factor does not count. `x:g` has a slope for every level unless `x` is a term of its
 /// own, so its columns carry `x` together.
 ///
+/// A random curve gives up nothing ([`SmoothBasisSpec::is_random_curve`]).
+///
 /// The value design stacks the block and the derivative design differentiates it in this
 /// order, so a row of the correction means the same column in both.
 pub(super) fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
 ) -> Vec<Vec<usize>> {
+    if termspec.basis.is_random_curve() {
+        return Vec::new();
+    }
     let feature_cols = smooth_term_feature_cols(termspec);
     let mut products = Vec::new();
     for linear in linear_terms {

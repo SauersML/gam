@@ -135,9 +135,8 @@ fn compare_smooth_ownership_priority(
 /// level gate #1276). The sz block is self-identified by its own sum-to-zero
 /// contrast + penalty, so it needs no owner block.
 ///
-/// This is specific to the `Sz` flavour: the random curves of `Fs`
-/// carry a non-zero group mean that genuinely overlaps a shared `s(x)`, so their
-/// deliberate `s(x) + fs` residualization (#978) is preserved.
+/// The curves of `Fs` do overlap a shared `s(x)`. They keep their average because they are
+/// random ([`SmoothBasisSpec::is_random_curve`]).
 fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {
     match &term.basis {
         SmoothBasisSpec::FactorSmooth { spec }
@@ -150,6 +149,9 @@ fn factor_sum_to_zero_group_col(term: &SmoothTermSpec) -> Option<usize> {
 }
 
 fn smooth_is_owned_by_prior_term(owner: &SmoothTermSpec, target: &SmoothTermSpec) -> bool {
+    if target.basis.is_random_curve() {
+        return false;
+    }
     // A factor-`by=` level smooth is row-gated (zero off its level), so its
     // columns lie outside the span of any owner that is not gated to the SAME
     // (by_col, level): the un-gated population smooth `s(x)` does not span the
