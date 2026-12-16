@@ -92,8 +92,7 @@
 //! Every penalty therefore holds its weight FIXED at what the caller wrote
 //! unless the caller asks for `learnable`, and asking is refused by name on a
 //! penalty with no normalizer. The normalizers that exist are
-//! [`smoothed_laplace_log_partition`] (smoothed-L¹ / nested-prefix shells),
-//! [`softmax_entropy_log_partition`] (the SAE simplex chart) and the Gaussian
+//! [`smoothed_laplace_log_partition`] (smoothed-L¹ / nested-prefix shells) and the Gaussian
 //! `−½·n_eff·log λ` carried by [`ARDPenalty`] / [`RowPrecisionPriorPenalty`].
 //!
 //! The ARDPenalty owns `d` (one per latent axis);
@@ -148,12 +147,10 @@ mod penalty_trait;
 
 mod ard;
 mod block_sparsity;
-pub mod equivariant_penalty;
 mod harmonic_roughness;
 mod isometry;
 mod manifest;
 mod nested_prefix;
-pub mod normalized_gram;
 mod nuclear_norm;
 mod op;
 mod ordered_beta_bernoulli;
@@ -163,7 +160,6 @@ mod row_precision;
 mod scad_mcp;
 mod sheaf;
 mod smoothed_laplace_partition;
-mod softmax_entropy_partition;
 mod sparsity;
 mod total_variation;
 
@@ -180,7 +176,6 @@ pub use registry::*;
 pub use row_precision::*;
 pub use scad_mcp::*;
 pub use smoothed_laplace_partition::*;
-pub use softmax_entropy_partition::*;
 pub use sparsity::*;
 pub use total_variation::*;
 

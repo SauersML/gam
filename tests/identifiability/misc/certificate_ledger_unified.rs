@@ -6,7 +6,6 @@ use gam::inference::certificates::{Certificate, CertificateLedger, Verdict};
 
 use gam::inference::row_measure::CoresetCertificate;
 use gam::solver::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
-use gam::solver::structure_search::{CollapseAction, CollapseEvent};
 
 fn clean_criterion() -> OuterCriterionCertificate {
     OuterCriterionCertificate {
@@ -42,19 +41,6 @@ fn every_certificate_states_claim_evidence_and_conservative_verdict() {
     assert_eq!(coreset.claim().id, "coreset-budget");
     // A budget alone certifies nothing — it is Insufficient until raced.
     assert_eq!(coreset.verdict(), Verdict::Insufficient);
-}
-
-#[test]
-fn collapse_terminal_makes_no_health_claim() {
-    let terminal = CollapseEvent {
-        iteration: 2,
-        atom: 0,
-        max_active_mass: 1e-5,
-        floor: 1e-3,
-        action: CollapseAction::Terminal,
-    };
-    // A terminal collapse cannot certify a healthy dictionary at all.
-    assert_eq!(terminal.verdict(), Verdict::Unavailable);
 }
 
 #[test]

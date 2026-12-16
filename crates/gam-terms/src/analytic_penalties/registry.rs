@@ -148,21 +148,6 @@ macro_rules! define_analytic_penalty_kind {
 // on — expand the canonical list so every registered variant is generated.
 crate::analytic_penalty_registry!(define_analytic_penalty_kind);
 
-impl AnalyticPenaltyKind {
-    pub(crate) fn isometry_scalar_weight(&self) -> Option<f64> {
-        match self {
-            AnalyticPenaltyKind::Isometry(p) => Some(p.scalar_weight),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn set_isometry_scalar_weight(&mut self, weight: f64) {
-        if let AnalyticPenaltyKind::Isometry(p) = self {
-            Arc::make_mut(p).scalar_weight = weight;
-        }
-    }
-}
-
 /// Registry of analytic penalties active in a single fit. The owning
 /// `RemlState` builder concatenates the per-penalty ρ-axes onto its global
 /// ρ vector in the order they appear here, so the rho-index bookkeeping
@@ -192,32 +177,6 @@ impl AnalyticPenaltyRegistry {
 
     pub fn total_rho_count(&self) -> usize {
         self.penalties.iter().map(|p| p.rho_count()).sum()
-    }
-
-    pub fn isometry_scalar_weights(&self) -> Vec<f64> {
-        self.penalties
-            .iter()
-            .filter_map(AnalyticPenaltyKind::isometry_scalar_weight)
-            .collect()
-    }
-
-    pub fn set_isometry_scalar_weights(&mut self, weights: &[f64]) {
-        let mut idx = 0usize;
-        for penalty in &mut self.penalties {
-            if penalty.isometry_scalar_weight().is_some() {
-                assert!(
-                    idx < weights.len(),
-                    "set_isometry_scalar_weights received fewer weights than registered isometry penalties"
-                );
-                penalty.set_isometry_scalar_weight(weights[idx]);
-                idx += 1;
-            }
-        }
-        assert_eq!(
-            idx,
-            weights.len(),
-            "set_isometry_scalar_weights received extra weights"
-        );
     }
 
     /// Check every isometry penalty holds the decoder jets an evaluation of

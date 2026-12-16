@@ -2,8 +2,7 @@
 //!
 //! This module holds the `impl Certificate for …` blocks for the gam-solve-owned
 //! certificate types (`OuterCriterionCertificate`,
-//! [`CoresetCertificate`](crate::row_sampling_measure::CoresetCertificate),
-//! [`CollapseEvent`](crate::structure_search::CollapseEvent)).
+//! [`CoresetCertificate`](crate::row_sampling_measure::CoresetCertificate)).
 //! They were relocated out of the
 //! monolith root (`gam::inference::certificate_impls`) to satisfy the coherence
 //! orphan rule: the `Certificate` trait now lives in the neutral `gam-problem`
@@ -15,7 +14,6 @@
 
 use crate::model_types::OuterCriterionCertificate;
 use crate::row_sampling_measure::CoresetCertificate;
-use crate::structure_search::{CollapseAction, CollapseEvent};
 use gam_problem::topology_certificates::{Certificate, Claim, Evidence, Verdict};
 
 /// Helper: insert a scalar only when finite, else record it as text "n/a" so the
@@ -182,49 +180,6 @@ impl Certificate for CoresetCertificate {
     }
 }
 
-// ── 3. Structure-search collapse event ───────────────────────────────────────
-
-impl Certificate for CollapseEvent {
-    fn claim(&self) -> Claim {
-        Claim::new(
-            "structure-collapse",
-            "an atom's active mass fell below the collapse floor during the joint \
-             fit; the guard either reseeded it from a fresh basin or, once the \
-             reseed budget was exhausted, recorded the collapse as the objective's \
-             terminal verdict",
-        )
-    }
-
-    fn evidence(&self) -> Evidence {
-        let mut e = Evidence::new();
-        e.insert("iteration", self.iteration.into());
-        e.insert("atom", self.atom.into());
-        put_finite(&mut e, "max_active_mass", self.max_active_mass);
-        put_finite(&mut e, "floor", self.floor);
-        e.insert(
-            "action",
-            match self.action {
-                CollapseAction::Reseeded => "reseeded",
-                CollapseAction::Terminal => "terminal",
-            }
-            .into(),
-        );
-        e
-    }
-
-    fn verdict(&self) -> Verdict {
-        // A collapse event is, by definition, a guard FIRING — it never certifies
-        // health. A `Reseeded` event is a recovered breach (`Insufficient`: the
-        // breach happened but the fit continued); a `Terminal` event is the
-        // objective's verdict that the collapse stands (`Unavailable`: the claim
-        // of a healthy non-collapsed dictionary cannot be made at all).
-        match self.action {
-            CollapseAction::Reseeded => Verdict::Insufficient,
-            CollapseAction::Terminal => Verdict::Unavailable,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,22 +227,4 @@ mod tests {
         assert_eq!(nonstationary.claim().id, "outer-optimality");
         assert!(nonstationary.evidence().contains_key("summary"));
     }
-
-    #[test]
-    fn collapse_terminal_is_unavailable_reseeded_is_insufficient() {
-        let reseeded = CollapseEvent {
-            iteration: 3,
-            atom: 1,
-            max_active_mass: 1e-4,
-            floor: 1e-3,
-            action: CollapseAction::Reseeded,
-        };
-        assert_eq!(reseeded.verdict(), Verdict::Insufficient);
-        let terminal = CollapseEvent {
-            action: CollapseAction::Terminal,
-            ..reseeded
-        };
-        assert_eq!(terminal.verdict(), Verdict::Unavailable);
-    }
-
 }

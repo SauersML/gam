@@ -10,5 +10,4 @@ pub mod automatic_formula;
 pub mod basis_adequacy;
 pub mod formula_dsl;
 pub mod smooth_score_test;
-pub mod structure_evidence;
 mod variance_component_lr;

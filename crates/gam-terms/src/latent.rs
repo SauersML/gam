@@ -643,55 +643,6 @@ impl LatentManifold {
         }
     }
 
-    /// The ambient axes [`Self::project_gradient_to_tangent`] holds fixed: interval
-    /// coordinates at an endpoint whose descent direction `−g` leaves the interval.
-    /// Every other factor's projection is a smooth tangent projector and pins no
-    /// single axis. Indices are in this manifold's ambient layout, ascending.
-    pub fn gradient_pinned_axes(
-        &self,
-        t: ArrayView1<'_, f64>,
-        g: ArrayView1<'_, f64>,
-    ) -> Vec<usize> {
-        assert_eq!(t.len(), g.len());
-        let mut pinned = Vec::new();
-        self.push_gradient_pinned_axes(t, g, 0, &mut pinned);
-        pinned
-    }
-
-    fn push_gradient_pinned_axes(
-        &self,
-        t: ArrayView1<'_, f64>,
-        g: ArrayView1<'_, f64>,
-        offset: usize,
-        pinned: &mut Vec<usize>,
-    ) {
-        match self {
-            Self::Euclidean | Self::Circle { .. } | Self::Sphere { .. } => {}
-            Self::Interval { lo, hi } => {
-                if interval_descent_exits(*lo, *hi, t[0], g[0]) {
-                    pinned.push(offset);
-                }
-            }
-            Self::Product(parts)
-            | Self::ProductWithMetric {
-                manifolds: parts, ..
-            } => {
-                let mut local = 0_usize;
-                for part in parts {
-                    let dim = part.ambient_dim(1);
-                    part.push_gradient_pinned_axes(
-                        t.slice(ndarray::s![local..local + dim]),
-                        g.slice(ndarray::s![local..local + dim]),
-                        offset + local,
-                        pinned,
-                    );
-                    local += dim;
-                }
-                assert_eq!(local, g.len());
-            }
-        }
-    }
-
     /// Project an objective gradient onto the linearized feasible update space.
     ///
     /// For smooth manifolds this is the usual tangent projection. For interval
@@ -915,7 +866,7 @@ impl LatentManifold {
     /// projector itself, not a tunable pin.
     ///
     /// An interval coordinate at an endpoint whose descent direction `−g` leaves the
-    /// interval ([`Self::gradient_pinned_axes`]) is the same geometry on one axis:
+    /// interval is the same geometry on one axis:
     /// the gradient-tangent projector zeroes it, the complementary projector is
     /// `e_u e_uᵀ`, and the block is `P·H·P ⊕ 1` there (#4077). Without it a row whose
     /// every coordinate is pinned is an exactly zero block no step solve can factor.
@@ -1205,55 +1156,8 @@ impl LatentCoordValues {
         &self.retraction_registry
     }
 
-    /// Effective "is all Euclidean" check used by the inner solver:
-    /// returns `true` only when *both* the declared `LatentManifold` and the
-    /// optional override retraction registry are Euclidean. The registry's
-    /// own `is_all_euclidean` answers a strictly narrower question (was an
-    /// explicit non-Euclidean override installed?) and would silently miss
-    /// non-Euclidean manifolds installed via `from_matrix_with_manifold` /
-    /// `with_manifold`, which left the registry at its `all_euclidean`
-    /// default. See `retract_flat_delta` for the matching update path.
-    pub fn effective_is_all_euclidean(&self) -> bool {
-        self.manifold.is_euclidean() && self.retraction_registry.is_all_euclidean()
-    }
-
-    /// Effective per-axis trust-region metric weights. When the manifold is
-    /// non-Euclidean it is the authoritative geometric description (it
-    /// covers `Interval` and `ProductWithMetric`, which the registry's
-    /// `RetractionKind` cannot express), so we read weights from it. When
-    /// the manifold is Euclidean but an explicit override retraction was
-    /// supplied (e.g. via the JSON `retraction:` key) the registry's
-    /// weights win.
-    pub fn effective_metric_weights(&self) -> Vec<f64> {
-        if self.manifold.is_euclidean() {
-            self.retraction_registry.metric_weights(self.latent_dim)
-        } else {
-            self.manifold.metric_weights()
-        }
-    }
-
-    /// Effective per-axis periodicity (`Some(period)` on wrapped axes). When
-    /// the declared manifold is non-Euclidean it is authoritative; when it is
-    /// Euclidean, an explicit override retraction (if any) decides. Returns a
-    /// `Vec` of length `latent_dim`.
-    pub fn effective_axis_periods(&self) -> Vec<Option<f64>> {
-        let periods = if self.manifold.is_euclidean() {
-            self.retraction_registry.axis_periods(self.latent_dim)
-        } else {
-            self.manifold.axis_periods()
-        };
-        assert_eq!(
-            periods.len(),
-            self.latent_dim,
-            "effective_axis_periods length {} != latent_dim {}",
-            periods.len(),
-            self.latent_dim
-        );
-        periods
-    }
-
     /// Effective coordinate-prior supports (see [`LatentManifold::prior_supports`]).
-    /// As for [`Self::effective_axis_periods`], a non-Euclidean declared manifold
+    /// A non-Euclidean declared manifold
     /// is authoritative, and on a Euclidean one an explicit override retraction
     /// (if any) decides. The factors tile `latent_dim` axes.
     pub fn effective_prior_supports(&self) -> Vec<CoordinatePriorSupport> {
@@ -1295,50 +1199,6 @@ impl LatentCoordValues {
             }
         }
         out
-    }
-
-    /// Mutable write back of the flat value array, e.g. after a Newton step.
-    pub fn set_flat(&mut self, flat: ArrayView1<'_, f64>) {
-        assert_eq!(flat.len(), self.values.len());
-        self.values.assign(&flat);
-        self.project_all_rows_to_manifold();
-    }
-
-    /// Apply a flat tangent update row-by-row through the manifold retraction.
-    pub fn retract_flat_delta(&mut self, delta: ArrayView1<'_, f64>) {
-        assert_eq!(delta.len(), self.values.len());
-        if self.retraction_registry.is_all_euclidean() {
-            if self.manifold.is_euclidean() {
-                for (t, dt) in self.values.iter_mut().zip(delta.iter()) {
-                    *t += *dt;
-                }
-                return;
-            }
-            assert_eq!(
-                self.manifold.ambient_dim(self.latent_dim),
-                self.latent_dim,
-                "LatentCoordValues::retract_flat_delta: manifold ambient dim does not match latent_dim",
-            );
-            for n in 0..self.n_obs {
-                let start = n * self.latent_dim;
-                let end = start + self.latent_dim;
-                let next = self.manifold.retract(
-                    self.values.slice(ndarray::s![start..end]),
-                    delta.slice(ndarray::s![start..end]),
-                );
-                for a in 0..self.latent_dim {
-                    self.values[start + a] = next[a];
-                }
-            }
-            return;
-        }
-        for n in 0..self.n_obs {
-            let start = n * self.latent_dim;
-            let end = start + self.latent_dim;
-            let mut current = self.values.slice_mut(ndarray::s![start..end]);
-            let xi = delta.slice(ndarray::s![start..end]);
-            self.retraction_registry.retract(&mut current, xi);
-        }
     }
 
     fn project_all_rows_to_manifold(&mut self) {
@@ -1462,11 +1322,10 @@ impl LatentCoordValues {
     }
 }
 
-
 /// Whether the descent direction `−g` leaves `[lo, hi]` from the point `t`: at the
 /// lower endpoint a positive gradient steps outward, at the upper one a negative
 /// gradient does. The one predicate every gradient-tangent projection of an
-/// interval coordinate and [`LatentManifold::gradient_pinned_axes`] read.
+/// interval coordinate reads.
 fn interval_descent_exits(lo: f64, hi: f64, t: f64, g: f64) -> bool {
     (t <= lo && g > 0.0) || (t >= hi && g < 0.0)
 }
@@ -2051,32 +1910,6 @@ mod tests {
         );
     }
 
-    /// #4077: an interval axis pinned at an active bound carries the complementary
-    /// projector, exactly as a sphere's normal does. Its row and column are the unit
-    /// direction, the free axis keeps its Euclidean curvature, and an endpoint whose
-    /// descent stays inside the interval is not pinned.
-    #[test]
-    fn pinned_interval_axis_block_is_the_projector_4077() {
-        let manifold = LatentManifold::Product(vec![
-            LatentManifold::Interval { lo: -1.0, hi: 1.0 },
-            LatentManifold::Interval { lo: -1.0, hi: 1.0 },
-        ]);
-        let eh = array![[2.5_f64, 0.7], [0.7, 1.9]];
-        // Axis 0 sits on `hi` with `g < 0` (descent leaves); axis 1 is interior.
-        let t = array![1.0_f64, 0.3];
-        let eg = array![-0.8_f64, 0.4];
-        assert_eq!(manifold.gradient_pinned_axes(t.view(), eg.view()), vec![0]);
-        let block = manifold.riemannian_hessian_matrix(t.view(), eg.view(), eh.view());
-        assert_eq!(block, array![[1.0, 0.0], [0.0, 1.9]]);
-        // On `hi` with `g > 0` the descent direction points inward: nothing is pinned.
-        let inward = array![0.8_f64, 0.4];
-        assert!(manifold.gradient_pinned_axes(t.view(), inward.view()).is_empty());
-        assert_eq!(
-            manifold.riemannian_hessian_matrix(t.view(), inward.view(), eh.view()),
-            eh
-        );
-    }
-
     /// #2933 F26: the ambient block of an embedded sphere factor is the tangent
     /// Hessian plus the normal projector, so its normal eigenvalue is exactly one
     /// and its log-determinant is the intrinsic tangent-chart log-determinant. A
@@ -2197,76 +2030,6 @@ mod tests {
             (sphere_block[0] - (g[1] - radial * t[1])).abs() < 1e-12
                 && (sphere_block[1] - (g[2] - radial * t[2])).abs() < 1e-12,
             "sphere tangent projection must remove the radial component"
-        );
-    }
-
-    /// Regression for issue #191 (and the K=2 periodic case of #174):
-    /// `from_matrix_with_manifold(Circle)` must produce a value whose
-    /// update path wraps into `[0, 2π)` even though the override
-    /// `LatentRetractionRegistry` is left at its `all_euclidean` default.
-    /// Before the fix, the retraction silently decayed to Euclidean and
-    /// values drifted outside the circle on every Newton step.
-    #[test]
-    fn circle_manifold_update_wraps_into_canonical_interval() {
-        let two_pi = std::f64::consts::TAU;
-        let near_top = 6.2_f64;
-        let m = array![[near_top]];
-        let mut lc = LatentCoordValues::from_matrix_with_manifold(
-            m.view(),
-            LatentIdMode::None,
-            LatentManifold::Circle { period: two_pi },
-        );
-        let delta = Array1::from(vec![1.5_f64]);
-        lc.retract_flat_delta(delta.view());
-        let updated = lc.row(0)[0];
-        let expected = (near_top + 1.5).rem_euclid(two_pi);
-        assert!(
-            (0.0..two_pi).contains(&updated),
-            "Circle retraction did not wrap into [0, 2π): got {updated}",
-        );
-        assert!(
-            (updated - expected).abs() < 1e-12,
-            "Circle retraction value mismatch: got {updated}, expected {expected}",
-        );
-
-        let large_delta = Array1::from(vec![10.0 * two_pi + 0.25_f64]);
-        lc.retract_flat_delta(large_delta.view());
-        let after_big = lc.row(0)[0];
-        assert!(
-            (0.0..two_pi).contains(&after_big),
-            "Circle retraction did not wrap a large delta: got {after_big}",
-        );
-    }
-
-    /// Mirror of the Circle regression for `LatentManifold::Sphere`: the
-    /// per-row update must preserve unit norm. Before the fix the registry
-    /// stayed Euclidean and the additive update broke the constraint.
-    #[test]
-    fn sphere_manifold_update_preserves_unit_norm() {
-        let m = array![[1.0_f64, 0.0, 0.0]];
-        let mut lc = LatentCoordValues::from_matrix_with_manifold(
-            m.view(),
-            LatentIdMode::None,
-            LatentManifold::Sphere { dim: 3 },
-        );
-        let delta = Array1::from(vec![0.3_f64, 0.7, -0.2]);
-        lc.retract_flat_delta(delta.view());
-        let row = lc.row(0);
-        let norm_sq: f64 = row.iter().map(|x| x * x).sum();
-        assert!(
-            (norm_sq.sqrt() - 1.0).abs() < 1e-12,
-            "Sphere retraction did not preserve unit norm: ||t|| = {}",
-            norm_sq.sqrt(),
-        );
-
-        let big_delta = Array1::from(vec![50.0_f64, -25.0, 13.0]);
-        lc.retract_flat_delta(big_delta.view());
-        let row2 = lc.row(0);
-        let norm_sq2: f64 = row2.iter().map(|x| x * x).sum();
-        assert!(
-            (norm_sq2.sqrt() - 1.0).abs() < 1e-12,
-            "Sphere retraction failed to renormalize after large delta: ||t|| = {}",
-            norm_sq2.sqrt(),
         );
     }
 }

@@ -126,7 +126,7 @@ pub struct IsometryPenalty {
     /// `H_n ∈ ℝ^{p × d × d}`, flattened row-major as `(n_obs, p*d*d)`.
     /// `H_n[i, a, c] = ∂J_n[i, a] / ∂t_{n, c}`. It must be installed for
     /// exact isometry gradient/HVP calls. Access through [`Self::jacobian_second_cache`] /
-    /// [`Self::set_jacobian_second_cache`].
+    /// [`Self::refresh_caches`].
     pub jacobian_second_cache_slot: RwLock<Option<Arc<Array2<f64>>>>,
     /// Optional cached per-row Jacobian *third derivative*
     /// `K_n ∈ ℝ^{p × d × d × d}`, stored as an `Array3` with shape
@@ -340,13 +340,6 @@ impl IsometryPenalty {
         ))
     }
 
-    /// Whether the isometry strength is an outer coordinate. Structurally
-    /// `false`.
-    #[must_use]
-    pub fn learns_weight(&self) -> bool {
-        self.learnable_weight
-    }
-
     /// Effective isometry strength: the `scalar_weight` field, or
     /// `scalar_weight · exp(ρ_iso)` if a strength coordinate is ever admitted.
     fn strength(&self, rho: ArrayView1<'_, f64>) -> f64 {
@@ -438,14 +431,6 @@ impl IsometryPenalty {
             .jacobian_cache_slot
             .write()
             .expect("IsometryPenalty::jacobian_cache_slot poisoned") = jac;
-        *self
-            .jacobian_second_cache_slot
-            .write()
-            .expect("IsometryPenalty::jacobian_second_cache_slot poisoned") = jac2;
-    }
-
-    /// In-place writer for just the Jacobian second-derivative cache.
-    pub fn set_jacobian_second_cache(&self, jac2: Option<Arc<Array2<f64>>>) {
         *self
             .jacobian_second_cache_slot
             .write()

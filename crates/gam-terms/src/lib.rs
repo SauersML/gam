@@ -42,7 +42,6 @@ pub mod basis;
 pub mod chunked_kernel_design;
 pub mod construction;
 pub mod decoders;
-pub mod dictionary;
 pub mod fit_notes;
 pub mod grid_spline_2d;
 pub mod inference;
@@ -54,9 +53,6 @@ pub mod smooth;
 pub mod smooth_overrides;
 pub mod structure;
 pub mod term_builder;
-
-#[path = "smooth/torch_dispatch.rs"]
-pub mod torch_dispatch;
 
 pub mod terms {
     pub use crate::*;

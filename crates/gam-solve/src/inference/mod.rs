@@ -17,7 +17,7 @@ pub mod alo;
 pub mod information_criteria;
 
 /// `Certificate` implementations for the gam-solve-owned certificate types
-/// (`OuterCriterionCertificate`, `CoresetCertificate`, `CollapseEvent`).
+/// (`OuterCriterionCertificate`, `CoresetCertificate`).
 /// Descended from the monolith `inference::certificate_impls` (#1521): the impls
 /// depend only on gam-solve-tier types plus the contracted-down certificate
 /// ladder, so they do not pull `gam_sae` (the gam-sae-owned impls live in

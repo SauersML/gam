@@ -179,12 +179,6 @@ impl NestedPrefixPenalty {
         Ok(self)
     }
 
-    /// Whether the shell strengths are outer coordinates.
-    #[must_use]
-    pub fn learns_shells(&self) -> bool {
-        self.learnable_shells
-    }
-
     /// Latent dimension used to slice rows. Falls back to the largest prefix.
     fn latent_dim(&self) -> usize {
         self.target
@@ -437,5 +431,4 @@ impl AnalyticPenalty for NestedPrefixPenalty {
     fn name(&self) -> &str {
         "nested_prefix"
     }
-
 }

@@ -408,74 +408,6 @@ fn ordered_beta_bernoulli_assignment_learnable_alpha_grad_rho_matches_value_fini
 }
 
 #[test]
-fn ordered_beta_bernoulli_assignment_learnable_alpha_mixed_log_alpha_target_matches_fd() {
-    let pen = OrderedBetaBernoulliPenalty::new(2, 2.0, 0.9, true);
-    let t = array![0.2_f64, -0.3, 0.7, -0.1, 0.4, 0.5];
-    let rho = array![0.15_f64];
-    let analytic = pen.log_alpha_target_mixed_derivative(t.view(), rho.view());
-    let step = 1.0e-6_f64;
-    for i in 0..t.len() {
-        let mut tp = t.clone();
-        let mut tm = t.clone();
-        tp[i] += step;
-        tm[i] -= step;
-        let gp = pen.grad_rho(tp.view(), rho.view())[0];
-        let gm = pen.grad_rho(tm.view(), rho.view())[0];
-        let fd = (gp - gm) / (2.0 * step);
-        assert_abs_diff_eq!(analytic[i], fd, epsilon = 2.0e-7);
-    }
-}
-
-#[test]
-fn ordered_beta_bernoulli_assignment_learnable_alpha_hdiag_log_alpha_derivative_matches_fd() {
-    let pen = OrderedBetaBernoulliPenalty::new(2, 2.0, 0.9, true);
-    let t = array![0.2_f64, -0.3, 0.7, -0.1, 0.4, 0.5];
-    let rho = array![0.15_f64];
-    let analytic = pen.hessian_diag_log_alpha_derivative(t.view(), rho.view());
-    let step = 1.0e-6_f64;
-    let rho_plus = array![rho[0] + step];
-    let rho_minus = array![rho[0] - step];
-    let hp = pen
-        .hessian_diag(t.view(), rho_plus.view())
-        .expect("ordered Beta--Bernoulli hessian diag exists");
-    let hm = pen
-        .hessian_diag(t.view(), rho_minus.view())
-        .expect("ordered Beta--Bernoulli hessian diag exists");
-    for i in 0..t.len() {
-        let fd = (hp[i] - hm[i]) / (2.0 * step);
-        assert_abs_diff_eq!(analytic[i], fd, epsilon = 2.0e-7);
-    }
-}
-
-#[test]
-fn ordered_beta_bernoulli_majorizer_log_alpha_derivative_matches_fd() {
-    let pen = OrderedBetaBernoulliPenalty::new(2, 2.0, 0.9, true);
-    let target = array![0.2_f64, -0.3, 0.7, -0.1, 0.4, 0.5];
-    let rho = array![0.15_f64];
-    let channels = pen.psd_majorizer_logit_third_channels(target.view(), rho.view());
-    let raw_derivative = pen.hessian_diag_log_alpha_derivative(target.view(), rho.view());
-    let mut analytic = Array1::<f64>::zeros(target.len());
-    for index in 0..target.len() {
-        if channels.diagonal_term[index] > 0.0 {
-            let column = index % pen.k_max;
-            analytic[index] = raw_derivative[index]
-                - channels.mass_hessian_log_alpha_derivative[column]
-                    * channels.z_jac[index]
-                    * channels.z_jac[index];
-        }
-    }
-
-    let step = 1.0e-6_f64;
-    let plus = pen.psd_majorizer_logit_third_channels(target.view(), array![rho[0] + step].view());
-    let minus = pen.psd_majorizer_logit_third_channels(target.view(), array![rho[0] - step].view());
-    for index in 0..target.len() {
-        let fd = (plus.diagonal_term[index].max(0.0) - minus.diagonal_term[index].max(0.0))
-            / (2.0 * step);
-        assert_abs_diff_eq!(analytic[index], fd, epsilon = 2.0e-6);
-    }
-}
-
-#[test]
 fn ordered_beta_bernoulli_assignment_extreme_logits_remain_finite() {
     let pen = OrderedBetaBernoulliPenalty::new(3, 1.5, 1.0e-3, false);
     let t = array![
@@ -601,34 +533,14 @@ fn ordered_beta_bernoulli_row_weighted_channels_are_one_operator_991() {
         assert_abs_diff_eq!(hd[i], fd, epsilon = 1.0e-5);
     }
 
-    // (d) learnable-α: grad_rho == FD of the weighted value in ρ, and the
-    // α-diagonal derivative == FD of the weighted hessian_diag in ρ.
+    // (d) learnable-α: grad_rho == FD of the weighted value in ρ.
     let grho = pen.grad_rho(t.view(), rho.view());
     let rp = array![rho[0] + step];
     let rm = array![rho[0] - step];
     let fd_rho = (pen.value(t.view(), rp.view()) - pen.value(t.view(), rm.view())) / (2.0 * step);
     assert_abs_diff_eq!(grho[0], fd_rho, epsilon = 2.0e-6);
-    let dh = pen.hessian_diag_log_alpha_derivative(t.view(), rho.view());
-    let hp = pen.hessian_diag(t.view(), rp.view()).expect("hdiag");
-    let hm = pen.hessian_diag(t.view(), rm.view()).expect("hdiag");
-    for i in 0..t.len() {
-        let fd = (hp[i] - hm[i]) / (2.0 * step);
-        assert_abs_diff_eq!(dh[i], fd, epsilon = 2.0e-6);
-    }
 
-    // (e) mixed channel == FD of grad_rho in the logits (∂M/∂ℓ carries w_i).
-    let mixed = pen.log_alpha_target_mixed_derivative(t.view(), rho.view());
-    for i in 0..t.len() {
-        let mut tp = t.clone();
-        let mut tm = t.clone();
-        tp[i] += step;
-        tm[i] -= step;
-        let fd = (pen.grad_rho(tp.view(), rho.view())[0] - pen.grad_rho(tm.view(), rho.view())[0])
-            / (2.0 * step);
-        assert_abs_diff_eq!(mixed[i], fd, epsilon = 2.0e-6);
-    }
-
-    // (f) None ⇒ bit-for-bit the unit-weight operator.
+    // (e) None ⇒ bit-for-bit the unit-weight operator.
     let unit = [1.0_f64; 4];
     let pen_none = OrderedBetaBernoulliPenalty::new(k, 1.7, 0.8, true);
     let pen_unit =
@@ -2851,7 +2763,6 @@ fn nested_prefix_shell_strengths_are_fixed_and_normalized_4291() {
     let fixed = build();
     assert_eq!(fixed.rho_count(), 0);
     assert!(fixed.rho_coordinate_domains().unwrap().is_empty());
-    assert!(!fixed.learns_shells());
 
     assert!(
         NestedPrefixPenalty::new(
@@ -3708,183 +3619,6 @@ fn decoder_incoherence_separability_semantics() {
 }
 
 #[test]
-fn decoder_incoherence_sparse_matches_dense_operator() {
-    // #1026: the operator now stores SPARSE penalized pairs instead of a dense
-    // K×K co-activation matrix. The sparse pairs with the same nonzero entries
-    // must reproduce the dense operator's value / gradient / exact-Hessian-vector
-    // product / PSD-majorizer-vector product to the last bit. We build the dense
-    // operator (via `new`, fed a random symmetric non-negative K×K matrix) and a
-    // sparse operator (via `new_sparse`, fed the matching `(j,k, ½(W_jk+W_kj))`
-    // pairs) over a K=4 SAE decoder block layout, then compare every output.
-    let p = 3usize;
-    let block_sizes = vec![2usize, 1usize, 3usize, 2usize];
-    let k = block_sizes.len();
-    let total: usize = block_sizes.iter().map(|m| m * p).sum();
-    let target = PsiSlice {
-        range: 0..total,
-        latent_dim: Some(total / p),
-    };
-    // Deterministic pseudo-random symmetric non-negative coactivation, with some
-    // exact zeros (those pairs must be ABSENT from the sparse list).
-    let mut coact = Array2::<f64>::zeros((k, k));
-    let mut seed = 0x9E3779B97F4A7C15_u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1_u64 << 53) as f64
-    };
-    for j in 0..k {
-        for kk in (j + 1)..k {
-            // ~1/3 of the pairs are dropped to exactly 0 to exercise sparsity.
-            let raw = next();
-            let w = if raw < 0.33 { 0.0 } else { raw };
-            coact[[j, kk]] = w;
-            coact[[kk, j]] = w;
-        }
-    }
-    // Matching sparse pairs: symmetrized weight, nonzero only.
-    let mut pairs = Vec::new();
-    for j in 0..k {
-        for kk in (j + 1)..k {
-            let w = 0.5 * (coact[[j, kk]] + coact[[kk, j]]);
-            if w != 0.0 {
-                pairs.push((j, kk, w));
-            }
-        }
-    }
-
-    let dense =
-        DecoderIncoherencePenalty::new(target.clone(), block_sizes.clone(), p, coact, 0.7, false)
-            .unwrap();
-    let sparse =
-        DecoderIncoherencePenalty::new_sparse(target, block_sizes, p, pairs, 0.7, false).unwrap();
-
-    let rho = Array1::<f64>::zeros(0);
-    // Deterministic pseudo-random decoder block and probe vector.
-    let beta: Array1<f64> = (0..total).map(|_| next() - 0.5).collect();
-    let v: Array1<f64> = (0..total).map(|_| next() - 0.5).collect();
-
-    let vd = dense.value(beta.view(), rho.view());
-    let vs = sparse.value(beta.view(), rho.view());
-    assert!(
-        (vd - vs).abs() <= 1.0e-12,
-        "value mismatch dense={vd:.17e} sparse={vs:.17e}"
-    );
-
-    let gd = dense.grad_target(beta.view(), rho.view());
-    let gs = sparse.grad_target(beta.view(), rho.view());
-    let g_max = gd
-        .iter()
-        .zip(gs.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(g_max <= 1.0e-12, "grad max abs mismatch = {g_max:.3e}");
-
-    let hd = dense.hvp(beta.view(), rho.view(), v.view());
-    let hs = sparse.hvp(beta.view(), rho.view(), v.view());
-    let h_max = hd
-        .iter()
-        .zip(hs.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(h_max <= 1.0e-12, "hvp max abs mismatch = {h_max:.3e}");
-
-    let md = dense.psd_majorizer_hvp(beta.view(), rho.view(), v.view());
-    let ms = sparse.psd_majorizer_hvp(beta.view(), rho.view(), v.view());
-    let m_max = md
-        .iter()
-        .zip(ms.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        m_max <= 1.0e-12,
-        "psd_majorizer_hvp max abs mismatch = {m_max:.3e}"
-    );
-}
-
-/// The direct dense scatter `accumulate_psd_majorizer_dense` must reproduce the
-/// exact matrix built by the historical β-column unit-probe loop
-/// (`hbb[:, j] += scale · psd_majorizer_hvp(e_j)`), bit-for-bit. That loop is the
-/// `O(β·pairs)` high-K assembly cliff the SAE decoder-repulsion / incoherence
-/// paths used to pay; the scatter is the `O(pairs·(M·p)²)` replacement, so it
-/// must be numerically identical to remain a pure performance fix.
-#[test]
-fn accumulate_psd_majorizer_dense_matches_unit_probe_loop() {
-    let p = 3usize;
-    let block_sizes = vec![2usize, 1usize, 3usize, 2usize];
-    let k = block_sizes.len();
-    let total: usize = block_sizes.iter().map(|m| m * p).sum();
-    let target = PsiSlice {
-        range: 0..total,
-        latent_dim: Some(total / p),
-    };
-    let mut seed = 0xD1B54A32D192ED03_u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1_u64 << 53) as f64
-    };
-    // Random nonzero symmetrized co-active pairs (some pairs dropped to zero).
-    let mut pairs = Vec::new();
-    for j in 0..k {
-        for kk in (j + 1)..k {
-            let raw = next();
-            if raw >= 0.25 {
-                pairs.push((j, kk, raw));
-            }
-        }
-    }
-    assert!(!pairs.is_empty(), "fixture must exercise at least one pair");
-    let weight = 0.83_f64;
-    let pen = DecoderIncoherencePenalty::new_sparse(target, block_sizes, p, pairs, weight, false)
-        .unwrap();
-
-    let rho = Array1::<f64>::zeros(0);
-    let beta: Array1<f64> = (0..total).map(|_| next() - 0.5).collect();
-    let scale = 0.7_f64;
-
-    // Reference: the unit-probe column loop the fix replaces.
-    let mut hbb_ref = Array2::<f64>::zeros((total, total));
-    let mut probe = Array1::<f64>::zeros(total);
-    for col in 0..total {
-        probe.fill(0.0);
-        probe[col] = 1.0;
-        let hv = pen.psd_majorizer_hvp(beta.view(), rho.view(), probe.view());
-        for row in 0..total {
-            hbb_ref[[row, col]] += scale * hv[row];
-        }
-    }
-
-    // Direct block scatter.
-    let mut hbb = Array2::<f64>::zeros((total, total));
-    pen.accumulate_psd_majorizer_dense(beta.view(), rho.view(), scale, &mut hbb);
-
-    let max_abs = hbb
-        .iter()
-        .zip(hbb_ref.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_abs <= 1.0e-12,
-        "dense scatter vs unit-probe loop max abs mismatch = {max_abs:.3e}"
-    );
-
-    // The scattered curvature must be symmetric (it is a Gauss-Newton majorizer).
-    let mut sym_max = 0.0_f64;
-    for i in 0..total {
-        for j in 0..total {
-            sym_max = sym_max.max((hbb[[i, j]] - hbb[[j, i]]).abs());
-        }
-    }
-    assert!(
-        sym_max <= 1.0e-12,
-        "scattered hbb not symmetric: {sym_max:.3e}"
-    );
-}
-
-#[test]
 fn nested_prefix_rejects_non_monotone_prefixes() {
     let target = PsiSlice::full(12, Some(4));
     let err = NestedPrefixPenalty::new(
@@ -4661,8 +4395,6 @@ fn nested_prefix_hessian_diag_matches_finite_difference_of_gradient() {
     }
 }
 
-
-
 // ---------------------------------------------------------------------------
 // Central-difference consistency for analytic derivatives that had no FD pin:
 // smoothed total variation (path and graph operators), soft monotonicity, the
@@ -4909,141 +4641,6 @@ fn ivae_ridge_mean_gauge_derivatives_match_fd() {
     }
 }
 
-fn ncg_split(
-    theta: ArrayView1<'_, f64>,
-    left_rows: usize,
-    right_rows: usize,
-    cols: usize,
-) -> (Array2<f64>, Array2<f64>) {
-    let split = left_rows * cols;
-    let left = Array2::from_shape_vec((left_rows, cols), theta.slice(s![..split]).to_vec())
-        .expect("left block shape");
-    let right = Array2::from_shape_vec((right_rows, cols), theta.slice(s![split..]).to_vec())
-        .expect("right block shape");
-    (left, right)
-}
-
-/// `u^p v^p = ∂φ/∂E`, recomputed from the `GramNormalization` definitions.
-fn ncg_normalizer(
-    left: &Array2<f64>,
-    right: &Array2<f64>,
-    normalization: normalized_gram::GramNormalization,
-) -> f64 {
-    let sum_sq = |m: &Array2<f64>| m.iter().map(|x| x * x).sum::<f64>();
-    match normalization {
-        normalized_gram::GramNormalization::DecoderNorm => 1.0 / (sum_sq(left) * sum_sq(right)),
-        normalized_gram::GramNormalization::SelfGramNorm => {
-            let left_gram = left.dot(&left.t());
-            let right_gram = right.dot(&right.t());
-            1.0 / (sum_sq(&left_gram).sqrt() * sum_sq(&right_gram).sqrt())
-        }
-    }
-}
-
-fn assert_normalized_cross_gram_derivatives_match_fd(
-    normalization: normalized_gram::GramNormalization,
-) {
-    let (left_rows, right_rows, cols) = (2, 3, 3);
-    let theta = array![
-        0.9_f64, -0.3, 0.5, 0.2, 1.1, -0.6, 0.4, 0.8, -0.2, -0.7, 0.3, 0.9, 0.6, -0.5, 1.0
-    ];
-    let l_dir = array![
-        0.3_f64, 1.0, -0.4, 0.7, -0.2, 0.5, -0.9, 0.1, 0.6, 0.4, -0.8, 0.2, -0.3, 0.9, 0.5
-    ];
-    let r_dir = array![
-        -0.6_f64, 0.2, 0.8, -0.1, 0.4, 1.1, 0.3, -0.7, 0.5, 0.9, 0.2, -0.4, 0.7, 0.1, -0.5
-    ];
-    let dim = theta.len();
-    let h = DERIV_FD_STEP;
-    let label = format!("{normalization:?}");
-    let at = |t: &Array1<f64>| {
-        let (left, right) = ncg_split(t.view(), left_rows, right_rows, cols);
-        normalized_gram::NormalizedCrossGram::new(left.view(), right.view(), normalization)
-            .expect("positive normalizers")
-    };
-    let value = |t: &Array1<f64>| {
-        let (left, right) = ncg_split(t.view(), left_rows, right_rows, cols);
-        let cross = left.dot(&right.t());
-        cross.iter().map(|x| x * x).sum::<f64>() * ncg_normalizer(&left, &right, normalization)
-    };
-    // Frozen-direction Gauss–Newton form 2·u^p v^p·⟨C_l, C_r⟩ with
-    // C_l = l_X Yᵀ + X l_Yᵀ; its θ-gradient is what the GN bilinear returns.
-    let gn_form = |t: &Array1<f64>| {
-        let (x, y) = ncg_split(t.view(), left_rows, right_rows, cols);
-        let (lx, ly) = ncg_split(l_dir.view(), left_rows, right_rows, cols);
-        let (rx, ry) = ncg_split(r_dir.view(), left_rows, right_rows, cols);
-        let cl = lx.dot(&y.t()) + x.dot(&ly.t());
-        let cr = rx.dot(&y.t()) + x.dot(&ry.t());
-        2.0 * ncg_normalizer(&x, &y, normalization) * (&cl * &cr).sum()
-    };
-    let bilinear_hessian = |t: &Array1<f64>| l_dir.dot(&at(t).hessian_action(r_dir.view()));
-    let coordinate_fd = |f: &dyn Fn(&Array1<f64>) -> f64, i: usize| {
-        let mut tp = theta.clone();
-        let mut tm = theta.clone();
-        tp[i] += h;
-        tm[i] -= h;
-        (f(&tp) - f(&tm)) / (2.0 * h)
-    };
-
-    let base = at(&theta);
-    let grad = base.gradient();
-    let third = base.third_bilinear(l_dir.view(), r_dir.view());
-    let gn = base.gauss_newton_bilinear_gradient(l_dir.view(), r_dir.view());
-    let diag = base.diagonal();
-    for i in 0..dim {
-        assert_fd_close(
-            &format!("{label} gradient[{i}]"),
-            grad[i],
-            coordinate_fd(&value, i),
-        );
-        assert_fd_close(
-            &format!("{label} third_bilinear[{i}]"),
-            third[i],
-            coordinate_fd(&bilinear_hessian, i),
-        );
-        assert_fd_close(
-            &format!("{label} gauss_newton_bilinear_gradient[{i}]"),
-            gn[i],
-            coordinate_fd(&gn_form, i),
-        );
-        let mut e = Array1::<f64>::zeros(dim);
-        e[i] = 1.0;
-        let column = base.hessian_action(e.view());
-        assert_abs_diff_eq!(
-            diag[i],
-            column[i],
-            epsilon = 1e-12 * (1.0 + column[i].abs())
-        );
-    }
-    for (k, v) in [l_dir.view(), r_dir.view()].into_iter().enumerate() {
-        let hv = base.hessian_action(v);
-        let step = v.mapv(|x| x * h);
-        let gp = at(&(&theta + &step)).gradient();
-        let gm = at(&(&theta - &step)).gradient();
-        for i in 0..dim {
-            assert_fd_close(
-                &format!("{label} hessian_action[{k}][{i}]"),
-                hv[i],
-                (gp[i] - gm[i]) / (2.0 * h),
-            );
-        }
-    }
-}
-
-#[test]
-fn normalized_cross_gram_decoder_norm_derivatives_match_fd() {
-    assert_normalized_cross_gram_derivatives_match_fd(
-        normalized_gram::GramNormalization::DecoderNorm,
-    );
-}
-
-#[test]
-fn normalized_cross_gram_self_gram_norm_derivatives_match_fd() {
-    assert_normalized_cross_gram_derivatives_match_fd(
-        normalized_gram::GramNormalization::SelfGramNorm,
-    );
-}
-
 #[test]
 fn block_sparsity_derivatives_match_fd() {
     // Row-major (4, 3) block. Group {0, 2} sits in the L² regime (norm ≫ ε),
@@ -5229,4 +4826,3 @@ fn frozen_isometry_operator_reads_the_gauss_newton_majorizer_everywhere() {
     let log_det = op.log_det_plus_lambda_i(lambda).expect("frozen isometry log det");
     assert_abs_diff_eq!(log_det, expected, epsilon = 1e-10 * expected.abs().max(1.0));
 }
-

@@ -317,9 +317,8 @@ fn main() {
     // call consumers (`extract_ident_tokens_into` extracts identifiers
     // after a `.` because `.` is treated as a non-ident byte that simply
     // advances the cursor before the alphabetic ident scan). The three
-    // helpers (`effective_is_all_euclidean`, `effective_metric_weights`,
-    // `ProjectedKktResidual::with_metadata`) all have production callers
-    // visible to the tokenizer, so no per-item exception list is needed.
+    // helpers that issue named all had production callers visible to the
+    // tokenizer, so no per-item exception list is needed.
     // Leaving this comment as the audit trail; do not reintroduce a
     // bespoke `retain` filter — fix the scanner instead.
 

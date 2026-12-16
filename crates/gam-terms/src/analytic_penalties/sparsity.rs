@@ -142,8 +142,7 @@ pub struct SparsityPenalty {
 /// As a prior this energy needs its simplex partition `Z_K(λ) = ∫_Δ exp(−λ·H(a)) da`,
 /// which depends on `λ` and which a chart Jacobian over the logits does not supply
 /// (#2933 F45). [`AnalyticPenalty::value`] and [`AnalyticPenalty::grad_rho`] are those
-/// of the energy; [`softmax_entropy_log_partition`] computes `ln Z_K` and its
-/// log-strength derivative, and the SAE assignment prior adds both per row weight.
+/// of the energy alone.
 #[derive(Debug, Clone)]
 pub struct SoftmaxAssignmentSparsityPenalty {
     pub k_atoms: usize,
@@ -152,10 +151,7 @@ pub struct SoftmaxAssignmentSparsityPenalty {
     /// Whether the log-strength is an outer coordinate (#4291). Always `false`:
     /// [`Self::with_learnable_weight`] refuses, because on THIS chart — the
     /// full `(N, K)` logit matrix — the energy is bounded and shift-invariant,
-    /// so `∫exp(−λ·ΣH) dℓ` diverges for every `λ`. The SAE assignment prior
-    /// selects its own strength on the `(K−1)`-free-logit simplex chart, where
-    /// [`softmax_entropy_log_partition`] is the finite mass; that normalizer
-    /// belongs to that chart and is priced there.
+    /// so `∫exp(−λ·ΣH) dℓ` diverges for every `λ`.
     learnable_weight: bool,
     /// #991 design-honesty per-row weights `w_i` (mean-1). When present, row `i`'s
     /// prior contribution is scaled by `w_i` in EVERY aggregate channel — value,
@@ -205,15 +201,9 @@ impl SoftmaxAssignmentSparsityPenalty {
     #[must_use = "invalid learnable-weight requests must be handled"]
     pub fn with_learnable_weight(self) -> Result<Self, String> {
         Err(format!(
-            "softmax assignment sparsity cannot own a learnable strength: its energy              H(a) ∈ [0, ln K] is bounded and the (N, K) logit chart it scores is              shift-invariant, so ∫exp(−λ·ΣH) dℓ diverges for every λ and the prior is              improper. The finite mass `softmax_entropy_log_partition` normalizes the              (K−1)-free-logit SIMPLEX chart, which is a different measure; the SAE              assignment prior prices it there. Selecting λ here against the unnormalized              energy sends it to a box face, silently switching the entropy gate off              (k_atoms = {}, weight = {})",
+            "softmax assignment sparsity cannot own a learnable strength: its energy              H(a) ∈ [0, ln K] is bounded and the (N, K) logit chart it scores is              shift-invariant, so ∫exp(−λ·ΣH) dℓ diverges for every λ and the prior is              improper. Selecting λ here against the unnormalized              energy sends it to a box face, silently switching the entropy gate off              (k_atoms = {}, weight = {})",
             self.k_atoms, self.weight
         ))
-    }
-
-    /// Whether the strength is an outer coordinate. Structurally `false`.
-    #[must_use]
-    pub fn learns_weight(&self) -> bool {
-        self.learnable_weight
     }
 
     /// The effective strength: the `weight` field, or `weight · exp(ρ₀)` if a
@@ -754,11 +744,6 @@ impl SparsityPenalty {
         // would defer a builder error into evaluator indexing.
         self.learnable_smoothing = true;
         Ok(self)
-    }
-
-    #[must_use]
-    pub fn learns_weight(&self) -> bool {
-        self.learnable_weight
     }
 
     #[must_use]
@@ -1475,12 +1460,6 @@ impl SmoothThresholdPenalty {
         ))
     }
 
-    /// Whether the thresholds are outer coordinates. Structurally `false`.
-    #[must_use]
-    pub fn learns_thresholds(&self) -> bool {
-        self.learnable_thresholds
-    }
-
     fn threshold(&self, axis: usize, rho: ArrayView1<'_, f64>) -> f64 {
         // Resolve the exact multiplicative threshold after the owning seam has
         // validated its effective log-strength domain.
@@ -1526,23 +1505,6 @@ impl SmoothThresholdPenalty {
         let abs_exact = slope * (1.0 - 2.0 * gate).abs();
         self.weight * tau * reweighted_l2.max(abs_exact) / (self.smoothing_eps * self.smoothing_eps)
     }
-}
-
-/// Smooth threshold activation `φ(z) = z · σ((z − τ)/ε)` and its exact
-/// derivatives:
-///
-///   g       = σ((z − τ)/ε)
-///   φ        = z · g
-///   ∂φ/∂z   = g + z · g (1 − g) / ε
-///   ∂φ/∂τ   = − z · g (1 − g) / ε
-#[must_use]
-pub fn smooth_threshold_gate_value_grad(z: f64, tau: f64, smoothing_eps: f64) -> (f64, f64, f64) {
-    let g = gam_math::special::logistic((z - tau) / smoothing_eps);
-    let value = z * g;
-    let slope = z * g * (1.0 - g) / smoothing_eps;
-    let dphi_dz = g + slope;
-    let dphi_dtau = -slope;
-    (value, dphi_dz, dphi_dtau)
 }
 
 impl AnalyticPenalty for SmoothThresholdPenalty {
@@ -1800,7 +1762,6 @@ mod soft_abs_gershgorin_2339_tests {
             );
         }
     }
-
 }
 
 #[cfg(test)]
