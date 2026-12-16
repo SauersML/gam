@@ -196,6 +196,8 @@ impl OuterCriterion<'_> {
             }
             .map(|eval| OuterObjectiveEvalResult { incumbent_mode_excess, ..eval }),
             None => {
+                // Its outer Hessian may hold a whole workspace, and this solve needs the room.
+                outer.published = None;
                 let starts: Vec<_> = if force_cold {
                     std::iter::once(self.canonical_start)
                         .chain(outer.fixed_starts.iter().map(Option::as_ref))

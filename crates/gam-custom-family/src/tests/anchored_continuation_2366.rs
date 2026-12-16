@@ -218,10 +218,10 @@ impl CustomFamily for TiltedDoubleWellFamily {
 
 const TILT: f64 = 0.3;
 
-/// Refine a path whose sweep at `2^k` steps ends at the criterion value `script[k]`. Also
-/// returns the step counts it was swept with.
+/// Refine a path whose sweep at `2^k` steps ends at the criterion value `script[k]`, or fails
+/// for the cause given there. Also returns the step counts it was swept with.
 fn follow_script(
-    script: &[f64],
+    script: &[Result<f64, CustomFamilyError>],
     max_refinements: usize,
 ) -> (Result<ContinuationSeed, AnchoredContinuationRefusal>, Vec<usize>) {
     // The criterion is resolved to `1/(2n) = 1e-6`.
@@ -229,7 +229,9 @@ fn follow_script(
     let mut sweeps = Vec::new();
     let seed = settle_on_one_mode(observations, max_refinements, |steps| {
         sweeps.push(steps);
-        let criterion = script[steps.trailing_zeros() as usize];
+        let criterion = script[steps.trailing_zeros() as usize].clone().map_err(|cause| {
+            AnchoredContinuationRefusal::WaypointFailed { steps, waypoint: steps, cause }
+        })?;
         Ok(SweptEndpoint {
             warm_start: crate::assembly::ConstrainedWarmStart {
                 rho: array![0.0],
@@ -246,7 +248,7 @@ fn follow_script(
 /// its budget (#2661).
 #[test]
 fn a_creeping_path_ends_within_its_budget_2661() {
-    let script: Vec<f64> = (0..40).map(|k| 1.0 + 0.999_f64.powi(k)).collect();
+    let script: Vec<_> = (0..40).map(|k| Ok(1.0 + 0.999_f64.powi(k))).collect();
     let (seed, sweeps) = follow_script(&script, MAX_REFINEMENTS);
     match seed.map(|seed| seed.steps) {
         Err(AnchoredContinuationRefusal::NotSettled { trail, .. }) => {
@@ -261,12 +263,37 @@ fn a_creeping_path_ends_within_its_budget_2661() {
 /// there on the endpoint stays. The early agreement must neither certify nor refuse.
 #[test]
 fn an_agreement_that_a_refinement_leaves_does_not_settle_the_path_2612() {
-    let script = [10.607, 11.387, 11.387, 10.594, 10.594, 10.594];
+    let script = [10.607, 11.387, 11.387, 10.594, 10.594, 10.594].map(Ok);
     let (seed, sweeps) = follow_script(&script, script.len() - 1);
     let seed = seed.expect("the path settles after its last change of branch");
     assert_eq!(seed.steps, 32);
     assert_eq!(seed.warm_start.block_beta[0][0], 10.594);
     assert_eq!(sweeps, [1, 2, 4, 8, 16, 32]);
+}
+
+/// The first sweep jumps from the start to the target, and finer ones may follow the mode that
+/// it lost. An agreement across a lost mode counts for nothing, and an error that no shorter
+/// step repairs ends the walk.
+#[test]
+fn a_sweep_that_loses_the_mode_is_refined_2366() {
+    let lost = || Err(CustomFamilyError::trial_point("the mode was lost"));
+    let (seed, sweeps) =
+        follow_script(&[lost(), Ok(1.0), Ok(1.0), lost(), Ok(1.0), Ok(1.0), Ok(1.0)], 6);
+    assert_eq!(seed.expect("two agreements in a row follow").steps, 64);
+    assert_eq!(sweeps, [1, 2, 4, 8, 16, 32, 64]);
+
+    let script: Vec<_> = (0..=MAX_REFINEMENTS).map(|_| lost()).collect();
+    let (seed, sweeps) = follow_script(&script, MAX_REFINEMENTS);
+    let refusal = seed.err().expect("no sweep reached the target").to_string();
+    assert!(refusal.contains("waypoint 16 of 16 failed"), "{refusal}");
+    assert_eq!(sweeps.len(), MAX_REFINEMENTS + 1);
+
+    let structural = Err(CustomFamilyError::UnsupportedConfiguration {
+        reason: "the family has no such member".to_string(),
+    });
+    let (seed, sweeps) = follow_script(&[lost(), structural, Ok(1.0), Ok(1.0), Ok(1.0)], 4);
+    assert!(seed.is_err());
+    assert_eq!(sweeps, [1, 2]);
 }
 
 fn double_well_spec(initial_beta: f64) -> ParameterBlockSpec {

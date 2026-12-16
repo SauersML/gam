@@ -12,8 +12,9 @@
 //! `ρ_A` of [`resolvability_rho_domain`], where every penalized term has collapsed onto its
 //! penalty null space, and the path is `ρ_A + t (ρ − ρ_A)`. A family with a homotopy of its own
 //! starts at that homotopy's zero member and keeps ρ. The path is followed in 1, 2, 4, …
-//! uniform steps until its endpoint stays on one mode ([`settle_on_one_mode`]). If it does not,
-//! the fit keeps the start it had and records why.
+//! uniform steps until its endpoint stays on one mode ([`settle_on_one_mode`]). A step can be too
+//! long for the solve at its end, so losing the mode refines the path as well. If the path does
+//! not settle, the fit keeps the start it had and records why.
 
 use super::*;
 use std::borrow::Cow;
@@ -28,12 +29,12 @@ const REQUIRED_AGREEMENTS: usize = 2;
 /// `1 + 2 + 4 + 8 + 16 = 31` of them after its start (#2661).
 pub(crate) const MAX_REFINEMENTS: usize = 4;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub(crate) enum AnchoredContinuationRefusal {
     WaypointFailed {
         steps: usize,
         waypoint: usize,
-        reason: String,
+        cause: CustomFamilyError,
     },
     /// The endpoint kept moving between modes. `trail` holds the steps, `endpoint_discrepancy`
     /// and the change of the criterion for each refinement.
@@ -49,8 +50,8 @@ impl std::fmt::Display for AnchoredContinuationRefusal {
             Self::WaypointFailed {
                 steps,
                 waypoint,
-                reason,
-            } => write!(f, "waypoint {waypoint} of {steps} failed: {reason}"),
+                cause,
+            } => write!(f, "waypoint {waypoint} of {steps} failed: {cause}"),
             Self::NotSettled { resolution, trail } => write!(
                 f,
                 "the continuation did not settle on one mode: no {REQUIRED_AGREEMENTS} \
@@ -85,6 +86,10 @@ pub(crate) struct SweptEndpoint {
 /// values apart, at its own resolution `1/(2n)` (#2954). The coefficients cannot decide it: a
 /// nearly flat direction leaves them poorly determined at a mode whose criterion is well
 /// determined (#2612).
+///
+/// A sweep that loses the mode on its way says nothing against a finer one: the first is a jump
+/// from the start to the target, the hardest solve of all. The agreements are counted afresh
+/// after it. Any other failure ends the walk.
 pub(crate) fn settle_on_one_mode(
     observations: usize,
     max_refinements: usize,
@@ -93,28 +98,40 @@ pub(crate) fn settle_on_one_mode(
     let resolution = 0.5 / observations as f64;
     let mut trail = Vec::with_capacity(max_refinements);
     let mut agreements = 0;
-    let mut coarser = sweep(1)?;
-    for refinement in 1..=max_refinements {
+    let mut coarser: Option<SweptEndpoint> = None;
+    for refinement in 0..=max_refinements {
         let steps = 1usize << refinement;
-        let endpoint = sweep(steps)?;
-        let endpoint_discrepancy = coarser
-            .predictors
-            .iter()
-            .zip(&endpoint.predictors)
-            .map(|(x, y)| (x - y).abs() / (1.0 + x.abs().max(y.abs())))
-            .fold(0.0_f64, f64::max);
-        let change = (coarser.criterion - endpoint.criterion).abs();
-        trail.push((steps, endpoint_discrepancy, change));
-        agreements = if change <= resolution { agreements + 1 } else { 0 };
-        if agreements == REQUIRED_AGREEMENTS {
-            log::debug!("[OUTER] the continuation settled: {trail:?}");
-            return Ok(ContinuationSeed {
-                warm_start: endpoint.warm_start,
-                steps,
-                endpoint_discrepancy,
-            });
+        let endpoint = match sweep(steps) {
+            Ok(endpoint) => endpoint,
+            Err(AnchoredContinuationRefusal::WaypointFailed { waypoint, cause, .. })
+                if refinement < max_refinements && cause.is_trial_point_infeasible() =>
+            {
+                log::debug!("[OUTER] no mode at waypoint {waypoint} of {steps}: {cause}");
+                (coarser, agreements) = (None, 0);
+                continue;
+            }
+            Err(refusal) => return Err(refusal),
+        };
+        if let Some(coarser) = &coarser {
+            let endpoint_discrepancy = coarser
+                .predictors
+                .iter()
+                .zip(&endpoint.predictors)
+                .map(|(x, y)| (x - y).abs() / (1.0 + x.abs().max(y.abs())))
+                .fold(0.0_f64, f64::max);
+            let change = (coarser.criterion - endpoint.criterion).abs();
+            trail.push((steps, endpoint_discrepancy, change));
+            agreements = if change <= resolution { agreements + 1 } else { 0 };
+            if agreements == REQUIRED_AGREEMENTS {
+                log::debug!("[OUTER] the continuation settled: {trail:?}");
+                return Ok(ContinuationSeed {
+                    warm_start: endpoint.warm_start,
+                    steps,
+                    endpoint_discrepancy,
+                });
+            }
         }
-        coarser = endpoint;
+        coarser = Some(endpoint);
     }
     Err(AnchoredContinuationRefusal::NotSettled { resolution, trail })
 }
@@ -145,10 +162,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
     ) -> Result<ContinuationSeed, AnchoredContinuationRefusal> {
         let (_, start) = self
             .correct(family, rho, None)
-            .map_err(|reason| AnchoredContinuationRefusal::WaypointFailed {
+            .map_err(|cause| AnchoredContinuationRefusal::WaypointFailed {
                 steps: 1,
                 waypoint: 0,
-                reason,
+                cause,
             })?;
         settle_on_one_mode(
             criterion_observation_count(self.specs),
@@ -163,17 +180,17 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
         steps: usize,
         start: &ConstrainedWarmStart,
     ) -> Result<SweptEndpoint, AnchoredContinuationRefusal> {
-        let failed = |waypoint: usize, reason: String| AnchoredContinuationRefusal::WaypointFailed {
+        let failed = |waypoint, cause| AnchoredContinuationRefusal::WaypointFailed {
             steps,
             waypoint,
-            reason,
+            cause,
         };
         let mut carried = Cow::Borrowed(start);
         for step in 1..steps {
             let (_, mode) = self
                 .waypoint(step as f64 / steps as f64)
                 .and_then(|(family, rho)| self.correct(&family, &rho, Some(&carried)))
-                .map_err(|reason| failed(step, reason))?;
+                .map_err(|cause| failed(step, cause))?;
             carried = Cow::Owned(mode);
         }
         let eval = self
@@ -189,13 +206,15 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
                     inner,
                     EvalMode::ValueOnly,
                 )
-                .map_err(|error| error.to_string())
             })
-            .map_err(|reason| failed(steps, reason))?;
+            .map_err(|cause| failed(steps, cause))?;
         if !eval.inner_converged || !eval.objective.is_finite() {
             return Err(failed(
                 steps,
-                format!("the criterion there is {}", eval.objective),
+                CustomFamilyError::trial_point(format!(
+                    "the criterion there is {}",
+                    eval.objective
+                )),
             ));
         }
         let predictors = self
@@ -214,7 +233,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
     }
 
     /// The objective at `t ∈ (0, 1)` of the path.
-    fn waypoint(&self, t: f64) -> Result<(Cow<'_, F>, Cow<'_, Array1<f64>>), String> {
+    fn waypoint(&self, t: f64) -> Result<(Cow<'_, F>, Cow<'_, Array1<f64>>), CustomFamilyError> {
         if let Some(anchor) = self.rho_anchor {
             let rho = anchor + &((self.rho - anchor) * t);
             return Ok((Cow::Borrowed(self.family), Cow::Owned(rho)));
@@ -231,16 +250,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
         family: &F,
         rho: &Array1<f64>,
         start: Option<&ConstrainedWarmStart>,
-    ) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), String> {
-        correct_labeled_mode(
-            family,
-            self.specs,
-            self.options,
-            self.layout,
-            rho,
-            start,
-        )
-        .map_err(|error| error.to_string())
+    ) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
+        correct_labeled_mode(family, self.specs, self.options, self.layout, rho, start)
     }
 }
 
@@ -282,7 +293,7 @@ pub(crate) fn coefficient_objective_homotopy_seed<
         .map_err(|reason| AnchoredContinuationRefusal::WaypointFailed {
             steps: 1,
             waypoint: 0,
-            reason,
+            cause: reason.into(),
         })?;
     let Some(zero) = zero else {
         return Ok(None);
