@@ -116,13 +116,20 @@ fn psi_design_rows<'a>(
     Ok(sum)
 }
 
-/// The unit directions of the marginal and the slope primary.
-fn surface_directions(primary: &PrimarySlices) -> [Array1<f64>; 2] {
-    [0, 1].map(|block| {
-        let mut unit = Array1::zeros(primary.total);
-        unit[block] = 1.0;
-        unit
-    })
+fn row_indices(rows: &[WeightedOuterRow]) -> Vec<usize> {
+    rows.iter().map(|row| row.index).collect()
+}
+
+/// A row's derivatives as [`BernoulliMarginalSlopeFamily::psi_second_order_sums`] reads
+/// them for every output: `g[b]`, `H[b, ·]`, `H[b, s]`, `T3[b, ·, ·]`, `T3[s, ·, ·]` and
+/// `T4[b, s, ·, ·]` for the surfaces `b`.
+struct PsiPairRow<'a> {
+    gradient: Array1<f64>,
+    curvature: Array2<f64>,
+    curvature_leg: [f64; 2],
+    thirds: [ArrayView2<'a, f64>; 2],
+    third_leg: Array2<f64>,
+    fourth_legs: [Array2<f64>; 2],
 }
 
 impl BernoulliMarginalSlopeFamily {
@@ -170,7 +177,7 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// `∂²X/∂ψ_i∂ψ_j` when both ψ move one block.
-    fn psi_second_design(
+    pub(super) fn psi_second_design(
         &self,
         derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
         first: &PsiAxisSpec,
@@ -238,7 +245,6 @@ impl BernoulliMarginalSlopeFamily {
         let slices = &cache.slices;
         self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
-        let units = surface_directions(&cache.primary);
         let sums = fold_rows(
             weighted_rows.len(),
             1,
@@ -249,41 +255,47 @@ impl BernoulliMarginalSlopeFamily {
                     .iter()
                     .map(|axis| psi_design_rows([(&axis.psi_map, 1.0)], rows, axis.psi_map.ncols()))
                     .collect::<Result<Vec<_>, _>>()?;
+                let mut terms = axes
+                    .iter()
+                    .map(|_| {
+                        (
+                            RowMatrices::new(rows.len(), &cache.primary),
+                            Array2::zeros((rows.len(), cache.primary.total)),
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
                 for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
-                    let thirds = self.row_primary_third_contracted_many_with_moments(
-                        row,
-                        block_states,
-                        cache,
-                        Self::row_ctx(cache, row),
-                        &units,
-                    )?;
+                    let thirds = self.surface_thirds(row, block_states, cache)?;
                     let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
-                    for ((axis, design), sums) in axes.iter().zip(&designs).zip(sums.iter_mut()) {
+                    for (((axis, design), sums), (matrices, crossed)) in
+                        axes.iter().zip(&designs).zip(sums.iter_mut()).zip(&mut terms)
+                    {
                         let block = axis.block_idx;
                         let psi_row = design.row(local);
                         let step = weight * psi_row.dot(&block_states[block].beta);
-                        let slope = weight * state.gradient[block];
                         let curvature = state.hessian.row(block);
                         sums.objective += step * state.gradient[block];
                         sums.score
                             .slice_mut(s![slices.surface(block)])
-                            .scaled_add(slope, &psi_row);
+                            .scaled_add(weight * state.gradient[block], &psi_row);
                         self.pullback_primary_vector_add_into(
                             row,
                             slices,
                             (step * &curvature).view(),
                             &mut sums.score.view_mut(),
                         )?;
-                        sums.hessian.add_rank1_psi_cross(
-                            self,
-                            row,
-                            block,
-                            psi_row,
-                            (weight * &curvature).view(),
-                        )?;
-                        sums.hessian.add_pullback(self, row, &(step * &thirds[block]));
+                        crossed.row_mut(local).scaled_add(weight, &curvature);
+                        matrices.add(local, step, thirds[block]);
                     }
+                }
+                let surfaces = self.surface_rows(&row_indices(rows))?;
+                for (((axis, design), sums), (matrices, crossed)) in
+                    axes.iter().zip(&designs).zip(sums.iter_mut()).zip(&terms)
+                {
+                    sums.hessian.add_row_matrices(&surfaces, matrices)?;
+                    sums.hessian
+                        .add_moved_rows(&surfaces, axis.block_idx, design.view(), crossed);
                 }
                 Ok(())
             },
@@ -342,13 +354,14 @@ impl BernoulliMarginalSlopeFamily {
             .collect::<Result<Vec<_>, String>>()?;
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
-        let units = surface_directions(&cache.primary);
+        let r = cache.primary.total;
         fold_rows(
             weighted_rows.len(),
             1,
             || outputs.iter().map(|_| PsiSums::zeros(slices)).collect::<Vec<_>>(),
             |positions, sums| {
                 let rows = &weighted_rows[positions];
+                let surfaces = self.surface_rows(&row_indices(rows))?;
                 let designs = outputs
                     .iter()
                     .zip(&second_designs)
@@ -372,29 +385,12 @@ impl BernoulliMarginalSlopeFamily {
                         Ok((block, psi_design_rows(maps, rows, slices.surface(block).len())?))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
-                for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let thirds = self.row_primary_third_contracted_many_with_moments(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &units,
-                    )?;
-                    // `T4[b, c, ·, ·]` at `b + c`.
-                    let fourth = |b: usize, c: usize| {
-                        self.row_primary_fourth_contracted(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &units[b],
-                            &units[c],
-                        )
-                    };
-                    let fourths = [fourth(0, 0)?, fourth(0, 1)?, fourth(1, 1)?];
+                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
+                let mut row_terms = Vec::with_capacity(rows.len());
+                for (local, &WeightedOuterRow { index: row, .. }) in rows.iter().enumerate() {
                     let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
+                    let thirds = self.surface_thirds(row, block_states, cache)?;
+                    let fourths = self.surface_fourths(row, block_states, cache)?;
                     let mut leg_step = [0.0; 2];
                     for (block, design) in &leg_designs {
                         leg_step[*block] = design.row(local).dot(&block_states[*block].beta);
@@ -402,59 +398,73 @@ impl BernoulliMarginalSlopeFamily {
                     let along_leg = |by_block: [ArrayView2<'_, f64>; 2]| {
                         leg_step[0] * &by_block[0] + leg_step[1] * &by_block[1]
                     };
-                    let third_leg = along_leg([thirds[0].view(), thirds[1].view()]);
-                    for ((output, (own, second)), sums) in
-                        outputs.iter().zip(&designs).zip(sums.iter_mut())
+                    row_terms.push(PsiPairRow {
+                        gradient: state.gradient.slice(s![..2]).to_owned(),
+                        curvature: state.hessian.slice(s![..2, ..]).to_owned(),
+                        curvature_leg: [0, 1].map(|block| {
+                            leg_step[0] * state.hessian[[block, 0]]
+                                + leg_step[1] * state.hessian[[block, 1]]
+                        }),
+                        thirds,
+                        third_leg: along_leg(thirds),
+                        fourth_legs: [0, 1].map(|block| along_leg([fourths[block], fourths[block + 1]])),
+                    });
+                }
+                for ((output, (own, second)), sums) in outputs.iter().zip(&designs).zip(sums.iter_mut())
+                {
+                    let block = output.block_idx;
+                    let beta = &block_states[block].beta;
+                    let mut matrices = RowMatrices::new(rows.len(), &cache.primary);
+                    let zeros = || Array2::<f64>::zeros((rows.len(), r));
+                    let (mut own_crossed, mut second_crossed) = (zeros(), zeros());
+                    let mut leg_crossed = [zeros(), zeros()];
+                    let mut leg_pairs = Array2::<f64>::zeros((rows.len(), 2));
+                    for (local, (&WeightedOuterRow { index: row, weight, .. }, terms)) in
+                        rows.iter().zip(&row_terms).enumerate()
                     {
-                        let block = output.block_idx;
                         let (own, second) = (own.row(local), second.row(local));
-                        let step = weight * own.dot(&block_states[block].beta);
-                        let second_step = weight * second.dot(&block_states[block].beta);
-                        let curvature = state.hessian.row(block);
-                        let curvature_leg = leg_step[0] * curvature[0] + leg_step[1] * curvature[1];
-                        let third = &thirds[block];
-                        let fourth_leg = along_leg([fourths[block].view(), fourths[block + 1].view()]);
+                        let step = weight * own.dot(beta);
+                        let second_step = weight * second.dot(beta);
+                        let curvature = terms.curvature.row(block);
+                        let curvature_leg = terms.curvature_leg[block];
+                        let third = &terms.thirds[block];
 
-                        sums.objective += step * curvature_leg + second_step * state.gradient[block];
+                        sums.objective += step * curvature_leg + second_step * terms.gradient[block];
                         let mut score = sums.score.slice_mut(s![slices.surface(block)]);
-                        score.scaled_add(weight * state.gradient[block], &second);
+                        score.scaled_add(weight * terms.gradient[block], &second);
                         score.scaled_add(weight * curvature_leg, &own);
-                        let pulled = second_step * &curvature + step * &third_leg.row(block);
+                        for (leg_block, design) in &leg_designs {
+                            sums.score
+                                .slice_mut(s![slices.surface(*leg_block)])
+                                .scaled_add(step * curvature[*leg_block], &design.row(local));
+                            leg_crossed[*leg_block]
+                                .row_mut(local)
+                                .scaled_add(step, &third.row(*leg_block));
+                            leg_pairs[[local, *leg_block]] = weight * curvature[*leg_block];
+                        }
+                        let along_leg = terms.third_leg.row(block);
                         self.pullback_primary_vector_add_into(
                             row,
                             slices,
-                            pulled.view(),
+                            (second_step * &curvature + step * &along_leg).view(),
                             &mut sums.score.view_mut(),
                         )?;
-                        for (surface, right) in [
-                            (second, weight * &curvature),
-                            (own, weight * &third_leg.row(block)),
-                        ] {
-                            sums.hessian
-                                .add_rank1_psi_cross(self, row, block, surface, right.view())?;
-                        }
-                        for (leg_block, design) in &leg_designs {
-                            let leg = design.row(local);
-                            sums.score
-                                .slice_mut(s![slices.surface(*leg_block)])
-                                .scaled_add(step * curvature[*leg_block], &leg);
-                            sums.hessian.add_rank1_psi_cross(
-                                self,
-                                row,
-                                *leg_block,
-                                leg,
-                                (step * &third.row(*leg_block)).view(),
-                            )?;
-                            sums.hessian.add_psi_psi_outer(
-                                block,
-                                own,
-                                *leg_block,
-                                leg,
-                                weight * curvature[*leg_block],
-                            );
-                        }
-                        sums.hessian
-                            .add_pullback(self, row, &(step * fourth_leg + second_step * third));
+                        second_crossed.row_mut(local).scaled_add(weight, &curvature);
+                        own_crossed.row_mut(local).scaled_add(weight, &along_leg);
+                        matrices.add(local, step, terms.fourth_legs[block].view());
+                        matrices.add(local, second_step, third.view());
+                    }
+                    let hessian = &mut sums.hessian;
+                    hessian.add_row_matrices(&surfaces, &matrices)?;
+                    hessian.add_moved_rows(&surfaces, block, own.view(), &own_crossed);
+                    hessian.add_moved_rows(&surfaces, block, second.view(), &second_crossed);
+                    for (leg_block, leg) in &leg_designs {
+                        hessian.add_moved_rows(&surfaces, *leg_block, leg.view(), &leg_crossed[*leg_block]);
+                        hessian.add_moved_pairs(
+                            (block, own.view()),
+                            (*leg_block, leg.view()),
+                            leg_pairs.column(*leg_block),
+                        );
                     }
                 }
                 Ok(())
@@ -556,7 +566,6 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(None);
         };
         let block = axis.block_idx;
-        let unit = &surface_directions(&cache.primary)[block];
         self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let weighted_rows = cache.outer_weighted_rows_cached(options, self.y.len());
         fold_rows(
@@ -567,49 +576,37 @@ impl BernoulliMarginalSlopeFamily {
                 let rows = &weighted_rows[positions];
                 let design =
                     psi_design_rows([(&axis.psi_map, 1.0)], rows, slices.surface(block).len())?;
+                let mut matrices = RowMatrices::new(rows.len(), &cache.primary);
+                let mut crossed = Array2::<f64>::zeros((rows.len(), cache.primary.total));
                 for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
-                    let row_ctx = Self::row_ctx(cache, row);
-                    let directions = [
-                        self.row_primary_direction_from_flat(
-                            row,
-                            slices,
-                            &cache.primary,
-                            d_beta_flat,
-                        )?,
-                        unit.clone(),
-                    ];
-                    let thirds = self.row_primary_third_contracted_many_with_moments(
+                    let direction = self.row_primary_direction_from_flat(
                         row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &directions,
+                        slices,
+                        &cache.primary,
+                        d_beta_flat,
                     )?;
-                    let fourth = self.row_primary_fourth_contracted(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        &directions[0],
-                        unit,
-                    )?;
+                    let mut unit = Array1::<f64>::zeros(cache.primary.total);
+                    unit[block] = 1.0;
+                    let third = self
+                        .row_thirds(row, block_states, cache, std::slice::from_ref(&direction))?
+                        .remove(0);
+                    let fourth =
+                        self.row_fourths(row, block_states, cache, &[(&direction, &unit)])?.remove(0);
                     let psi_row = design.row(local);
                     let step = weight * psi_row.dot(&block_states[block].beta);
                     let step_derivative =
                         weight * psi_row.dot(&d_beta_flat.slice(s![slices.surface(block)]));
-                    derivative.add_rank1_psi_cross(
-                        self,
-                        row,
-                        block,
-                        psi_row,
-                        (weight * &thirds[0].row(block)).view(),
-                    )?;
-                    derivative.add_pullback(
-                        self,
-                        row,
-                        &(step * fourth + step_derivative * &thirds[1]),
+                    crossed.row_mut(local).scaled_add(weight, &third.row(block));
+                    matrices.add(local, step, fourth.view());
+                    matrices.add(
+                        local,
+                        step_derivative,
+                        self.surface_thirds(row, block_states, cache)?[block],
                     );
                 }
+                let surfaces = self.surface_rows(&row_indices(rows))?;
+                derivative.add_row_matrices(&surfaces, &matrices)?;
+                derivative.add_moved_rows(&surfaces, block, design.view(), &crossed);
                 Ok(())
             },
             |left, right| left.add(&right),
@@ -635,7 +632,9 @@ impl BernoulliMarginalSlopeFamily {
             1,
             || PsiSums::zeros(&slices),
             |positions, sums| {
-                for &WeightedOuterRow { index: row, weight, .. } in &weighted_rows[positions] {
+                let rows = &weighted_rows[positions];
+                let mut matrices = RowMatrices::new(rows.len(), &primary_slices(&slices));
+                for (local, &WeightedOuterRow { index: row, weight, .. }) in rows.iter().enumerate() {
                     let (objective, gradient, hessian) =
                         self.row_sigma_primary_terms(row, block_states, second)?;
                     sums.objective += weight * objective;
@@ -645,9 +644,10 @@ impl BernoulliMarginalSlopeFamily {
                         (weight * gradient).view(),
                         &mut sums.score.view_mut(),
                     )?;
-                    sums.hessian.add_pullback(self, row, &(weight * hessian));
+                    matrices.add(local, weight, hessian.view());
                 }
-                Ok(())
+                sums.hessian
+                    .add_row_matrices(&self.surface_rows(&row_indices(rows))?, &matrices)
             },
             |left, right| left.add(&right),
         )
@@ -699,26 +699,13 @@ impl BernoulliMarginalSlopeFamily {
         let slices = block_slices(self);
         let primary = primary_slices(&slices);
         let weighted_rows = outer_weighted_rows(options, self.y.len());
-        let derivative = fold_rows(
-            weighted_rows.len(),
-            1,
-            || BernoulliBlockHessianAccumulator::new(&slices),
-            |positions, derivative| {
-                for &WeightedOuterRow { index: row, weight, .. } in &weighted_rows[positions] {
-                    let direction =
-                        self.row_primary_direction_from_flat(row, &slices, &primary, d_beta_flat)?;
-                    let hessian = self.row_sigma_primary_directional_hessian(
-                        row,
-                        block_states,
-                        &[direction[0], direction[1]],
-                    )?;
-                    derivative.add_pullback(self, row, &(weight * hessian));
-                }
-                Ok(())
-            },
-            |left, right| left.add(&right),
-        )?;
-        Ok(Some(derivative.to_dense(&slices)))
+        let derivatives = self.pull_back_row_matrices(&weighted_rows, 1, &slices, |row| {
+            let direction =
+                self.row_primary_direction_from_flat(row, &slices, &primary, d_beta_flat)?;
+            let direction = [direction[0], direction[1]];
+            Ok(vec![self.row_sigma_primary_directional_hessian(row, block_states, &direction)?])
+        })?;
+        Ok(derivatives.first().map(|derivative| derivative.to_dense(&slices)))
     }
 
     /// All coefficient derivatives of the spatial information drift. For a
@@ -805,8 +792,8 @@ impl BernoulliMarginalSlopeFamily {
                         xu[offset + a] = value;
                     }
                     let u = psi_row.dot(psi_beta);
-                    let t3 = self.rigid_third_full_cached(states, cache, row)?;
-                    let t4 = self.rigid_fourth_full_cached(states, cache, row)?;
+                    let t3 = self.surface_thirds(row, states, cache)?;
+                    let t4 = self.surface_fourths(row, states, cache)?;
                     support.clear();
                     support.extend((0..p).filter(|&a| x[a] != 0.0 || xu[a] != 0.0));
                     for (i, &a) in support.iter().enumerate() {
@@ -819,9 +806,9 @@ impl BernoulliMarginalSlopeFamily {
                             let dst = &mut acc[start..start + (p - b)];
                             for pc in pb..2 {
                                 let (lo, hi) = if pc == 0 { (b, pm) } else { (b.max(pm), p) };
-                                let k3 = t3[pa][pb][pc];
+                                let k3 = t3[pa][[pb, pc]];
                                 let along_x =
-                                    weight * (t4[pa][pb][pc][block] * u * xab + k3 * mixed);
+                                    weight * (t4[pa + pb][[pc, block]] * u * xab + k3 * mixed);
                                 let along_xu = weight * k3 * xab;
                                 for ((d, &xc), &xuc) in dst[lo - b..hi - b]
                                     .iter_mut()
@@ -957,17 +944,11 @@ impl BernoulliMarginalSlopeFamily {
                             xg[[local_row, a - pm]]
                         };
                     }
-                    let t3 = self.rigid_third_full_cached(states, cache, row)?;
-                    let t4 = self.rigid_fourth_full_cached(states, cache, row)?;
-                    let k3 = |i: usize, j: usize, l: usize| {
-                        let mut sorted = [i, j, l];
-                        sorted.sort_unstable();
-                        t3[sorted[0]][sorted[1]][sorted[2]]
-                    };
+                    let t3 = self.surface_thirds(row, states, cache)?;
+                    let t4 = self.surface_fourths(row, states, cache)?;
+                    let k3 = |i: usize, j: usize, l: usize| t3[i][[j, l]];
                     let k4 = |i: usize, j: usize, l: usize, psi_primary: usize| {
-                        let mut sorted = [i, j, l];
-                        sorted.sort_unstable();
-                        t4[sorted[0]][sorted[1]][sorted[2]][psi_primary]
+                        t4[i + j][[l, psi_primary]]
                     };
                     for (b, kernel) in kernels.iter().enumerate() {
                         let kernel = kernel.as_slice().expect("standard-layout kernel");

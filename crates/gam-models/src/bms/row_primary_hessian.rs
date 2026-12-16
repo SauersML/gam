@@ -325,9 +325,8 @@ impl BernoulliMarginalSlopeFamily {
             row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
             row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
             row_primary_hessians: RowPrimaryEvalCache::Empty,
-            rigid_third_full: gam_runtime::resource::RayonSafeOnce::new(),
-            rigid_fourth_full: gam_runtime::resource::RayonSafeOnce::new(),
-            flex_row_program_derivatives: gam_runtime::resource::RayonSafeOnce::new(),
+            surface_thirds: RowTensors::new(n),
+            surface_fourths: RowTensors::new(n),
             full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
         })
     }
@@ -2409,333 +2408,138 @@ impl BernoulliMarginalSlopeFamily {
         )
     }
 
-    /// Decompose an outer ψ-axis direction into `(axis, scalar)` when it is
-    /// *single-axis* in primary space — nonzero only at `primary.q` (axis `0`,
-    /// "q") or `primary.slope` (axis `1`, "g"). This is the universal shape
-    /// of the nonzero directions every outer-derivative consumer builds (a
-    /// ψ-row dotted into one block's β, deposited at that block's primary
-    /// slot). Returns `None` for the all-zero vector and for any genuinely
-    /// multi-axis direction (e.g. finite-difference probes); zero directions
-    /// take a separate exact zero fast path. Backs the gam#683 fast path.
-    #[inline]
-    pub(crate) fn single_primary_axis(
-        dir: &Array1<f64>,
-        primary: &PrimarySlices,
-    ) -> Option<(usize, f64)> {
-        if dir.len() != primary.total {
-            return None;
-        }
-        let mut found: Option<(usize, f64)> = None;
-        for (idx, &value) in dir.iter().enumerate() {
-            if value == 0.0 {
-                continue;
-            }
-            let axis = if idx == primary.q {
-                0usize
-            } else if idx == primary.slope {
-                1usize
-            } else {
-                return None;
-            };
-            if found.is_some() {
-                return None;
-            }
-            found = Some((axis, value));
-        }
-        found
-    }
-
-    #[inline]
-    pub(crate) fn primary_direction_is_zero(dir: &Array1<f64>, primary: &PrimarySlices) -> bool {
-        dir.len() == primary.total && dir.iter().all(|&value| value == 0.0)
-    }
-
-    /// Lazily build the requested row's axis-projected third-derivative tensors
-    /// backing the FLEX outer-derivative fast paths (gam#683), reused across
-    /// every ψ-axis. `None` on the rigid path (rigid rows use
-    /// `rigid_third_full`).
-    ///
-    /// Each row's tensors are `row_primary_third_contracted_with_moments` at the
-    /// two primary-axis basis vectors `e_q`, `e_g`.
-    ///
-    /// Two-level lazy: the outer `RayonSafeOnce` allocates a per-row slot table
-    /// on first touch; each inner per-row `RayonSafeOnce` then builds that row
-    /// on demand. Both inits run lock-free (`get_or_compute`), so first-touch
-    /// from inside an outer Rayon row fold is safe, and the per-row build is
-    /// serial (no nested `into_par_iter`). Because outer derivative passes are
-    /// row-subsampled, only the consumed rows are ever built.
-    pub(super) fn flex_axis_third_tensors_for_row<'a>(
+    /// `T3[b, ·, ·]` of row `row` for the marginal (0) and the slope (1) primary `b`,
+    /// kept with the cache.
+    pub(super) fn surface_thirds<'a>(
         &self,
+        row: usize,
         block_states: &[ParameterBlockState],
         cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<Option<&'a FlexAxisThirdRowTensors>, String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(None);
-        }
-        // Allocate the per-row slot table once (one inner RayonSafeOnce per
-        // global row), then build only the requested row on first touch.
-        let slots = cache.flex_row_program_derivatives.get_or_compute(|| {
-            (0..self.y.len())
-                .map(|_| BmsFlexRowProgramDerivativeCache::new())
-                .collect::<Vec<_>>()
-        });
-        let stored =
-            slots[row]
-                .third
-                .get_or_compute(|| -> Result<FlexAxisThirdRowTensors, String> {
-                    let r = cache.primary.total;
-                    let mut e_q = Array1::<f64>::zeros(r);
-                    e_q[cache.primary.q] = 1.0;
-                    let mut e_g = Array1::<f64>::zeros(r);
-                    e_g[cache.primary.slope] = 1.0;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    // Both latent laws contract the row's calibration cells
-                    // (gam#3290).
-                    let [t3_q, t3_g] = [
-                        self.row_primary_third_contracted_with_moments(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &e_q,
-                        )?,
-                        self.row_primary_third_contracted_with_moments(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &e_g,
-                        )?,
-                    ];
-                    Ok(FlexAxisThirdRowTensors {
-                        third: [t3_q, t3_g],
-                    })
-                });
-        let tensors = stored.as_ref().map_err(|err| err.clone())?;
-        Ok(Some(tensors))
+    ) -> Result<[ArrayView2<'a, f64>; 2], String> {
+        let r = cache.primary.total;
+        let thirds = cache.surface_thirds.row(row, || {
+            if self.effective_flex_active(block_states)? {
+                let thirds =
+                    self.flex_row_thirds(row, block_states, cache, &unit_directions(r)[..2])?;
+                return Ok(thirds.iter().flatten().copied().collect());
+            }
+            let marginal = self.marginal_link_map(block_states[0].eta[row])?;
+            let third = self.rigid_row_third_full(row, marginal, block_states[1].eta[row])?;
+            Ok(third.as_flattened().as_flattened().to_vec())
+        })?;
+        Ok(square_matrices(thirds, r))
     }
 
-    /// Lazily build the requested row's axis-projected fourth-derivative
-    /// tensors. The fourth channel has its own lazy cell inside the same row
-    /// program cache, so first-order outer paths do not force degree-21 work.
-    pub(super) fn flex_axis_fourth_tensors_for_row<'a>(
+    /// `T4[b, c, ·, ·]` of row `row` at `b + c` for the marginal (0) and the slope (1)
+    /// primaries `b` and `c`, kept with the cache.
+    pub(super) fn surface_fourths<'a>(
         &self,
+        row: usize,
         block_states: &[ParameterBlockState],
         cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<Option<&'a FlexAxisFourthRowTensors>, String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(None);
-        }
-        let slots = cache.flex_row_program_derivatives.get_or_compute(|| {
-            (0..self.y.len())
-                .map(|_| BmsFlexRowProgramDerivativeCache::new())
-                .collect::<Vec<_>>()
-        });
-        let stored =
-            slots[row]
-                .fourth
-                .get_or_compute(|| -> Result<FlexAxisFourthRowTensors, String> {
-                    let r = cache.primary.total;
-                    let mut e_q = Array1::<f64>::zeros(r);
-                    e_q[cache.primary.q] = 1.0;
-                    let mut e_g = Array1::<f64>::zeros(r);
-                    e_g[cache.primary.slope] = 1.0;
-                    let row_ctx = Self::row_ctx(cache, row);
-                    // Both latent laws contract the row's calibration cells
-                    // (gam#3290).
-                    let [t4_qq, t4_gg, t4_qg_ordered, t4_qg_swapped] = [
-                        self.row_primary_fourth_contracted_ordered(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &e_q,
-                            &e_q,
-                        )?,
-                        self.row_primary_fourth_contracted_ordered(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &e_g,
-                            &e_g,
-                        )?,
-                        self.row_primary_fourth_contracted_ordered(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &e_q,
-                            &e_g,
-                        )?,
-                        self.row_primary_fourth_contracted_ordered(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &e_g,
-                            &e_q,
-                        )?,
-                    ];
-                    let mut t4_qg = t4_qg_ordered;
-                    t4_qg.zip_mut_with(&t4_qg_swapped, |a, &b| *a = 0.5 * (*a + b));
-                    Ok(FlexAxisFourthRowTensors {
-                        qq: t4_qq,
-                        qg: t4_qg,
-                        gg: t4_gg,
-                    })
-                });
-        let tensors = stored.as_ref().map_err(|err| err.clone())?;
-        Ok(Some(tensors))
-    }
-
-    /// Third-derivative tensor contracted with direction `dir`:
-    ///   out[k,l] = sum_m f_{klm} dir[m]
-    /// Rigid path uses the closed-form kernel. The flexible de-nested
-    /// transport path contracts the cell-moment kernel analytically.
-    ///
-    /// Keep this kernel row-local and single-threaded. Its production callers
-    /// already parallelize the outer row reductions with Rayon (`row_iter` /
-    /// chunk `into_par_iter()` folds), which avoids nested Rayon overhead for
-    /// the small per-row matrices assembled here.
-    pub(super) fn row_primary_third_contracted(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        dir: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        // Exact zero by linearity. This matters for mixed-block ψ second-order
-        // terms, where `dir_ij` is structurally zero; without this guard the
-        // FLEX path would re-walk every cubic cell to produce a zero matrix.
-        if Self::primary_direction_is_zero(dir, &cache.primary) {
-            let r = cache.primary.total;
-            return Ok(Array2::<f64>::zeros((r, r)));
-        }
-        // FLEX fast path (gam#683): outer-derivative consumers pass single-axis
-        // directions, so reuse the per-row axis-projected tensor cache instead
-        // of re-walking every cubic partition cell on every (ρ-axis, row).
-        // Equal to the slow path by linearity: third_contracted(s·e_a) = s·T3[a].
-        if let Some((axis, scalar)) = Self::single_primary_axis(dir, &cache.primary) {
-            if let Some(tensors) = self.flex_axis_third_tensors_for_row(block_states, cache, row)? {
-                let mut out = tensors.third[axis].clone();
-                out.mapv_inplace(|value| value * scalar);
-                return Ok(out);
+    ) -> Result<[ArrayView2<'a, f64>; 3], String> {
+        let r = cache.primary.total;
+        let fourths = cache.surface_fourths.row(row, || {
+            if self.effective_flex_active(block_states)? {
+                let units = unit_directions(r);
+                let pairs = [(0, 0), (0, 1), (1, 1)].map(|(b, c)| (&units[b], &units[c]));
+                let fourths = self.row_fourths(row, block_states, cache, &pairs)?;
+                return Ok(fourths.iter().flatten().copied().collect());
             }
-        }
-        self.row_primary_third_contracted_with_moments(row, block_states, cache, row_ctx, dir)
+            let marginal = self.marginal_link_map(block_states[0].eta[row])?;
+            let fourth = self.rigid_row_fourth_full(row, marginal, block_states[1].eta[row])?;
+            let pairs = [fourth[0][0], fourth[0][1], fourth[1][1]];
+            Ok(pairs.as_flattened().as_flattened().to_vec())
+        })?;
+        Ok(square_matrices(fourths, r))
     }
 
-    pub(super) fn row_primary_third_contracted_with_moments(
+    /// `Σ_m d[m]·T3[m, ·, ·]` of row `row` for each direction `d`.
+    pub(super) fn row_thirds(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        dir: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        if !self.effective_flex_active(block_states)? {
-            // Hit the per-cache uncontracted-tensor cache if it has already
-            // been populated (typically by the first ψ-axis call in the
-            // sweep, which forces the build). Direct lookup is `O(1)`; the
-            // 32 ψ-axis sweep that consumes this method then pays the heavy
-            // empirical-grid jet exactly once per row instead of once per
-            // (row, axis) pair.
-            let t = self.rigid_third_full_cached(block_states, cache, row)?;
-            let m = contract_third_full(t, dir[0], dir[1]);
-            let mut out = Array2::<f64>::zeros((2, 2));
-            out[[0, 0]] = m[0][0];
-            out[[0, 1]] = m[0][1];
-            out[[1, 0]] = m[1][0];
-            out[[1, 1]] = m[1][1];
-            return Ok(out);
-        }
-        if dir.iter().all(|value| value.abs() <= 0.0) {
-            return Ok(Array2::<f64>::zeros((
-                cache.primary.total,
-                cache.primary.total,
-            )));
-        }
-        Ok(self
-            .flex_row_thirds(row, block_states, cache, row_ctx, std::slice::from_ref(dir))?
-            .remove(0))
-    }
-
-    pub(super) fn row_primary_third_contracted_many_with_moments(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        row_dirs: &[Array1<f64>],
+        directions: &[Array1<f64>],
     ) -> Result<Vec<Array2<f64>>, String> {
-        let primary = &cache.primary;
-        let r = primary.total;
-        if row_dirs.is_empty() {
+        let r = cache.primary.total;
+        if directions.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some((idx, dir)) = row_dirs.iter().enumerate().find(|(_, dir)| dir.len() != r) {
+        if let Some(direction) = directions.iter().find(|direction| direction.len() != r) {
             return Err(format!(
-                "bernoulli marginal-slope row third direction {idx} length {} != {r}",
-                dir.len()
+                "bernoulli marginal-slope row third direction length {} != {r}",
+                direction.len()
             ));
         }
-        if row_dirs.len() == 1 {
-            return Ok(vec![self.row_primary_third_contracted(
-                row,
-                block_states,
-                cache,
-                row_ctx,
-                &row_dirs[0],
-            )?]);
+        if self.effective_flex_active(block_states)? {
+            return self.flex_row_thirds(row, block_states, cache, directions);
         }
-        if row_dirs.iter().all(|dir| {
-            Self::primary_direction_is_zero(dir, primary)
-                || Self::single_primary_axis(dir, primary).is_some()
-        }) {
-            let zero = || Array2::<f64>::zeros((r, r));
-            if row_dirs
-                .iter()
-                .all(|dir| Self::primary_direction_is_zero(dir, primary))
-            {
-                return Ok(row_dirs.iter().map(|_| zero()).collect());
-            }
-            if let Some(tensors) = self.flex_axis_third_tensors_for_row(block_states, cache, row)? {
-                return Ok(row_dirs
-                    .iter()
-                    .map(|dir| {
-                        if Self::primary_direction_is_zero(dir, primary) {
-                            zero()
-                        } else {
-                            let (axis, scalar) = Self::single_primary_axis(dir, primary)
-                                .expect("all directions checked as zero or single-axis");
-                            let mut out = tensors.third[axis].clone();
-                            out.mapv_inplace(|value| value * scalar);
-                            out
-                        }
-                    })
-                    .collect());
-            }
+        let [marginal, slope] = self.surface_thirds(row, block_states, cache)?;
+        Ok(directions
+            .iter()
+            .map(|direction| direction[0] * &marginal + direction[1] * &slope)
+            .collect())
+    }
+
+    /// `Σ_{m,n} u[m]·v[n]·T4[m, n, ·, ·]` of row `row` for each pair `(u, v)`.
+    pub(super) fn row_fourths(
+        &self,
+        row: usize,
+        block_states: &[ParameterBlockState],
+        cache: &BernoulliMarginalSlopeExactEvalCache,
+        pairs: &[(&Array1<f64>, &Array1<f64>)],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let r = cache.primary.total;
+        if let Some((u, v)) = pairs.iter().find(|(u, v)| u.len() != r || v.len() != r) {
+            return Err(format!(
+                "bernoulli marginal-slope row fourth direction lengths ({},{}) != {r}",
+                u.len(),
+                v.len()
+            ));
         }
         if !self.effective_flex_active(block_states)? {
-            let t = self.rigid_third_full_cached(block_states, cache, row)?;
-            return row_dirs
+            let [marginal, mixed, slope] = self.surface_fourths(row, block_states, cache)?;
+            return Ok(pairs
                 .iter()
-                .map(|dir| {
-                    let m = contract_third_full(t, dir[0], dir[1]);
-                    let mut out = Array2::<f64>::zeros((2, 2));
-                    out[[0, 0]] = m[0][0];
-                    out[[0, 1]] = m[0][1];
-                    out[[1, 0]] = m[1][0];
-                    out[[1, 1]] = m[1][1];
-                    Ok(out)
+                .map(|(u, v)| {
+                    (u[0] * v[0]) * &marginal
+                        + (u[0] * v[1] + u[1] * v[0]) * &mixed
+                        + (u[1] * v[1]) * &slope
                 })
-                .collect();
+                .collect());
         }
-        self.flex_row_thirds(row, block_states, cache, row_ctx, row_dirs)
+        if let Some(fourths) = self.with_empirical_flex_row(
+            row,
+            block_states,
+            Self::row_ctx(cache, row),
+            |lowered| lowered.fourth(pairs),
+        )? {
+            return Ok(fourths);
+        }
+        let contract = |u, v| self.standard_normal_row_fourth(row, block_states, cache, u, v);
+        // Past the row's `r(r+1)/2` axis pairs, contract those once and read every
+        // pair off them (gam#2922).
+        let axis_pairs = (0..r).flat_map(|a| (a..r).map(move |b| (a, b))).collect::<Vec<_>>();
+        if pairs.len() <= axis_pairs.len() {
+            return pairs.iter().map(|&(u, v)| contract(u, v)).collect();
+        }
+        let units = unit_directions(r);
+        let fourths = axis_pairs
+            .iter()
+            .map(|&(a, b)| contract(&units[a], &units[b]))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(pairs
+            .iter()
+            .map(|(u, v)| {
+                let mut sum = Array2::<f64>::zeros((r, r));
+                for (&(a, b), fourth) in axis_pairs.iter().zip(&fourths) {
+                    let swapped = if a == b { 0.0 } else { u[b] * v[a] };
+                    sum.scaled_add(u[a] * v[b] + swapped, fourth);
+                }
+                sum
+            })
+            .collect())
     }
 
     /// The order-two state of a standard-normal FLEX row at its root, from the
@@ -2849,46 +2653,34 @@ impl BernoulliMarginalSlopeFamily {
         })
     }
 
-    /// The third contractions of an active FLEX row along `row_dirs`, one
-    /// lowering for every direction count.
+    /// [`Self::row_thirds`] of a flexible row, one lowering for every direction count.
     fn flex_row_thirds(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
         row_dirs: &[Array1<f64>],
     ) -> Result<Vec<Array2<f64>>, String> {
         let primary = &cache.primary;
         let r = primary.total;
+        let row_ctx = Self::row_ctx(cache, row);
         if let Some(thirds) = self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
             lowered.third(&row_dirs.iter().collect::<Vec<_>>())
         })? {
             return Ok(thirds);
         }
-        // The contraction is linear in its direction. Past the row's `r` axes,
-        // contract those once and read every direction off them, `T3[d] =
-        // Σ_a d_a·T3[e_a]`, the way the rigid path reads its directions off
-        // `rigid_third_full` (gam#2922).
+        // Past the row's `r` axes, contract those once and read every direction off
+        // them (gam#2922).
         if row_dirs.len() > r {
-            let axes = (0..r)
-                .map(|axis| {
-                    let mut unit = Array1::<f64>::zeros(r);
-                    unit[axis] = 1.0;
-                    unit
-                })
-                .collect::<Vec<_>>();
-            let axis_thirds = self.flex_row_thirds(row, block_states, cache, row_ctx, &axes)?;
+            let thirds = self.flex_row_thirds(row, block_states, cache, &unit_directions(r))?;
             return Ok(row_dirs
                 .iter()
-                .map(|dir| {
-                    let mut out = Array2::<f64>::zeros((r, r));
-                    for (&weight, third) in dir.iter().zip(&axis_thirds) {
-                        if weight != 0.0 {
-                            out.scaled_add(weight, third);
-                        }
+                .map(|direction| {
+                    let mut sum = Array2::<f64>::zeros((r, r));
+                    for (&weight, third) in direction.iter().zip(&thirds) {
+                        sum.scaled_add(weight, third);
                     }
-                    out
+                    sum
                 })
                 .collect());
         }
@@ -3108,12 +2900,11 @@ impl BernoulliMarginalSlopeFamily {
         );
     }
 
-    pub(super) fn row_primary_third_trace_gradient_with_moments(
+    pub(super) fn row_third_trace_gradient(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
         gram: &[f64],
     ) -> Result<Array1<f64>, String> {
         let primary = &cache.primary;
@@ -3127,18 +2918,13 @@ impl BernoulliMarginalSlopeFamily {
         }
 
         if !self.effective_flex_active(block_states)? {
-            let tensor = self.rigid_third_full_cached(block_states, cache, row)?;
-            let mut grad = Array1::<f64>::zeros(r);
-            for a_idx in 0..2 {
-                for b_idx in 0..2 {
-                    let weight = gram[a_idx * r + b_idx];
-                    for dir_idx in 0..2 {
-                        grad[dir_idx] += weight * tensor[a_idx][b_idx][dir_idx];
-                    }
-                }
-            }
-            return Ok(grad);
+            let thirds = self.surface_thirds(row, block_states, cache)?;
+            return Ok(thirds
+                .iter()
+                .map(|third| third.iter().zip(gram).map(|(value, weight)| value * weight).sum::<f64>())
+                .collect());
         }
+        let row_ctx = Self::row_ctx(cache, row);
         if !row_ctx.intercept.is_finite() || !row_ctx.m_a.is_finite() || row_ctx.m_a <= 0.0 {
             return Err(
                 "non-finite flexible row context in third-order trace-gradient contraction"
@@ -3476,68 +3262,23 @@ impl BernoulliMarginalSlopeFamily {
         Ok(Array1::from_vec(direction_adjoint))
     }
 
-    /// Fourth-derivative tensor contracted with two directions dir_u, dir_v:
-    ///   out[k,l] = sum_{m,n} f_{klmn} dir_u[m] dir_v[n]
-    /// Rigid path uses the closed-form kernel. The flexible de-nested
-    /// transport path contracts the cell-moment kernel analytically.
-    pub(super) fn row_primary_fourth_contracted_ordered(
+    /// `Σ_{m,n} dir_u[m]·dir_v[n]·T4[m, n, ·, ·]` of a flexible row under the
+    /// standard-normal law, from its calibration cells.
+    fn standard_normal_row_fourth(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
         dir_u: &Array1<f64>,
         dir_v: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
-        let flex_active = self.effective_flex_active(block_states)?;
-        let expected_dir_len = if flex_active { cache.primary.total } else { 2 };
-        if dir_u.len() != expected_dir_len || dir_v.len() != expected_dir_len {
-            return Err(format!(
-                "bernoulli fourth contracted row {row}: direction lengths ({},{}) != {expected_dir_len}",
-                dir_u.len(),
-                dir_v.len()
-            ));
-        }
-
-        // Keep this row-local helper serial. All expensive callers parallelize
-        // across independent rows/chunks so Rayon workers do not nest inside
-        // the high-allocation per-row cell-kernel transport below.
-        if !flex_active {
-            // Hit the per-cache uncontracted-tensor cache (lazy-built on
-            // first access) so the heavy per-row jet runs at most once per
-            // row across all `(rank²+rank)/2` ψ-axis pairs, instead of
-            // once per (row, pair). The outer-Hessian sweep is the dominant
-            // consumer of this method.
-            let t = self.rigid_fourth_full_cached(block_states, cache, row)?;
-            let f = contract_fourth_full(t, dir_u[0], dir_u[1], dir_v[0], dir_v[1]);
-            let mut out = Array2::<f64>::zeros((2, 2));
-            out[[0, 0]] = f[0][0];
-            out[[0, 1]] = f[0][1];
-            out[[1, 0]] = f[1][0];
-            out[[1, 1]] = f[1][1];
-            return Ok(out);
-        }
-        if dir_u.iter().all(|value| *value == 0.0) || dir_v.iter().all(|value| *value == 0.0) {
-            return Ok(Array2::<f64>::zeros((
-                cache.primary.total,
-                cache.primary.total,
-            )));
-        }
+        let row_ctx = Self::row_ctx(cache, row);
         if !row_ctx.intercept.is_finite() || !row_ctx.m_a.is_finite() || row_ctx.m_a <= 0.0 {
             return Err(
                 "non-finite flexible row context in fourth-order directional contraction"
                     .to_string(),
             );
         }
-        if let Some(mut fourths) = self.with_empirical_flex_row(
-            row,
-            block_states,
-            row_ctx,
-            |lowered| lowered.fourth(&[(dir_u, dir_v)]),
-        )? {
-            return Ok(fourths.remove(0));
-        }
-
         let primary = &cache.primary;
         let point = self.primary_point_from_block_states(row, block_states, primary)?;
         let (q, b, beta_h_owned, beta_w_owned) = self.primary_point_components(&point, primary);
@@ -4366,189 +4107,25 @@ impl BernoulliMarginalSlopeFamily {
         Ok(out)
     }
 
-    /// Evaluate several symmetric fourth contractions for one row. Empirical
-    /// FLEX evaluates both ordered orientations in one two-seed batch per
-    /// bounded chunk, preserving the established arithmetic symmetrization
-    /// while sharing the row-plan base across pairs.
-    pub(super) fn row_primary_fourth_contracted_many(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        direction_pairs: &[(&Array1<f64>, &Array1<f64>)],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        if direction_pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let flex_active = self.effective_flex_active(block_states)?;
-        let expected = if flex_active { cache.primary.total } else { 2 };
-        if let Some((lane, (direction_u, direction_v))) =
-            direction_pairs
-                .iter()
-                .enumerate()
-                .find(|(_, (direction_u, direction_v))| {
-                    direction_u.len() != expected || direction_v.len() != expected
-                })
-        {
-            return Err(format!(
-                "bernoulli fourth contracted row {row} pair {lane}: direction lengths ({},{}) != {expected}",
-                direction_u.len(),
-                direction_v.len()
-            ));
-        }
-        if flex_active
-            && let Some(fourths) = self.with_empirical_flex_row(row, block_states, row_ctx, |lowered| {
-                lowered.fourth(direction_pairs)
-            })?
-        {
-            return Ok(fourths);
-        }
-        // The contraction is bilinear in its two directions. Past the row's
-        // `r(r+1)/2` axis pairs `(e_a, e_b)`, `a ≤ b`, contract those once and
-        // read every requested pair off them, `T4[u, v] = Σ_{a≤b} (u_a·v_b +
-        // u_b·v_a)·T4[e_a, e_b]` with the diagonal counted once, the way the rigid
-        // path reads its pairs off `rigid_fourth_full` (gam#2922). The lanes are
-        // then the smaller of the two sets. The weights are symmetric in `u` and
-        // `v`, so each axis pair takes one orientation: the averaged second one
-        // only symmetrizes a pair's own rounding.
-        let axis_pairs = expected * (expected + 1) / 2;
-        if flex_active && direction_pairs.len() > axis_pairs {
-            let axes = (0..expected)
-                .map(|axis| {
-                    let mut unit = Array1::<f64>::zeros(expected);
-                    unit[axis] = 1.0;
-                    unit
-                })
-                .collect::<Vec<_>>();
-            let pair_axes = (0..expected)
-                .flat_map(|a| (a..expected).map(move |b| (a, b)))
-                .collect::<Vec<_>>();
-            let ordered_axes = pair_axes
-                .iter()
-                .map(|&(a, b)| (&axes[a], &axes[b]))
-                .collect::<Vec<_>>();
-            let axis_fourths = ordered_axes
-                .iter()
-                .map(|&(direction_u, direction_v)| {
-                    self.row_primary_fourth_contracted_ordered(
-                        row,
-                        block_states,
-                        cache,
-                        row_ctx,
-                        direction_u,
-                        direction_v,
-                    )
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            return Ok(direction_pairs
-                .iter()
-                .map(|(direction_u, direction_v)| {
-                    let mut out = Array2::<f64>::zeros((expected, expected));
-                    for (&(a, b), fourth) in pair_axes.iter().zip(&axis_fourths) {
-                        let weight = if a == b {
-                            direction_u[a] * direction_v[a]
-                        } else {
-                            direction_u[a] * direction_v[b] + direction_u[b] * direction_v[a]
-                        };
-                        if weight != 0.0 {
-                            out.scaled_add(weight, fourth);
-                        }
-                    }
-                    out
-                })
-                .collect());
-        }
-        // Both latent laws contract the row's calibration cells, one pair at
-        // a time (gam#3290).
-        direction_pairs
-            .iter()
-            .map(|(direction_u, direction_v)| {
-                self.row_primary_fourth_contracted(
-                    row,
-                    block_states,
-                    cache,
-                    row_ctx,
-                    direction_u,
-                    direction_v,
-                )
-            })
-            .collect()
-    }
+}
 
-    pub(super) fn row_primary_fourth_contracted(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        dir_u: &Array1<f64>,
-        dir_v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        // Exact zero by bilinearity. Keep zero directions off the FLEX
-        // cell-walk fallback even when the other side is a valid ψ axis.
-        if Self::primary_direction_is_zero(dir_u, &cache.primary)
-            || Self::primary_direction_is_zero(dir_v, &cache.primary)
-        {
-            let r = cache.primary.total;
-            return Ok(Array2::<f64>::zeros((r, r)));
-        }
-        // FLEX fast path (gam#683): both directions single-axis → a scalar
-        // scale of the cached symmetric axis-projected fourth tensor, by
-        // bilinearity: fourth_contracted(s_u·e_a, s_v·e_b) = s_u·s_v·T4[a][b].
-        if let (Some((a, s_u)), Some((b, s_v))) = (
-            Self::single_primary_axis(dir_u, &cache.primary),
-            Self::single_primary_axis(dir_v, &cache.primary),
-        ) {
-            if let Some(tensors) =
-                self.flex_axis_fourth_tensors_for_row(block_states, cache, row)?
-            {
-                let scale = s_u * s_v;
-                let mut out = match (a, b) {
-                    (0, 0) => tensors.qq.clone(),
-                    (1, 1) => tensors.gg.clone(),
-                    (0, 1) | (1, 0) => tensors.qg.clone(),
-                    _ => {
-                        return Err(format!(
-                            "bernoulli marginal-slope FLEX fourth fast path primary axis out of range: a={a}, b={b}, primary_total={}",
-                            cache.primary.total
-                        ));
-                    }
-                };
-                out.mapv_inplace(|value| value * scale);
-                return Ok(out);
-            }
-        }
-        let ordered = self.row_primary_fourth_contracted_ordered(
-            row,
-            block_states,
-            cache,
-            row_ctx,
-            dir_u,
-            dir_v,
-        )?;
-        // The finite-law lowering is symmetric in its two directions already.
-        if !self.effective_flex_active(block_states)? || self.training_row_grid(row)?.is_some() {
-            return Ok(ordered);
-        }
+/// The `r` unit directions of a row's primaries.
+pub(super) fn unit_directions(r: usize) -> Vec<Array1<f64>> {
+    (0..r)
+        .map(|axis| {
+            let mut unit = Array1::zeros(r);
+            unit[axis] = 1.0;
+            unit
+        })
+        .collect()
+}
 
-        let swapped = self.row_primary_fourth_contracted_ordered(
-            row,
-            block_states,
-            cache,
-            row_ctx,
-            dir_v,
-            dir_u,
-        )?;
-        let mut sym = ordered;
-        for i in 0..sym.nrows() {
-            for j in 0..sym.ncols() {
-                sym[[i, j]] = 0.5 * (sym[[i, j]] + swapped[[i, j]]);
-            }
-        }
-        Ok(sym)
-    }
-
+/// The `N` row-major `r×r` matrices that `values` holds one after the other.
+fn square_matrices<const N: usize>(values: &[f64], r: usize) -> [ArrayView2<'_, f64>; N] {
+    std::array::from_fn(|index| {
+        ArrayView2::from_shape((r, r), &values[index * r * r..(index + 1) * r * r])
+            .expect("a square matrix of the row's primaries")
+    })
 }
 
 /// #2347 test-only debug surface, housed per the workspace ban-scanner

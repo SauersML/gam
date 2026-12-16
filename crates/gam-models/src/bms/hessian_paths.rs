@@ -1,6 +1,6 @@
 use super::family::BernoulliMarginalSlopeFamily;
 use super::*;
-use ndarray::ShapeBuilder;
+use gam_linalg::faer_ndarray::{fast_atb, fast_xt_diag_x, fast_xt_diag_y};
 
 #[derive(Clone)]
 pub(super) struct BlockSlices {
@@ -89,6 +89,7 @@ pub(super) fn primary_slices(slices: &BlockSlices) -> PrimarySlices {
         total: cursor,
     }
 }
+
 /// The listed design rows, without a copy when they are consecutive rows of a
 /// materialized design.
 pub(super) fn design_rows<'a>(
@@ -130,11 +131,11 @@ impl RowMatrices {
         }
     }
 
-    /// Sets the matrix of the block's row `local`, once per row.
-    pub(super) fn set(&mut self, local: usize, weight: f64, matrix: ArrayView2<'_, f64>) {
-        self.marginal[local] = weight * matrix[[0, 0]];
-        self.cross[local] = weight * matrix[[0, 1]];
-        self.slope[local] = weight * matrix[[1, 1]];
+    /// Adds `weight·matrix` to the matrix of the block's row `local`.
+    pub(super) fn add(&mut self, local: usize, weight: f64, matrix: ArrayView2<'_, f64>) {
+        self.marginal[local] += weight * matrix[[0, 0]];
+        self.cross[local] += weight * matrix[[0, 1]];
+        self.slope[local] += weight * matrix[[1, 1]];
         self.marginal_deviations
             .row_mut(local)
             .scaled_add(weight, &matrix.slice(s![0, 2..]));
@@ -145,17 +146,15 @@ impl RowMatrices {
     }
 }
 
-/// `target += scale·left·rightᵀ`.
-fn add_outer(
-    target: &mut Array2<f64>,
-    scale: f64,
-    left: ArrayView1<'_, f64>,
-    right: ArrayView1<'_, f64>,
-) {
-    for (&value, mut row) in left.iter().zip(target.rows_mut()) {
-        if value != 0.0 {
-            row.scaled_add(scale * value, &right);
-        }
+/// The marginal and the slope design rows of a block of rows.
+pub(super) type SurfaceRows<'a> = [ndarray::CowArray<'a, f64, ndarray::Ix2>; 2];
+
+impl BernoulliMarginalSlopeFamily {
+    pub(super) fn surface_rows(&self, rows: &[usize]) -> Result<SurfaceRows<'_>, String> {
+        Ok([
+            design_rows(&self.marginal_design, rows)?,
+            design_rows(&self.slope_design, rows)?,
+        ])
     }
 }
 
@@ -165,15 +164,9 @@ pub(super) struct BernoulliBlockHessianAccumulator {
     pub(super) h_mm: Array2<f64>,
     pub(super) h_gg: Array2<f64>,
     pub(super) h_mg: Array2<f64>,
-    /// Column-major, so that a design row adds into contiguous columns.
     marginal_deviations: Array2<f64>,
     slope_deviations: Array2<f64>,
     deviations: Array2<f64>,
-    /// The two design rows [`Self::add_rank1_psi_cross`] reads. It runs for every
-    /// row and axis pair, and a fresh copy of the rows there cost 7 % of a fit
-    /// (gam#979).
-    marginal_row: Array1<f64>,
-    slope_row: Array1<f64>,
 }
 
 impl BernoulliBlockHessianAccumulator {
@@ -184,62 +177,16 @@ impl BernoulliBlockHessianAccumulator {
             h_mm: Array2::zeros((p_m, p_m)),
             h_gg: Array2::zeros((p_g, p_g)),
             h_mg: Array2::zeros((p_m, p_g)),
-            marginal_deviations: Array2::zeros((p_m, deviations).f()),
-            slope_deviations: Array2::zeros((p_g, deviations).f()),
+            marginal_deviations: Array2::zeros((p_m, deviations)),
+            slope_deviations: Array2::zeros((p_g, deviations)),
             deviations: Array2::zeros((deviations, deviations)),
-            marginal_row: Array1::zeros(p_m),
-            slope_row: Array1::zeros(p_g),
         }
     }
 
-    /// Adds `Jᵀ·matrix·J` for the symmetric primary matrix `matrix` of row `row`.
-    pub(super) fn add_pullback(
-        &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        row: usize,
-        matrix: &Array2<f64>,
-    ) {
-        family
-            .marginal_design
-            .syr_row_into(row, matrix[[0, 0]], &mut self.h_mm)
-            .expect("marginal syr_row_into dimension mismatch");
-        family
-            .slope_design
-            .syr_row_into(row, matrix[[1, 1]], &mut self.h_gg)
-            .expect("slope syr_row_into dimension mismatch");
-        if matrix[[0, 1]] != 0.0 {
-            family
-                .marginal_design
-                .row_outer_into_view(
-                    row,
-                    &family.slope_design,
-                    matrix[[0, 1]],
-                    self.h_mg.view_mut(),
-                )
-                .expect("marginal-slope row_outer_into dimension mismatch");
-        }
-        for (deviation, mut column) in self.marginal_deviations.columns_mut().into_iter().enumerate()
-        {
-            family
-                .marginal_design
-                .axpy_row_into(row, matrix[[0, 2 + deviation]], &mut column)
-                .expect("marginal axpy_row_into dimension mismatch");
-        }
-        for (deviation, mut column) in self.slope_deviations.columns_mut().into_iter().enumerate() {
-            family
-                .slope_design
-                .axpy_row_into(row, matrix[[1, 2 + deviation]], &mut column)
-                .expect("slope axpy_row_into dimension mismatch");
-        }
-        self.deviations.scaled_add(1.0, &matrix.slice(s![2.., 2..]));
-    }
-
-    /// [`Self::add_pullback`] for a block of rows at once, given the block's design
-    /// rows.
+    /// Adds `Σ_i J_iᵀ·M_i·J_i` over a block of rows, given its design rows.
     pub(super) fn add_row_matrices(
         &mut self,
-        marginal: &ndarray::CowArray<'_, f64, ndarray::Ix2>,
-        slope: &ndarray::CowArray<'_, f64, ndarray::Ix2>,
+        [marginal, slope]: &SurfaceRows<'_>,
         matrices: &RowMatrices,
     ) -> Result<(), String> {
         self.add_weighted_design_grams_from_chunks(
@@ -250,13 +197,53 @@ impl BernoulliBlockHessianAccumulator {
             &matrices.slope,
         )?;
         if !self.deviations.is_empty() {
-            self.marginal_deviations +=
-                &gam_linalg::faer_ndarray::fast_atb(marginal, &matrices.marginal_deviations);
-            self.slope_deviations +=
-                &gam_linalg::faer_ndarray::fast_atb(slope, &matrices.slope_deviations);
+            self.marginal_deviations += &fast_atb(marginal, &matrices.marginal_deviations);
+            self.slope_deviations += &fast_atb(slope, &matrices.slope_deviations);
             self.deviations += &matrices.deviations;
         }
         Ok(())
+    }
+
+    /// Adds `Σ_i m_i·(J_iᵀ·v_i)ᵀ` and its transpose over a block of rows, for coefficient
+    /// rows `m_i` of surface `block` and primary vectors `v_i`, the rows of `vectors`.
+    pub(super) fn add_moved_rows(
+        &mut self,
+        surfaces: &SurfaceRows<'_>,
+        block: usize,
+        moved: ArrayView2<'_, f64>,
+        vectors: &Array2<f64>,
+    ) {
+        for (other, surface) in surfaces.iter().enumerate() {
+            self.add_moved_pairs((block, moved), (other, surface.view()), vectors.column(other));
+        }
+        if !self.deviations.is_empty() {
+            let deviations = if block == 0 {
+                &mut self.marginal_deviations
+            } else {
+                &mut self.slope_deviations
+            };
+            *deviations += &fast_atb(&moved, &vectors.slice(s![.., 2..]));
+        }
+    }
+
+    /// Adds `Σ_i w_i·(m_i·n_iᵀ + n_i·m_iᵀ)` over a block of rows, for coefficient rows
+    /// `m_i` and `n_i`, each of the surface it is paired with.
+    pub(super) fn add_moved_pairs(
+        &mut self,
+        (block, moved): (usize, ArrayView2<'_, f64>),
+        (other_block, other): (usize, ArrayView2<'_, f64>),
+        weights: ArrayView1<'_, f64>,
+    ) {
+        match (block, other_block) {
+            (0, 1) => self.h_mg += &fast_xt_diag_y(&moved, &weights, &other),
+            (1, 0) => self.h_mg += &fast_xt_diag_y(&other, &weights, &moved),
+            _ => {
+                let half = fast_xt_diag_y(&moved, &weights, &other);
+                let gram = if block == 0 { &mut self.h_mm } else { &mut self.h_gg };
+                *gram += &half;
+                *gram += &half.t();
+            }
+        }
     }
 
     pub(super) fn add_weighted_design_grams_from_chunks<
@@ -279,94 +266,19 @@ impl BernoulliBlockHessianAccumulator {
         // use the same fp64 reduction over the same rows.
         match try_gpu_xt_diag_x(x, w_mm.view())? {
             Some(gpu_mm) => self.h_mm += &gpu_mm,
-            None => self.h_mm += &gam_linalg::faer_ndarray::fast_xt_diag_x(x, w_mm),
+            None => self.h_mm += &fast_xt_diag_x(x, w_mm),
         }
         if w_mg.iter().any(|value| *value != 0.0) {
             match try_gpu_xt_diag_y(x, w_mg.view(), g)? {
                 Some(gpu_mg) => self.h_mg += &gpu_mg,
-                None => self.h_mg += &gam_linalg::faer_ndarray::fast_xt_diag_y(x, w_mg, g),
+                None => self.h_mg += &fast_xt_diag_y(x, w_mg, g),
             }
         }
         match try_gpu_xt_diag_x(g, w_gg.view())? {
             Some(gpu_gg) => self.h_gg += &gpu_gg,
-            None => self.h_gg += &gam_linalg::faer_ndarray::fast_xt_diag_x(g, w_gg),
+            None => self.h_gg += &fast_xt_diag_x(g, w_gg),
         }
         Ok(())
-    }
-
-    /// Adds `psi·(Jᵀ·right)ᵀ` and its transpose for a coefficient row `psi` of the
-    /// marginal block (`psi_block` 0) or the slope block (1).
-    pub(super) fn add_rank1_psi_cross(
-        &mut self,
-        family: &BernoulliMarginalSlopeFamily,
-        row: usize,
-        psi_block: usize,
-        psi: ArrayView1<'_, f64>,
-        right: ArrayView1<'_, f64>,
-    ) -> Result<(), String> {
-        if right[0] != 0.0 {
-            family
-                .marginal_design
-                .row_chunk_into(
-                    row..row + 1,
-                    self.marginal_row.view_mut().insert_axis(ndarray::Axis(0)),
-                )
-                .map_err(|error| format!("bernoulli marginal design row {row}: {error}"))?;
-            if psi_block == 0 {
-                add_outer(&mut self.h_mm, right[0], psi, self.marginal_row.view());
-                add_outer(&mut self.h_mm, right[0], self.marginal_row.view(), psi);
-            } else {
-                add_outer(&mut self.h_mg, right[0], self.marginal_row.view(), psi);
-            }
-        }
-        if right[1] != 0.0 {
-            family
-                .slope_design
-                .row_chunk_into(
-                    row..row + 1,
-                    self.slope_row.view_mut().insert_axis(ndarray::Axis(0)),
-                )
-                .map_err(|error| format!("bernoulli slope design row {row}: {error}"))?;
-            if psi_block == 0 {
-                add_outer(&mut self.h_mg, right[1], psi, self.slope_row.view());
-            } else {
-                add_outer(&mut self.h_gg, right[1], psi, self.slope_row.view());
-                add_outer(&mut self.h_gg, right[1], self.slope_row.view(), psi);
-            }
-        }
-        let cross = if psi_block == 0 {
-            &mut self.marginal_deviations
-        } else {
-            &mut self.slope_deviations
-        };
-        for (&value, mut column) in right.slice(s![2..]).iter().zip(cross.columns_mut()) {
-            column.scaled_add(value, &psi);
-        }
-        Ok(())
-    }
-
-    /// Adds `scale·(psi_i·psi_jᵀ + psi_j·psi_iᵀ)` for coefficient rows of blocks
-    /// `block_i` and `block_j`, each the marginal block (0) or the slope block (1).
-    pub(super) fn add_psi_psi_outer(
-        &mut self,
-        block_i: usize,
-        psi_i: ArrayView1<'_, f64>,
-        block_j: usize,
-        psi_j: ArrayView1<'_, f64>,
-        scale: f64,
-    ) {
-        match (block_i, block_j) {
-            (0, 0) => {
-                add_outer(&mut self.h_mm, scale, psi_i, psi_j);
-                add_outer(&mut self.h_mm, scale, psi_j, psi_i);
-            }
-            (0, _) => add_outer(&mut self.h_mg, scale, psi_i, psi_j),
-            (_, 0) => add_outer(&mut self.h_mg, scale, psi_j, psi_i),
-            _ => {
-                add_outer(&mut self.h_gg, scale, psi_i, psi_j);
-                add_outer(&mut self.h_gg, scale, psi_j, psi_i);
-            }
-        }
     }
 
     pub(super) fn add(&mut self, other: &BernoulliBlockHessianAccumulator) {

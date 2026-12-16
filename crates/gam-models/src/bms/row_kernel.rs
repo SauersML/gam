@@ -24,12 +24,12 @@ use std::sync::{Mutex, OnceLock};
 // and weights, the deviation flags, and every block's β + η, so a hit returns an `Arc` to a table
 // whose rows are bit-identical to a fresh build (or misses).
 //
-// The store holds per-row [`RigidRowTensors`] tables, not built vectors
+// The store holds per-row [`RowTensors`] tables, not built vectors
 // (gam#3022): a kernel's lookup-or-insert runs under the store lock, so every
 // kernel at one β holds the same table, and each row of it is built once by its
 // first reader while concurrent readers of that row wait.
-type RigidThirdRows = RigidRowTensors<[[[f64; 2]; 2]; 2]>;
-type RigidFourthRows = RigidRowTensors<[[[[f64; 2]; 2]; 2]; 2]>;
+type RigidThirdRows = RowTensors<[[[f64; 2]; 2]; 2]>;
+type RigidFourthRows = RowTensors<[[[[f64; 2]; 2]; 2]; 2]>;
 
 pub(super) struct SharedRigidTensorStore {
     third: Vec<(u64, Arc<RigidThirdRows>)>,
@@ -49,17 +49,17 @@ impl SharedRigidTensorStore {
     /// The table stored under `fp`, or a fresh unbuilt `n_rows` table stored
     /// under it (evicting the oldest entry at capacity).
     fn table<T>(
-        slots: &mut Vec<(u64, Arc<RigidRowTensors<T>>)>,
+        slots: &mut Vec<(u64, Arc<RowTensors<T>>)>,
         fp: u64,
         n_rows: usize,
-    ) -> Arc<RigidRowTensors<T>> {
+    ) -> Arc<RowTensors<T>> {
         if let Some((_, table)) = slots.iter().find(|(key, _)| *key == fp) {
             return Arc::clone(table);
         }
         if slots.len() >= Self::CAPACITY {
             slots.remove(0);
         }
-        let table = Arc::new(RigidRowTensors::new(n_rows));
+        let table = Arc::new(RowTensors::new(n_rows));
         slots.push((fp, Arc::clone(&table)));
         table
     }

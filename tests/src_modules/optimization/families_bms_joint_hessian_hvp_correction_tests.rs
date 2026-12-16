@@ -619,116 +619,41 @@ fn make_flex_hvp_cache_test_family(
     (family, states)
 }
 
-/// gam#683: the axis-projected fast path inside
-/// `row_primary_{third,fourth}_contracted` must reproduce the
-/// slow per-(row, direction) cell-walk workers it replaces, for the
-/// single-axis directions every outer-derivative consumer builds. Equality
-/// holds by (bi)linearity of the contraction; the tolerance only absorbs
-/// the float reassociation of pulling the scalar outside the cell sum.
+/// gam#683: a row's `T3` and `T4` tables along the marginal and the slope primary hold
+/// the contractions along those directions, to rounding of the scale that they leave out.
 #[test]
-fn bernoulli_flex_axis_tensor_cache_matches_slow_recompute() {
+fn surface_derivative_tables_match_the_row_contractions() {
     let (family, states) = make_flex_hvp_cache_test_family(24);
     let cache = family
         .build_exact_eval_cache(&states)
         .expect("flex exact eval cache");
     let r = cache.primary.total;
-    let q = cache.primary.q;
-    let g = cache.primary.slope;
-    let mut max_rel_third = 0.0_f64;
-    let mut max_rel_fourth = 0.0_f64;
+    let along = |b: usize, scale: f64| Array1::from_shape_fn(r, |axis| if axis == b { scale } else { 0.0 });
+    let mut drift = 0.0_f64;
+    let mut compare = |table: Array2<f64>, direct: &Array2<f64>| {
+        for (a, b) in table.iter().zip(direct) {
+            drift = drift.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
+        }
+    };
     for row in 0..family.y.len() {
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-        let zero_dir = Array1::<f64>::zeros(r);
-        let zero_third = family
-            .row_primary_third_contracted(row, &states, &cache, row_ctx, &zero_dir)
-            .expect("zero third fast path");
-        assert!(
-            zero_third.iter().all(|&value| value == 0.0),
-            "zero third direction must return exact zeros"
-        );
-        let mut q_dir = Array1::<f64>::zeros(r);
-        q_dir[q] = 1.25;
-        let zero_fourth = family
-            .row_primary_fourth_contracted(row, &states, &cache, row_ctx, &zero_dir, &q_dir)
-            .expect("zero fourth fast path");
-        assert!(
-            zero_fourth.iter().all(|&value| value == 0.0),
-            "zero fourth direction must return exact zeros"
-        );
-        let batched = family
-            .row_primary_third_contracted_many_with_moments(
-                row,
-                &states,
-                &cache,
-                row_ctx,
-                &[zero_dir.clone(), q_dir.clone()],
-            )
-            .expect("batched zero/single-axis third fast path");
-        assert_eq!(batched.len(), 2);
-        assert!(
-            batched[0].iter().all(|&value| value == 0.0),
-            "batched zero third direction must return exact zeros"
-        );
-        let q_single = family
-            .row_primary_third_contracted(row, &states, &cache, row_ctx, &q_dir)
-            .expect("single q third fast path");
-        for (a, b) in batched[1].iter().zip(q_single.iter()) {
-            assert!(
-                (a - b).abs() <= 1e-12,
-                "batched q third differs from single q third: batched={a:.3e} single={b:.3e}"
-            );
-        }
-        // Third: each primary axis, several scalars including negative.
-        for &axis in &[q, g] {
-            for &s in &[1.0_f64, -0.7, 2.3] {
-                let mut dir = Array1::<f64>::zeros(r);
-                dir[axis] = s;
-                let fast = family
-                    .row_primary_third_contracted(row, &states, &cache, row_ctx, &dir)
-                    .expect("fast third");
-                let slow = family
-                    .row_primary_third_contracted_with_moments(row, &states, &cache, row_ctx, &dir)
-                    .expect("slow third");
-                assert_eq!(fast.dim(), (r, r));
-                for (a, b) in fast.iter().zip(slow.iter()) {
-                    let denom = a.abs().max(b.abs()).max(1.0);
-                    max_rel_third = max_rel_third.max((a - b).abs() / denom);
-                }
-            }
-        }
-        // Fourth: every ordered pair of single axes, distinct scalars. The
-        // slow reference symmetrizes `ordered` exactly as `_recompute` does.
-        for &(au, su) in &[(q, 1.3_f64), (g, -0.9)] {
-            for &(av, sv) in &[(q, 0.8_f64), (g, 1.7)] {
-                let mut du = Array1::<f64>::zeros(r);
-                du[au] = su;
-                let mut dv = Array1::<f64>::zeros(r);
-                dv[av] = sv;
-                let fast = family
-                    .row_primary_fourth_contracted(row, &states, &cache, row_ctx, &du, &dv)
-                    .expect("fast fourth");
-                let ordered = family
-                    .row_primary_fourth_contracted_ordered(row, &states, &cache, row_ctx, &du, &dv)
-                    .expect("slow fourth ordered");
-                let swapped = family
-                    .row_primary_fourth_contracted_ordered(row, &states, &cache, row_ctx, &dv, &du)
-                    .expect("slow fourth swapped");
-                for ((f, o), w) in fast.iter().zip(ordered.iter()).zip(swapped.iter()) {
-                    let slow = 0.5 * (o + w);
-                    let denom = f.abs().max(slow.abs()).max(1.0);
-                    max_rel_fourth = max_rel_fourth.max((f - slow).abs() / denom);
-                }
+        let thirds = family.surface_thirds(row, &states, &cache).expect("surface thirds");
+        let fourths = family.surface_fourths(row, &states, &cache).expect("surface fourths");
+        for (b, scale_u) in [(0usize, 1.3_f64), (1, -0.9)] {
+            let u = along(b, scale_u);
+            let direct = family
+                .row_thirds(row, &states, &cache, std::slice::from_ref(&u))
+                .expect("third contraction");
+            compare(scale_u * &thirds[b], &direct[0]);
+            for (c, scale_v) in [(0usize, 0.8_f64), (1, 1.7)] {
+                let v = along(c, scale_v);
+                let direct = family
+                    .row_fourths(row, &states, &cache, &[(&u, &v)])
+                    .expect("fourth contraction");
+                compare((scale_u * scale_v) * &fourths[b + c], &direct[0]);
             }
         }
     }
-    assert!(
-        max_rel_third <= 1e-9,
-        "third axis-cache vs slow recompute drift too large: {max_rel_third:.3e}"
-    );
-    assert!(
-        max_rel_fourth <= 1e-9,
-        "fourth axis-cache vs slow recompute drift too large: {max_rel_fourth:.3e}"
-    );
+    assert!(drift <= 1e-9, "tables against contractions: {drift:.3e}");
 }
 
 #[test]
@@ -1050,9 +975,8 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
         row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
         row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
         row_primary_hessians: RowPrimaryEvalCache::Empty,
-        rigid_third_full: gam_runtime::resource::RayonSafeOnce::new(),
-        rigid_fourth_full: gam_runtime::resource::RayonSafeOnce::new(),
-        flex_row_program_derivatives: gam_runtime::resource::RayonSafeOnce::new(),
+        surface_thirds: RowTensors::new(family.y.len()),
+        surface_fourths: RowTensors::new(family.y.len()),
         full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
     };
     let direction =
@@ -1130,9 +1054,8 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
             5,
             tiles,
         )),
-        rigid_third_full: gam_runtime::resource::RayonSafeOnce::new(),
-        rigid_fourth_full: gam_runtime::resource::RayonSafeOnce::new(),
-        flex_row_program_derivatives: gam_runtime::resource::RayonSafeOnce::new(),
+        surface_thirds: RowTensors::new(family.y.len()),
+        surface_fourths: RowTensors::new(family.y.len()),
         full_data_outer_rows: gam_runtime::resource::RayonSafeOnce::new(),
     };
     let direction =

@@ -1802,7 +1802,7 @@ row_program! {
         outcome_sign: sign,
         weight
     )
-    emit [generic, order2, third, fourth, fifth, full];
+    emit [generic, order2, fifth, full];
     leaves {
         // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
         // constructor evaluated it at the same `eta` the program composes at.
@@ -2211,43 +2211,6 @@ pub(super) fn rigid_standard_normal_third_full(
         z,
         outcome_sign,
         w,
-    ))
-}
-
-#[inline]
-pub(super) fn rigid_standard_normal_third_contracted_generated(
-    marginal: BernoulliMarginalLinkMap,
-    g: f64,
-    z: f64,
-    y: f64,
-    w: f64,
-    probit_scale: f64,
-    direction: &[f64; 2],
-) -> Result<[[f64; 2]; 2], String> {
-    let outcome_sign = 2.0 * y - 1.0;
-    let signed_margin =
-        outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    // The domain is `signed_margin > -inf` (finite or `+inf`; `+inf` is the
-    // certain outcome, `-inf` and NaN are not a margin), one compare that is
-    // false for NaN because comparisons with NaN are.
-    if !(signed_margin > f64::NEG_INFINITY) {
-        return Err(format!(
-            "non-finite signed margin in rigid probit row NLL: {signed_margin}"
-        ));
-    }
-    Ok(rigid_standard_normal_program_third_contracted(
-        marginal.eta_value(),
-        g,
-        marginal.q,
-        marginal.q1,
-        marginal.q2,
-        marginal.q3,
-        marginal.q4,
-        probit_scale,
-        z,
-        outcome_sign,
-        w,
-        direction,
     ))
 }
 

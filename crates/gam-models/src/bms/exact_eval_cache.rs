@@ -186,16 +186,15 @@ pub(super) const BMS_SEARCH_LIVE_EXACT_CACHES: u64 =
 /// - on the flex path, its row-primary block (`neglog`, `grad`, `hess`:
 ///   `n·(r²+r+1)` f64) at the size `decide_row_primary_hessian_cache` gives it
 ///   on that availability, for as many caches as the global pin budget admits
-///   (every later cache streams), and its per-row flex third and fourth
-///   tensors (two and three `r×r` f64 per row);
+///   (every later cache streams);
+/// - its per-row surface third and fourth derivatives (two and three `r×r` f64
+///   per row);
 /// - on the flex path with the standard-normal latent, its degree-9, -15 and
 ///   -21 cell-moment bundles at `RowCellMomentsBundle::estimated_resident_bytes`
 ///   over the partition's most cells per row, each only when that estimate fits
 ///   `max_operator_cache_bytes` (the build refuses it otherwise), and the cell
 ///   family forest's two row indices per row when the degree-9 bundle is
 ///   refused (the forest's families are sized by its leaves, not by `n`);
-/// - on the rigid path, its per-row third and fourth [`RigidRowTensors`]
-///   tables (a lazy `Result` of 8 and of 16 f64 per row).
 ///
 /// Once per search:
 ///
@@ -242,11 +241,9 @@ pub(super) fn outer_search_working_set_bytes(
             let pinned_caches = (plan.global_pin_budget_bytes / plan.bytes).min(caches);
             row_primary_blocks = pinned_caches.saturating_mul(plan.bytes);
         }
-        let derivative_slot = std::mem::size_of::<BmsFlexRowProgramDerivativeCache>() as u64;
-        let derivative_tensors = (2 + 3) * r * r * f64_bytes;
-        per_cache = per_cache
-            .saturating_add(n.saturating_mul(derivative_slot.saturating_add(derivative_tensors)));
     }
+    let surface_tensors = 2 * RowTensors::<Vec<f64>>::row_bytes() as u64 + (2 + 3) * r * r * f64_bytes;
+    per_cache = per_cache.saturating_add(n.saturating_mul(surface_tensors));
     if cell_path {
         let cells = n.saturating_mul(family.max_denested_partition_cells_per_row() as u64) as usize;
         let limit = family.policy.max_operator_cache_bytes;
@@ -265,11 +262,6 @@ pub(super) fn outer_search_working_set_bytes(
             .saturating_add(bundle(15))
             .saturating_add(bundle(21))
             .saturating_add(forest_rows);
-    }
-    if !flex_active {
-        let row_bytes = RigidRowTensors::<[[[f64; 2]; 2]; 2]>::row_bytes()
-            + RigidRowTensors::<[[[[f64; 2]; 2]; 2]; 2]>::row_bytes();
-        per_cache = per_cache.saturating_add(n.saturating_mul(row_bytes as u64));
     }
     let exact_eval_caches = caches.saturating_mul(per_cache);
 
@@ -555,60 +547,22 @@ impl RowPrimaryEvalCache {
     }
 }
 
-/// Per-row axis-projected FLEX third/fourth-derivative tensor algebra backing
-/// the outer-derivative fast path (gam#683). Every outer-derivative consumer
-/// contracts the per-row third/fourth tensors against ψ-axis directions that
-/// are *single-axis* in primary space — nonzero only at `primary.q` (block 0,
-/// "q") or `primary.slope` (block 1, "g"). By the (bi)linearity of the
-/// contraction,
-///
-/// ```text
-///   third_contracted(s·e_a)              = s·T3[a]
-///   fourth_contracted(s_u·e_a, s_v·e_b)  = s_u·s_v·T4[a][b]
-/// ```
-///
-/// so caching `T3[a]` for `a ∈ {q, g}` and the symmetric `T4[a][b]` once per
-/// β-cache turns each `(ρ-axis i, ρ-axis j)` pair into a scalar×matrix scale of
-/// a precomputed tensor instead of re-walking every cubic partition cell. All
-/// matrices are `r×r` with `r = primary.total`.
-///
-/// The third and fourth caches are intentionally separate: first-order outer
-/// derivative paths need only degree-15 T3 tensors and must not accidentally
-/// force degree-21 fourth-order cell work.
-pub(super) struct FlexAxisThirdRowTensors {
-    /// Third-derivative tensor contracted with the q-axis basis vector
-    /// (`third[0]`) and the slope-axis basis vector (`third[1]`).
-    pub(super) third: [Array2<f64>; 2],
-}
-
-pub(super) struct FlexAxisFourthRowTensors {
-    /// Symmetric fourth-derivative tensor contracted with `(e_q, e_q)`.
-    pub(super) qq: Array2<f64>,
-    /// Symmetric fourth-derivative tensor contracted with `(e_q, e_g)`.
-    pub(super) qg: Array2<f64>,
-    /// Symmetric fourth-derivative tensor contracted with `(e_g, e_g)`.
-    pub(super) gg: Array2<f64>,
-}
-
-/// A table of per-row rigid tensors, each built once, on its row's first read
-/// (gam#3022). It backs the exact cache's `rigid_third_full` and
-/// `rigid_fourth_full`, and the rigid row kernel's tables.
+/// A table of per-row tensors, each built once, on its row's first read (gam#3022).
 ///
 /// Each row is a `OnceLock`, not a `RayonSafeOnce`: the row's first reader builds
 /// it and every concurrent reader of that row waits for that build instead of
 /// repeating it. `RayonSafeOnce` would let every reader that arrives before the
 /// publish build the row again, up to the reader count when several tasks sweep
 /// the same rows in the same order. Waiting is safe because a row build is serial
-/// arithmetic (the row's closed-form jet and its anchor root, read and written
-/// through atomic slots): it runs no Rayon work, so the builder never steals a
-/// task that could read this row. A failed build's `Err` stays in its row and
+/// arithmetic: it runs no Rayon work, so the builder never steals a task that
+/// could read this row. A failed build's `Err` stays in its row and
 /// reaches every reader of that row. Holders share one table across evaluations
 /// at one β by holding it in their same-β store.
-pub(super) struct RigidRowTensors<T> {
+pub(super) struct RowTensors<T> {
     rows: Vec<std::sync::OnceLock<Result<T, String>>>,
 }
 
-impl<T> RigidRowTensors<T> {
+impl<T> RowTensors<T> {
     /// `n_rows` rows, none built.
     pub(super) fn new(n_rows: usize) -> Self {
         Self {
@@ -632,7 +586,7 @@ impl<T> RigidRowTensors<T> {
             .get(row)
             .ok_or_else(|| {
                 format!(
-                    "rigid row tensor table: row {row} out of range for {} rows",
+                    "row tensor table: row {row} out of range for {} rows",
                     self.rows.len()
                 )
             })?
@@ -657,27 +611,6 @@ impl<T> RigidRowTensors<T> {
             .into_par_iter()
             .map(|row| self.row(row, || build(row)))
             .collect()
-    }
-}
-
-/// Lazy derivative-channel cache for one canonical BMS FLEX row program.
-///
-/// The row has one semantic program identity, while third- and fourth-order
-/// contractions retain independent lazy cells so a VGH/first-outer pass never
-/// forces degree-21 moments. Sharing the outer row slot removes the former
-/// pair of parallel cache hierarchies without coupling their work budgets.
-pub(super) struct BmsFlexRowProgramDerivativeCache {
-    pub(super) third: gam_runtime::resource::RayonSafeOnce<Result<FlexAxisThirdRowTensors, String>>,
-    pub(super) fourth:
-        gam_runtime::resource::RayonSafeOnce<Result<FlexAxisFourthRowTensors, String>>,
-}
-
-impl BmsFlexRowProgramDerivativeCache {
-    pub(super) fn new() -> Self {
-        Self {
-            third: gam_runtime::resource::RayonSafeOnce::new(),
-            fourth: gam_runtime::resource::RayonSafeOnce::new(),
-        }
     }
 }
 
@@ -724,42 +657,13 @@ pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     /// `None` whenever the flex path is inactive (rigid kernel) or the
     /// caller did not opt in to materialization.
     pub(super) row_primary_hessians: RowPrimaryEvalCache,
-    /// Per-row uncontracted third-derivative tensor in the rigid path,
-    /// lazily built on first access. The `build_psi_hyper_coords` row pass
-    /// hits `rigid_row_third_contracted` once per (row, ψ-axis) — 32× per
-    /// row at large-scale shape — but the per-row jet is axis-invariant. This
-    /// cache lets the closed-form third-derivative tensor
-    /// (`empirical_rigid_third_full_closed_form`, or `rigid_standard_normal_third_full`
-    /// for the standard-normal measure) run at most once per row per cache
-    /// lifetime; per-axis callers reduce to a 2×2 [`contract_third_full`].
-    ///
-    /// Two-level lazy, like `flex_row_program_derivatives`: the outer slot
-    /// allocates a [`RigidRowTensors`] table on first touch, and each row's
-    /// tensor is built serially by the first reader of that row while any other
-    /// reader of the row waits. Each row is therefore built exactly once however
-    /// many tasks read it, and a subsampled pass builds only the rows it samples.
-    /// Stored per row as `Result` because the build is fallible (a per-row jet
-    /// may surface a non-finite value); a row's failure is sticky and
-    /// propagated identically to every reader of that row.
-    pub(super) rigid_third_full:
-        gam_runtime::resource::RayonSafeOnce<RigidRowTensors<[[[f64; 2]; 2]; 2]>>,
-
-    /// Per-row uncontracted fourth-derivative tensor in the rigid path —
-    /// the second-order analogue of `rigid_third_full`, in the same per-row
-    /// slots. The outer-Hessian build at large-scale shape evaluates
-    /// `rigid_row_fourth_contracted` for
-    /// every (ψ-axis-i, ψ-axis-j) pair: `(rank² + rank)/2 ≈ 528` pairs at
-    /// rank=32. Per-row, the five distinct components are axis-invariant,
-    /// so caching them lets every pair contraction be a 16-multiply 2×2
-    /// bilinear instead of a fresh 8-direction empirical jet.
-    pub(super) rigid_fourth_full:
-        gam_runtime::resource::RayonSafeOnce<RigidRowTensors<[[[[f64; 2]; 2]; 2]; 2]>>,
-
-    /// One lazy slot per canonical FLEX row program. Each slot owns separate
-    /// third/fourth channel cells, preserving order-specific work while making
-    /// the program/cache identity single-sourced.
-    pub(super) flex_row_program_derivatives:
-        gam_runtime::resource::RayonSafeOnce<Vec<BmsFlexRowProgramDerivativeCache>>,
+    /// Each row's `T3[b, ·, ·]` for the marginal and the slope primary `b`, one
+    /// row-major matrix after the other. Every ψ moves a row along one of the two, so
+    /// all ψ read them (gam#683); for a rigid row they are the full tensor.
+    pub(super) surface_thirds: RowTensors<Vec<f64>>,
+    /// Each row's `T4[b, c, ·, ·]` for the pairs of those two primaries, at `b + c`.
+    /// A table of its own, so that a first-order pass never builds a fourth derivative.
+    pub(super) surface_fourths: RowTensors<Vec<f64>>,
 
     /// Lazily-built full-data outer row list (`index = position`, `weight = 1.0`,
     /// `stratum = 0` for every row in `0..n`). The full-data variant of

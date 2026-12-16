@@ -943,37 +943,6 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    pub(super) fn rigid_row_third_contracted(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        dir_q: f64,
-        dir_g: f64,
-    ) -> Result<[[f64; 2]; 2], String> {
-        match self.training_row_grid(row)? {
-            None => rigid_standard_normal_third_contracted_generated(
-                marginal,
-                slope,
-                self.z[row],
-                self.y[row],
-                self.weights[row],
-                self.probit_frailty_scale(),
-                &[dir_q, dir_g],
-            ),
-            Some(grid) => {
-                let full = self.empirical_rigid_third_full_closed_form(
-                    row,
-                    marginal,
-                    slope,
-                    &grid.nodes,
-                    &grid.weights,
-                )?;
-                Ok(contract_third_full(&full, dir_q, dir_g))
-            }
-        }
-    }
-
     /// Content fingerprint of every input that determines the per-row
     /// cell-moment exact-cache, for same-β reuse via [`shared_exact_cache_store`].
     ///
@@ -1145,7 +1114,7 @@ impl BernoulliMarginalSlopeFamily {
     /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
     /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
     /// LAML cost are unchanged. Lazily-built interior fields (`row_cell_moments_d15/d21`,
-    /// `rigid_*_full`, `flex_axis_*`) are `RayonSafeOnce`/atomic, so sharing one
+    /// `surface_*`) are `RayonSafeOnce`/atomic, so sharing one
     /// `Arc` across the paired evals is safe and yields the same values.
     pub(super) fn build_or_reuse_shared_exact_cache(
         &self,
@@ -1177,81 +1146,6 @@ impl BernoulliMarginalSlopeFamily {
             .map_err(|e| format!("BMS exact-cache store mutex poisoned on write: {e}"))?
             .insert(fingerprint, Arc::clone(&cache));
         Ok(cache)
-    }
-
-    /// Look up the per-row rigid uncontracted third-derivative tensor from
-    /// the cache, building that row's tensor on its first access. Used by
-    /// `row_primary_third_contracted` so the build-psi-hyper-coords sweep over
-    /// 32 ψ-axes pays the heavy empirical jet at most once per row.
-    ///
-    /// Readers are row passes that already run in parallel over rows, so a row
-    /// is built serially by its first reader, and concurrent readers of the
-    /// same row wait for it ([`RigidRowTensors`]): no reader starts a nested
-    /// full-`n` build and no row is built twice. A failed
-    /// row's `Err` is stored in that row's slot and propagates identically to
-    /// every reader of the row.
-    pub(super) fn rigid_third_full_cached<'a>(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<&'a [[[f64; 2]; 2]; 2], String> {
-        self.rigid_full_tensor_for_row(
-            &cache.rigid_third_full,
-            block_states,
-            row,
-            |marginal, slope| self.rigid_row_third_full(row, marginal, slope),
-        )
-    }
-
-    /// One row of a per-row rigid full-derivative tensor table: allocate the
-    /// table on first touch, then build and store this row's tensor on the
-    /// row's first read. The table holder is a `RayonSafeOnce`, so a racing
-    /// allocation only discards an unbuilt table.
-    ///
-    /// The standard-normal arm of `row_fn` is a compile-time row-program
-    /// lowering that emits exactly the requested tensor order; empirical-grid
-    /// measures retain their distinct implicit-function-theorem closed forms.
-    /// Keeping the order choice outside the row loop avoids both the obsolete
-    /// dense `Tower4` channels and materializing a fourth tensor while building
-    /// the third-order cache.
-    fn rigid_full_tensor_for_row<'a, T, R>(
-        &self,
-        table: &'a gam_runtime::resource::RayonSafeOnce<RigidRowTensors<T>>,
-        block_states: &[ParameterBlockState],
-        row: usize,
-        row_fn: R,
-    ) -> Result<&'a T, String>
-    where
-        R: FnOnce(BernoulliMarginalLinkMap, f64) -> Result<T, String>,
-    {
-        table
-            .get_or_compute(|| RigidRowTensors::new(self.y.len()))
-            .row(row, || {
-                let marginal = self.marginal_link_map(block_states[0].eta[row])?;
-                row_fn(marginal, block_states[1].eta[row])
-            })
-    }
-
-    /// Look up the per-row rigid uncontracted fourth-derivative tensor.
-    /// Same per-row lazy build as `rigid_third_full_cached`, but serves the
-    /// outer-Hessian per-pair pullback path: at rank=32 ψ-axes the sweep
-    /// touches `(rank² + rank)/2 = 528` (u, v) pairs, all reading the same
-    /// per-row tensor. With this cache the empirical-grid 8-direction jet
-    /// (or the closed-form 5-component build) runs at most once per row,
-    /// then 528 cheap [`contract_fourth_full`] bilinears finish the work.
-    pub(super) fn rigid_fourth_full_cached<'a>(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        row: usize,
-    ) -> Result<&'a [[[[f64; 2]; 2]; 2]; 2], String> {
-        self.rigid_full_tensor_for_row(
-            &cache.rigid_fourth_full,
-            block_states,
-            row,
-            |marginal, slope| self.rigid_row_fourth_full(row, marginal, slope),
-        )
     }
 
     /// Return the lazily-built row-cell-moments bundle at `required_degree`
@@ -3956,7 +3850,6 @@ mod empirical_flex_jet_oracle_tests {
                     .build_exact_eval_cache(&states)
                     .expect("empirical FLEX batch oracle cache");
                 assert_eq!(cache.primary.total, r);
-                let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, 0);
                 let mut directions = (0..5)
                     .map(|lane| {
                         Array1::from_shape_fn(r, |axis| {
@@ -3976,19 +3869,14 @@ mod empirical_flex_jet_oracle_tests {
                     .map(|direction| {
                         fixture
                             .family
-                            .row_primary_third_contracted(0, &states, &cache, row_ctx, direction)
+                            .row_thirds(0, &states, &cache, std::slice::from_ref(direction))
                             .expect("single empirical FLEX third contraction")
+                            .remove(0)
                     })
                     .collect::<Vec<_>>();
                 let batched = fixture
                     .family
-                    .row_primary_third_contracted_many_with_moments(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &directions,
-                    )
+                    .row_thirds(0, &states, &cache, &directions)
                     .expect("batched empirical FLEX third contractions");
                 for lane in 0..directions.len() {
                     assert_matrix_close(
@@ -4012,15 +3900,14 @@ mod empirical_flex_jet_oracle_tests {
                     basis[axis] = 1.0;
                     let third = fixture
                         .family
-                        .row_primary_third_contracted(0, &states, &cache, row_ctx, &basis)
-                        .expect("basis empirical FLEX third contraction");
+                        .row_thirds(0, &states, &cache, std::slice::from_ref(&basis))
+                        .expect("basis empirical FLEX third contraction")
+                        .remove(0);
                     expected_trace[axis] = third.iter().zip(&gram).map(|(t, g)| t * g).sum();
                 }
                 let actual_trace = fixture
                     .family
-                    .row_primary_third_trace_gradient_with_moments(
-                        0, &states, &cache, row_ctx, &gram,
-                    )
+                    .row_third_trace_gradient(0, &states, &cache, &gram)
                     .expect("batched empirical FLEX trace gradient");
                 for axis in 0..r {
                     let expected = expected_trace[axis];
@@ -4042,26 +3929,14 @@ mod empirical_flex_jet_oracle_tests {
                     .map(|&(direction_u, direction_v)| {
                         fixture
                             .family
-                            .row_primary_fourth_contracted(
-                                0,
-                                &states,
-                                &cache,
-                                row_ctx,
-                                direction_u,
-                                direction_v,
-                            )
+                            .row_fourths(0, &states, &cache, &[(direction_u, direction_v)])
                             .expect("single empirical FLEX fourth contraction")
+                            .remove(0)
                     })
                     .collect::<Vec<_>>();
                 let fourth_batched = fixture
                     .family
-                    .row_primary_fourth_contracted_many(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &direction_pairs,
-                    )
+                    .row_fourths(0, &states, &cache, &direction_pairs)
                     .expect("batched empirical FLEX fourth contractions");
                 for lane in 0..direction_pairs.len() {
                     assert_matrix_close(
@@ -4094,7 +3969,6 @@ mod empirical_flex_jet_oracle_tests {
                     .build_exact_eval_cache(&states)
                     .expect("empirical FLEX axis-basis oracle cache");
                 assert_eq!(cache.primary.total, r);
-                let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, 0);
                 let directions = (0..=r)
                     .map(|lane| {
                         Array1::from_shape_fn(r, |axis| {
@@ -4117,20 +3991,15 @@ mod empirical_flex_jet_oracle_tests {
 
                 let thirds = fixture
                     .family
-                    .row_primary_third_contracted_many_with_moments(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &directions,
-                    )
+                    .row_thirds(0, &states, &cache, &directions)
                     .expect("axis-basis empirical FLEX third contractions");
                 let mut third_scale = 0.0_f64;
                 for (lane, direction) in directions.iter().enumerate() {
                     let single = fixture
                         .family
-                        .row_primary_third_contracted(0, &states, &cache, row_ctx, direction)
-                        .expect("single empirical FLEX third contraction");
+                        .row_thirds(0, &states, &cache, std::slice::from_ref(direction))
+                        .expect("single empirical FLEX third contraction")
+                        .remove(0);
                     third_scale = single
                         .iter()
                         .fold(third_scale, |m, value| m.max(value.abs()));
@@ -4147,27 +4016,15 @@ mod empirical_flex_jet_oracle_tests {
                     .collect::<Vec<_>>();
                 let fourths = fixture
                     .family
-                    .row_primary_fourth_contracted_many(
-                        0,
-                        &states,
-                        &cache,
-                        row_ctx,
-                        &direction_pairs,
-                    )
+                    .row_fourths(0, &states, &cache, &direction_pairs)
                     .expect("axis-basis empirical FLEX fourth contractions");
                 let mut fourth_scale = 0.0_f64;
                 for (lane, &(direction_u, direction_v)) in direction_pairs.iter().enumerate() {
                     let single = fixture
                         .family
-                        .row_primary_fourth_contracted(
-                            0,
-                            &states,
-                            &cache,
-                            row_ctx,
-                            direction_u,
-                            direction_v,
-                        )
-                        .expect("single empirical FLEX fourth contraction");
+                        .row_fourths(0, &states, &cache, &[(direction_u, direction_v)])
+                        .expect("single empirical FLEX fourth contraction")
+                        .remove(0);
                     fourth_scale = single
                         .iter()
                         .fold(fourth_scale, |m, value| m.max(value.abs()));

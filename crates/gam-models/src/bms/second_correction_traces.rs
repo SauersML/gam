@@ -94,7 +94,6 @@ impl BernoulliMarginalSlopeFamily {
             .collect();
         let weighted_rows = cache.outer_weighted_rows_cached(options, n);
         let m = directions.ncols();
-        let started = std::time::Instant::now();
         // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
         // columns of any root of `G_i`. Past `r` factor columns they are the
         // gram's own eigendirections, `r` of them (gam#2922).
@@ -113,7 +112,6 @@ impl BernoulliMarginalSlopeFamily {
                     let mut acc = vec![0.0; pairs.len()];
                     let mut projection = vec![0.0; r * rank];
                     let mut gram_root = vec![0.0; r * r];
-                    let mut seed = Array1::<f64>::zeros(r);
                     for weighted_row in &weighted_rows[index_range] {
                         let row = weighted_row.index;
                         let row_ctx = Self::row_ctx(cache, row);
@@ -131,13 +129,7 @@ impl BernoulliMarginalSlopeFamily {
                         } else {
                             &projection
                         };
-                        let trace_gradient = self.row_primary_third_trace_gradient_with_moments(
-                            row,
-                            block_states,
-                            cache,
-                            row_ctx,
-                            &gram,
-                        )?;
+                        let trace_gradient = self.row_third_trace_gradient(row, block_states, cache, &gram)?;
                         let row_directions = direction_columns
                             .iter()
                             .map(|direction| {
@@ -153,27 +145,19 @@ impl BernoulliMarginalSlopeFamily {
                         } else {
                             None
                         };
-                        let contracted = if let Some(traced) = traced {
-                            traced
-                        } else {
-                            let mut contracted = Array2::<f64>::zeros((r, r));
-                            for column in 0..seed_rank {
-                                for (axis, value) in seed.iter_mut().enumerate() {
-                                    *value = seeds[axis * seed_rank + column];
-                                }
-                                if seed.iter().all(|value| *value == 0.0) {
-                                    continue;
-                                }
-                                contracted += &self.row_primary_fourth_contracted_ordered(
-                                    row,
-                                    block_states,
-                                    cache,
-                                    row_ctx,
-                                    &seed,
-                                    &seed,
-                                )?;
+                        let contracted = match traced {
+                            Some(traced) => traced,
+                            None => {
+                                let seeds = (0..seed_rank)
+                                    .map(|column| {
+                                        Array1::from_shape_fn(r, |axis| seeds[axis * seed_rank + column])
+                                    })
+                                    .collect::<Vec<_>>();
+                                let pairs = seeds.iter().map(|seed| (seed, seed)).collect::<Vec<_>>();
+                                self.row_fourths(row, block_states, cache, &pairs)?
+                                    .iter()
+                                    .fold(Array2::zeros((r, r)), |sum, fourth| sum + fourth)
                             }
-                            contracted
                         };
                         let applied: Vec<Array1<f64>> = row_directions
                             .iter()
@@ -201,16 +185,6 @@ impl BernoulliMarginalSlopeFamily {
             },
         )?
         .unwrap_or_else(|| vec![0.0; pairs.len()]);
-        log::debug!(
-            "[BMS second-correction traces] rows={} p={} rank={} directions={} pairs={} \
-             elapsed={:.3}s",
-            weighted_rows.len(),
-            slices.total,
-            rank,
-            directions.ncols(),
-            pairs.len(),
-            started.elapsed().as_secs_f64(),
-        );
         Ok(Array1::from_vec(traces))
     }
 

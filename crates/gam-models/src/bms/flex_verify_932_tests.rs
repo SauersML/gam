@@ -841,14 +841,14 @@ fn standard_normal_flex_channels(
         )
         .expect("canonical StandardNormal V/G/H lowering");
     let third = family
-        .row_primary_third_contracted_with_moments(row, states, cache, row_ctx, direction)
-        .expect("canonical StandardNormal t3 lowering");
+        .row_thirds(row, states, cache, std::slice::from_ref(direction))
+        .expect("canonical StandardNormal t3 lowering")
+        .remove(0);
     let fourth = need_fourth.then(|| {
         family
-            .row_primary_fourth_contracted_ordered(
-                row, states, cache, row_ctx, direction, direction,
-            )
+            .row_fourths(row, states, cache, &[(direction, direction)])
             .expect("canonical StandardNormal t4 lowering")
+            .remove(0)
     });
     StandardNormalFlexChannels {
         value,

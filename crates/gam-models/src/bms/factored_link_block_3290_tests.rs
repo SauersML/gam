@@ -209,13 +209,15 @@ fn row_contractions(link_internal_knots: usize, repetitions: usize) -> RowContra
 
     let third_call = || {
         family
-            .row_primary_third_contracted_with_moments(row, &states, &cache, row_ctx, &dir_u)
+            .row_thirds(row, &states, &cache, std::slice::from_ref(&dir_u))
             .expect("production third contraction")
+            .remove(0)
     };
     let fourth_call = || {
         family
-            .row_primary_fourth_contracted_ordered(row, &states, &cache, row_ctx, &dir_u, &dir_v)
+            .row_fourths(row, &states, &cache, &[(&dir_u, &dir_v)])
             .expect("production fourth contraction")
+            .remove(0)
     };
     let point = family
         .primary_point_from_block_states(row, &states, &primary)

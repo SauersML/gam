@@ -162,16 +162,12 @@ impl BernoulliMarginalSlopeFamily {
                         &mut sums.gradient.view_mut(),
                     )?;
                     if need_hessian {
-                        matrices.set(local, 1.0, state.hessian);
+                        matrices.add(local, 1.0, state.hessian);
                     }
                 }
                 if let Some(hessian) = sums.hessian.as_mut() {
-                    let rows = rows.collect::<Vec<_>>();
-                    hessian.add_row_matrices(
-                        &design_rows(&self.marginal_design, &rows)?,
-                        &design_rows(&self.slope_design, &rows)?,
-                        &matrices,
-                    )?;
+                    let surfaces = self.surface_rows(&rows.collect::<Vec<_>>())?;
+                    hessian.add_row_matrices(&surfaces, &matrices)?;
                 }
                 Ok(())
             },
@@ -525,36 +521,36 @@ impl BernoulliMarginalSlopeFamily {
 
     /// `Σ_i w_i·Jᵢᵀ·Tᵢₖ·Jᵢ` for each output `k`, over the rows of `weighted_rows`:
     /// `row_matrices(i)` returns the row's symmetric primary matrices `Tᵢ₁, …`.
-    fn pull_back_row_matrices(
+    pub(super) fn pull_back_row_matrices(
         &self,
         weighted_rows: &[WeightedOuterRow],
         outputs: usize,
-        cache: &BernoulliMarginalSlopeExactEvalCache,
+        slices: &BlockSlices,
         row_matrices: impl Fn(usize) -> Result<Vec<Array2<f64>>, String> + Sync,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
+        let primary = primary_slices(slices);
         fold_rows(
             weighted_rows.len(),
             outputs.max(1),
             || {
                 (0..outputs)
-                    .map(|_| BernoulliBlockHessianAccumulator::new(&cache.slices))
+                    .map(|_| BernoulliBlockHessianAccumulator::new(slices))
                     .collect::<Vec<_>>()
             },
             |positions, accumulators| {
                 let rows = &weighted_rows[positions];
                 let mut matrices = (0..outputs)
-                    .map(|_| RowMatrices::new(rows.len(), &cache.primary))
+                    .map(|_| RowMatrices::new(rows.len(), &primary))
                     .collect::<Vec<_>>();
                 for (local, weighted) in rows.iter().enumerate() {
                     for (matrices, matrix) in matrices.iter_mut().zip(row_matrices(weighted.index)?) {
-                        matrices.set(local, weighted.weight, matrix.view());
+                        matrices.add(local, weighted.weight, matrix.view());
                     }
                 }
                 let indices = rows.iter().map(|weighted| weighted.index).collect::<Vec<_>>();
-                let marginal = design_rows(&self.marginal_design, &indices)?;
-                let slope = design_rows(&self.slope_design, &indices)?;
+                let surfaces = self.surface_rows(&indices)?;
                 for (accumulator, matrices) in accumulators.iter_mut().zip(&matrices) {
-                    accumulator.add_row_matrices(&marginal, &slope, matrices)?;
+                    accumulator.add_row_matrices(&surfaces, matrices)?;
                 }
                 Ok(())
             },
@@ -586,15 +582,10 @@ impl BernoulliMarginalSlopeFamily {
         let derivatives = self.pull_back_row_matrices(
             &cache.outer_weighted_rows_cached(options, self.y.len()),
             directions.len(),
-            cache,
+            &cache.slices,
             |row| {
-                self.row_primary_third_contracted_many_with_moments(
-                    row,
-                    block_states,
-                    cache,
-                    Self::row_ctx(cache, row),
-                    &self.row_primary_directions(row, cache, directions)?,
-                )
+                let directions = self.row_primary_directions(row, cache, directions)?;
+                self.row_thirds(row, block_states, cache, &directions)
             },
         )?;
         drop(process_monitor_guard);
@@ -631,20 +622,14 @@ impl BernoulliMarginalSlopeFamily {
         let derivatives = self.pull_back_row_matrices(
             &cache.outer_weighted_rows_cached(options, self.y.len()),
             pairs.len(),
-            cache,
+            &cache.slices,
             |row| {
                 let directions = self.row_primary_directions(row, cache, &directions)?;
                 let pairs = pair_positions
                     .iter()
                     .map(|&(u, v)| (&directions[u], &directions[v]))
                     .collect::<Vec<_>>();
-                self.row_primary_fourth_contracted_many(
-                    row,
-                    block_states,
-                    cache,
-                    Self::row_ctx(cache, row),
-                    &pairs,
-                )
+                self.row_fourths(row, block_states, cache, &pairs)
             },
         )?;
         drop(process_monitor_guard);

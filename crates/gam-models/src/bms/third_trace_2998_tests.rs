@@ -31,7 +31,7 @@ fn check_link_knots(link_internal_knots: usize) {
 
     let started = std::time::Instant::now();
     let traced = family
-        .row_primary_third_trace_gradient_with_moments(row, &states, &cache, row_ctx, &gram)
+        .row_third_trace_gradient(row, &states, &cache, &gram)
         .expect("cell third trace");
     let traced_time = started.elapsed();
 

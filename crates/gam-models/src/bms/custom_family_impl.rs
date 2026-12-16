@@ -1,4 +1,5 @@
 use super::exact_eval_cache::*;
+use super::expected_information::InformationSlot;
 use super::family::*;
 use super::residual_repair_kernel::{
     ResidualDriveKernel, residual_hessian_directional_derivative,
@@ -34,8 +35,8 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BernoulliMargi
             // the released value-only Jeffreys semantics for an armed fit.
             return Ok(None);
         }
-        self.expected_jeffreys_information_third_all_axes(block_states, d_beta_u_flat, d_beta_v_flat)
-            .map(Some)
+        let slots = [d_beta_u_flat, d_beta_v_flat].map(InformationSlot::Coefficients);
+        self.expected_information_all_axes(block_states, &slots, None).map(Some)
     }
 }
 
@@ -607,8 +608,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         if self.residual_active() {
             return self.exact_newton_joint_hessian_with_specs(block_states, specs);
         }
-        self.expected_information_specs_match(specs, "expected Jeffreys information")?;
-        self.expected_jeffreys_information(block_states).map(Some)
+        self.expected_information_specs_match(specs)?;
+        self.expected_information(block_states, &[], None).map(Some)
     }
 
     fn joint_jeffreys_information_directional_derivative_with_specs(
@@ -631,8 +632,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         {
             return Ok(None);
         }
-        self.expected_jeffreys_information_directional(block_states, d_beta_flat)
-            .map(Some)
+        let slots = [InformationSlot::Coefficients(d_beta_flat)];
+        self.expected_information(block_states, &slots, None).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -655,12 +656,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         {
             return Ok(None);
         }
-        self.expected_jeffreys_information_second_directional(
-            block_states,
-            d_beta_u_flat,
-            d_beta_v_flat,
-        )
-        .map(Some)
+        let slots = [d_beta_u_flat, d_beta_v_flat].map(InformationSlot::Coefficients);
+        self.expected_information(block_states, &slots, None).map(Some)
     }
 
     /// Every coefficient axis of the expected information's drift from one exact cache, where
@@ -679,8 +676,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let kern = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
             return residual_hessian_directional_derivative_all_axes(&kern).map(Some);
         }
-        self.expected_jeffreys_information_all_axes(block_states, None)
-            .map(Some)
+        self.expected_information_all_axes(block_states, &[], None).map(Some)
     }
 
     /// `{D²_β I[d_beta_u, e_a]}` on every coefficient axis from one exact cache.
@@ -702,8 +698,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let kern = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
             return residual_hessian_second_directional_derivative_all_axes(&kern, su).map(Some);
         }
-        self.expected_jeffreys_information_all_axes(block_states, Some(d_beta_u_flat))
-            .map(Some)
+        let slots = [InformationSlot::Coefficients(d_beta_u_flat)];
+        self.expected_information_all_axes(block_states, &slots, None).map(Some)
     }
 
     /// The expected information is not the observed joint Hessian, so no observed-source
@@ -723,13 +719,9 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<crate::custom_family::JeffreysInformationMotion<Array2<f64>>, String> {
-        if let Some(declined) = self.residual_jeffreys_motion_declined() {
-            return Ok(declined);
-        }
-        self.expected_information_specs_match(specs, "expected Jeffreys information psi derivative")?;
-        let motion =
-            self.expected_jeffreys_information_hyper_derivative(block_states, hyper_layout, psi_index)?;
-        self.expected_information_motion(hyper_layout, &[psi_index], motion)
+        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_index], |slots, second_design| {
+            self.expected_information(block_states, slots, second_design)
+        })
     }
 
     /// `{∂_ψ D_β I[e_a]|_β}` of the expected information on every coefficient axis.
@@ -740,16 +732,9 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<crate::custom_family::JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        if let Some(declined) = self.residual_jeffreys_motion_declined() {
-            return Ok(declined);
-        }
-        self.expected_information_specs_match(specs, "expected Jeffreys information psi drift")?;
-        let motion = self.expected_jeffreys_information_hyper_derivative_all_axes(
-            block_states,
-            hyper_layout,
-            psi_index,
-        )?;
-        self.expected_information_motion(hyper_layout, &[psi_index], motion)
+        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_index], |slots, second_design| {
+            self.expected_information_all_axes(block_states, slots, second_design)
+        })
     }
 
     /// `∂_{ψ_i}∂_{ψ_j} I|_β` of the expected information along two hyperparameters.
@@ -761,17 +746,9 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         psi_i: usize,
         psi_j: usize,
     ) -> Result<crate::custom_family::JeffreysInformationMotion<Array2<f64>>, String> {
-        if let Some(declined) = self.residual_jeffreys_motion_declined() {
-            return Ok(declined);
-        }
-        self.expected_information_specs_match(specs, "expected Jeffreys information psi second derivative")?;
-        let motion = self.expected_jeffreys_information_hyper_second_derivative(
-            block_states,
-            hyper_layout,
-            psi_i,
-            psi_j,
-        )?;
-        self.expected_information_motion(hyper_layout, &[psi_i, psi_j], motion)
+        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_i, psi_j], |slots, second_design| {
+            self.expected_information(block_states, slots, second_design)
+        })
     }
 
     /// `{∂_{ψ_i}∂_{ψ_j} D_β I[e_a]|_β}` of the expected information on every coefficient axis.
@@ -783,17 +760,9 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         psi_i: usize,
         psi_j: usize,
     ) -> Result<crate::custom_family::JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        if let Some(declined) = self.residual_jeffreys_motion_declined() {
-            return Ok(declined);
-        }
-        self.expected_information_specs_match(specs, "expected Jeffreys information psi pair drift")?;
-        let motion = self.expected_jeffreys_information_hyper_second_derivative_all_axes(
-            block_states,
-            hyper_layout,
-            psi_i,
-            psi_j,
-        )?;
-        self.expected_information_motion(hyper_layout, &[psi_i, psi_j], motion)
+        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_i, psi_j], |slots, second_design| {
+            self.expected_information_all_axes(block_states, slots, second_design)
+        })
     }
 
     /// `{∂_ψ D²_β I[direction, e_a]|_β}` of the expected information on every coefficient axis.
@@ -805,17 +774,10 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         psi_index: usize,
         direction: &Array1<f64>,
     ) -> Result<crate::custom_family::JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        if let Some(declined) = self.residual_jeffreys_motion_declined() {
-            return Ok(declined);
-        }
-        self.expected_information_specs_match(specs, "expected Jeffreys information psi second drift")?;
-        let motion = self.expected_jeffreys_information_hyper_directional_second_all_axes(
-            block_states,
-            hyper_layout,
-            psi_index,
-            direction,
-        )?;
-        self.expected_information_motion(hyper_layout, &[psi_index], motion)
+        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_index], |slots, second_design| {
+            let slots = [slots, &[InformationSlot::Coefficients(direction)]].concat();
+            self.expected_information_all_axes(block_states, &slots, second_design)
+        })
     }
 
     /// The expected information's third coefficient derivative on every row: one
@@ -877,8 +839,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             }
             return Ok(Some(out));
         }
-        self.expected_jeffreys_information_contracted_trace_hessian(block_states, weight)
-            .map(Some)
+        self.expected_information_trace_hessian(block_states, weight).map(Some)
     }
 
     /// See [`Self::joint_jeffreys_information_contracted_trace_hessian_with_specs`]:

@@ -863,7 +863,7 @@ fn flex_hessian_matvec_matches_dense_hessian() {
 }
 
 #[test]
-fn row_primary_third_many_matches_single_direction_contracts() {
+fn row_thirds_match_the_single_direction_contractions() {
     let (family, states, cache, direction_a) = flex_hessian_matvec_fixture(24)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "flex third fixture", e));
     let direction_b = Array1::from_iter((0..cache.slices.total).map(|j| {
@@ -871,21 +871,19 @@ fn row_primary_third_many_matches_single_direction_contracts() {
         0.02 * (0.7 * x).sin() - 0.015 * (0.31 * x).cos()
     }));
     for row in 0..6 {
-        let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
         let row_dirs = [&direction_a, &direction_b].map(|direction| {
             family
                 .row_primary_direction_from_flat(row, &cache.slices, &cache.primary, direction)
                 .expect("row direction")
         });
         let many = family
-            .row_primary_third_contracted_many_with_moments(
-                row, &states, &cache, row_ctx, &row_dirs,
-            )
+            .row_thirds(row, &states, &cache, &row_dirs)
             .expect("many-direction third contraction");
         for (contracted, row_dir) in many.iter().zip(&row_dirs) {
             let single = family
-                .row_primary_third_contracted(row, &states, &cache, row_ctx, row_dir)
-                .expect("single-direction third contraction");
+                .row_thirds(row, &states, &cache, std::slice::from_ref(row_dir))
+                .expect("single-direction third contraction")
+                .remove(0);
             for (&many, &single) in contracted.iter().zip(&single) {
                 let rel = (single - many).abs() / single.abs().max(many.abs()).max(1.0);
                 assert!(rel <= 1.0e-12, "row {row}: many={many:.17e} single={single:.17e}");
@@ -1076,7 +1074,7 @@ fn bernoulli_margslope_flex_ll_early_exit_is_exact_or_provably_rejected() {
 }
 
 #[test]
-fn row_primary_fourth_contracted_rejects_bad_direction_lengths() {
+fn row_fourths_reject_bad_direction_lengths() {
     let family = test_family_with_zero_primary_designs(array![1.0], array![1.0], array![0.25]);
     let block_states = vec![
         ParameterBlockState {
@@ -1091,21 +1089,11 @@ fn row_primary_fourth_contracted_rejects_bad_direction_lengths() {
     let cache = family
         .build_exact_eval_cache(&block_states)
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
-    let row_ctx = family
-        .build_row_exact_context(0, &block_states)
-        .unwrap_or_else(|e| panic!("{} failed: {:?}", "row context", e));
     let bad_dir = array![1.0];
     let good_dir = array![0.0, 1.0];
 
     let err = family
-        .row_primary_fourth_contracted_ordered(
-            0,
-            &block_states,
-            &cache,
-            &row_ctx,
-            &bad_dir,
-            &good_dir,
-        )
+        .row_fourths(0, &block_states, &cache, &[(&bad_dir, &good_dir)])
         .expect_err("bad direction length should be rejected before indexing");
 
     assert!(
@@ -4359,15 +4347,14 @@ fn h_only_row_primary_higher_order_contractions_are_finite_and_symmetric() {
     let mut max_abs_third = 0.0_f64;
     let mut max_abs_fourth = 0.0_f64;
     for row in 0..seed.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: row_thirds failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: row_fourths failed: {e}"))
+            .remove(0);
 
         assert_eq!(third.dim(), (total, total));
         assert_eq!(fourth.dim(), (total, total));
@@ -4466,15 +4453,14 @@ fn w_only_row_primary_higher_order_contractions_are_finite_and_symmetric() {
     let mut max_abs_third = 0.0_f64;
     let mut max_abs_fourth = 0.0_f64;
     for row in 0..seed.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: row_thirds failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: row_fourths failed: {e}"))
+            .remove(0);
 
         assert_eq!(third.dim(), (total, total));
         assert_eq!(fourth.dim(), (total, total));
@@ -4539,15 +4525,14 @@ fn dual_flex_row_primary_higher_order_contractions_are_finite_and_symmetric() {
     let mut max_abs_third = 0.0_f64;
     let mut max_abs_fourth = 0.0_f64;
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: row_thirds failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: row_fourths failed: {e}"))
+            .remove(0);
 
         assert_eq!(third.dim(), (total, total));
         assert_eq!(fourth.dim(), (total, total));
@@ -4590,15 +4575,14 @@ fn dual_flex_row_primary_higher_order_zero_direction_returns_zero() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
     let zero = Array1::<f64>::zeros(cache.primary.total);
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&zero))
+            .unwrap_or_else(|e| panic!("row {row}: row_thirds failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &zero, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&zero, &zero)])
+            .unwrap_or_else(|e| panic!("row {row}: row_fourths failed: {e}"))
+            .remove(0);
 
         assert!(
             third.iter().all(|value| value.abs() <= 0.0),
@@ -4619,15 +4603,14 @@ fn h_only_row_primary_higher_order_zero_direction_returns_zero() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
     let zero = Array1::<f64>::zeros(cache.primary.total);
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&zero))
+            .unwrap_or_else(|e| panic!("row {row}: row_thirds failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &zero, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&zero, &zero)])
+            .unwrap_or_else(|e| panic!("row {row}: row_fourths failed: {e}"))
+            .remove(0);
 
         assert!(
             third.iter().all(|value| value.abs() <= 0.0),
@@ -4648,15 +4631,14 @@ fn w_only_row_primary_higher_order_zero_direction_returns_zero() {
         .unwrap_or_else(|e| panic!("{} failed: {:?}", "exact eval cache", e));
     let zero = Array1::<f64>::zeros(cache.primary.total);
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&zero))
+            .unwrap_or_else(|e| panic!("row {row}: row_thirds failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &zero, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&zero, &zero)])
+            .unwrap_or_else(|e| panic!("row {row}: row_fourths failed: {e}"))
+            .remove(0);
 
         assert!(
             third.iter().all(|value| value.abs() <= 0.0),
@@ -4790,15 +4772,14 @@ fn dual_flex_row_primary_fourth_direction_swap_is_symmetric() {
     }
 
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let forward = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"))
+            .remove(0);
         let swapped = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_v, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_v, &dir_u)])
+            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"))
+            .remove(0);
 
         assert_eq!(forward.dim(), (total, total));
         assert_eq!(swapped.dim(), (total, total));
@@ -4843,21 +4824,22 @@ fn dual_flex_row_primary_higher_order_direction_sign_rules_hold() {
 
     let neg_dir_u = dir_u.mapv(|value| -value);
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"))
+            .remove(0);
         let third_neg = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &neg_dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&neg_dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"))
+            .remove(0);
         let fourth_neg_u = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &neg_dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: negated-u fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&neg_dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: negated-u fourth contraction failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -4899,15 +4881,14 @@ fn h_only_row_primary_fourth_direction_swap_is_symmetric() {
     }
 
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let forward = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"))
+            .remove(0);
         let swapped = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_v, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_v, &dir_u)])
+            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -4945,15 +4926,14 @@ fn w_only_row_primary_fourth_direction_swap_is_symmetric() {
     }
 
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let forward = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_u, &dir_v)])
+            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"))
+            .remove(0);
         let swapped = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_v, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir_v, &dir_u)])
+            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -4984,21 +4964,22 @@ fn h_only_row_primary_higher_order_direction_sign_rules_hold() {
     let neg_dir = dir.mapv(|value| -value);
 
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"))
+            .remove(0);
         let third_neg = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&neg_dir))
+            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir, &dir)])
+            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"))
+            .remove(0);
         let fourth_neg = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &neg_dir, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: doubly-negated fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&neg_dir, &neg_dir)])
+            .unwrap_or_else(|e| panic!("row {row}: doubly-negated fourth contraction failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -5033,21 +5014,22 @@ fn w_only_row_primary_higher_order_direction_sign_rules_hold() {
     let neg_dir = dir.mapv(|value| -value);
 
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"))
+            .remove(0);
         let third_neg = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&neg_dir))
+            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"))
+            .remove(0);
         let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&dir, &dir)])
+            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"))
+            .remove(0);
         let fourth_neg = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &neg_dir, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: doubly-negated fourth contraction failed: {e}"));
+            .row_fourths(row, &block_states, &cache, &[(&neg_dir, &neg_dir)])
+            .unwrap_or_else(|e| panic!("row {row}: doubly-negated fourth contraction failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -5305,18 +5287,18 @@ fn dual_flex_row_primary_third_direction_is_linear() {
 
     let dir_sum = &dir_u + &dir_v;
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third_u = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"))
+            .remove(0);
         let third_v = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_v))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"))
+            .remove(0);
         let third_sum = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_sum)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_sum))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -5356,18 +5338,18 @@ fn h_only_row_primary_third_direction_is_linear() {
 
     let dir_sum = &dir_u + &dir_v;
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third_u = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"))
+            .remove(0);
         let third_v = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_v))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"))
+            .remove(0);
         let third_sum = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_sum)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_sum))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
@@ -5407,18 +5389,18 @@ fn w_only_row_primary_third_direction_is_linear() {
 
     let dir_sum = &dir_u + &dir_v;
     for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
         let third_u = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_u))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"))
+            .remove(0);
         let third_v = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_v))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"))
+            .remove(0);
         let third_sum = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_sum)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"));
+            .row_thirds(row, &block_states, &cache, std::slice::from_ref(&dir_sum))
+            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"))
+            .remove(0);
 
         for i in 0..total {
             for j in 0..total {
