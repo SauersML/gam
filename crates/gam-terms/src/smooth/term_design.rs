@@ -1878,11 +1878,11 @@ fn penalties_in_collection_chart(
     }
     let candidates =
         penalty_candidates_under_collection_gauge(active_penalties, coefficient_gauge, term_name)?;
-    // A gauge rebuilt a B-spline ridge in the collection chart; charge it as the
-    // frozen replay of this chart does, so fit and rebuild agree.
+    // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
+    // and the frozen replay builds it there; so does the fit.
     let candidates = match bspline_null_ridge {
         Some(spec) if coefficient_gauge.is_some() => {
-            crate::basis::charge_placed_bspline_null_ridge_along_mean_slope(
+            crate::basis::with_placed_curve_ridge(
                 candidates,
                 spec,
                 placed_metadata,

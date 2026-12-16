@@ -26,7 +26,7 @@
 //!       by the single scalar `c^(1-2m)` under `x ↦ c·x`, so its null space
 //!       `{1, x}` and its Frobenius-normalized shape are exactly invariant.
 //!   (b) #1365 (`a14a76d87`): the single 1-D bending penalty is now
-//!       Frobenius-normalized in `bspline_penalty_candidates`
+//!       Frobenius-normalized in `CurvePenalties::in_chart`
 //!       (`src/terms/basis/bspline_build.rs`), recording the norm in
 //!       `normalization_scale`, so `λ` multiplies a unit-Frobenius block exactly
 //!       the way cr / duchon / tensor already do.
