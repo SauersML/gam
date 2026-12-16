@@ -74,6 +74,11 @@ pub trait HessianFactorization: Send + Sync {
             .and_then(InvertedSpan::from_dense_spectral)
     }
 
+    /// The directions this backend's `solve` leaves out because it cannot resolve their curvature.
+    fn unresolved_tangent(&self) -> Option<&UnresolvedTangent> {
+        None
+    }
+
     /// Assemble the raw dense Hessian represented by this backend for
     /// active-constraint tangent projection.
     ///

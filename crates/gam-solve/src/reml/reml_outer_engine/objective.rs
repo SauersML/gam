@@ -479,6 +479,15 @@ pub(crate) fn reml_laml_evaluate(
         }
         inner_mode_fold = Some(fold);
     }
+    if let Some(unresolved) = mode_kernel.unresolved_tangent() {
+        let scores =
+            PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
+        let mut pulls = scores.iter().chain(solution.ext_coords.iter().map(|coord| &coord.g));
+        if let Some(fold) = pulls.find_map(|pull| unresolved.exposed_by(pull)) {
+            log::debug!("[inner-mode fold] the mode moves along an unresolved direction: {fold}");
+            return Err(RemlLamlError::InnerModeFold(fold));
+        }
+    }
     // #2954: the factor `log|H_β|` is read from, for the certificate's band on
     // the criterion's value. Where a kernel replaces the operator's determinant,
     // the operator's bound is not the criterion's (`determinant_forward_error`).

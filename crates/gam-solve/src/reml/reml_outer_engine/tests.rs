@@ -8306,6 +8306,12 @@ fn stiffness_normal_to_the_face_leaves_a_tangent_zero_unresolved() {
             null_response.iter().all(|value| value.abs() < 1e-5),
             "seed {seed}: the unresolved direction answered with {null_response:?}"
         );
+        let unresolved = response.unresolved_tangent().expect("one direction is left out");
+        assert!(unresolved.exposed_by(&hessian.dot(&v)).is_none(), "seed {seed}");
+        let fold = unresolved
+            .exposed_by(&rotation.column(1).to_owned())
+            .expect("a right-hand side along the unresolved direction");
+        assert!(!fold.is_valid(), "seed {seed}: {fold}");
     }
 }
 
@@ -8471,6 +8477,34 @@ pub(crate) fn a_curvature_that_does_not_move_never_refuses_above_its_rounding_ba
             panic!("curvature {weakest:e}: a quadratic objective is not a fold, got {error}")
         });
         assert!(result.cost.is_finite(), "curvature {weakest:e}: cost {}", result.cost);
+    }
+}
+
+/// A face direction without resolved curvature is left out of the mode response while the
+/// penalty does not pull along it. When it does, the mode moves there at a rate nothing resolves,
+/// so the value and the gradient are refused instead of being published without that motion.
+#[test]
+fn a_penalty_pulling_along_an_unresolved_face_direction_is_refused() {
+    let evaluate = |penalty_root: Array2<f64>, mode: EvalMode| {
+        let mut solution = fold_fixture_solution([5.0, 1.0], Box::new(ModeResponseLinearDrift));
+        solution.hessian_op = Arc::new(
+            DenseSpectralOperator::from_symmetric(&Array2::from_diag(&array![5.0, 0.0]))
+                .expect("the smoothed spectrum accepts a zero"),
+        );
+        solution.penalty_coords = vec![PenaltyCoordinate::from_dense_root(penalty_root)];
+        solution.active_constraints = Some(Arc::new(ActiveLinearConstraintBlock {
+            a: array![[1.0, 0.0]],
+        }));
+        reml_laml_evaluate(&solution, &[0.0], mode, None)
+    };
+    for mode in [EvalMode::ValueOnly, EvalMode::ValueAndGradient] {
+        if let Err(error) = evaluate(array![[1.0, 0.0]], mode) {
+            panic!("{mode:?}: the penalty is flat along the unresolved direction, got {error}");
+        }
+        let refusal = evaluate(array![[1.0, 0.0], [0.0, 1.0]], mode)
+            .err()
+            .expect("the penalty pulls along the unresolved direction");
+        assert!(matches!(refusal, RemlLamlError::InnerModeFold(_)), "{mode:?}: {refusal}");
     }
 }
 

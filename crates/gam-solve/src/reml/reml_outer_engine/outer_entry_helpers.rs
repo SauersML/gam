@@ -1498,6 +1498,26 @@ pub(crate) fn assemble_h_raw_dense(op: &DenseSpectralOperator) -> Array2<f64> {
 pub(crate) struct FaceModeResponse {
     dimension: usize,
     span: InvertedSpan,
+    unresolved: Option<UnresolvedTangent>,
+}
+
+/// The tangent directions whose curvature is not resolved from zero, which a mode response leaves
+/// out. That is exact while no right-hand side reaches along them: the direction is then flat for
+/// the whole objective. Otherwise the mode moves there at a rate nothing resolves.
+pub struct UnresolvedTangent {
+    basis: Array2<f64>,
+    /// The sine of the angle rounding can turn `basis` by.
+    angle: f64,
+    fold: InnerModeFold,
+}
+
+impl UnresolvedTangent {
+    /// The fold `rhs` exposes by reaching along an unresolved direction further than rounding
+    /// turns that direction.
+    pub(crate) fn exposed_by(&self, rhs: &Array1<f64>) -> Option<InnerModeFold> {
+        let along = self.basis.t().dot(rhs);
+        (along.dot(&along).sqrt() > self.angle * rhs.dot(rhs).sqrt()).then(|| self.fold.clone())
+    }
 }
 
 impl FaceModeResponse {
@@ -1508,15 +1528,17 @@ impl FaceModeResponse {
                 basis: Array2::zeros((dimension, 0)),
                 eigenvalues: Vec::new(),
             },
+            unresolved: None,
         }
     }
 
     /// The exact inverse of `m_true` on the tangent `z`.
     ///
     /// A tangent eigenvalue inside the rounding band of `ZᵀMZ` is not resolved and prices no
-    /// response, as on the unconstrained route (#2901 V22). One resolved below zero says the mode
-    /// is a saddle of the face, so the trial point is refused as a fold. Reading either through a
-    /// smoothing floor `r_ε(σ) > 0` would report it as a resolved soft curvature instead.
+    /// response; the evaluator refuses a right-hand side that reaches along it
+    /// ([`UnresolvedTangent`]). One resolved below zero says the mode is a saddle of the face, so
+    /// the trial point is refused as a fold. Reading either through a smoothing floor
+    /// `r_ε(σ) > 0` would report it as a resolved soft curvature instead.
     pub(crate) fn on_tangent(
         z: &Array2<f64>,
         m_true: &Array2<f64>,
@@ -1537,23 +1559,36 @@ impl FaceModeResponse {
         let norm = m_true.iter().fold(0.0_f64, |norm, &entry| norm.hypot(entry));
         let band = z.nrows() as f64 * f64::EPSILON * norm;
         let basis = z.dot(&vectors);
-        if eigenvalues.iter().any(|&sigma| sigma < -band) {
-            let span = InvertedSpan { basis, eigenvalues };
-            return Err(RemlLamlError::InnerModeFold(grade_inner_mode_fold(
-                &span,
-                curvature_scale,
-                None,
-            )?));
-        }
-        let kept: Vec<usize> = (0..eigenvalues.len())
-            .filter(|&j| eigenvalues[j] > band)
-            .collect();
+        let select = |indices: &[usize]| InvertedSpan {
+            basis: basis.select(ndarray::Axis(1), indices),
+            eigenvalues: indices.iter().map(|&j| eigenvalues[j]).collect(),
+        };
+        let (kept, dropped): (Vec<usize>, Vec<usize>) =
+            (0..eigenvalues.len()).partition(|&j| eigenvalues[j] > band);
+        let span = select(&kept);
+        let unresolved = if dropped.is_empty() {
+            None
+        } else {
+            let dropped = select(&dropped);
+            let mut fold = grade_inner_mode_fold(&dropped, curvature_scale, None)?;
+            fold.rounding_band = band / curvature_scale;
+            if dropped.eigenvalues.iter().any(|&sigma| sigma < -band) {
+                return Err(RemlLamlError::InnerModeFold(fold));
+            }
+            // A perturbation of norm `band` turns the null space by at most `band/gap`
+            // (Davis–Kahan). With nothing resolved beside it, the null space is the tangent.
+            let gap = span.eigenvalues.iter().copied().reduce(f64::min);
+            let angle = gap.map_or(z.nrows() as f64 * f64::EPSILON, |gap| band / gap);
+            Some(UnresolvedTangent {
+                basis: dropped.basis,
+                angle,
+                fold,
+            })
+        };
         Ok(Self {
             dimension: z.nrows(),
-            span: InvertedSpan {
-                basis: basis.select(ndarray::Axis(1), &kept),
-                eigenvalues: kept.iter().map(|&j| eigenvalues[j]).collect(),
-            },
+            span,
+            unresolved,
         })
     }
 }
@@ -1561,6 +1596,10 @@ impl FaceModeResponse {
 impl HessianFactorization for FaceModeResponse {
     fn inverted_span(&self) -> Option<InvertedSpan> {
         (!self.span.eigenvalues.is_empty()).then(|| self.span.clone())
+    }
+
+    fn unresolved_tangent(&self) -> Option<&UnresolvedTangent> {
+        self.unresolved.as_ref()
     }
 
     fn logdet(&self) -> f64 {
