@@ -1353,9 +1353,6 @@ impl PredictModelClass {
 pub struct SavedLinkWiggleRuntime {
     pub knots: Vec<f64>,
     pub degree: usize,
-    /// Canonical penalty metadata is mandatory for standard fitted
-    /// link-wiggles, whose posterior sampler consumes it. Other model classes
-    /// do not expose the standard joint-wiggle sampling target.
     pub beta: Vec<f64>,
     /// Frozen-index mean-coordinate shift `s` (#2141). When present the predict
     /// layer evaluates the warp basis at the frozen index
