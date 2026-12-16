@@ -1,17 +1,18 @@
 #![cfg(test)]
-//! #2992: the latent-survival family forms its Jeffreys axis derivatives in the drift basis.
+//! #2992: both latent families form their Jeffreys axis derivatives in the drift basis.
 //!
-//! The outer Jeffreys drift reads `{D[e_a]}` only as rows `vec(sym(Uᵀ D[e_a] U))`. The family
+//! The outer Jeffreys drift reads `{D[e_a]}` only as rows `vec(sym(Uᵀ D[e_a] U))`. A family
 //! forms them from each row's primary lifts in one row pass. They must be the dense all-axes
 //! derivatives rotated by `jeffreys_rotated_axis_rows`, for the first, second and third
-//! information derivatives, at a full-width basis and a narrower non-orthogonal one, with σ
-//! estimated and fixed.
+//! information derivatives, at a full-width basis and a narrower non-orthogonal one, for the
+//! survival family with σ estimated and fixed and for the binary family.
 //!
 //! Both routes sum the same per-row terms `(X_i)_{γa} (Y_iᵀ F_{i,γ} Y_i)_{st}` in different
 //! orders, so they agree to the rounding of those sums: `2γ_N` of the sum of the terms'
 //! magnitudes, with `N` the number of rounded operations along the longer route. The magnitude
 //! is formed here from the same kernels with every factor replaced by its absolute value.
 
+use super::jeffreys_rotated::LatentRotatedJeffreys;
 use super::*;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::{Array1, Array2, array, s};
@@ -55,25 +56,47 @@ fn stress_survival_family(n: usize, estimate_sigma: bool) -> LatentSurvivalFamil
     }
 }
 
-fn survival_states(family: &LatentSurvivalFamily, joint_beta: &Array1<f64>) -> Vec<ParameterBlockState> {
+fn stress_binary_family(n: usize) -> LatentBinaryFamily {
+    let survival = stress_survival_family(n, false);
+    // A row's exit mass must exceed its entry mass; the time coefficients are positive.
+    let gap = Array2::from_shape_fn((n, 4), |(i, j)| 0.15 + 0.02 * ((2 * i + j) % 10) as f64);
+    LatentBinaryFamily {
+        event_target: survival.event_target,
+        weights: survival.weights,
+        latent_sd: 0.42,
+        hazard_loading: survival.hazard_loading,
+        unloaded_mass_entry: survival.unloaded_mass_entry,
+        unloaded_mass_exit: survival.unloaded_mass_exit,
+        x_time_exit: &survival.x_time_entry + &gap,
+        x_time_entry: survival.x_time_entry,
+        x_mean: survival.x_mean,
+        time_linear_constraints: None,
+        quadctx: survival.quadctx,
+        baseline_theta_rows: None,
+        jeffreys_armed: true,
+    }
+}
+
+fn states_at<F: LatentWindowFamily>(family: &F, joint_beta: &Array1<f64>) -> Vec<ParameterBlockState> {
     let slices = family.joint_slices();
-    let n = family.event_target.len();
+    let n = family.likelihood_weights().len();
     let beta_time = joint_beta.slice(s![slices.time.clone()]).to_owned();
     let beta_mean = joint_beta.slice(s![slices.mean.clone()]).to_owned();
+    // The time block's eta stacks the entry, exit and exit-derivative channels.
     let mut eta_time = Array1::<f64>::zeros(3 * n);
-    eta_time.slice_mut(s![0..n]).assign(&family.x_time_entry.dot(&beta_time));
-    eta_time.slice_mut(s![n..2 * n]).assign(&family.x_time_exit.dot(&beta_time));
-    eta_time
-        .slice_mut(s![2 * n..3 * n])
-        .assign(&family.x_time_derivative_exit.dot(&beta_time));
+    for channel in 0..F::MOVING_TIMES.min(3) {
+        eta_time
+            .slice_mut(s![channel * n..(channel + 1) * n])
+            .assign(&family.time_design(channel).dot(&beta_time));
+    }
     let mut states = vec![
         ParameterBlockState {
             beta: beta_time,
             eta: eta_time,
         },
         ParameterBlockState {
-            beta: beta_mean.clone(),
-            eta: family.x_mean.dot(&beta_mean),
+            eta: family.mean_design().dot(&beta_mean),
+            beta: beta_mean,
         },
     ];
     if let Some(log_sigma) = slices.log_sigma {
@@ -88,42 +111,27 @@ fn survival_states(family: &LatentSurvivalFamily, joint_beta: &Array1<f64>) -> V
 
 /// The sum over rows and primaries of `|w_i| |(X_i)_{γa}| (|Y_i|ᵀ |F_{i,γ}| |Y_i|)_{st}`, with
 /// `|Y_i| = |X_i| |U|`: a bound on the magnitude of every term either route sums.
-fn absolute_axis_rows(
-    family: &LatentSurvivalFamily,
+fn absolute_axis_rows<F: LatentWindowFamily>(
+    family: &F,
     states: &[ParameterBlockState],
     basis: &Array2<f64>,
-    lift: &dyn Fn(usize, &LatentSurvivalRow, LatentSurvivalPrimaryPoint, &Array1<f64>) -> Array2<f64>,
+    lift: &dyn Fn(usize, &LatentRowKernel<'_>, &Array1<f64>) -> Array2<f64>,
 ) -> Array2<f64> {
-    let (q_entry, q_exit, qdot_exit, mu) = family.split_time_eta(states).expect("time eta");
-    let q_right = family.time_q_right(states).expect("right time eta");
-    let sigma = family.latent_sd(states).expect("latent sd");
     let slices = family.joint_slices();
+    let kernel_at = family.row_kernels(states).expect("row kernels");
     let (p, r) = basis.dim();
     let absolute_basis = basis.mapv(f64::abs);
     let mut magnitude = Array2::<f64>::zeros((p, r * r));
-    for row_idx in 0..family.event_target.len() {
-        let weight = family.weights[row_idx].abs();
+    for (row_idx, weight) in family.likelihood_weights().iter().enumerate() {
         let jacobian = family.row_primary_jacobian(row_idx, &slices).expect("primary jacobian");
         let absolute_jacobian = jacobian.mapv(f64::abs);
         let projected = absolute_jacobian.dot(&absolute_basis);
-        let row = family
-            .build_row_at(row_idx, q_entry[row_idx], q_exit[row_idx], qdot_exit[row_idx], q_right[row_idx])
-            .expect("latent survival row");
-        let point = LatentSurvivalPrimaryPoint {
-            q_entry: q_entry[row_idx],
-            q_exit: q_exit[row_idx],
-            qdot_exit: qdot_exit[row_idx],
-            q_right: q_right[row_idx],
-            mu: mu[row_idx],
-            sigma,
-        };
+        let row_kernel = kernel_at(row_idx).expect("row kernel");
         for gamma in 0..LATENT_SURVIVAL_PRIMARY_DIM {
             if jacobian.row(gamma).iter().all(|&value| value == 0.0) {
                 continue;
             }
-            let mut seed = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-            seed[gamma] = 1.0;
-            let kernel = lift(row_idx, &row, point, &seed).mapv(f64::abs) * weight;
+            let kernel = lift(row_idx, &row_kernel, &primary_axis(gamma)).mapv(f64::abs) * weight.abs();
             let reduced = projected.t().dot(&kernel).dot(&projected);
             for axis in 0..p {
                 let loading = absolute_jacobian[[gamma, axis]];
@@ -192,108 +200,115 @@ fn beta_and_directions(estimate_sigma: bool) -> (Array1<f64>, [Array1<f64>; 3]) 
 
 /// Rounded operations along the longer route for one entry: every row's primary congruences
 /// and the dense route's rotation.
-fn operation_count(family: &LatentSurvivalFamily, p: usize) -> usize {
-    family.event_target.len() * LATENT_SURVIVAL_PRIMARY_DIM.pow(3) + 2 * p * p
+fn operation_count<F: LatentWindowFamily>(family: &F, p: usize) -> usize {
+    family.likelihood_weights().len() * LATENT_SURVIVAL_PRIMARY_DIM.pow(3) + 2 * p * p
 }
 
-#[test]
-fn latent_survival_rotated_first_information_rows_are_the_dense_axes_rotated_2992() {
-    for estimate_sigma in [true, false] {
-        let family = stress_survival_family(24, estimate_sigma);
-        assert!(
-            family.jeffreys_rotated_first_derivative().is_some(),
-            "#2992: the latent survival family forms its rotated first information rows"
-        );
-        let (beta, _) = beta_and_directions(estimate_sigma);
-        let states = survival_states(&family, &beta);
-        let p = beta.len();
-        let dense = family
-            .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&states)
-            .expect("dense first information axes");
-        let magnitude_lift = |_: usize, row: &LatentSurvivalRow, point, seed: &Array1<f64>| {
-            latent_survival_row_primary_third_contracted(&family.quadctx, row, point, seed, estimate_sigma)
-                .expect("third contracted")
-        };
-        for basis in bases(p) {
-            let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
-                .expect("rotated dense axes");
-            let rotated = family
-                .first_directional_rotated_axis_rows(&states, basis.view())
-                .expect("rotated first rows");
-            let magnitude = absolute_axis_rows(&family, &states, &basis, &magnitude_lift);
-            assert_rotated_rows_match(
-                &format!("#2992 rotated dH (sigma estimated {estimate_sigma}, width {})", basis.ncols()),
-                &rotated,
-                &reference,
-                &magnitude,
-                operation_count(&family, p),
-            );
+/// Runs `$check(label, family, β, directions)` on the three families.
+macro_rules! on_every_family {
+    ($check:ident) => {
+        for estimate_sigma in [true, false] {
+            let (beta, directions) = beta_and_directions(estimate_sigma);
+            let family = stress_survival_family(24, estimate_sigma);
+            $check(&format!("survival, sigma estimated {estimate_sigma}"), &family, &beta, &directions);
         }
+        let (beta, directions) = beta_and_directions(false);
+        $check("binary", &stress_binary_family(24), &beta, &directions);
+    };
+}
+
+fn assert_first_rows<F: LatentWindowFamily + CustomFamily>(
+    label: &str,
+    family: &F,
+    beta: &Array1<f64>,
+    _: &[Array1<f64>; 3],
+) {
+    assert!(
+        family.jeffreys_rotated_first_derivative().is_some(),
+        "#2992 {label}: the family forms its rotated first information rows"
+    );
+    let states = states_at(family, beta);
+    let p = beta.len();
+    let dense = family
+        .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&states)
+        .expect("dense first information axes");
+    for basis in bases(p) {
+        let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
+            .expect("rotated dense axes");
+        let rotated = family
+            .first_directional_rotated_axis_rows(&states, basis.view())
+            .expect("rotated first rows");
+        let magnitude = absolute_axis_rows(family, &states, &basis, &|_, kernel, seed| {
+            kernel.third(seed).expect("third contracted")
+        });
+        assert_rotated_rows_match(
+            &format!("#2992 rotated dH ({label}, width {})", basis.ncols()),
+            &rotated,
+            &reference,
+            &magnitude,
+            operation_count(family, p),
+        );
     }
 }
 
 #[test]
-fn latent_survival_rotated_second_information_rows_are_each_directions_dense_axes_rotated_2992() {
-    for estimate_sigma in [true, false] {
-        let family = stress_survival_family(24, estimate_sigma);
-        let (beta, directions) = beta_and_directions(estimate_sigma);
-        let states = survival_states(&family, &beta);
-        let p = beta.len();
-        for basis in bases(p) {
-            let batch = family
-                .second_directional_rotated_axis_rows_each(&states, &directions, basis.view())
-                .expect("rotated second rows for the batch");
-            assert_eq!(batch.len(), directions.len(), "one set of rows per direction");
-            let slices = family.joint_slices();
-            for (index, direction) in directions.iter().enumerate() {
-                // The dense axes from the same per-primary lifts, closed by the production
-                // all-axes reduction: the terms the rotated rows sum, in the dense route's order.
-                let fourth_lift = |row_idx: usize, row: &LatentSurvivalRow, point, seed: &Array1<f64>| {
-                    let primary = family.row_primary_direction_from_flat(row_idx, &slices, direction);
-                    latent_survival_row_primary_fourth_contracted(&family.quadctx, row, point, &primary, seed, estimate_sigma)
-                };
-                let dense = family
-                    .joint_hessian_axes_from_primary_lifts(&states, "contracted fourth", |row_idx, kernel, seed| {
-                        fourth_lift(row_idx, &kernel.row, kernel.point, seed).map_err(String::from)
-                    })
-                    .expect("dense second information axes");
-                let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
-                    .expect("rotated dense axes");
-                let magnitude = absolute_axis_rows(&family, &states, &basis, &|row_idx, row, point, seed| {
-                    fourth_lift(row_idx, row, point, seed).expect("fourth contracted")
-                });
-                let direct: Vec<Array2<f64>> = (0..p)
-                    .map(|axis| {
-                        let mut unit = Array1::<f64>::zeros(p);
-                        unit[axis] = 1.0;
-                        family
-                            .exact_newton_joint_hessian_second_directional_derivative_dense(&states, direction, &unit)
-                            .expect("dense second information axis")
-                    })
-                    .collect();
-                let direct = gam_problem::custom_family::jeffreys_rotated_axis_rows(&direct, basis.view()).expect("rotated direct axes");
-                // The trait default's route, one row pass per axis with the axis as the kernel's
-                // second seed: the per-direction oracle the Jeffreys drift read before (#2992).
+fn latent_rotated_first_information_rows_are_the_dense_axes_rotated_2992() {
+    on_every_family!(assert_first_rows);
+}
+
+fn assert_second_rows<F: LatentWindowFamily>(
+    label: &str,
+    family: &F,
+    beta: &Array1<f64>,
+    directions: &[Array1<f64>; 3],
+) {
+    let states = states_at(family, beta);
+    let p = beta.len();
+    let slices = family.joint_slices();
+    for basis in bases(p) {
+        let batch = family
+            .second_directional_rotated_axis_rows_each(&states, directions, basis.view())
+            .expect("rotated second rows for the batch");
+        assert_eq!(batch.len(), directions.len(), "one set of rows per direction");
+        for (index, direction) in directions.iter().enumerate() {
+            // The dense axes from the same per-primary lifts, closed by the production
+            // all-axes reduction: the terms the rotated rows sum, in the dense route's order.
+            let fourth_lift = |row_idx: usize, kernel: &LatentRowKernel<'_>, seed: &Array1<f64>| {
+                kernel.fourth(&family.row_primary_direction_from_flat(row_idx, &slices, direction), seed)
+            };
+            let dense = family
+                .joint_hessian_axes_from_primary_lifts(&states, "contracted fourth", |row_idx, kernel, seed| {
+                    fourth_lift(row_idx, kernel, seed).map_err(String::from)
+                })
+                .expect("dense second information axes");
+            let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
+                .expect("rotated dense axes");
+            let magnitude = absolute_axis_rows(family, &states, &basis, &|row_idx, kernel, seed| {
+                fourth_lift(row_idx, kernel, seed).expect("fourth contracted")
+            });
+            // The trait default's route, one row pass per axis with the axis as the kernel's
+            // second seed: the per-direction oracle of the Jeffreys drift.
+            let direct: Vec<Array2<f64>> = (0..p)
+                .map(|axis| {
+                    let mut unit = Array1::<f64>::zeros(p);
+                    unit[axis] = 1.0;
+                    family
+                        .exact_newton_joint_hessian_second_directional_derivative_dense(&states, direction, &unit)
+                        .expect("dense second information axis")
+                })
+                .collect();
+            let direct = gam_problem::custom_family::jeffreys_rotated_axis_rows(&direct, basis.view())
+                .expect("rotated direct axes");
+            for (route, expected) in [("per-axis default", &direct), ("primary lifts", &reference)] {
                 assert_rotated_rows_match(
                     &format!(
-                        "#2992 rotated d2H direction {index} against the per-axis default (sigma estimated \
-                         {estimate_sigma}, width {})",
+                        "#2992 rotated d2H direction {index} against the {route} ({label}, width {})",
                         basis.ncols()
                     ),
                     &batch[index],
-                    &direct,
+                    expected,
                     &magnitude,
-                    operation_count(&family, p),
-                );
-                assert_rotated_rows_match(
-                    &format!(
-                        "#2992 rotated d2H direction {index} (sigma estimated {estimate_sigma}, width {})",
-                        basis.ncols()
-                    ),
-                    &batch[index],
-                    &reference,
-                    &magnitude,
-                    operation_count(&family, p),
+                    operation_count(family, p),
                 );
             }
         }
@@ -301,43 +316,44 @@ fn latent_survival_rotated_second_information_rows_are_each_directions_dense_axe
 }
 
 #[test]
-fn latent_survival_rotated_third_information_rows_are_the_dense_axes_rotated_2992() {
-    for estimate_sigma in [true, false] {
-        let family = stress_survival_family(24, estimate_sigma);
-        let (beta, [direction_u, direction_v, _]) = beta_and_directions(estimate_sigma);
-        let states = survival_states(&family, &beta);
-        let p = beta.len();
-        let dense = family
-            .exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(&states, &direction_u, &direction_v)
-            .expect("dense third information axes");
-        let slices = family.joint_slices();
-        for basis in bases(p) {
-            let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
-                .expect("rotated dense axes");
-            let rotated = family
-                .third_directional_rotated_axis_rows(&states, &direction_u, &direction_v, basis.view())
-                .expect("rotated third rows");
-            let magnitude = absolute_axis_rows(&family, &states, &basis, &|row_idx, row, point, seed| {
-                let u = family.row_primary_direction_from_flat(row_idx, &slices, &direction_u);
-                let v = family.row_primary_direction_from_flat(row_idx, &slices, &direction_v);
-                latent_survival_row_primary_fifth_contracted(
-                    &family.quadctx,
-                    row,
-                    point,
-                    &u,
-                    &v,
-                    seed,
-                    estimate_sigma,
-                )
-                .expect("fifth contracted")
-            });
-            assert_rotated_rows_match(
-                &format!("#2992 rotated d3H (sigma estimated {estimate_sigma}, width {})", basis.ncols()),
-                &rotated,
-                &reference,
-                &magnitude,
-                operation_count(&family, p),
-            );
-        }
+fn latent_rotated_second_information_rows_are_each_directions_dense_axes_rotated_2992() {
+    on_every_family!(assert_second_rows);
+}
+
+fn assert_third_rows<F: LatentWindowFamily>(
+    label: &str,
+    family: &F,
+    beta: &Array1<f64>,
+    [direction_u, direction_v, _]: &[Array1<f64>; 3],
+) {
+    let states = states_at(family, beta);
+    let p = beta.len();
+    let dense = family
+        .exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(&states, direction_u, direction_v)
+        .expect("dense third information axes");
+    let slices = family.joint_slices();
+    for basis in bases(p) {
+        let reference = gam_problem::custom_family::jeffreys_rotated_axis_rows(&dense, basis.view())
+            .expect("rotated dense axes");
+        let rotated = family
+            .third_directional_rotated_axis_rows(&states, direction_u, direction_v, basis.view())
+            .expect("rotated third rows");
+        let magnitude = absolute_axis_rows(family, &states, &basis, &|row_idx, kernel, seed| {
+            let u = family.row_primary_direction_from_flat(row_idx, &slices, direction_u);
+            let v = family.row_primary_direction_from_flat(row_idx, &slices, direction_v);
+            kernel.fifth(&u, &v, seed).expect("fifth contracted")
+        });
+        assert_rotated_rows_match(
+            &format!("#2992 rotated d3H ({label}, width {})", basis.ncols()),
+            &rotated,
+            &reference,
+            &magnitude,
+            operation_count(family, p),
+        );
     }
+}
+
+#[test]
+fn latent_rotated_third_information_rows_are_the_dense_axes_rotated_2992() {
+    on_every_family!(assert_third_rows);
 }
