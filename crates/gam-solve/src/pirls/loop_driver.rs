@@ -442,7 +442,7 @@ pub(crate) fn exact_lambdas_from_rho(rho: LogSmoothingParamsView<'_>) -> Array1<
 }
 
 pub(super) fn default_beta_guess_external(
-    p: usize,
+    x: &DesignMatrix,
     response: &ResponseFamily,
     link_function: LinkFunction,
     y: ArrayView1<f64>,
@@ -450,7 +450,7 @@ pub(super) fn default_beta_guess_external(
     mixture_link_state: Option<&MixtureLinkState>,
     sas_link_state: Option<&SasLinkState>,
 ) -> Array1<f64> {
-    let mut beta = Array1::<f64>::zeros(p);
+    let mut beta = Array1::<f64>::zeros(x.ncols());
     let intercept_col = 0usize;
     match link_function {
         LinkFunction::Logit
@@ -626,6 +626,19 @@ pub(super) fn default_beta_guess_external(
             }
         }
     }
+    // So far this is a constant linear predictor, the coefficient of an intercept. In a model
+    // without one, column 0 is a covariate and gets the coefficient that comes closest to that
+    // constant. For a column of ones the factor is exactly one.
+    if beta[intercept_col] != 0.0 {
+        let mut unit = Array1::<f64>::zeros(x.ncols());
+        unit[intercept_col] = 1.0;
+        let (mut sum, mut squares) = (0.0, 0.0);
+        for (&value, &weight) in x.matrixvectormultiply(&unit).iter().zip(priorweights.iter()) {
+            sum += weight * value;
+            squares += weight * value * value;
+        }
+        beta[intercept_col] *= if squares > 0.0 { sum / squares } else { 0.0 };
+    }
     beta
 }
 
@@ -646,7 +659,7 @@ pub(crate) fn start_working_weights(
     config: &PirlsConfig,
 ) -> Result<Array1<f64>, EstimationError> {
     let beta = default_beta_guess_external(
-        x.ncols(),
+        x,
         &config.likelihood.spec.response,
         config.link_function(),
         y,
@@ -1672,7 +1685,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         .map(|beta| beta.to_owned())
         .unwrap_or_else(|| {
             Coefficients::new(default_beta_guess_external(
-                penalty.p,
+                &x_original,
                 &config.likelihood.spec.response,
                 link_function,
                 y,

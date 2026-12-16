@@ -1154,10 +1154,16 @@ mod tests {
 
     #[test]
     pub(crate) fn default_beta_guess_logit_uses_log_odds_prevalence() {
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
+            [1.0, 5.0, 0.0],
+            [1.0, 6.0, 1.0],
+            [1.0, 7.0, 0.0],
+            [1.0, 8.0, 1.0]
+        ]));
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            default_beta_guess_external(3, &ResponseFamily::Binomial, LinkFunction::Logit, y.view(), w.view(), None, None);
+            default_beta_guess_external(&design, &ResponseFamily::Binomial, LinkFunction::Logit, y.view(), w.view(), None, None);
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let expected = (prevalence / (1.0 - prevalence)).ln();
         assert!((beta[0] - expected).abs() < 1e-12);
@@ -1167,10 +1173,16 @@ mod tests {
 
     #[test]
     pub(crate) fn default_beta_guess_probit_uses_standard_normal_quantile() {
+        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
+            [1.0, 5.0, 0.0],
+            [1.0, 6.0, 1.0],
+            [1.0, 7.0, 0.0],
+            [1.0, 8.0, 1.0]
+        ]));
         let y = array![0.0, 1.0, 1.0, 1.0];
         let w = Array1::ones(4);
         let beta =
-            default_beta_guess_external(3, &ResponseFamily::Binomial, LinkFunction::Probit, y.view(), w.view(), None, None);
+            default_beta_guess_external(&design, &ResponseFamily::Binomial, LinkFunction::Probit, y.view(), w.view(), None, None);
         let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
         let log_odds = (prevalence / (1.0 - prevalence)).ln();
         let expected =
