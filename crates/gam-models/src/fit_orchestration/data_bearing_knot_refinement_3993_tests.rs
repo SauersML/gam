@@ -156,10 +156,16 @@ fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f
 
 #[test]
 fn default_smooth_resolves_the_bulk_behind_an_outlier_3993() {
+    // The first basis has no knot in the bulk, so its best smoothing parameter
+    // can sit at the edge of the range. Growth has to go on from there too.
+    (0..8).for_each(resolves_the_bulk);
+}
+
+fn resolves_the_bulk(seed: u64) {
     let n = 300usize;
     let sigma = 0.2f64;
-    let x = outlier_covariate(n, 0);
-    let mut rng = StdRng::seed_from_u64(39930);
+    let x = outlier_covariate(n, seed);
+    let mut rng = StdRng::seed_from_u64(39930 + seed);
     let noise = Normal::new(0.0, sigma).unwrap();
     let y: Vec<f64> = x
         .iter()
@@ -188,12 +194,12 @@ fn default_smooth_resolves_the_bulk_behind_an_outlier_3993() {
     let bound = rmse_quantile
         + sigma * ((edf_default / n as f64).sqrt() + (edf_quantile / n as f64).sqrt());
     eprintln!(
-        "#3993 outlier design: default rmse={rmse_default:.4} (edf {edf_default:.2}), \
+        "#3993 outlier design {seed}: default rmse={rmse_default:.4} (edf {edf_default:.2}), \
          quantile rmse={rmse_quantile:.4} (edf {edf_quantile:.2}), bound={bound:.4}"
     );
     assert!(
         rmse_default <= bound,
-        "default s(x) rmse {rmse_default:.4} exceeds the quantile fit's {rmse_quantile:.4} \
+        "set {seed}: default s(x) rmse {rmse_default:.4} exceeds the quantile fit's {rmse_quantile:.4} \
          plus the variance scale (bound {bound:.4})"
     );
 }
