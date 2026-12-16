@@ -70,8 +70,7 @@ use gam_problem::LatentRetractionRegistry;
 use gam_problem::riemannian_retraction::RetractionKind;
 use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::AnalyticPenaltyRegistry;
-use ndarray::s;
+
 static NEXT_LATENT_COORD_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_latent_coord_id() -> u64 {

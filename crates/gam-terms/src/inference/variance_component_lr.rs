@@ -28,8 +28,10 @@
 //! The directions are drawn from the alternative the statistic averages over and
 //! weighted by its density `g(ω) = Σ w|V|^(−1/2)(ωᵀV⁻¹ω)^(−r/2)`. `T` is that
 //! alternative's likelihood ratio, so the weights keep the relative error of the
-//! p-value at a few percent however small it is. When every `κ` is equal, `R²` and
-//! `g` are constant and the p-value is the exact `χ²` or `F` tail.
+//! p-value at a few percent however small it is. The mean of `1/g` is known to be
+//! one, and regressing on it takes out most of the error of a large p-value. When
+//! every `κ` is equal, `R²` and `g` are constant and the p-value is the exact `χ²`
+//! or `F` tail.
 
 use gam_linalg::utils::splitmix64;
 use gam_math::probability::{chi_square_sf, fisher_snedecor_sf, standard_normal_quantile};
@@ -39,9 +41,9 @@ use rayon::prelude::*;
 /// Points of the rule over `s`. The rule defines the statistic, whose law is
 /// exact for any finite mixture, so its order affects power only.
 const NODES: usize = 16;
-/// Directions per node: a relative standard error of the p-value near 2.5% for
-/// ten coordinates and 7% for a hundred.
-const DIRECTIONS: usize = 128;
+/// Directions per node: a relative standard error of the p-value near 2% for
+/// ten coordinates and 4% for a hundred, and below 1% near one.
+const DIRECTIONS: usize = 256;
 
 /// What the dispersion `u` is divided by was.
 #[derive(Clone, Copy)]
@@ -91,14 +93,16 @@ pub(crate) fn variance_component_p_value(kappa: &[f64], squares: &[f64], dispers
     }));
 
     let directions = if kappa.len() == 1 { 1 } else { DIRECTIONS };
-    let tails: Vec<f64> = nodes
+    // Per node: the means of `w/g` and `w·tail/g` over its directions, and their spread and
+    // covariance about those means.
+    let moments: Vec<[f64; 4]> = nodes
         .par_iter()
         .enumerate()
         .map(|(index, node)| {
             let mut state = index as u64;
             let mut direction = vec![0.0; kappa.len()];
             let mut lines = vec![Line { log_mass: 0.0, along: 0.0, across: 0.0 }; NODES];
-            let mut total = 0.0;
+            let mut samples = Vec::with_capacity(directions);
             for _ in 0..directions {
                 for (slot, precision) in direction.iter_mut().zip(&node.precision) {
                     *slot = standard_normal(&mut state).powi(2) / precision;
@@ -113,12 +117,21 @@ pub(crate) fn variance_component_p_value(kappa: &[f64], squares: &[f64], dispers
                 }
                 let log_density =
                     log_sum_exp(lines.iter().map(|line| line.log_mass - 0.5 * r * line.across.ln()));
-                total += ray_tail(&lines, observed, r, dispersion) / log_density.exp();
+                let share = node.weight / log_density.exp();
+                samples.push((share, share * ray_tail(&lines, observed, r, dispersion)));
             }
-            node.weight * total / directions as f64
+            let count = directions as f64;
+            let share = samples.iter().map(|sample| sample.0).sum::<f64>() / count;
+            let tail = samples.iter().map(|sample| sample.1).sum::<f64>() / count;
+            let variance = samples.iter().map(|sample| (sample.0 - share).powi(2)).sum();
+            let covariance = samples.iter().map(|sample| (sample.0 - share) * (sample.1 - tail)).sum();
+            [share, tail, variance, covariance]
         })
         .collect();
-    tails.iter().sum::<f64>().min(1.0)
+    let [share, tail, variance, covariance] =
+        [0, 1, 2, 3].map(|index| moments.iter().map(|node| node[index]).sum::<f64>());
+    let slope = if variance > 0.0 { covariance / variance } else { 0.0 };
+    (tail - slope * (share - 1.0)).clamp(0.0, 1.0)
 }
 
 /// One node on a ray: `along = ωᵀ(I − V⁻¹)ω` and `across = ωᵀV⁻¹ω`.
