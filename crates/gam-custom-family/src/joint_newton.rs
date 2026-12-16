@@ -1,10 +1,6 @@
-//! The joint (cross-block) Newton machinery: the joint-Hessian source
-//! (dense / matrix-free operator) and its symmetrized materialization, the
-//! drift-derivative closure factories (`build_joint_hessian_closures`),
-//! blockwise-logdet terms, the trust-region controller (dogleg / Cauchy /
-//! whitened spectral step), the joint PCG solver, and the KKT refusal
-//! diagnostics. Hosts the `whitened_spectrum` submodule and its trust-region
-//! subproblem tests.
+//! What the joint Newton solve and the outer derivatives share: the joint Hessian's source and its
+//! dense form, the curvature drifts, the trust-region steps and radius, the rounding bands of the
+//! objective, the conjugate-gradient forcing, and the coupled line-search and gradient loads.
 //!
 //! The block-diagonal trait-default assemblers (`exact_newton_joint_hessian_*`
 //! from exact blocks / working sets and the cross-block coupling probe) are

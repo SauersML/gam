@@ -1425,11 +1425,7 @@ pub trait CustomFamily {
             // A family that cannot answer has, by the same token, not overridden
             // it: that is a negative detection, not a failure. Propagating the
             // error made a best-effort probe fatal and charged the caller a
-            // replay it never asked for — measured by
-            // `owned_uncoupled_terminal_working_sets_materialize_exact_joint_hessian`,
-            // whose family errors on `evaluate` precisely to assert that the
-            // terminal path does not re-evaluate it, and which received that
-            // tripwire instead of the coupled-likelihood refusal it pins.
+            // replay it never asked for.
             //
             // The error text is not silently dropped: it is the reason the probe
             // came back negative, and the caller's own refusal (which names

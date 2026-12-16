@@ -1584,9 +1584,7 @@ pub(crate) fn build_subspace_kernel(
     u_s: &Array2<f64>,
 ) -> PenaltySubspaceTrace {
     // Compute H_proj = U_Sᵀ H U_S, then invert via eigendecomposition —
-    // exactly matching the production builder in
-    // `joint_penalty_subspace_trace_parts`
-    // (`src/families/custom_family.rs:13835`). Production uses the same
+    // exactly matching the production builders. Production uses the same
     // Moore-Penrose recipe: eigendecompose, threshold near-zero
     // eigenvalues, then build `Σ_i (1/σ_i) v_i v_iᵀ`. For our
     // well-conditioned `H_proj` (the small eigenvalue of H lives

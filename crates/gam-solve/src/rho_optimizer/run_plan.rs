@@ -2861,15 +2861,8 @@ pub(crate) fn run_outer_with_plan(
             started_seeds,
             &seed_rejections,
         );
-        let structural = uniform_structural_key(&seed_rejections, 1);
         if started_seeds == 0 {
-            let message = format_no_seeds_passed(
-                context,
-                &stats,
-                &seed_rejections,
-                structural.as_ref(),
-                "",
-            );
+            let message = format_no_seeds_passed(context, &stats, &seed_rejections);
             // Every start's mode was refused by the family's not-identified
             // certificate: the verdict is the data's, not the seeding's, and
             // it keeps its type through the screen (gam#4577).
@@ -2889,13 +2882,7 @@ pub(crate) fn run_outer_with_plan(
                  exact_validated={}, solver_started={}",
                 stats.generated, stats.screened, stats.exact_validated, stats.solver_started,
             );
-            let body = format_no_seeds_passed(
-                context,
-                &stats,
-                &seed_rejections,
-                structural.as_ref(),
-                "",
-            );
+            let body = format_no_seeds_passed(context, &stats, &seed_rejections);
             EstimationError::RemlOptimizationFailed(format!("{header}\n{body}"))
         }
     })

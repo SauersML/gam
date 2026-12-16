@@ -20,9 +20,7 @@ use gam_problem::CustomFamilyError;
 
 use crate::estimate::reml::reml_outer_engine::BarrierConfig;
 
-use crate::startup_stats::{
-    SeedRejection, StartupStats, format_no_seeds_passed, uniform_structural_key,
-};
+use crate::startup_stats::{SeedRejection, StartupStats, format_no_seeds_passed};
 
 use ::opt::{
     Arc as ArcOptimizer, ArcError, Bfgs, BfgsError, Bounds, FallbackPolicy as OptFallbackPolicy,

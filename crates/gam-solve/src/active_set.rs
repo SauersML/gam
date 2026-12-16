@@ -3801,8 +3801,7 @@ fn solve_strictly_convex_quadratic_with_constraint_set_dual(
     // parallel class into a single group rather than dropping its members, so
     // flattening would hand back all four rows of a degenerate vertex and
     // undo the reduction. The lowest index is the canonical representative,
-    // which is also what `accepted_face_is_canonical_across_degenerate_qp_row_bases`
-    // expects of a face that must not carry the path that produced it.
+    // so the face does not carry the path that produced it.
     let mut face_rows: Vec<usize> = kept
         .into_iter()
         .filter_map(|group| group.into_iter().min())

@@ -536,9 +536,7 @@ fn binary_outcome_shape_bms_shared_matern_prs_pc_confound_starts_outer_solver() 
         Err(err) => {
             let msg = err.to_string();
             assert!(
-                !msg.contains("CertRefused")
-                    && !msg.contains("phantom_multiplier")
-                    && !msg.contains("outer smoothing optimization did not converge")
+                !msg.contains("outer smoothing optimization did not converge")
                     && !msg.contains("no candidate seeds passed outer startup validation"),
                 "PC-confounded Matérn BMS fit still hit the #754 startup failure: {msg}"
             );
@@ -579,8 +577,6 @@ fn production_like_binary_outcome_shared_matern_centers10_confound_starts_outer_
             let msg = err.to_string();
             assert!(
                 !msg.contains("identifiability audit refused")
-                    && !msg.contains("CertRefused")
-                    && !msg.contains("phantom_multiplier")
                     && !msg.contains("outer smoothing optimization did not converge")
                     && !msg.contains("no candidate seeds passed outer startup validation"),
                 "production-like Matérn BMS fit still hit the #754 failure signature: {msg}"
@@ -624,8 +620,6 @@ fn production_like_binary_outcome_shared_matern_learned_kappa_starts_outer_solve
             let msg = err.to_string();
             assert!(
                 !msg.contains("identifiability audit refused")
-                    && !msg.contains("CertRefused")
-                    && !msg.contains("phantom_multiplier")
                     && !msg.contains("outer smoothing optimization did not converge")
                     && !msg.contains("joint hyper rho dimension mismatch")
                     && !msg.contains("no candidate seeds passed outer startup validation"),

@@ -3602,7 +3602,7 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         // `trace_projected_factor_all_axes_with_xf`.
         //
         // The single-direction hook is what the outer Hessian's per-pair IFT
-        // correction calls (`exact_newton_dh_apply`), once per ρ pair. Left to the
+        // correction calls, once per ρ pair. Left to the
         // trait default it wrapped `directional_derivative`, a dense
         // `dense_block_xtwx` assembly over every row for every pair (#1082).
         self.family

@@ -5,7 +5,7 @@
 //! back) stop hard-erroring on competing-risks models.
 //!
 //! The fit-side chain under test (gam-custom-family):
-//! `joint_smoothing_correction` builds the first-order ρ-uncertainty inflation
+//! `smoothing_correction_at_mode` builds the first-order ρ-uncertainty inflation
 //! `C = A·V_ρ·Aᵀ` (`A = V_cond·U`, `U[:,o] = (∂S_λ/∂ρ_o)·β̂`) from the SAME
 //! analytic outer ρ-Hessian the criterion certificate judged, excludes rail
 //! coordinates (#2337 Thm 2.3), lifts `C` through the identifiability gauge

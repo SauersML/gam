@@ -1195,8 +1195,7 @@ impl PsiGramTensor {
     /// eigenvalue clears the cutoff — and every dropped one falls below it — by
     /// the guard gap, which is `PSI_BAND_RANK_GUARD_SLACK` times the
     /// eigensolver's own error bar on those eigenvalues; the integer rank is
-    /// therefore host-stable, and [`gam_linalg::decision::rank_transport_radius`]
-    /// converts the same certificate into an operator-norm neighbourhood.
+    /// therefore host-stable.
     /// `Ambiguous` is the honest report that an eigenvalue sits inside the band
     /// and the integer would be decided by the eigensolver's last bit.
     ///

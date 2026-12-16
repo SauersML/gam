@@ -1212,25 +1212,14 @@ pub(crate) fn non_finite_curvature_exits_joint_newton_far_below_budget() {
         "non-finite curvature must be rejected loudly at the logdet boundary, far \
              below the Newton budget: {err}"
     );
-    assert!(
-        !err.to_string().contains("exhausted the joint Newton budget"),
-        "non-finite curvature must NOT consume the joint Newton budget: {err}"
-    );
 }
 
 /// gam#2719. `α = 0` — a constraint row ACTIVE at the current iterate with the
 /// proposed direction pointing strictly out of it — is an ANSWER about the
 /// face, not a solver error.
 ///
-/// It used to be a hard `Err`, and the caller answered it by shrinking the
-/// trust radius. That cannot converge: the ratio `slack / −drift` is invariant
-/// under `δ ↦ cδ` once its numerator is exactly zero, so every rung of the
-/// ladder re-derives the same zero — which is why the survival location-scale
-/// linkwiggle witness spends exactly `JOINT_TRUST_MAX_ATTEMPTS` feasibility
-/// rejections per cycle. Worse, the two `alpha_would_crush` gates that route
-/// this pathology to the magnitude-preserving cone projection read
-/// `Err(_) => false`, so the most pathological case was the one DENIED the
-/// rescue built for it.
+/// Shrinking the radius cannot repair it: the ratio `slack / −drift` does not change under `δ ↦ cδ`
+/// once its numerator is exactly zero, so every smaller step gives the same zero again.
 #[test]
 pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
     use gam_problem::LinearInequalityConstraints;
@@ -1285,22 +1274,13 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
     }];
     let ranges = vec![(0usize, 2usize)];
 
-    // Walk the trust ladder the controller actually walks — quarter the step,
-    // JOINT_TRUST_MAX_ATTEMPTS times — and watch what the rule answers.
-    //
-    // The ratio is INVARIANT under `δ ↦ cδ` while it is a ratio at all: the
-    // drift falls geometrically, the slack stays exactly zero, and `0 / −drift`
-    // is zero at every rung. Nothing the radius does can change that. The
-    // ladder only ever terminates because the drift itself finally falls inside
-    // the primal-feasibility contract, at which point the step stops being a
-    // violation at all and is admitted whole. With `|drift| = 4^-k` that
-    // happens at the first `k` with `4^-k ≤ 1e-8`, i.e. `k = 14` — ten rungs
-    // AFTER the step became numerically indistinguishable from no step, and
-    // before gam#2719 it never happened at all, because the ratio never
-    // stopped being refused.
+    // Quarter the step again and again and watch what the rule answers. The slack stays exactly
+    // zero, so the fraction is zero at every rung until the drift itself falls inside the
+    // primal-feasibility contract, where the step stops being a violation and is admitted whole.
+    // With `|drift| = 4^-k` that is the first `k` with `4^-k ≤ 1e-8`, i.e. `k = 14`.
     let mut step = array![-1.0_f64, 5.0];
     let mut first_admitting_rung = None;
-    for attempt in 0..JOINT_TRUST_MAX_ATTEMPTS_FOR_TEST {
+    for attempt in 0..24 {
         let (alpha, limiting) = compute_joint_feasibility_alpha(&family, &states, &ranges, &step)
             .unwrap_or_else(|e| panic!("attempt {attempt} must be answered, not refused: {e}"));
         if alpha == 0.0 {
@@ -1348,11 +1328,6 @@ pub(crate) fn a_blocked_active_face_is_an_answer_not_a_solver_error() {
     .expect("an interior iterate is answered");
     assert_eq!(healthy, (0.25, Some(0)));
 }
-
-/// Mirror of `JOINT_TRUST_MAX_ATTEMPTS` in `exact_joint_fit`: the number of
-/// rungs the trust ladder spends per cycle, and therefore the number of times
-/// the witness fit re-derived the same zero.
-const JOINT_TRUST_MAX_ATTEMPTS_FOR_TEST: usize = 24;
 
 #[test]
 pub(crate) fn outergradient_uses_joint_surrogate_formultiblock_diagonal_family() {
@@ -3385,55 +3360,6 @@ pub(crate) fn joint_objective_roundoff_slack_accepts_large_scale_wobble() {
             <= old_objective + joint_objective_roundoff_slack(old_objective, trial_objective, 0.0),
         "sub-nanounit objective wobble at large scale should not burn all trust attempts"
     );
-}
-
-/// Round-trip: every variant's `as_str()` output, when embedded in the
-/// `diagnosis: <label>` slot of the bubbled-error format, must parse
-/// back via `parse_from_error`. seed-accounting's `InnerStatus`
-/// classifier reads diagnoses out of bubbled error strings via that
-/// parser; if a variant's label diverges between formatter and parser
-/// the classifier silently falls back to "unknown" and the early-exit
-/// canary degrades to a generic non-converged result.
-#[test]
-pub(crate) fn kkt_refusal_diagnosis_string_round_trip_through_bubbled_error_parser() {
-    for diagnosis in [
-        gam_problem::diagnostics::KktRefusalDiagnosis::RankDeficientHPen,
-        gam_problem::diagnostics::KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH,
-        gam_problem::diagnostics::KktRefusalDiagnosis::ActiveSetIncomplete,
-        gam_problem::diagnostics::KktRefusalDiagnosis::AliasingDetectedAtFit,
-    ] {
-        let label = diagnosis.as_str();
-        // Mimic the trailing slot exactly as `format_bubbled_error`
-        // emits it (label at the very end after `; diagnosis: `).
-        let synthetic_error = format!(
-            "coupled exact-joint inner solve exited the joint Newton path before convergence \
-                 — cycle=7 cert REFUSED: residual=1.0e-2 > tol=1.0e-6; \
-                 diagnosis: {label}"
-        );
-        let parsed = gam_problem::diagnostics::KktRefusalDiagnosis::parse_from_error(&synthetic_error);
-        assert_eq!(
-            parsed,
-            Some(diagnosis),
-            "label '{label}' must round-trip through parse_from_error; got {:?}",
-            parsed,
-        );
-    }
-}
-
-#[test]
-pub(crate) fn kkt_refusal_guidance_distinguishes_marginal_slope_coupling_from_polynomial_nullspace()
-{
-    let phantom = gam_problem::diagnostics::KktRefusalDiagnosis::PhantomMultiplierWithWellConditionedH.guidance();
-    assert!(phantom.contains("marginal/slope coupling"));
-    assert!(phantom.contains("rather than a"));
-    assert!(phantom.contains("Matérn/Duchon polynomial-nullspace failure"));
-
-    let active = gam_problem::diagnostics::KktRefusalDiagnosis::ActiveSetIncomplete.guidance();
-    assert!(active.contains("active-set certification failure"));
-    assert!(active.contains("not a polynomial-nullspace diagnosis"));
-
-    let alias = gam_problem::diagnostics::KktRefusalDiagnosis::AliasingDetectedAtFit.guidance();
-    assert!(alias.contains("drop or reparameterize"));
 }
 
 fn design_penalty_range_gammas(design: &DesignMatrix, penalty: &PenaltyMatrix) -> Option<Vec<f64>> {

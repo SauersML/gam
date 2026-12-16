@@ -4746,8 +4746,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     // Exact first-order AND second-order [rho, psi] calculus is available
     // for all inverse links via the shared jet formulas plus the generic
     // exact-Newton D_βH / D²_βH closures routed through
-    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate ->
-    // BorrowedJointDerivProvider. Search consumes the exact first-order lane;
+    // evaluate_custom_family_joint_hyper -> joint_outer_evaluate. Search consumes the exact first-order lane;
     // the terminal certificate alone consumes the exact Hessian.
     //
     // Spatial log-kappa coordinates are ψ (design-moving) dimensions because

@@ -977,8 +977,7 @@ impl OuterStationarityCertificate {
 ///
 /// * *is the interior sub-block positive semidefinite as assembled?* — the
 ///   measured fact, which reporting surfaces and any consumer demanding a
-///   genuine PSD certificate (`OwnedModeCurvatureRequirement::CertifiedLocalMinimum`)
-///   must keep receiving unchanged;
+///   genuine PSD certificate must keep receiving unchanged;
 /// * *is its most negative direction distinguishable from zero by the
 ///   instrument that produced it?* — the verdict, which is what may admit a
 ///   minted optimum.

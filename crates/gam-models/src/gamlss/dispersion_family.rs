@@ -2836,8 +2836,7 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     /// assembled `H_L` is genuinely coupled for every member.
     ///
     /// Returning this dense `H_L` — rather than `None` — is what lets the
-    /// multi-block outer-REML path (`build_joint_hessian_closures` →
-    /// `joint_outer_evaluate`) and the joint posterior covariance
+    /// multi-block outer-REML path (`joint_outer_evaluate`) and the joint posterior covariance
     /// (`compute_joint_covariance`) run for these families instead of failing
     /// the "multi-block families must provide a joint outer path" gate and
     /// silently escalating to a degraded ρ-seed fit with no covariance/EDF

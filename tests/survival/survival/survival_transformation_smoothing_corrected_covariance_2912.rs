@@ -9,7 +9,7 @@
 //! evaluates it once, and `survival_unified_fit_result` publishes
 //! `beta_covariance_corrected = V_cond + C`, `C = A·V_ρ·Aᵀ`, `A = V_cond·U`,
 //! `U[:, k] = λ_k S_k β̂` over block k, through the same
-//! `first_order_smoothing_correction` the custom-family mint uses.
+//! `smoothing_correction` the custom-family mint uses.
 //!
 //! DGP: deterministic right-censored Gompertz hazard `h(t) = a·exp(b·t + η)`.
 //! Its log cumulative hazard `log(a/b) + log(exp(b·t) − 1) + η` is curved in
