@@ -114,7 +114,9 @@ pub fn fit_table_columns(
     if gam_terms::inference::automatic_formula::formula_has_automatic_term(formula)? {
         return Ok(headers);
     }
-    let parsed = gam_terms::inference::formula_dsl::parse_formula(formula)?;
+    // Every candidate of a topology race reads the columns of its `type=AUTO` term.
+    let formula = gam_solve::topology_formula::without_auto_type(formula)?;
+    let parsed = gam_terms::inference::formula_dsl::parse_formula(&formula)?;
     let config = config
         .clone()
         .resolve()
@@ -314,6 +316,14 @@ mod ctn_reserved_columns_tests {
         };
         assert_eq!(columns(&latent).expect("the table has every column"), ["y"]);
         assert!(columns(&FitConfig::default()).is_err());
+    }
+
+    #[test]
+    fn a_topology_race_reads_the_columns_of_its_open_term() {
+        let headers = ["y", "note", "u", "t", "w"].map(String::from).to_vec();
+        let formula = "y ~ s(t, u, k=8, type=AUTO) + w";
+        let columns = fit_table_columns(formula, &FitConfig::default(), headers);
+        assert_eq!(columns.expect("the table has every column"), ["y", "u", "t", "w"]);
     }
 
     fn ctn_config() -> FitConfig {

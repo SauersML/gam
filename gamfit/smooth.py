@@ -773,18 +773,23 @@ class Sphere(Smooth):
 
     @property
     def basis_size(self) -> int:
-        size = self.n_centers if self.centers is None else len(_rows(self.centers))
+        given = self._given_centers()
+        size = self.n_centers if given is None else len(given)
         return rust_module().sphere_basis_size(size, self.kernel)
+
+    def _given_centers(self) -> np.ndarray | None:
+        if self.centers is None:
+            return None
+        if self.kernel == "harmonic":
+            raise ValueError('kernel="harmonic" has no centers; drop them or use "sobolev"')
+        return _rows(self.centers)
 
     def _centers(self, place: Callable[[], Any] | None = None) -> np.ndarray | None:
         """The centers, or ``None`` for the harmonics, which have none."""
-        if self.kernel == "harmonic":
-            if self.centers is not None:
-                raise ValueError('kernel="harmonic" has no centers; drop them or use "sobolev"')
-            return None
-        if self.centers is None:
-            return self._from_first_points((self.n_centers, self.radians), place)
-        return _rows(self.centers)
+        given = self._given_centers()
+        if given is not None or self.kernel == "harmonic":
+            return given
+        return self._from_first_points((self.n_centers, self.radians), place)
 
     def _place(self, points: Any) -> None:
         self._centers(
