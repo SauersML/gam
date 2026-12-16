@@ -44,7 +44,7 @@
 // anchor stack and the residualisation runs against the full
 // `[parametric | flex_evals]` horizontally-stacked anchor. The regression
 // guard lives in the BMS test
-// `cross_block_identifiability_flex_anchor_true_alias_returns_fully_aliased`.
+// `cross_block_identifiability_true_alias_returns_fully_aliased_outcome`.
 //
 // After this per-block construction the resulting reparameterised designs are
 // passed to `fit_custom_family`, which routes through

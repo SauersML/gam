@@ -280,125 +280,105 @@ fn flex_hessian_matvec_fixture(
     Ok((family, states, cache, direction))
 }
 
-fn dual_flex_exact_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-    let z = array![-0.8, 0.2, 1.1];
-    let y = array![0.0, 1.0, 1.0];
-    let weights = array![1.0, 0.7, 1.3];
-    let score_prepared = build_score_warp_deviation_block_from_seed(
-        &z,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("score warp block");
-    let link_seed = array![-2.0, -0.5, 0.0, 0.5, 2.0];
-    let link_prepared = build_test_link_deviation_block_from_seed(
-        &link_seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("link block");
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        score_warp: Some(score_prepared.runtime.clone()),
-        link_dev: Some(link_prepared.runtime.clone()),
-        ..test_family_with_intercept_designs(y.clone(), weights.clone(), z.clone())
-    };
-    let block_states = vec![
-        scalar_block_state(0.25, z.len()),
-        scalar_block_state(0.6, z.len()),
-        ParameterBlockState {
-            beta: Array1::from_iter(
-                (0..score_prepared.block.design.ncols()).map(|idx| 0.015 * (idx as f64 + 1.0)),
-            ),
-            eta: Array1::zeros(z.len()),
-        },
-        ParameterBlockState {
-            beta: Array1::from_iter(
-                (0..link_prepared.block.design.ncols()).map(|idx| 0.01 * (idx as f64 + 1.0)),
-            ),
-            eta: Array1::zeros(z.len()),
-        },
-    ];
-    (family, block_states)
-}
+/// Name, score warp, link deviation, and whether the marginal and slope
+/// designs carry an intercept column or no column.
+const FLEX_LAYOUTS: [(&str, bool, bool, bool); 5] = [
+    ("score warp and link", true, true, true),
+    ("score warp only", true, false, true),
+    ("link only", false, true, true),
+    ("score warp only, empty designs", true, false, false),
+    ("link only, empty designs", false, true, false),
+];
 
-fn h_only_exact_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_score_warp_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build score-warp block");
-    let score_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("score-warp initial beta")
-        .len();
-    let block_states = vec![
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(
-            Array1::from_iter((0..score_dim).map(|idx| 0.04 * (idx as f64 + 1.0))),
-            seed.len(),
-        ),
-    ];
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        score_warp: Some(prepared.runtime.clone()),
-        ..test_family_with_zero_primary_designs(
-            array![0.0, 1.0, 0.0, 1.0, 0.0],
-            Array1::ones(seed.len()),
-            seed.clone(),
+fn flex_layout(
+    score_warp: bool,
+    link_dev: bool,
+    intercepts: bool,
+) -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
+    let (mut family, mut states, link_seed, warp_step, link_step) = if intercepts {
+        (
+            test_family_with_intercept_designs(
+                array![0.0, 1.0, 1.0],
+                array![1.0, 0.7, 1.3],
+                array![-0.8, 0.2, 1.1],
+            ),
+            vec![scalar_block_state(0.25, 3), scalar_block_state(0.6, 3)],
+            array![-2.0, -0.5, 0.0, 0.5, 2.0],
+            0.015,
+            0.01,
+        )
+    } else {
+        let z = array![-1.5, -0.5, 0.0, 0.5, 1.5];
+        (
+            test_family_with_zero_primary_designs(
+                array![0.0, 1.0, 0.0, 1.0, 0.0],
+                Array1::ones(5),
+                z.clone(),
+            ),
+            vec![dummy_block_state(array![0.0], 5); 2],
+            z,
+            0.04,
+            0.05,
         )
     };
-    (family, block_states)
+    let cfg = DeviationBlockConfig {
+        num_internal_knots: 4,
+        ..DeviationBlockConfig::default()
+    };
+    let n = family.z.len();
+    let ramp = |prepared: &DeviationPrepared, step: f64| {
+        let width = prepared.block.design.ncols();
+        dummy_block_state(Array1::from_shape_fn(width, |at| step * (at as f64 + 1.0)), n)
+    };
+    if score_warp {
+        let prepared =
+            build_score_warp_deviation_block_from_seed(&family.z, &cfg).expect("score warp block");
+        states.push(ramp(&prepared, warp_step));
+        family.score_warp = Some(prepared.runtime);
+    }
+    if link_dev {
+        let prepared =
+            build_test_link_deviation_block_from_seed(&link_seed, &cfg).expect("link block");
+        states.push(ramp(&prepared, link_step));
+        family.link_dev = Some(prepared.runtime);
+    }
+    (family, states)
 }
 
-fn w_only_exact_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_test_link_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build link deviation block");
-    let link_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("link initial beta")
-        .len();
-    let block_states = vec![
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(
-            Array1::from_iter((0..link_dim).map(|idx| 0.05 * (idx as f64 + 1.0))),
-            seed.len(),
-        ),
-    ];
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        link_dev: Some(prepared.runtime.clone()),
-        ..test_family_with_zero_primary_designs(
-            array![0.0, 1.0, 0.0, 1.0, 0.0],
-            Array1::ones(seed.len()),
-            seed.clone(),
-        )
+/// Checks that the third and fourth derivatives contracted along `[u, v, w]`
+/// are finite symmetric matrices, vanish along zero, and are linear and
+/// symmetric in their directions. Returns the largest entry of each.
+fn assert_contractions_are_multilinear(
+    label: &str,
+    [u, v, w]: &[Array1<f64>; 3],
+    third: impl Fn(&Array1<f64>) -> Array2<f64>,
+    fourth: impl Fn(&Array1<f64>, &Array1<f64>) -> Array2<f64>,
+) -> (f64, f64) {
+    let close = |rule: &str, left: &Array2<f64>, right: &Array2<f64>| {
+        assert_eq!(left.dim(), (u.len(), u.len()), "{label}: {rule}");
+        assert!(
+            left.iter().zip(right).all(|(l, r)| (l - r).abs() < 1e-8),
+            "{label}: {rule}\n{left}\nagainst\n{right}"
+        );
     };
-    (family, block_states)
+    let (along_u, along_uv) = (third(u), fourth(u, v));
+    close("the third is symmetric", &along_u, &along_u.t().to_owned());
+    close("the fourth is symmetric", &along_uv, &along_uv.t().to_owned());
+    let zero = Array1::zeros(u.len());
+    assert!(
+        third(&zero).iter().all(|value| value.abs() <= 0.0)
+            && fourth(&zero, &zero).iter().all(|value| value.abs() <= 0.0),
+        "{label}: a zero direction must give an exact zero"
+    );
+    close("the third is odd", &third(&-u), &-&along_u);
+    close("the fourth is odd in u", &fourth(&-u, v), &-&along_uv);
+    close("the fourth is even in (u, v)", &fourth(&-u, &-v), &along_uv);
+    close("the fourth is symmetric in (u, v)", &fourth(v, u), &along_uv);
+    let sum = u + v;
+    close("the third is additive", &third(&sum), &(&along_u + &third(v)));
+    close("the fourth is additive in u", &fourth(&sum, w), &(fourth(u, w) + fourth(v, w)));
+    let largest = |matrix: &Array2<f64>| matrix.iter().fold(0.0_f64, |top, x| top.max(x.abs()));
+    (largest(&along_u), largest(&along_uv))
 }
 
 fn assert_allclose_relative(actual: &Array1<f64>, expected: &Array1<f64>, tol: f64) {
@@ -413,415 +393,153 @@ fn assert_allclose_relative(actual: &Array1<f64>, expected: &Array1<f64>, tol: f
     }
 }
 
+/// A link-deviation block and the linear predictor it is trained on.
+struct LinkBlock {
+    q0: Array1<f64>,
+    cfg: DeviationBlockConfig,
+    prepared: DeviationPrepared,
+}
+
+impl LinkBlock {
+    fn new(n: usize, num_internal_knots: usize) -> Self {
+        let q0 = Array1::linspace(-0.55, 0.65, n);
+        let cfg = DeviationBlockConfig {
+            num_internal_knots,
+            ..DeviationBlockConfig::default()
+        };
+        let prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
+            &padded_deviation_seed(&q0, 1.0, 0.5),
+            &q0,
+            &cfg,
+        )
+        .expect("link block");
+        Self { q0, cfg, prepared }
+    }
+
+    fn design(&self) -> Array2<f64> {
+        self.prepared.runtime.design(&self.q0).expect("training design")
+    }
+
+    fn width(&self) -> usize {
+        self.prepared.runtime.basis_dim()
+    }
+
+    /// Removes the span of a parametric and of a flexible anchor.
+    fn compile(
+        &mut self,
+        parametric: Option<&Array2<f64>>,
+        flexible: Option<&Array2<f64>>,
+    ) -> FlexCompileOutcome {
+        use super::deviation_runtime::ParametricAnchorBlock;
+        let parametric = parametric.map(|anchor| dense_design(anchor.clone()));
+        let parametric: Vec<_> = parametric
+            .iter()
+            .map(|anchor| (anchor, ParametricAnchorBlock::Marginal))
+            .collect();
+        install_compiled_flex_block_into_runtime(
+            &mut self.prepared,
+            &self.q0,
+            &self.cfg,
+            &parametric,
+            flexible.as_slice(),
+            &Array1::ones(self.q0.len()),
+        )
+        .expect("compiled link block")
+    }
+
+    fn assert_orthogonal_to(&self, anchor: &Array2<f64>) {
+        let design = self
+            .prepared
+            .runtime
+            .design_at_training_with_residual(&self.q0)
+            .expect("residualised training design");
+        assert_eq!(design.dim(), (self.q0.len(), self.width()));
+        let norm = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let scale = (norm(anchor) * norm(&design)).max(1.0);
+        let cross = anchor.t().dot(&design);
+        assert!(
+            cross.iter().all(|value| value.abs() <= 1.0e-9 * scale),
+            "the block should be orthogonal to its anchor at scale {scale:.3e}: {cross}"
+        );
+    }
+}
+
+/// With more anchor columns than candidate columns `AᵀC` has no null space, yet
+/// `(I − P_A) C` still has rank. An empty null space must not count as an alias.
 #[test]
 fn cross_block_identifiability_anchor_wider_than_candidate_no_false_alias() {
-    // Old buggy algorithm conflated `null(AᵀC) == {0}` with
-    // `span(C) ⊆ span(A)`. When A has more cols than C, AᵀC is
-    // n_a × n_c with n_a > n_c, so the null space of AᵀC is generically
-    // {0} even though (I − P_A) C is well-rank. The new algorithm uses
-    // a weighted projection (I − P_A) C and accepts directions with
-    // positive eigenvalues of C̃ᵀ W C̃, so this case keeps a strictly
-    // positive number of directions.
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-    let n = 64usize;
-    let z = Array1::from_iter((0..n).map(|i| {
-        let t = (i as f64) / (n as f64 - 1.0);
-        -1.5 + 3.0 * t
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    // Build an anchor with 20 columns whose entries are a deterministic
-    // pseudo-random pattern.
-    let mut anchor_dense = ndarray::Array2::<f64>::zeros((n, 20));
-    for i in 0..n {
-        for j in 0..20 {
-            let x = (i as f64 * 0.13 + j as f64 * 0.91 + 1.0).sin();
-            let y = (i as f64 * 0.07 - j as f64 * 0.31 + 2.0).cos();
-            anchor_dense[[i, j]] = 0.5 * x + 0.5 * y;
-        }
-    }
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(anchor_dense.clone()));
-    let link_cfg = DeviationBlockConfig {
-        num_internal_knots: 2,
-        ..DeviationBlockConfig::default()
-    };
-    let q0_seed = Array1::from_iter(z.iter().map(|zi| 0.05 + 0.4 * zi));
-    let link_seed = padded_deviation_seed(&q0_seed, 1.0, 0.5);
-    let mut link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed, &q0_seed, &link_cfg,
-    )
-    .expect("link-dev fixture");
-    let p_before = link_prepared.runtime.basis_dim();
-    assert!(p_before > 0, "fixture must have positive basis_dim");
-    use super::deviation_runtime::ParametricAnchorBlock;
-    install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
-    .expect("wider anchor should not false-positive full alias");
-    let p_after = link_prepared.runtime.basis_dim();
-    assert!(
-        p_after > 0,
-        "new algorithm must keep strictly positive basis_dim when (I-P_A)C has rank > 0"
-    );
-    // Verify orthogonality of the new design (with residual applied)
-    // against the anchor: AᵀW · C̃ should be at the noise floor.
-    let new_design = link_prepared
-        .runtime
-        .design_at_training_with_residual(&q0_seed)
-        .expect("design after orthogonalisation");
-    assert_eq!(new_design.nrows(), n);
-    assert_eq!(new_design.ncols(), p_after);
-    let cross = anchor_dense.t().dot(&new_design);
-    let max_abs = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let anchor_norm = anchor_dense.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let cand_norm = new_design.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = (anchor_norm * cand_norm).max(1.0);
-    assert!(
-        max_abs <= 1.0e-9 * scale,
-        "Aᵀ C̃ should be at noise floor; max|.|={max_abs:.3e}, scale={scale:.3e}",
-    );
+    let mut link = LinkBlock::new(64, 2);
+    let anchor = Array2::from_shape_fn((64, 20), |(i, j)| {
+        let (i, j) = (i as f64, j as f64);
+        0.5 * (i * 0.13 + j * 0.91 + 1.0).sin() + 0.5 * (i * 0.07 - j * 0.31 + 2.0).cos()
+    });
+    link.compile(Some(&anchor), None);
+    assert!(link.width() > 0);
+    link.assert_orthogonal_to(&anchor);
 }
 
-/// Case (1) from the bug analysis: textbook minimal counterexample
-/// where the old `null(AᵀC)` test silently dropped a direction it
-/// should have kept. With a single-column anchor that exactly equals
-/// one column of the candidate at training rows (so `AᵀC` has a single
-/// nonzero entry and a zero null space), the old algorithm would
-/// declare "fully aliased". The (I−P_A)C theorem keeps everything
-/// except the one anchored column.
+/// An anchor equal to one candidate column removes that direction only, although
+/// `AᵀC` again has no null space.
 #[test]
 fn cross_block_identifiability_minimal_counterexample_keeps_orthogonal_complement() {
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-    let n = 64usize;
-    let z = Array1::from_iter((0..n).map(|i| {
-        let t = (i as f64) / (n as f64 - 1.0);
-        -1.5 + 3.0 * t
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    let link_cfg = DeviationBlockConfig {
-        num_internal_knots: 3,
-        ..DeviationBlockConfig::default()
-    };
-    let q0_seed = Array1::from_iter(z.iter().map(|zi| 0.05 + 0.4 * zi));
-    let link_seed = padded_deviation_seed(&q0_seed, 1.0, 0.5);
-    let mut link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed, &q0_seed, &link_cfg,
-    )
-    .expect("link-dev fixture");
-    let p_before = link_prepared.runtime.basis_dim();
-    assert!(
-        p_before >= 2,
-        "fixture must have at least two basis columns"
-    );
-    // Build a 1-column anchor equal to the first column of the
-    // candidate's training-row design — i.e. `A = C[:, 0]`. This is
-    // exactly the textbook `A = e₁`, `C = [e₁ | e₂ | …]` shape: AᵀC
-    // has a single nonzero leading entry, the old `null(AᵀC)` test
-    // returns ∅ (since the first column of AᵀC is nonzero), but
-    // `(I − P_A) C` keeps `p_before - 1` independent directions.
-    let candidate_design = link_prepared
-        .runtime
-        .design(&q0_seed)
-        .expect("candidate training-row design");
-    let mut anchor_dense = ndarray::Array2::<f64>::zeros((n, 1));
-    anchor_dense
-        .column_mut(0)
-        .assign(&candidate_design.column(0));
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(anchor_dense.clone()));
-    use super::deviation_runtime::ParametricAnchorBlock;
-    install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
-    .expect("minimal counterexample must keep p_before - 1 directions, not collapse to 0");
-    let p_after = link_prepared.runtime.basis_dim();
-    assert_eq!(
-        p_after,
-        p_before - 1,
-        "(I−P_A)C should keep exactly {} directions when one column of C is reproduced by A; got {}",
-        p_before - 1,
-        p_after,
-    );
-    let new_design = link_prepared
-        .runtime
-        .design_at_training_with_residual(&q0_seed)
-        .expect("design after orthogonalisation");
-    let cross = anchor_dense.t().dot(&new_design);
-    let max_abs = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let anchor_norm = anchor_dense.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let cand_norm = new_design.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = (anchor_norm * cand_norm).max(1.0);
-    assert!(
-        max_abs <= 1.0e-9 * scale,
-        "AᵀC̃ should be at noise floor after residualisation; max|.|={max_abs:.3e}, scale={scale:.3e}",
-    );
+    let mut link = LinkBlock::new(64, 3);
+    let before = link.width();
+    assert!(before >= 2, "the case needs two basis columns, got {before}");
+    let anchor = link.design().slice(s![.., ..1]).to_owned();
+    link.compile(Some(&anchor), None);
+    assert_eq!(link.width(), before - 1);
+    link.assert_orthogonal_to(&anchor);
 }
 
-/// Case (3) from the bug analysis: true alias `span(C) ⊆ span(A)`.
-/// P5 converts the `k_kept == 0` outcome from a hard error into a
-/// structured `FullyAliased { reason }` that the production caller
-/// drops with a logged warning rather than aborting the fit.
-///
-/// The threshold anchors against ‖c_sqw‖_F² (the input candidate
-/// spectrum), not against `λ_max(C̃ᵀWC̃)`: when span(C) ⊆ span(A)
-/// every residualised eigenvalue sits at FP noise so
-/// `λ_max_c` itself collapses to noise, and a relative-only
-/// threshold would keep noise. The Frobenius² anchor scales with
-/// the *input* energy and bounds noise eigenvalues from above by
-/// `~ eps² · ‖C‖_F²`, well below `drop_tol = ‖C‖_F² · 64·n·eps²`.
+/// An anchor that spans the whole candidate leaves nothing, whether it comes
+/// from a parametric block or from another flexible block. The flexible kind
+/// was once skipped without a word.
 #[test]
 fn cross_block_identifiability_true_alias_returns_fully_aliased_outcome() {
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-    let n = 64usize;
-    let z = Array1::from_iter((0..n).map(|i| {
-        let t = (i as f64) / (n as f64 - 1.0);
-        -1.5 + 3.0 * t
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    let link_cfg = DeviationBlockConfig {
-        num_internal_knots: 2,
-        ..DeviationBlockConfig::default()
-    };
-    let q0_seed = Array1::from_iter(z.iter().map(|zi| 0.05 + 0.4 * zi));
-    let link_seed = padded_deviation_seed(&q0_seed, 1.0, 0.5);
-    let mut link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed, &q0_seed, &link_cfg,
-    )
-    .expect("link-dev fixture");
-    let candidate_design = link_prepared
-        .runtime
-        .design(&q0_seed)
-        .expect("candidate training-row design");
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(candidate_design));
-    use super::deviation_runtime::ParametricAnchorBlock;
-    let outcome = install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
-    .expect("true alias must produce a structured FullyAliased outcome");
-    match outcome {
-        FlexCompileOutcome::FullyAliased { reason } => {
-            assert!(
-                reason.contains("zero directions remaining"),
-                "expected FullyAliased reason mentioning 'zero directions remaining', got: {reason}",
-            );
-        }
-        FlexCompileOutcome::Reparameterised => {
-            panic!("expected FullyAliased outcome but got Reparameterised");
-        }
+    for flexible in [false, true] {
+        let mut link = LinkBlock::new(64, 2);
+        let anchor = Some(link.design());
+        let outcome = if flexible {
+            link.compile(None, anchor.as_ref())
+        } else {
+            link.compile(anchor.as_ref(), None)
+        };
+        let FlexCompileOutcome::FullyAliased { reason } = outcome else {
+            panic!("flexible anchor {flexible}: the block should be fully aliased");
+        };
+        assert!(reason.contains("zero directions remaining"), "{reason}");
     }
 }
 
-/// Flex-anchor counterpart of the parametric true-alias test. Captures
-/// the invariant that flex-evaluation anchors are real participants in
-/// the cross-block W-orthogonalisation: when the flex-anchor's column
-/// span fully covers the candidate's column span, the outcome must be
-/// `FullyAliased`, not a silent `Reparameterised`. Regression guard for
-/// the historical "FlexEvaluation silently skipped" bug.
-#[test]
-fn cross_block_identifiability_flex_anchor_true_alias_returns_fully_aliased() {
-    let n = 64usize;
-    let z = Array1::from_iter((0..n).map(|i| {
-        let t = (i as f64) / (n as f64 - 1.0);
-        -1.5 + 3.0 * t
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    let link_cfg = DeviationBlockConfig {
-        num_internal_knots: 2,
-        ..DeviationBlockConfig::default()
-    };
-    let q0_seed = Array1::from_iter(z.iter().map(|zi| 0.05 + 0.4 * zi));
-    let link_seed = padded_deviation_seed(&q0_seed, 1.0, 0.5);
-    let mut link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed, &q0_seed, &link_cfg,
-    )
-    .expect("link-dev fixture");
-    // Capture the candidate's training-row design and use it as the
-    // flex-evaluation anchor. span(A) = span(C) by construction, so the
-    // residualised candidate has zero surviving directions.
-    let flex_anchor_design = link_prepared
-        .runtime
-        .design(&q0_seed)
-        .expect("candidate training-row design");
-    let outcome = install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[],
-        &[&flex_anchor_design],
-        &weights,
-    )
-    .expect("flex-anchor true alias must produce a structured FullyAliased outcome");
-    match outcome {
-        FlexCompileOutcome::FullyAliased { reason } => {
-            assert!(
-                reason.contains("zero directions remaining"),
-                "expected FullyAliased reason mentioning 'zero directions remaining', got: {reason}",
-            );
-        }
-        FlexCompileOutcome::Reparameterised => {
-            panic!(
-                "FlexEvaluation anchor whose span covers the candidate must yield FullyAliased; \
-                     got Reparameterised, indicating the FlexEvaluation arm was silently skipped",
-            );
-        }
-    }
-}
-
-/// Direct match-arm coverage on the `FlexCompileOutcome`
-/// API. Confirms that the production code's `match outcome` against
-/// `FullyAliased { reason }` extracts the reason as documented. No
-/// algorithm invocation; constructs the outcome value directly.
-#[test]
-fn cross_block_identifiability_outcome_fully_aliased_extracts_reason() {
-    let outcome = FlexCompileOutcome::FullyAliased {
-        reason: "candidate has zero directions remaining after residualisation".to_string(),
-    };
-    match outcome {
-        FlexCompileOutcome::FullyAliased { reason } => {
-            assert!(reason.contains("zero directions remaining"));
-        }
-        FlexCompileOutcome::Reparameterised => {
-            panic!("constructed FullyAliased; cannot pattern-match as Reparameterised")
-        }
-    }
-}
-
-/// Case (4) from the bug analysis: partial alias. Build an anchor
-/// whose first k_alias columns are the leading orthonormal basis
-/// vectors of span(C) (so each lies entirely inside span(C)), plus
-/// one extra column entirely outside span(C). The residualisation
-/// theorem must keep exactly `effective_rank(C) − k_alias` directions
-/// — neither over-keeping (old `null(AᵀC)` could pass noise through)
-/// nor under-keeping. Using QR-orthonormal anchor columns avoids the
-/// numerical-conditioning sensitivity that would arise from inverting
-/// an ill-conditioned `AᵀWA` built from raw I-spline columns.
+/// An anchor that shares half of the candidate's directions removes exactly
+/// those. Its columns are orthonormal, so the count does not depend on how well
+/// the raw basis columns are conditioned.
 #[test]
 fn cross_block_identifiability_partial_alias_keeps_residual_rank() {
     use gam_linalg::faer_ndarray::FaerQr;
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-    let n = 96usize;
-    let z = Array1::from_iter((0..n).map(|i| {
-        let t = (i as f64) / (n as f64 - 1.0);
-        -1.5 + 3.0 * t
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    let link_cfg = DeviationBlockConfig {
-        num_internal_knots: 4,
-        ..DeviationBlockConfig::default()
-    };
-    let q0_seed = Array1::from_iter(z.iter().map(|zi| 0.03 + 0.42 * zi));
-    let link_seed = padded_deviation_seed(&q0_seed, 1.0, 0.5);
-    let mut link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed, &q0_seed, &link_cfg,
-    )
-    .expect("link-dev fixture");
-    let candidate_design = link_prepared
-        .runtime
-        .design(&q0_seed)
-        .expect("candidate training-row design");
-    // QR gives Q (n × p_c) orthonormal with span(Q) = span(C). The
-    // candidate's effective rank at training rows equals the rank of
-    // R (its leading nonzero diagonal entries). For the row counts
-    // and knot configs used here, p_c is small so we just take the
-    // full Q and let the algorithm itself report the surviving rank.
-    let (q, _r) = candidate_design
-        .qr()
-        .expect("thin QR of candidate");
-    let p_c = candidate_design.ncols();
-    // k_alias < p_c so partial (not full) alias.
-    let k_alias = (p_c / 2).max(1);
+    let n = 96;
+    let mut link = LinkBlock::new(n, 4);
+    let (q, _r) = link.design().qr().expect("thin QR of the candidate");
+    let shared = (q.ncols() / 2).max(1);
+    let wave =
+        Array1::from_shape_fn(n, |i| ((i as f64 * 0.17).sin() + (i as f64 * 0.41).cos()) * 0.5);
+    let outside = (&wave - &q.dot(&q.t().dot(&wave))).insert_axis(ndarray::Axis(1));
+    let anchor = ndarray::concatenate![ndarray::Axis(1), q.slice(s![.., ..shared]), outside];
+
+    // The column outside the candidate's span aliases nothing, so it leaves the
+    // candidate's effective rank. The outermost ramps of a link basis are nearly
+    // flat over the training rows, so that can be below the column count (#3011).
+    let mut reference = LinkBlock::new(n, 4);
+    reference.compile(Some(&outside), None);
+    let effective = reference.width();
     assert!(
-        k_alias < p_c,
-        "partial-alias test needs p_c > k_alias + 1, got p_c={p_c}, k_alias={k_alias}",
+        shared < effective && effective <= link.width(),
+        "the case needs {shared} < {effective} <= {}",
+        link.width()
     );
-    let p_a = k_alias + 1;
-    let mut anchor_dense = ndarray::Array2::<f64>::zeros((n, p_a));
-    for j in 0..k_alias {
-        anchor_dense.column_mut(j).assign(&q.column(j));
-    }
-    // Extra column: deterministic high-frequency pattern unrelated to
-    // span(C). Apply (I − Q Qᵀ) to it so the extra column lies
-    // entirely in the orthogonal complement of span(C); this makes
-    // span(A) ∩ span(C) have rank exactly k_alias by construction.
-    let mut extra = Array1::<f64>::zeros(n);
-    for i in 0..n {
-        extra[i] = ((i as f64 * 0.17).sin() + (i as f64 * 0.41).cos()) * 0.5;
-    }
-    let q_t_extra = q.t().dot(&extra);
-    let extra_orth = &extra - &q.dot(&q_t_extra);
-    anchor_dense.column_mut(k_alias).assign(&extra_orth);
-    let anchor_design = DesignMatrix::Dense(DenseDesignMatrix::from(anchor_dense.clone()));
-    use super::deviation_runtime::ParametricAnchorBlock;
-    let p_before = link_prepared.runtime.basis_dim();
-    // effective_rank(C): the same compile against the extra column alone, which
-    // lies outside span(C) and so aliases nothing. A simple-ended link basis's
-    // outermost ramps are nearly flat over the training rows, so this can sit
-    // below p_c (gam#3011).
-    let mut reference = link_prepared.clone();
-    let extra_design = DesignMatrix::Dense(DenseDesignMatrix::from(
-        extra_orth.clone().insert_axis(ndarray::Axis(1)),
-    ));
-    install_compiled_flex_block_into_runtime(
-        &mut reference,
-        &q0_seed,
-        &link_cfg,
-        &[(&extra_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
-    .expect("effective rank of the candidate");
-    let effective_rank = reference.runtime.basis_dim();
-    assert!(
-        effective_rank > k_alias && effective_rank <= p_before,
-        "partial-alias test needs effective_rank(C) > k_alias, got effective_rank={effective_rank}, \
-         k_alias={k_alias}, p_c={p_before}",
-    );
-    install_compiled_flex_block_into_runtime(
-        &mut link_prepared,
-        &q0_seed,
-        &link_cfg,
-        &[(&anchor_design, ParametricAnchorBlock::Marginal)],
-        &[],
-        &weights,
-    )
-    .expect("partial alias must keep the surviving rank");
-    let p_after = link_prepared.runtime.basis_dim();
-    assert_eq!(
-        p_after,
-        effective_rank - k_alias,
-        "partial alias should drop exactly the {} aliased directions; got {} -> {} \
-         (effective rank {})",
-        k_alias,
-        p_before,
-        p_after,
-        effective_rank,
-    );
-    let new_design = link_prepared
-        .runtime
-        .design_at_training_with_residual(&q0_seed)
-        .expect("design after orthogonalisation");
-    let cross = anchor_dense.t().dot(&new_design);
-    let max_abs = cross.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let anchor_norm = anchor_dense.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let cand_norm = new_design.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = (anchor_norm * cand_norm).max(1.0);
-    assert!(
-        max_abs <= 1.0e-9 * scale,
-        "AᵀC̃ should be at noise floor; max|.|={max_abs:.3e}, scale={scale:.3e}",
-    );
+    link.compile(Some(&anchor), None);
+    assert_eq!(link.width(), effective - shared);
+    link.assert_orthogonal_to(&anchor);
 }
 
 #[test]
@@ -1775,89 +1493,129 @@ fn rigid_block_states(
     vec![scalar_block_state(q, n), scalar_block_state(b, n)]
 }
 
-#[test]
-fn bernoulli_log_likelihood_subsample_full_equals_unsampled() {
+/// Checks how a sum over rows treats the outer row sample. `at` returns every
+/// channel of the result. A mask of all rows must give the unsampled value, and
+/// a half mask must give `n / m` times the plain sum over its rows. Returns the
+/// unsampled and the half-mask values.
+fn assert_row_mask_scales(
+    n: usize,
+    label: &str,
+    at: impl Fn(&BlockwiseFitOptions) -> Vec<f64>,
+) -> [Vec<f64>; 2] {
     use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
+    let masked = |mask: OuterScoreSubsample| {
+        let mut options = BlockwiseFitOptions::default();
+        options.outer_score_subsample = Some(Arc::new(mask));
+        at(&options)
+    };
+    let close = |mask: &str, got: &[f64], want: &[f64]| {
+        assert_eq!(got.len(), want.len(), "{label}, {mask}");
+        for (entry, (got, want)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-12 * want.abs().max(1.0),
+                "{label}, {mask}, entry {entry}: {got} against {want}"
+            );
+        }
+    };
+    let unsampled = at(&BlockwiseFitOptions::default());
+    let every_row = OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 1);
+    close("every row", &masked(every_row), &unsampled);
+
+    let even: Vec<usize> = (0..n).step_by(2).collect();
+    let m = even.len();
+    let plain = masked(OuterScoreSubsample::with_uniform_weight(even.clone(), m, 0, 1.0));
+    let expected: Vec<f64> = plain.iter().map(|sum| sum * n as f64 / m as f64).collect();
+    let half = masked(OuterScoreSubsample::from_uniform_inclusion_mask(even, n, 2));
+    close("even rows", &half, &expected);
+    [unsampled, half]
+}
+
+/// The objective, score and dense Hessian channels as one vector.
+fn psi_channels(
+    objective: f64,
+    score: &Array1<f64>,
+    hessian: &Array2<f64>,
+    operator: Option<&Arc<dyn HyperOperator>>,
+) -> Vec<f64> {
+    let operator = operator.map(|operator| operator.to_dense()).unwrap_or_default();
+    std::iter::once(&objective)
+        .chain(score)
+        .chain(hessian)
+        .chain(&operator)
+        .copied()
+        .collect()
+}
+
+fn first_psi_channels(terms: ExactNewtonJointPsiTerms) -> Vec<f64> {
+    psi_channels(
+        terms.objective_psi,
+        &terms.score_psi,
+        &terms.hessian_psi,
+        terms.hessian_psi_operator.as_ref(),
+    )
+}
+
+fn second_psi_channels(terms: ExactNewtonJointPsiSecondOrderTerms) -> Vec<f64> {
+    psi_channels(
+        terms.objective_psi_psi,
+        &terms.score_psi_psi,
+        &terms.hessian_psi_psi,
+        terms.hessian_psi_psi_operator.as_ref(),
+    )
+}
+
+#[test]
+fn row_mask_scales_the_log_likelihood() {
+    let n = 200;
     let family = make_rigid_test_family(n);
     let states = rigid_block_states(&family, 0.3, 0.4);
-
-    let baseline = family
-        .log_likelihood_only(&states)
-        .expect("baseline ll (no subsample)");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full_mask = family
-        .log_likelihood_only_with_options(&states, &opts_full)
-        .expect("ll with mask=full");
-
-    let rel = ((with_full_mask - baseline) / baseline.abs().max(1.0)).abs();
+    let [full, half] = assert_row_mask_scales(n, "log likelihood", |options| {
+        vec![
+            family
+                .log_likelihood_only_with_options(&states, options)
+                .expect("log likelihood"),
+        ]
+    });
     assert!(
-        rel < 1e-12,
-        "subsample(mask=full) {} differs from baseline {} by rel {}",
-        with_full_mask,
-        baseline,
-        rel
+        (half[0] - full[0]).abs() < 0.05 * full[0].abs().max(1.0),
+        "half the rows should estimate the whole sum: {half:?} against {full:?}"
     );
 }
 
 #[test]
-fn bernoulli_log_likelihood_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_rigid_test_family(n);
+fn row_mask_scales_every_sigma_derivative() {
+    let n = 200;
+    let family = make_sigma_aware_test_family(n);
     let states = rigid_block_states(&family, 0.3, 0.4);
-
-    // Even rows only: weight_scale = n / (n/2) = 2.0
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .log_likelihood_only_with_options(&states, &opts_half)
-        .expect("ll with mask=even");
-
-    // Compute the unscaled even-row sum directly via a full-mask
-    // call on a reduced family (just check identity 2 * Σ_even ≈ scaled).
-    // Construct an "even-only" full call by building a custom mask
-    // covering the same rows but with weight_scale = 1.0.
-    let mut opts_even_unscaled = BlockwiseFitOptions::default();
-    opts_even_unscaled.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::with_uniform_weight(even_mask, m, 0, 1.0),
-    ));
-    let raw_even_sum = family
-        .log_likelihood_only_with_options(&states, &opts_even_unscaled)
-        .expect("raw even-row ll sum");
-
-    let expected_scaled = (n as f64 / m as f64) * raw_even_sum;
-    let rel = ((scaled - expected_scaled) / expected_scaled.abs().max(1.0)).abs();
-    assert!(
-        rel < 1e-12,
-        "scaled {} != 2*even_sum {} (rel {})",
-        scaled,
-        expected_scaled,
-        rel
-    );
-
-    // Horvitz-Thompson: 2 * Σ_even should approximate the full-data sum.
-    // For a smooth integrand on a moderately fine grid, ~5% relative
-    // accuracy is plenty.
-    let baseline = family
-        .log_likelihood_only(&states)
-        .expect("baseline ll");
-    let ht_rel = ((scaled - baseline) / baseline.abs().max(1.0)).abs();
-    assert!(
-        ht_rel < 0.05,
-        "Horvitz-Thompson scaled {} not near baseline {} (rel {})",
-        scaled,
-        baseline,
-        ht_rel
-    );
+    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
+    assert_row_mask_scales(n, "first derivative", |options| {
+        first_psi_channels(
+            family
+                .sigma_exact_joint_psi_terms_with_options(&states, &specs, options)
+                .expect("sigma terms")
+                .expect("sigma terms present"),
+        )
+    });
+    assert_row_mask_scales(n, "second derivative", |options| {
+        second_psi_channels(
+            family
+                .sigma_exact_joint_psisecond_order_terms_with_options(&states, options)
+                .expect("second sigma terms")
+                .expect("second sigma terms present"),
+        )
+    });
+    assert_row_mask_scales(n, "Hessian drift", |options| {
+        family
+            .sigma_exact_joint_psihessian_directional_derivative_with_options(
+                &states,
+                &array![0.1, -0.2],
+                options,
+            )
+            .expect("sigma Hessian drift")
+            .expect("sigma Hessian drift present")
+            .into_iter()
+            .collect()
+    });
 }
 
 /// Same shape as `make_rigid_test_family` but with a non-zero
@@ -1868,365 +1626,69 @@ fn make_sigma_aware_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
     family
 }
 
-fn rel_diff_array1(a: &Array1<f64>, b: &Array1<f64>) -> f64 {
-    let mut max = 0.0f64;
-    for i in 0..a.len() {
-        let d = (a[i] - b[i]).abs() / b[i].abs().max(1.0);
-        if d > max {
-            max = d;
-        }
-    }
-    max
-}
-
-fn rel_diff_array2(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-    let mut max = 0.0f64;
-    for ((i, j), &av) in a.indexed_iter() {
-        let bv = b[[i, j]];
-        let d = (av - bv).abs() / bv.abs().max(1.0);
-        if d > max {
-            max = d;
-        }
-    }
-    max
-}
-
-#[test]
-fn bernoulli_sigma_psi_terms_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
-
-    let baseline = family
-        .sigma_exact_joint_psi_terms(&states, &specs)
-        .expect("baseline psi terms")
-        .expect("baseline some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_full)
-        .expect("psi terms with full mask")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi - baseline.objective_psi)
-        / baseline.objective_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let score_rel = rel_diff_array1(&with_full.score_psi, &baseline.score_psi);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-    let h_full = with_full
-        .hessian_psi_operator
-        .as_ref()
-        .expect("op")
-        .to_dense();
-    let h_baseline = baseline
-        .hessian_psi_operator
-        .as_ref()
-        .expect("op")
-        .to_dense();
-    let h_rel = rel_diff_array2(&h_full, &h_baseline);
-    assert!(h_rel < 1e-12, "hessian rel {}", h_rel);
-}
-
-#[test]
-fn bernoulli_sigma_psi_terms_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_half)
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_raw)
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi;
-    let obj_rel = ((scaled.objective_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let exp_score = &raw.score_psi * factor;
-    let score_rel = rel_diff_array1(&scaled.score_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-    let h_scaled = scaled
-        .hessian_psi_operator
-        .as_ref()
-        .expect("op failed")
-        .to_dense();
-    let h_raw = raw
-        .hessian_psi_operator
-        .as_ref()
-        .expect("op failed")
-        .to_dense();
-    let h_exp = &h_raw * factor;
-    let h_rel = rel_diff_array2(&h_scaled, &h_exp);
-    assert!(h_rel < 1e-12, "hessian rel {}", h_rel);
-}
-
-#[test]
-fn bernoulli_sigma_psi_second_order_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-
-    let baseline = family
-        .sigma_exact_joint_psisecond_order_terms(&states)
-        .expect("baseline")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_full)
-        .expect("with full mask")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi_psi - baseline.objective_psi_psi)
-        / baseline.objective_psi_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let score_rel = rel_diff_array1(&with_full.score_psi_psi, &baseline.score_psi_psi);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn bernoulli_sigma_psi_second_order_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_half)
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .sigma_exact_joint_psisecond_order_terms_with_options(&states, &opts_raw)
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi_psi;
-    let obj_rel = ((scaled.objective_psi_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let exp_score = &raw.score_psi_psi * factor;
-    let score_rel = rel_diff_array1(&scaled.score_psi_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn bernoulli_sigma_psihessian_directional_derivative_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let dir = array![0.1, -0.2];
-
-    let baseline = family
-        .sigma_exact_joint_psihessian_directional_derivative(&states, &dir)
-        .expect("baseline")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(&states, &dir, &opts_full)
-        .expect("with full")
-        .expect("some");
-
-    let rel = rel_diff_array2(&with_full, &baseline);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
-#[test]
-fn bernoulli_sigma_psihessian_directional_derivative_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_sigma_aware_test_family(n);
-    let states = rigid_block_states(&family, 0.3, 0.4);
-    let dir = array![0.1, -0.2];
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(&states, &dir, &opts_half)
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .sigma_exact_joint_psihessian_directional_derivative_with_options(&states, &dir, &opts_raw)
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw * factor;
-    let rel = rel_diff_array2(&scaled, &exp);
-    assert!(rel < 1e-12, "drift rel {}", rel);
+/// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
+fn rel_diff<D: ndarray::Dimension>(
+    a: &ndarray::Array<f64, D>,
+    b: &ndarray::Array<f64, D>,
+) -> f64 {
+    assert_eq!(a.shape(), b.shape());
+    a.iter().zip(b).fold(0.0, |max, (a, b)| {
+        let gap = (a - b).abs() / b.abs().max(1.0);
+        if gap.is_nan() || gap > max { gap } else { max }
+    })
 }
 
 #[test]
 fn bernoulli_psi_workspace_with_options_threads_subsample_to_first_order() {
-    use crate::custom_family::CustomFamilyBlockPsiDerivative;
     use crate::outer_subsample::OuterScoreSubsample;
 
-    // Build a sigma-aware family at n=200 with the sigma-aux derivative
-    // entry on the slope block (last block).
     let n = 200usize;
     let family = make_sigma_aware_test_family(n);
     let states = rigid_block_states(&family, 0.3, 0.4);
     let specs = vec![dummy_blockspec(1, n), dummy_blockspec(1, n)];
-    let derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>> = vec![
+    let empty = Array2::zeros((0, 0));
+    let derivative_blocks = vec![
         Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative::new(
-            None,
-            Array2::zeros((0, 0)),
-            Array2::zeros((0, 0)),
-            None,
-            None,
-            None,
-            None,
-        )],
+        vec![CustomFamilyBlockPsiDerivative::new(None, empty.clone(), empty, None, None, None, None)],
     ];
-    // This fixture compares the workspace's SIGMA first-order terms against the
-    // family-level sigma path, so the layout must actually declare the sigma
-    // family axis; `sigma_psi` is that axis's global index.
+    // The layout must declare the sigma family axis; `sigma_psi` is its global index.
     let (hyper_layout, sigma_psi) = rigid_test_sigma_aux_hyper_layout(&derivative_blocks);
-
-    // Build a half-mask of even rows (factor = 2.0).
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xBEEF_CAFE),
-    ));
-
-    // Reference: call the family-level subsample-aware sigma path directly.
-    let direct = family
-        .sigma_exact_joint_psi_terms_with_options(&states, &specs, &opts_half)
-        .expect("direct sigma terms with options")
-        .expect("direct some");
-
-    // Workspace path: build via the new outer-aware trait method and call
-    // first_order_terms at the sigma-aux psi index. The subsample must
-    // arrive intact through the workspace boundary.
-    let ws = family
-        .exact_newton_joint_psi_workspace_with_options(
-            &states,
-            &specs,
-            &hyper_layout,
-            &opts_half,
+    let through_workspace = |options: &BlockwiseFitOptions| {
+        first_psi_channels(
+            family
+                .exact_newton_joint_psi_workspace_with_options(
+                    &states,
+                    &specs,
+                    &hyper_layout,
+                    options,
+                )
+                .expect("workspace")
+                .expect("workspace present")
+                .first_order_terms(sigma_psi)
+                .expect("first order terms")
+                .expect("first order terms present"),
         )
-        .expect("workspace with options")
-        .expect("workspace some");
-    let via_ws = ws
-        .first_order_terms(sigma_psi)
-        .expect("ws first_order_terms")
-        .expect("some");
-
-    // Bit-for-bit equality is the right contract here: both paths take the
-    // same masked rows, the same Horvitz-Thompson rescaling, and the same
-    // fixed RNG seed-derived weight scale.
-    assert_eq!(via_ws.objective_psi, direct.objective_psi);
-    let score_rel = rel_diff_array1(&via_ws.score_psi, &direct.score_psi);
-    assert!(score_rel == 0.0, "score_psi diverged: rel {}", score_rel);
-    let h_ws = via_ws
-        .hessian_psi_operator
-        .as_ref()
-        .expect("ws hessian op")
-        .to_dense();
-    let h_direct = direct
-        .hessian_psi_operator
-        .as_ref()
-        .expect("direct hessian op")
-        .to_dense();
-    let h_rel = rel_diff_array2(&h_ws, &h_direct);
-    assert!(h_rel == 0.0, "hessian diverged: rel {}", h_rel);
-
-    // Sanity: confirm the half-mask path is actually scaled relative to
-    // the unsampled (full-data) workspace, so we know the subsample took
-    // effect rather than silently being ignored.
-    let ws_full = family
-        .exact_newton_joint_psi_workspace_with_options(
-            &states,
-            &specs,
-            &hyper_layout,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("workspace full")
-        .expect("some");
-    let via_ws_full = ws_full
-        .first_order_terms(sigma_psi)
-        .expect("ws_full first_order_terms")
-        .expect("some");
-    // The half-mask subsample should give a different (rescaled) value
-    // than the full-data path; if it matched bit-for-bit, the subsample
-    // never made it through.
-    assert!(
-        (via_ws.objective_psi - via_ws_full.objective_psi).abs() > 1e-9,
-        "subsample objective {} too close to full-data {} (subsample not threaded?)",
-        via_ws.objective_psi,
-        via_ws_full.objective_psi
+    };
+    let mut half = BlockwiseFitOptions::default();
+    half.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::from_uniform_inclusion_mask(
+        (0..n).step_by(2).collect(),
+        n,
+        0xBEEF_CAFE,
+    )));
+    let direct = first_psi_channels(
+        family
+            .sigma_exact_joint_psi_terms_with_options(&states, &specs, &half)
+            .expect("direct sigma terms")
+            .expect("direct sigma terms present"),
     );
-    let m_f = m as f64;
-    let n_f = n as f64;
-    // The rescaling magnitude should be of order n/m relative to half-mask
-    // raw row sum; we simply require the subsample-aware result to be
-    // within a factor of (n/m)*2 of the full-data result, as a coarse
-    // sanity check that we haven't accidentally double-scaled.
-    let ratio_bound = (n_f / m_f) * 2.0 + 1.0;
-    let ratio = (via_ws.objective_psi.abs() + 1.0) / (via_ws_full.objective_psi.abs() + 1.0);
+    // Both take the same masked rows and weights, so they agree bit for bit.
+    assert_eq!(through_workspace(&half), direct);
+    let full = through_workspace(&BlockwiseFitOptions::default());
     assert!(
-        ratio < ratio_bound && (1.0 / ratio) < ratio_bound,
-        "subsample/full ratio {} outside coarse bound {}",
-        ratio,
-        ratio_bound
+        (full[0] - direct[0]).abs() > 1e-9,
+        "the row mask did not reach the workspace: {} {}",
+        full[0],
+        direct[0]
     );
 }
 
@@ -2237,100 +1699,45 @@ fn build_test_link_deviation_block_from_seed(
     build_link_deviation_block_from_knots_design_seed_and_weights(seed, seed, cfg)
 }
 
+/// The deviation bases leave out the null space of their highest-order
+/// smoothness penalty, so that penalty has full rank and the penalised joint
+/// Hessian stays well conditioned wherever the linear predictor lies.
 #[test]
-fn score_warp_basis_smoothness_penalty_is_full_rank() {
-    // Replaces the old data-distribution moment-anchor test. After the
-    // smoothness-null-space drop (β-independent identifiability), the
-    // integrated derivative penalty at the configured max derivative
-    // order must be full rank on the transformed basis — the
-    // {constants, linears, ...} null space is structurally absent
-    // from the parameterization. This is the property that makes
-    // joint H+S well-conditioned during PIRLS regardless of how β
-    // shifts the linear-predictor distribution.
-    let seed = array![-2.0, -1.0, 0.0, 1.0, 2.0];
+fn deviation_basis_smoothness_penalty_is_full_rank() {
+    use gam_linalg::faer_ndarray::FaerEigh;
     let cfg = DeviationBlockConfig {
         num_internal_knots: 5,
         ..DeviationBlockConfig::default()
     };
-    let prepared = build_score_warp_deviation_block_from_seed(&seed, &cfg).expect("build smoothness-null-space-drop score-warp");
-    let max_order = cfg
+    let order = cfg
         .penalty_orders
         .iter()
         .copied()
         .max()
-        .or(Some(cfg.penalty_order))
-        .filter(|o| *o > 0)
-        .expect("test config has a positive penalty order");
-    let (penalty, nullity) = prepared
-        .runtime
-        .integrated_derivative_penalty_with_nullity(max_order)
-        .expect("integrated penalty on transformed basis");
-    assert_eq!(
-        nullity, 0,
-        "smoothness-null-space-drop basis must have zero nullity at the max configured \
-             derivative order; got {nullity}"
+        .unwrap_or(cfg.penalty_order);
+    assert!(order > 0);
+    let warp =
+        build_score_warp_deviation_block_from_seed(&array![-2.0, -1.0, 0.0, 1.0, 2.0], &cfg);
+    let link = build_test_link_deviation_block_from_seed(
+        &array![-2.0, -0.8, -0.1, 0.4, 1.3, 2.1],
+        &cfg,
     );
-    // Cross-check via eigendecomposition that all eigenvalues exceed the
-    // numerical positive-eigenvalue threshold — confirms full rank
-    // beyond the rank-reporting heuristic.
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let (evals, _) = penalty.eigh(faer::Side::Lower).expect("eigendecomposition of transformed-basis penalty");
-    let evals_slice = evals
-        .as_slice()
-        .expect("contiguous transformed-basis penalty eigenvalues");
-    let threshold =
-        gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(evals_slice);
-    let smallest = evals_slice.iter().copied().fold(f64::INFINITY, f64::min);
-    assert!(
-        smallest > threshold,
-        "smallest eigenvalue {smallest} of transformed-basis penalty must exceed positive \
-             threshold {threshold} — null space was not fully dropped"
-    );
-}
-
-#[test]
-fn link_deviation_basis_smoothness_penalty_is_full_rank() {
-    // Mirror of `score_warp_basis_smoothness_penalty_is_full_rank` for
-    // the link-deviation entry point. Same property, same proof: full
-    // rank of the integrated derivative penalty on the transformed
-    // basis.
-    let q = array![-2.0, -0.8, -0.1, 0.4, 1.3, 2.1];
-    let cfg = DeviationBlockConfig {
-        num_internal_knots: 5,
-        ..DeviationBlockConfig::default()
-    };
-    let prepared = build_link_deviation_block_from_knots_design_seed_and_weights(&q, &q, &cfg)
-        .expect("build smoothness-null-space-drop link-deviation");
-    let max_order = cfg
-        .penalty_orders
-        .iter()
-        .copied()
-        .max()
-        .or(Some(cfg.penalty_order))
-        .filter(|o| *o > 0)
-        .expect("test config has a positive penalty order");
-    let (penalty, nullity) = prepared
-        .runtime
-        .integrated_derivative_penalty_with_nullity(max_order)
-        .expect("integrated penalty on transformed basis");
-    assert_eq!(
-        nullity, 0,
-        "smoothness-null-space-drop basis must have zero nullity at the max configured \
-             derivative order; got {nullity}"
-    );
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let (evals, _) = penalty.eigh(faer::Side::Lower).expect("eigendecomposition of transformed-basis penalty");
-    let evals_slice = evals
-        .as_slice()
-        .expect("contiguous transformed-basis penalty eigenvalues");
-    let threshold =
-        gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(evals_slice);
-    let smallest = evals_slice.iter().copied().fold(f64::INFINITY, f64::min);
-    assert!(
-        smallest > threshold,
-        "smallest eigenvalue {smallest} of transformed-basis penalty must exceed positive \
-             threshold {threshold} — null space was not fully dropped"
-    );
+    for (label, prepared) in [("score warp", warp), ("link", link)] {
+        let (penalty, nullity) = prepared
+            .expect("deviation block")
+            .runtime
+            .integrated_derivative_penalty_with_nullity(order)
+            .expect("integrated penalty");
+        assert_eq!(nullity, 0, "{label}");
+        let (values, _) = penalty.eigh(faer::Side::Lower).expect("penalty eigenvalues");
+        let values = values.to_vec();
+        let threshold =
+            gam_solve::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold(&values);
+        assert!(
+            values.iter().all(|value| *value > threshold),
+            "{label}: eigenvalues {values:?} should exceed {threshold}"
+        );
+    }
 }
 
 #[test]
@@ -3684,2483 +3091,192 @@ fn bms_advertises_exact_outer_hvp_and_plans_arc_outer_newton() {
 }
 
 #[test]
-fn rigid_fast_path_matches_loglik_finite_differences() {
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![1.0]),
-        weights: Arc::new(array![1.2]),
-        z: Arc::new(array![0.3]),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0]
-        ])),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0]
-        ])),
-        ..default_test_family()
-    };
-    let states_at = |q: f64, g: f64| {
-        vec![
-            ParameterBlockState {
-                beta: array![q],
-                eta: array![q],
-            },
-            ParameterBlockState {
-                beta: array![g],
-                eta: array![g],
-            },
-        ]
-    };
-    let q = 0.4;
-    let g = 0.7;
-    let block_states = states_at(q, g);
-    let eval = family
-        .evaluate(&block_states)
-        .expect("rigid family evaluation");
-    let grad_q = match &eval.blockworking_sets[0] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected exact-newton marginal block")
-        }
-    };
-    let grad_g = match &eval.blockworking_sets[1] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected exact-newton slope block")
-        }
-    };
-    let hess_qq = match &eval.blockworking_sets[0] {
-        BlockWorkingSet::ExactNewton { hessian, .. } => match hessian {
-            SymmetricMatrix::Dense(h) => h[[0, 0]],
-            _ => panic!("expected dense marginal Hessian"),
-        },
-        BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected exact-newton marginal block")
-        }
-    };
-    let hess_gg = match &eval.blockworking_sets[1] {
-        BlockWorkingSet::ExactNewton { hessian, .. } => match hessian {
-            SymmetricMatrix::Dense(h) => h[[0, 0]],
-            _ => panic!("expected dense slope Hessian"),
-        },
-        BlockWorkingSet::Diagonal { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected exact-newton slope block")
-        }
-    };
-
+fn rigid_fast_path_matches_the_exact_row_derivatives() {
+    let family = test_family_with_intercept_designs(array![1.0], array![1.2], array![0.3]);
+    let states = vec![scalar_block_state(0.4, 1), scalar_block_state(0.7, 1)];
+    let eval = family.evaluate(&states).expect("rigid family evaluation");
     let cache = family
-        .build_exact_eval_cache(&block_states)
+        .build_exact_eval_cache(&states)
         .expect("rigid exact eval cache");
-    let row_ctx = family
-        .build_row_exact_context(0, &block_states, None)
+    let context = family
+        .build_row_exact_context(0, &states, None)
         .expect("rigid row context");
-    let (_, primary_grad, primary_hess) = family
-        .compute_row_primary_gradient_hessian(0, &block_states, &cache.primary, &row_ctx)
+    let (_, gradient, hessian) = family
+        .compute_row_primary_gradient_hessian(0, &states, &cache.primary, &context)
         .expect("rigid exact row derivatives");
-    let expected_score_q =
-        BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-            primary_grad[0],
+    assert_eq!(eval.blockworking_sets.len(), 2);
+    for (block, working_set) in eval.blockworking_sets.iter().enumerate() {
+        let BlockWorkingSet::ExactNewton {
+            gradient: score,
+            hessian: SymmetricMatrix::Dense(curvature),
+        } = working_set
+        else {
+            panic!("block {block} should be exact Newton with a dense Hessian");
+        };
+        let expected =
+            BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
+                gradient[block],
+            );
+        assert!((score[0] - expected).abs() < 1e-10, "block {block}: {score} {expected}");
+        assert!(
+            (curvature[[0, 0]] - hessian[[block, block]]).abs() < 1e-10,
+            "block {block}: {curvature} {hessian}"
         );
-    let expected_score_g =
-        BernoulliMarginalSlopeFamily::exact_newton_score_component_from_objective_gradient(
-            primary_grad[1],
-        );
-
-    assert!(
-        (grad_q - expected_score_q).abs() < 1e-10,
-        "marginal gradient mismatch: fast={grad_q:.12e}, exact={expected_score_q:.12e}"
-    );
-    assert!(
-        (grad_g - expected_score_g).abs() < 1e-10,
-        "slope gradient mismatch: fast={grad_g:.12e}, exact={expected_score_g:.12e}"
-    );
-    assert!(
-        (hess_qq - primary_hess[[0, 0]]).abs() < 1e-10,
-        "marginal Hessian mismatch: fast={hess_qq:.12e}, exact={:.12e}",
-        primary_hess[[0, 0]]
-    );
-    assert!(
-        (hess_gg - primary_hess[[1, 1]]).abs() < 1e-10,
-        "slope Hessian mismatch: fast={hess_gg:.12e}, exact={:.12e}",
-        primary_hess[[1, 1]]
-    );
+    }
 }
 
-/// Exercises the w-only (link_dev without score_warp) layout through the
-/// full gradient + Hessian path, verifying that:
-///   (a) no index-out-of-bounds panic occurs,
-///   (b) all outputs are finite,
-///   (c) the Hessian is symmetric.
-///
-/// This guards against arity bookkeeping bugs where the directional-jet or
-/// block-slice code assumes both h and w blocks are present.
 #[test]
-fn w_only_gradient_hessian_finite_and_symmetric() {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_test_link_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build link deviation block");
-    let link_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("link initial beta")
-        .len();
-    // Non-trivial link coefficients to exercise all jet branches.
-    let beta_link = Array1::from_iter((0..link_dim).map(|idx| 0.05 * (idx as f64 + 1.0)));
+fn flex_row_hessian_is_finite_and_symmetric_in_every_layout() {
+    for (label, score_warp, link_dev, intercepts) in FLEX_LAYOUTS {
+        let (family, states) = flex_layout(score_warp, link_dev, intercepts);
+        let slices = block_slices(&family);
+        let primary = primary_slices(&slices);
+        assert_eq!((slices.h.is_some(), slices.w.is_some()), (score_warp, link_dev), "{label}");
+        assert_eq!((primary.h.is_some(), primary.w.is_some()), (score_warp, link_dev), "{label}");
+        let deviations: usize = states[2..].iter().map(|state| state.beta.len()).sum();
+        assert_eq!(primary.total, 2 + deviations, "{label}");
+        for row in 0..family.z.len() {
+            let context = family
+                .build_row_exact_context(row, &states, None)
+                .expect("row context");
+            let (_, gradient, hessian) = family
+                .compute_row_primary_gradient_hessian(row, &states, &primary, &context)
+                .expect("row gradient and Hessian");
+            assert_eq!(gradient.len(), primary.total, "{label}, row {row}");
+            assert_eq!(hessian.dim(), (primary.total, primary.total), "{label}, row {row}");
+            assert!(gradient.iter().all(|value| value.is_finite()), "{label}, row {row}");
+            assert!(
+                hessian
+                    .indexed_iter()
+                    .all(|((a, b), value)| (value - hessian[[b, a]]).abs() < 1e-10),
+                "{label}, row {row}: {hessian}"
+            );
+        }
+    }
+}
 
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![0.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Arc::new(Array1::ones(seed.len())),
-        z: Arc::new(seed.clone()),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        link_dev: Some(prepared.runtime.clone()),
-        ..default_test_family()
-    };
-
-    // Three blocks: marginal (dim 0), slope (dim 0), link_dev.
-    // eta is irrelevant for zero-column designs; use zeros.
-    let block_states = vec![
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(beta_link.clone(), seed.len()),
+/// The third and fourth derivatives, both summed over the data in the
+/// coefficients and row by row in the primaries.
+#[test]
+fn flex_contractions_are_symmetric_and_multilinear_in_every_layout() {
+    // Leading entries in the marginal, slope, score-warp and link blocks.
+    const DIRECTIONS: [[[f64; 2]; 4]; 3] = [
+        [[0.7, 0.0], [-0.2, 0.0], [0.1, -0.05], [0.08, 0.0]],
+        [[-0.4, 0.0], [0.3, 0.0], [-0.03, 0.0], [0.06, -0.02]],
+        [[0.11, 0.0], [-0.09, 0.0], [0.04, 0.0], [-0.05, 0.0]],
     ];
+    let directions = |total: usize, blocks: [std::ops::Range<usize>; 4]| {
+        DIRECTIONS.map(|entries| {
+            let mut direction = Array1::zeros(total);
+            for (block, values) in blocks.iter().zip(entries) {
+                for (at, value) in block.clone().zip(values) {
+                    direction[at] = value;
+                }
+            }
+            direction
+        })
+    };
+    for (label, score_warp, link_dev, intercepts) in FLEX_LAYOUTS {
+        let (family, states) = flex_layout(score_warp, link_dev, intercepts);
+        let slices = block_slices(&family);
+        let summed = assert_contractions_are_multilinear(
+            label,
+            &directions(
+                slices.total,
+                [
+                    slices.marginal.clone(),
+                    slices.slope.clone(),
+                    slices.h.clone().unwrap_or_default(),
+                    slices.w.clone().unwrap_or_default(),
+                ],
+            ),
+            |u| {
+                family
+                    .exact_newton_joint_hessian_directional_derivative(&states, u)
+                    .expect("third derivative")
+                    .expect("third derivative matrix")
+            },
+            |u, v| {
+                family
+                    .exact_newton_joint_hessiansecond_directional_derivative(&states, u, v)
+                    .expect("fourth derivative")
+                    .expect("fourth derivative matrix")
+            },
+        );
+        // At a zero slope the score warp enters the likelihood only through the
+        // slope direction, which an empty design cannot express.
+        assert!(
+            !intercepts || (summed.0 > 1e-10 && summed.1 > 1e-10),
+            "{label}: the derivatives vanish, {summed:?}"
+        );
 
-    let slices = block_slices(&family);
-    assert!(slices.h.is_none(), "score-warp absent → no h slice");
-    let primary = primary_slices(&slices);
-    assert!(primary.h.is_none(), "primary h absent");
-    assert_eq!(primary.total, 2 + link_dim);
-
-    // Exercise every row — different z values exercise different link
-    // regimes (negative tail, near zero, positive tail).
-    for row in 0..seed.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-
-        let (_, grad, hess) = family
-            .compute_row_primary_gradient_hessian(row, &block_states, &primary, &row_ctx)
-            .unwrap_or_else(|e| {
-                panic!("row {row}: compute_row_primary_gradient_hessian failed: {e}")
-            });
-
-        assert_eq!(
-            grad.len(),
+        let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
+        let primary = &cache.primary;
+        let along = directions(
             primary.total,
-            "row {row}: gradient length mismatch"
+            [
+                primary.q..primary.q + 1,
+                primary.slope..primary.slope + 1,
+                primary.h.clone().unwrap_or_default(),
+                primary.w.clone().unwrap_or_default(),
+            ],
         );
-        assert_eq!(
-            hess.dim(),
-            (primary.total, primary.total),
-            "row {row}: hessian shape mismatch"
-        );
+        let mut largest = (0.0_f64, 0.0_f64);
+        for row in 0..family.z.len() {
+            let context = family
+                .build_row_exact_context(row, &states, None)
+                .expect("row context");
+            let (third, fourth) = assert_contractions_are_multilinear(
+                &format!("{label}, row {row}"),
+                &along,
+                |u| {
+                    family
+                        .row_primary_third_contracted(row, &states, &cache, &context, u)
+                        .expect("row third derivative")
+                },
+                |u, v| {
+                    family
+                        .row_primary_fourth_contracted(row, &states, &cache, &context, u, v)
+                        .expect("row fourth derivative")
+                },
+            );
+            largest = (largest.0.max(third), largest.1.max(fourth));
+        }
         assert!(
-            grad.iter().all(|v| v.is_finite()),
-            "row {row}: non-finite gradient entry: {grad:?}"
+            largest.0 > 1e-10 && largest.1 > 1e-10,
+            "{label}: the row derivatives vanish, {largest:?}"
         );
-        assert!(
-            hess.iter().all(|v| v.is_finite()),
-            "row {row}: non-finite hessian entry"
-        );
+    }
+}
 
-        // Symmetry check.
-        for a in 0..primary.total {
-            for b in 0..a {
-                let diff = (hess[[a, b]] - hess[[b, a]]).abs();
+#[test]
+fn flex_block_gradients_match_loglik_finite_differences() {
+    for (label, score_warp, link_dev, intercepts) in FLEX_LAYOUTS {
+        if !intercepts {
+            continue;
+        }
+        let (family, states) = flex_layout(score_warp, link_dev, intercepts);
+        let eval = family.evaluate(&states).expect("family evaluation");
+        assert_eq!(eval.blockworking_sets.len(), states.len(), "{label}");
+        for (block, working_set) in eval.blockworking_sets.iter().enumerate() {
+            let BlockWorkingSet::ExactNewton { gradient, .. } = working_set else {
+                panic!("{label}: block {block} should be exact Newton");
+            };
+            for (at, &analytic) in gradient.iter().enumerate() {
+                let value = |step: f64| {
+                    let mut moved = states.clone();
+                    moved[block].beta[at] += step;
+                    if block < 2 {
+                        moved[block].eta += step;
+                    }
+                    family.log_likelihood_only(&moved).expect("log likelihood")
+                };
+                let numeric = (value(1e-5) - value(-1e-5)) / 2e-5;
                 assert!(
-                    diff < 1e-10,
-                    "row {row}: hessian asymmetry at ({a},{b}): \
-                         H[{a},{b}]={:.6e} vs H[{b},{a}]={:.6e}, diff={diff:.3e}",
-                    hess[[a, b]],
-                    hess[[b, a]]
+                    (analytic - numeric).abs() < 2e-4,
+                    "{label}, block {block}, entry {at}: {analytic} against {numeric}"
                 );
             }
-        }
-    }
-}
-
-#[test]
-fn h_only_gradient_hessian_finite_and_symmetric() {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_score_warp_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build score-warp block");
-    let score_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("score-warp initial beta")
-        .len();
-    let beta_score = Array1::from_iter((0..score_dim).map(|idx| 0.04 * (idx as f64 + 1.0)));
-
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![0.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Arc::new(Array1::ones(seed.len())),
-        z: Arc::new(seed.clone()),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        score_warp: Some(prepared.runtime.clone()),
-        ..default_test_family()
-    };
-
-    let block_states = vec![
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(beta_score, seed.len()),
-    ];
-
-    let slices = block_slices(&family);
-    assert!(slices.w.is_none(), "link-dev absent → no w slice");
-    let primary = primary_slices(&slices);
-    assert!(primary.w.is_none(), "primary w absent");
-    assert_eq!(primary.total, 2 + score_dim);
-
-    for row in 0..seed.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-
-        let (_, grad, hess) = family
-            .compute_row_primary_gradient_hessian(row, &block_states, &primary, &row_ctx)
-            .unwrap_or_else(|e| {
-                panic!("row {row}: compute_row_primary_gradient_hessian failed: {e}")
-            });
-
-        assert_eq!(
-            grad.len(),
-            primary.total,
-            "row {row}: gradient length mismatch"
-        );
-        assert_eq!(
-            hess.dim(),
-            (primary.total, primary.total),
-            "row {row}: hessian shape mismatch"
-        );
-        assert!(
-            grad.iter().all(|v| v.is_finite()),
-            "row {row}: non-finite gradient entry: {grad:?}"
-        );
-        assert!(
-            hess.iter().all(|v| v.is_finite()),
-            "row {row}: non-finite hessian entry"
-        );
-
-        for a in 0..primary.total {
-            for b in 0..a {
-                let diff = (hess[[a, b]] - hess[[b, a]]).abs();
-                assert!(
-                    diff < 1e-10,
-                    "row {row}: hessian asymmetry at ({a},{b}): \
-                         H[{a},{b}]={:.6e} vs H[{b},{a}]={:.6e}, diff={diff:.3e}",
-                    hess[[a, b]],
-                    hess[[b, a]]
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn w_only_exact_outer_directional_derivatives_are_present_and_finite() {
-    // #2347 PRINCIPLED FIX (mirrors the h_only sibling). This test previously
-    // used zero-width marginal/slope designs, forcing b ≡ 0. At b = 0 the
-    // link argument u = a + b·z is constant in z, so the link-warp deviation
-    // L(u) = L(a) does not vary across the row and its outer directional
-    // derivatives are STRUCTURALLY zero — the FD of the joint Hessian in a
-    // w-only direction is ~4e-12 (noise). The test only "passed" because the
-    // pre-#2347 flex third dropped the intercept a-chain and produced a spurious
-    // nonzero value; the corrected third matches the FD (~0), so `max > 1e-10`
-    // is analytically impossible for the degenerate fixture. As with h_only,
-    // restore the geometry the test is meant to exercise: scalar marginal /
-    // slope designs at nondegenerate values (b ≠ 0) and a direction on all
-    // three blocks, so the w-only derivatives are genuinely nonzero.
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_test_link_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build link deviation block");
-    let link_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("link initial beta")
-        .len();
-    let beta_link = Array1::from_iter((0..link_dim).map(|idx| 0.05 * (idx as f64 + 1.0)));
-    let scalar_design = || {
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_elem((seed.len(), 1), 1.0),
-        ))
-    };
-
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![0.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Arc::new(Array1::ones(seed.len())),
-        z: Arc::new(seed.clone()),
-        marginal_design: scalar_design(),
-        slope_design: scalar_design(),
-        link_dev: Some(prepared.runtime.clone()),
-        ..default_test_family()
-    };
-    let block_states = vec![
-        ParameterBlockState {
-            beta: array![0.25],
-            eta: Array1::from_elem(seed.len(), 0.25),
-        },
-        ParameterBlockState {
-            beta: array![0.15],
-            eta: Array1::from_elem(seed.len(), 0.15),
-        },
-        ParameterBlockState {
-            beta: beta_link,
-            eta: Array1::zeros(seed.len()),
-        },
-    ];
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = -0.35;
-    dir_u[slices.slope.start] = 0.28;
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir_u[w_range.start + 1] = -0.07;
-    }
-
-    dir_v[slices.marginal.start] = 0.18;
-    dir_v[slices.slope.start] = -0.22;
-    dir_v[w_range.start] = 0.09;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = 0.03;
-    }
-
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("w-only third directional derivative")
-        .expect("w-only third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("w-only fourth directional derivative")
-        .expect("w-only fourth directional derivative matrix");
-
-    assert_eq!(third.dim(), (total, total));
-    assert_eq!(fourth.dim(), (total, total));
-    assert!(third.iter().all(|value| value.is_finite()));
-    assert!(fourth.iter().all(|value| value.is_finite()));
-    let max_abs_third = third
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    let max_abs_fourth = fourth
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    assert!(
-        max_abs_third > 1e-10,
-        "expected nonzero w-only third directional derivative"
-    );
-    assert!(
-        max_abs_fourth > 1e-10,
-        "expected nonzero w-only fourth directional derivative"
-    );
-
-    for i in 0..total {
-        for j in 0..i {
-            assert!((third[[i, j]] - third[[j, i]]).abs() < 1e-8);
-            assert!((fourth[[i, j]] - fourth[[j, i]]).abs() < 1e-8);
-        }
-    }
-}
-
-#[test]
-fn h_only_exact_outer_directional_derivatives_are_present_and_finite() {
-    // ROOT CAUSE (pre-4250aa07 vs current).  The pre-refactor `block_slices`
-    // sized its marginal/slope slices from `states[block_idx].beta.len()`
-    // (1 each from `dummy_block_state(array![0.0], ...)`), giving a 3-slot
-    // block-space {marginal, slope, h...} even though the design matrices
-    // were zero-width.  After the refactor, `block_slices` sizes slices from
-    // `design.ncols()`, so zero-width designs collapse marginal and slope
-    // to empty ranges.  Any write to `dir_u[slices.marginal.start]` then
-    // aliases `dir_u[slices.slope.start]` and `dir_u[h_range.start]`,
-    // which is why the refactor dropped those writes — but that also
-    // dropped the only path by which `exact_newton_joint_hessian_directional_derivative`
-    // (which maps block-space direction → primary-space direction via
-    // `marginal_design·β_marginal` → `row_dir[primary.q]` and
-    // `slope_design·β_slope` → `row_dir[primary.slope]`) could
-    // inject nonzero q / slope components.
-    //
-    // At the current state (b ≡ block_states[1].eta[row] = 0 and pure
-    // h-only block-space direction), the third directional derivative is
-    // structurally zero:
-    //
-    //   In the flex score-warp path, the h-block contribution to the
-    //   observed cell coefficient is
-    //       coeff_u[idx_h] = s · score_basis_cell_coefficients(basis_span, b)
-    //                      = s · [b·h0, b·h1, b·h2, b·h3]   (cubic_cell_kernel.rs:815)
-    //   At b = 0 this vanishes, and the only other h-index term —
-    //   coeff_bu[idx_h] = s · [h0, h1, h2, h3] — is reached via
-    //   `param_directional_from_b_family` only when `dir[primary.slope] ≠ 0`
-    //   (bernoulli_marginal_slope.rs:1799-1815).  With row_dir[q] and
-    //   row_dir[slope] both zero, every directional contraction
-    //   (coeff_dir, coeff_a_dir, coeff_aa_dir, coeff_u_dir[u], coeff_au_dir[u],
-    //   pair_directional_from_bb_family(...)) collapses to zero.
-    //   Therefore `max_abs_third > 1e-10` is analytically impossible.
-    //
-    // PRINCIPLED FIX.  Restore the block-space geometry the test is
-    // actually designed to exercise: give marginal_design and slope_design
-    // single columns of ones (the canonical "scalar" parameterisation used
-    // by the sigma FD test at rs:13436), set block_states so row-wise
-    // q_internal and b are at typical nondegenerate values, and populate
-    // dir_u / dir_v on all three blocks.  The test name was misleading:
-    // "h-only" originally referred to the score-warp (h) BLOCK being the
-    // only flex block configured (link_dev: None) — not to the direction
-    // being supported solely on h.  This fix preserves that original
-    // semantic and exercises the block→primary direction map end-to-end.
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_score_warp_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build score-warp block");
-    let score_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("score-warp initial beta")
-        .len();
-    let beta_score = Array1::from_iter((0..score_dim).map(|idx| 0.04 * (idx as f64 + 1.0)));
-    let scalar_design = || {
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::from_elem((seed.len(), 1), 1.0),
-        ))
-    };
-
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![0.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Arc::new(Array1::ones(seed.len())),
-        z: Arc::new(seed.clone()),
-        marginal_design: scalar_design(),
-        slope_design: scalar_design(),
-        score_warp: Some(prepared.runtime.clone()),
-        ..default_test_family()
-    };
-    let block_states = vec![
-        ParameterBlockState {
-            beta: array![0.25],
-            eta: Array1::from_elem(seed.len(), 0.25),
-        },
-        ParameterBlockState {
-            beta: array![0.15],
-            eta: Array1::from_elem(seed.len(), 0.15),
-        },
-        ParameterBlockState {
-            beta: beta_score,
-            eta: Array1::zeros(seed.len()),
-        },
-    ];
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = -0.35;
-    dir_u[slices.slope.start] = 0.28;
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.06;
-    }
-
-    dir_v[slices.marginal.start] = 0.18;
-    dir_v[slices.slope.start] = -0.22;
-    dir_v[h_range.start] = 0.07;
-    if h_range.len() > 1 {
-        dir_v[h_range.start + 1] = 0.05;
-    }
-
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("h-only third directional derivative")
-        .expect("h-only third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("h-only fourth directional derivative")
-        .expect("h-only fourth directional derivative matrix");
-
-    assert_eq!(third.dim(), (total, total));
-    assert_eq!(fourth.dim(), (total, total));
-    assert!(third.iter().all(|value| value.is_finite()));
-    assert!(fourth.iter().all(|value| value.is_finite()));
-    let max_abs_third = third
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    let max_abs_fourth = fourth
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    assert!(
-        max_abs_third > 1e-10,
-        "expected nonzero h-only third directional derivative"
-    );
-    assert!(
-        max_abs_fourth > 1e-10,
-        "expected nonzero h-only fourth directional derivative"
-    );
-
-    for i in 0..total {
-        for j in 0..i {
-            assert!((third[[i, j]] - third[[j, i]]).abs() < 1e-8);
-            assert!((fourth[[i, j]] - fourth[[j, i]]).abs() < 1e-8);
-        }
-    }
-}
-
-#[test]
-fn h_only_row_primary_higher_order_contractions_are_finite_and_symmetric() {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_score_warp_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build score-warp block");
-    let score_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("score-warp initial beta")
-        .len();
-    let beta_score = Array1::from_iter((0..score_dim).map(|idx| 0.04 * (idx as f64 + 1.0)));
-
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![0.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Arc::new(Array1::ones(seed.len())),
-        z: Arc::new(seed.clone()),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        score_warp: Some(prepared.runtime.clone()),
-        ..default_test_family()
-    };
-
-    let block_states = vec![
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(beta_score, seed.len()),
-    ];
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = -0.35;
-    dir_u[cache.primary.slope] = 0.28;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.06;
-    }
-
-    dir_v[cache.primary.q] = 0.18;
-    dir_v[cache.primary.slope] = -0.22;
-    dir_v[h_range.start] = 0.07;
-    if h_range.len() > 1 {
-        dir_v[h_range.start + 1] = 0.05;
-    }
-
-    let mut max_abs_third = 0.0_f64;
-    let mut max_abs_fourth = 0.0_f64;
-    for row in 0..seed.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
-
-        assert_eq!(third.dim(), (total, total));
-        assert_eq!(fourth.dim(), (total, total));
-        assert!(third.iter().all(|value| value.is_finite()));
-        assert!(fourth.iter().all(|value| value.is_finite()));
-        max_abs_third = max_abs_third.max(
-            third
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs())),
-        );
-        max_abs_fourth = max_abs_fourth.max(
-            fourth
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs())),
-        );
-
-        for i in 0..total {
-            for j in 0..i {
-                assert!((third[[i, j]] - third[[j, i]]).abs() < 1e-8);
-                assert!((fourth[[i, j]] - fourth[[j, i]]).abs() < 1e-8);
-            }
-        }
-    }
-    assert!(
-        max_abs_third > 1e-10,
-        "expected nonzero h-only third contraction"
-    );
-    assert!(
-        max_abs_fourth > 1e-10,
-        "expected nonzero h-only fourth contraction"
-    );
-}
-
-#[test]
-fn w_only_row_primary_higher_order_contractions_are_finite_and_symmetric() {
-    let seed = array![-1.5, -0.5, 0.0, 0.5, 1.5];
-    let prepared = build_test_link_deviation_block_from_seed(
-        &seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("build link deviation block");
-    let link_dim = prepared
-        .block
-        .initial_beta
-        .as_ref()
-        .expect("link initial beta")
-        .len();
-    let beta_link = Array1::from_iter((0..link_dim).map(|idx| 0.05 * (idx as f64 + 1.0)));
-
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![0.0, 1.0, 0.0, 1.0, 0.0]),
-        weights: Arc::new(Array1::ones(seed.len())),
-        z: Arc::new(seed.clone()),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::zeros((seed.len(), 0)),
-        )),
-        link_dev: Some(prepared.runtime.clone()),
-        ..default_test_family()
-    };
-
-    let block_states = vec![
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(array![0.0], seed.len()),
-        dummy_block_state(beta_link, seed.len()),
-    ];
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.4;
-    dir_u[cache.primary.slope] = -0.3;
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir_u[w_range.start + 1] = -0.07;
-    }
-
-    dir_v[cache.primary.q] = -0.2;
-    dir_v[cache.primary.slope] = 0.25;
-    dir_v[w_range.start] = 0.09;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = 0.03;
-    }
-
-    let mut max_abs_third = 0.0_f64;
-    let mut max_abs_fourth = 0.0_f64;
-    for row in 0..seed.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
-
-        assert_eq!(third.dim(), (total, total));
-        assert_eq!(fourth.dim(), (total, total));
-        assert!(third.iter().all(|value| value.is_finite()));
-        assert!(fourth.iter().all(|value| value.is_finite()));
-        max_abs_third = max_abs_third.max(
-            third
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs())),
-        );
-        max_abs_fourth = max_abs_fourth.max(
-            fourth
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs())),
-        );
-
-        for i in 0..total {
-            for j in 0..i {
-                assert!((third[[i, j]] - third[[j, i]]).abs() < 1e-8);
-                assert!((fourth[[i, j]] - fourth[[j, i]]).abs() < 1e-8);
-            }
-        }
-    }
-    assert!(
-        max_abs_third > 1e-10,
-        "expected nonzero w-only third contraction"
-    );
-    assert!(
-        max_abs_fourth > 1e-10,
-        "expected nonzero w-only fourth contraction"
-    );
-}
-
-#[test]
-fn dual_flex_row_primary_higher_order_contractions_are_finite_and_symmetric() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.7;
-    dir_u[cache.primary.slope] = -0.2;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[cache.primary.q] = -0.4;
-    dir_v[cache.primary.slope] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let mut max_abs_third = 0.0_f64;
-    let mut max_abs_fourth = 0.0_f64;
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
-
-        assert_eq!(third.dim(), (total, total));
-        assert_eq!(fourth.dim(), (total, total));
-        assert!(third.iter().all(|value| value.is_finite()));
-        assert!(fourth.iter().all(|value| value.is_finite()));
-        max_abs_third = max_abs_third.max(
-            third
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs())),
-        );
-        max_abs_fourth = max_abs_fourth.max(
-            fourth
-                .iter()
-                .fold(0.0_f64, |acc, value| acc.max(value.abs())),
-        );
-
-        for i in 0..total {
-            for j in 0..i {
-                assert!((third[[i, j]] - third[[j, i]]).abs() < 1e-8);
-                assert!((fourth[[i, j]] - fourth[[j, i]]).abs() < 1e-8);
-            }
-        }
-    }
-    assert!(
-        max_abs_third > 1e-10,
-        "expected nonzero dual-flex third contraction"
-    );
-    assert!(
-        max_abs_fourth > 1e-10,
-        "expected nonzero dual-flex fourth contraction"
-    );
-}
-
-#[test]
-fn dual_flex_row_primary_higher_order_zero_direction_returns_zero() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let zero = Array1::<f64>::zeros(cache.primary.total);
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &zero, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
-
-        assert!(
-            third.iter().all(|value| value.abs() <= 0.0),
-            "row {row}: expected zero third contraction for zero direction"
-        );
-        assert!(
-            fourth.iter().all(|value| value.abs() <= 0.0),
-            "row {row}: expected zero fourth contraction for zero directions"
-        );
-    }
-}
-
-#[test]
-fn h_only_row_primary_higher_order_zero_direction_returns_zero() {
-    let (family, block_states) = h_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let zero = Array1::<f64>::zeros(cache.primary.total);
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &zero, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
-
-        assert!(
-            third.iter().all(|value| value.abs() <= 0.0),
-            "row {row}: expected zero h-only third contraction for zero direction"
-        );
-        assert!(
-            fourth.iter().all(|value| value.abs() <= 0.0),
-            "row {row}: expected zero h-only fourth contraction for zero directions"
-        );
-    }
-}
-
-#[test]
-fn w_only_row_primary_higher_order_zero_direction_returns_zero() {
-    let (family, block_states) = w_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let zero = Array1::<f64>::zeros(cache.primary.total);
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_third_contracted failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &zero, &zero)
-            .unwrap_or_else(|e| panic!("row {row}: row_primary_fourth_contracted failed: {e}"));
-
-        assert!(
-            third.iter().all(|value| value.abs() <= 0.0),
-            "row {row}: expected zero w-only third contraction for zero direction"
-        );
-        assert!(
-            fourth.iter().all(|value| value.abs() <= 0.0),
-            "row {row}: expected zero w-only fourth contraction for zero directions"
-        );
-    }
-}
-
-#[test]
-fn dual_flex_exact_outer_zero_direction_returns_zero() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let slices = block_slices(&family);
-    let zero = Array1::<f64>::zeros(slices.total);
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &zero)
-        .expect("dual-flex third directional derivative")
-        .expect("dual-flex third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &zero, &zero)
-        .expect("dual-flex fourth directional derivative")
-        .expect("dual-flex fourth directional derivative matrix");
-
-    assert!(
-        third.iter().all(|value| value.abs() <= 0.0),
-        "expected zero dual-flex third directional derivative for zero direction"
-    );
-    assert!(
-        fourth.iter().all(|value| value.abs() <= 0.0),
-        "expected zero dual-flex fourth directional derivative for zero directions"
-    );
-}
-
-#[test]
-fn dual_flex_exact_outer_fourth_direction_swap_is_symmetric() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = 0.7;
-    dir_u[slices.slope.start] = -0.2;
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[slices.marginal.start] = -0.4;
-    dir_v[slices.slope.start] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let forward = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("dual-flex fourth directional derivative")
-        .expect("dual-flex fourth directional derivative matrix");
-    let swapped = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_v, &dir_u)
-        .expect("dual-flex swapped fourth directional derivative")
-        .expect("dual-flex swapped fourth directional derivative matrix");
-
-    assert_eq!(forward.dim(), (total, total));
-    assert_eq!(swapped.dim(), (total, total));
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (forward[[i, j]] - swapped[[i, j]]).abs() < 1e-8,
-                "fourth directional derivative should be symmetric in direction arguments at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn dual_flex_row_primary_fourth_direction_swap_is_symmetric() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.7;
-    dir_u[cache.primary.slope] = -0.2;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[cache.primary.q] = -0.4;
-    dir_v[cache.primary.slope] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let forward = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"));
-        let swapped = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_v, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"));
-
-        assert_eq!(forward.dim(), (total, total));
-        assert_eq!(swapped.dim(), (total, total));
-        for i in 0..total {
-            for j in 0..total {
-                assert!(
-                    (forward[[i, j]] - swapped[[i, j]]).abs() < 1e-8,
-                    "row {row}: fourth contraction should be symmetric in direction arguments at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn dual_flex_row_primary_higher_order_direction_sign_rules_hold() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.7;
-    dir_u[cache.primary.slope] = -0.2;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[cache.primary.q] = -0.4;
-    dir_v[cache.primary.slope] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let neg_dir_u = dir_u.mapv(|value| -value);
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"));
-        let third_neg = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &neg_dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"));
-        let fourth_neg_u = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &neg_dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: negated-u fourth contraction failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                assert!(
-                    (third_neg[[i, j]] + third[[i, j]]).abs() < 1e-8,
-                    "row {row}: third contraction should be odd in its direction at ({i},{j})"
-                );
-                assert!(
-                    (fourth_neg_u[[i, j]] + fourth[[i, j]]).abs() < 1e-8,
-                    "row {row}: fourth contraction should be linear in dir_u sign at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn h_only_row_primary_fourth_direction_swap_is_symmetric() {
-    let (family, block_states) = h_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = -0.35;
-    dir_u[cache.primary.slope] = 0.28;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.06;
-    }
-
-    dir_v[cache.primary.q] = 0.18;
-    dir_v[cache.primary.slope] = -0.22;
-    dir_v[h_range.start] = 0.07;
-    if h_range.len() > 1 {
-        dir_v[h_range.start + 1] = 0.05;
-    }
-
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let forward = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"));
-        let swapped = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_v, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                assert!(
-                    (forward[[i, j]] - swapped[[i, j]]).abs() < 1e-8,
-                    "row {row}: h-only fourth contraction should be symmetric in direction arguments at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn w_only_row_primary_fourth_direction_swap_is_symmetric() {
-    let (family, block_states) = w_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.4;
-    dir_u[cache.primary.slope] = -0.3;
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir_u[w_range.start + 1] = -0.07;
-    }
-
-    dir_v[cache.primary.q] = -0.2;
-    dir_v[cache.primary.slope] = 0.25;
-    dir_v[w_range.start] = 0.09;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = 0.03;
-    }
-
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let forward = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_u, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: forward fourth contraction failed: {e}"));
-        let swapped = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir_v, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: swapped fourth contraction failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                assert!(
-                    (forward[[i, j]] - swapped[[i, j]]).abs() < 1e-8,
-                    "row {row}: w-only fourth contraction should be symmetric in direction arguments at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn h_only_row_primary_higher_order_direction_sign_rules_hold() {
-    let (family, block_states) = h_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir = Array1::<f64>::zeros(total);
-    dir[cache.primary.q] = -0.35;
-    dir[cache.primary.slope] = 0.28;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir[h_range.start + 1] = -0.06;
-    }
-    let neg_dir = dir.mapv(|value| -value);
-
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"));
-        let third_neg = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"));
-        let fourth_neg = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &neg_dir, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: doubly-negated fourth contraction failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                assert!(
-                    (third_neg[[i, j]] + third[[i, j]]).abs() < 1e-8,
-                    "row {row}: h-only third contraction should be odd at ({i},{j})"
-                );
-                assert!(
-                    (fourth_neg[[i, j]] - fourth[[i, j]]).abs() < 1e-8,
-                    "row {row}: h-only fourth contraction should be invariant under flipping both directions at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn w_only_row_primary_higher_order_direction_sign_rules_hold() {
-    let (family, block_states) = w_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir = Array1::<f64>::zeros(total);
-    dir[cache.primary.q] = 0.4;
-    dir[cache.primary.slope] = -0.3;
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir[w_range.start + 1] = -0.07;
-    }
-    let neg_dir = dir.mapv(|value| -value);
-
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction failed: {e}"));
-        let third_neg = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: negated third contraction failed: {e}"));
-        let fourth = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &dir, &dir)
-            .unwrap_or_else(|e| panic!("row {row}: fourth contraction failed: {e}"));
-        let fourth_neg = family
-            .row_primary_fourth_contracted(row, &block_states, &cache, &row_ctx, &neg_dir, &neg_dir)
-            .unwrap_or_else(|e| panic!("row {row}: doubly-negated fourth contraction failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                assert!(
-                    (third_neg[[i, j]] + third[[i, j]]).abs() < 1e-8,
-                    "row {row}: w-only third contraction should be odd at ({i},{j})"
-                );
-                assert!(
-                    (fourth_neg[[i, j]] - fourth[[i, j]]).abs() < 1e-8,
-                    "row {row}: w-only fourth contraction should be invariant under flipping both directions at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn dual_flex_exact_outer_direction_sign_rules_hold() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = 0.7;
-    dir_u[slices.slope.start] = -0.2;
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[slices.marginal.start] = -0.4;
-    dir_v[slices.slope.start] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let neg_dir_u = dir_u.mapv(|value| -value);
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("dual-flex third directional derivative")
-        .expect("dual-flex third directional derivative matrix");
-    let third_neg = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &neg_dir_u)
-        .expect("dual-flex negated third directional derivative")
-        .expect("dual-flex negated third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("dual-flex fourth directional derivative")
-        .expect("dual-flex fourth directional derivative matrix");
-    let fourth_neg_u = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &neg_dir_u, &dir_v)
-        .expect("dual-flex negated-u fourth directional derivative")
-        .expect("dual-flex negated-u fourth directional derivative matrix");
-
-    assert_eq!(third.dim(), (total, total));
-    assert_eq!(third_neg.dim(), (total, total));
-    assert_eq!(fourth.dim(), (total, total));
-    assert_eq!(fourth_neg_u.dim(), (total, total));
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (third_neg[[i, j]] + third[[i, j]]).abs() < 1e-8,
-                "third directional derivative should be odd in its direction at ({i},{j})"
-            );
-            assert!(
-                (fourth_neg_u[[i, j]] + fourth[[i, j]]).abs() < 1e-8,
-                "fourth directional derivative should be linear in dir_u sign at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn dual_flex_exact_outer_fourth_double_sign_flip_is_invariant() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = 0.7;
-    dir_u[slices.slope.start] = -0.2;
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[slices.marginal.start] = -0.4;
-    dir_v[slices.slope.start] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let neg_dir_u = dir_u.mapv(|value| -value);
-    let neg_dir_v = dir_v.mapv(|value| -value);
-    let forward = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("dual-flex fourth directional derivative")
-        .expect("dual-flex fourth directional derivative matrix");
-    let flipped = family
-        .exact_newton_joint_hessiansecond_directional_derivative(
-            &block_states,
-            &neg_dir_u,
-            &neg_dir_v,
-        )
-        .expect("dual-flex doubly-negated fourth directional derivative")
-        .expect("dual-flex doubly-negated fourth directional derivative matrix");
-
-    assert_eq!(forward.dim(), (total, total));
-    assert_eq!(flipped.dim(), (total, total));
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (forward[[i, j]] - flipped[[i, j]]).abs() < 1e-8,
-                "fourth directional derivative should be invariant under flipping both directions at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn dual_flex_exact_outer_third_direction_is_linear() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = 0.7;
-    dir_u[slices.slope.start] = -0.2;
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[slices.marginal.start] = -0.4;
-    dir_v[slices.slope.start] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let dir_sum = &dir_u + &dir_v;
-    let third_u = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("dual-flex third directional derivative u")
-        .expect("dual-flex third directional derivative u matrix");
-    let third_v = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_v)
-        .expect("dual-flex third directional derivative v")
-        .expect("dual-flex third directional derivative v matrix");
-    let third_sum = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_sum)
-        .expect("dual-flex third directional derivative sum")
-        .expect("dual-flex third directional derivative sum matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            let expected = third_u[[i, j]] + third_v[[i, j]];
-            assert!(
-                (third_sum[[i, j]] - expected).abs() < 1e-8,
-                "third directional derivative should be linear in its direction at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn dual_flex_row_primary_third_direction_is_linear() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.7;
-    dir_u[cache.primary.slope] = -0.2;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[cache.primary.q] = -0.4;
-    dir_v[cache.primary.slope] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    let dir_sum = &dir_u + &dir_v;
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third_u = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"));
-        let third_v = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"));
-        let third_sum = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_sum)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                let expected = third_u[[i, j]] + third_v[[i, j]];
-                assert!(
-                    (third_sum[[i, j]] - expected).abs() < 1e-8,
-                    "row {row}: third contraction should be linear in its direction at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn h_only_row_primary_third_direction_is_linear() {
-    let (family, block_states) = h_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = -0.35;
-    dir_u[cache.primary.slope] = 0.28;
-    let h_range = cache.primary.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.06;
-    }
-
-    dir_v[cache.primary.q] = 0.18;
-    dir_v[cache.primary.slope] = -0.22;
-    dir_v[h_range.start] = 0.07;
-    if h_range.len() > 1 {
-        dir_v[h_range.start + 1] = 0.05;
-    }
-
-    let dir_sum = &dir_u + &dir_v;
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third_u = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"));
-        let third_v = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"));
-        let third_sum = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_sum)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                let expected = third_u[[i, j]] + third_v[[i, j]];
-                assert!(
-                    (third_sum[[i, j]] - expected).abs() < 1e-8,
-                    "row {row}: h-only third contraction should be linear at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn w_only_row_primary_third_direction_is_linear() {
-    let (family, block_states) = w_only_exact_fixture();
-    let cache = family
-        .build_exact_eval_cache(&block_states)
-        .expect("exact eval cache");
-    let total = cache.primary.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[cache.primary.q] = 0.4;
-    dir_u[cache.primary.slope] = -0.3;
-    let w_range = cache.primary.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir_u[w_range.start + 1] = -0.07;
-    }
-
-    dir_v[cache.primary.q] = -0.2;
-    dir_v[cache.primary.slope] = 0.25;
-    dir_v[w_range.start] = 0.09;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = 0.03;
-    }
-
-    let dir_sum = &dir_u + &dir_v;
-    for row in 0..family.z.len() {
-        let row_ctx = family
-            .build_row_exact_context(row, &block_states, None)
-            .unwrap_or_else(|e| panic!("row {row}: build_row_exact_context failed: {e}"));
-        let third_u = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_u)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction u failed: {e}"));
-        let third_v = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_v)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction v failed: {e}"));
-        let third_sum = family
-            .row_primary_third_contracted(row, &block_states, &cache, &row_ctx, &dir_sum)
-            .unwrap_or_else(|e| panic!("row {row}: third contraction sum failed: {e}"));
-
-        for i in 0..total {
-            for j in 0..total {
-                let expected = third_u[[i, j]] + third_v[[i, j]];
-                assert!(
-                    (third_sum[[i, j]] - expected).abs() < 1e-8,
-                    "row {row}: w-only third contraction should be linear at ({i},{j})"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn dual_flex_exact_outer_fourth_first_direction_is_linear() {
-    let (family, block_states) = dual_flex_exact_fixture();
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    let mut dir_w = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = 0.7;
-    dir_u[slices.slope.start] = -0.2;
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.1;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.05;
-    }
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.08;
-
-    dir_v[slices.marginal.start] = -0.4;
-    dir_v[slices.slope.start] = 0.3;
-    dir_v[h_range.start] = -0.03;
-    dir_v[w_range.start] = 0.06;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = -0.02;
-    }
-
-    dir_w[slices.marginal.start] = 0.11;
-    dir_w[slices.slope.start] = -0.09;
-    dir_w[h_range.start] = 0.04;
-    dir_w[w_range.start] = -0.05;
-
-    let dir_sum = &dir_u + &dir_v;
-    let fourth_u = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_w)
-        .expect("dual-flex fourth directional derivative u,w")
-        .expect("dual-flex fourth directional derivative u,w matrix");
-    let fourth_v = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_v, &dir_w)
-        .expect("dual-flex fourth directional derivative v,w")
-        .expect("dual-flex fourth directional derivative v,w matrix");
-    let fourth_sum = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_sum, &dir_w)
-        .expect("dual-flex fourth directional derivative (u+v),w")
-        .expect("dual-flex fourth directional derivative (u+v),w matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            let expected = fourth_u[[i, j]] + fourth_v[[i, j]];
-            assert!(
-                (fourth_sum[[i, j]] - expected).abs() < 1e-8,
-                "fourth directional derivative should be linear in its first direction at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn h_only_exact_outer_third_direction_is_linear() {
-    let (family, block_states) = h_only_exact_fixture();
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.06;
-    }
-
-    dir_v[h_range.start] = 0.07;
-    if h_range.len() > 1 {
-        dir_v[h_range.start + 1] = 0.05;
-    }
-
-    let dir_sum = &dir_u + &dir_v;
-    let third_u = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("h-only third directional derivative u")
-        .expect("h-only third directional derivative u matrix");
-    let third_v = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_v)
-        .expect("h-only third directional derivative v")
-        .expect("h-only third directional derivative v matrix");
-    let third_sum = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_sum)
-        .expect("h-only third directional derivative sum")
-        .expect("h-only third directional derivative sum matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            let expected = third_u[[i, j]] + third_v[[i, j]];
-            assert!(
-                (third_sum[[i, j]] - expected).abs() < 1e-8,
-                "h-only third directional derivative should be linear at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn w_only_exact_outer_third_direction_is_linear() {
-    let (family, block_states) = w_only_exact_fixture();
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir_u[w_range.start + 1] = -0.07;
-    }
-
-    dir_v[w_range.start] = 0.09;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = 0.03;
-    }
-
-    let dir_sum = &dir_u + &dir_v;
-    let third_u = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("w-only third directional derivative u")
-        .expect("w-only third directional derivative u matrix");
-    let third_v = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_v)
-        .expect("w-only third directional derivative v")
-        .expect("w-only third directional derivative v matrix");
-    let third_sum = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_sum)
-        .expect("w-only third directional derivative sum")
-        .expect("w-only third directional derivative sum matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            let expected = third_u[[i, j]] + third_v[[i, j]];
-            assert!(
-                (third_sum[[i, j]] - expected).abs() < 1e-8,
-                "w-only third directional derivative should be linear at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn h_only_exact_outer_direction_sign_rules_hold() {
-    let (family, block_states) = h_only_exact_fixture();
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir = Array1::<f64>::zeros(total);
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir[h_range.start + 1] = -0.06;
-    }
-    let neg_dir = dir.mapv(|value| -value);
-
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir)
-        .expect("h-only third directional derivative")
-        .expect("h-only third directional derivative matrix");
-    let third_neg = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &neg_dir)
-        .expect("h-only negated third directional derivative")
-        .expect("h-only negated third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir, &dir)
-        .expect("h-only fourth directional derivative")
-        .expect("h-only fourth directional derivative matrix");
-    let fourth_neg = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &neg_dir, &neg_dir)
-        .expect("h-only doubly-negated fourth directional derivative")
-        .expect("h-only doubly-negated fourth directional derivative matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (third_neg[[i, j]] + third[[i, j]]).abs() < 1e-8,
-                "h-only third directional derivative should be odd at ({i},{j})"
-            );
-            assert!(
-                (fourth_neg[[i, j]] - fourth[[i, j]]).abs() < 1e-8,
-                "h-only fourth directional derivative should be invariant under flipping both directions at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn w_only_exact_outer_direction_sign_rules_hold() {
-    let (family, block_states) = w_only_exact_fixture();
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir = Array1::<f64>::zeros(total);
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir[w_range.start + 1] = -0.07;
-    }
-    let neg_dir = dir.mapv(|value| -value);
-
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir)
-        .expect("w-only third directional derivative")
-        .expect("w-only third directional derivative matrix");
-    let third_neg = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &neg_dir)
-        .expect("w-only negated third directional derivative")
-        .expect("w-only negated third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir, &dir)
-        .expect("w-only fourth directional derivative")
-        .expect("w-only fourth directional derivative matrix");
-    let fourth_neg = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &neg_dir, &neg_dir)
-        .expect("w-only doubly-negated fourth directional derivative")
-        .expect("w-only doubly-negated fourth directional derivative matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (third_neg[[i, j]] + third[[i, j]]).abs() < 1e-8,
-                "w-only third directional derivative should be odd at ({i},{j})"
-            );
-            assert!(
-                (fourth_neg[[i, j]] - fourth[[i, j]]).abs() < 1e-8,
-                "w-only fourth directional derivative should be invariant under flipping both directions at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn h_only_exact_outer_fourth_direction_swap_is_symmetric() {
-    let (family, block_states) = h_only_exact_fixture();
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    let h_range = slices.h.as_ref().expect("h slice");
-    dir_u[h_range.start] = 0.12;
-    if h_range.len() > 1 {
-        dir_u[h_range.start + 1] = -0.06;
-    }
-
-    dir_v[h_range.start] = 0.07;
-    if h_range.len() > 1 {
-        dir_v[h_range.start + 1] = 0.05;
-    }
-
-    let forward = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("h-only fourth directional derivative")
-        .expect("h-only fourth directional derivative matrix");
-    let swapped = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_v, &dir_u)
-        .expect("h-only swapped fourth directional derivative")
-        .expect("h-only swapped fourth directional derivative matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (forward[[i, j]] - swapped[[i, j]]).abs() < 1e-8,
-                "h-only fourth directional derivative should be symmetric in direction arguments at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn w_only_exact_outer_fourth_direction_swap_is_symmetric() {
-    let (family, block_states) = w_only_exact_fixture();
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    let w_range = slices.w.as_ref().expect("w slice");
-    dir_u[w_range.start] = 0.15;
-    if w_range.len() > 1 {
-        dir_u[w_range.start + 1] = -0.07;
-    }
-
-    dir_v[w_range.start] = 0.09;
-    if w_range.len() > 1 {
-        dir_v[w_range.start + 1] = 0.03;
-    }
-
-    let forward = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("w-only fourth directional derivative")
-        .expect("w-only fourth directional derivative matrix");
-    let swapped = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_v, &dir_u)
-        .expect("w-only swapped fourth directional derivative")
-        .expect("w-only swapped fourth directional derivative matrix");
-
-    for i in 0..total {
-        for j in 0..total {
-            assert!(
-                (forward[[i, j]] - swapped[[i, j]]).abs() < 1e-8,
-                "w-only fourth directional derivative should be symmetric in direction arguments at ({i},{j})"
-            );
-        }
-    }
-}
-
-#[test]
-fn h_only_exact_outer_zero_direction_returns_zero() {
-    let (family, block_states) = h_only_exact_fixture();
-    let slices = block_slices(&family);
-    let zero = Array1::<f64>::zeros(slices.total);
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &zero)
-        .expect("h-only third directional derivative")
-        .expect("h-only third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &zero, &zero)
-        .expect("h-only fourth directional derivative")
-        .expect("h-only fourth directional derivative matrix");
-
-    assert!(
-        third.iter().all(|value| value.abs() <= 0.0),
-        "expected zero h-only third directional derivative for zero direction"
-    );
-    assert!(
-        fourth.iter().all(|value| value.abs() <= 0.0),
-        "expected zero h-only fourth directional derivative for zero directions"
-    );
-}
-
-#[test]
-fn w_only_exact_outer_zero_direction_returns_zero() {
-    let (family, block_states) = w_only_exact_fixture();
-    let slices = block_slices(&family);
-    let zero = Array1::<f64>::zeros(slices.total);
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &zero)
-        .expect("w-only third directional derivative")
-        .expect("w-only third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &zero, &zero)
-        .expect("w-only fourth directional derivative")
-        .expect("w-only fourth directional derivative matrix");
-
-    assert!(
-        third.iter().all(|value| value.abs() <= 0.0),
-        "expected zero w-only third directional derivative for zero direction"
-    );
-    assert!(
-        fourth.iter().all(|value| value.abs() <= 0.0),
-        "expected zero w-only fourth directional derivative for zero directions"
-    );
-}
-
-#[test]
-fn w_only_gradient_matches_loglik_finite_differences() {
-    let z = array![-0.8, 0.2, 1.1];
-    let y = array![0.0, 1.0, 1.0];
-    let weights = array![1.0, 0.7, 1.3];
-    let link_seed = array![-2.0, -0.5, 0.0, 0.5, 2.0];
-    let link_prepared = build_test_link_deviation_block_from_seed(
-        &link_seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("link block");
-    let family =
-        BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            y: Arc::new(y.clone()),
-            weights: Arc::new(weights.clone()),
-            z: Arc::new(z.clone()),
-            marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            link_dev: Some(link_prepared.runtime.clone()),
-            ..default_test_family()
-        };
-    let beta_w = Array1::from_iter(
-        (0..link_prepared.block.design.ncols()).map(|idx| 0.01 * (idx as f64 + 1.0)),
-    );
-    let states_at = |q: f64, b: f64, bw: Array1<f64>| {
-        vec![
-            ParameterBlockState {
-                beta: array![q],
-                eta: Array1::from_elem(z.len(), q),
-            },
-            ParameterBlockState {
-                beta: array![b],
-                eta: Array1::from_elem(z.len(), b),
-            },
-            ParameterBlockState {
-                beta: bw,
-                eta: Array1::zeros(z.len()),
-            },
-        ]
-    };
-
-    let q0 = 0.25;
-    let b0 = 0.6;
-    let block_states = states_at(q0, b0, beta_w.clone());
-    let eval = family
-        .evaluate(&block_states)
-        .expect("family evaluation");
-    let grad_q = match &eval.blockworking_sets[0] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton q block"),
-    };
-    let grad_b = match &eval.blockworking_sets[1] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton b block"),
-    };
-    let grad_w0 = match &eval.blockworking_sets[2] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton w block"),
-    };
-
-    let fd = |which: &str, eps: f64| match which {
-        "q" => {
-            let plus = family
-                .log_likelihood_only(&states_at(q0 + eps, b0, beta_w.clone()))
-                .expect("ll plus q");
-            let minus = family
-                .log_likelihood_only(&states_at(q0 - eps, b0, beta_w.clone()))
-                .expect("ll minus q");
-            (plus - minus) / (2.0 * eps)
-        }
-        "b" => {
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0 + eps, beta_w.clone()))
-                .expect("ll plus b");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0 - eps, beta_w.clone()))
-                .expect("ll minus b");
-            (plus - minus) / (2.0 * eps)
-        }
-        "w0" => {
-            let mut plus_w = beta_w.clone();
-            plus_w[0] += eps;
-            let mut minus_w = beta_w.clone();
-            minus_w[0] -= eps;
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0, plus_w))
-                .expect("ll plus w");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0, minus_w))
-                .expect("ll minus w");
-            (plus - minus) / (2.0 * eps)
-        }
-        _ => panic!("unknown derivative target"),
-    };
-
-    let eps = 1e-5;
-    assert!((grad_q - fd("q", eps)).abs() < 2e-4);
-    assert!((grad_b - fd("b", eps)).abs() < 2e-4);
-    assert!((grad_w0 - fd("w0", eps)).abs() < 2e-4);
-}
-
-#[test]
-fn h_only_gradient_matches_loglik_finite_differences() {
-    let z = array![-0.8, 0.2, 1.1];
-    let y = array![0.0, 1.0, 1.0];
-    let weights = array![1.0, 0.7, 1.3];
-    let score_prepared = build_score_warp_deviation_block_from_seed(
-        &z,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("score warp block");
-    let family =
-        BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            y: Arc::new(y.clone()),
-            weights: Arc::new(weights.clone()),
-            z: Arc::new(z.clone()),
-            marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            score_warp: Some(score_prepared.runtime.clone()),
-            ..default_test_family()
-        };
-    let beta_h = Array1::from_iter(
-        (0..score_prepared.block.design.ncols()).map(|idx| 0.015 * (idx as f64 + 1.0)),
-    );
-    let states_at = |q: f64, b: f64, bh: Array1<f64>| {
-        vec![
-            ParameterBlockState {
-                beta: array![q],
-                eta: Array1::from_elem(z.len(), q),
-            },
-            ParameterBlockState {
-                beta: array![b],
-                eta: Array1::from_elem(z.len(), b),
-            },
-            ParameterBlockState {
-                beta: bh,
-                eta: Array1::zeros(z.len()),
-            },
-        ]
-    };
-
-    let q0 = 0.25;
-    let b0 = 0.6;
-    let block_states = states_at(q0, b0, beta_h.clone());
-    let eval = family
-        .evaluate(&block_states)
-        .expect("family evaluation");
-    let grad_q = match &eval.blockworking_sets[0] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton q block"),
-    };
-    let grad_b = match &eval.blockworking_sets[1] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton b block"),
-    };
-    let grad_h0 = match &eval.blockworking_sets[2] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton h block"),
-    };
-
-    let fd = |which: &str, eps: f64| match which {
-        "q" => {
-            let plus = family
-                .log_likelihood_only(&states_at(q0 + eps, b0, beta_h.clone()))
-                .expect("ll plus q");
-            let minus = family
-                .log_likelihood_only(&states_at(q0 - eps, b0, beta_h.clone()))
-                .expect("ll minus q");
-            (plus - minus) / (2.0 * eps)
-        }
-        "b" => {
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0 + eps, beta_h.clone()))
-                .expect("ll plus b");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0 - eps, beta_h.clone()))
-                .expect("ll minus b");
-            (plus - minus) / (2.0 * eps)
-        }
-        "h0" => {
-            let mut plus_h = beta_h.clone();
-            plus_h[0] += eps;
-            let mut minus_h = beta_h.clone();
-            minus_h[0] -= eps;
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0, plus_h))
-                .expect("ll plus h");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0, minus_h))
-                .expect("ll minus h");
-            (plus - minus) / (2.0 * eps)
-        }
-        _ => panic!("unknown derivative target"),
-    };
-
-    let eps = 1e-5;
-    assert!((grad_q - fd("q", eps)).abs() < 2e-4);
-    assert!((grad_b - fd("b", eps)).abs() < 2e-4);
-    assert!((grad_h0 - fd("h0", eps)).abs() < 2e-4);
-}
-
-#[test]
-fn flexible_denested_gradient_matches_loglik_finite_differences() {
-    let z = array![-0.8, 0.2, 1.1];
-    let y = array![0.0, 1.0, 1.0];
-    let weights = array![1.0, 0.7, 1.3];
-    let score_prepared = build_score_warp_deviation_block_from_seed(
-        &z,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("score warp block");
-    let link_seed = array![-2.0, -0.5, 0.0, 0.5, 2.0];
-    let link_prepared = build_test_link_deviation_block_from_seed(
-        &link_seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("link block");
-    let family =
-        BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            y: Arc::new(y.clone()),
-            weights: Arc::new(weights.clone()),
-            z: Arc::new(z.clone()),
-            marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            score_warp: Some(score_prepared.runtime.clone()),
-            link_dev: Some(link_prepared.runtime.clone()),
-            ..default_test_family()
-        };
-    let beta_h = Array1::from_iter(
-        (0..score_prepared.block.design.ncols()).map(|idx| 0.015 * (idx as f64 + 1.0)),
-    );
-    let beta_w = Array1::from_iter(
-        (0..link_prepared.block.design.ncols()).map(|idx| 0.01 * (idx as f64 + 1.0)),
-    );
-    let states_at = |q: f64, b: f64, bh: Array1<f64>, bw: Array1<f64>| {
-        vec![
-            ParameterBlockState {
-                beta: array![q],
-                eta: Array1::from_elem(z.len(), q),
-            },
-            ParameterBlockState {
-                beta: array![b],
-                eta: Array1::from_elem(z.len(), b),
-            },
-            ParameterBlockState {
-                beta: bh,
-                eta: Array1::zeros(z.len()),
-            },
-            ParameterBlockState {
-                beta: bw,
-                eta: Array1::zeros(z.len()),
-            },
-        ]
-    };
-
-    let q0 = 0.25;
-    let b0 = 0.6;
-    let block_states = states_at(q0, b0, beta_h.clone(), beta_w.clone());
-    let eval = family
-        .evaluate(&block_states)
-        .expect("family evaluation");
-    let grad_q = match &eval.blockworking_sets[0] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton q block"),
-    };
-    let grad_b = match &eval.blockworking_sets[1] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton b block"),
-    };
-    let grad_h0 = match &eval.blockworking_sets[2] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton h block"),
-    };
-    let grad_w0 = match &eval.blockworking_sets[3] {
-        BlockWorkingSet::ExactNewton { gradient, .. } => gradient[0],
-        _ => panic!("expected exact-newton w block"),
-    };
-
-    let fd = |which: &str, eps: f64| match which {
-        "q" => {
-            let plus = family
-                .log_likelihood_only(&states_at(q0 + eps, b0, beta_h.clone(), beta_w.clone()))
-                .expect("ll plus q");
-            let minus = family
-                .log_likelihood_only(&states_at(q0 - eps, b0, beta_h.clone(), beta_w.clone()))
-                .expect("ll minus q");
-            (plus - minus) / (2.0 * eps)
-        }
-        "b" => {
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0 + eps, beta_h.clone(), beta_w.clone()))
-                .expect("ll plus b");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0 - eps, beta_h.clone(), beta_w.clone()))
-                .expect("ll minus b");
-            (plus - minus) / (2.0 * eps)
-        }
-        "h0" => {
-            let mut plus_h = beta_h.clone();
-            plus_h[0] += eps;
-            let mut minus_h = beta_h.clone();
-            minus_h[0] -= eps;
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0, plus_h, beta_w.clone()))
-                .expect("ll plus h");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0, minus_h, beta_w.clone()))
-                .expect("ll minus h");
-            (plus - minus) / (2.0 * eps)
-        }
-        "w0" => {
-            let mut plus_w = beta_w.clone();
-            plus_w[0] += eps;
-            let mut minus_w = beta_w.clone();
-            minus_w[0] -= eps;
-            let plus = family
-                .log_likelihood_only(&states_at(q0, b0, beta_h.clone(), plus_w))
-                .expect("ll plus w");
-            let minus = family
-                .log_likelihood_only(&states_at(q0, b0, beta_h.clone(), minus_w))
-                .expect("ll minus w");
-            (plus - minus) / (2.0 * eps)
-        }
-        _ => panic!("unknown derivative target"),
-    };
-
-    let eps = 1e-5;
-    assert!((grad_q - fd("q", eps)).abs() < 2e-4);
-    assert!((grad_b - fd("b", eps)).abs() < 2e-4);
-    assert!((grad_h0 - fd("h0", eps)).abs() < 2e-4);
-    assert!((grad_w0 - fd("w0", eps)).abs() < 2e-4);
-}
-
-#[test]
-fn flexible_exact_outer_directional_derivatives_are_present_and_finite() {
-    let z = array![-0.8, 0.2, 1.1];
-    let y = array![0.0, 1.0, 1.0];
-    let weights = array![1.0, 0.7, 1.3];
-    let score_prepared = build_score_warp_deviation_block_from_seed(
-        &z,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("score warp block");
-    let link_seed = array![-2.0, -0.5, 0.0, 0.5, 2.0];
-    let link_prepared = build_test_link_deviation_block_from_seed(
-        &link_seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("link block");
-    let family =
-        BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            y: Arc::new(y.clone()),
-            weights: Arc::new(weights.clone()),
-            z: Arc::new(z.clone()),
-            marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            score_warp: Some(score_prepared.runtime.clone()),
-            link_dev: Some(link_prepared.runtime.clone()),
-            ..default_test_family()
-        };
-    let beta_h = Array1::from_iter(
-        (0..score_prepared.block.design.ncols()).map(|idx| 0.015 * (idx as f64 + 1.0)),
-    );
-    let beta_w = Array1::from_iter(
-        (0..link_prepared.block.design.ncols()).map(|idx| 0.01 * (idx as f64 + 1.0)),
-    );
-    let block_states = vec![
-        ParameterBlockState {
-            beta: array![0.25],
-            eta: Array1::from_elem(z.len(), 0.25),
-        },
-        ParameterBlockState {
-            beta: array![0.6],
-            eta: Array1::from_elem(z.len(), 0.6),
-        },
-        ParameterBlockState {
-            beta: beta_h.clone(),
-            eta: Array1::zeros(z.len()),
-        },
-        ParameterBlockState {
-            beta: beta_w.clone(),
-            eta: Array1::zeros(z.len()),
-        },
-    ];
-
-    let slices = block_slices(&family);
-    let total = slices.total;
-    let mut dir_u = Array1::<f64>::zeros(total);
-    let mut dir_v = Array1::<f64>::zeros(total);
-    dir_u[slices.marginal.start] = 0.7;
-    dir_u[slices.slope.start] = -0.2;
-    if let Some(h_range) = slices.h.as_ref() {
-        dir_u[h_range.start] = 0.1;
-        if h_range.len() > 1 {
-            dir_u[h_range.start + 1] = -0.05;
-        }
-    }
-    if let Some(w_range) = slices.w.as_ref() {
-        dir_u[w_range.start] = 0.08;
-    }
-
-    dir_v[slices.marginal.start] = -0.4;
-    dir_v[slices.slope.start] = 0.3;
-    if let Some(h_range) = slices.h.as_ref() {
-        dir_v[h_range.start] = -0.03;
-    }
-    if let Some(w_range) = slices.w.as_ref() {
-        dir_v[w_range.start] = 0.06;
-        if w_range.len() > 1 {
-            dir_v[w_range.start + 1] = -0.02;
-        }
-    }
-
-    let third = family
-        .exact_newton_joint_hessian_directional_derivative(&block_states, &dir_u)
-        .expect("flex third directional derivative")
-        .expect("flex third directional derivative matrix");
-    let fourth = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, &dir_u, &dir_v)
-        .expect("flex fourth directional derivative")
-        .expect("flex fourth directional derivative matrix");
-
-    assert_eq!(third.dim(), (total, total));
-    assert_eq!(fourth.dim(), (total, total));
-    assert!(third.iter().all(|value| value.is_finite()));
-    assert!(fourth.iter().all(|value| value.is_finite()));
-    let max_abs_third = third
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    let max_abs_fourth = fourth
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-    assert!(
-        max_abs_third > 1e-10,
-        "expected nonzero dual-flex third directional derivative"
-    );
-    assert!(
-        max_abs_fourth > 1e-10,
-        "expected nonzero dual-flex fourth directional derivative"
-    );
-
-    for i in 0..total {
-        for j in 0..i {
-            assert!((third[[i, j]] - third[[j, i]]).abs() < 1e-8);
-            assert!((fourth[[i, j]] - fourth[[j, i]]).abs() < 1e-8);
         }
     }
 }
@@ -6190,20 +3306,9 @@ fn flexible_evaluate_block_diagonals_match_joint_exact_oracle() {
     let marginal_x = array![[1.0, -0.4], [1.0, 0.2], [1.0, 0.7], [1.0, 1.1]];
     let slope_x = array![[1.0, 0.3], [1.0, -0.6], [1.0, 0.5], [1.0, -1.0]];
     let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(y.clone()),
-        weights: Arc::new(weights.clone()),
-        z: Arc::new(z.clone()),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            marginal_x.clone(),
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            slope_x.clone(),
-        )),
         score_warp: Some(score_prepared.runtime.clone()),
         link_dev: Some(link_prepared.runtime.clone()),
-        ..default_test_family()
+        ..test_family_with_dense_designs(y, weights, z.clone(), marginal_x.clone(), slope_x.clone())
     };
     let beta_m = array![0.18, -0.07];
     let beta_g = array![0.42, 0.05];
@@ -7249,7 +4354,7 @@ fn a_standard_normal_score_passes_the_gaussian_declaration() {
 
 #[test]
 fn flexible_family_exposes_exact_newton_workspaces() {
-    let (family, block_states) = dual_flex_exact_fixture();
+    let (family, block_states) = flex_layout(true, true, true);
     let n = family.z.len();
     let specs = vec![
         dummy_blockspec(1, n),
@@ -7336,37 +4441,18 @@ fn sigma_exact_joint_psi_terms_returns_analytic_terms() {
     assert!((terms.objective_psi - objective_fd).abs() < 1e-5);
 }
 
-/// Multi-row rigid-probit family with non-trivial marginal/slope
-/// designs (per-row eta varies), so half-mask Horvitz-Thompson rescaling
-/// over even rows is a representative subsample for the block-path
-/// `exact_newton_joint_psi_terms_from_cache` and its second-order sibling.
+/// `make_rigid_test_family` with one varying column in each design, so the
+/// linear predictors differ between rows.
 fn make_block_psi_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 7) as f64 * 0.1));
-    let z: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -1.5 + 3.0 * (((i * 17 + 5) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let marginal_design = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.3 + 0.4 * (((i * 29 + 11) % n) as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.2 + 0.5 * (((i * 37 + 9) % n) as f64) / (n as f64)
-    });
+    let column = |low: f64, width: f64, step: usize, shift: usize| {
+        dense_design(Array2::from_shape_fn((n, 1), |(i, _)| {
+            low + width * ((i * step + shift) % n) as f64 / n as f64
+        }))
+    };
     BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(y),
-        weights: Arc::new(weights),
-        z: Arc::new(z),
-        marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            marginal_design,
-        )),
-        slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            slope_design,
-        )),
-        ..default_test_family()
+        marginal_design: column(0.3, 0.4, 29, 11),
+        slope_design: column(0.2, 0.5, 37, 9),
+        ..make_rigid_test_family(n)
     }
 }
 
@@ -7375,471 +4461,85 @@ fn block_psi_test_block_states(
     m_beta: f64,
     g_beta: f64,
 ) -> Vec<ParameterBlockState> {
-    let m_design = family.marginal_design.to_dense().to_owned();
-    let g_design = family.slope_design.to_dense().to_owned();
-    let m_eta = m_design.dot(&array![m_beta]);
-    let g_eta = g_design.dot(&array![g_beta]);
-    vec![
-        ParameterBlockState {
-            beta: array![m_beta],
-            eta: m_eta,
-        },
-        ParameterBlockState {
-            beta: array![g_beta],
-            eta: g_eta,
-        },
-    ]
+    [(&family.marginal_design, m_beta), (&family.slope_design, g_beta)]
+        .map(|(design, beta)| ParameterBlockState {
+            beta: array![beta],
+            eta: design.to_dense().dot(&array![beta]),
+        })
+        .to_vec()
 }
 
-fn block_psi_test_marginal_derivative_blocks(
-    n: usize,
-) -> Vec<Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>> {
-    let x_psi = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.4 + 0.3 * (((i * 41 + 13) % n) as f64) / (n as f64)
+/// One hyperparameter that moves the marginal design and one that moves the
+/// slope design.
+fn block_psi_test_dual_derivative_blocks(n: usize) -> Vec<Vec<CustomFamilyBlockPsiDerivative>> {
+    let moving = |low: f64, width: f64, step: usize, shift: usize| {
+        let design = Array2::from_shape_fn((n, 1), |(i, _)| {
+            low + width * ((i * step + shift) % n) as f64 / n as f64
+        });
+        let penalty = Array2::zeros((1, 1));
+        vec![CustomFamilyBlockPsiDerivative::new(None, design, penalty, None, None, None, None)]
+    };
+    vec![moving(0.4, 0.3, 41, 13), moving(0.2, 0.5, 43, 17)]
+}
+
+#[test]
+fn row_mask_scales_every_design_derivative() {
+    let n = 200;
+    let family = make_block_psi_test_family(n);
+    let states = block_psi_test_block_states(&family, 0.15, 0.25);
+    let designs = block_psi_test_dual_derivative_blocks(n);
+    let cache = family.build_exact_eval_cache(&states).expect("exact eval cache");
+    let direction = array![0.05, -0.04];
+    assert_eq!(cache.slices.total, direction.len());
+    assert_row_mask_scales(n, "first derivative", |options| {
+        first_psi_channels(
+            family
+                .exact_newton_joint_psi_terms_from_cache_with_options(
+                    &states, &designs, 0, &cache, options,
+                )
+                .expect("design terms")
+                .expect("design terms present"),
+        )
     });
-    vec![
-        vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-            None,
-            x_psi,
-            Array2::zeros((1, 1)),
-            None,
-            None,
-            None,
-            None,
-        )],
-        Vec::new(),
-    ]
-}
-
-fn block_psi_test_dual_derivative_blocks(
-    n: usize,
-) -> Vec<Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>> {
-    let x_psi_m = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.4 + 0.3 * (((i * 41 + 13) % n) as f64) / (n as f64)
+    assert_row_mask_scales(n, "second derivative", |options| {
+        second_psi_channels(
+            family
+                .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
+                    &states, &designs, 0, 1, &cache, options,
+                )
+                .expect("second design terms")
+                .expect("second design terms present"),
+        )
     });
-    let x_psi_g = Array2::from_shape_fn((n, 1), |(i, _)| {
-        0.2 + 0.5 * (((i * 43 + 17) % n) as f64) / (n as f64)
+    assert_row_mask_scales(n, "Hessian drift", |options| {
+        family
+            .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
+                &states, &designs, 0, &direction, &cache, options,
+            )
+            .expect("Hessian drift")
+            .expect("Hessian drift present")
+            .into_iter()
+            .collect()
     });
-    vec![
-        vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-            None,
-            x_psi_m,
-            Array2::zeros((1, 1)),
-            None,
-            None,
-            None,
-            None,
-        )],
-        vec![crate::custom_family::CustomFamilyBlockPsiDerivative::new(
-            None,
-            x_psi_g,
-            Array2::zeros((1, 1)),
-            None,
-            None,
-            None,
-            None,
-        )],
-    ]
-}
-
-#[test]
-fn bernoulli_psi_terms_from_cache_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-
-    let baseline = family
-        .exact_newton_joint_psi_terms_from_cache(&states, &derivative_blocks, 0, &cache)
-        .expect("baseline psi terms")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_psi_terms_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &cache,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi - baseline.objective_psi)
-        / baseline.objective_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let score_rel = rel_diff_array1(&with_full.score_psi, &baseline.score_psi);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-}
-
-#[test]
-fn bernoulli_psi_terms_from_cache_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_psi_terms_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &cache,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_psi_terms_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &cache,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi;
-    let obj_rel = ((scaled.objective_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective_psi rel {}", obj_rel);
-    let exp_score = &raw.score_psi * factor;
-    let score_rel = rel_diff_array1(&scaled.score_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score_psi rel {}", score_rel);
-}
-
-#[test]
-fn bernoulli_psi_second_order_terms_from_cache_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_dual_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-
-    let baseline = family
-        .exact_newton_joint_psisecond_order_terms_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            &cache,
-        )
-        .expect("baseline psi second-order")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            &cache,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-
-    let obj_rel = ((with_full.objective_psi_psi - baseline.objective_psi_psi)
-        / baseline.objective_psi_psi.abs().max(1.0))
-    .abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let score_rel = rel_diff_array1(&with_full.score_psi_psi, &baseline.score_psi_psi);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn bernoulli_psi_second_order_terms_from_cache_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_dual_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            &cache,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_psisecond_order_terms_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            1,
-            &cache,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp_obj = factor * raw.objective_psi_psi;
-    let obj_rel = ((scaled.objective_psi_psi - exp_obj) / exp_obj.abs().max(1.0)).abs();
-    assert!(obj_rel < 1e-12, "objective rel {}", obj_rel);
-    let exp_score = &raw.score_psi_psi * factor;
-    let score_rel = rel_diff_array1(&scaled.score_psi_psi, &exp_score);
-    assert!(score_rel < 1e-12, "score rel {}", score_rel);
-}
-
-#[test]
-fn bernoulli_psihessian_directional_derivative_from_cache_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-        )
-        .expect("baseline")
-        .expect("some");
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-
-    let rel = rel_diff_array2(&with_full, &baseline);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
-#[test]
-fn bernoulli_psihessian_directional_derivative_from_cache_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_psihessian_directional_derivative_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw * factor;
-    let rel = rel_diff_array2(&scaled, &exp);
-    assert!(rel < 1e-12, "drift rel {}", rel);
-}
-
-#[test]
-fn bernoulli_psihessian_operator_from_cache_subsample_full_equals_unsampled() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let baseline = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &BlockwiseFitOptions::default(),
-        )
-        .expect("baseline operator")
-        .expect("some");
-    let baseline_dense = baseline.to_dense();
-
-    let mut opts_full = BlockwiseFitOptions::default();
-    opts_full.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask((0..n).collect(), n, 0xDEADBEEF),
-    ));
-    let with_full = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_full,
-        )
-        .expect("with full")
-        .expect("some");
-    let with_full_dense = with_full.to_dense();
-
-    let rel = rel_diff_array2(&with_full_dense, &baseline_dense);
-    assert!(rel < 1e-12, "operator drift rel {}", rel);
-}
-
-#[test]
-fn bernoulli_psihessian_operator_from_cache_subsample_half_scales_correctly() {
-    use crate::outer_subsample::OuterScoreSubsample;
-    let n = 200usize;
-    let family = make_block_psi_test_family(n);
-    let states = block_psi_test_block_states(&family, 0.15, 0.25);
-    let derivative_blocks = block_psi_test_marginal_derivative_blocks(n);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("exact eval cache");
-    let slices = &cache.slices;
-    let mut d_beta_flat = Array1::<f64>::zeros(slices.total);
-    d_beta_flat[slices.marginal.start] = 0.05;
-    d_beta_flat[slices.slope.start] = -0.04;
-
-    let even_mask: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
-    let m = even_mask.len();
-
-    let mut opts_half = BlockwiseFitOptions::default();
-    opts_half.outer_score_subsample = Some(Arc::new(
-        OuterScoreSubsample::from_uniform_inclusion_mask(even_mask.clone(), n, 0xCAFE),
-    ));
-    let scaled = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_half,
-        )
-        .expect("scaled")
-        .expect("some");
-    let scaled_dense = scaled.to_dense();
-
-    let mut opts_raw = BlockwiseFitOptions::default();
-    opts_raw.outer_score_subsample = Some(Arc::new(OuterScoreSubsample::with_uniform_weight(
-        even_mask, m, 0, 1.0,
-    )));
-    let raw = family
-        .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
-            &states,
-            &derivative_blocks,
-            0,
-            &d_beta_flat,
-            &cache,
-            &opts_raw,
-        )
-        .expect("raw")
-        .expect("some");
-    let raw_dense = raw.to_dense();
-
-    let factor = n as f64 / m as f64;
-    let exp = &raw_dense * factor;
-    let rel = rel_diff_array2(&scaled_dense, &exp);
-    assert!(rel < 1e-12, "operator drift rel {}", rel);
+    assert_row_mask_scales(n, "Hessian drift operator", |options| {
+        family
+            .exact_newton_joint_psihessian_directional_derivative_operator_from_cache_with_options(
+                &states, &designs, 0, &direction, &cache, options,
+            )
+            .expect("Hessian drift operator")
+            .expect("Hessian drift operator present")
+            .to_dense()
+            .into_iter()
+            .collect()
+    });
+    assert_row_mask_scales(n, "joint Hessian derivative", |options| {
+        family
+            .exact_newton_joint_hessian_directional_derivative_from_cache_with_options(
+                &states, &direction, &cache, options,
+            )
+            .expect("joint Hessian derivative")
+            .expect("joint Hessian derivative present")
+            .into_iter()
+            .collect()
+    });
 }
