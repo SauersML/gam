@@ -12,6 +12,11 @@
     events, as in "no posterior mean can be computed from 1 event in 50 rows". One such model had
     predicted 7e37 events. The fit itself and its summary are still available.
 
+- **The band of a constrained fit uses the covariance the fit reports.** An expectile fit reports a
+  sandwich covariance, and a marginal-slope fit adds the uncertainty of its estimated score. With a
+  monotone or bounded term the standard errors held these and the credible band did not: it was built
+  from the inverse Hessian. The band and the posterior mean now use both.
+
 - **A constrained fit with a curved link averages over its own posterior.** The mean of a monotone or
   bounded fit under a log, logit or other curved link, its standard error and the band of a fresh
   response were taken over a normal with the posterior's mean and variance. They are now taken over

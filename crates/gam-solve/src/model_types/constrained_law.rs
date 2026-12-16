@@ -35,12 +35,44 @@ pub fn reduced_factor(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, E
     ))
 }
 
+/// A covariance of saved coefficients in the active coordinates `gauge` lifts them from, whose lift
+/// it is.
+fn reduced_covariance(gauge: &Gauge, raw: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
+    let half = reduced_factor(gauge, raw)?.reversed_axes();
+    reduced_factor(gauge, &half)
+}
+
+/// The published covariance and the one its Hessian gives are one where they differ by less than this
+/// part of the standard deviations, a tenth of the accuracy of the truncated moments in them.
+const SAME_COVARIANCE: f64 = 1e-4;
+
 impl UnifiedFitResult {
+    /// What the fit added to its covariance after the solve: a sandwich estimator's difference from
+    /// the inverse Hessian, or the uncertainty of an estimated score. The Hessian doesn't have it.
+    fn added_covariance(
+        &self,
+        gauge: &Gauge,
+        ambient: &Array2<f64>,
+        posterior: &ConstrainedPosteriorGeometry,
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
+        let Some(published) = self.beta_covariance() else {
+            return Ok(None);
+        };
+        let solved = posterior.covariance(ambient).map_err(EstimationError::InvalidInput)?;
+        let added = reduced_covariance(gauge, published)? - solved;
+        let deviation = ambient.diag().mapv(f64::sqrt);
+        let differs = added.indexed_iter().any(|((row, column), value)| {
+            value.abs() > SAME_COVARIANCE * deviation[row] * deviation[column]
+        });
+        Ok(differs.then_some(added))
+    }
+
     /// The constrained posterior in the active coefficient frame, with the covariance of the
     /// Gaussian its constraints act on.
     ///
-    /// The conditional law is the saved one. The smoothing-corrected one is that posterior at
-    /// `Vb + C`, by the call the fit published its covariance with.
+    /// The conditional law is the saved one, at `Vb` and what the fit added to it. The
+    /// smoothing-corrected one is that posterior at `C` more, by the call the fit published its
+    /// covariance with.
     pub fn constrained_law(
         &self,
         mode: InferenceCovarianceMode,
@@ -66,16 +98,15 @@ impl UnifiedFitResult {
             .map_err(EstimationError::InvalidInput)?
             * scale;
         symmetrize_in_place(&mut conditional);
-        if mode == InferenceCovarianceMode::Conditional {
-            return Ok((conditional, posterior.clone()));
-        }
+        let added = self.added_covariance(gauge, &conditional, posterior)?;
         // `C`, kept whole or as its factor `B` (#3283).
-        let correction = if let Some(correction) = self.smoothing_correction() {
-            let half = reduced_factor(gauge, correction)?.reversed_axes();
-            reduced_factor(gauge, &half)?
+        let smoothing = if mode == InferenceCovarianceMode::Conditional {
+            None
+        } else if let Some(correction) = self.smoothing_correction() {
+            Some(reduced_covariance(gauge, correction)?)
         } else if let Some(factorized) = self.smoothing_correction_factorized() {
             let factor = reduced_factor(gauge, &factorized.factor)?;
-            factor.dot(&factor.t())
+            Some(factor.dot(&factor.t()))
         } else if self.has_smoothing_coordinate() {
             let reason = self
                 .smoothing_correction_absence()
@@ -84,7 +115,12 @@ impl UnifiedFitResult {
                 "fit result does not contain a smoothing-corrected constrained law{reason}"
             )));
         } else {
-            return Ok((conditional, posterior.clone()));
+            None
+        };
+        let correction = match (added, smoothing) {
+            (Some(added), Some(smoothing)) => added + smoothing,
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => return Ok((conditional, posterior.clone())),
         };
         posterior
             .slope_at_mode(geometry.penalized_hessian.as_array(), scale)

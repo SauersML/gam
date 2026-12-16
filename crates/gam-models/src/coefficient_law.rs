@@ -29,8 +29,8 @@ use rayon::iter::{
 };
 
 use crate::survival::location_scale::{
-    TruncatedCoefficientDraws, build_law_coefficient_draws, build_truncated_coefficient_draws,
-    factorize_psd_covariance, leading_first, replicate_standard_error,
+    TruncatedCoefficientDraws, build_law_coefficient_draws, factorize_psd_covariance, leading_first,
+    replicate_standard_error,
 };
 use crate::survival::predict::PosteriorMoment;
 
@@ -193,15 +193,6 @@ impl CoefficientLaw {
             Some((geometry, posterior)) => {
                 let gauge = &geometry.coefficient_gauge;
                 match (&posterior.moment_status, mode) {
-                    (_, InferenceCovarianceMode::SmoothingCorrected) => {
-                        let (ambient, law) = fit.constrained_law(mode)?;
-                        let active = law.posterior_mean().map_err(invalid)?;
-                        mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
-                        match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
-                            Some(draws) => Shape::Truncated(draws),
-                            None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
-                        }
-                    }
                     (
                         ConstrainedPosteriorMomentStatus::BoundaryApproximation {
                             approximation, ..
@@ -226,8 +217,11 @@ impl CoefficientLaw {
                             rule,
                         }
                     }
-                    (_, InferenceCovarianceMode::Conditional) => {
-                        match build_truncated_coefficient_draws(fit, &covariance).map_err(invalid)? {
+                    _ => {
+                        let (ambient, law) = fit.constrained_law(mode)?;
+                        let active = law.posterior_mean().map_err(invalid)?;
+                        mean = gauge.t_full.dot(&active) + &gauge.affine_shift;
+                        match build_law_coefficient_draws(fit, &ambient, &law).map_err(invalid)? {
                             Some(draws) => Shape::Truncated(draws),
                             None => Shape::normal(mean.clone(), &covariance).map_err(invalid)?,
                         }

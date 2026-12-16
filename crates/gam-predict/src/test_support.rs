@@ -15,7 +15,7 @@ use gam_solve::model_types::{
     SmoothingCorrectionMethod, UnifiedFitResult, UnifiedFitResultParts,
 };
 use gam_solve::pirls::PirlsStatus;
-use ndarray::{Array1, Array2, array};
+use ndarray::{Array1, Array2, array, s};
 
 /// Worker stack for the global Rayon pool these tests fan out through: the
 /// stack of gam's own process pool (`gam_runtime::parallel::WORKER_STACK_SIZE`).
@@ -161,27 +161,33 @@ fn inference(coefficients: usize) -> FitInference {
 
 /// One coefficient with a standard-normal posterior, truncated to `β ≥ 0`.
 pub(crate) fn half_normal_fit() -> UnifiedFitResult {
-    let constraints = LinearInequalityConstraints::new(array![[1.0]], array![0.0])
-        .expect("a half-line constraint");
-    let correction = constrained_posterior_correction_from_covariance(
-        &array![[1.0]],
-        &array![0.0],
-        &constraints,
-    )
-    .expect("the correction")
-    .expect("an active half-line");
-    let variance_removed = 2.0 / std::f64::consts::PI;
-    let mut fit = mean_fit(
-        array![variance_removed.sqrt()],
-        array![[1.0 - variance_removed]],
-    );
+    half_normal_fit_beside(0)
+}
+
+/// [`half_normal_fit`] with `free` more coefficients, independent standard normals.
+pub(crate) fn half_normal_fit_beside(free: usize) -> UnifiedFitResult {
+    let coefficients = 1 + free;
+    let ambient = Array2::<f64>::eye(coefficients);
+    let center = Array1::<f64>::zeros(coefficients);
+    let constraints =
+        LinearInequalityConstraints::new(ambient.slice(s![..1, ..]).to_owned(), array![0.0])
+            .expect("a half-line constraint");
+    let correction =
+        constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)
+            .expect("the correction")
+            .expect("an active half-line");
+    let variance_removed = std::f64::consts::FRAC_2_PI;
+    let (mut mean, mut covariance) = (center.clone(), ambient.clone());
+    mean[0] = variance_removed.sqrt();
+    covariance[[0, 0]] -= variance_removed;
+    let mut fit = mean_fit(mean, covariance);
     fit.geometry = Some(FitGeometry {
-        coefficient_gauge: gam_problem::gauge::Gauge::identity(&[1]),
-        penalized_hessian: array![[1.0]].into(),
+        coefficient_gauge: gam_problem::gauge::Gauge::identity(&[coefficients]),
+        penalized_hessian: ambient.into(),
         constrained_posterior: Some(ConstrainedPosteriorGeometry::with_moments(
             constraints,
-            array![0.0],
-            array![0.0],
+            center.clone(),
+            center,
             Some(correction),
         )),
         working: None,

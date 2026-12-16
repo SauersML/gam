@@ -624,7 +624,7 @@ fn design_input(design: impl Into<DesignMatrix>, offset: ArrayView1<'_, f64>) ->
 mod tests {
     use super::*;
     use crate::test_support::{
-        corrected_half_normal_fit, half_normal_fit, mean_fit, profiled_fit,
+        corrected_half_normal_fit, half_normal_fit, half_normal_fit_beside, mean_fit, profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_math::probability::standard_normal_quantile;
@@ -829,6 +829,32 @@ mod tests {
             assert!((found - expected).abs() < 1e-12);
         }
         assert_eq!((band.lower, band.upper), (band.eta_lower, band.eta_upper));
+    }
+
+    /// A sandwich covariance and the uncertainty of an estimated score are added to the published
+    /// covariance after the solve. The free coefficient is then `N(0, 1 + 3)`; the bounded one keeps
+    /// its half-normal.
+    #[test]
+    fn a_constrained_band_holds_what_was_added_to_the_covariance() {
+        let mut fit = half_normal_fit_beside(1);
+        fit.add_coefficient_covariance_correction(&array![[0.0, 0.0], [0.0, 3.0]])
+            .expect("a wider covariance");
+        let family = LikelihoodSpec::gaussian_identity();
+        let design = array![[0.0, 1.0], [1.0, 0.0]];
+        let band = predict(design, &family, &fit, Some(&BAND), RowTerms::default())
+            .expect("a prediction")
+            .credible
+            .expect("its band");
+        let quantile = |probability: f64| standard_normal_quantile(probability).expect("a quantile");
+        assert!((band.eta_standard_error[0] - 2.0).abs() < 1e-12);
+        for (found, expected) in [
+            (band.eta_lower[0], 2.0 * quantile(0.025)),
+            (band.eta_upper[0], 2.0 * quantile(0.975)),
+            (band.eta_lower[1], quantile(0.5125)),
+            (band.eta_upper[1], quantile(0.9875)),
+        ] {
+            assert!((found - expected).abs() < 1e-6, "{found}, not {expected}");
+        }
     }
 
     /// `E[e^{tβ}] = 2·e^{t²/2}·Φ(t)` for the half-normal `β = |N(0, 1)|`. The normal law with its mean
