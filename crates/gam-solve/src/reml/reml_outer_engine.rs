@@ -37,8 +37,7 @@
 //! - `outer_entry_helpers`: the per-coordinate outer gradient / Hessian entry
 //!   helpers and the tangent-projected evaluation path.
 //! - `objective`: the single LAML/REML objective `reml_laml_evaluate`.
-//! - `outer_derivatives`: outer-Hessian routing, scale decisions, the
-//!   derivative-trace computers, and the assembled outer-Hessian operator.
+//! - `outer_derivatives`: the outer Hessian and its KKT-residual addend.
 //! - `efs`: the Extended Fellner–Schall and hybrid-EFS hyperparameter updates.
 //! - `corrected_covariance`: the smooth spectral-regularization helpers
 //!   (`spectral_regularize`, `spectral_epsilon`).
@@ -159,9 +158,6 @@ pub use hyper_operator::*;
 pub use inner_solution::*;
 pub(crate) use objective::*;
 pub(crate) use outer_derivatives::*;
-// Re-surface the outer-Hessian route plan at the flat `reml_outer_engine`
-// namespace for the #1521-carve cross-crate family tests.
-pub use outer_derivatives::{OuterHessianRoutePlan, outer_hessian_route_plan};
 pub use outer_entry_helpers::*;
 pub use penalty_coordinate::*;
 pub use sparse_cholesky_backends::*;

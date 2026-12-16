@@ -537,14 +537,6 @@ impl<'a> RemlState<'a> {
                 },
             ))
         } else {
-            // Rho-only fallback (no tau hyper-directions). Route through
-            // `compute_outer_eval_with_order` so the unified evaluator's
-            // representation choice (Operator vs Analytic) is preserved
-            // end-to-end. The previous hand-rolled assembly forced a dense
-            // materialization via `compute_lamlhessian_consistent`, which
-            // bypassed the matrix-free routing in `outer_hessian_route_plan`
-            // and silently degraded large-K joint-hyper outers to the dense
-            // path even when the eval-side had elected Operator.
             let eval = self.compute_outer_eval_with_order(&rho, order)?;
             log::trace!(
                 "[outer-timing] compute_joint_hyper_eval (rho-only, dim={}): {:.3}s  cost={:.6e}",
@@ -973,7 +965,7 @@ impl<'a> RemlState<'a> {
     /// ```
     ///
     /// and the middle pair — the cross term between explicit θ-movement and β̂
-    /// movement — is exactly what `compute_drift_deriv_traces` asks this hook
+    /// movement — is exactly what the outer Hessian asks this hook
     /// for. `W_obs` depends on β only through `η = Xβ`, so
     /// `D_β B_i[δ] = Xᵀ diag((∂²W_obs/∂θ_i∂η) ⊙ (Xδ)) X`. Leaving the hook at
     /// `None` (as this path did) silently drops that term at every ρψ and ψψ

@@ -135,27 +135,11 @@ pub trait HessianDerivativeProvider: Send + Sync {
             .map(DriftDerivResult::Dense))
     }
 
-    /// Batched second-order correction hook. The K(K+1)/2 ρ-ρ pairs in
-    /// `compute_outer_hessian` each call
-    /// `hessian_second_derivative_correction_result(v_k, v_l, u_kl)`; for
-    /// families whose `D²H[v_k, v_l]` operators share row-local state (one
-    /// per-row scan across n observations that evaluates against all
-    /// triples in parallel) the batched form amortises the row-walk across
-    /// pairs instead of re-scanning n rows per pair. The default preserves
-    /// the single-direction semantics by looping over the singular hook.
-    /// Pair the override with
-    /// `has_batched_hessian_second_derivative_corrections` so the unified
-    /// evaluator only routes through this when a family actually fuses the
-    /// per-row work.
-    ///
-    /// Wired into `compute_outer_hessian`'s parallel ρ-ρ pair loop: when a
-    /// provider's `has_batched_hessian_second_derivative_corrections`
-    /// returns `true`, the loop precomputes all K(K+1)/2 triples (one
-    /// shared `hop.solve_multi` over the pair-stacked RHS), batch-calls
-    /// this hook once per outer Hessian assembly, then traces the
-    /// returned drifts through the projected subspace kernel before the
-    /// parallel pair sweep starts. Otherwise the loop falls back to
-    /// per-pair `hessian_second_derivative_correction_result`.
+    /// Batched second-order correction hook, for families whose
+    /// `D²H[v_k, v_l]` drifts share row-local state across pairs. The outer
+    /// Hessian uses it only where
+    /// `has_batched_hessian_second_derivative_corrections` says a family fuses
+    /// the per-row work.
     fn hessian_second_derivative_corrections_result(
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
@@ -188,8 +172,8 @@ pub trait HessianDerivativeProvider: Send + Sync {
         formed_second_derivative_corrections_applied(self, triples, x)
     }
 
-    /// Hand the provider every first-order mode response the ρ-ρ pair loop will
-    /// ask about, once, before that loop starts (#4528).
+    /// Hand the provider every first-order mode response the pairs will ask
+    /// about, once, before the first pair (#4528).
     ///
     /// The pair hooks take opaque `(v_k, v_l, u_kl)` triples, so a provider
     /// whose `D²H[v_k, v_l]` has sub-blocks depending on ONE of the two
@@ -265,30 +249,11 @@ pub trait HessianDerivativeProvider: Send + Sync {
         None
     }
 
-    /// Owned data needed for matrix-free outer Hessian-vector products.
-    ///
-    /// Providers that can express their second-order corrections through an
-    /// owned scalar-GLM kernel or owned callback closures should override
-    /// this so the unified evaluator can return an exact outer Hv operator
-    /// instead of forcing dense materialization.
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        self.scalar_glm_ingredients()
-            .map(OuterHessianDerivativeKernel::from_scalar_glm)
-    }
-
     /// Family-supplied exact outer Hessian operator over θ = (ρ, ψ).
     ///
-    /// When a family can produce the full profiled outer Hessian as a
-    /// matrix-free Hv operator without enumerating θ_iθ_j pairs, it returns
-    /// `Some(op)` here.  The unified evaluator then short-circuits the
-    /// kernel-based assembly path at
-    /// `reml_laml_evaluate` and routes the result
-    /// straight into `HessianValue::Operator`.
-    ///
-    /// Default returns `None`, in which case the evaluator falls through to
-    /// the existing `outer_hessian_derivative_kernel` / `compute_outer_hessian`
-    /// path.  This is the contract surface for CTN, survival, GAMLSS and
-    /// other families that ship a directional outer-HVP operator.
+    /// A family that can apply the full profiled outer Hessian without
+    /// enumerating θ_iθ_j pairs returns `Some(op)`, and `reml_laml_evaluate`
+    /// publishes it in place of [`compute_outer_hessian`].
     fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
         None
     }
@@ -312,46 +277,10 @@ pub struct ScalarGlmIngredients<'a> {
     pub x: &'a DesignMatrix,
 }
 
-#[derive(Clone)]
-pub enum OuterHessianDerivativeKernel {
-    /// Gaussian/constant-curvature families have no likelihood drift corrections.
-    /// This marker still enables the unified exact outer-HVP operator, whose
-    /// penalty/logdet/profiled-dispersion terms are fully analytic and avoid
-    /// dense pairwise assembly at large n.
-    Gaussian,
-    ScalarGlm {
-        c_array: Array1<f64>,
-        d_array: Option<Array1<f64>>,
-        x: DesignMatrix,
-    },
-    Callback {
-        first: Arc<dyn Fn(&Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>,
-        second: Arc<
-            dyn Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<DriftDerivResult>, String>
-                + Send
-                + Sync,
-        >,
-    },
-}
-
-impl OuterHessianDerivativeKernel {
-    pub(crate) fn from_scalar_glm(ingredients: ScalarGlmIngredients<'_>) -> Self {
-        Self::ScalarGlm {
-            c_array: ingredients.c_array.clone(),
-            d_array: ingredients.d_array.cloned(),
-            x: ingredients.x.clone(),
-        }
-    }
-}
-
 /// Null implementation for Gaussian families (c=d=0).
 pub(crate) struct GaussianDerivatives;
 
 impl HessianDerivativeProvider for GaussianDerivatives {
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        Some(OuterHessianDerivativeKernel::Gaussian)
-    }
-
     fn hessian_derivative_correction(
         &self,
         arr: &Array1<f64>,
@@ -437,9 +366,7 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
     /// every downstream spectral-kernel trace through
     /// `reduce_operator`/`trace_operator`, whose `C·u_a` probes evaluate the
     /// near-null quadratic forms stably (see
-    /// [`GlmCurvatureCorrectionOperator`]). The dense
-    /// `hessian_derivative_correction` above remains for consumers that
-    /// genuinely need the materialized block (outer-Hessian pair assembly).
+    /// [`GlmCurvatureCorrectionOperator`]).
     fn hessian_derivative_correction_result(
         &self,
         v_k: &Array1<f64>,
@@ -448,6 +375,7 @@ impl HessianDerivativeProvider for SinglePredictorGlmDerivatives {
         let crate::pirls::DirectionalWorkingCurvature::Diagonal(mut neg_c_xv) =
             crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_v);
         neg_c_xv.mapv_inplace(|value| -value);
+        FiniteSignedWeightsView::try_from_array(&neg_c_xv)?;
         Ok(Some(DriftDerivResult::Operator(Arc::new(
             GlmCurvatureCorrectionOperator {
                 x_design: self.x_transformed.clone(),

@@ -446,20 +446,6 @@ impl HessianDerivativeProvider for OwnedJointDerivProvider {
         true
     }
 
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        // Display boundary: `OuterHessianDerivativeKernel::Callback` (gam-solve)
-        // is declared over `Result<_, String>`, so the adapters render the typed
-        // error explicitly instead of leaning on a blanket `From` (gam#2689).
-        let first = Arc::clone(&self.compute_dh);
-        let second = Arc::clone(&self.compute_d2h);
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |v: &Array1<f64>| first(v).map_err(|error| error.to_string())),
-            second: Arc::new(move |v: &Array1<f64>, u: &Array1<f64>| {
-                second(v, u).map_err(|error| error.to_string())
-            }),
-        })
-    }
-
     fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
         self.family_outer_hessian_operator.clone()
     }
@@ -925,40 +911,8 @@ impl HessianDerivativeProvider for JeffreysHphiAwareJointDerivatives<'_> {
         true
     }
 
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        let OuterHessianDerivativeKernel::Callback { first, second } =
-            self.inner.outer_hessian_derivative_kernel()?
-        else {
-            return None;
-        };
-        let drift_first = self.drift.clone();
-        let drift_second = self.drift.clone();
-        let p = self.p;
-        Some(OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |direction| {
-                let inner = first(direction)?;
-                let mut drift = drift_first.criterion_first(std::slice::from_ref(direction))
-                    .map_err(|error| error.to_string())?;
-                if drift.len() != 1 {
-                    return Err("Jeffreys first callback batch length mismatch".to_string());
-                }
-                Ok(compose_drift(inner, drift.pop().flatten(), p))
-            }),
-            second: Arc::new(move |u, v| {
-                let inner = second(u, v)?;
-                let mut drift = drift_second.criterion_second(&[(u.clone(), v.clone())])
-                    .map_err(|error| error.to_string())?;
-                if drift.len() != 1 {
-                    return Err("Jeffreys second callback batch length mismatch".to_string());
-                }
-                Ok(compose_drift(inner, drift.pop(), p))
-            }),
-        })
-    }
-
     fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
-        // The family operator knows only its own curvature. The unified
-        // callback above composes the active Jeffreys term into the exact Hv.
+        // The family operator knows only its own curvature, not the Jeffreys term.
         None
     }
 }
@@ -990,12 +944,9 @@ pub(crate) struct ExtCoordBundle {
         Box<dyn Fn(usize, usize) -> Result<HyperCoordPair, CustomFamilyError> + Send + Sync>,
     >,
     pub(crate) drift_fn: Option<FixedDriftDerivFn>,
-    /// Direction-contracted ψψ second-order hook (#740). When `Some`, the
-    /// outer-Hessian operator builder skips the `K²` per-pair ψψ assembly
-    /// (`ext_ext_fn`) and applies this once per matvec. `ext_ext_fn` is still
-    /// kept as the documented fallback for the dense `compute_outer_hessian`
-    /// path and for outer evaluations that do not build the matrix-free
-    /// operator.
+    /// Direction-contracted ψψ second-order hook (#740): one row pass per ψ axis
+    /// in place of `ext_ext_fn`'s pass per pair. `ext_ext_fn` answers where it
+    /// declines.
     pub(crate) contracted_psi_fn: Option<ContractedPsiSecondOrderFn>,
 }
 

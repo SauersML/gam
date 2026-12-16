@@ -617,15 +617,12 @@ _MARKER_SAMPLES: dict[str, tuple[str, str]] = {
         "[PIRLS solve-end] iters={} elapsed=",
     ),
     "_OUTER_HESSIAN_ROUTE_PATTERN": (
-        "[OUTER hessian-route] choice=operator reason=dense_memory_budget n=320000 p=128 k=32 "
-        "callback_kernel=false subspace_trace=false scale_prefers_operator=true "
-        "dense_workspace_bytes=5600000000",
-        "[OUTER hessian-route] choice={route_choice} reason={route_reason} ",
+        "[OUTER hessian-route] choice=operator n=320000 p=128 k=32",
+        "[OUTER hessian-route] choice={choice} {shape}",
     ),
     "_OUTER_HESSIAN_ELAPSED_PATTERN": (
-        "[OUTER hessian-elapsed] choice=dense reason=dense_workspace_fits n=1000 p=20 k=4 "
-        "elapsed=12.347s",
-        "[OUTER hessian-elapsed] choice={route_choice} reason={route_reason} ",
+        "[OUTER hessian-elapsed] choice=dense n=1000 p=20 k=4 elapsed=12.347s",
+        "[OUTER hessian-elapsed] choice={choice} {shape} elapsed=",
     ),
     "_OUTER_EVAL_END_PATTERN": (
         "[STAGE] outer eval end order=ValueAndGradient elapsed=2.345s cost=1.234567e3 "
@@ -684,8 +681,8 @@ _MARKER_SAMPLES: dict[str, tuple[str, str]] = {
         "[TANGENT-NOOP] reason=prediction_equals_current alpha={:.3e}",
     ),
     "_OUTER_NONFINITE_PATTERN": (
-        "[OUTER non-finite] leverage h^G has non-finite entries",
-        "[OUTER non-finite] leverage h^G has non-finite entries",
+        "[OUTER non-finite] hessian[0,2] data_fit=1.5 logdet_h=NaN logdet_s=0.25",
+        "[OUTER non-finite] hessian[{i},{j}] ",
     ),
 }
 
@@ -792,33 +789,6 @@ class MarkerContractTests(unittest.TestCase):
                     [(name, "12.500")],
                     f"{literal!r} does not parse to phase {name!r}",
                 )
-
-    def test_outer_hessian_route_reason_set_matches_the_engine(self) -> None:
-        sources = _rust_sources()
-        routing = (
-            _REPO_ROOT
-            / "crates"
-            / "gam-solve"
-            / "src"
-            / "reml"
-            / "reml_outer_engine"
-            / "outer_derivatives"
-            / "routing.rs"
-        ).read_text(encoding="utf-8")
-        reasons = set(re.findall(r'reason:\s*"(\w+)"', routing))
-        reasons.update(
-            re.findall(r"\[OUTER hessian-route\] choice=\w+ reason=(\w+)", sources)
-        )
-        self.assertGreater(len(reasons), 4, "no routing reasons found")
-        for reason in sorted(reasons):
-            line = (
-                f"[OUTER hessian-route] choice=operator reason={reason} "
-                "n=320000 p=128 k=32 callback_kernel=false subspace_trace=false "
-                "scale_prefers_operator=true"
-            )
-            matches = _RUNNER._OUTER_HESSIAN_ROUTE_PATTERN.findall(line)
-            self.assertEqual(len(matches), 1, f"reason {reason!r} did not parse")
-            self.assertEqual(matches[0][1], reason)
 
     def test_pirls_status_variants_all_parse(self) -> None:
         """`status={:?}` renders whatever `PirlsStatus` currently has, so the
@@ -942,24 +912,17 @@ class MarkerPatternTests(unittest.TestCase):
         self.assertEqual(nan_matches[0][2], "NaN")
 
     def test_outer_hessian_elapsed_pattern_extracts_timing(self) -> None:
-        cases = [
+        for line, expected in [
             (
-                "[OUTER hessian-elapsed] choice=dense reason=dense_workspace_fits "
-                "n=1000 p=20 k=4 elapsed=12.347s",
-                "dense", "dense_workspace_fits", "12.347",
+                "[OUTER hessian-elapsed] choice=dense n=1000 p=20 k=4 elapsed=12.347s",
+                ("dense", "12.347"),
             ),
             (
-                "[OUTER hessian-elapsed] choice=operator reason=family_op "
-                "n=320000 p=128 k=23 elapsed=0.123s",
-                "operator", "family_op", "0.123",
+                "[OUTER hessian-elapsed] choice=operator n=320000 p=128 k=23 elapsed=0.123s",
+                ("operator", "0.123"),
             ),
-        ]
-        for line, expected_choice, expected_reason, expected_elapsed in cases:
-            matches = _RUNNER._OUTER_HESSIAN_ELAPSED_PATTERN.findall(line)
-            self.assertEqual(len(matches), 1)
-            self.assertEqual(matches[0][0], expected_choice)
-            self.assertEqual(matches[0][1], expected_reason)
-            self.assertEqual(matches[0][5], expected_elapsed)
+        ]:
+            self.assertEqual(_RUNNER._OUTER_HESSIAN_ELAPSED_PATTERN.findall(line), [expected])
 
     def test_outer_eval_end_pattern_captures_order_and_elapsed(self) -> None:
         cases = [
@@ -1196,17 +1159,16 @@ class PhaseSummaryAggregationTests(unittest.TestCase):
 
     def test_phase_summary_aggregates_outer_nonfinite_warnings(self) -> None:
         stderr = "\n".join([
-            "[OUTER non-finite] rho_a_vals[2] at (2, 2) = NaN",
-            "[OUTER non-finite] penalty_a_k_betas[1] has non-finite",
-            "[OUTER non-finite] penalty_a_k_betas[3] has non-finite",
-            "[OUTER non-finite] leverage h^G has non-finite entries",
+            "[OUTER non-finite] hessian[2,2] data_fit=NaN logdet_h=1 logdet_s=0",
+            "[OUTER non-finite] hessian[0,1] data_fit=1 logdet_h=inf logdet_s=0",
+            "[OUTER non-finite] hessian[0,1] data_fit=1 logdet_h=NaN logdet_s=0",
             "[PHASE] my-fit fit end elapsed=10.0s",
         ])
         out = self._run_summary(stderr)
-        self.assertIn("outer_nonfinite=4", out)
+        self.assertIn("outer_nonfinite=3", out)
         self.assertIn("outer_nonfinite_at=[", out)
-        self.assertIn("penalty_a_k_betas[1]=1", out)
-        self.assertIn("penalty_a_k_betas[3]=1", out)
+        self.assertIn("hessian[2,2]=1", out)
+        self.assertIn("hessian[0,1]=2", out)
 
     def test_phase_summary_aggregates_ift_accept_reject_noop_independently(self) -> None:
         stderr = "\n".join([

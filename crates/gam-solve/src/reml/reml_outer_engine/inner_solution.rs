@@ -453,11 +453,9 @@ pub struct InnerSolution<'dp> {
     /// wrapper projects via `ZᵀMZ` in `trace_logdet_*`.
     pub fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
 
-    /// Direction-contracted second-order ψ hook for the profiled θ-HVP (#740).
-    /// When present, the outer-Hessian operator builder skips the `K²` per-pair
-    /// `base_h2` ψψ assembly and instead applies this once per matvec to obtain
-    /// every output row's `tr(K · D²_ψ H_L[ψ_i, ψ(α)])` in a single family row
-    /// pass. `None` keeps the exact per-pair assembly. See
+    /// Direction-contracted second-order ψ hook (#740). The outer Hessian applies
+    /// it once per ψ axis, which answers a column of ψψ pairs in one family row
+    /// pass, in place of `ext_coord_pair_fn`'s pass per pair. See
     /// [`ContractedPsiSecondOrderFn`].
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
 
@@ -660,9 +658,6 @@ impl<'dp> InnerSolutionBuilder<'dp> {
         self
     }
 
-    /// Install the direction-contracted second-order ψ hook (#740). When set,
-    /// the outer-Hessian operator builder uses it instead of the `K²` per-pair
-    /// `base_h2` ψψ assembly. See [`ContractedPsiSecondOrderFn`].
     pub fn contracted_psi_second_order(mut self, f: Option<ContractedPsiSecondOrderFn>) -> Self {
         self.contracted_psi_second_order = f;
         self

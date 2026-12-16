@@ -799,13 +799,6 @@ pub(crate) fn large_n_gaussian_location_scale_keeps_exact_outer_hessian_plan() {
         "large-n GAMLSS location-scale fits must advertise exact second-order curvature instead of triggering the historical BFGS downgrade"
     );
 
-    let p_total = p_mu + p_log_sigma;
-    assert!(
-        !gam_solve::estimate::reml::reml_outer_engine::outer_hessian_route_plan(p_total, 2, true, false)
-            .use_operator,
-        "the 2 x 2 outer Hessian's dense workspace fits the materialization cap, so it is assembled densely at n = {n}"
-    );
-
     let plan = gam_solve::rho_optimizer::plan(&gam_solve::rho_optimizer::OuterCapability {
         gradient,
         hessian,

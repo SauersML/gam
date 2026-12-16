@@ -3443,11 +3443,10 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
                     )?;
                     // #740: build the direction-contracted ψψ hook from the same psi
                     // workspace + penalty data the per-pair `ext_ext_fn` uses, so the
-                    // matrix-free outer-Hessian operator collapses the `K²` per-pair
-                    // ψψ assembly to one combined-direction family row pass per
-                    // matvec. `None` (no contracted family kernel) keeps the exact
-                    // per-pair `ext_ext_fn` path. Built before the drift callback
-                    // moves `psi_workspace`.
+                    // outer Hessian takes its ψψ block in one family row pass per ψ
+                    // coordinate instead of one per pair. `None` (no contracted family
+                    // kernel) keeps the exact per-pair `ext_ext_fn` path. Built before
+                    // the drift callback moves `psi_workspace`.
                     // gam#2922: the contracted hook prices the Jeffreys ψψ value from the observed
                     // `hessian_psi`, so another information keeps the exact per-pair path, which
                     // reads the family's own information motion.

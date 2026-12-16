@@ -1742,9 +1742,8 @@ impl FirthDenseOperator {
     //       This is the Firth analog of the penalty-logdet pair term.
     //
     //   B.  the β-derivative of (H_φ)_τ|_β in direction v.  This is the
-    //       fixed-drift-derivative M_i[v] = D_β B_i[v] that
-    //       compute_drift_deriv_traces reads through
-    //       `TauGeometry::fixed_drift_derivative`.
+    //       fixed-drift-derivative M_i[v] = D_β B_i[v] that the outer
+    //       Hessian reads through `TauGeometry::fixed_drift_derivative`.
     //
     // Both primitives operate in the reduced identifiable subspace (X_r, K_r,
     // S_r, Z=X_r) of the dense Firth operator and are matrix-free in n.  They
@@ -1921,14 +1920,12 @@ impl FirthDenseOperator {
     //                                 −  D_β{(∂(BᵀPB)/∂τ)|_β}[v] ].
     //
     // WHY (REML callsite)
-    //   In the exact outer Hessian assembly (compute_drift_deriv_traces in
-    //   unified.rs), the Ḧ_{ij} entry picks up
+    //   In the outer Hessian the Ḧ_{ij} entry picks up
     //     tr(G_ε · D_β B_i[v_j])  +  tr(G_ε · D_β B_j[v_i]).
     //   For τ coordinates in the Firth+Logit path, B_τ = (penalty / design
     //   pieces) − (H_φ)_τ|_β, so the Firth share of D_β B_τ[v] is
     //     − D_β((H_φ)_τ|_β)[v].
-    //   `TauGeometry::fixed_drift_derivative` returns it to the unified
-    //   evaluator.
+    //   `TauGeometry::fixed_drift_derivative` returns it.
     //
     // DERIVATION (β-derivative of each τ-partial term in direction v)
     //

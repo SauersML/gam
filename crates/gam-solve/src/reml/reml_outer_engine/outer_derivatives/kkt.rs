@@ -1,31 +1,13 @@
-//! KKT-residual θ corrections and the shared REML derivative workspace.
-//!
-//! Holds the precomputed gradient-pass intermediates threaded into the dense
-//! Hessian assembler, the residual solve kernel,
-//! and the exact derivatives of the Newton/IFT residual correction that the
-//! cost uses (so the additive block vanishes at exact KKT).
+//! The exact derivatives of the Newton/IFT residual correction the cost uses (so the additive block
+//! vanishes at exact KKT).
 
 use super::*;
-
-/// Shared precomputed REML derivative intermediates threaded from the
-/// gradient pass into the dense Hessian assembler so the per-coordinate
-/// beta-Gaussian prior atom emission / `hop.solve` / drift-correction work is
-/// not repeated.
-pub(crate) struct RemlDerivativeWorkspace<'a> {
-    pub curvature_lambdas: &'a [f64],
-    pub rho_penalty_a_k_betas: &'a [Array1<f64>],
-    pub rho_curvature_a_k_betas: &'a [Array1<f64>],
-    pub rho_v_ks: Option<&'a [Array1<f64>]>,
-    pub ext_v_is: Option<&'a [Array1<f64>]>,
-    pub coord_corrections: &'a [Option<DriftDerivResult>],
-}
 
 /// The KKT-residual correction over the FULL θ = (ρ ‖ ψ) coordinate set.
 ///
 /// `gradient` is `k_outer = k + ext_dim` long; `hessian`, when present, is the
 /// full `k_outer × k_outer` block covering ρρ, the cross ρψ, and ψψ. The
-/// caller adds it to the whole outer Hessian (the operator's `dim` equals
-/// `k_outer`), not just the top-left ρ block.
+/// caller adds it to the whole outer Hessian, not just the top-left ρ block.
 pub(crate) struct KktThetaCorrections {
     pub(crate) gradient: Array1<f64>,
     pub(crate) hessian: Option<Array2<f64>>,
@@ -63,9 +45,8 @@ pub(crate) struct KktThetaCorrections {
 ///
 /// This self-derivative term is NOT carried by the outer pair assembly: with no
 /// KKT residual there is no correction `C(θ)` at all, so its curvature can only
-/// enter through this block. The dense/operator outer Hessian carries the
-/// exact-KKT profile term `−r_iᵀ K r_j` for EVERY block (ρρ via the penalty
-/// profile, ρψ/ψψ via the IFT profile `a_iᵀ K a_j` in `outer_hessian_entry`),
+/// enter through this block. `compute_outer_hessian` carries the exact-KKT
+/// profile term `−r_iᵀ K r_j` for EVERY block,
 /// valid only at `r = 0`, so the correction adds back `r_iᵀ K r_j + C_ij`; the
 /// additive block vanishes identically at exact KKT (`r = 0 ⇒ q = 0`, and the
 /// diagonal self-term is `Cᵢ = 0` there too).
@@ -143,8 +124,8 @@ where
             q_derivs.push(mode_kernel.solve(&rhs));
         }
 
-        // C_ij + (exact-KKT profile term r_iᵀ K r_j that the dense/operator
-        // outer Hessian already subtracted). `a_solutions[j] = K r_j`, so the
+        // C_ij + (exact-KKT profile term r_iᵀ K r_j that the outer Hessian
+        // already subtracted). `a_solutions[j] = K r_j`, so the
         // profile term is `r_iᵀ a_solutions[j]`. Coordinate second-derivative
         // terms are intentionally absent here; the outer pair assembly owns
         // them, and duplicating them in this residual-only correction inflates

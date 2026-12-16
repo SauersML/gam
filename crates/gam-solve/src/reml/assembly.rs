@@ -217,9 +217,8 @@ pub struct InnerAssembly<'dp> {
     pub ext_coord_pair_fn: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>,
     pub rho_ext_pair_fn: Option<Box<dyn Fn(usize, usize) -> HyperCoordPairResult + Send + Sync>>,
     pub fixed_drift_deriv: Option<FixedDriftDerivFn>,
-    /// Direction-contracted ψψ second-order hook (#740). When set, the
-    /// outer-Hessian operator builder skips the `K²` per-pair ψψ assembly and
-    /// applies this once per matvec.
+    /// Direction-contracted ψψ second-order hook (#740). When set, the outer Hessian reads its ψψ
+    /// block from one call per ψ coordinate instead of the `K²` pairs.
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
 }
 

@@ -613,52 +613,33 @@ pub(crate) fn hyper_coord_drift_operator_arc(
     }))
 }
 
-pub(crate) fn drift_parts_into_result(
-    dense: Option<Array2<f64>>,
-    mut operators: Vec<Arc<dyn HyperOperator>>,
-    dim_hint: usize,
-) -> DriftDerivResult {
-    if operators.is_empty() {
-        DriftDerivResult::Dense(dense.unwrap_or_else(|| Array2::<f64>::zeros((dim_hint, dim_hint))))
-    } else if dense.is_none() && operators.len() == 1 {
-        DriftDerivResult::Operator(operators.pop().expect("single operator drift"))
-    } else {
-        DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
-            dense,
-            operators,
-            dim_hint,
-        }))
-    }
-}
-
-pub(crate) fn hyper_coord_total_drift_parts(
-    drift: &HyperCoordDrift,
-    correction: Option<&DriftDerivResult>,
-) -> (Option<Array2<f64>>, Vec<Arc<dyn HyperOperator>>) {
-    let mut dense = drift.dense.clone();
-    let mut operators = hyper_coord_drift_operators(drift);
-    if let Some(correction) = correction {
-        match correction {
-            DriftDerivResult::Dense(matrix) => {
-                if let Some(existing) = dense.as_mut() {
-                    *existing += matrix;
-                } else {
-                    dense = Some(matrix.clone());
-                }
-            }
-            DriftDerivResult::Operator(operator) => operators.push(Arc::clone(operator)),
-        }
-    }
-    (dense, operators)
-}
-
+/// `∂H/∂θ|_β` of an extended coordinate plus its β̂-motion `correction`.
 pub(crate) fn hyper_coord_total_drift_result(
     drift: &HyperCoordDrift,
     correction: Option<&DriftDerivResult>,
     dim_hint: usize,
 ) -> DriftDerivResult {
-    let (dense, operators) = hyper_coord_total_drift_parts(drift, correction);
-    drift_parts_into_result(dense, operators, dim_hint)
+    let mut dense = drift.dense.clone();
+    let mut operators = hyper_coord_drift_operators(drift);
+    match correction {
+        Some(DriftDerivResult::Dense(matrix)) => match dense.as_mut() {
+            Some(existing) => *existing += matrix,
+            None => dense = Some(matrix.clone()),
+        },
+        Some(DriftDerivResult::Operator(operator)) => operators.push(Arc::clone(operator)),
+        None => {}
+    }
+    match (dense, operators.len()) {
+        (dense, 0) => DriftDerivResult::Dense(
+            dense.unwrap_or_else(|| Array2::<f64>::zeros((dim_hint, dim_hint))),
+        ),
+        (None, 1) => DriftDerivResult::Operator(operators.remove(0)),
+        (dense, _) => DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
+            dense,
+            operators,
+            dim_hint,
+        })),
+    }
 }
 
 // ─── EFS multiplicative-update helpers ───────────────────────────────────
@@ -913,65 +894,6 @@ pub(crate) fn profiled_data_fit_second_derivative(
             * a_i
             * a_j
             / (profiled_nu * profiled_phi * profiled_phi)
-}
-
-/// Compute one entry of the outer Hessian.
-///
-/// The universal three-term formula is:
-///
-/// ```text
-///   ∂²V/∂θ_i∂θ_j = Q_ij + L_ij + P_ij
-/// ```
-///
-/// where:
-/// - Q_ij = pair_a − g_i·v_j  (penalty quadratic second derivative, with
-///   profiled Gaussian chain-rule terms from the smooth deviance floor)
-/// - L_ij = ½ (cross_trace + h2_trace) (logdet Hessian)
-/// - P_ij = −½ pair_ld_s  (penalty logdet second derivative)
-///
-/// The `cross_trace` is the exact logdet spectral cross term. For ordinary
-/// SPD backends this is `−tr(H⁻¹ Ḣ_j H⁻¹ Ḣ_i)`; for smooth spectral logdet
-/// regularization it is the divided-difference contraction of
-/// `log r_ε(σ)`. The `h2_trace` is tr(G_ε Ḧ_ij) from the second Hessian
-/// drift including IFT and fourth-derivative corrections.
-#[inline]
-pub(crate) fn outer_hessian_entry(
-    a_i: f64,
-    a_j: f64,
-    g_i_dot_v_j: f64,
-    pair_a: f64,
-    cross_trace: f64,
-    h2_trace: f64,
-    pair_ld_s: f64,
-    profiled_phi: f64,
-    profiled_nu: f64,
-    profiled_dp_cgrad: f64,
-    profiled_dp_cgrad2: f64,
-    is_profiled: bool,
-    incl_logdet_h: bool,
-    incl_logdet_s: bool,
-) -> f64 {
-    let q = if is_profiled {
-        profiled_data_fit_second_derivative(
-            a_i,
-            a_j,
-            g_i_dot_v_j,
-            pair_a,
-            profiled_phi,
-            profiled_nu,
-            profiled_dp_cgrad,
-            profiled_dp_cgrad2,
-        )
-    } else {
-        pair_a - g_i_dot_v_j
-    };
-    let l = if incl_logdet_h {
-        0.5 * (cross_trace + h2_trace)
-    } else {
-        0.0
-    };
-    let p = if incl_logdet_s { -0.5 * pair_ld_s } else { 0.0 };
-    q + l + p
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1732,9 +1654,6 @@ impl<'a> HessianDerivativeProvider for BorrowedDerivProvider<'a> {
     }
     fn has_corrections(&self) -> bool {
         self.0.has_corrections()
-    }
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        self.0.outer_hessian_derivative_kernel()
     }
     fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
         self.0.family_outer_hessian_operator()

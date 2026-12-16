@@ -37,25 +37,16 @@ pub struct CompositeHyperOperator {
     pub dim_hint: usize,
 }
 
-pub(crate) fn trace_logdet_drifts_projected_factor_batched(
-    drifts: &[DriftDerivResult],
+/// `tr(Fᵀ·drift·F)`.
+pub(crate) fn trace_drift_through_factor(
+    drift: &DriftDerivResult,
     factor: &Array2<f64>,
     cache: &ProjectedFactorCache,
-) -> Vec<f64> {
-    drifts
-        .iter()
-        .map(|drift| match drift {
-            DriftDerivResult::Dense(matrix) => dense_trace_projected_factor(matrix, factor),
-            DriftDerivResult::Operator(op) => op.trace_projected_factor_cached(factor, cache),
-        })
-        .collect()
-}
-
-pub(crate) fn dense_spectral_trace_logdet_drifts_batched(
-    ds: &DenseSpectralOperator,
-    drifts: &[DriftDerivResult],
-) -> Vec<f64> {
-    trace_logdet_drifts_projected_factor_batched(drifts, &ds.g_factor, &ds.projected_factor_cache)
+) -> f64 {
+    match drift {
+        DriftDerivResult::Dense(matrix) => dense_trace_projected_factor(matrix, factor),
+        DriftDerivResult::Operator(op) => op.trace_projected_factor_cached(factor, cache),
+    }
 }
 
 pub(crate) fn penalty_subspace_trace_factor(kernel: &PenaltySubspaceTrace) -> Array2<f64> {
@@ -96,7 +87,10 @@ pub(crate) fn penalty_subspace_trace_drifts_batched(
 ) -> Vec<f64> {
     let factor = penalty_subspace_trace_factor(kernel);
     let cache = ProjectedFactorCache::default();
-    trace_logdet_drifts_projected_factor_batched(drifts, &factor, &cache)
+    drifts
+        .iter()
+        .map(|drift| trace_drift_through_factor(drift, &factor, &cache))
+        .collect()
 }
 
 pub(crate) fn penalty_subspace_reduce_drifts_batched(
@@ -355,6 +349,39 @@ fn for_each_projected_row_chunk(
     }
 }
 
+/// Visit `X · F` one row chunk at a time. Every coordinate of a design needs the
+/// same product, so it is kept in `cache` when it fits the library's
+/// operator-cache limit.
+fn for_each_shared_projected_row_chunk(
+    x_design: &DesignMatrix,
+    factor: &Array2<f64>,
+    cache: Option<&ProjectedFactorCache>,
+    mut visit: impl FnMut(std::ops::Range<usize>, ArrayView2<'_, f64>),
+) {
+    let (n_obs, rank) = (x_design.nrows(), factor.ncols());
+    let bytes = n_obs.saturating_mul(rank).saturating_mul(size_of::<f64>());
+    let limit = gam_runtime::resource::ResourcePolicy::default_library().max_operator_cache_bytes;
+    let Some(cache) = cache.filter(|_| bytes <= limit) else {
+        for_each_projected_row_chunk(x_design, factor, |_, xf, start| {
+            visit(start..start + xf.nrows(), xf.view());
+        });
+        return;
+    };
+    let xf = cache.get_or_insert_with(design_product_key("XF", x_design, factor), || {
+        let mut xf = Array2::<f64>::zeros((n_obs, rank));
+        for_each_projected_row_chunk(x_design, factor, |_, chunk, start| {
+            xf.slice_mut(ndarray::s![start..start + chunk.nrows(), ..])
+                .assign(&chunk);
+        });
+        xf
+    });
+    let chunk_rows = byte_balanced_row_chunk(factor.nrows() + rank, n_obs);
+    for start in (0..n_obs).step_by(chunk_rows) {
+        let rows = start..(start + chunk_rows).min(n_obs);
+        visit(rows.clone(), xf.slice(ndarray::s![rows, ..]));
+    }
+}
+
 /// Cache slot of `product(X, F)`: a function of the design alone, so every
 /// operator built on a clone of one design resolves to the same slot.
 fn design_product_key(
@@ -464,10 +491,8 @@ impl HyperOperator for SparseDirectionalHyperOperator {
 }
 
 impl SparseDirectionalHyperOperator {
-    /// Visit `(rows, X_τF, XF)` one row chunk at a time. Every τ coordinate of
-    /// a design needs the same `XF`, so it is kept in `cache` when it fits the
-    /// library's operator-cache limit. `None` for a latent-coordinate `X_τ`,
-    /// whose rows exist only through its matvecs.
+    /// Visit `(rows, X_τF, XF)` one row chunk at a time. `None` for a
+    /// latent-coordinate `X_τ`, whose rows exist only through its matvecs.
     fn for_each_projected_chunk(
         &self,
         factor: &Array2<f64>,
@@ -475,42 +500,16 @@ impl SparseDirectionalHyperOperator {
         mut visit: impl FnMut(std::ops::Range<usize>, Array2<f64>, ArrayView2<'_, f64>),
     ) -> Option<()> {
         assert_eq!(factor.nrows(), self.p);
-        let (n_obs, rank) = (self.x_design.nrows(), factor.ncols());
         if !self.x_tau.has_rows() {
             return None;
         }
-        let bytes = n_obs.saturating_mul(rank).saturating_mul(size_of::<f64>());
-        let limit =
-            gam_runtime::resource::ResourcePolicy::default_library().max_operator_cache_bytes;
-        let x_tau_rows = |rows: std::ops::Range<usize>| {
-            self.x_tau
-                .dense_rows_times(rows, factor)
-                .expect("a derivative with rows has every row")
-        };
-        let Some(cache) = cache.filter(|_| bytes <= limit) else {
-            for_each_projected_row_chunk(&self.x_design, factor, |_, xf, start| {
-                let rows = start..start + xf.nrows();
-                visit(rows.clone(), x_tau_rows(rows), xf.view());
-            });
-            return Some(());
-        };
-        let xf = cache.get_or_insert_with(design_product_key("XF", &self.x_design, factor), || {
-            let mut xf = Array2::<f64>::zeros((n_obs, rank));
-            for_each_projected_row_chunk(&self.x_design, factor, |_, chunk, start| {
-                xf.slice_mut(ndarray::s![start..start + chunk.nrows(), ..])
-                    .assign(&chunk);
-            });
-            xf
+        for_each_shared_projected_row_chunk(&self.x_design, factor, cache, |rows, xf| {
+            let x_tau_f = self
+                .x_tau
+                .dense_rows_times(rows.clone(), factor)
+                .expect("a derivative with rows has every row");
+            visit(rows, x_tau_f, xf);
         });
-        let chunk_rows = byte_balanced_row_chunk(self.p + rank, n_obs);
-        for start in (0..n_obs).step_by(chunk_rows) {
-            let rows = start..(start + chunk_rows).min(n_obs);
-            visit(
-                rows.clone(),
-                x_tau_rows(rows.clone()),
-                xf.slice(ndarray::s![rows, ..]),
-            );
-        }
         Some(())
     }
 
@@ -645,6 +644,28 @@ impl HyperOperator for GlmCurvatureCorrectionOperator {
         self.neg_c_xv.dot(&energy.column(0))
     }
 
+    fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
+        self.project_over_rows(factor, None)
+    }
+
+    fn projected_matrix_cached(
+        &self,
+        factor: &Array2<f64>,
+        cache: &ProjectedFactorCache,
+    ) -> Array2<f64> {
+        self.project_over_rows(factor, Some(cache))
+    }
+
+    /// One weighted Gram of the design in its own storage, sparse or streamed.
+    fn to_dense(&self) -> Array2<f64> {
+        FiniteSignedWeightsView::try_from_array(&self.neg_c_xv)
+            .and_then(|weights| self.x_design.xt_diag_x_signed_op(weights))
+            // SAFETY: the provider checked `neg_c_xv` and took it over the design's own rows.
+            .unwrap_or_else(|error| {
+                reml_contract_panic(format!("GLM curvature correction Gram failed: {error}"))
+            })
+    }
+
     fn as_any(&self) -> &(dyn std::any::Any + 'static) {
         self
     }
@@ -655,6 +676,25 @@ impl HyperOperator for GlmCurvatureCorrectionOperator {
 }
 
 impl GlmCurvatureCorrectionOperator {
+    /// `Fᵀ C F = (XF)ᵀ diag(d) XF`.
+    fn project_over_rows(
+        &self,
+        factor: &Array2<f64>,
+        cache: Option<&ProjectedFactorCache>,
+    ) -> Array2<f64> {
+        assert_eq!(factor.nrows(), self.p);
+        let rank = factor.ncols();
+        let mut projected = Array2::<f64>::zeros((rank, rank));
+        for_each_shared_projected_row_chunk(&self.x_design, factor, cache, |rows, xf| {
+            let mut weighted = xf.to_owned();
+            for (mut row, i) in weighted.rows_mut().into_iter().zip(rows) {
+                row *= self.neg_c_xv[i];
+            }
+            projected += &gam_linalg::faer_ndarray::fast_atb(&xf, &weighted);
+        });
+        projected
+    }
+
     /// Row energies `e_i = ‖(X F)_i‖²`.
     fn projected_row_energy(&self, factor: &Array2<f64>) -> Array1<f64> {
         assert_eq!(factor.nrows(), self.p);

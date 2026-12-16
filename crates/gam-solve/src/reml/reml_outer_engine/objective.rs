@@ -1776,8 +1776,7 @@ pub(crate) fn reml_laml_evaluate(
     // the post-projection recursion or the unconstrained path.)
 
     // Outer Hessian (if requested).
-    // gam#2765: the constrained Laplace term's exact outer Hessian, added to whichever route
-    // assembles the rest of it.
+    // gam#2765: the constrained Laplace term's exact outer Hessian.
     let cone_hessian: Option<Array2<f64>> = match cone_term {
         Some(term)
             if mode == EvalMode::ValueGradientHessian
@@ -1814,226 +1813,51 @@ pub(crate) fn reml_laml_evaluate(
     let (hessian, hessian_absence) = if mode == EvalMode::ValueGradientHessian
         && !envelope_suppresses_outputs
     {
-        // First, allow the family to short-circuit with its own exact outer
-        // Hv operator.  Default `None` keeps the fall-through identical to
-        // the historical kernel-based assembly path; CTN/survival/GAMLSS
-        // families that implement a directional θθ HVP will return Some(op)
-        // here and skip the kernel-based dispatch entirely.
-        if let Some(family_op) = effective_deriv.family_outer_hessian_operator() {
-            // Family's own exact Hv operator. Emit the same routing markers
-            // as the kernel-based path so the bench runner's outer_h
-            // aggregation captures this route too — without these the
-            // family-op count silently disappears from the verdict, and
-            // CTN/survival/GAMLSS fits look like they never built an outer
-            // Hessian at all. The "family_op" reason is distinguishable
-            // from the kernel-based reasons so the analyzer can tell which
-            // representation a particular fit actually used.
-            let n_obs = effective_deriv
-                .scalar_glm_ingredients()
-                .map(|ing| ing.x.nrows())
-                .unwrap_or(solution.n_observations);
-            let p_dim = hop.dim();
-            let k_outer = k + solution.ext_coords.len();
-            log::debug!(
-                "[OUTER hessian-route] choice=operator reason=family_op \
-                 n={n_obs} p={p_dim} k={k_outer} \
-                 callback_kernel=false subspace_trace={subspace} \
-                 scale_prefers_operator=irrelevant",
-                subspace = solution.penalty_subspace_trace.is_some(),
-            );
-            if family_op.dim() != k_outer {
+        // A family that supplies its own exact Hessian-vector product over θ replaces the assembly.
+        let family_operator = effective_deriv.family_outer_hessian_operator();
+        let choice = if family_operator.is_some() { "operator" } else { "dense" };
+        let shape = format!("n={} p={} k={}", solution.n_observations, hop.dim(), k + ext_dim);
+        log::debug!("[OUTER hessian-route] choice={choice} {shape}");
+        let assembly_start = std::time::Instant::now();
+        let mut hessian = match family_operator {
+            Some(operator) if operator.dim() == k + ext_dim => {
+                gam_problem::HessianValue::Operator(operator)
+            }
+            Some(operator) => {
                 return Err(RemlError::DimensionMismatch {
                     reason: format!(
                         "family outer Hessian operator dimension mismatch: got {}, expected {}",
-                        family_op.dim(),
-                        k_outer
+                        operator.dim(),
+                        k + ext_dim
                     ),
                 }
                 .into());
             }
-            let assembly_start = std::time::Instant::now();
-            let mut hessian = gam_problem::HessianValue::Operator(family_op);
-            // Full-θ correction: the matrix spans (ρ ‖ ψ) = the operator's whole
-            // dimension, so this folds the cross-ρψ and ψψ blocks too, not just ρρ.
-            if let Some(kkt_hessian) = kkt_theta_corrections
-                .as_ref()
-                .and_then(|corrections| corrections.hessian.as_ref())
-            {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, kkt_hessian)?;
-            }
-            if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, ph)?;
-            }
-            if let Some(ref normalizer_hessian) = cone_hessian {
-                crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, normalizer_hessian)?;
-            }
-            log::debug!(
-                "[OUTER hessian-elapsed] choice=operator reason=family_op \
-                 n={n_obs} p={p_dim} k={k_outer} elapsed={:.3}s",
-                assembly_start.elapsed().as_secs_f64(),
-            );
-            return Ok(RemlLamlResult {
-                cost,
-                criterion_components,
-                ift_residual_energy,
-                inner_polish_step,
-                gradient: Some(grad),
-                hessian,
-                hessian_absence: None,
-                rho_mode_response_cols,
-                ext_mode_response_cols,
-                inner_mode_fold,
-            });
-        }
-        let hessian_kernel = effective_deriv.outer_hessian_derivative_kernel();
-        // #740: the direction-contracted ψψ hook replaces the pair callback on the
-        // operator route, which needs a kernel.
-        let contracted_psi =
-            solution.contracted_psi_second_order.is_some() && hessian_kernel.is_some();
-        // A missing pair callback would leave its Hessian block at zero, which reads
-        // as an exact flat coupling.
-        if ext_dim > 0
-            && ((k > 0 && solution.rho_ext_pair_fn.is_none())
-                || (solution.ext_coord_pair_fn.is_none() && !contracted_psi))
-        {
-            return Err(RemlError::ContractViolation {
-                reason: format!(
-                    "an outer Hessian over {ext_dim} non-ρ coordinate(s) needs their \
-                     second-order pair callbacks"
-                ),
-            }
-            .into());
-        }
-        // Cost selects representation (operator vs dense), not capability.
-        // Both representations build the same drifts and pair traces and the
-        // operator pays its products on top, so the dense assembly is taken
-        // whenever its workspace fits the materialization cap
-        // (`outer_hessian_route_plan`).
-        //
-        // The matrix-free operator path supports both full-space and projected
-        // logdet kernels.  When a `penalty_subspace_trace` is installed, the
-        // operator traces first/second Hessian drifts through
-        // `U_S (U_Sᵀ H U_S)⁻¹ U_Sᵀ`, matching the dense analytic path without
-        // forcing p×p assembly solely for rank-deficient penalties.
-        let n_obs = effective_deriv
-            .scalar_glm_ingredients()
-            .map(|ing| ing.x.nrows())
-            .unwrap_or(solution.n_observations);
-        let p_dim = hop.dim();
-        let k_outer = k + solution.ext_coords.len();
-        let callback_operator_kernel = matches!(
-            hessian_kernel,
-            Some(OuterHessianDerivativeKernel::Callback { .. })
-        );
-        let has_subspace_trace = solution.penalty_subspace_trace.is_some();
-        let route_plan = outer_hessian_route_plan(
-            p_dim,
-            k_outer,
-            hessian_kernel.is_some(),
-            has_subspace_trace,
-        );
-        // The dense path would re-run the `K²` per-pair ψψ assembly the #740 hook
-        // exists to avoid; the operator applies the hook once per matvec.
-        let use_operator = route_plan.use_operator || contracted_psi;
-        let route_choice = route_plan.choice();
-        let route_reason = route_plan.reason;
-        log::debug!(
-            "[OUTER hessian-route] choice={route_choice} reason={route_reason} \
-             n={n_obs} p={p_dim} k={k_outer} \
-             callback_kernel={callback_operator_kernel} subspace_trace={has_subspace_trace} \
-             scale_prefers_operator={} dense_workspace_bytes={}",
-            route_plan.scale_prefers_operator,
-            route_plan.dense_workspace_bytes,
-        );
-        let assembly_start = std::time::Instant::now();
-        let result = if use_operator {
-            let coord_vs_for_hessian = rho_v_ks.as_ref().map(|rho_vs| {
-                let mut all = Vec::with_capacity(k + ext_dim);
-                all.extend(rho_vs.iter().cloned());
-                all.extend(ext_v_is.iter().cloned());
-                all
-            });
-            match build_outer_hessian_operator(
-                solution,
-                &lambdas,
-                effective_deriv,
-                hessian_kernel.expect("checked is_some above"),
-                coord_vs_for_hessian.as_deref(),
-                Some(&coord_corrections),
-            ) {
-                Ok(op) => {
-                    let mut hessian = gam_problem::HessianValue::Operator(Arc::new(op));
-                    // Full-θ correction (ρρ + cross-ρψ + ψψ); the matrix is the
-                    // operator's whole dimension.
-                    if let Some(kkt_hessian) = kkt_theta_corrections
-                        .as_ref()
-                        .and_then(|corrections| corrections.hessian.as_ref())
-                    {
-                        crate::objective_base::add_rho_block_dense_to_hessian(
-                            &mut hessian,
-                            kkt_hessian,
-                        )?;
-                    }
-                    if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                        crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, ph)?;
-                    }
-                    if let Some(ref normalizer_hessian) = cone_hessian {
-                        crate::objective_base::add_rho_block_dense_to_hessian(
-                            &mut hessian,
-                            normalizer_hessian,
-                        )?;
-                    }
-                    hessian
-                }
-                Err(err) => return Err(err.into()),
-            }
-        } else {
-            let reml_workspace = RemlDerivativeWorkspace {
-                curvature_lambdas: &curvature_lambdas,
-                rho_penalty_a_k_betas: &rho_penalty_a_k_betas,
-                rho_curvature_a_k_betas: &rho_curvature_a_k_betas,
-                rho_v_ks: rho_v_ks.as_deref(),
-                ext_v_is: Some(ext_v_is.as_slice()),
-                coord_corrections: &coord_corrections,
-            };
-            match compute_outer_hessian(
-                solution,
-                rho,
-                &lambdas,
-                hop,
-                effective_deriv,
-                Some(&reml_workspace),
-            ) {
-                Ok(mut h) => {
-                    // KKT-residual Hessian correction. It adds back
-                    // `r_iᵀKr_j + C_ij`, where the base outer Hessian carries the
-                    // exact-KKT profile term `−r_iᵀKr_j` on every block.
-                    if let Some(kkt_hessian) = kkt_theta_corrections
-                        .as_ref()
-                        .and_then(|corrections| corrections.hessian.as_ref())
-                    {
-                        h += kkt_hessian;
-                    }
-                    // gam#2765: the constrained normalizer's Hessian.
-                    if let Some(ref normalizer_hessian) = cone_hessian {
-                        h += normalizer_hessian;
-                    }
-                    // Add prior Hessian (second derivatives of the soft prior on ρ, ρ-only).
-                    if let Some((_, _, Some(ref ph))) = prior_cost_gradient {
-                        let mut sl = h.slice_mut(ndarray::s![..k, ..k]);
-                        sl += ph;
-                    }
-                    gam_problem::HessianValue::Dense(h)
-                }
-                Err(err) => return Err(err.into()),
+            None => {
+                let mode_responses: Vec<&Array1<f64>> =
+                    rho_v_ks.iter().flatten().chain(&ext_v_is).collect();
+                gam_problem::HessianValue::Dense(compute_outer_hessian(
+                    solution,
+                    &lambdas,
+                    &mode_responses,
+                    &coord_corrections,
+                )?)
             }
         };
+        let kkt_hessian = kkt_theta_corrections
+            .as_ref()
+            .and_then(|corrections| corrections.hessian.as_ref());
+        let prior_hessian = prior_cost_gradient
+            .as_ref()
+            .and_then(|(_, _, hessian)| hessian.as_ref());
+        for addend in [kkt_hessian, prior_hessian, cone_hessian.as_ref()].into_iter().flatten() {
+            crate::objective_base::add_rho_block_dense_to_hessian(&mut hessian, addend)?;
+        }
         log::debug!(
-            "[OUTER hessian-elapsed] choice={route_choice} reason={route_reason} \
-             n={n_obs} p={p_dim} k={k_outer} elapsed={:.3}s",
+            "[OUTER hessian-elapsed] choice={choice} {shape} elapsed={:.3}s",
             assembly_start.elapsed().as_secs_f64(),
         );
-        (result, None)
+        (hessian, None)
     } else if envelope_suppresses_outputs {
         (
             gam_problem::HessianValue::Unavailable,
@@ -2407,7 +2231,7 @@ fn cone_laplace_outer_hessian(
         //   d²(M/φ̂) = [M̈ − ℓ_jṀ_i − ℓ_iṀ_j]/φ̂ − (ℓ_ij − ℓ_iℓ_j)(M/φ̂)
         // and the same for `g`, so the pair motion the term contracts is taken in its own scaled
         // units. `ℓ_ij = (2/ν)·q_ij` where `q_ij` is exactly the profiled data-fit channel of the
-        // outer Hessian entry (`outer_hessian_entry`), read from the same four scalars.
+        // outer Hessian entry (`compute_outer_hessian`), read from the same four scalars.
         let mut scale_share = 0.0;
         if let Some((scale_inputs, profiled_state, coordinates, fraction_curvature, cost_rate)) =
             profiled.as_ref()

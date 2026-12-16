@@ -2196,23 +2196,6 @@ pub(crate) struct FamilyOperatorOnlyDerivatives {
     pub(crate) op: Arc<dyn gam_problem::HessianOperator>,
 }
 
-/// A provider that offers no kernel, so the operator route is closed.
-struct KernelFreeDerivatives;
-
-impl HessianDerivativeProvider for KernelFreeDerivatives {
-    fn hessian_derivative_correction(
-        &self,
-        arr: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(None)
-    }
-
-    fn has_corrections(&self) -> bool {
-        false
-    }
-}
-
 impl HessianDerivativeProvider for FamilyOperatorOnlyDerivatives {
     fn hessian_derivative_correction(
         &self,
@@ -2224,10 +2207,6 @@ impl HessianDerivativeProvider for FamilyOperatorOnlyDerivatives {
 
     fn has_corrections(&self) -> bool {
         false
-    }
-
-    fn outer_hessian_derivative_kernel(&self) -> Option<OuterHessianDerivativeKernel> {
-        None
     }
 
     fn family_outer_hessian_operator(&self) -> Option<Arc<dyn gam_problem::HessianOperator>> {
@@ -2284,42 +2263,149 @@ pub(crate) fn build_sentinel_tripwire_solution(
     }
 }
 
-/// Helper: assemble the analytic dense outer Hessian, the matrix-free
-/// operator, and the materialised dense form of that operator for
-/// `solution`. The operator-vs-dense equivalence tests all build this
-/// identical `(dense, operator, materialized)` triple before comparing
-/// entries and matvecs.
-pub(crate) fn dense_and_materialized_outer_hessian(
+fn sparse_operator(h: &Array2<f64>, with_hessian: bool) -> SparseCholeskyOperator {
+    let h_sparse = gam_linalg_test_support::dense_to_upper_csc(h);
+    let factor = Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
+    let op = SparseCholeskyOperator::new(factor, 0.0, h.nrows());
+    if with_hessian {
+        op.with_hessian(Arc::new(h_sparse))
+    } else {
+        op
+    }
+}
+
+/// The outer Hessian of `solution`, from the mode responses and drift corrections the gradient
+/// stage hands the assembly.
+fn assembled_outer_hessian(
     solution: &InnerSolution<'_>,
-    rho: &[f64],
     lambdas: &[f64],
-) -> (Array2<f64>, UnifiedHessianOperator, Array2<f64>) {
-    let dense = compute_outer_hessian(
-        solution,
-        rho,
-        lambdas,
-        solution.hessian_op.as_ref(),
-        solution.deriv_provider.as_ref(),
-        None,
-    )
-    .unwrap();
+) -> Result<Array2<f64>, String> {
+    let curvature_lambdas: Vec<f64> =
+        lambdas.iter().map(|&lambda| rho_curvature_lambda(solution, lambda)).collect();
+    let scores =
+        PenaltyEnergies::new(&curvature_lambdas, &solution.penalty_coords, &solution.beta)?.scores;
+    let modes: Vec<Array1<f64>> = scores
+        .iter()
+        .chain(solution.ext_coords.iter().map(|coord| &coord.g))
+        .map(|score| solution.mode_response_operator().solve(score))
+        .collect();
+    let corrections = solution.deriv_provider.hessian_derivative_corrections_result(&modes)?;
+    compute_outer_hessian(solution, lambdas, &modes.iter().collect::<Vec<_>>(), &corrections)
+}
+
+/// The outer Hessian by its definition: every drift a dense matrix, every trace and solve on its
+/// own. The kernel of a penalty subspace must drop nothing the fixture's drifts reach.
+fn outer_hessian_by_definition(solution: &InnerSolution<'_>, lambdas: &[f64]) -> Array2<f64> {
+    let hop = &*solution.hessian_op;
+    let response = solution.mode_response_operator();
+    let correct = |correction: Result<Option<Array2<f64>>, String>| {
+        correction.unwrap().unwrap_or_else(|| Array2::zeros((hop.dim(), hop.dim())))
+    };
     let kernel = solution
-        .deriv_provider
-        .outer_hessian_derivative_kernel()
-        .unwrap();
-    let operator = build_outer_hessian_operator(
-        solution,
-        lambdas,
-        solution.deriv_provider.as_ref(),
-        kernel,
-        None,
-        None,
-    )
-    .unwrap();
-    let materialized =
-        gam_problem::HessianOperator::apply_mat(&operator, Array2::eye(operator.dim()).view())
-            .unwrap();
-    (dense, operator, materialized)
+        .penalty_subspace_trace
+        .as_deref()
+        .map(|kernel| kernel.u_s.dot(&kernel.h_proj_inverse).dot(&kernel.u_s.t()));
+    let trace = |drift: &Array2<f64>| match &kernel {
+        Some(kernel) => kernel.dot(drift).diag().sum(),
+        None => hop.trace_logdet_gradient(drift),
+    };
+    let cross = |left: &Array2<f64>, right: &Array2<f64>| match &kernel {
+        Some(kernel) => -kernel.dot(left).dot(&kernel.dot(right)).diag().sum(),
+        None => hop.trace_logdet_hessian_cross(left, right),
+    };
+
+    let k = lambdas.len();
+    let total = k + solution.ext_coords.len();
+    let (mut a, mut g, mut frozen) = (Vec::new(), Vec::new(), Vec::new());
+    for (penalty, &lambda) in solution.penalty_coords.iter().zip(lambdas) {
+        let matrix = penalty.scaled_dense_matrix(lambda);
+        g.push(matrix.dot(&solution.beta));
+        a.push(0.5 * solution.beta.dot(&g[g.len() - 1]));
+        frozen.push(matrix * solution.rho_curvature_scale);
+    }
+    for coord in &solution.ext_coords {
+        a.push(coord.a);
+        g.push(coord.g.clone());
+        frozen.push(
+            hyper_coord_total_drift_result(&coord.drift, None, hop.dim()).into_operator().to_dense(),
+        );
+    }
+    let rho_scale = |index: usize| if index < k { solution.rho_curvature_scale } else { 1.0 };
+    let v: Vec<Array1<f64>> =
+        g.iter().enumerate().map(|(i, g)| response.solve(&(g * rho_scale(i)))).collect();
+    let moving: Vec<Array2<f64>> = frozen
+        .iter()
+        .zip(&v)
+        .map(|(frozen, v)| {
+            frozen + &correct(solution.deriv_provider.hessian_derivative_correction(v))
+        })
+        .collect();
+
+    let mut hessian = Array2::<f64>::zeros((total, total));
+    for i in 0..total {
+        for j in 0..total {
+            let pair = match (i.min(j), i.max(j)) {
+                (row, column) if column < k => HyperCoordPair {
+                    a: if i == j { a[i] } else { 0.0 },
+                    g: if i == j { &g[i] * rho_scale(i) } else { Array1::zeros(hop.dim()) },
+                    b_mat: if i == j { frozen[i].clone() } else { Array2::zeros((0, 0)) },
+                    b_operator: None,
+                    ld_s: solution.penalty_logdet.second.as_ref().unwrap()[[row, column]],
+                },
+                (row, column) if row < k => {
+                    solution.rho_ext_pair_fn.as_ref().unwrap()(row, column - k).unwrap()
+                }
+                (row, column) => {
+                    solution.ext_coord_pair_fn.as_ref().unwrap()(row - k, column - k).unwrap()
+                }
+            };
+            let rhs = moving[j].dot(&v[i]) + frozen[i].dot(&v[j]) - &pair.g;
+            let second = correct(solution.deriv_provider.hessian_second_derivative_correction(
+                &v[i],
+                &v[j],
+                &response.solve(&rhs),
+            ));
+            let second_drift = match (&pair.b_operator, pair.b_mat.nrows()) {
+                (Some(operator), _) => second + operator.to_dense(),
+                (None, 0) => second,
+                (None, _) => second + &pair.b_mat,
+            };
+            let data_fit = match solution.dispersion {
+                DispersionHandling::ProfiledGaussian => {
+                    let deviance = -2.0 * solution.log_likelihood + solution.penalty_quadratic;
+                    let (floored, slope, curvature) =
+                        crate::estimate::smooth_floor_dp(deviance, solution.dp_floor_scale);
+                    let dof = solution.n_observations as f64 - solution.nullspace_dim;
+                    profiled_data_fit_second_derivative(
+                        a[i], a[j], g[i].dot(&v[j]), pair.a, floored / dof, dof, slope, curvature,
+                    )
+                }
+                DispersionHandling::Fixed { .. } => pair.a - g[i].dot(&v[j]),
+            };
+            hessian[[i, j]] = data_fit
+                + 0.5 * (trace(&second_drift) + cross(&moving[i], &moving[j]) - pair.ld_s);
+        }
+    }
+    hessian
+}
+
+fn assert_outer_hessian_matches_its_definition(
+    solution: &InnerSolution<'_>,
+    lambdas: &[f64],
+    tolerance: f64,
+) -> Array2<f64> {
+    let assembled = assembled_outer_hessian(solution, lambdas).expect("outer Hessian");
+    let expected = outer_hessian_by_definition(solution, lambdas);
+    assert_eq!(assembled.dim(), expected.dim());
+    for ((row, col), &want) in expected.indexed_iter() {
+        assert_relative_eq!(
+            assembled[[row, col]],
+            want,
+            epsilon = tolerance,
+            max_relative = tolerance
+        );
+    }
+    assembled
 }
 
 #[test]
@@ -3309,16 +3395,16 @@ pub(crate) fn fourth_derivative_trace_matrix_matches_scalar_pair_formula() {
 
     for i in 0..t {
         for j in 0..t {
-            let scalar = compute_fourth_derivative_trace(&ing, &modes[i], &modes[j], &leverage)
-                .expect("scalar fourth trace")
-                .expect("d-array is present");
+            let (x_i, x_j) = (x.matrixvectormultiply(&modes[i]), x.matrixvectormultiply(&modes[j]));
+            let scalar: f64 =
+                (0..n).map(|row| d_array[row] * leverage[row] * x_i[row] * x_j[row]).sum();
             assert_relative_eq!(gram[[i, j]], scalar, epsilon = 1e-10, max_relative = 1e-10);
         }
     }
 }
 
 #[test]
-pub(crate) fn operator_hessian_matches_dense_with_operator_drifts_and_extended_glm_corrections() {
+pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its_definition() {
     let h = array![[1.0e-7, 0.0], [0.0, 2.7]];
     let hop = Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap());
     let beta = array![0.4, -0.7];
@@ -3397,92 +3483,32 @@ pub(crate) fn operator_hessian_matches_dense_with_operator_drifts_and_extended_g
         kkt_residual: None,
         active_constraints: None,
     };
-    let rho: Vec<f64> = vec![0.2_f64];
-    let lambdas: Vec<f64> = rho.iter().map(|value| value.exp()).collect();
-
-    let (dense, operator, materialized) =
-        dense_and_materialized_outer_hessian(&solution, &rho, &lambdas);
-
-    for row in 0..dense.nrows() {
-        for col in 0..dense.ncols() {
-            let materialized_entry = materialized[[row, col]];
-            let dense_entry = dense[[row, col]];
-            let tolerance = 1e-10_f64.max(1e-10 * dense_entry.abs());
-            assert!(
-                (materialized_entry - dense_entry).abs() <= tolerance,
-                "outer Hessian operator mismatch at ({row}, {col}): materialized={materialized_entry}, dense={dense_entry}"
-            );
-        }
-    }
-
-    let alpha = array![0.37, -0.58];
-    let hvp = gam_problem::HessianOperator::apply(&operator, &alpha).expect("operator HVP");
-    let dense_hvp = dense.dot(&alpha);
-    for i in 0..hvp.len() {
-        let tolerance = 1e-10_f64.max(1e-10 * dense_hvp[i].abs());
-        assert!(
-            (hvp[i] - dense_hvp[i]).abs() <= tolerance,
-            "outer Hessian HVP mismatch at {i}: operator={}, dense={}",
-            hvp[i],
-            dense_hvp[i]
-        );
-    }
+    let lambdas = [0.2_f64.exp()];
+    assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
+    let well_conditioned = array![[1.3, 0.2], [0.2, 2.1]];
+    solution.hessian_op =
+        factor_joint_hessian(&well_conditioned, PseudoLogdetMode::PositiveDefinite).unwrap();
+    assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
 
     // Pair construction is allowed to fail (for example, an immutable family
-    // workspace can reject a malformed second-order row). Both Hessian
-    // representations must return that evidence instead of panicking inside
-    // an infallible callback.
+    // workspace can reject a malformed second-order row), and the assembly must
+    // return that evidence.
     solution.ext_coord_pair_fn = Some(Arc::new(|ii, jj| {
         Err(format!("pair-workspace-refusal ({ii}, {jj})"))
     }));
-    let dense_error = compute_outer_hessian(
-        &solution,
-        &rho,
-        &lambdas,
-        solution.hessian_op.as_ref(),
-        solution.deriv_provider.as_ref(),
-        None,
-    )
-    .expect_err("dense Hessian assembly must preserve pair callback failure");
-    assert_eq!(dense_error, "pair-workspace-refusal (0, 0)");
-
-    let kernel = solution
-        .deriv_provider
-        .outer_hessian_derivative_kernel()
-        .expect("operator derivative kernel");
-    let operator_error = build_outer_hessian_operator(
-        &solution,
-        &lambdas,
-        solution.deriv_provider.as_ref(),
-        kernel,
-        None,
-        None,
-    )
-    .err()
-    .expect("operator Hessian assembly must preserve pair callback failure");
-    assert_eq!(operator_error, "pair-workspace-refusal (0, 0)");
+    assert_eq!(
+        assembled_outer_hessian(&solution, &lambdas).unwrap_err(),
+        "pair-workspace-refusal (0, 0)"
+    );
 }
 
-/// #740: the operator built with a direction-contracted ψψ hook (which
-/// SKIPS the per-pair ψψ `base_h2`/`pair_a`/`pair_ld_s`/`pair_g` assembly and
-/// applies the hook once per matvec) must materialize to the SAME dense outer
-/// Hessian as the exact per-pair `compute_outer_hessian` path. The hook here
-/// returns precisely the `α`-contraction of the same constant ψψ
-/// `HyperCoordPair` the per-pair `ext_coord_pair_fn` produces, so any
-/// divergence is a bug in the operator's hook injection (zeroed tables, the
-/// `pair_a`/`ld_s`/`base_h2` adds, or the `-score` rhs replacement), not in
-/// the contraction math. This is the solver-side half of the #740 exactness
-/// gate (the family-side half — contracted kernel == per-pair — lives in
-/// `bernoulli_contracted_psi_second_order_matches_per_pair_contraction`).
+/// #740: ψψ pairs read from the direction-contracted hook must give the outer Hessian the pair
+/// callback gives. The hook here is the `α`-contraction of the same constant ψψ pairs over two ψ
+/// coordinates. The family side of the gate (contracted kernel == per-pair) lives in
+/// `bernoulli_contracted_psi_second_order_matches_per_pair_contraction`.
 #[test]
-pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense() {
-    // WELL-CONDITIONED inner Hessian: both eigenvalues are O(1). A
-    // near-singular H (e.g. a 1e-7 diagonal entry, as the sibling
-    // spectral-regularization test deliberately uses) sends H⁻¹ ~1e7 and the
-    // logdet-Hessian / IFT-correction terms to ~1e26, which drowns the O(1)
-    // base_h2 ψψ contribution and makes the no-double-count guard see it as
-    // ~0. With a sane H both ddot_H_ij terms are comparable, so the guard and
-    // the equivalence both exercise a live base_h2 ψψ.
+pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callback() {
+    // Both eigenvalues are O(1): a near-singular `H` would drown the ψψ second drift.
     let h = array![[1.3, 0.2], [0.2, 2.1]];
     let hop = Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap());
     let beta = array![0.4, -0.7];
@@ -3492,20 +3518,19 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
     let c_array = array![0.31, -0.27, 0.19];
     let d_array = array![0.17, -0.11, 0.23];
 
-    // The constant ψψ pair the per-pair `ext_coord_pair_fn` returns; the hook
-    // must reproduce its `α`-contraction exactly (ext_dim = 1, so the only
-    // ψψ pair is (0, 0)). `psi_pair_b` (the ψψ second drift = base_h2 source)
-    // is sized O(1) so its trace is a meaningful fraction of the total ψ-row
-    // diagonal once H is well-conditioned — the no-double-count guard then
-    // sees a genuinely live base_h2 ψψ.
-    let psi_pair_a = 0.09_f64;
-    let psi_pair_g = array![0.16_f64, -0.12];
-    let psi_pair_b = array![[0.85_f64, 0.30], [0.30, 0.62]];
-    let psi_pair_ld_s = -0.05_f64;
+    // The ψψ pair `(i, j)`, scaled apart per pair so a transposed or shifted column shows. The
+    // second drift is O(1), a meaningful share of the ψ diagonal.
+    let psi_pair = |i: usize, j: usize| {
+        let scale = [1.0_f64, -0.6, 0.45][i + j];
+        HyperCoordPair {
+            a: 0.09 * scale,
+            g: array![0.16, -0.12] * scale,
+            b_mat: array![[0.85, 0.30], [0.30, 0.62]] * scale,
+            b_operator: None,
+            ld_s: -0.05 * scale,
+        }
+    };
 
-    // Build the solution twice from a shared closure so the per-pair fixture
-    // (used by the dense path) and the hook (used by the operator) draw from
-    // the SAME constant ψψ pair.
     let build_solution = |with_hook: bool| {
         let deriv_provider = SinglePredictorGlmDerivatives {
             c_array: c_array.clone(),
@@ -3514,26 +3539,28 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
                 x.clone(),
             )),
         };
-        let contracted_psi_second_order: Option<ContractedPsiSecondOrderFn> = if with_hook {
-            let g = psi_pair_g.clone();
-            let b = psi_pair_b.clone();
-            Some(Arc::new(move |alpha_psi: &[f64]| {
-                let a0 = alpha_psi[0];
-                Ok(Some(ContractedPsiSecondOrder {
-                    objective: array![a0 * psi_pair_a],
-                    score: {
-                        let mut s = Array2::<f64>::zeros((1, 2));
-                        s.row_mut(0).assign(&g.mapv(|v| a0 * v));
-                        s
-                    },
-                    hessian: vec![DriftDerivResult::Dense(b.mapv(|v| a0 * v))],
-                    ld_s: array![a0 * psi_pair_ld_s],
-                }))
-            }) as ContractedPsiSecondOrderFn)
-        } else {
-            None
-        };
-        let pair_b_for_dense = psi_pair_b.clone();
+        let contracted_psi_second_order = with_hook.then(|| {
+            Arc::new(move |alpha: &[f64]| {
+                let mut contracted = ContractedPsiSecondOrder {
+                    objective: Array1::zeros(2),
+                    score: Array2::zeros((2, 2)),
+                    hessian: Vec::new(),
+                    ld_s: Array1::zeros(2),
+                };
+                for i in 0..2 {
+                    let mut drift = Array2::<f64>::zeros((2, 2));
+                    for (j, &weight) in alpha.iter().enumerate() {
+                        let pair = psi_pair(i, j);
+                        contracted.objective[i] += weight * pair.a;
+                        contracted.score.row_mut(i).scaled_add(weight, &pair.g);
+                        contracted.ld_s[i] += weight * pair.ld_s;
+                        drift.scaled_add(weight, &pair.b_mat);
+                    }
+                    contracted.hessian.push(DriftDerivResult::Dense(drift));
+                }
+                Ok(Some(contracted))
+            }) as ContractedPsiSecondOrderFn
+        });
         InnerSolution {
             cone_normalizer: None,
             log_likelihood: -2.3,
@@ -3562,28 +3589,23 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
                 include_logdet_h: true,
                 include_logdet_s: true,
             },
-            ext_coords: vec![HyperCoord {
-                a: -0.21,
-                g: array![0.33, -0.42],
-                drift: HyperCoordDrift::from_operator(Arc::new(DenseMatrixHyperOperator {
-                    matrix: ext_drift.clone(),
-                })),
-                ld_s: 0.07,
-                b_depends_on_beta: false,
-                is_penalty_like: false,
-                firth_g: None,
-                tk_eta_fixed: None,
-                tk_x_fixed: None,
-            }],
-            ext_coord_pair_fn: Some(Arc::new(move |_, _| {
-                Ok(HyperCoordPair {
-                    a: psi_pair_a,
-                    g: array![0.16, -0.12],
-                    b_mat: pair_b_for_dense.clone(),
-                    b_operator: None,
-                    ld_s: psi_pair_ld_s,
+            ext_coords: [1.0_f64, -0.7]
+                .into_iter()
+                .map(|scale| HyperCoord {
+                    a: -0.21 * scale,
+                    g: array![0.33, -0.42] * scale,
+                    drift: HyperCoordDrift::from_operator(Arc::new(DenseMatrixHyperOperator {
+                        matrix: &ext_drift * scale,
+                    })),
+                    ld_s: 0.07 * scale,
+                    b_depends_on_beta: false,
+                    is_penalty_like: false,
+                    firth_g: None,
+                    tk_eta_fixed: None,
+                    tk_x_fixed: None,
                 })
-            })),
+                .collect(),
+            ext_coord_pair_fn: Some(Arc::new(move |i, j| Ok(psi_pair(i, j)))),
             rho_ext_pair_fn: Some(Arc::new(|_, _| {
                 Ok(HyperCoordPair {
                     a: -0.14,
@@ -3600,261 +3622,46 @@ pub(crate) fn operator_hessian_with_contracted_psi_hook_matches_per_pair_dense()
         }
     };
 
-    let rho: Vec<f64> = vec![0.2_f64];
-    let lambdas: Vec<f64> = rho.iter().map(|value| value.exp()).collect();
-
-    // Per-pair dense path (no hook).
-    let dense_solution = build_solution(false);
-    let dense = compute_outer_hessian(
-        &dense_solution,
-        &rho,
-        &lambdas,
-        dense_solution.hessian_op.as_ref(),
-        dense_solution.deriv_provider.as_ref(),
-        None,
-    )
-    .unwrap();
-
-    // Operator path WITH the contracted hook (ψψ tables skipped at build,
-    // hook applied per matvec).
-    let hook_solution = build_solution(true);
-    let kernel = hook_solution
-        .deriv_provider
-        .outer_hessian_derivative_kernel()
-        .unwrap();
-    let operator = build_outer_hessian_operator(
-        &hook_solution,
-        &lambdas,
-        hook_solution.deriv_provider.as_ref(),
-        kernel,
-        None,
-        None,
-    )
-    .unwrap();
-
-    // #740 pin: the operator must NOT advertise dense materialization, so the
-    // outer solver consumes it matrix-free (m CG matvecs) instead of
-    // re-paying K basis-column probes — the asymptotic win. A future edit
-    // flipping this to a cheap-to-materialize capability would silently
-    // re-introduce K-column densification and kill the win; this pin fails
-    // if that happens.
-    assert!(
-        matches!(
-            gam_problem::HessianOperator::materialization(&operator),
-            gam_problem::HessianMaterialization::Unavailable
-        ),
-        "#740 operator must advertise Unavailable materialization to stay matrix-free"
-    );
-
-    let materialized =
-        gam_problem::HessianOperator::apply_mat(&operator, Array2::eye(operator.dim()).view())
-            .unwrap();
-
-    // CONTROL: the SAME operator built WITHOUT the hook (ψψ block filled from
-    // the per-pair ext_coord_pair_fn tables) must already match the dense
-    // per-pair path — this is the pre-existing UnifiedHessianOperator
-    // path, unrelated to #740. If this control matches dense but the
-    // hook-operator above does not, the divergence is isolated to the #740
-    // hook-injection arithmetic (psi_contracted_contrib / the ψψ-skip).
-    let control_solution = build_solution(false);
-    let control_kernel = control_solution
-        .deriv_provider
-        .outer_hessian_derivative_kernel()
-        .unwrap();
-    let control_operator = build_outer_hessian_operator(
-        &control_solution,
-        &lambdas,
-        control_solution.deriv_provider.as_ref(),
-        control_kernel,
-        None,
-        None,
-    )
-    .unwrap();
-    let control_mat = gam_problem::HessianOperator::apply_mat(
-        &control_operator,
-        Array2::eye(control_operator.dim()).view(),
-    )
-    .unwrap();
-
-    for row in 0..dense.nrows() {
-        for col in 0..dense.ncols() {
-            let c = control_mat[[row, col]];
-            let d = dense[[row, col]];
-            let tol = 1e-9_f64.max(1e-9 * d.abs());
-            assert!(
-                (c - d).abs() <= tol,
-                "#740 CONTROL (no-hook operator) mismatch at ({row}, {col}): no-hook-op={c}, \
-                     per-pair-dense={d} — pre-existing operator path differs from dense, so the \
-                     #740 hook comparison below is not the right oracle; investigate the table fill"
-            );
-        }
+    let rho = [0.2_f64];
+    let lambdas = [rho[0].exp()];
+    let by_pair = assert_outer_hessian_matches_its_definition(&build_solution(false), &lambdas, 1e-11);
+    let mut hooked = build_solution(true);
+    hooked.ext_coord_pair_fn = None;
+    let by_hook = assembled_outer_hessian(&hooked, &lambdas).unwrap();
+    for (hook, pair) in by_hook.iter().zip(&by_pair) {
+        assert_relative_eq!(*hook, *pair, epsilon = 1e-12, max_relative = 1e-12);
     }
 
-    for row in 0..dense.nrows() {
-        for col in 0..dense.ncols() {
-            let m = materialized[[row, col]];
-            let d = dense[[row, col]];
-            let c = control_mat[[row, col]];
-            let tol = 1e-9_f64.max(1e-9 * d.abs());
-            assert!(
-                (m - d).abs() <= tol,
-                "#740 contracted-hook operator mismatch at ({row}, {col}): \
-                     hook-operator={m}, per-pair-dense={d}, no-hook-control={c} \
-                     (control==dense ⇒ bug is in the #740 hook injection at this entry)"
-            );
-        }
-    }
-
-    // The ψ-row diagonal must carry BOTH second-order terms that legitimately
-    // appear in ddot_H_ij, so the operator-vs-dense match above genuinely
-    // rules out a DOUBLE-COUNT or a dropped term (a ρ-only comparison would
-    // not):
-    //   * base_h2 ψψ  = tr(K · D²_ψ H_L[ψ,ψ])  — the per-pair pair.b_mat /
-    //     the hook's `hessian`; and
-    //   * the callback `correction` (term2) = tr(K · D²_β H_L[β̇,·]) via the
-    //     family compute_d2h on the ext mode response.
-    // Both must be individually NONZERO at the ψ diagonal (coord index 1).
-    // Recompute the dense ψ diagonal with each term suppressed and require a
-    // measurable shift, so the equivalence test sits on a point where the
-    // two distinct curvature terms both contribute.
-    let psi_diag_full = dense[[1, 1]];
-
-    // The hook stands in for the pair callback on the operator route alone. Without a kernel
-    // the dense route runs, so a missing callback is refused instead of leaving ψψ at zero.
-    let mut kernel_free = build_solution(true);
-    kernel_free.deriv_provider = Box::new(KernelFreeDerivatives);
-    assert!(
-        reml_laml_evaluate(&kernel_free, &rho, EvalMode::ValueGradientHessian, None).is_ok()
-    );
-    kernel_free.ext_coord_pair_fn = None;
-    let refusal = reml_laml_evaluate(&kernel_free, &rho, EvalMode::ValueGradientHessian, None)
+    // A ψψ block without a source is refused instead of left at zero.
+    hooked.contracted_psi_second_order = None;
+    let refusal = reml_laml_evaluate(&hooked, &rho, EvalMode::ValueGradientHessian, None)
         .err()
         .expect("a ψψ block without a source must be refused");
     assert!(refusal.to_string().contains("pair callbacks"), "{refusal}");
 
-    // term2-only: zero the ψψ second drift (pair.b_mat) → removes base_h2 ψψ.
-    let dense_no_base = {
-        let mut sol = build_solution(false);
-        sol.ext_coord_pair_fn = Some(Arc::new(move |_, _| {
-            Ok(HyperCoordPair {
-                a: psi_pair_a,
-                g: array![0.16, -0.12],
-                b_mat: Array2::zeros((2, 2)),
-                b_operator: None,
-                ld_s: psi_pair_ld_s,
-            })
+    // The second drift and the score of a ψψ pair each move the ψ diagonal, so the agreement above
+    // covers both.
+    let psi_diagonal_without = |zero: fn(&mut HyperCoordPair)| {
+        let mut solution = build_solution(false);
+        solution.ext_coord_pair_fn = Some(Arc::new(move |i, j| {
+            let mut pair = psi_pair(i, j);
+            zero(&mut pair);
+            Ok(pair)
         }));
-        compute_outer_hessian(
-            &sol,
-            &rho,
-            &lambdas,
-            sol.hessian_op.as_ref(),
-            sol.deriv_provider.as_ref(),
-            None,
-        )
-        .unwrap()[[1, 1]]
+        assembled_outer_hessian(&solution, &lambdas).unwrap()[[1, 1]]
     };
-    // base_h2-only: zero c/d so the family correction (term2) vanishes.
-    let dense_no_term2 = {
-        let mut sol = build_solution(false);
-        sol.deriv_provider = Box::new(SinglePredictorGlmDerivatives {
-            c_array: Array1::zeros(3),
-            d_array: Some(Array1::zeros(3)),
-            x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                x.clone(),
-            )),
-        });
-        compute_outer_hessian(
-            &sol,
-            &rho,
-            &lambdas,
-            sol.hessian_op.as_ref(),
-            sol.deriv_provider.as_ref(),
-            None,
-        )
-        .unwrap()[[1, 1]]
-    };
-    assert!(
-        (psi_diag_full - dense_no_base).abs() > 1e-6,
-        "#740 test is vacuous: base_h2 ψψ contributes ~0 at the ψ diagonal \
-             (full={psi_diag_full}, term2-only={dense_no_base}); pick a fixture where it is live"
-    );
-    assert!(
-        (psi_diag_full - dense_no_term2).abs() > 1e-6,
-        "#740 test is vacuous: the family correction (term2) contributes ~0 at the ψ \
-             diagonal (full={psi_diag_full}, base_h2-only={dense_no_term2}); pick a fixture \
-             where it is live"
-    );
-
-    // Mixed ρψ-direction HVP arm: a pure-ρ and a pure-ψ matvec can both be
-    // green while a ρψ/ψψ block-split error (a double-count, or a ψψ table
-    // entry zeroed at build but not re-added by the hook) hides in the
-    // cross. Apply the operator to a direction with BOTH a ρ and a ψ
-    // component nonzero and require operator·v == dense·v — the matvec mixes
-    // the blocks, so this is what exposes such a split error. (This is the
-    // matvec path, distinct from the materialize column-probes above, so it
-    // also exercises the hook's per-matvec injection directly.)
-    let mixed = array![0.6_f64, -1.1_f64]; // [ρ, ψ], both live
-    let hvp = gam_problem::HessianOperator::apply(&operator, &mixed)
-        .expect("mixed-direction operator HVP");
-    let dense_hvp = dense.dot(&mixed);
-    for i in 0..hvp.len() {
-        let tol = 1e-10_f64.max(1e-10 * dense_hvp[i].abs());
-        assert!(
-            (hvp[i] - dense_hvp[i]).abs() <= tol,
-            "#740 mixed-ρψ HVP mismatch at {i}: hook-operator={}, per-pair-dense={} \
-                 — a ρψ/ψψ block-split error (double-count or dropped entry) in the cross",
-            hvp[i],
-            dense_hvp[i]
-        );
+    for without in [
+        psi_diagonal_without(|pair| pair.b_mat.fill(0.0)),
+        psi_diagonal_without(|pair| pair.g.fill(0.0)),
+    ] {
+        assert!((by_pair[[1, 1]] - without).abs() > 1e-6, "{} against {without}", by_pair[[1, 1]]);
     }
-
-    // Regression guard for #1165 / #740: the ψψ score term (`pair_g`, exposed
-    // by the contracted hook as `score`) must be a live part of the profiled
-    // HVP correction. The contracted path skips the dense ψψ pair table at
-    // build time; if the apply path forgets to inject `-score` into the
-    // correction RHS / scalar adjoint trace, the HVP collapses to this
-    // score-zeroed oracle instead of the true per-pair dense result.
-    let dense_without_psi_score_hvp = {
-        let mut sol = build_solution(false);
-        let pair_b_for_zero_score = psi_pair_b.clone();
-        sol.ext_coord_pair_fn = Some(Arc::new(move |_, _| {
-            Ok(HyperCoordPair {
-                a: psi_pair_a,
-                g: Array1::zeros(2),
-                b_mat: pair_b_for_zero_score.clone(),
-                b_operator: None,
-                ld_s: psi_pair_ld_s,
-            })
-        }));
-        let dense_without_psi_score = compute_outer_hessian(
-            &sol,
-            &rho,
-            &lambdas,
-            sol.hessian_op.as_ref(),
-            sol.deriv_provider.as_ref(),
-            None,
-        )
-        .unwrap();
-        dense_without_psi_score.dot(&mixed)
-    };
-    let max_psi_score_effect = dense_hvp
-        .iter()
-        .zip(dense_without_psi_score_hvp.iter())
-        .map(|(with_score, without_score)| (with_score - without_score).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_psi_score_effect > 1e-6,
-        "#1165/#740 test is vacuous: ψψ score correction has no measurable HVP \
-             effect for the mixed direction (max effect={max_psi_score_effect:.3e}); \
-             pick a fixture where dropping contracted `score` would fail"
-    );
 }
 
 #[test]
 pub(crate) fn subspace_projected_leverage_and_adjoint_shortcut_match_dense() {
-    // Locks down both production identities used by the subspace
-    // leverage shortcut in `build_outer_hessian_operator`:
+    // Locks down both identities `compute_outer_hessian` uses on a penalty
+    // subspace:
     //
     //   (1) `xt_projected_kernel_x_diagonal(X)_i = Xᵢᵀ · K · Xᵢ` per row
     //   (2) `tr(K · C[u]) = uᵀ · Xᵀ(c ⊙ h^{G,proj})`
@@ -3931,86 +3738,9 @@ pub(crate) fn subspace_projected_leverage_and_adjoint_shortcut_match_dense() {
 }
 
 #[test]
-pub(crate) fn subspace_base_h2_traces_match_scalar_projected_kernel_path() {
-    let h = array![[3.0, 0.1, 0.0], [0.1, 5.0, 0.2], [0.0, 0.2, 7.0]];
-    let hop = DenseSpectralOperator::from_symmetric(&h).unwrap();
-    let u_s = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
-    let det = 3.0_f64 * 5.0 - 0.1 * 0.1;
-    let kernel = PenaltySubspaceTrace {
-        dropped_basis: Array2::zeros((u_s.nrows(), 0)),
-        dropped_eigenvalues: Array1::zeros(0),
-        u_s,
-        h_proj_inverse: array![[5.0 / det, -0.1 / det], [-0.1 / det, 3.0 / det]],
-        logdet_correction: 0.0,
-    };
-
-    let dense_only = array![[0.4, 0.1, 0.0], [0.1, -0.2, 0.3], [0.0, 0.3, 0.6]];
-    let op_a = array![[0.2, -0.1, 0.4], [-0.1, 0.7, 0.0], [0.4, 0.0, -0.3]];
-    let op_b = array![[0.8, 0.2, -0.2], [0.2, 0.1, 0.5], [-0.2, 0.5, 0.9]];
-    let composite_dense = array![[0.05, 0.02, 0.0], [0.02, 0.03, 0.01], [0.0, 0.01, 0.04]];
-
-    let op_a_arc: Arc<dyn HyperOperator> = Arc::new(DenseMatrixHyperOperator {
-        matrix: op_a.clone(),
-    });
-    let op_b_arc: Arc<dyn HyperOperator> = Arc::new(DenseMatrixHyperOperator {
-        matrix: op_b.clone(),
-    });
-    let weighted: Arc<dyn HyperOperator> = Arc::new(WeightedHyperOperator {
-        terms: vec![(0.25, op_b_arc.clone()), (-0.5, op_a_arc.clone())],
-        dim_hint: 3,
-    });
-
-    let pairs = [
-        HyperCoordPair {
-            a: 0.0,
-            g: Array1::zeros(3),
-            b_mat: dense_only,
-            b_operator: None,
-            ld_s: 0.0,
-        },
-        HyperCoordPair {
-            a: 0.0,
-            g: Array1::zeros(3),
-            b_mat: Array2::zeros((0, 0)),
-            b_operator: Some(Arc::new(DenseMatrixHyperOperator { matrix: op_a })),
-            ld_s: 0.0,
-        },
-        HyperCoordPair {
-            a: 0.0,
-            g: Array1::zeros(3),
-            b_mat: Array2::zeros((0, 0)),
-            b_operator: Some(Arc::new(CompositeHyperOperator {
-                dense: Some(composite_dense),
-                operators: vec![weighted, op_b_arc],
-                dim_hint: 3,
-            })),
-            ld_s: 0.0,
-        },
-    ];
-    let pair_refs: Vec<&HyperCoordPair> = pairs.iter().collect();
-
-    let batched = compute_base_h2_traces(&hop, &pair_refs, Some(&kernel));
-    let scalar: Vec<f64> = pair_refs
-        .iter()
-        .map(|pair| {
-            compute_base_h2_trace(&hop, &pair.b_mat, pair.b_operator.as_deref(), Some(&kernel))
-        })
-        .collect();
-
-    assert_eq!(batched.len(), scalar.len());
-    for (idx, (got, expected)) in batched.iter().zip(scalar.iter()).enumerate() {
-        assert!(
-            (*got - *expected).abs() <= 1e-12_f64.max(1e-12 * expected.abs()),
-            "projected base_h2 trace mismatch at pair {idx}: got={got}, expected={expected}"
-        );
-    }
-}
-
-#[test]
-pub(crate) fn outer_hessian_operator_matvec_matches_dense_subspace_with_null_alpha() {
+pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definition() {
     // p=4, K=2, r=2 fixture — exercises the full projection K = U_S H_proj⁻¹ U_Sᵀ
-    // (the existing r=1 case at projected_operator_hessian_matches_dense_subspace_trace
-    // only verifies a trivial 1-D subspace).  Includes a small symmetric off-diagonal
+    // (the r=1 case below only verifies a trivial 1-D subspace).  Includes a small symmetric off-diagonal
     // so H_proj is non-diagonal.
     let h = array![
         [3.0, 0.1, 0.0, 0.0],
@@ -4030,7 +3760,7 @@ pub(crate) fn outer_hessian_operator_matvec_matches_dense_subspace_with_null_alp
 
     // Penalty roots mix identified (rows 0,1) and null (rows 2,3) directions, so
     // the projection is non-trivial — `compute_outer_hessian` must collapse the
-    // null components and the matvec must match.
+    // null components.
     let penalty_root_0 = array![[0.7, 0.3, 0.6, 0.0]];
     let penalty_root_1 = array![[0.2, 0.5, 0.0, 0.4]];
 
@@ -4097,45 +3827,12 @@ pub(crate) fn outer_hessian_operator_matvec_matches_dense_subspace_with_null_alp
         kkt_residual: None,
         active_constraints: None,
     };
-    let rho: Vec<f64> = vec![0.2_f64, -0.1];
-    let lambdas: Vec<f64> = rho.iter().map(|value| value.exp()).collect();
-
-    // (6) Materialised dense extension to r=2: every entry must match.
-    let (dense, operator, materialized) =
-        dense_and_materialized_outer_hessian(&solution, &rho, &lambdas);
-    for row in 0..dense.nrows() {
-        for col in 0..dense.ncols() {
-            assert_relative_eq!(
-                materialized[[row, col]],
-                dense[[row, col]],
-                epsilon = 1e-12,
-                max_relative = 1e-12
-            );
-        }
-    }
-
-    // (3) HVP equivalence across a basis-and-mix set of α probes.
-    // (4) The [1, -1] and [0.7, -0.3] probes lift through penalty roots whose
-    //     columns 2,3 carry non-zero null components, so they exercise the
-    //     projection rather than just the identified subspace.
-    let alphas = [
-        array![1.0, 0.0],
-        array![0.0, 1.0],
-        array![1.0, 1.0],
-        array![1.0, -1.0],
-        array![0.7, -0.3],
-    ];
-    for alpha in alphas.iter() {
-        let hvp = gam_problem::HessianOperator::apply(&operator, alpha).expect("operator HVP");
-        let dense_hvp = dense.dot(alpha);
-        for i in 0..hvp.len() {
-            assert_relative_eq!(hvp[i], dense_hvp[i], epsilon = 1e-12, max_relative = 1e-12);
-        }
-    }
+    let lambdas = [0.2_f64.exp(), (-0.1_f64).exp()];
+    assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-12);
 }
 
 #[test]
-pub(crate) fn projected_operator_hessian_matches_dense_subspace_trace() {
+pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_matches_its_definition() {
     let h = array![[3.0, 0.2], [0.2, 5.0]];
     let hop = Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap());
     let beta = array![0.4, -0.7];
@@ -4221,21 +3918,7 @@ pub(crate) fn projected_operator_hessian_matches_dense_subspace_trace() {
         kkt_residual: None,
         active_constraints: None,
     };
-    let rho: Vec<f64> = vec![0.2_f64];
-    let lambdas: Vec<f64> = rho.iter().map(|value| value.exp()).collect();
-
-    let (dense, _, materialized) = dense_and_materialized_outer_hessian(&solution, &rho, &lambdas);
-
-    for row in 0..dense.nrows() {
-        for col in 0..dense.ncols() {
-            assert_relative_eq!(
-                materialized[[row, col]],
-                dense[[row, col]],
-                epsilon = 1e-10,
-                max_relative = 1e-10
-            );
-        }
-    }
+    assert_outer_hessian_matches_its_definition(&solution, &[0.2_f64.exp()], 1e-10);
 }
 
 #[test]
@@ -4407,78 +4090,23 @@ pub(crate) fn test_gaussian_derivatives_has_no_corrections() {
     );
 }
 
+/// A Gaussian penalty confined to a coefficient block stays its root wherever the backend
+/// contracts roots, beside a penalty and an extended coordinate that do not.
 #[test]
-pub(crate) fn gaussian_derivatives_advertise_exact_outer_hvp_kernel() {
-    let g = GaussianDerivatives;
-    assert!(matches!(
-        g.outer_hessian_derivative_kernel(),
-        Some(OuterHessianDerivativeKernel::Gaussian)
-    ));
-}
-
-#[test]
-pub(crate) fn outer_hessian_route_is_dense_whenever_the_workspace_fits() {
-    // Shapes that crossed the removed cliffs: the Matern standard GAM (p = 42,
-    // K = 6), the callback row-pair shape (p = 19, K = 23), the generic large-n
-    // crossover (p = 33, K = 8), p = 512, K = 32, and #2817's p = 93, K = 13. The
-    // operator build pays the dense assembly's work and its products on top, so
-    // each stays dense while its workspace fits the materialization cap.
-    for (p, k) in [(42usize, 6usize), (19, 23), (33, 8), (512, 8), (33, 32), (93, 13)] {
-        assert!(dense_outer_hessian_workspace_fits(p, k), "p={p} k={k}");
-        let plan = outer_hessian_route_plan(p, k, true, false);
-        assert!(!plan.use_operator, "p={p} k={k}");
-        assert_eq!(plan.choice(), "dense");
-        assert_eq!(plan.reason, "dense_workspace_fits");
-        assert!(!plan.scale_prefers_operator);
-        assert!(!outer_hessian_route_plan(p, k, true, true).use_operator, "p={p} k={k} projected");
-    }
-}
-
-#[test]
-pub(crate) fn outer_hessian_route_respects_dense_workspace_budget() {
-    // The budget comes from the host's resource policy (#2317: host
-    // MemAvailable), so a FIXED p only exceeds it on small machines. Derive a
-    // p just past THIS host's budget — the route decision is pure size
-    // arithmetic, nothing is allocated — so the memory-budget arm fires on any
-    // host.
-    let k = 2usize;
-    let per_matrix_bytes = 8usize * (2 * k + 3);
-    let budget = outer_hessian_dense_workspace_budget_bytes();
-    let p_over_budget = ((budget / per_matrix_bytes) as f64).sqrt() as usize + 2;
-    let plan = outer_hessian_route_plan(p_over_budget, k, true, false);
-    assert!(plan.use_operator);
-    assert_eq!(plan.reason, "dense_memory_budget");
-    assert!(plan.dense_workspace_bytes > outer_hessian_dense_workspace_budget_bytes());
-    let projected = outer_hessian_route_plan(p_over_budget, k, true, true);
-    assert!(projected.use_operator);
-    assert_eq!(projected.reason, "subspace_projected_operator");
-}
-
-#[test]
-pub(crate) fn outer_hessian_route_reports_kernel_absent_before_scale_model() {
-    let plan = outer_hessian_route_plan(10_000, 64, false, false);
-    assert!(!plan.use_operator);
-    assert_eq!(plan.reason, "kernel_absent");
-    assert!(!plan.scale_prefers_operator);
-}
-
-#[test]
-pub(crate) fn gaussian_outer_hessian_operator_matches_dense_assembly() {
+pub(crate) fn profiled_gaussian_outer_hessian_matches_its_definition_on_every_backend() {
     let h = array![[2.4, 0.2], [0.2, 1.7]];
-    let hop = Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap());
     let beta = array![0.35, -0.55];
     let penalty_root_0 = array![[1.0, 0.2], [0.0, 0.4]];
-    let penalty_root_1 = array![[0.3, -0.1], [0.0, 0.9]];
-    let solution = InnerSolution {
+    let mut solution = InnerSolution {
         cone_normalizer: None,
         log_likelihood: -8.0,
         penalty_quadratic: 0.9,
-        hessian_op: hop.clone(),
+        hessian_op: Arc::new(DenseSpectralOperator::from_symmetric(&h).unwrap()),
         mode_response_op: None,
         beta,
         penalty_coords: vec![
             PenaltyCoordinate::from_dense_root(penalty_root_0),
-            PenaltyCoordinate::from_dense_root(penalty_root_1),
+            PenaltyCoordinate::from_block_root(array![[0.9]], 1, 2, 2),
         ],
         penalty_logdet: PenaltyLogdetDerivs {
             value: 0.0,
@@ -4496,30 +4124,49 @@ pub(crate) fn gaussian_outer_hessian_operator_matches_dense_assembly() {
         gaussian_weight_log_sum_half: 0.0,
         dp_floor_scale: 1.0,
         dispersion: DispersionHandling::ProfiledGaussian,
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
+        ext_coords: vec![HyperCoord {
+            a: -0.21,
+            g: array![0.33, -0.42],
+            drift: HyperCoordDrift::from_operator(Arc::new(DenseMatrixHyperOperator {
+                matrix: array![[0.45, -0.15], [-0.15, 0.35]],
+            })),
+            ld_s: 0.07,
+            b_depends_on_beta: false,
+            is_penalty_like: false,
+            firth_g: None,
+            tk_eta_fixed: None,
+            tk_x_fixed: None,
+        }],
+        ext_coord_pair_fn: Some(Arc::new(|_, _| {
+            Ok(HyperCoordPair {
+                a: 0.09,
+                g: array![0.16, -0.12],
+                b_mat: array![[0.08, 0.03], [0.03, -0.04]],
+                b_operator: None,
+                ld_s: -0.05,
+            })
+        })),
+        rho_ext_pair_fn: Some(Arc::new(|rho, _| {
+            let scale = 1.0 + rho as f64;
+            Ok(HyperCoordPair {
+                a: -0.14 * scale,
+                g: array![-0.18, 0.22] * scale,
+                b_mat: array![[0.05, -0.02], [-0.02, 0.07]] * scale,
+                b_operator: None,
+                ld_s: 0.04,
+            })
+        })),
         fixed_drift_deriv: None,
         contracted_psi_second_order: None,
         kkt_residual: None,
         active_constraints: None,
     };
-    let rho: Vec<f64> = vec![0.2_f64, -0.4_f64];
-    let lambdas: Vec<f64> = rho.iter().map(|value| value.exp()).collect();
-
-    let (dense, _, materialized) = dense_and_materialized_outer_hessian(&solution, &rho, &lambdas);
-
-    for row in 0..dense.nrows() {
-        for col in 0..dense.ncols() {
-            let expected = dense[[row, col]];
-            let actual = materialized[[row, col]];
-            let tolerance = 1e-10_f64.max(1e-10 * expected.abs());
-            assert!(
-                (actual - expected).abs() <= tolerance,
-                "Gaussian outer Hessian operator mismatch at ({row}, {col}): materialized={actual}, dense={expected}"
-            );
-        }
-    }
+    let lambdas = [0.2_f64.exp(), (-0.4_f64).exp()];
+    assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
+    solution.hessian_op = factor_joint_hessian(&h, PseudoLogdetMode::PositiveDefinite).unwrap();
+    assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
+    solution.hessian_op = Arc::new(sparse_operator(&h, true));
+    assert_outer_hessian_matches_its_definition(&solution, &lambdas, 1e-10);
 }
 
 /// Scalar EFS counterexample: at z=2, λ=1/3 in a one-coefficient
@@ -5812,19 +5459,6 @@ pub(crate) fn sparse_block_root_logdet_cross_matches_dense_reference() {
             scale,
         }
     }
-    let sparse_operator = |h: &Array2<f64>, with_hessian: bool| {
-        let h_sparse = gam_linalg_test_support::dense_to_upper_csc(h);
-        let factor = std::sync::Arc::new(
-            gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap(),
-        );
-        let op = SparseCholeskyOperator::new(factor, 0.0, h.nrows());
-        if with_hessian {
-            op.with_hessian(std::sync::Arc::new(h_sparse))
-        } else {
-            op
-        }
-    };
-
     // Levels [0, 4) carry a ridge root (one nonzero per row, diagonal Gram);
     // `level_subset` weights levels 1..3 unevenly; `coupling_root` spans the
     // two fixed columns and has a full Gram.
@@ -5928,13 +5562,6 @@ pub(crate) fn hyper_operator_bilinear_view_matches_owned_bilinear() {
         operators: vec![Arc::new(block.clone())],
         dim_hint: 3,
     };
-    let weighted = WeightedHyperOperator {
-        terms: vec![
-            (1.7, Arc::new(dense.clone()) as Arc<dyn HyperOperator>),
-            (-0.4, Arc::new(block.clone()) as Arc<dyn HyperOperator>),
-        ],
-        dim_hint: 3,
-    };
 
     let v_storage = array![9.0, 0.5, -1.2, 0.7, 8.0];
     let u_storage = array![7.0, -0.3, 1.1, 0.9, 6.0];
@@ -5943,7 +5570,7 @@ pub(crate) fn hyper_operator_bilinear_view_matches_owned_bilinear() {
     let v_owned = v_view.to_owned();
     let u_owned = u_view.to_owned();
 
-    let operators: [&dyn HyperOperator; 4] = [&dense, &block, &composite, &weighted];
+    let operators: [&dyn HyperOperator; 3] = [&dense, &block, &composite];
     for op in operators {
         let op: &dyn HyperOperator = op;
         assert_relative_eq!(
@@ -5971,14 +5598,6 @@ pub(crate) fn hyper_operator_scaled_add_mul_vec_matches_owned_matvec() {
         operators: vec![Arc::new(block.clone())],
         dim_hint: 3,
     };
-    let weighted = WeightedHyperOperator {
-        terms: vec![
-            (1.7, Arc::new(dense.clone()) as Arc<dyn HyperOperator>),
-            (-0.4, Arc::new(block.clone()) as Arc<dyn HyperOperator>),
-            (0.0, Arc::new(composite.clone()) as Arc<dyn HyperOperator>),
-        ],
-        dim_hint: 3,
-    };
 
     let v_storage = array![9.0, 0.5, -1.2, 0.7, 8.0];
     let v_view = v_storage.slice(ndarray::s![1..4]);
@@ -5986,7 +5605,7 @@ pub(crate) fn hyper_operator_scaled_add_mul_vec_matches_owned_matvec() {
     let base = array![0.25, -0.5, 1.5];
     let scale = -1.3;
 
-    let operators: [&dyn HyperOperator; 4] = [&dense, &block, &composite, &weighted];
+    let operators: [&dyn HyperOperator; 3] = [&dense, &block, &composite];
     for op in operators {
         let op: &dyn HyperOperator = op;
         let mut accumulated: Array1<f64> = base.clone();
@@ -8121,7 +7740,10 @@ fn mode_response_operator_is_the_one_the_drift_trace_uses_2612() {
 
 #[test]
 fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
-    struct Probe;
+    /// `DᵦH[β̈] = weight·diag(β̈)`, with no first-order correction.
+    struct Probe {
+        weight: f64,
+    }
     impl HessianDerivativeProvider for Probe {
         fn hessian_derivative_correction(&self, v: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
             Ok(Some(Array2::zeros((v.len(), v.len()))))
@@ -8129,38 +7751,22 @@ fn second_mode_response_uses_stationarity_inverse_and_logdet_trace_979() {
         fn hessian_second_derivative_correction(&self, v: &Array1<f64>, w: &Array1<f64>, u: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
             assert_eq!(v.len(), u.len());
             assert_eq!(w.len(), u.len());
-            Ok(Some(Array2::from_diag(u)))
+            Ok(Some(Array2::from_diag(u) * self.weight))
         }
         fn has_corrections(&self) -> bool { true }
     }
-    let mut solution = mode_response_solution(Some(spd([6.0, 10.0])), Box::new(Probe));
-    solution.penalty_logdet.second = Some(Array2::zeros((1, 1)));
-    let rhs = array![2.0, 3.0];
-    let v = Array1::zeros(2);
-    // tr(diag(3,5)^-1 diag(diag(6,10)^-1 rhs)). Neither inverse
-    // can replace the other, even though the two matrices commute.
-    let expected = 2.0 / (6.0 * 3.0) + 3.0 / (10.0 * 5.0);
-    let response = solution.mode_response_operator();
-    let dense = compute_ift_correction_trace(solution.hessian_op.as_ref(), response,
-        &rhs, &v, &v, solution.deriv_provider.as_ref(), None, None, None, None, None).unwrap();
-    assert_relative_eq!(dense, expected, epsilon = 1e-13);
-    // An absent term is a zero drift of that term only; the other one still counts.
-    let second_trace = 1.0 / 3.0 + 1.0 / 5.0;
-    for (first_present, second_present) in [(true, true), (true, false), (false, true), (false, false)] {
-        let kernel = OuterHessianDerivativeKernel::Callback {
-            first: Arc::new(move |u| {
-                Ok(first_present.then(|| DriftDerivResult::Dense(Array2::from_diag(u))))
-            }),
-            second: Arc::new(move |u, _| {
-                Ok(second_present.then(|| DriftDerivResult::Dense(Array2::eye(u.len()))))
-            }),
-        };
-        let operator = build_outer_hessian_operator(&solution, &[1.0], solution.deriv_provider.as_ref(), kernel, None, None).unwrap();
-        let implicit = operator.callback_correction_trace(&rhs, &v, &v).unwrap();
-        let want = if first_present { expected } else { 0.0 }
-            + if second_present { second_trace } else { 0.0 };
-        assert_relative_eq!(implicit, want, epsilon = 1e-13);
-    }
+    let entry = |weight: f64| {
+        let mut solution = mode_response_solution(Some(spd([6.0, 10.0])), Box::new(Probe { weight }));
+        solution.penalty_logdet.second = Some(Array2::zeros((1, 1)));
+        assembled_outer_hessian(&solution, &[1.0]).unwrap()[[0, 0]]
+    };
+    // At `S = I` and `λ = 1` the pair's right-hand side is `2v − β̂` with `v = diag(6,10)⁻¹β̂`, and the
+    // term is `½tr(diag(3,5)⁻¹ diag(diag(6,10)⁻¹ rhs))`. Neither inverse can replace the other, even
+    // though the two matrices commute.
+    let beta = [0.7, -1.3];
+    let rhs = [2.0 * beta[0] / 6.0 - beta[0], 2.0 * beta[1] / 10.0 - beta[1]];
+    let expected = 0.5 * (rhs[0] / (6.0 * 3.0) + rhs[1] / (10.0 * 5.0));
+    assert_relative_eq!(entry(1.0) - entry(0.0), expected, epsilon = 1e-13);
 }
 
 /// gam#2765: **a constraint that holds with equality and carries a zero
