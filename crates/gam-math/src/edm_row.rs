@@ -197,12 +197,16 @@ impl RowProgram<1> for EdmScoreProgram<'_> {
         if row.variance == EdmVariance::Bernoulli {
             // (y − μ)/(μ(1 − μ)) = y/μ − (1 − y)/(1 − μ). Over `V`, a row at
             // y = 1 would cancel terms of size (1 − μ)^{−k} in its k-th channel.
+            // Each quotient is a series division: with p = p₀(1 + v), v nilpotent,
+            // q = h′/p₀ − v·q settles one more channel per pass. The channels of
+            // 1/p are k! times larger than those of q.
             let side = |weight: f64, probability: S| {
                 if weight == 0.0 {
-                    S::constant(0.0)
-                } else {
-                    dmu.mul(&probability.recip()).scale(weight)
+                    return S::constant(0.0);
                 }
+                let unit = probability.value().recip();
+                let (first, bend) = (dmu.scale(unit), probability.scale(unit).with_value(0.0));
+                (0..4).fold(first, |quotient, _| first.sub(&bend.mul(&quotient))).scale(weight)
             };
             let complement = mu.neg().with_value(row.one_minus_mu);
             return Ok(side(row.y, mu).sub(&side(1.0 - row.y, complement)).scale(row.scale));
