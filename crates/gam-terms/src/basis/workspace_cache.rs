@@ -409,6 +409,7 @@ pub(crate) fn build_matern_operator_penalty_candidates(
         &ops.d1,
         &ops.d2,
         ops.d3.as_ref(),
+        ops.decay,
         &matern_spec,
     )
 }

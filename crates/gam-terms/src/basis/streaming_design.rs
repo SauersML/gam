@@ -112,7 +112,7 @@ impl RadialScalarKind {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
                 let (phi, q, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu)?;
+                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu, 0.0)?;
                 Ok((phi, q, t))
             }
             RadialScalarKind::Duchon {

@@ -54,6 +54,9 @@ pub struct CollocationOperatorMatrices {
     /// that replace a quadrature must be scaled by `α²` to sit in the same
     /// chart. `1.0` for Matérn and for every un-amplified kernel.
     pub kernel_amplification: f64,
+    /// `d1` and `d3` of a Matérn kernel are the operators times `exp(decay)`: they leave out the
+    /// decay to the nearest center, which can be too small for `f64`. Zero for Duchon.
+    pub decay: f64,
 }
 
 #[derive(Debug, Clone)]

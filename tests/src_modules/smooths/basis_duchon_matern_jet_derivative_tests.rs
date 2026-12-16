@@ -877,10 +877,11 @@ fn matern_collocation_operator_matrices_should_match_closed_forms_in_1d() {
             "D0 off-diagonal mismatch for nu={nu:?}: got {} vs {expected_phi}",
             ops.d0[[1, 0]]
         );
+        // `d1` leaves out the decay to the nearest center.
+        let slope = ops.d1[[1, 0]] * (-ops.decay).exp();
         assert!(
-            (ops.d1[[1, 0]] - expected_ratio).abs() < 1e-14,
-            "D1 off-diagonal mismatch for nu={nu:?}: got {} vs {expected_ratio}",
-            ops.d1[[1, 0]]
+            (slope - expected_ratio).abs() < 1e-14,
+            "D1 off-diagonal mismatch for nu={nu:?}: got {slope} vs {expected_ratio}"
         );
         // 1D: D2 has p*d*d = 2 rows; the Hessian is a single phi''(r) entry.
         // Off-diagonal pair (k=1, j=0): row index (k*d + a)*d + b = (1*1+0)*1+0 = 1.

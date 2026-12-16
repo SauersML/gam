@@ -925,10 +925,14 @@ pub(crate) fn matern_kernel_radial_tripletwith_safe_ratio(
 /// For ν = 1/2 and ν = 3/2 where t and/or dt_dr diverge at r = 0, the
 /// collision entries are safe because D₁ and D₂ derivatives at coincident
 /// centers vanish via s_a = 0.
+///
+/// Every value is multiplied by `exp(decay)`; see [`nearest_decay`]. With a `decay` other than
+/// zero, `r` must be positive.
 pub(crate) fn matern_aniso_extended_radial_scalars(
     r: f64,
     length_scale: f64,
     nu: MaternNu,
+    decay: f64,
 ) -> Result<(f64, f64, f64, f64, f64), BasisError> {
     if !r.is_finite() || r < 0.0 {
         crate::bail_invalid_basis!(
@@ -947,7 +951,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::Half => {
             let s = 1.0 / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = e;
             if r == 0.0 {
                 // Center collision. φ(r) = exp(−s r) has a cusp at r = 0, so
@@ -993,7 +997,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::ThreeHalves => {
             let s = 3.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0 + a) * e;
             let q = -s * s * e;
             if r == 0.0 {
@@ -1023,7 +1027,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::FiveHalves => {
             let s = 5.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0 + a + (a * a) / 3.0) * e;
             let q = -(s * s / 3.0) * (a + 1.0) * e;
             let t = (s * s * s * s / 3.0) * e;
@@ -1041,7 +1045,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::SevenHalves => {
             let s = 7.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0 + a + (2.0 / 5.0) * a * a + (1.0 / 15.0) * a * a * a) * e;
             let q = -(s * s / 15.0) * (a * a + 3.0 * a + 3.0) * e;
             let t = (s * s * s * s / 15.0) * (a + 1.0) * e;
@@ -1059,7 +1063,7 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
         MaternNu::NineHalves => {
             let s = 9.0_f64.sqrt() / length_scale;
             let a = s * r;
-            let e = (-a).exp();
+            let e = (decay - a).exp();
             let phi = (1.0
                 + a
                 + (3.0 / 7.0) * a * a
@@ -1078,14 +1082,19 @@ pub(crate) fn matern_aniso_extended_radial_scalars(
 /// `d³t/dr³` of the third-order scalar `t` of
 /// [`matern_aniso_extended_radial_scalars`], for a kernel that admits the
 /// third-order operator, else `None`. The second η-derivative of the
-/// third-order tensor's `t'/r` factor needs it.
+/// third-order tensor's `t'/r` factor needs it. It is multiplied by `exp(decay)` as well.
 ///
 /// With `a = s r`, `t = s⁴ e^{−a} T(a)`, and `d/dr [s^m e^{−a} P(a)] =
 /// s^{m+1} e^{−a} (P' − P)(a)`, so `t''' = s⁷ e^{−a} ((D − 1)³ T)(a)`:
 ///   ν = 5/2: T = 1/3,               (D − 1)³T = −1/3;
 ///   ν = 7/2: T = (a + 1)/15,        (D − 1)³T = (2 − a)/15;
 ///   ν = 9/2: T = (a² + 3a + 3)/105, (D − 1)³T = a(3 − a)/105.
-pub(crate) fn matern_third_order_t_rrr(r: f64, length_scale: f64, nu: MaternNu) -> Option<f64> {
+pub(crate) fn matern_third_order_t_rrr(
+    r: f64,
+    length_scale: f64,
+    nu: MaternNu,
+    decay: f64,
+) -> Option<f64> {
     // Coefficients of (D − 1)³T in powers of `a`.
     let (s, [c0, c1, c2]) = match nu {
         MaternNu::Half | MaternNu::ThreeHalves => return None,
@@ -1094,7 +1103,7 @@ pub(crate) fn matern_third_order_t_rrr(r: f64, length_scale: f64, nu: MaternNu) 
         MaternNu::NineHalves => (3.0 / length_scale, [0.0, 3.0 / 105.0, -1.0 / 105.0]),
     };
     let a = s * r;
-    Some(s.powi(7) * (-a).exp() * (c0 + a * (c1 + a * c2)))
+    Some(s.powi(7) * (decay - a).exp() * (c0 + a * (c1 + a * c2)))
 }
 
 #[inline(always)]
@@ -1127,6 +1136,37 @@ pub(crate) fn center_distance(
         row.expect("centers is standard-layout, so every row is contiguous")
     };
     aniso_distance(row(k), row(j), eta)
+}
+
+/// `√(2ν)·r/ℓ` at the smallest positive distance `r` between two centers: the exponent that the
+/// tension and the third-order operator leave out.
+///
+/// Neither operator has an entry at a coincidence, so all their entries decay at least like
+/// `exp(−√(2ν)·r/ℓ)`. Beyond an exponent of 708 that factor loses digits in `f64`, and beyond 745
+/// it is zero, although the penalty `S/‖S‖_F` does not depend on it. The two operators are
+/// therefore built without it, at every length scale. Mass and stiffness have an entry of ordinary
+/// size at a coincidence and need nothing.
+pub(crate) fn nearest_decay(
+    centers: ArrayView2<'_, f64>,
+    aniso_log_scales: Option<&[f64]>,
+    length_scale: f64,
+    nu: MaternNu,
+) -> f64 {
+    let p = centers.nrows();
+    let nearest = (0..p)
+        .into_par_iter()
+        .map(|k| {
+            (k + 1..p)
+                .map(|j| center_distance(centers, k, j, aniso_log_scales))
+                .filter(|&r| r > 0.0)
+                .fold(f64::INFINITY, f64::min)
+        })
+        .reduce(|| f64::INFINITY, f64::min);
+    if nearest.is_finite() {
+        (2.0 * nu.half_integer_value()).sqrt() / length_scale * nearest
+    } else {
+        0.0
+    }
 }
 
 /// Pass over the collocated third-derivative operator of a radial kernel, for each of the `N`
@@ -1186,7 +1226,8 @@ pub(crate) fn third_order_operator_blocks<const N: usize>(
 }
 
 /// The energy factor of a Matérn kernel's third-order operator `D₃` in the coefficient chart of
-/// the other collocation operators: the triangular `R` with `RᵀR = (D₃Z)ᵀ(D₃Z)`.
+/// the other collocation operators: the triangular `R` with `RᵀR = (D₃Z)ᵀ(D₃Z)`, for `D₃` times
+/// `exp(decay)` ([`nearest_decay`]).
 ///
 /// The transform `Z` acts on the operator, before anything is squared. `Zᵀ(D₃ᵀD₃)Z` formed
 /// from the Gram is a difference of its entries wherever `Z` removes most of the operator, as at
@@ -1200,11 +1241,12 @@ pub(crate) fn matern_third_order_operator(
     include_intercept: bool,
     z_opt: Option<ArrayView2<'_, f64>>,
     aniso_log_scales: Option<&[f64]>,
+    decay: f64,
 ) -> Result<Array2<f64>, BasisError> {
     let kernel_cols = z_opt.map_or(centers.nrows(), |z| z.ncols());
     let mut factor = Array2::<f64>::zeros((0, kernel_cols));
     let radial = |k: usize, r: f64| -> Result<[(f64, f64); 1], BasisError> {
-        let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+        let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)?;
         Ok([(row_scales[k] * t, row_scales[k] * t_r)])
     };
     third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
@@ -1549,6 +1591,8 @@ pub(crate) struct MaternCrossPenaltyContext {
     /// The third-order operator's symmetric rows ([`third_order_symmetric_rows`]); empty for
     /// a kernel without it.
     pub(crate) third_rows: Vec<([usize; 3], f64)>,
+    /// What the tension and the third-order operator leave out ([`nearest_decay`]).
+    pub(crate) decay: f64,
 }
 
 /// One penalty operator `D` with its η-rows, and its raw Gram `S = DᵀD` with the Gram's
@@ -1611,16 +1655,23 @@ impl MaternCrossPenaltyContext {
                 let cj: Vec<f64> = (0..d).map(|axis| self.centers[[j, axis]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, &self.aniso_log_scales);
                 let (_, _, t, dt_dr, d2t_dr2) =
-                    matern_aniso_extended_radial_scalars(r, self.length_scale, self.nu)?;
-                if n3 > 0 {
-                    let t_rrr = matern_third_order_t_rrr(r, self.length_scale, self.nu)
+                    matern_aniso_extended_radial_scalars(r, self.length_scale, self.nu, 0.0)?;
+                // The tension and the third-order rows are zero at a coincidence.
+                let (_, _, far_t, far_dt_dr, far_d2t_dr2) = if r > 0.0 {
+                    matern_aniso_extended_radial_scalars(r, self.length_scale, self.nu, self.decay)?
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                if n3 > 0 && r > 0.0 {
+                    let t_rrr = matern_third_order_t_rrr(r, self.length_scale, self.nu, self.decay)
                         .ok_or_else(|| {
                             BasisError::InvalidInput(format!(
                                 "Matérn nu={:?} admits no third-order operator",
                                 self.nu
                             ))
                         })?;
-                    let radial = ThirdOrderMetricRadial::new(r, t, dt_dr, d2t_dr2, t_rrr);
+                    let radial =
+                        ThirdOrderMetricRadial::new(r, far_t, far_dt_dr, far_d2t_dr2, t_rrr);
                     let h: Vec<f64> = (0..d).map(|axis| ci[axis] - cj[axis]).collect();
                     for (row, (axes, multiplicity)) in self.third_rows.iter().enumerate() {
                         let entry = ThirdOrderMetricEntry::new(*axes, &h, &metric_weights);
@@ -1638,14 +1689,14 @@ impl MaternCrossPenaltyContext {
                     let w_axis = metric_weights[axis];
                     let row = k * d + axis;
                     d1_cross_raw[[row, j]] = if r > 0.0 {
-                        dt_dr * sa_sb / r * h_axis
+                        far_dt_dr * sa_sb / r * h_axis
                             + if axis == axis_a {
-                                2.0 * t * s_b * h_axis
+                                2.0 * far_t * s_b * h_axis
                             } else {
                                 0.0
                             }
                             + if axis == axis_b {
-                                2.0 * t * s_a * h_axis
+                                2.0 * far_t * s_a * h_axis
                             } else {
                                 0.0
                             }
@@ -1729,6 +1780,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         }
     }
     let metric_weights = centered_aniso_metric_weights(eta);
+    let decay = nearest_decay(centers, Some(eta), length_scale, nu);
     // The third-order operator's rows, compressed over the symmetric index
     // triples, under the same (ν, d) gate as the forward collocation builder, so
     // both carry the block at every η. Empty for a kernel without it.
@@ -1785,16 +1837,23 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
 
                 let (phi, q, t, dt_dr, d2t_dr2) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu)?;
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
+                // The tension and the third-order rows are zero at a coincidence.
+                let (_, far_q, far_t, far_dt_dr, far_d2t_dr2) = if r > 0.0 {
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)?
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
 
                 // --- D₃ (third derivatives, symmetric rows) and its η-rows ---
-                if n3 > 0 {
-                    let t_rrr = matern_third_order_t_rrr(r, length_scale, nu).ok_or_else(|| {
+                if n3 > 0 && r > 0.0 {
+                    let t_rrr = matern_third_order_t_rrr(r, length_scale, nu, decay).ok_or_else(|| {
                         BasisError::InvalidInput(format!(
                             "Matérn nu={nu:?} admits no third-order operator"
                         ))
                     })?;
-                    let radial = ThirdOrderMetricRadial::new(r, t, dt_dr, d2t_dr2, t_rrr);
+                    let radial =
+                        ThirdOrderMetricRadial::new(r, far_t, far_dt_dr, far_d2t_dr2, t_rrr);
                     let h: Vec<f64> = (0..d).map(|axis| ci[axis] - cj[axis]).collect();
                     for (row, (axes, multiplicity)) in third_rows.iter().enumerate() {
                         let entry = ThirdOrderMetricEntry::new(*axes, &h, &metric_weights);
@@ -1815,7 +1874,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                 for axis in 0..d {
                     let h_b = ci[axis] - cj[axis];
                     let w_b = metric_weights[axis];
-                    d1[[axis, j]] = q * w_b * h_b;
+                    d1[[axis, j]] = far_q * w_b * h_b;
                 }
 
                 // --- D₂ (full Hessian, row layout point × axis × axis) ---
@@ -1844,16 +1903,17 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                         let h_b = ci[b] - cj[b];
                         let w_b = metric_weights[b];
                         d1_eta[a][[b, j]] = if a == b {
-                            w_b * h_b * (t * s_a + 2.0 * q)
+                            w_b * h_b * (far_t * s_a + 2.0 * far_q)
                         } else {
-                            w_b * h_b * t * s_a
+                            w_b * h_b * far_t * s_a
                         };
                         d1_eta2[a][[b, j]] = if a == b && r > 0.0 {
-                            w_b * h_b * (dt_dr * s_a * s_a / r + 6.0 * t * s_a + 4.0 * q)
+                            w_b * h_b
+                                * (far_dt_dr * s_a * s_a / r + 6.0 * far_t * s_a + 4.0 * far_q)
                         } else if a == b {
                             0.0
                         } else if r > 0.0 {
-                            w_b * h_b * (dt_dr * s_a * s_a / r + 2.0 * t * s_a)
+                            w_b * h_b * (far_dt_dr * s_a * s_a / r + 2.0 * far_t * s_a)
                         } else {
                             0.0
                         };
@@ -1957,22 +2017,23 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
     };
 
     let mut raw = vec![
-        (PenaltySource::OperatorMass, 1.0, d0_raw, d0_raw_eta, d0_raw_eta2),
-        (PenaltySource::OperatorTension, 0.0, d1_raw, d1_raw_eta, d1_raw_eta2),
-        (PenaltySource::OperatorStiffness, 0.0, d2_raw, d2_raw_eta, d2_raw_eta2),
+        (PenaltySource::OperatorMass, 1.0, 0.0, d0_raw, d0_raw_eta, d0_raw_eta2),
+        (PenaltySource::OperatorTension, 0.0, decay, d1_raw, d1_raw_eta, d1_raw_eta2),
+        (PenaltySource::OperatorStiffness, 0.0, 0.0, d2_raw, d2_raw_eta, d2_raw_eta2),
     ];
     if n3 > 0 {
-        raw.push((PenaltySource::OperatorThirdOrder, 0.0, d3_raw, d3_raw_eta, d3_raw_eta2));
+        raw.push((PenaltySource::OperatorThirdOrder, 0.0, decay, d3_raw, d3_raw_eta, d3_raw_eta2));
     }
     // Per operator, and in each per axis: the first and second derivatives of `S/‖S‖_F`.
     let mut derivatives: Vec<Vec<(Array2<f64>, Array2<f64>)>> = Vec::with_capacity(raw.len());
     let mut operators = Vec::with_capacity(raw.len());
     let mut candidates = Vec::with_capacity(raw.len());
-    for (source, intercept, d_raw, d_raw_eta, d_raw_eta2) in raw {
+    for (source, intercept, left_out, d_raw, d_raw_eta, d_raw_eta2) in raw {
         let d = pad(d_raw, intercept);
         candidates.push(collocation_operator_penalty_candidate(
             &d,
             source,
+            left_out,
             "Matérn anisotropic operator penalty",
         )?);
         let chart = operator_chart_scale(d.iter().copied());
@@ -2022,6 +2083,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         active_penalties: filtered.active,
         operators,
         third_rows,
+        decay,
     });
     let cross_provider = AnisoPenaltyCrossProvider::new(move |a: usize, b: usize| {
         let (axis_a, axis_b) = if a < b { (a, b) } else { (b, a) };
@@ -3204,11 +3266,12 @@ pub(crate) fn operator_chart_scale(entries: impl Iterator<Item = f64>) -> f64 {
 /// that trial, and the outer search stalled against a descent direction it
 /// could not take.
 ///
-/// The recorded scale is that of `D` itself. Where `f64` cannot hold it, it is zero, and its
-/// readers refuse it.
+/// `D` is the operator times `exp(decay)`. The recorded scale is that of the operator itself, and
+/// zero where `f64` cannot hold it.
 pub(crate) fn collocation_operator_penalty_candidate(
     d: &Array2<f64>,
     source: PenaltySource,
+    decay: f64,
     context: &str,
 ) -> Result<PenaltyCandidate, BasisError> {
     let chart = operator_chart_scale(d.iter().copied());
@@ -3218,7 +3281,7 @@ pub(crate) fn collocation_operator_penalty_candidate(
     Ok(PenaltyCandidate {
         matrix: ConstructiveQuadratic::from_energy_factor(charted.mapv(|v| v / root), context)?,
         source,
-        normalization_scale: norm / chart / chart,
+        normalization_scale: norm / chart / chart * (-2.0 * decay).exp(),
         kronecker_factors: None,
         op: None,
     })
@@ -3233,6 +3296,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
     d1: &Array2<f64>,
     d2: &Array2<f64>,
     d3: Option<&Array2<f64>>,
+    decay: f64,
     spec: &DuchonOperatorPenaltySpec,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     let mut out = Vec::new();
@@ -3240,6 +3304,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d0,
             PenaltySource::OperatorMass,
+            0.0,
             "collocation operator mass penalty",
         )?);
     }
@@ -3247,6 +3312,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d1,
             PenaltySource::OperatorTension,
+            decay,
             "collocation operator tension penalty",
         )?);
     }
@@ -3254,6 +3320,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d2,
             PenaltySource::OperatorStiffness,
+            0.0,
             "collocation operator stiffness penalty",
         )?);
     }
@@ -3261,6 +3328,7 @@ pub(crate) fn operator_penalty_candidates_from_collocation(
         out.push(collocation_operator_penalty_candidate(
             d3,
             PenaltySource::OperatorThirdOrder,
+            decay,
             "collocation operator third-order penalty",
         )?);
     }
@@ -3871,6 +3939,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
     let mut d1_raw = Array2::<f64>::zeros((p * d, p));
     let mut d2_raw = Array2::<f64>::zeros((p * d * d, p));
     let metric_weights = aniso_log_scales.map(centered_aniso_metric_weights);
+    let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
     // Row blocks are independent: output rows [k] in d0, [k*d..(k+1)*d] in d1,
     // and [k*d*d..(k+1)*d*d] in d2 are disjoint for each collocation row k.
     // Keep small assemblies serial to avoid Rayon scheduling overhead.
@@ -3908,17 +3977,14 @@ pub(crate) fn build_matern_collocation_operator_matrices(
                         matern_kernel_radial_tripletwith_safe_ratio(r, length_scale, nu)?
                     };
                 d0_chunk[[local_k, j]] = scale_k * phi;
+                // Zero at a coincidence, and without the decay that all other entries share.
                 if r > 0.0 {
+                    let (_, ratio, _, _, _) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)?;
                     for c in 0..d {
                         let delta = centers[[k, c]] - centers[[j, c]];
                         let axis_scale = metric_weights.as_ref().map(|w| w[c]).unwrap_or(1.0);
-                        d1_chunk[[local_k * d + c, j]] =
-                            scale_k * phi_r_over_r * axis_scale * delta;
-                    }
-                } else {
-                    // Symmetry at center-center coincidence.
-                    for c in 0..d {
-                        d1_chunk[[local_k * d + c, j]] = 0.0;
+                        d1_chunk[[local_k * d + c, j]] = scale_k * ratio * axis_scale * delta;
                     }
                 }
                 // The mixed Hessian term `(φ'' − φ'/r)·(w_a h_a/r)(w_b h_b/r)` is formed
@@ -4006,6 +4072,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
                 include_intercept,
                 identifiability_transform,
                 aniso_log_scales,
+                decay,
             )
         })
         .transpose()?;
@@ -4038,6 +4105,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
         kernel_nullspace_transform: None,
         polynomial_block_cols: usize::from(include_intercept),
         kernel_amplification: 1.0,
+        decay,
     })
 }
 
@@ -4097,7 +4165,7 @@ mod third_order_operator_tests {
             let hessian = |x: &[f64; 2], col: usize, b: usize, c: usize| -> f64 {
                 let h: Vec<f64> = (0..d).map(|axis| x[axis] - centers[[col, axis]]).collect();
                 let r = stable_euclidean_norm(h.iter().copied());
-                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
+                let (_, q, t, _, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
                     .expect("Matérn radial scalars");
                 hessian_operator_entry(q, t, h[b], h[c], 1.0, 1.0, b, c)
             };
@@ -4106,8 +4174,9 @@ mod third_order_operator_tests {
             for col in 0..centers.nrows() {
                 let h: Vec<f64> = (0..d).map(|axis| x0[axis] - centers[[col, axis]]).collect();
                 let r = stable_euclidean_norm(h.iter().copied());
-                let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                    .expect("Matérn radial scalars");
+                let (_, _, t, t_r, _) =
+                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
+                        .expect("Matérn radial scalars");
                 for a in 0..d {
                     for b in 0..d {
                         for c in 0..d {
@@ -4147,8 +4216,9 @@ mod third_order_operator_tests {
                 for j in 0..p {
                     let h: Vec<f64> = (0..d).map(|c| centers[[k, c]] - centers[[j, c]]).collect();
                     let r = stable_euclidean_norm(h.iter().copied());
-                    let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                        .expect("Matérn radial scalars");
+                    let (_, _, t, t_r, _) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
+                            .expect("Matérn radial scalars");
                     for a in 0..d {
                         for b in 0..d {
                             for c in 0..d {
@@ -4170,7 +4240,8 @@ mod third_order_operator_tests {
                 None,
             )
             .expect("Matérn collocation operators");
-            let gram = fast_ata(&ops.d3.expect("ν ≥ 5/2 admits the third-order operator"));
+            let whole = (-2.0 * ops.decay).exp();
+            let gram = fast_ata(&ops.d3.expect("ν ≥ 5/2 admits the third-order operator")) * whole;
             let gap = (&gram - &materialized).iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = materialized.iter().map(|v| v * v).sum::<f64>().sqrt();
             assert!(
@@ -4183,7 +4254,9 @@ mod third_order_operator_tests {
     /// The third-order penalty holds at every length scale. A transform that removes the
     /// linear functions removes the operator's leading part at a long one, and the penalty, a
     /// small difference of the Gram's entries when it was formed from the Gram, was refused as
-    /// indefinite. At a very short one the operator is zero.
+    /// indefinite. At a very short one all entries of the operator are too small for `f64`, and
+    /// between the two they lose digits; the penalty has a limit there, which keeps the nearest
+    /// pairs of centers alone.
     #[test]
     fn the_third_order_penalty_holds_at_any_length_scale() {
         let centers = Array2::from_shape_fn((25, 2), |(i, axis)| {
@@ -4198,7 +4271,9 @@ mod third_order_operator_tests {
             MaternNu::SevenHalves,
             MaternNu::NineHalves,
         ] {
-            for length_scale in [1e-4, 0.3, 3.0, 100.0, 1000.0] {
+            let losing_digits = nearest_decay(centers.view(), None, 1.0, nu) / 720.0;
+            for length_scale in [1e-4, losing_digits, 0.3, 3.0, 100.0, 1000.0] {
+                let decay = nearest_decay(centers.view(), None, length_scale, nu);
                 let candidates = build_matern_operator_penalty_candidates(
                     centers.view(),
                     length_scale,
@@ -4215,21 +4290,35 @@ mod third_order_operator_tests {
                     let k = row / (d * d * d);
                     let h: Vec<f64> = (0..d).map(|c| centers[[k, c]] - centers[[j, c]]).collect();
                     let r = stable_euclidean_norm(h.iter().copied());
-                    let (_, _, t, t_r, _) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                        .expect("Matérn radial scalars");
+                    if r == 0.0 {
+                        continue;
+                    }
+                    let (_, _, t, t_r, _) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, decay)
+                            .expect("Matérn radial scalars");
                     *value = third_derivative_operator_entry(
                         t, t_r, r, &h, row / (d * d) % d, row / d % d, row % d,
                     );
                 }
-                let kernel = operator.dot(&z);
-                let expected = normalize_penalty(&symmetrize(&kernel.t().dot(&kernel))).0;
                 let built = penalty.matrix.dense();
-                let gap = (&built.slice(s![..z.ncols(), ..z.ncols()]) - &expected)
-                    .iter()
-                    .fold(0.0_f64, |held, value| held.max(value.abs()));
+                let gap_to = |operator: &Array2<f64>| {
+                    let kernel = operator.dot(&z);
+                    let expected = normalize_penalty(&symmetrize(&kernel.t().dot(&kernel))).0;
+                    (&built.slice(s![..z.ncols(), ..z.ncols()]) - &expected)
+                        .iter()
+                        .fold(0.0_f64, |held, value| held.max(value.abs()))
+                };
+                let gap = gap_to(&operator);
                 assert!(gap <= 1e-9, "nu={nu:?}, length scale {length_scale}: gap {gap:.3e}");
                 assert!(built.column(z.ncols()).iter().all(|&value| value == 0.0));
-                assert_eq!(length_scale < 1e-3, built.iter().all(|&value| value == 0.0));
+                if length_scale == 1e-4 {
+                    // The nearest pairs are the second and third center of each row of the grid.
+                    let nearest = Array2::from_shape_fn((p, p), |(i, j)| {
+                        if i == j && matches!(i % 5, 1 | 2) { 1.0 } else { 0.0 }
+                    });
+                    let gap = gap_to(&nearest);
+                    assert!(gap <= 1e-9, "nu={nu:?}: gap to the limit {gap:.3e}");
+                }
             }
         }
     }
@@ -4377,9 +4466,11 @@ mod third_order_operator_tests {
                         &eta,
                     )
                     .0;
-                    let (_, _, t, t_r, t_rr) = matern_aniso_extended_radial_scalars(r, length_scale, nu)
-                        .expect("Matérn radial scalars");
-                    let t_rrr = matern_third_order_t_rrr(r, length_scale, nu).expect("ν ≥ 5/2");
+                    let (_, _, t, t_r, t_rr) =
+                        matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
+                            .expect("Matérn radial scalars");
+                    let t_rrr =
+                        matern_third_order_t_rrr(r, length_scale, nu, 0.0).expect("ν ≥ 5/2");
                     let radial = ThirdOrderMetricRadial::new(r, t, t_r, t_rr, t_rrr);
                     for a in 0..d {
                         for b in 0..d {
@@ -4409,7 +4500,9 @@ mod third_order_operator_tests {
                 Some(&eta),
             )
             .expect("Matérn collocation operators");
-            let gram = fast_ata(&ops.d3.expect("the metric keeps the third-order operator"));
+            let whole = (-2.0 * ops.decay).exp();
+            let gram =
+                fast_ata(&ops.d3.expect("the metric keeps the third-order operator")) * whole;
             let gap = (&gram - &materialized).iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = materialized.iter().map(|v| v * v).sum::<f64>().sqrt();
             assert!(
@@ -4456,6 +4549,59 @@ mod third_order_operator_tests {
         }
     }
 
+    /// Moving the weights of all axes together is moving the length scale. The per-axis
+    /// derivatives therefore sum to those in `ψ = ln κ`, also where the decay to the nearest
+    /// center is too small for `f64`.
+    #[test]
+    fn the_metric_derivatives_sum_to_those_of_the_length_scale() {
+        let centers = centers_2d();
+        let eta = [0.25, -0.25];
+        for nu in [
+            MaternNu::FiveHalves,
+            MaternNu::SevenHalves,
+            MaternNu::NineHalves,
+        ] {
+            for decay in [2.0, 200.0, 720.0, 5000.0] {
+                let length_scale = nearest_decay(centers.view(), Some(&eta), 1.0, nu) / decay;
+                let (first, second) = build_matern_operator_penalty_psi_derivatives(
+                    centers.view(),
+                    length_scale,
+                    nu,
+                    false,
+                    None,
+                    Some(&eta),
+                )
+                .expect("Matérn ψ-derivatives");
+                let (per_axis, _, cross) = build_matern_operator_penalty_aniso_derivatives(
+                    centers.view(),
+                    length_scale,
+                    nu,
+                    false,
+                    None,
+                    &eta,
+                )
+                .expect("Matérn η-derivatives");
+                let cross = cross.evaluate(0, 1).expect("Matérn cross η-derivatives");
+                assert_eq!([first.len(), per_axis[0].0.len(), cross.len()], [4; 3]);
+                for block in 0..4 {
+                    let first_sum = &per_axis[0].0[block] + &per_axis[1].0[block];
+                    let second_sum =
+                        &per_axis[0].1[block] + &per_axis[1].1[block] + &cross[block] * 2.0;
+                    // Each derivative brings the exponent down once, and its rounding with it.
+                    for (order, sum, whole) in
+                        [(1, first_sum, &first[block]), (2, second_sum, &second[block])]
+                    {
+                        let gap = (&sum - whole).iter().fold(0.0_f64, |held, v| held.max(v.abs()));
+                        assert!(
+                            gap <= 1e-12 * (1.0 + decay).powi(order),
+                            "nu={nu:?}, decay {decay}, block {block}, order {order}: {gap:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The η-derivative builder's blocks (per-axis first and second, and the
     /// cross pair) match central differences of the normalized forward
     /// penalties in the metric's log weights, for every operator the builder
@@ -4485,7 +4631,7 @@ mod third_order_operator_tests {
                         let r =
                             stable_euclidean_norm((0..d).map(|c| weights[c].sqrt() * h[c]));
                         let (phi, q, t, t_r, _) =
-                            matern_aniso_extended_radial_scalars(r, length_scale, nu)
+                            matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)
                                 .expect("Matérn radial scalars");
                         mass[[k, j]] = phi;
                         for b in 0..d {
@@ -4808,7 +4954,7 @@ mod operator_chart_tests {
             ((row + 1) as f64).sqrt() - 0.25 * col as f64
         });
         let candidate = |d: &Array2<f64>| {
-            collocation_operator_penalty_candidate(d, PenaltySource::OperatorTension, "test")
+            collocation_operator_penalty_candidate(d, PenaltySource::OperatorTension, 0.0, "test")
                 .expect("a penalty")
         };
         let reference = candidate(&operator);

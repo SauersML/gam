@@ -169,12 +169,15 @@
   normalization and was practically absent, and twice as far out it came back at once: the criterion
   of a search went up by 0.083 in one step of 0.0004 in the log length scale. The third-derivative
   penalty (ν of 5/2 and more) was dropped or refused there, and the derivatives of both were wrong
-  or zero. All are now formed from operators scaled by a power of two. Ordinary fits do not change.
+  or zero. The operators of these two are now formed without the decay to the nearest center,
+  which all their entries share and which the normalization takes out anyway, so they hold at every
+  length scale. Ordinary fits do not change.
 
 - **A search for a Matérn length scale no longer stops at "Indefinite penalty matrix".** The
   third-derivative penalty (ν of 5/2 and more) was a sum of closed-form products, transformed
-  afterwards. At a long length scale almost all of it cancels, and what is left was judged
-  indefinite by its rounding. It is now built from the operator itself, like the penalties on the
+  afterwards. At a long length scale almost all of it cancels, and at a very short one its products
+  are too small for double precision. What was left was judged indefinite by its rounding, or could
+  pass with that rounding in it. It is now built from the operator itself, like the penalties on the
   value, the slope and the curvature.
 
 - **A low-rank Duchon smooth treats its variables alike when its centres form a grid.** On a grid
@@ -190,7 +193,6 @@
   are now evaluated exactly in place of a fitted radial profile. The predictions moved by at most
   2.5e-8.
 
-||||||| fd4debb8ad
 - **`gamfit` describes a fit and carries arrays; the engine does the rest** (gam#2899). The
   Python layer no longer has formulas, defaults or checks of its own, and what was there in two
   versions is there once. This breaks code that used the parts below.
