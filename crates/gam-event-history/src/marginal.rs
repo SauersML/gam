@@ -1265,6 +1265,10 @@ pub(crate) fn subject_marginal<S: Jet>(
                 scores.push(if measured[d] { zero.clone() } else { means[0].clone() });
             }
         }
+        // Without atoms nothing is carried and no gap has a score.
+        if !latent_variance {
+            continue;
+        }
         // The node's functions join the carried vectors.
         match carried_smoothed.as_mut() {
             Some(on_smoothed) => {
@@ -1275,10 +1279,9 @@ pub(crate) fn subject_marginal<S: Jet>(
             None => carried.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own)),
         }
         // The gap carries the latent moments across it and scores the fitted
-        // rates. Without atoms there is neither. Static atoms do not move: on
-        // the one whole-history grid `z_{m+1} = z_m`, so
-        // `E[C_m(z_m) | z_{m+1} = z]` is `C_m(z)` itself.
-        if m + 1 == n_nodes || !latent_variance || is_static {
+        // rates. Static atoms do not move: on the one whole-history grid
+        // `z_{m+1} = z_m`, so `E[C_m(z_m) | z_{m+1} = z]` is `C_m(z)` itself.
+        if m + 1 == n_nodes || is_static {
             continue;
         }
         // ---- gap m: (m, m+1) ------------------------------------------------
