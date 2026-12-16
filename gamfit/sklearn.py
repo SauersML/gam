@@ -128,11 +128,7 @@ class _BaseGAMEstimator(BaseEstimator):
         external_target = y is not None and target_column is None
         fit_formula, feature_names, target_name, weight_column = (
             rust_module().sklearn_fit_metadata(
-                columns,
-                self.formula,
-                target_column,
-                external_target,
-                sample_weight is not None,
+                columns, self.formula, target_column, external_target
             )
         )
         if external_target:
@@ -144,7 +140,7 @@ class _BaseGAMEstimator(BaseEstimator):
             target = column_or_1d(_table_column_views(table)[0][target_name])
             self._response_column = target_name
         weights = None
-        if weight_column is not None:
+        if sample_weight is not None:
             weights = np.asarray(sample_weight, dtype=np.float64)
             if weights.shape != (table_row_count(table),):
                 raise ValueError(
@@ -154,14 +150,14 @@ class _BaseGAMEstimator(BaseEstimator):
             check_consistent_length(target, weights)
         encoded, family = self._prepare_target(target, weights)
         extra: dict[str, Any] = {target_name: encoded}
-        if weight_column is not None:
+        if weights is not None:
             extra[weight_column] = weights
         self.model_ = fit_model(
             with_columns(table, extra),
             fit_formula,
             family=family,
             offset=self.offset,
-            weights=weight_column,
+            weights=None if weights is None else weight_column,
             config=self.config,
         )
         # The fitted formula, with an automatic `.` expanded by the engine.

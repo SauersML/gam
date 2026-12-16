@@ -1,5 +1,3 @@
-use sklearn_metadata::sklearn_fit_metadata;
-
 use survival_prediction::{
     CompetingRisksTable, survival_model_class, survival_prediction_into_py,
 };

@@ -23,7 +23,6 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<manifold::PyManifold>()?;
     module.add_class::<PyEncodedTable>()?;
     module.add_class::<multinomial::PyMultinomialModel>()?;
-    module.add_function(wrap_pyfunction!(sklearn_fit_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(response_column_name, module)?)?;
     module.add_function(wrap_pyfunction!(build_info, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -72,6 +71,7 @@ fn rust_extension(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(analytic_penalty_value_grad, module)?)?;
     module.add_function(wrap_pyfunction!(analytic_penalty_hvp, module)?)?;
     crate::response_geometry::register(module)?;
+    crate::sklearn::register(module)?;
     crate::joint_event_ffi::register(module)?;
     crate::event_history_ffi::register(module)?;
     module.add_function(wrap_pyfunction!(posterior_predict_table, module)?)?;
@@ -887,70 +887,17 @@ fn model_partial_effect<'py>(
     grid: Option<PyReadonlyArray2<'py, f64>>,
     n_points: usize,
     level: f64,
-) -> PyResult<Py<PyDict>> {
-    let model = Arc::clone(&model.model);
+) -> PyResult<PyObject> {
     use gam::inference::partial_dependence::PartialDependenceGrid;
+    let model = Arc::clone(&model.model);
     let grid = match grid {
         Some(points) => PartialDependenceGrid::Explicit(points.as_array().to_owned()),
         None => PartialDependenceGrid::TrainingRange { n_points },
     };
-    let effect = detach_py_result(py, "model_partial_effect", move || {
-        gam_predict::partial_effect::partial_effect(&model, &term, grid, level)
-    })?;
-    let record = effect.record();
-    let out = PyDict::new(py);
-    out.set_item("term", record.term)?;
-    out.set_item("grid", effect.table.grid.into_pyarray(py))?;
-    out.set_item("axes", record.axes)?;
-    let axis_levels = PyList::empty(py);
-    for levels in record.axis_levels {
-        match levels {
-            Some(levels) => {
-                let entry = PyDict::new(py);
-                entry.set_item("values", levels.values)?;
-                entry.set_item("labels", levels.labels)?;
-                axis_levels.append(entry)?;
-            }
-            None => axis_levels.append(py.None())?,
-        }
-    }
-    out.set_item("axis_levels", axis_levels)?;
-    out.set_item("axis_values", record.axis_values)?;
-    let bands = effect.bands;
-    out.set_item("fit", bands.fit.into_pyarray(py))?;
-    out.set_item("se", bands.se.into_pyarray(py))?;
-    out.set_item("lower", bands.lower.into_pyarray(py))?;
-    out.set_item("upper", bands.upper.into_pyarray(py))?;
-    out.set_item(
-        "simultaneous_lower",
-        bands.simultaneous_lower.into_pyarray(py),
-    )?;
-    out.set_item(
-        "simultaneous_upper",
-        bands.simultaneous_upper.into_pyarray(py),
-    )?;
-    out.set_item("level", record.level)?;
-    out.set_item("pointwise_critical", record.pointwise_critical)?;
-    out.set_item("simultaneous_critical", record.simultaneous_critical)?;
-    out.set_item("simulations", record.simulations)?;
-    out.set_item("seed", record.seed)?;
-    out.set_item("covariance_source", record.covariance_source)?;
-    out.set_item("scale", record.scale)?;
-    out.set_item("quantity", record.quantity)?;
-    out.set_item("contribution", record.contribution)?;
-    let held = PyDict::new(py);
-    for (column, value) in record.held {
-        match value {
-            gam_predict::partial_effect::PartialEffectCell::Level(label) => {
-                held.set_item(column, label)?
-            }
-            gam_predict::partial_effect::PartialEffectCell::Number(number) => {
-                held.set_item(column, number)?
-            }
-        }
-    }
-    out.set_item("held", held)?;
-    Ok(out.unbind())
+    detach_to_py(py, "model_partial_effect", move || {
+        let effect = gam_predict::partial_effect::partial_effect(&model, &term, grid, level)?;
+        Ok(effect.record())
+    })
 }
 
 #[pyfunction(signature = (model, rows, term = None))]

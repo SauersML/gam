@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
-use gam_terms::inference::formula_dsl::{parse_formula, parsed_term_column_names};
+use gam_terms::inference::formula_dsl::{
+    formula_text, parse_formula, parsed_term_column_names,
+};
 use ndarray::{Array1, Array2, Axis};
 use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
@@ -29,8 +31,8 @@ impl std::fmt::Debug for FrozenCtn {
 
 /// Formula-aware CTN input schema, shared by native fits and both front ends.
 pub(crate) fn recipe_columns(recipe: &CtnStage1Recipe) -> Result<BTreeSet<String>, String> {
-    let parsed = parse_formula(&format!("{} ~ {}", recipe.response_column, recipe.covariate_formula_rhs))
-        .map_err(|error| error.to_string())?;
+    let formula = formula_text(&recipe.response_column, &recipe.covariate_formula_rhs)?;
+    let parsed = parse_formula(&formula).map_err(|error| error.to_string())?;
     let mut names = BTreeSet::from([recipe.response_column.clone()]);
     parsed_term_column_names(&parsed.terms, &mut names);
     names.extend(recipe.weight_column.iter().cloned());
@@ -249,7 +251,8 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
             spatial_optimization: config.spatial_optimization.clone(),
             persistent_warm_start_store: config.persistent_warm_start_store.clone(),
             ..FitConfig::default() };
-        let stage_formula = format!("{} ~ {}", recipe.response_column, recipe.covariate_formula_rhs);
+        let stage_formula =
+            formula_text(&recipe.response_column, &recipe.covariate_formula_rhs)?;
         for fold in folds.iter().copied().collect::<BTreeSet<_>>() {
             let train: Vec<_> = folds.iter().enumerate().filter(|(_, f)| **f != fold).map(|(i, _)| i).collect();
             let held: Vec<_> = folds.iter().enumerate().filter(|(_, f)| **f == fold).map(|(i, _)| i).collect();

@@ -17,6 +17,7 @@ use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
 use gam_solve::estimate::EstimationError;
+use gam_terms::inference::formula_dsl::formula_with_response;
 use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
 
@@ -126,14 +127,6 @@ fn with_column(dataset: &EncodedDataset, name: &str, values: &Array1<f64>) -> Re
         levels: Vec::new(),
     });
     Ok(EncodedDataset::new(columns, augmented))
-}
-
-/// The right-hand side of `response ~ terms`.
-fn formula_rhs(formula: &str) -> Result<&str, String> {
-    match formula.split_once('~') {
-        Some((_, rhs)) if !rhs.trim().is_empty() => Ok(rhs.trim()),
-        _ => Err("response-geometry formula must have the form 'response ~ terms'".to_string()),
-    }
 }
 
 fn gaussian_identity(fit_config: &FitConfig) -> FitConfig {
@@ -278,7 +271,7 @@ pub fn fit_response_geometry(
     // it realized. Its bases are the provisioned ones: a resolution grown for one coordinate
     // would be the wrong one for the others.
     let (design, payload) = fit_provisioned_standard_formula(
-        format!("{TEMPLATE_RESPONSE_COLUMN} ~ {}", formula_rhs(formula)?),
+        formula_with_response(formula, TEMPLATE_RESPONSE_COLUMN)?,
         &with_column(&dataset, TEMPLATE_RESPONSE_COLUMN, &template_response)?,
         &gaussian_identity(&fit_config),
     )
@@ -662,12 +655,5 @@ mod tests {
         }
         // `family = "auto"` names no family, and a `false` flag sets nothing.
         assert!(fit(r#"{"family": "auto", "firth": false}"#).is_ok());
-    }
-
-    #[test]
-    fn formula_rhs_refuses_a_formula_without_terms() {
-        assert_eq!(formula_rhs("y ~ s(x) + z").expect("rhs"), "s(x) + z");
-        assert!(formula_rhs("y ~ ").is_err());
-        assert!(formula_rhs("s(x)").is_err());
     }
 }

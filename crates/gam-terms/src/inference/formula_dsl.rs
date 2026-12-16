@@ -757,6 +757,22 @@ fn unquote_column(raw: &str) -> String {
     }
 }
 
+/// The reference a formula names the column `name` by: the bare name where it is
+/// an identifier, the backtick-quoted name otherwise. The inverse of
+/// [`unquote_column`]; a name no reference can denote (empty, or holding a
+/// backtick) is an error.
+pub fn column_reference(name: &str) -> Result<String, String> {
+    if is_exact_ident(name) {
+        return Ok(name.to_string());
+    }
+    let quoted = format!("`{name}`");
+    if is_backtick_ident(&quoted) {
+        Ok(quoted)
+    } else {
+        Err(format!("no formula can reference a column named {name:?}"))
+    }
+}
+
 /// Split `a:b:c` on the `:` separators that sit outside backtick quotes.
 fn split_outside_backticks(raw: &str, sep: char) -> Vec<&str> {
     let mut pieces = Vec::new();
@@ -1756,6 +1772,35 @@ mod tests {
             (entry.as_deref(), exit.as_str(), event.as_str()),
             (Some("entry t"), "exit t", "event flag")
         );
+    }
+
+    #[test]
+    fn a_column_reference_parses_back_to_its_name() {
+        for name in ["x", "x.1", "my col", "a, b", "f (x)", "2020", "h\u{f6}he"] {
+            let reference = column_reference(name).expect("a referable name");
+            assert_eq!(unquote_column(&reference), name);
+            let parsed = parse_formula(&format!("y ~ s({reference})")).expect("parses");
+            let mut columns = std::collections::BTreeSet::new();
+            parsed_term_column_names(&parsed.terms, &mut columns);
+            assert_eq!(columns.into_iter().collect::<Vec<_>>(), [name]);
+        }
+        assert_eq!(column_reference("x.1").unwrap(), "x.1");
+        assert!(column_reference("").is_err());
+        assert!(column_reference("a`b").is_err());
+    }
+
+    #[test]
+    fn a_formula_keeps_its_response_when_it_is_written_again() {
+        for response in ["y", "body mass", "a ~ b", "Surv(`t 0`, `t 1`, event)"] {
+            let text = formula_text(response, "s(x)").expect("a formula");
+            assert_eq!(parse_formula(&text).expect("parses").response, response);
+            let (_, noise) = parse_matching_auxiliary_formula("1", response, "noise_formula")
+                .expect("an auxiliary formula");
+            assert_eq!(noise.response, response);
+        }
+        for formula in ["`a ~ b` ~ s(x)", "y ~ s(x)", "s(x)"] {
+            assert_eq!(formula_with_response(formula, "my y").unwrap(), "`my y` ~ s(x)");
+        }
     }
 
     #[test]
@@ -2851,10 +2896,6 @@ pub fn parse_surv_interval_response(
     }
 }
 
-/// The data column a formula's response names: the trimmed left-hand side that
-/// [`parse_formula`] stores as the response. `None` when the formula does not
-/// parse, or when the response is a `Surv(...)` or `SurvInterval(...)` call
-/// naming several columns.
 /// Source text of the automatic `.` term: "every data column the rest of the
 /// fit does not already use". It is expanded against the data schema by
 /// [`crate::inference::automatic_formula::expand_automatic_formula`].
@@ -2865,6 +2906,28 @@ pub(crate) fn formula_rhs_terms(formula: &str) -> Result<(String, Vec<String>), 
     Ok((parsed.response_expr, parsed.rhs_terms))
 }
 
+/// The formula that [`parse_formula`] reads as `response` and the text `terms`. The response is
+/// a column's name, or a `Surv(...)` or `SurvInterval(...)` call.
+pub fn formula_text(response: &str, terms: &str) -> Result<String, String> {
+    let names_several = parse_surv_response(response)?.is_some()
+        || parse_surv_interval_response(response)?.is_some();
+    let left = if names_several { response.to_string() } else { column_reference(response)? };
+    Ok(format!("{left} ~ {terms}"))
+}
+
+/// `formula` for the response `response`, in place of its own if it has one.
+pub fn formula_with_response(formula: &str, response: &str) -> Result<String, String> {
+    let terms = match top_level_formula_separator(formula)? {
+        Some(separator) => &formula[separator + 1..],
+        None => formula,
+    };
+    formula_text(response, terms.trim())
+}
+
+/// The data column a formula's response names: the trimmed left-hand side that
+/// [`parse_formula`] stores as the response. `None` when the formula does not
+/// parse, or when the response is a `Surv(...)` or `SurvInterval(...)` call
+/// naming several columns.
 pub fn formula_response_column(formula: &str) -> Option<String> {
     let response = parse_formula_dsl(formula).ok()?.response_expr;
     match (
@@ -2916,7 +2979,7 @@ pub fn parse_matching_auxiliary_formula(
             ),
         });
     }
-    let parsed_formula = parse_formula(&format!("{response} ~ {rhs}"))?;
+    let parsed_formula = parse_formula(&formula_text(response, rhs)?)?;
     Ok((rhs.to_string(), parsed_formula))
 }
 

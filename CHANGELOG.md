@@ -49,6 +49,10 @@
     another model than the fit's for them and for `family="expectile"`, counted rows of weight
     zero, and called every refusal an error in the formula. It builds the request of the fit
     now and raises the fit's errors. `n_columns` is gone: it was `len(columns)`.
+  - Fixed: `y ~ .` refused a table with a column such as `flipper (mm)`, and a response such as
+    `` `body mass` `` worked in no fit with `.`, `noise_formula`, `slope_formula` or `ctn_stage1`,
+    nor as `GAMRegressor().fit(df, "body mass")`. Names are quoted now wherever the library
+    writes a formula.
   - Fixed: the `family_name` of a Weibull, location-scale, marginal-slope, latent or
     competing-risks survival model was "Royston Parmar", and that of a transformation-normal
     model "Gaussian Identity". They have names of their own, the same before the fit and after it.

@@ -1225,7 +1225,7 @@ class Model:
         raw = rust_module().model_partial_effect(
             self._prediction_model, term, grid_matrix, int(n_points), float(level)
         )
-        return PartialEffect._from_rust(dict(raw))
+        return PartialEffect._from_rust(raw)
 
     def plot_terms(
         self,

@@ -4016,7 +4016,7 @@ impl FittedModel {
         let formula = if trimmed.contains('~') {
             trimmed.to_string()
         } else {
-            format!("{response} ~ {trimmed}")
+            gam_terms::inference::formula_dsl::formula_text(response, trimmed)?
         };
         let parsed = parse_formula(formula.as_str()).map_err(|e| e.to_string())?;
         parsed_term_column_names(&parsed.terms, required);

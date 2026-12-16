@@ -34,7 +34,6 @@ pub(crate) use ffi::ffi_prelude;
 pub(crate) use ffi::ffi_prelude::*;
 pub(crate) use io::{survival_prediction, survival_surface_io};
 pub(crate) use saved_model::PyFittedModel;
-pub(crate) use sklearn::sklearn_metadata;
 
 include!("model/model_ffi.rs");
 include!("latent/reml_latent_fit_ffi.rs");

@@ -46,6 +46,14 @@ fn the_auto_formula_smooths_every_column_the_fit_does_not_use() {
     };
     let error = auto_topology_formula(&dataset, "y", &weighted).expect_err("no column is left");
     assert!(error.contains("at least one column to smooth"), "{error}");
+
+    let headers = ["y value", "theta", "x, 2"].map(str::to_string).to_vec();
+    let records = ["1", "2", "3"]
+        .map(|cell| csv::StringRecord::from(vec![cell, cell, cell]))
+        .to_vec();
+    let quoted = encode_recordswith_inferred_schema(headers, records).expect("encode");
+    let formula = auto_topology_formula(&quoted, "y value", &config).expect("formula");
+    assert_eq!(formula, "`y value` ~ s(theta, `x, 2`, bs=auto)");
 }
 
 /// Every ranked candidate's evidence is read off its own fitted model's summary. A

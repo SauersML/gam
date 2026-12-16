@@ -16,6 +16,7 @@ use gam_solve::{
     TopologyCandidateOutcome, TopologyCandidateSelectionResult, TopologySelectionScoreKind,
     TopologySelectionScoreScale, select_topology_candidate_lifecycle,
 };
+use gam_terms::inference::formula_dsl::{column_reference, formula_text, parse_formula};
 use gam_terms::topology::{AutoSmooth, Topology, TopologyCandidate};
 
 /// What a selection fits.
@@ -54,20 +55,20 @@ pub(crate) fn auto_topology_formula(
     if !dataset.headers.iter().any(|name| name == response) {
         return Err(format!("response column {response:?} not found in data"));
     }
-    let parsed = gam_terms::inference::formula_dsl::parse_formula(&format!("{response} ~ 1"))
-        .map_err(|error| error.to_string())?;
+    let parsed =
+        parse_formula(&formula_text(response, "1")?).map_err(|error| error.to_string())?;
     let used = fit_required_columns(&parsed, &config.clone().resolve()?)
         .map_err(|error| error.to_string())?;
-    let features: Vec<&str> = dataset
+    let features = dataset
         .headers
         .iter()
         .filter(|name| !used.contains(*name))
-        .map(String::as_str)
-        .collect();
+        .map(|name| column_reference(name))
+        .collect::<Result<Vec<_>, _>>()?;
     if features.is_empty() {
         return Err("topology selection needs at least one column to smooth".to_string());
     }
-    Ok(format!("{response} ~ s({}, bs=auto)", features.join(", ")))
+    formula_text(response, &format!("s({}, bs=auto)", features.join(", ")))
 }
 
 fn failure(

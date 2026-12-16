@@ -616,7 +616,8 @@ pub(crate) fn materialize_survival<'a>(
         SurvivalCovariateTermBlockTemplate::Static
     };
     let log_sigmaspec = if let Some(noise) = config.noise_formula.as_deref() {
-        let mut noise_parsed = parse_formula(&format!("{} ~ {noise}", parsed.response))?;
+        let (_, mut noise_parsed) =
+            parse_matching_auxiliary_formula(noise, &parsed.response, "noise_formula")?;
         apply_secondary_predictor_basis_parsimony(&mut noise_parsed.terms, data.values.nrows());
         // Use the same aliased col_map as the main termspec — survival
         // marginal-slope reserves `z` as a placeholder for `--z-column`,
