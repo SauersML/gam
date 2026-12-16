@@ -12,7 +12,7 @@
 //! tuned to a particular fit. They are STRICT (≤ 1.2 × noise variance for MSPE;
 //! ≤ 3 noise/√N for BC anchor recovery) and are NOT to be relaxed.
 //!
-//! Conventions reused from the existing suite (sphere_pole_continuity.rs and
+//! Conventions reused from the existing suite (sphere_pole_and_seam_predict.rs and
 //! cylinder_tensor_seam_continuity.rs): rebuild the prediction design via
 //! `build_term_collection_design` so the frozen `resolvedspec` indexes into the
 //! correct columns of the prediction matrix.
